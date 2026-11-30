@@ -79,6 +79,12 @@ impl Connecting {
 		}
 	}
 
+	/// A view of the connection for a stall report, which keeps it no more alive
+	pub(crate) fn watch(&self) -> Watch {
+		let conn = self.conn.as_ref().expect("used after yielding Ready");
+		Watch(Arc::downgrade(&conn.0))
+	}
+
 	/// Parameters negotiated during the handshake
 	///
 	/// Peer certificates are not available at this stage; see [`Connection::peer_identity()`].
@@ -246,6 +252,38 @@ fn internal(reason: &str) -> Error {
 		TransportErrorCode::INTERNAL_ERROR,
 		reason.to_string(),
 	))
+}
+
+/// A connection as its endpoint sees it: enough to say why it has not stopped being active,
+/// without keeping it alive or waiting on it.
+#[derive(Debug)]
+pub(crate) struct Watch(std::sync::Weak<ConnectionInner>);
+
+impl Watch {
+	/// Where the connection stands, or why that cannot be said
+	pub(crate) fn describe(&self) -> String {
+		let Some(conn) = self.0.upgrade() else {
+			return "dropped: neither a handle nor its driver is left".to_string();
+		};
+		let Some(state) = conn.state.try_lock() else {
+			return "its state is held or poisoned".to_string();
+		};
+		let now = Instant::now();
+		format!(
+			"{:?} closed={} drained={} owes_close={} error={:?} next_timer_in={:?} last_polled_ago={:?} \
+			 close_event_seen={} drained_reported={} buffered_transmit={}",
+			state.inner,
+			state.inner.is_closed(),
+			state.inner.is_drained(),
+			state.inner.owes_close(),
+			state.inner.error(),
+			state.inner.poll_timeout().map(|at| at.saturating_duration_since(now)),
+			state.last_polled.map(|at| now.saturating_duration_since(at)),
+			state.close_seen,
+			state.drained_reported,
+			state.buffered_transmit.is_some(),
+		)
+	}
 }
 
 /// A QUIC connection.
@@ -694,6 +732,9 @@ pub(crate) struct State {
 	/// Whether the endpoint has been told this connection is drained, which it must hear exactly
 	/// once: kuic hands a freed handle to the next connection, so a repeat would remove that one.
 	drained_reported: bool,
+	/// When the driver last ran, and whether the endpoint's close reached it, for a stall report
+	last_polled: Option<Instant>,
+	close_seen: bool,
 	/// The endpoint's socket, sent through without keeping it open
 	slot: Arc<Slot>,
 	send_buffer: Vec<u8>,
@@ -720,6 +761,8 @@ impl State {
 			closed: None,
 			closed_waiters: kio::WaiterList::new(),
 			drained_reported: false,
+			last_polled: None,
+			close_seen: false,
 			slot,
 			send_buffer: Vec::new(),
 			buffered_transmit: None,
@@ -730,6 +773,7 @@ impl State {
 	/// nothing, or `cx` on the socket once it is full
 	fn drive_transmit(&mut self, waiter: &kio::Waiter, cx: &mut Context<'_>) -> io::Result<bool> {
 		let now = Instant::now();
+		self.last_polled = Some(now);
 		let mut transmits = 0;
 
 		let max_datagrams = self.slot.max_transmit_segments().min(MAX_TRANSMIT_SEGMENTS);
@@ -821,6 +865,7 @@ impl State {
 					self.inner.handle_event(event);
 				}
 				Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
+					self.close_seen = true;
 					self.close(error_code, reason);
 				}
 				Poll::Ready(None) => {

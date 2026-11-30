@@ -21,6 +21,9 @@ mod common;
 
 use common::{Pair, Setup, ThreadCpu, WriteNow, payload};
 
+/// Total stream payload for each write-size case.
+const WRITE_BYTES: usize = 64 << 10;
+
 #[allow(dead_code, reason = "the scheduler benchmark exercises only its queued send paths")]
 #[path = "../src/connection/streams/schedule.rs"]
 mod schedule;
@@ -140,6 +143,7 @@ fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size:
 			assert_eq!(stream.write_now(&mut data.clone()), size, "write was cut short");
 		}
 		stream.finish().unwrap();
+		stream.release();
 	}
 	pair.drive_until(|pair| pair.server.received.finished >= target);
 	pair.settle();
@@ -302,18 +306,17 @@ fn send_windowed(pair: &mut Pair, total: usize, size: usize) {
 /// `holes` cases, at the largest window only to keep the nightly short, lose a datagram now and
 /// then, so a hole keeps everything after it retained and its retransmission reads old offsets.
 fn bench_write_size(c: &mut Criterion<ThreadCpu>) {
-	const BYTES: usize = 64 << 10;
 	const TOTAL: usize = 256 << 10;
 	let mut group = c.benchmark_group("send_write_size");
 	for streams in [1, 64] {
 		for size in [64, 1024, 16384] {
 			let mut pair = None;
-			group.throughput(Throughput::Bytes((streams * BYTES) as u64));
+			group.throughput(Throughput::Bytes((streams * WRITE_BYTES) as u64));
 			group.bench_function(
 				BenchmarkId::new(format!("streams_{streams}"), format!("bytes_{size}")),
 				|b| {
 					let pair = pair.get_or_insert_with(|| Pair::new(Setup::default()));
-					b.iter(|| send(pair, streams, 1, BYTES / size, size))
+					b.iter(|| send(pair, streams, 1, WRITE_BYTES / size, size))
 				},
 			);
 		}
@@ -340,6 +343,31 @@ fn bench_write_size(c: &mut Criterion<ThreadCpu>) {
 			});
 		}
 	}
+	group.finish();
+}
+
+/// Batch the single-stream, 16 KiB write case on a warmed connection for CodSpeed's one call.
+fn bench_write_counted(c: &mut Criterion<ThreadCpu>) {
+	const SIZE: usize = 16 << 10;
+	const WARM: usize = 64;
+	const COUNTED: usize = 16;
+	let mut group = c.benchmark_group("send_write_counted");
+	group.throughput(Throughput::Bytes((COUNTED * WRITE_BYTES) as u64));
+	let mut pair = None;
+	group.bench_function(BenchmarkId::new("streams_1", format!("bytes_{SIZE}")), |b| {
+		let pair = pair.get_or_insert_with(|| {
+			let mut pair = Pair::new(Setup::default());
+			for _ in 0..WARM {
+				send(&mut pair, 1, 1, WRITE_BYTES / SIZE, SIZE);
+			}
+			pair
+		});
+		b.iter(|| {
+			for _ in 0..COUNTED {
+				send(pair, 1, 1, WRITE_BYTES / SIZE, SIZE);
+			}
+		});
+	});
 	group.finish();
 }
 
@@ -425,6 +453,6 @@ fn bench_probe(c: &mut Criterion<ThreadCpu>) {
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_schedule, bench_priority, bench_reprioritize, bench_group_churn, bench_write_size, bench_connection_blocked, bench_probe
+	targets = bench_schedule, bench_priority, bench_reprioritize, bench_group_churn, bench_write_size, bench_write_counted, bench_connection_blocked, bench_probe
 }
 criterion_main!(benches);

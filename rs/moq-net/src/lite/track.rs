@@ -88,7 +88,8 @@ pub struct TrackInfo {
 	pub max_age: Option<Duration>,
 	/// Per-frame timestamp scale (units per second), or `None` for an untimed track.
 	/// Lite07 encodes `None` as zero; Lite05/06 have no untimed encoding, so `None`
-	/// goes out as milliseconds (see [`Version::wire_timescale`]).
+	/// goes out as milliseconds (see [`Version::wire_timescale`]), and a received one
+	/// always decodes as `None`: their frame timestamps are not trusted media time.
 	pub timescale: Option<Timescale>,
 	/// How FRAME payloads and datagrams are compressed per group. Lite07+ only: an earlier
 	/// peer is served the frames inflated, so it is always [`Compression::None`] there.
@@ -142,7 +143,7 @@ pub(crate) struct Framing {
 
 impl Framing {
 	/// How `version` frames a track accepted as `info`. Lite05/06 stamp every frame, an
-	/// untimed track's with its group's start as milliseconds.
+	/// untimed track's with 0 as milliseconds.
 	pub fn new(info: &crate::track::Info, version: Version) -> Self {
 		Self {
 			timescale: version.wire_timescale(info.timescale),
@@ -173,10 +174,17 @@ impl<'a> Message<'a> for TrackInfo {
 			Version::Lite05 | Version::Lite06 => (encoded < LEGACY_UNLIMITED).then(|| Duration::from_millis(encoded)),
 			_ => encoded.checked_sub(1).map(Duration::from_millis),
 		};
-		let timescale = match r.varint()? {
+		let timescale = match (r.varint()?, version) {
 			// Lite05/06 have no untimed encoding, so zero is malformed there.
-			0 if !matches!(version, Version::Lite05 | Version::Lite06) => None,
-			scale => Some(Timescale::new(scale).map_err(|_| DecodeError::InvalidValue)?),
+			(0, Version::Lite05 | Version::Lite06) => return Err(DecodeError::InvalidValue),
+			(0, _) => None,
+			(scale, Version::Lite05 | Version::Lite06) => {
+				// Validated, then dropped: their frame timestamps are not trusted media time, so the
+				// copy is scale-less and each frame takes its group's key.
+				Timescale::new(scale).map_err(|_| DecodeError::InvalidValue)?;
+				None
+			}
+			(scale, _) => Some(Timescale::new(scale).map_err(|_| DecodeError::InvalidValue)?),
 		};
 
 		let refresh = match version.has_refresh() {
@@ -361,7 +369,11 @@ mod test {
 		let got = info_roundtrip(Version::Lite05, &info_sample());
 		assert_eq!(got.priority, 7);
 		assert_eq!(got.max_age, Some(Duration::from_millis(2000)));
-		assert_eq!(got.timescale, Some(Timescale::MICRO));
+		assert_eq!(got.timescale, None, "lite-05 frame timestamps are not media time");
+		assert_eq!(
+			info_roundtrip(Version::Lite07, &info_sample()).timescale,
+			Some(Timescale::MICRO)
+		);
 	}
 
 	/// A TRACK_INFO without a max age is a track with no publisher limit, never the zero an
@@ -402,13 +414,13 @@ mod test {
 	}
 
 	#[test]
-	fn lite06_declares_an_untimed_track_as_milliseconds() {
+	fn lite06_declares_every_track_in_milliseconds_and_reads_none_back() {
 		for version in [Version::Lite05, Version::Lite06] {
 			let info = TrackInfo {
 				timescale: None,
 				..info_sample()
 			};
-			assert_eq!(info_roundtrip(version, &info).timescale, Some(Timescale::MILLI));
+			assert_eq!(info_roundtrip(version, &info).timescale, None);
 		}
 	}
 
@@ -504,7 +516,11 @@ mod test {
 		};
 		assert_eq!(info_roundtrip(Version::Lite05, &info).priority, i8::MAX);
 		assert_eq!(got.max_age, info.max_age);
-		assert_eq!(got.timescale, info.timescale);
+		assert_eq!(
+			got.timescale, None,
+			"lite-05 timestamps are dropped, whatever scale they declare"
+		);
+		assert_eq!(info_roundtrip(Version::Lite07, &info).timescale, info.timescale);
 	}
 
 	#[test]

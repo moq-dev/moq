@@ -4,8 +4,8 @@
 //! that can say so, and a timed track keeps its timestamps.
 //!
 //! No receiver fills in arrival time. Lite-05 and lite-06 cannot encode absence, so their
-//! encoder writes each frame's group key instead, which their receivers pass through as the
-//! track's time.
+//! encoder writes a timestamp anyway, which their receivers drop: the track arrives untimed
+//! with each frame carrying its group key.
 
 use crate::WithMax as _;
 use crate::support;
@@ -30,17 +30,14 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 enum Arrives {
 	/// Both keep what the publisher wrote.
 	Faithful,
-	/// The timed track keeps its timestamps, but the untimed one arrives timed in
-	/// milliseconds with its group keys.
-	Keys,
-	/// The wire carries no timescale, so even the timed track arrives untimed.
+	/// The wire carries no timescale or no timestamps, so even the timed track arrives
+	/// untimed.
 	Untimed,
 }
 
 fn expected(version: &str) -> Arrives {
 	match version {
-		"moq-lite-03" | "moq-lite-04" => Arrives::Untimed,
-		"moq-lite-05" | "moq-lite-06" => Arrives::Keys,
+		"moq-lite-03" | "moq-lite-04" | "moq-lite-05" | "moq-lite-06" => Arrives::Untimed,
 		_ => Arrives::Faithful,
 	}
 }
@@ -155,11 +152,6 @@ async fn frames_arrive_as_published() {
 				assert_eq!(untimed, KEY, "{version}: absence survives");
 				assert_eq!(untimed_info.timescale, None, "{version}: no timeline is declared");
 			}
-			Arrives::Keys => {
-				assert_eq!(timed, millis(7), "{version}: the timestamp survives");
-				assert_eq!(untimed, millis(7), "{version}: the group key arrives");
-				assert_eq!(untimed_info.timescale, Some(Timescale::MILLI), "{version}");
-			}
 			Arrives::Untimed => {
 				assert_eq!(timed, KEY, "{version}: no units, so no timestamp");
 				assert_eq!(timed_info.timescale, None, "{version}: no timeline is declared");
@@ -230,8 +222,7 @@ async fn an_explicit_start_holds_on_an_untimed_track() {
 	}
 }
 
-/// An untimed datagram track's datagram arrives untimed, except that lite-05 and lite-06
-/// carry its sequence on a millisecond track.
+/// An untimed datagram track's datagram arrives untimed, keyed as published.
 #[kio::test]
 async fn datagrams_arrive_as_published() {
 	for version in ["moq-lite-05", "moq-lite-07-wip"] {
@@ -259,21 +250,19 @@ async fn datagrams_arrive_as_published() {
 		let timescale = consumer.info().await.unwrap().timescale;
 
 		producer
-			.append(moq_net::Timestamp::unscaled(0), &b"untimed"[..])
+			.write(moq_net::datagram::Datagram::new(
+				moq_net::Timestamp::unscaled(0),
+				&b"untimed"[..],
+			))
 			.unwrap();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await
 			.expect("datagram timeout")
 			.unwrap()
 			.expect("a datagram");
-		let keyed = expected(version) == Arrives::Keys;
-		// A scale-less datagram's time is its sequence; lite-05/06 declare milliseconds.
-		let expected = match keyed {
-			true => millis(datagram.sequence),
-			false => moq_net::Timestamp::unscaled(datagram.sequence),
-		};
-		assert_eq!(datagram.timestamp, expected, "{version}");
-		assert_eq!(timescale, keyed.then_some(Timescale::MILLI), "{version}");
+		// A scale-less datagram's time is its bare key; lite-05 carries it as its sequence.
+		assert_eq!(datagram.timestamp, moq_net::Timestamp::unscaled(0), "{version}");
+		assert_eq!(timescale, None, "{version}");
 	}
 }
 
@@ -313,11 +302,6 @@ async fn a_fetched_untimed_frame_arrives_untimed() {
 
 		let mut fetched = waiting.await.unwrap();
 		let frame = fetched.read_frame().await.unwrap().unwrap();
-		let keyed = expected(version) == Arrives::Keys;
-		let expected = match keyed {
-			true => millis(3),
-			false => moq_net::Timestamp::unscaled(3),
-		};
-		assert_eq!(frame.timestamp, expected, "{version}");
+		assert_eq!(frame.timestamp, moq_net::Timestamp::unscaled(3), "{version}");
 	}
 }

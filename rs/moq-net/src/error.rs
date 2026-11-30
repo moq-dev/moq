@@ -148,8 +148,7 @@ pub enum StreamError {
 	#[error("delivery timeout")]
 	DeliveryTimeout,
 
-	/// The request asks what the publisher can't serve on this track, such as a time or
-	/// position on a track that answers live subscriptions alone.
+	/// The request asks what the publisher can't serve on this track.
 	#[error("not supported")]
 	NotSupported,
 

@@ -1249,7 +1249,7 @@ impl LiteSample {
 			.unwrap(),
 			Self::Datagram => lite::Datagram {
 				subscribe: 3,
-				sequence: 1_234,
+				sequence: Some(1_234),
 				timestamp: 1_234_567_890,
 				payload: bytes::Bytes::new(),
 			}

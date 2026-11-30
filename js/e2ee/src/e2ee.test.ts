@@ -63,13 +63,13 @@ interface Pair {
 	consumer: Track.Consumer;
 }
 
-async function pair(semantic: string): Promise<Pair> {
+async function pair(semantic: string, timed = true): Promise<Pair> {
 	const generation = credential().produce();
 	const net = netTrack(await generation.name(semantic));
 	const producer = await generation.produce(net, semantic);
 	const consuming = generation.credential.consume(generation.epoch);
 	const consumer = consuming.consume(subscribe(net), semantic);
-	const raw = new NetDatagram.Producer(net.name, { timescale: Time.Timescale.MILLI });
+	const raw = new NetDatagram.Producer(net.name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 	const dg = {
 		net: raw,
 		producer: await generation.produceDatagrams(raw, semantic),
@@ -200,36 +200,36 @@ test("grouped roundtrip", async () => {
 
 test("datagram roundtrip", async () => {
 	const p = await pair("audio");
-	expect(await p.dg.producer.append(ms(5), text("opus"))).toBe(0n);
+	await p.dg.producer.write(ms(5), text("opus"));
 	const event = await p.dg.consumer.recv();
 	expect(event?.kind).toBe("datagram");
 	if (event?.kind !== "datagram") return;
-	expect(event.datagram.sequence).toBe(0n);
 	expect(event.datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(5);
 	expect(decoder.decode(event.datagram.plaintext)).toBe("opus");
 });
 
-test("sequences allocate monotonically", async () => {
+test("datagram timestamps must rise and group keys are independent", async () => {
 	const p = await pair("video");
 	const subscriber = p.dg.net.consume();
 	expect((await p.producer.appendGroup({ timestamp: ms(0), plaintext: text("x") })).start).toBe(0n);
 	expect((await p.producer.createGroup({ timestamp: ms(5), plaintext: text("x") })).start).toBe(5n);
-	expect(await p.dg.producer.append(ms(1), text("x"))).toBe(0n);
+	await p.dg.producer.write(ms(1), text("x"));
 	expect((await p.producer.appendGroup({ timestamp: ms(6), plaintext: text("x") })).start).toBe(6n);
 	expect(await failure(p.producer.createGroup({ timestamp: ms(6), plaintext: text("x") }))).toBe("reuse");
 	expect(await failure(p.producer.createGroup({ timestamp: ms(3), plaintext: text("x") }))).toBe("reuse");
-	expect(await failure(p.dg.producer.insert(0n, ms(1), text("x")))).toBe("reuse");
+	expect(await failure(p.dg.producer.write(ms(1), text("x")))).toBe("reuse");
+	expect(await failure(p.dg.producer.write(ms(0), text("x")))).toBe("reuse");
 
 	// Only the one admitted datagram reached the net track: a later sentinel is next.
-	expect((await subscriber.recv())?.sequence).toBe(0n);
-	p.dg.net.insert({ sequence: 8n, timestamp: ms(2), payload: new Uint8Array() });
-	expect((await subscriber.recv())?.sequence).toBe(8n);
+	expect((await subscriber.recv())?.timestamp.value).toBe(1);
+	p.dg.net.write({ timestamp: ms(8), payload: new Uint8Array() });
+	expect((await subscriber.recv())?.timestamp.value).toBe(8);
 });
 
 test("oversize payloads are refused before an identity is spent", async () => {
 	const p = await pair("audio");
-	expect(await failure(p.dg.producer.append(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1)))).toBe("oversize");
-	expect(await p.dg.producer.append(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT))).toBe(0n);
+	expect(await failure(p.dg.producer.write(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT + 1)))).toBe("oversize");
+	await p.dg.producer.write(ms(1), new Uint8Array(MAX_DATAGRAM_PLAINTEXT));
 
 	const huge = new Uint8Array(MAX_GROUPED_PLAINTEXT + 1);
 	expect(await failure(p.producer.appendGroup({ timestamp: ms(1), plaintext: huge }))).toBe("oversize");
@@ -419,7 +419,7 @@ test("grouped authentication failure ends the track", async () => {
 	const forged = await recvGroup(p.consumer);
 	expect(await failure(forged.readFrame())).toBe("authentication");
 	expect(await failure(p.consumer.recvGroup())).toBe("authentication");
-	await p.dg.producer.append(ms(3), text("independent"));
+	await p.dg.producer.write(ms(3), text("independent"));
 	expect(datagramText(await p.dg.consumer.recv())).toBe("independent");
 });
 
@@ -446,7 +446,7 @@ test("grouped failure wakes pending reads and releases demand", async () => {
 	expect(await failure(forged.readFrame())).toBe("authentication");
 	expect(await failure(frame)).toBe("authentication");
 	expect(await failure(nextGroup)).toBe("authentication");
-	await p.dg.producer.append(ms(3), text("independent"));
+	await p.dg.producer.write(ms(3), text("independent"));
 	expect(datagramText(await datagram)).toBe("independent");
 
 	expect(demand.wanted.peek()).toBe(false);
@@ -458,7 +458,7 @@ test("grouped failure wakes pending reads and releases demand", async () => {
 test("a grouped failure leaves the independent datagram track readable", async () => {
 	const p = await pair("audio");
 	p.net.createGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
-	p.dg.net.insert({ sequence: 0n, timestamp: ms(2), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
+	p.dg.net.write({ timestamp: ms(0), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
 	const forged = await recvGroup(p.consumer);
 
 	const hold = holdFirstOpen();
@@ -523,17 +523,17 @@ test("a bad datagram stays an event and keeps demand", async () => {
 	const p = await pair("audio");
 	const demand = p.net.demand();
 	const open = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("ok") });
-	p.dg.net.insert({ sequence: 1n, timestamp: ms(2), payload: await sealed(p, DATAGRAM, 1n, 0, "nope", true) });
+	p.dg.net.write({ timestamp: ms(1), payload: await sealed(p, DATAGRAM, 1n, 0, "nope", true) });
 
 	const good = await recvGroup(p.consumer);
 	expect(await readText(good)).toBe("ok");
 	// The parked grouped read survives the bad datagram: it later resolves with a newer frame.
 	const frame = good.readFrame();
 
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", sequence: 1n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", timestamp: 1n });
 	expect(demand.wanted.peek()).toBe(true);
 
-	await p.dg.producer.insert(2n, ms(3), text("next"));
+	await p.dg.producer.write(ms(2), text("next"));
 	expect(datagramText(await p.dg.consumer.recv())).toBe("next");
 	expect(demand.wanted.peek()).toBe(true);
 
@@ -543,30 +543,32 @@ test("a bad datagram stays an event and keeps demand", async () => {
 
 test("a forged datagram does not burn the identity", async () => {
 	const p = await pair("audio");
-	await p.dg.producer.append(ms(1), text("one"));
-	p.dg.net.insert({ sequence: 1n, timestamp: ms(2), payload: await sealed(p, DATAGRAM, 1n, 0, "two", true) });
-	await p.dg.producer.insert(1n, ms(2), text("two"));
+	await p.dg.producer.write(ms(0), text("one"));
+	p.dg.net.write({ timestamp: ms(1), payload: await sealed(p, DATAGRAM, 1n, 0, "two", true) });
+	await p.dg.producer.write(ms(1), text("two"));
 
 	expect(datagramText(await p.dg.consumer.recv())).toBe("one");
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", sequence: 1n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "authentication", timestamp: 1n });
 	const event = await p.dg.consumer.recv();
 	expect(datagramText(event)).toBe("two");
 });
 
 test("a datagram no publisher could seal is dropped with its code", async () => {
-	const p = await pair("audio");
+	const p = await pair("audio", false);
+	const key = (value: bigint) => Time.Timestamp.unscaled(value);
 	const sealedAt = await sealed(p, DATAGRAM, 0n, 0, "x");
-	p.dg.net.insert({ sequence: 1n, timestamp: ms(1), payload: new Uint8Array(MAX_DATAGRAM_PAYLOAD + 1) });
-	p.dg.net.insert({ sequence: 2n, timestamp: ms(2), payload: sealedAt.subarray(0, 3) });
-	p.dg.net.insert({ sequence: 2n ** 53n, timestamp: ms(3), payload: sealedAt });
-	p.dg.net.insert({ sequence: 2n ** 53n + 2n, timestamp: ms(3), payload: sealedAt.subarray(0, 3) });
-	await p.dg.producer.insert(2n ** 53n - 1n, ms(4), text("last"));
+	p.dg.net.write({ timestamp: key(1n), payload: new Uint8Array(MAX_DATAGRAM_PAYLOAD + 1) });
+	p.dg.net.write({ timestamp: key(2n), payload: sealedAt.subarray(0, 3) });
+	p.dg.net.write({ timestamp: key(2n ** 53n), payload: sealedAt });
+	p.dg.net.write({ timestamp: key(2n ** 53n + 2n), payload: sealedAt.subarray(0, 3) });
+	await p.dg.producer.write(key(2n ** 53n - 1n), text("last"));
+	expect(await failure(p.dg.producer.write(key(2n ** 53n), text("x")))).toBe("identity");
 
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", sequence: 1n });
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", sequence: 2n });
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", sequence: 2n ** 53n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 1n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 2n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n });
 	// Identity is checked before size, as in every core.
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", sequence: 2n ** 53n + 2n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n + 2n });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("last");
 });
 
@@ -579,13 +581,13 @@ test("resubscribing shares a key's budget", async () => {
 		return admitOpen.apply(this, args);
 	};
 	try {
-		await p.dg.producer.append(ms(1), text("one"));
+		await p.dg.producer.write(ms(1), text("one"));
 		expect(datagramText(await p.dg.consumer.recv())).toBe("one");
 		p.consumer.close();
 		opened[0].invocations = MAX_INVOCATIONS;
 
 		const again = p.consuming.consumeDatagrams(p.dg.net.consume(), p.semantic);
-		await p.dg.producer.append(ms(2), text("two"));
+		await p.dg.producer.write(ms(2), text("two"));
 		expect(await failure(again.recv())).toBe("exhausted");
 	} finally {
 		TrackKey.prototype.admitOpen = admitOpen;
@@ -595,21 +597,20 @@ test("resubscribing shares a key's budget", async () => {
 test("duplicate datagrams are suppressed inside a bounded window", async () => {
 	const p = await pair("audio");
 	const replay = await sealed(p, DATAGRAM, 0n, 0, "once");
-	p.dg.net.insert({ sequence: 0n, timestamp: ms(1), payload: replay });
-	p.dg.net.insert({ sequence: 0n, timestamp: ms(1), payload: replay });
+	p.dg.net.write({ timestamp: ms(0), payload: replay });
+	p.dg.net.write({ timestamp: ms(0), payload: replay });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("once");
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "duplicate", sequence: 0n });
+	expect(await p.dg.consumer.recv()).toEqual({ kind: "duplicate", timestamp: 0n });
 
 	// Once the window slides past it, the same ciphertext opens again.
 	for (let sequence = 1n; sequence <= BigInt(DATAGRAM_WINDOW); sequence++) {
-		p.dg.net.insert({
-			sequence,
+		p.dg.net.write({
 			timestamp: ms(Number(sequence)),
 			payload: await sealed(p, DATAGRAM, sequence, 0, "x"),
 		});
 		expect((await p.dg.consumer.recv())?.kind).toBe("datagram");
 	}
-	p.dg.net.insert({ sequence: 0n, timestamp: ms(1), payload: replay });
+	p.dg.net.write({ timestamp: ms(0), payload: replay });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("once");
 });
 
@@ -715,17 +716,17 @@ test("abort after declaring an end stops an in-flight seal and its queued writes
 test("the pump keeps frame ordinals in submit order", async () => {
 	const p = await pair("video");
 	const writes: Promise<void>[] = [];
-	const datagrams: Promise<bigint>[] = [];
+	const datagrams: Promise<void>[] = [];
 	const groups = await Promise.all(
 		[0, 1].map((i) => p.producer.appendGroup({ timestamp: ms(i), plaintext: text(`frame-${i}`) })),
 	);
 	for (let i = 2; i < 200; i++) {
 		writes.push(groups[i % 2].writeFrame(ms(i), text(`frame-${i}`)));
-		if (i % 50 === 2) datagrams.push(p.dg.producer.append(ms(i), text(`datagram-${i}`)));
+		if (i % 50 === 2) datagrams.push(p.dg.producer.write(ms(i), text(`datagram-${i}`)));
 	}
 	for (const group of groups) group.finish();
 	await Promise.all(writes);
-	expect(await Promise.all(datagrams)).toEqual([0n, 1n, 2n, 3n]);
+	await Promise.all(datagrams);
 
 	for (let g = 0; g < 2; g++) {
 		const received = await recvGroup(p.consumer);
@@ -799,7 +800,7 @@ test("an abort stops queued datagrams before they seal", async () => {
 	};
 	try {
 		const abort = new Error("abort");
-		const write = p.dg.producer.insert(0n, ms(1), text("x"));
+		const write = p.dg.producer.write(ms(1), text("x"));
 		p.dg.producer.abort(abort);
 		await expect(write).rejects.toBe(abort);
 		expect(seals).toBe(0);
@@ -814,7 +815,7 @@ test("a finished group and a released declared track keep their promised drain",
 	const frame = group.writeFrame(ms(1), text("frame"));
 	group.finish();
 	group.abort(new Error("late"));
-	const datagram = p.dg.producer.insert(1n, ms(2), text("datagram"));
+	const datagram = p.dg.producer.write(ms(2), text("datagram"));
 	p.producer.finish();
 	p.producer.close();
 	p.producer.abort(new Error("late"));
@@ -891,7 +892,7 @@ test("a grouped failure skips opens queued behind it", async () => {
 	const p = await pair("video");
 	p.net.createGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
 	p.net.createGroup({ timestamp: ms(1), payload: await sealed(p, GROUP, 1n, 0, "ok") });
-	p.dg.net.insert({ sequence: 0n, timestamp: ms(3), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
+	p.dg.net.write({ timestamp: ms(0), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
 	const forged = await recvGroup(p.consumer);
 	const held = await recvGroup(p.consumer);
 

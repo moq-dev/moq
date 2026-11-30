@@ -451,7 +451,7 @@ int subscribe(
         auto group = until(track->next_group(), read_deadline, "health group");
         if (!group) fail("missing health group");
         auto frame = until(group->read_frame(), read_deadline, "health frame");
-        // Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+        // Its timestamp is not checked: lite-05/06 carry no media time.
         if (!frame || std::string(frame->payload.begin(), frame->payload.end()) != "session-alive") {
             fail("health payload");
         }

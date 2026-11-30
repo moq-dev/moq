@@ -76,6 +76,14 @@ impl Kind {
 /// newest group of a burst.
 const FEED_MAX_DELAY: Duration = Duration::from_secs(30);
 
+fn feed_range() -> moq_net::track::Range {
+	moq_net::track::Start::Live {
+		min: Some(FEED_MAX_DELAY),
+		max: Some(FEED_MAX_DELAY),
+	}
+	.into()
+}
+
 /// A built init segment, with the content hash that versions its URL (`init.{hash}.mp4`).
 ///
 /// Hashing the bytes rather than a list of catalog fields covers every input that shapes the
@@ -247,6 +255,23 @@ impl Media {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		handle.capture(&broadcast, &self.track);
 		Poll::Ready(handle.track.as_ref().map(|query| (broadcast, query.track())))
+	}
+
+	/// Resolve the pinned track's addressing before constructing a media read.
+	fn poll_group_track(&self, binding: &moq_mux::Binding, waiter: &kio::Waiter) -> Poll<Result<Option<GroupTrack>>> {
+		let Some((broadcast, track)) = ready!(self.poll_track_or_refusal(binding, waiter))? else {
+			return Poll::Ready(Ok(None));
+		};
+		let timed = match ready!(track.info().into_inner().poll_ok(waiter)) {
+			Ok(info) => info.timescale.is_some(),
+			Err(err) if is_unservable(&err, &broadcast) => return Poll::Ready(Ok(None)),
+			Err(err) => return Poll::Ready(Err(err.into())),
+		};
+		Poll::Ready(Ok(Some(GroupTrack {
+			broadcast,
+			track,
+			timed,
+		})))
 	}
 }
 
@@ -1439,12 +1464,7 @@ impl Rendition {
 		waiter: &kio::Waiter,
 	) -> Poll<Option<moq_net::track::Subscribing>> {
 		let track = std::task::ready!(self.media.poll_track(binding, waiter));
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(FEED_MAX_DELAY),
-				max: Some(FEED_MAX_DELAY),
-			},
-		)]);
+		let subscription = moq_net::track::Subscription::default().with_ranges([feed_range()]);
 		Poll::Ready(track.map(|(_, track)| track.subscribe(subscription).into_inner()))
 	}
 
@@ -1627,8 +1647,7 @@ enum Fetching {
 	Groups {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
-		broadcast: moq_net::broadcast::Consumer,
-		track: moq_net::track::Consumer,
+		source: GroupTrack,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
@@ -1755,27 +1774,18 @@ impl Fetch {
 					self.state = Fetching::Track { binding, epoch };
 				}
 				Fetching::Track { binding, epoch } => {
-					let Some((broadcast, track)) = ready!(rendition.media.poll_track_or_refusal(binding, waiter))?
-					else {
+					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter))? else {
 						return Poll::Ready(Ok(false));
 					};
 					// One request for the whole row, rather than a round trip per group.
 					let (Some(first), Some(last)) = (row.groups.first(), row.groups.last()) else {
 						return Poll::Ready(Ok(false));
 					};
-					let range = moq_net::track::Range {
-						start: moq_net::track::Start::Time(first),
-						end: Some(last),
-						order: moq_net::track::Order::Ascending,
-						..Default::default()
-					};
-					let subscription = moq_net::track::Subscription::default().with_ranges([range]);
-					let span = Span::Subscribing(track.subscribe(subscription).into_inner());
+					let span = source.span(first, last);
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
-						broadcast,
-						track,
+						source,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
 						span,
@@ -1785,8 +1795,7 @@ impl Fetch {
 					};
 				}
 				Fetching::Groups {
-					broadcast,
-					track,
+					source,
 					muxer,
 					frames,
 					span,
@@ -1795,6 +1804,7 @@ impl Fetch {
 					declared,
 					..
 				} => {
+					let broadcast = &source.broadcast;
 					let read = match group {
 						Some(read) => read,
 						None => {
@@ -1804,7 +1814,7 @@ impl Fetch {
 							match ready!(span.poll_group(waiter, sequence, broadcast))? {
 								Ok(next) => {
 									groups.next();
-									group.insert(GroupRead::read(track, next))
+									group.insert(GroupRead::read(source, next))
 								}
 								Err(miss) => {
 									tracing::warn!(
@@ -2501,13 +2511,7 @@ impl WatchMedia {
 					let Some((_, track)) = ready!(media.poll_track_or_refusal(binding, waiter))? else {
 						return Poll::Ready(Ok(()));
 					};
-					let subscription =
-						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-							moq_net::track::Start::Live {
-								min: Some(FEED_MAX_DELAY),
-								max: Some(FEED_MAX_DELAY),
-							},
-						)]);
+					let subscription = moq_net::track::Subscription::default().with_ranges([feed_range()]);
 					// The index is the export's own bookkeeping, not delivery to a client, so a
 					// metered source counts only the segments and inits clients fetch.
 					let track = track.unmetered();
@@ -2873,6 +2877,73 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 	}
 }
 
+/// A bound track, with the addressing its group keys support.
+#[derive(Clone)]
+struct GroupTrack {
+	broadcast: moq_net::broadcast::Consumer,
+	track: moq_net::track::Consumer,
+	timed: bool,
+}
+
+impl GroupTrack {
+	fn span(&self, first: u64, last: u64) -> Span {
+		let (range, keys) = if self.timed {
+			let range = moq_net::track::Range {
+				start: moq_net::track::Start::Time(first),
+				end: Some(last),
+				order: moq_net::track::Order::Ascending,
+				..Default::default()
+			};
+			(range, None)
+		} else {
+			// A legacy upstream may replay extra retained groups through the shared feed.
+			// The local reader takes only the requested sequence span.
+			// A live budget here would expire a group while the indexer waits out a gap after it.
+			(moq_net::track::Range::ALL, Some(first..=last))
+		};
+		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
+		Span::Subscribing {
+			pending: self.track.subscribe(subscription).into_inner(),
+			keys,
+		}
+	}
+
+	/// Look up the one group starting at `sequence`: by key on a timed track, else through a span
+	/// of just that group.
+	fn lookup(&self, sequence: u64) -> GroupLookup {
+		match self.timed {
+			true => GroupLookup::Fetch(self.track.fetch_group(sequence, None).into_inner()),
+			false => GroupLookup::Subscribe(Box::new(self.span(sequence, sequence))),
+		}
+	}
+}
+
+/// A lookup of one group, by [`GroupTrack::lookup`].
+enum GroupLookup {
+	Fetch(moq_net::track::Fetching),
+	Subscribe(Box<Span>),
+}
+
+impl GroupLookup {
+	/// The group starting at `sequence`, or the error saying it is unservable, as
+	/// [`Span::poll_group`] does.
+	fn poll_group(
+		&mut self,
+		waiter: &kio::Waiter,
+		sequence: u64,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Poll<Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>>> {
+		match self {
+			Self::Fetch(fetching) => Poll::Ready(match ready!(kio::Task::poll(fetching, waiter)) {
+				Ok(group) => Ok(Ok(group)),
+				Err(err) if is_unservable(&err, broadcast) => Ok(Err(err)),
+				Err(err) => Err(err.into()),
+			}),
+			Self::Subscribe(span) => span.poll_group(waiter, sequence, broadcast),
+		}
+	}
+}
+
 /// An inline-codec init still to be read from media: owned, so a background build waits on it
 /// without holding its rendition.
 struct InitRead {
@@ -2880,7 +2951,7 @@ struct InitRead {
 	/// Groups to try in order (see [`segments::Producer::init_groups`]): a complete group first,
 	/// since reading an open one waits for the publisher to finish it.
 	groups: std::vec::IntoIter<u64>,
-	track: Option<(moq_net::broadcast::Consumer, moq_net::track::Consumer)>,
+	track: Option<GroupTrack>,
 	/// The group being read.
 	group: Option<GroupRead>,
 }
@@ -2897,9 +2968,9 @@ impl InitRead {
 
 	/// Read the groups until one yields the init.
 	fn poll(&mut self, waiter: &kio::Waiter, media: &Media, binding: &moq_mux::Binding) -> Poll<Result<Option<Bytes>>> {
-		let (broadcast, track) = match &self.track {
+		let track = match &self.track {
 			Some(track) => track,
-			None => match ready!(media.poll_track_or_refusal(binding, waiter))? {
+			None => match ready!(media.poll_group_track(binding, waiter))? {
 				Some(track) => self.track.insert(track),
 				None => return Poll::Ready(Ok(None)),
 			},
@@ -2908,13 +2979,13 @@ impl InitRead {
 			let read = match &mut self.group {
 				Some(read) => read,
 				None => match self.groups.next() {
-					Some(sequence) => self.group.insert(GroupRead::new(track, sequence)),
+					Some(sequence) => self.group.insert(GroupRead::lookup(track, sequence)),
 					None => return Poll::Ready(Ok(None)),
 				},
 			};
-			let read = ready!(read.poll(waiter, &mut self.muxer, broadcast))?;
+			let read = ready!(read.poll(waiter, &mut self.muxer, &track.broadcast))?;
 			self.group = None;
-			// A group gone from the cache, before or mid-read, leaves the next candidate to try.
+			// A group gone, before or mid-read, leaves the next candidate to try.
 			if read.is_err() {
 				continue;
 			}
@@ -2931,7 +3002,10 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing(moq_net::track::Subscribing),
+	Subscribing {
+		pending: moq_net::track::Subscribing,
+		keys: Option<std::ops::RangeInclusive<u64>>,
+	},
 	Reading(moq_net::track::Ordered),
 }
 
@@ -2948,9 +3022,15 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
-		if let Self::Subscribing(subscribing) = self {
-			match ready!(subscribing.poll_ok(waiter)) {
-				Ok(subscriber) => *self = Self::Reading(subscriber.ordered()),
+		if let Self::Subscribing { pending, keys } = self {
+			match ready!(pending.poll_ok(waiter)) {
+				Ok(subscriber) => {
+					let subscriber = match keys.take() {
+						Some(keys) => subscriber.with_range(keys),
+						None => subscriber,
+					};
+					*self = Self::Reading(subscriber.ordered());
+				}
 				Err(err) => return Poll::Ready(unservable(err)),
 			}
 		}
@@ -2976,44 +3056,55 @@ impl Span {
 	}
 }
 
-/// Fetches one group, then reads its frames through a muxer.
+/// Reads one group's frames through a muxer.
 struct GroupRead {
 	sequence: u64,
-	/// Fetches the group again once a transient failure cuts its read short; taken by that one
+	/// Looks the group up again once a transient failure cuts its read short; taken by that one
 	/// retry.
-	retry: Option<moq_net::track::Consumer>,
+	retry: Option<GroupTrack>,
 	/// What a sizing read counted of the copy being read, added to the row's once it is whole.
 	counted: Size,
 	state: GroupReading,
 }
 
 enum GroupReading {
-	Fetching(moq_net::track::Fetching),
-	Reading(moq_net::group::Consumer, Vec<moq_mux::container::Frame>),
+	Looking(GroupLookup),
+	Reading {
+		/// The lookup that found the group, keeping its subscription active while the group may
+		/// still be open.
+		_lookup: Option<GroupLookup>,
+		group: moq_net::group::Consumer,
+		frames: Vec<moq_mux::container::Frame>,
+	},
 }
 
 impl GroupRead {
-	fn new(track: &moq_net::track::Consumer, sequence: u64) -> Self {
+	/// Look up the group starting at `sequence` in `track`, then read it.
+	fn lookup(track: &GroupTrack, sequence: u64) -> Self {
 		Self {
 			sequence,
 			retry: Some(track.clone()),
 			counted: Size::default(),
-			state: GroupReading::Fetching(track.fetch_group(sequence, None).into_inner()),
+			state: GroupReading::Looking(track.lookup(sequence)),
 		}
 	}
 
 	/// Read `group`, already delivered from `track`.
-	fn read(track: &moq_net::track::Consumer, group: moq_net::group::Consumer) -> Self {
+	fn read(track: &GroupTrack, group: moq_net::group::Consumer) -> Self {
 		Self {
 			sequence: group.start,
 			retry: Some(track.clone()),
 			counted: Size::default(),
-			state: GroupReading::Reading(group, Vec::new()),
+			state: GroupReading::Reading {
+				_lookup: None,
+				group,
+				frames: Vec::new(),
+			},
 		}
 	}
 
-	/// Fetch the group afresh, once, after `err` cut its read short and asking again may
-	/// succeed. A peer's CANCELLED reset ends only that delivery, so the fetch answers whether
+	/// Look the group up afresh, once, after `err` cut its read short and asking again may
+	/// succeed. A peer's CANCELLED reset ends only that delivery, so the lookup answers whether
 	/// the group is still servable: a whole copy, or a miss such as NotFound.
 	fn refetch(&mut self, err: &moq_net::Error) -> bool {
 		if err.retry() == moq_net::Retry::Never {
@@ -3023,17 +3114,44 @@ impl GroupRead {
 			return false;
 		};
 		self.counted = Size::default();
-		self.state = GroupReading::Fetching(track.fetch_group(self.sequence, None).into_inner());
+		self.state = GroupReading::Looking(track.lookup(self.sequence));
 		true
 	}
 
 	/// Where the group ends, once read to its end, when its GROUP_END says.
 	fn declared(&self) -> Option<moq_net::Timestamp> {
-		let GroupReading::Reading(group, _) = &self.state else {
+		let GroupReading::Reading { group, .. } = &self.state else {
 			return None;
 		};
 		let end = moq_net::Timestamp::new(group.end()?, group.timescale()?).ok()?;
 		moq_net::Timestamp::from_micros(end.as_micros().ok()? as u64).ok()
+	}
+
+	/// Finish any lookup, so the group is in hand, or return the error saying it is unservable.
+	fn poll_open(
+		&mut self,
+		waiter: &kio::Waiter,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
+		let GroupReading::Looking(lookup) = &mut self.state else {
+			return Poll::Ready(Ok(Ok(())));
+		};
+		let group = match ready!(lookup.poll_group(waiter, self.sequence, broadcast))? {
+			Ok(group) => group,
+			Err(miss) => return Poll::Ready(Ok(Err(miss))),
+		};
+		let reading = GroupReading::Reading {
+			_lookup: None,
+			group,
+			frames: Vec::new(),
+		};
+		let GroupReading::Looking(lookup) = std::mem::replace(&mut self.state, reading) else {
+			unreachable!("looking above");
+		};
+		if let GroupReading::Reading { _lookup, .. } = &mut self.state {
+			*_lookup = Some(lookup);
+		}
+		Poll::Ready(Ok(Ok(())))
 	}
 
 	/// Count the group's frames and their bytes into `size` once it is read whole, keeping none;
@@ -3045,15 +3163,11 @@ impl GroupRead {
 		size: &mut Size,
 	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
 		loop {
-			if let GroupReading::Fetching(fetching) = &mut self.state {
-				match ready!(kio::Task::poll(fetching, waiter)) {
-					Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-					Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-					Err(err) => return Poll::Ready(Err(err.into())),
-				}
+			if let Err(miss) = ready!(self.poll_open(waiter, broadcast))? {
+				return Poll::Ready(Ok(Err(miss)));
 			}
-			let GroupReading::Reading(group, _) = &mut self.state else {
-				unreachable!("fetched above");
+			let GroupReading::Reading { group, .. } = &mut self.state else {
+				unreachable!("opened above");
 			};
 			let err = match ready!(group.poll_read_frame(waiter)) {
 				Ok(Some(frame)) => {
@@ -3082,7 +3196,7 @@ impl GroupRead {
 	///
 	/// A mid-read cache eviction (the group aged out of the relay while we were reading it) is
 	/// such a miss too. Without this the eviction would surface as a 500; it's really the same
-	/// "group gone" 404 as a fetch-time miss. A transient failure mid-read fetches the group once
+	/// "group gone" 404 as a fetch-time miss. A transient failure mid-read looks the group up once
 	/// more (see [`refetch`](Self::refetch)) rather than failing the read or skipping the group.
 	fn poll(
 		&mut self,
@@ -3091,15 +3205,11 @@ impl GroupRead {
 		broadcast: &moq_net::broadcast::Consumer,
 	) -> Poll<Result<std::result::Result<Vec<moq_mux::container::Frame>, moq_net::Error>>> {
 		loop {
-			if let GroupReading::Fetching(fetching) = &mut self.state {
-				match ready!(kio::Task::poll(fetching, waiter)) {
-					Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-					Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-					Err(err) => return Poll::Ready(Err(err.into())),
-				}
+			if let Err(miss) = ready!(self.poll_open(waiter, broadcast))? {
+				return Poll::Ready(Ok(Err(miss)));
 			}
-			let GroupReading::Reading(group, frames) = &mut self.state else {
-				unreachable!("fetched above");
+			let GroupReading::Reading { group, frames, .. } = &mut self.state else {
+				unreachable!("opened above");
 			};
 			let err = match ready!(muxer.poll_read(waiter, group, frames)) {
 				Ok(frames) => return Poll::Ready(Ok(Ok(frames))),

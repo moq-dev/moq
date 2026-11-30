@@ -2123,7 +2123,8 @@ pub(crate) mod tests {
 			// Joining once every group is out, with a budget half the jump, reads every group
 			// after it past the marker, and none of the groups the jump left more than
 			// the budget behind. An IETF subscription starts at the newest group, and a
-			// moq-lite-05/06 copy is live-only, so only moq-lite-07 has the groups behind it to read.
+			// moq-lite-05/06 copy carries no media time to judge the budget by, so only moq-lite-07
+			// has the groups behind it to read.
 			if version == "moq-lite-07-wip" {
 				let late = read(
 					start(

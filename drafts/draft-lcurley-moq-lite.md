@@ -105,7 +105,7 @@ Every Group holds a frame 0, so no Group is empty.
 No two Groups of a Track share a start; moq-lite carries no Group sequence numbers.
 
 A Group's span is `[start, End)` ({{group-end}}).
-Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group (frames within a Group may reorder; a higher Group's leading frames may fall inside a lower Group's span and resolve to the lower Group).
+Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group.
 A gap between one Group's `End` and the next Group's start is declared skipped with `SUBSCRIBE_DROP(SKIP)`.
 Group start `2^64 - 1` is reserved; receiving a Group Stream naming it is a malformed Track.
 
@@ -117,7 +117,7 @@ A Group ends in one of three states:
 ## Frame {#frame}
 Frames within a Group are indexed sequentially from `0` in write order, implied by position from `GROUP`'s `Frame Start`.
 Each frame carries a transport timestamp `< 2^61` in the Track's `Timescale` (larger values are a malformed Track), used by moq-lite for [expiration](#expiration).
-A Group's timestamps never decrease in write order; a publisher holding one that does, such as a relay's copy received over an earlier version, sends each such frame at the highest timestamp before it, the same whichever frame a Group Stream starts at.
+A Group's timestamps never decrease in write order.
 Whether a timestamp is a presentation or a decode time is up to the payload format: one with B-frames stamps decode time and carries the composition offset in its payload, as hang's `cts` container does.
 When `Timescale = 0` (scale-less), frames carry no timestamp delta and inherit their Group's start.
 
@@ -313,14 +313,14 @@ Total datagram body including `Type` MUST NOT exceed 1,200 bytes (larger datagra
 Track Datagram {
   Type (i) = 0x0,
   Subscribe ID (i),
-  Sequence (i),
   Timestamp (i),
   Payload (..),
 }
 ~~~
 
 Subscribers MUST silently drop datagrams with unknown `Subscribe ID` or arriving before `DATAGRAMS_INFO`.
-`Sequence` is per-datagram-track (may repeat on restart); `Timestamp` is in the Track's `Timescale` (or bare integer when `Timescale = 0`).
+`Timestamp` is the datagram's only key, as `Group Start` is a Group's: it is in the Track's `Timescale` (or a bare integer when `Timescale = 0`).
+The same `Timestamp` always carries the same `Payload`, and new content takes a fresh `Timestamp`; a publisher that repeats one with different content affects only its own Track.
 
 
 # Discovery and Routing {#announce}
@@ -866,6 +866,7 @@ SUBSCRIBE_START Message {
 
 Unassigned or already-resolved `Range ID`, invalid `Largest Type`/`Largest Ended`, or `Largest Type = Unknown` on a live-following Range (`Start = Live` or `End = None`) -> `PROTOCOL_VIOLATION`.
 Retired `Range ID`s are ignored.
+A Range Start accounts for the prefix of that Range alone. Another Range can still deliver Groups in that prefix.
 Relays learn `Largest` only from upstream (never from cache); on a known-empty Track, `Start = None` answers `Empty` with `Range Start = 1` immediately, while other Starts wait for a Group.
 `Largest Ended = 1` indicates the largest Group finished or closed (not aborted).
 
@@ -1104,11 +1105,13 @@ This document has no IANA actions.
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
 - Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), added `Max Age` to `SUBSCRIBE_DROP(OLD)`, per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
-- Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`).
+- Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.
 - `FRAME` leads with `Payload Length` (`len + 1`, with `0` marking `GROUP_END`), an unsigned `Timestamp Delta` (omitted on frame 0, which sits at the Group Start, and when scale-less) from the prior `FRAME`, or from the Group Start on a later `Frame Start`'s first `FRAME`, replacing earlier versions' zigzag delta on every `FRAME`, and optional `Inflated Size`.
 - A Group starts at its frame 0's timestamp and always holds one: a stream from `Frame Start` 0 with no `FRAME` before `GROUP_END` is malformed.
 - A frame's timestamp is transport time, presentation or decode order as its payload format chooses, rather than always a presentation time, and never decreases within a Group.
+- Removed the relay rule for raising decreasing frame timestamps from older versions.
 - Expiration adds arrival age (sole metric for scale-less tracks) and resets expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
 - Added stream error code `SKIP` (`0x3A`) on `SUBSCRIBE_DROP` for starts the publisher declared it will never produce: final, ends no reader, and cached by relays. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.

@@ -400,8 +400,8 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		origin.close();
 	});
 
-	// An unchecked track's timestamps go out as received, so TRACK_INFO declares its own scale.
-	test("an unchecked track is served with its timescale", async () => {
+	// A timed track's TRACK_INFO is valid, and its scale is dropped on receipt.
+	test("a timed track is served with its timescale, which lite-05/06 drop on receipt", async () => {
 		const pair = createMockTransportPair(ALPN_05);
 		const origin = new OriginProducer();
 		const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
@@ -411,7 +411,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			for (;;) {
 				const request = await wireOf(broadcast).requested();
 				if (!request) return;
-				request.accept({ timescale: Timescale.MICRO, unchecked: true });
+				request.accept({ timescale: Timescale.MICRO });
 			}
 		})();
 
@@ -421,7 +421,8 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		void publisher.runTrackInfo(new TrackMessage(Path.from("room"), "video"), server);
 
 		const info = await TrackInfo.decode(client.reader, version);
-		expect(info.timescale).toBe(Timescale.MICRO);
+		// Lite-05/06 drop the scale on receipt.
+		expect(info.timescale).toBe(version === Version.DRAFT_07 ? Timescale.MICRO : undefined);
 
 		client.writer.close();
 		publisher.close();

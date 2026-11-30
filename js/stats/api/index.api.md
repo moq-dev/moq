@@ -8,10 +8,18 @@ import { Path } from "@moq/net";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
+import { ZodMiniOptional } from "zod/mini";
 import { ZodMiniPrefault } from "zod/mini";
 import { ZodMiniRecord } from "zod/mini";
 import { ZodMiniString } from "zod/mini";
 import { infer } from "zod/mini";
+
+export type Announced = infer<typeof AnnouncedSchema>;
+
+export const AnnouncedSchema: ZodMiniPrefault<ZodMiniObject<{
+	publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+	subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+}, $strip>>;
 
 export type Bucket = infer<typeof BucketSchema>;
 
@@ -78,6 +86,10 @@ export const BucketFrameSchema: ZodMiniObject<{
 			wire_tx: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>>>;
 		paths: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+			announced: ZodMiniPrefault<ZodMiniObject<{
+				publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+				subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+			}, $strip>>;
 			publisher: ZodMiniPrefault<ZodMiniObject<{
 				announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 				announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -283,6 +295,10 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 		wire_tx: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>>>;
 	paths: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -475,6 +491,10 @@ export type PrefixFrame = infer<typeof PrefixFrameSchema>;
 
 export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
 	children: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -537,6 +557,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -602,6 +626,10 @@ export const PrefixFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 
 export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 	children: ZodMiniDefault<ZodMiniRecord<ZodMiniString<string>, ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -664,6 +692,10 @@ export const PrefixSchema: ZodMiniPrefault<ZodMiniObject<{
 		subscriptions_started: ZodMiniDefault<ZodMiniNumber<number>>;
 	}, $strip>>;
 	self: ZodMiniPrefault<ZodMiniObject<{
+		announced: ZodMiniPrefault<ZodMiniObject<{
+			publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+			subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+		}, $strip>>;
 		publisher: ZodMiniPrefault<ZodMiniObject<{
 			announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;
@@ -1140,6 +1172,10 @@ export const TrafficSchema: ZodMiniPrefault<ZodMiniObject<{
 export type Usage = infer<typeof UsageSchema>;
 
 export const UsageSchema: ZodMiniPrefault<ZodMiniObject<{
+	announced: ZodMiniPrefault<ZodMiniObject<{
+		publisher: ZodMiniOptional<ZodMiniNumber<number>>;
+		subscriber: ZodMiniOptional<ZodMiniNumber<number>>;
+	}, $strip>>;
 	publisher: ZodMiniPrefault<ZodMiniObject<{
 		announced_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		announces_ended: ZodMiniDefault<ZodMiniNumber<number>>;

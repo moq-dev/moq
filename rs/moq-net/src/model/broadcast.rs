@@ -142,6 +142,10 @@ struct BroadcastState {
 	datagram_source: Option<Option<Consumer>>,
 	// A session's source, relaying a peer's broadcast; see [`Consumer::has_local_datagrams`].
 	relayed: bool,
+	// Whether that peer names which kind a track is (moq-lite 07), rather than serving a name's
+	// stream and datagram tracks as one (moq-lite 05/06, moq-transport); see
+	// [`Consumer::distinguishes_kinds`].
+	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
 	// [`Consumer::track_meta`].
 	meta: bool,
@@ -784,8 +788,11 @@ pub(crate) struct SourceGuard(Producer);
 
 impl SourceGuard {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn new(producer: Producer) -> Self {
-		producer.state.lock().relayed = true;
+	pub fn new(producer: Producer, kinds: bool) -> Self {
+		let mut state = producer.state.lock();
+		state.relayed = true;
+		state.kinds = kinds;
+		drop(state);
 		Self(producer)
 	}
 }
@@ -1268,6 +1275,24 @@ impl Consumer {
 			}
 			Some(None) => false,
 			None => !state.relayed,
+		}
+	}
+
+	/// Whether the source of this broadcast keeps a name's stream track and datagram track
+	/// apart: a local one, or a moq-lite 07 peer's. The others carry a name's two kinds on one
+	/// subscription, so a datagram beside a stream track of that name may be the same
+	/// subscription's.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn distinguishes_kinds(&self) -> bool {
+		let state = self.state.lock();
+		match &state.datagram_source {
+			Some(Some(source)) => {
+				let source = source.clone();
+				drop(state);
+				source.distinguishes_kinds()
+			}
+			Some(None) => false,
+			None => !state.relayed || state.kinds,
 		}
 	}
 
@@ -3156,7 +3181,7 @@ mod test {
 
 	fn received(consumer: &mut datagram::Consumer) -> u64 {
 		match recv_datagram(consumer) {
-			Poll::Ready(Ok(Some(datagram))) => datagram.sequence,
+			Poll::Ready(Ok(Some(datagram))) => datagram.timestamp.value(),
 			other => panic!("expected a datagram, got {other:?}"),
 		}
 	}
@@ -3171,7 +3196,9 @@ mod test {
 		assert!(producer.create_datagrams("audio", datagram::Info::default()).is_none());
 
 		let mut reader = consumer.datagrams("audio").unwrap();
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 
 		// Once it ends, the name is free again, and a reader no longer joins it.
@@ -3209,7 +3236,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut served = request.accept(info);
 		assert!(matches!(second.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		served.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		served
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut first), 0);
 		assert_eq!(received(&mut second), 0);
 
@@ -3235,7 +3264,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut datagrams = producer.create_datagrams("audio", info).unwrap();
 		assert!(matches!(reader.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 		assert!(handler.poll_requested(&kio::Waiter::noop()).is_pending());
 	}

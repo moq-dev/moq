@@ -59,6 +59,16 @@ an io_uring relay; two relays behind one address with `[listen.lb.forward]`
 keep a path that lands on the wrong one; an IPv6-only second link gets its
 path through the preferred address. Report the gap.
 
+This is the first quest whose binaries can negotiate multipath, so it owns
+the relay half of [the epic's baseline](/quest/m3/quic-multipath/README.md),
+in two runs that answer different questions. The regression check is a
+workload of one-path connections alone on both sides,
+`just bench-relay <merge-base> quic`, within noise: a mixed run would hide
+a one-path regression in the workload's total, and the merge-base cannot
+negotiate the mix anyway. Then add a `bench/` relay workload that mixes
+one-path and negotiated publishers on one relay and report it for the head
+alone, as what a deployment pays.
+
 Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags.
 Wire: none beyond the protocol quest's.
 

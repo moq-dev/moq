@@ -251,8 +251,11 @@ async fn measure(version: &str, cell: Cell) {
 		ticks.tick().await;
 		sent.push(kio::clock::now());
 		datagrams
-			.append(Timestamp::from_millis(index).unwrap(), payload(index))
-			.expect("append datagram");
+			.write(moq_net::datagram::Datagram::new(
+				Timestamp::from_millis(index).unwrap(),
+				payload(index),
+			))
+			.expect("write datagram");
 	}
 	done.notify_waiters();
 

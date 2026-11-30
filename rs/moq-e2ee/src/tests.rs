@@ -412,13 +412,9 @@ fn datagram_pair(semantic: &str) -> DatagramPair {
 
 impl DatagramPair {
 	/// Send `payload` raw, the way a relay could.
-	fn inject(&mut self, sequence: u64, timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) {
+	fn inject(&mut self, timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) {
 		self.net
-			.insert(moq_net::datagram::Datagram {
-				sequence,
-				timestamp,
-				payload: payload.into(),
-			})
+			.write(moq_net::datagram::Datagram::new(timestamp, payload.into()))
 			.unwrap();
 	}
 }
@@ -448,9 +444,9 @@ fn recv_datagram(consumer: &mut datagram::Consumer) -> Event {
 	}
 }
 
-fn datagram_ciphertext(generation: &Consumer, semantic: &str, sequence: u64, plaintext: &[u8]) -> Bytes {
+fn datagram_ciphertext(generation: &Consumer, semantic: &str, timestamp: u64, plaintext: &[u8]) -> Bytes {
 	let mut key = generation.key(semantic, Domain::Datagram).unwrap();
-	key.protect(sequence, 0, plaintext, MAX_DATAGRAM_PAYLOAD).unwrap()
+	key.protect(timestamp, 0, plaintext, MAX_DATAGRAM_PAYLOAD).unwrap()
 }
 
 #[test]
@@ -482,11 +478,10 @@ fn grouped_roundtrip() {
 #[test]
 fn datagram_roundtrip() {
 	let mut pair = datagram_pair("audio");
-	assert_eq!(pair.producer.append(ms(5), b"opus").unwrap(), 0);
+	pair.producer.write(ms(5), b"opus").unwrap();
 	assert_eq!(pair.producer.invocations(), 1);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 0);
 			assert_eq!(d.timestamp, ms(5));
 			assert_eq!(&d.plaintext[..], b"opus");
 		}
@@ -521,38 +516,37 @@ fn group_starts_only_rise() {
 }
 
 #[test]
-fn datagram_sequences_allocate_monotonically() {
+fn datagram_timestamps_only_rise() {
 	let mut pair = datagram_pair("audio");
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 0);
-	pair.producer.insert(5, ms(1), b"x").unwrap();
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 6);
-	for sequence in [6, 3] {
+	pair.producer.write(ms(0), b"x").unwrap();
+	pair.producer.write(ms(5), b"x").unwrap();
+	pair.producer.write(ms(6), b"x").unwrap();
+	for timestamp in [6, 3] {
 		assert_eq!(
-			pair.producer.insert(sequence, ms(1), b"x").unwrap_err().to_string(),
+			pair.producer.write(ms(timestamp), b"x").unwrap_err().to_string(),
 			"reuse"
 		);
 	}
 	assert_eq!(
-		pair.producer.insert(MAX_U53 + 1, ms(1), b"x").unwrap_err().to_string(),
+		pair.producer.write(ms(MAX_U53 + 1), b"x").unwrap_err().to_string(),
 		"identity"
 	);
 	assert_eq!(pair.producer.invocations(), 3, "refused before encryption");
 }
 
 #[test]
-fn oversize_datagram_keeps_the_sequence() {
+fn oversize_datagram_keeps_the_timestamp() {
 	let mut pair = datagram_pair("audio");
 	let big = vec![0u8; MAX_DATAGRAM_PLAINTEXT + 1];
-	assert_eq!(pair.producer.append(ms(1), &big).unwrap_err().to_string(), "oversize");
+	assert_eq!(pair.producer.write(ms(1), &big).unwrap_err().to_string(), "oversize");
 	assert_eq!(pair.producer.invocations(), 0);
 	let max = vec![0u8; MAX_DATAGRAM_PLAINTEXT];
-	assert_eq!(pair.producer.append(ms(1), &max).unwrap(), 0);
+	pair.producer.write(ms(1), &max).unwrap();
 }
 
-/// On a scale-less datagram track the unscaled timestamp names the sequence, so `append`
-/// writes there and `insert` refuses a sequence the timestamp doesn't name.
+/// A scale-less datagram track keys its datagrams by their bare unscaled timestamp.
 #[test]
-fn scale_less_datagrams_write_at_their_unscaled_sequence() {
+fn scale_less_datagrams_write_at_their_unscaled_key() {
 	let generation = test_generation();
 	let net = moq_net::broadcast::Info::new()
 		.produce()
@@ -564,15 +558,15 @@ fn scale_less_datagrams_write_at_their_unscaled_sequence() {
 	let mut producer = generation.produce_datagrams(net.clone(), "events").unwrap();
 	let mut consumer = consume(&generation).consume_datagrams(net.consume(), "events").unwrap();
 	let unscaled = moq_net::Timestamp::unscaled;
-	assert_eq!(producer.append(unscaled(5), b"five").unwrap(), 5);
-	let err = producer.insert(6, unscaled(7), b"x").unwrap_err();
+	producer.write(unscaled(5), b"five").unwrap();
+	let err = producer.write(ms(7), b"x").unwrap_err();
 	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
-	assert_eq!(producer.invocations(), 1, "a refused timestamp spends no sequence");
-	producer.insert(6, unscaled(6), b"six").unwrap();
-	for (sequence, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
+	assert_eq!(producer.invocations(), 1, "a refused timestamp spends no key");
+	producer.write(unscaled(6), b"six").unwrap();
+	for (key, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
 		match recv_datagram(&mut consumer) {
 			Event::Datagram(d) => {
-				assert_eq!((d.sequence, d.timestamp), (sequence, unscaled(sequence)));
+				assert_eq!(d.timestamp, unscaled(key));
 				assert_eq!(&d.plaintext[..], payload);
 			}
 			other => panic!("{other:?}"),
@@ -581,16 +575,16 @@ fn scale_less_datagrams_write_at_their_unscaled_sequence() {
 }
 
 #[test]
-fn refused_datagram_timestamp_keeps_the_sequence() {
+fn refused_datagram_timestamp_keeps_the_key() {
 	let mut pair = datagram_pair("audio");
 	// (2^61-1) seconds overflows conversion to the milli-scale track.
 	let huge = moq_net::Timestamp::from_secs((1 << 61) - 1).unwrap();
 	for timestamp in [moq_net::Timestamp::unscaled(0), huge] {
-		let err = pair.producer.append(timestamp, b"x").unwrap_err();
+		let err = pair.producer.write(timestamp, b"x").unwrap_err();
 		assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
 	}
 	assert_eq!(pair.producer.invocations(), 0);
-	assert_eq!(pair.producer.append(ms(1), b"x").unwrap(), 0);
+	pair.producer.write(ms(0), b"x").unwrap();
 }
 
 #[test]
@@ -611,11 +605,11 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 	// The same plaintext at the same identity in each kind: group 0 frame 0, and datagram 0.
 	let group = track.append_group(ms(0), b"same").unwrap();
 	group.finish().unwrap();
-	assert_eq!(datagrams.append(ms(1), b"same").unwrap(), 0);
+	datagrams.write(ms(0), b"same").unwrap();
 	assert_eq!(read_frame(&mut recv_group(&mut track_reader)).plaintext, &b"same"[..]);
 	match recv_datagram(&mut datagram_reader) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 0);
+			assert_eq!(d.timestamp, ms(0));
 			assert_eq!(&d.plaintext[..], b"same");
 		}
 		other => panic!("{other:?}"),
@@ -646,14 +640,8 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 
 	let mut forged = datagram_track(name.as_str());
 	let mut reader = consuming.consume_datagrams(forged.consume(), "audio").unwrap();
-	forged
-		.insert(moq_net::datagram::Datagram {
-			sequence: 0,
-			timestamp: ms(1),
-			payload: frame,
-		})
-		.unwrap();
-	assert_eq!(recv_datagram(&mut reader), Event::Authentication { sequence: 0 });
+	forged.write(moq_net::datagram::Datagram::new(ms(0), frame)).unwrap();
+	assert_eq!(recv_datagram(&mut reader), Event::Authentication { timestamp: 0 });
 }
 
 #[test]
@@ -687,18 +675,18 @@ fn reproduced_track_resumes_above_its_marks() {
 		"reuse"
 	);
 
-	// A datagram track of the name has sequences of its own, and resumes above them too.
+	// A datagram track of the name has timestamps of its own, and resumes above them too.
 	let datagrams = || {
 		generation
 			.produce_datagrams(datagram_track(name.as_str()), "video")
 			.unwrap()
 	};
 	let mut first = datagrams();
-	assert_eq!(first.append(ms(1), b"x").unwrap(), 0);
+	first.write(ms(0), b"x").unwrap();
 	drop(first);
 	let mut second = datagrams();
-	assert_eq!(second.insert(0, ms(1), b"x").unwrap_err().to_string(), "reuse");
-	assert_eq!(second.append(ms(1), b"x").unwrap(), 1);
+	assert_eq!(second.write(ms(0), b"x").unwrap_err().to_string(), "reuse");
+	second.write(ms(1), b"x").unwrap();
 
 	// A new epoch is a new publisher instance.
 	let fresh = generation.credential().produce();
@@ -819,7 +807,7 @@ fn broadcast_claims_span_outputs() {
 		.create_datagrams("voice", timed_datagrams())
 		.unwrap()
 		.expect("a free name");
-	voice.append(ms(1), b"opus").unwrap();
+	voice.write(ms(1), b"opus").unwrap();
 
 	// A clone of the generation on another output resumes each name above its marks.
 	let second = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation);
@@ -841,7 +829,8 @@ fn broadcast_claims_span_outputs() {
 		.create_datagrams("voice", timed_datagrams())
 		.unwrap()
 		.expect("a free name");
-	assert_eq!(voice.append(ms(1), b"opus").unwrap(), 1);
+	assert_eq!(voice.write(ms(1), b"opus").unwrap_err().to_string(), "reuse");
+	voice.write(ms(2), b"opus").unwrap();
 }
 
 #[test]
@@ -1041,7 +1030,7 @@ fn datagram_requests_serve_issued_names() {
 	assert_eq!(generation.claims(), 0);
 	let mut presence = request.accept(timed_datagrams());
 	assert_eq!(generation.claims(), 1);
-	assert_eq!(presence.append(ms(1), b"here").unwrap(), 0);
+	presence.write(ms(1), b"here").unwrap();
 	match recv_datagram(&mut reader) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"here"),
 		other => panic!("{other:?}"),
@@ -1360,14 +1349,17 @@ fn a_held_group_keeps_demand_after_the_track_drops() {
 fn bad_datagram_is_event() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
-	pair.producer.append(ms(1), b"one").unwrap();
-	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 1, b"two").to_vec();
+	pair.producer.write(ms(1), b"one").unwrap();
+	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 2, b"two").to_vec();
 	forged[0] ^= 1;
-	pair.inject(1, ms(2), forged);
-	pair.producer.insert(2, ms(3), b"three").unwrap();
+	pair.inject(ms(2), forged);
+	pair.producer.write(ms(3), b"three").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { sequence: 1 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"three"),
 		other => panic!("{other:?}"),
@@ -1379,22 +1371,22 @@ fn unsealable_datagram_is_dropped_with_its_code() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
 	let sealed = datagram_ciphertext(&pair.generation, &semantic, 0, b"x");
-	pair.inject(1, ms(1), vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]);
-	pair.inject(2, ms(2), sealed.slice(..3));
-	pair.inject(MAX_U53 + 1, ms(3), sealed.clone());
-	pair.inject(MAX_U53 + 2, ms(3), sealed.slice(..3));
-	pair.producer.insert(MAX_U53, ms(4), b"last").unwrap();
+	pair.inject(ms(1), vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]);
+	pair.inject(ms(2), sealed.slice(..3));
+	pair.inject(ms(MAX_U53 + 1), sealed.clone());
+	pair.inject(ms(MAX_U53 + 2), sealed.slice(..3));
+	pair.producer.write(ms(MAX_U53), b"last").unwrap();
 
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { sequence: 1 });
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { sequence: 2 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { timestamp: 1 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Oversize { timestamp: 2 });
 	assert_eq!(
 		recv_datagram(&mut pair.consumer),
-		Event::Identity { sequence: MAX_U53 + 1 }
+		Event::Identity { timestamp: MAX_U53 + 1 }
 	);
 	// Identity is checked before size, as in every core.
 	assert_eq!(
 		recv_datagram(&mut pair.consumer),
-		Event::Identity { sequence: MAX_U53 + 2 }
+		Event::Identity { timestamp: MAX_U53 + 2 }
 	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"last"),
@@ -1406,7 +1398,7 @@ fn unsealable_datagram_is_dropped_with_its_code() {
 fn resubscribing_shares_a_keys_budget() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.as_str();
-	pair.producer.append(ms(1), b"one").unwrap();
+	pair.producer.write(ms(1), b"one").unwrap();
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
 	drop(pair.consumer);
 	let claim = pair.generation.keys(semantic, Domain::Datagram).unwrap();
@@ -1414,7 +1406,7 @@ fn resubscribing_shares_a_keys_budget() {
 	claim.key.lock().unwrap().set_usage(MAX_INVOCATIONS, 0);
 
 	let mut again = pair.generation.consume_datagrams(pair.net.consume(), semantic).unwrap();
-	pair.producer.append(ms(2), b"two").unwrap();
+	pair.producer.write(ms(2), b"two").unwrap();
 	assert!(matches!(
 		again.poll_recv(&kio::Waiter::noop()),
 		Poll::Ready(Err(Error::Exhausted))
@@ -1425,17 +1417,20 @@ fn resubscribing_shares_a_keys_budget() {
 fn forged_datagram_does_not_burn_identity() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
-	pair.producer.append(ms(1), b"one").unwrap();
-	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 1, b"two").to_vec();
+	pair.producer.write(ms(1), b"one").unwrap();
+	let mut forged = datagram_ciphertext(&pair.generation, &semantic, 2, b"two").to_vec();
 	forged[0] ^= 1;
-	pair.inject(1, ms(2), forged);
-	pair.producer.insert(1, ms(2), b"two").unwrap();
+	pair.inject(ms(2), forged);
+	pair.producer.write(ms(2), b"two").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { sequence: 1 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => {
-			assert_eq!(d.sequence, 1);
+			assert_eq!(d.timestamp, ms(2));
 			assert_eq!(&d.plaintext[..], b"two");
 		}
 		other => panic!("forged must not burn the identity, got {other:?}"),
@@ -1447,20 +1442,20 @@ fn duplicate_datagram_is_bounded() {
 	let mut pair = datagram_pair("audio");
 	let semantic = pair.semantic.clone();
 	let replay = datagram_ciphertext(&pair.generation, &semantic, 0, b"once");
-	pair.inject(0, ms(1), replay.clone());
-	pair.inject(0, ms(1), replay.clone());
+	pair.inject(ms(0), replay.clone());
+	pair.inject(ms(0), replay.clone());
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Duplicate { sequence: 0 });
+	assert_eq!(recv_datagram(&mut pair.consumer), Event::Duplicate { timestamp: 0 });
 
 	// Once the window slides past it, the same ciphertext opens again.
-	for sequence in 1..=DATAGRAM_WINDOW {
-		let sealed = datagram_ciphertext(&pair.generation, &semantic, sequence, b"x");
-		pair.inject(sequence, ms(sequence), sealed);
+	for timestamp in 1..=DATAGRAM_WINDOW {
+		let sealed = datagram_ciphertext(&pair.generation, &semantic, timestamp, b"x");
+		pair.inject(ms(timestamp), sealed);
 		assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
 	}
-	pair.inject(0, ms(1), replay);
+	pair.inject(ms(0), replay);
 	match recv_datagram(&mut pair.consumer) {
-		Event::Datagram(d) => assert_eq!(d.sequence, 0),
+		Event::Datagram(d) => assert_eq!(d.timestamp, ms(0)),
 		other => panic!("{other:?}"),
 	}
 }

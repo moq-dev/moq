@@ -91,9 +91,11 @@ pub(crate) fn endpoint_config(
 	shard: Option<moq_sock::shard::Shard>,
 	reset_secret: Option<[u8; 32]>,
 	server: Option<kuic::server::Config>,
+	provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 ) -> kuic::endpoint::Config {
 	let mut config = kuic::endpoint::Config::default();
 	config.server = server;
+	config.provider = provider;
 	// The random ids below validate a predecessor's too, so the reset reaches them.
 	config.reset_secret = reset_secret;
 	// The steering filter recognizes short headers by their fixed bit.

@@ -126,7 +126,12 @@ impl IncomingToken {
 		//
 		// > If the token is invalid, then the server SHOULD proceed as if the client did not have
 		// > a validated address, including potentially sending a Retry packet.
-		let Some(retry) = Token::decode(&*server_config.token_key, &header.token) else {
+		// An attempt only starts on a config with a token key.
+		let Some(retry) = server_config
+			.token_key
+			.as_deref()
+			.and_then(|key| Token::decode(key, &header.token))
+		else {
 			return Ok(unvalidated);
 		};
 
@@ -400,18 +405,16 @@ impl fmt::Display for ResetToken {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use rind::hkdf;
+	use crate::crypto::provider::TokenKey;
 
 	fn token_round_trip(payload: TokenPayload) -> TokenPayload {
 		let rng = &mut rand::rng();
 		let token = Token::new(payload, rng);
 		let mut master_key = [0; 64];
 		rng.fill_bytes(&mut master_key);
-		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-			.extract(&master_key)
-			.expect("rind's HKDF never fails");
-		let encoded = token.encode(&prk);
-		let decoded = Token::decode(&prk, &encoded).expect("token didn't decrypt / decode");
+		let key = TokenKey::new(&moq_crypto::provider::rind(), &master_key).unwrap();
+		let encoded = token.encode(&key);
+		let decoded = Token::decode(&key, &encoded).expect("token didn't decrypt / decode");
 		assert_eq!(token.nonce, decoded.nonce);
 		decoded.payload
 	}
@@ -493,9 +496,7 @@ mod test {
 		let mut master_key = [0; 64];
 		rng.fill_bytes(&mut master_key);
 
-		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-			.extract(&master_key)
-			.expect("rind's HKDF never fails");
+		let key = TokenKey::new(&moq_crypto::provider::rind(), &master_key).unwrap();
 
 		let mut invalid_token = Vec::new();
 
@@ -504,6 +505,6 @@ mod test {
 		invalid_token.put_slice(&random_data);
 
 		// Assert: garbage sealed data returns err
-		assert!(Token::decode(&prk, &invalid_token).is_none());
+		assert!(Token::decode(&key, &invalid_token).is_none());
 	}
 }

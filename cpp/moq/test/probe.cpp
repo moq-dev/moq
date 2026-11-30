@@ -128,10 +128,10 @@ void datagram_tracks()
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
 	CHECK(!ok(stream->demand(), "stream demand")->wanted());
-	// A scale-less datagram track has no time: its timestamp is the unscaled sequence.
-	ok(producer->insert({7, moq::Timestamp{7, std::nullopt}, bytes("seven")}), "insert datagram");
+	// A scale-less datagram track has no time: its key is the bare unscaled timestamp.
+	ok(producer->write({moq::Timestamp{7, std::nullopt}, bytes("seven")}), "write datagram");
 	auto received = ok(consumer->recv().get(), "receive datagram");
-	CHECK(received && received->sequence == 7 && received->payload == bytes("seven"));
+	CHECK(received && received->payload == bytes("seven"));
 	CHECK(received->timestamp.value == 7 && !received->timestamp.scale);
 	consumer->cancel();
 	CHECK(!ok(producer->priority_changed(12).get(), "released demand"));

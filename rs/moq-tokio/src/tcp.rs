@@ -491,6 +491,29 @@ mod tests {
 		tls_round_trip(listen).await;
 	}
 
+	/// A provider that can't run QUIC still dials and serves `tls://`, and a QUIC dial names
+	/// the suite it lacks.
+	#[tokio::test]
+	async fn tls_runs_on_a_provider_without_quic() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+		provider.install_default().unwrap();
+
+		let client = crate::connect::Config::default().init(Default::default()).unwrap();
+		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
+		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
+		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
+
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tcp.tls = Some(true);
+		listen.tls.generate = vec!["localhost".into()];
+		tls_round_trip(listen).await;
+	}
+
 	/// A `tls://` listener with no QUIC beside it verifies client certificates
 	/// as QUIC does: CA roots accept a chained certificate or a token-only client.
 	/// The request reports the chain

@@ -1650,7 +1650,7 @@ impl<F: Container> GroupBuffer<F> {
 		if matches!(self.content, Content::Empty) {
 			self.content = Content::Marker;
 		}
-		let arrived = wire.created();
+		let arrived = wire.created;
 		let size = wire.payload.len();
 		let frames = format.decode(wire).map_err(Failure::Decode)?;
 		if format.kind() == super::Kind::Data {

@@ -194,8 +194,8 @@ pub struct Connection {
 	endpoint_events: VecDeque<EndpointEventInner>,
 	/// Whether `EndpointEventInner::Draining` was emitted, which happens once.
 	///
-	/// Not derived from `state`: a server's first Initial can carry a CONNECTION_CLOSE, which
-	/// reaches `Draining` without reporting it, since that packet skips `finish_packet`.
+	/// Not derived from `state`: `Draining` is reached by more than one route, and the
+	/// endpoint must hear of each connection once.
 	draining_reported: bool,
 	/// Whether the spin bit is in use for this connection
 	spin_enabled: bool,
@@ -894,6 +894,8 @@ impl Connection {
 			};
 
 			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
+			// The least room this packet needs past the buffer's end, excluding its tag
+			let mut packet_space = min_packet_space(space_id);
 			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
 				// We need to send 1 more datagram and extend the buffer for that.
 
@@ -909,20 +911,37 @@ impl Connection {
 				// (RFC 9000 §14.1); when the budget cannot carry that, a later space may still
 				// fit.
 				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
-				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
 				let built = (segment_size * num_datagrams) as u64;
-				if self.path.anti_amplification_blocked(built + datagram as u64) {
-					trace!("blocked by anti-amplification");
-					break;
-				}
+				let mut datagram = segment_size.max(packet_space + tag_len);
 				if padded
 					&& self
 						.path
 						.anti_amplification_blocked(built + datagram.max(usize::from(min_mtu)) as u64)
 				{
-					trace!("Initial blocked by anti-amplification");
+					trace!(budget = ?self.path.anti_amplification_budget(), "Initial blocked by anti-amplification");
+					self.defer_initial_probe();
 					space_idx += 1;
 					continue;
+				}
+				if self.path.anti_amplification_blocked(built + datagram as u64) {
+					// A budget too small for the worst-case packet may still fit a Handshake probe
+					// at this connection's actual sizes. Only a batch's first datagram, whose
+					// segment the budget caps, may be one: a later one takes the batch's segment
+					// size, which can exceed what is left.
+					let owes_probe = num_datagrams == 0
+						&& space_id == SpaceId::Handshake
+						&& self.spaces[SpaceId::Handshake].loss_probes > 0;
+					let probe_space = owes_probe.then(|| self.handshake_probe_space());
+					match probe_space {
+						Some(space) if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) => {
+							packet_space = space;
+							datagram = segment_size.max(space + tag_len);
+						}
+						_ => {
+							trace!(budget = ?self.path.anti_amplification_budget(), "blocked by anti-amplification");
+							break;
+						}
+					}
 				}
 
 				// Congestion control and pacing checks
@@ -1131,7 +1150,7 @@ impl Connection {
 				}
 			}
 
-			debug_assert!(buf_capacity - buf.len() >= min_packet_space(space_id));
+			debug_assert!(buf_capacity - buf.len() >= packet_space);
 
 			//
 			// From here on, we've determined that a packet will definitely be sent.
@@ -2732,6 +2751,37 @@ impl Connection {
 			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
+	/// Moves a loss probe the Initial space owes to the Handshake space, when the
+	/// anti-amplification budget cannot carry the padded Initial datagram it needs
+	///
+	/// A smaller Handshake probe stands in, and as a probe it is not held to the congestion
+	/// window. Without it, a server that lost the client's Finished and its ACKs waits for a
+	/// client probe that may never come.
+	fn defer_initial_probe(&mut self) {
+		let [initial, handshake, _] = &mut self.spaces;
+		if initial.loss_probes == 0 || handshake.crypto.is_none() || handshake.loss_probes > 0 {
+			return;
+		}
+		initial.loss_probes -= 1;
+		handshake.loss_probes = 1;
+		// Probes were queued before this one moved, so it may have nothing to carry yet
+		handshake.maybe_queue_probe(false, false, &mut self.streams);
+	}
+
+	/// The least room a Handshake probe needs at this connection's actual sizes, excluding its
+	/// tag: the header and a PING padded for header protection sampling
+	fn handshake_probe_space(&self) -> usize {
+		let space = &self.spaces[SpaceId::Handshake];
+		let crypto = space.crypto.as_ref().unwrap();
+		let pn = PacketNumber::new(space.next_packet_number, space.largest_acked_packet.unwrap_or(0)).len();
+		// flags + version + dcid len + dcid + scid len + scid + length + pn
+		let header = 1 + 4 + 1 + self.rem_cids.active().len() + 1 + self.handshake_cid.len() + 2 + pn;
+		let frames = (crypto.header.local.sample_size() + 4)
+			.saturating_sub(pn + crypto.packet.local.tag_len())
+			.max(1);
+		header + frames
+	}
+
 	fn set_loss_detection_timer(&mut self, now: Instant) {
 		if self.state.is_closed() {
 			// No loss detection takes place on closed connections, and `close_common` already
@@ -2999,7 +3049,15 @@ impl Connection {
 		let span = trace_span!("first recv");
 		let _guard = span.enter();
 		debug_assert!(self.side.is_server());
-		let len = packet.header_data.len() + packet.payload.len();
+		// The endpoint already decrypted the payload, which cost it the AEAD tag the client sent
+		let tag_len = self.spaces[SpaceId::Initial]
+			.crypto
+			.as_ref()
+			.unwrap()
+			.packet
+			.remote
+			.tag_len();
+		let len = packet.header_data.len() + packet.payload.len() + tag_len;
 		self.path.total_recvd = len as u64;
 
 		match &mut self.state {
@@ -3012,6 +3070,9 @@ impl Connection {
 		self.on_packet_authenticated(now, SpaceId::Initial, ecn, Some(packet_number), false);
 
 		self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+		// The first packet can already close the connection, as a client's close sent before
+		// its first flight reached us, which needs the bookkeeping of any other packet.
+		self.finish_packet(now, remote, Ok(()), false, false);
 		if let Some(data) = remaining {
 			self.handle_coalesced(now, remote, ecn, data);
 		}
@@ -4241,6 +4302,16 @@ impl Connection {
 			self.stats.frame_tx.handshake_done = self.stats.frame_tx.handshake_done.saturating_add(1);
 		}
 
+		// A probe whose anti-amplification budget cannot carry the queued CRYPTO pings instead, or
+		// it would go in flight eliciting nothing
+		if ack_eliciting
+			&& space_id != SpaceId::Data
+			&& !space.pending.crypto.is_empty()
+			&& max_size.saturating_sub(buf.len()) <= frame::Crypto::SIZE_BOUND
+		{
+			space.ping_pending = true;
+		}
+
 		// PING
 		if ack_eliciting && mem::replace(&mut space.ping_pending, false) {
 			trace!("PING");
@@ -4440,8 +4511,12 @@ impl Connection {
 				},
 				&mut self.rng,
 			);
+			// The connection only started on a config with a token key.
+			let Some(token_key) = server_config.token_key.as_deref() else {
+				break;
+			};
 			let new_token = NewToken {
-				token: token.encode(&*server_config.token_key).into(),
+				token: token.encode(token_key).into(),
 			};
 
 			if buf.len() + new_token.size() >= max_size {
@@ -4862,6 +4937,13 @@ impl Connection {
 		self.path.sending_ecn
 	}
 
+	/// Leaves the current path's anti-amplification limit `budget` more bytes to send
+	#[cfg(test)]
+	pub(crate) fn set_anti_amplification_budget(&mut self, budget: u64) {
+		assert!(!self.path.validated, "a validated path has no anti-amplification limit");
+		self.path.total_sent = self.path.total_recvd * 3 - budget;
+	}
+
 	/// The number of received bytes in the current path
 	#[cfg(test)]
 	pub(crate) fn total_recvd(&self) -> u64 {
@@ -4992,8 +5074,18 @@ impl Connection {
 
 impl fmt::Debug for Connection {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let state = match &self.state {
+			State::Handshake(_) => "handshake",
+			State::Established => "established",
+			State::Closed(_) => "closed",
+			State::Draining { .. } => "draining",
+			State::Drained => "drained",
+		};
 		f.debug_struct("Connection")
 			.field("handshake_cid", &self.handshake_cid)
+			.field("side", &self.side.side())
+			.field("state", &state)
+			.field("draining_reported", &self.draining_reported)
 			.finish()
 	}
 }

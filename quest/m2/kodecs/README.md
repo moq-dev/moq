@@ -61,6 +61,10 @@ Agent decisions:
   configuration: `release-rs.yml`'s crate list,
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md), and
   `version.json`.
+- Each move publishes its new crate name to crates.io first with kodecs's
+  `CARGO_REGISTRY_TOKEN` (trusted publishing can only be configured once the
+  crate exists), then adds that crate's crates.io trusted publisher for
+  kodecs's release workflow in the same quest.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The

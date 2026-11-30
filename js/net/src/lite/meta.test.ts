@@ -127,7 +127,7 @@ async function headers(clock: Manual, reader: Meta.Subscriber): Promise<[bigint,
 	for (;;) {
 		const header = await clock.drive(timeout(TIMEOUT, group.nextHeader()));
 		if (!header) break;
-		frames.push([header.size, header.timestamp.asMillis()]);
+		frames.push([header.size, header.timestamp.value]);
 	}
 	return [group.start, frames];
 }
@@ -177,7 +177,8 @@ test.each(VIA)("metadata pulls payload only across an older hop via the relay's 
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		// The lite-06 hop cannot carry the mode, so the relay pulls the payload across it alone.
@@ -209,7 +210,8 @@ test.each(VIA)("readers share the payload subscription across an older hop via t
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		await clock.advance(Duration.millis(1000));
@@ -348,7 +350,8 @@ test.each(VIA)("metadata reads headers over an older session via the relay's %s"
 			0n,
 			[
 				[BIG, 0],
-				[0, 1],
+				// A lite-06 hop drops the second frame's timestamp, leaving the group's key.
+				[0, 0],
 			],
 		]);
 		const down = heard.filter((subscribe) => subscribe.version === Version.DRAFT_06);

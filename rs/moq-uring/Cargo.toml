@@ -41,7 +41,7 @@ kio = { workspace = true, features = ["async", "runtime"] }
 kongest = { workspace = true, optional = true }
 kuic = { workspace = true, features = ["_quiesce"], optional = true }
 libc = { workspace = true }
-# rind's rustls provider, which the transport crates share.
+# The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
 moq-net = { workspace = true, features = ["async"] }
 moq-sock = { workspace = true }

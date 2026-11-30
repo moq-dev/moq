@@ -24,7 +24,3 @@ Agent decisions (2026-11-29, /quest-plan):
 
 Public API: moq-rtmp exposes no rml types today; confirm with `just api-diff`.
 Wire: none.
-
-## Required
-
-- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish ktmp from

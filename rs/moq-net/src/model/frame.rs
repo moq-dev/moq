@@ -51,8 +51,9 @@ pub struct Frame {
 	pub timestamp: Timestamp,
 	/// The full frame payload.
 	pub payload: Bytes,
-	// Stamped as the frame enters a group's cache; see [`Self::created`].
-	pub(super) created: Instant,
+	/// When the frame was created in this node's cache, as its last byte landed, on the
+	/// ambient clock; writing the frame to a group replaces any value set here.
+	pub created: Instant,
 }
 
 impl Frame {
@@ -65,16 +66,6 @@ impl Frame {
 			// Stamped when written to a group, so building one never reads the clock.
 			created: Instant::ZERO,
 		}
-	}
-
-	/// When the frame was created in this node's cache, as its last byte landed, on the
-	/// ambient clock.
-	///
-	/// A frame read from a group carries the instant it was written, received, or fetched
-	/// into it, so a reader judges lateness on that rather than on when it got around to
-	/// reading. A frame not yet written to a group carries the clock's origin.
-	pub fn created(&self) -> Instant {
-		self.created
 	}
 }
 

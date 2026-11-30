@@ -41,6 +41,8 @@ Recheck once [lite-07 is finalized](/quest/m2/lite07-finalize.md):
   instead of `fetch_group()`. Before [moq-dev/moq#9687](https://github.com/moq-dev/moq/pull/9687),
   a bounded subscription served a cached group past `max_age` that `fetch_group` refused as
   `Old`. Confirm on main that a segment fetch no longer serves such a group.
+- Compare a lite-06 publisher's exported segments byte for byte with the same broadcast over
+  lite-07, pauses included, and fix or quest any difference.
 
 ## Required
 

@@ -86,7 +86,7 @@ impl Producer {
 	/// Create the datagram track for `semantic` under its physical name.
 	///
 	/// A name this generation already produced datagrams for, even on another broadcast,
-	/// resumes above every datagram sequence it allocated. A stream track of the same name is
+	/// resumes above every datagram timestamp it wrote. A stream track of the same name is
 	/// independent.
 	///
 	/// # Errors

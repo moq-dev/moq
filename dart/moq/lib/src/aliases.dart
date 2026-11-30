@@ -157,7 +157,7 @@ typedef MetaConsumer = MoqMetaConsumer;
 /// One group of a metadata subscription: yields its frames' headers, without their payloads.
 typedef MetaGroup = MoqMetaGroup;
 
-/// A datagram payload with its own sequence and timestamp.
+/// A datagram payload keyed by its timestamp.
 typedef Datagram = MoqDatagram;
 
 /// A payload plus the timestamp it should be presented at.
@@ -169,14 +169,14 @@ typedef FrameHeader = MoqFrameHeader;
 /// An exact media time: `value` units at `scale` units per second.
 ///
 /// A scale-less track has no time, so there `scale` is null and `value` is the
-/// frame's group key (a datagram's sequence), as [Timestamp.unscaled] builds.
+/// frame's group key (a datagram's key), as [Timestamp.unscaled] builds.
 /// Reads return the generated [MoqTimestamp], which this type implements.
 extension type Timestamp._(MoqTimestamp _timestamp) implements MoqTimestamp {
   /// `value` units at `scale` units per second.
   Timestamp({required int value, required int scale})
     : this._(MoqTimestamp(value: value, scale: scale));
 
-  /// The scale-less timestamp at group key `key`, or a datagram's sequence.
+  /// The scale-less timestamp at group key `key`, or a datagram's key.
   Timestamp.unscaled(int key) : this._(MoqTimestamp(value: key, scale: null));
 }
 
@@ -337,7 +337,7 @@ typedef ProtocolKind = MoqProtocolKind;
 /// A protocol failure: scope, verbatim wire code, kind, and a diagnostic message.
 typedef ProtocolException = MoqProtocolException;
 
-/// Writes live datagrams with an independent sequence counter and no cache.
+/// Writes live datagrams keyed by their timestamp, with no cache.
 typedef DatagramProducer = MoqDatagramProducer;
 
 /// Reads a live datagram track in arrival order from its own cursor.

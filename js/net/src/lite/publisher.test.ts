@@ -626,15 +626,14 @@ test.each([0, 5, 6, 7])("a fetched cached tail keeps absolute indices from %s", 
 	}
 });
 
-// An unchecked (lite-05/06) track's frames go out with their own timestamps, which may be an
-// untimed origin's send times, rather than this hop's send time.
-test("lite draft-06: an unchecked track's fetched frames carry their own timestamp", async () => {
+// A timed track's frames go out on lite-06 with their own timestamps rather than this hop's send time.
+test("lite draft-06: a timed track's fetched frames carry their own timestamp", async () => {
 	const pair = createMockTransportPair(ALPN_06);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_06, randomHop(), origin.consume());
 
 	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MICRO, unchecked: true }));
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MICRO }));
 
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame(textFrame("hello", Timestamp.fromMillis(36_000_000)));
@@ -657,8 +656,8 @@ test("lite draft-06: an unchecked track's fetched frames carry their own timesta
 });
 
 // Replays `rs/moq-net/fixtures/stamps.json`, which moq-net replays too: lite-05/06 stamp a
-// scale-less frame with its group's start, never a clock, so a frame carries the same timestamp
-// on every hop and fetch, and its Group Stream matches byte for byte in both languages.
+// scale-less frame at 0, never a clock or its key, and its Group Stream matches byte for byte in
+// both languages.
 const STAMPS = (await Bun.file(new URL("../../../../rs/moq-net/fixtures/stamps.json", import.meta.url)).json()) as {
 	name: string;
 	version: string;
@@ -854,8 +853,6 @@ async function servedSubscription(
 		meta?: boolean;
 		// The track's compression, none when unset.
 		compression?: "deflate";
-		// Mark the track a lite-05/06 copy, whose timestamps may decrease.
-		unchecked?: boolean;
 	} = {},
 ) {
 	const version = options.version ?? Version.DRAFT_05;
@@ -891,7 +888,6 @@ async function servedSubscription(
 		timescale: Timescale.MILLI,
 		maxAge: options.maxAge ?? null,
 		compression: options.compression,
-		unchecked: options.unchecked,
 	};
 	let track = options.pending ? undefined : defined(broadcast.createTrack("video", info));
 	for (const key of options.prefill ?? []) {
@@ -1557,36 +1553,6 @@ test("lite-07 GROUP_END counts from the last frame", async () => {
 		});
 	} finally {
 		await sub.close();
-	}
-});
-
-// A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which lite-07's
-// unsigned deltas can't carry: that frame goes out at the highest timestamp before it, whatever its
-// stream's start, and the copy keeps its own. Mirrors the Rust `lite07_raises_a_decreasing_timestamp_to_the_frame_before`.
-test("lite-07 raises a decreasing timestamp to the frame before", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n, unchecked: true });
-	try {
-		const group = hooks.createEmpty(sub.track, 1000n);
-		for (const ms of [1000, 1040, 1020]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
-		group.finishAt(1050n);
-		expect(await sub.servedGroup()).toMatchObject({ times: [1000n, 1040n, 1040n], endDelta: 10n, end: 1050n });
-	} finally {
-		await sub.close();
-	}
-	// A stream resumed at frame 2 sends it at 1040 too, raised past the frames it omits.
-	const resumed = await servedSubscription({
-		version: Version.DRAFT_07,
-		startGroup: 1000n,
-		startFrame: 2,
-		unchecked: true,
-	});
-	try {
-		const group = hooks.createEmpty(resumed.track, 1000n);
-		for (const ms of [1000, 1040, 1020]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
-		group.finishAt(1050n);
-		expect(await resumed.servedGroup()).toMatchObject({ frameStart: 2, times: [1040n], endDelta: 10n, end: 1050n });
-	} finally {
-		await resumed.close();
 	}
 });
 
@@ -5274,10 +5240,10 @@ test("lite-06: a datagram request failing behind the shared writer resets rather
 	const a = await subscribe(0n, "a");
 	const b = await subscribe(1n, "b");
 	try {
-		first.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+		first.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 		while (writes === 0) await settle();
 		// The second request now waits on the writer the first one holds.
-		second.append(Timestamp.unscaled(0n), Uint8Array.of(0xbb));
+		second.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xbb) });
 		await settle();
 		// A SUBSCRIBE_UPDATE holding only its priority fails decoding, while the stream stays open.
 		await b.writer.u53(1);
@@ -5356,7 +5322,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 				const datagrams = defined(legacy.broadcast.createDatagrams("events"));
 				if (stream) defined(legacy.broadcast.createTrack("events", { timescale: Timescale.MILLI }));
 				await legacy.track();
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 				await legacy.subscribe(-5);
 				expect(legacy.sent.length).toBe(1);
 				// Beside a stream track, only the SUBSCRIBE asks for the datagrams.
@@ -5374,7 +5340,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 		try {
 			const datagrams = defined(legacy.broadcast.createDatagrams("events"));
 			await legacy.track();
-			datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+			datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 			await legacy.track();
 			await legacy.subscribe(0);
 			expect(legacy.sent.length).toBe(1);
@@ -5390,11 +5356,11 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 		try {
 			const first = defined(legacy.broadcast.createDatagrams("events"));
 			await legacy.track();
-			first.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+			first.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 			first.finish();
 			const current = defined(legacy.broadcast.createDatagrams("events"));
 			await legacy.track();
-			current.append(Timestamp.unscaled(0n), Uint8Array.of(0xbb));
+			current.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xbb) });
 			await legacy.subscribe(0);
 			expect(legacy.sent.length).toBe(1);
 			expect(legacy.sent[0]?.at(-1)).toBe(0xbb);
@@ -6524,6 +6490,9 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		for (const responses of [await first.responses, await second.responses]) {
 			expect(responses.some((resp) => "drop" in resp)).toBe(false);
 		}
+		// A group stream is independent of its subscribe stream, so it can still be in flight once the
+		// responses end.
+		await settle();
 		expect(served.filter((key) => key === 2n)).toEqual([2n, 2n]);
 	} finally {
 		pair.client.close();
@@ -6632,6 +6601,8 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(track.demand().wanted.peek()).toBe(true);
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
+		// The group stream can still be in flight once its subscribe stream ends.
+		await settle();
 		expect(served).toEqual([0n, 1n, 2n]);
 	} finally {
 		watching();

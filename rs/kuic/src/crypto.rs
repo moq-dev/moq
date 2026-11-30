@@ -1,6 +1,7 @@
 //! What a connection's TLS handshake negotiated.
 //!
-//! The handshake runs on rustls with rind. The traits here are crate-private:
+//! The handshake runs on rustls, with the provider its config was built on. The traits here are
+//! crate-private:
 //! rustls is their one real implementation, and the plaintext one behind the `fuzz` feature
 //! serves the fuzz target and the benchmarks.
 
@@ -14,10 +15,16 @@ use crate::{
 	transport_parameters::TransportParameters,
 };
 
-/// Reset and token cryptography from rind.
-mod rind;
+/// Reset and token cryptography on a rustls provider.
+pub(crate) mod provider;
 /// TLS interface based on rustls
 pub(crate) mod rustls;
+
+/// Whether a QUIC endpoint can run on `provider`: its Initial packets need TLS13_AES_128_GCM_SHA256
+/// with QUIC support.
+pub fn runs_quic(provider: &::rustls::crypto::CryptoProvider) -> bool {
+	rustls::initial_suite(provider).is_some()
+}
 
 /// What the handshake negotiated, available once the connection's `poll_handshake_data` is ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +103,11 @@ pub(crate) struct Keys {
 
 /// Client-side configuration for the crypto protocol
 pub(crate) trait ClientConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Start a client session with this configuration
 	fn start_session(
 		self: Arc<Self>,
@@ -107,6 +119,11 @@ pub(crate) trait ClientConfig: Send + Sync {
 
 /// Server-side configuration for the crypto protocol
 pub(crate) trait ServerConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Create the initial set of keys given the client's initial destination ConnectionId
 	///
 	/// `None` when the config cannot protect Initial packets, so no connection can start.
