@@ -118,7 +118,7 @@ impl Credential {
 		if role != Some(Role::Publisher) {
 			grant.subscribe = self.grant.subscribe.path.clone();
 		}
-		grant.expires = self.expires;
+		grant.expires = self.grant.expires;
 		grant
 	}
 }

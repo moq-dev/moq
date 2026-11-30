@@ -11695,7 +11695,7 @@ mod serve_tests {
 		let mut running: Running = Box::pin(h.publisher.clone().run_subscribe_namespace_stream(stream, msg));
 		let request = taken_token(&mut running, &mut requests).await;
 		let issued = request.accept(crate::auth::Grant {
-			expires: expires.map(|after| h.publisher.runtime.now().saturating_add(after)),
+			expires: expires.map(|after| kio::clock::wall().saturating_add(after)),
 			..crate::auth::Grant::all()
 		});
 		assert!(futures::poll!(running.as_mut()).is_pending());
@@ -14589,7 +14589,6 @@ mod serve_tests {
 		for end in [GrantEnd::Expired, GrantEnd::Revoked] {
 			let (auth, mut requests, _cred) = auth_covering_other();
 			let mut h = serve_with_auth(VERSION, auth, Vec::new());
-			let rt = h.publisher.runtime.clone();
 			publish_groups(&mut h, 5);
 			settle().await;
 
@@ -14602,7 +14601,7 @@ mod serve_tests {
 				futures::future::Either::Left((request, _)) => request,
 				futures::future::Either::Right((res, _)) => panic!("{end:?}: ended unverified: {res:?}"),
 			};
-			let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+			let enforced = request.accept(grant_all_expiring(Some(60)));
 			registered(&h, serving.as_mut()).await;
 			finish_and_retain(&h, serving.as_mut()).await;
 
@@ -14647,7 +14646,6 @@ mod serve_tests {
 			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
 				let (auth, mut requests, _cred) = auth_covering_other();
 				let h = serve_with_auth(version, auth, Vec::new());
-				let rt = h.publisher.runtime.clone();
 
 				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 					.await
@@ -14658,7 +14656,7 @@ mod serve_tests {
 					futures::future::Either::Left((request, _)) => request,
 					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
 				};
-				let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+				let enforced = request.accept(grant_all_expiring(Some(60)));
 				serve_until(serving.as_mut(), "SUBSCRIBE_OK was sent", || !h.log.trail().is_empty()).await;
 
 				// A group left open, so its stream is still serving when the grant ends.
@@ -15106,7 +15104,6 @@ mod serve_tests {
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let session = ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_uni_fins(1);
 		let mut h = serve_on(version, auth, session);
-		let rt = h.publisher.runtime.clone();
 		publish_pairs(&mut h, 1, None);
 		settle().await;
 
@@ -15148,7 +15145,7 @@ mod serve_tests {
 				panic!("{version} {parked:?} {end:?}: ended unverified: {res:?}")
 			}
 		};
-		let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+		let enforced = request.accept(grant_all_expiring(Some(60)));
 		match parked {
 			FetchParked::Resolving => {
 				for _ in 0..50 {
@@ -16979,7 +16976,6 @@ mod serve_tests {
 		let session = ScriptedSession::per_stream(vec![subscribe_update_with_token(VERSION, true).await])
 			.with_open_uni_gate(credit.consume());
 		let h = serve_on(VERSION, auth, session);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), ANSWERED_HEAD.to_vec()).unwrap();
@@ -16996,7 +16992,7 @@ mod serve_tests {
 			futures::future::Either::Left((request, _)) => request,
 			futures::future::Either::Right((res, _)) => panic!("subscription ended: {res:?}"),
 		};
-		let first = first.accept(grant_all_expiring(&rt, Some(60)));
+		let first = first.accept(grant_all_expiring(Some(60)));
 		let renewal = async { requests.next().await.expect("a renewal") };
 		let renewal = match futures::future::select(std::pin::pin!(renewal), serving.as_mut()).await {
 			futures::future::Either::Left((request, _)) => request,
@@ -17090,10 +17086,9 @@ mod serve_tests {
 	#[kio::test]
 	async fn an_abandoned_renewal_leaves_an_answered_joining_fetch_the_old_expiry() {
 		let join = answered_join().await;
-		let rt = join.h.publisher.runtime.clone();
 
 		// Granted, and the grant kept, but the subscription ends before it reads the verdict.
-		let _renewed = join.renewal.accept(grant_all_expiring(&rt, None));
+		let _renewed = join.renewal.accept(grant_all_expiring(None));
 		drop(join.serving);
 
 		let res = kio::clock::timeout(Duration::from_secs(61), join.fetch)
@@ -18180,11 +18175,11 @@ mod serve_tests {
 	}
 
 	/// A grant to subscribe to everything, lapsing in `secs` (or never), on the publisher's clock.
-	fn grant_all_expiring(runtime: &crate::time::Deadlines, secs: Option<u64>) -> crate::auth::Grant {
+	fn grant_all_expiring(secs: Option<u64>) -> crate::auth::Grant {
 		crate::auth::Grant {
 			publish: crate::Prefixes::new(),
 			subscribe: crate::Prefixes::all(),
-			expires: secs.map(|s| runtime.now().checked_add(Duration::from_secs(s)).unwrap()),
+			expires: secs.map(|s| kio::clock::wall().checked_add(Duration::from_secs(s)).unwrap()),
 		}
 	}
 
@@ -18298,7 +18293,6 @@ mod serve_tests {
 
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18316,10 +18310,10 @@ mod serve_tests {
 				let mut held = Vec::new();
 				// The first grant lapses in 60s; the renewal never expires.
 				let first = requests.next().await.unwrap();
-				held.push(first.accept(grant_all_expiring(&rt, Some(60))));
+				held.push(first.accept(grant_all_expiring(Some(60))));
 				answered.fetch_add(1, Ordering::Relaxed);
 				let renewal = requests.next().await.unwrap();
-				held.push(renewal.accept(grant_all_expiring(&rt, None)));
+				held.push(renewal.accept(grant_all_expiring(None)));
 				answered.fetch_add(1, Ordering::Relaxed);
 				std::future::pending::<()>().await
 			}
@@ -18376,13 +18370,12 @@ mod serve_tests {
 					script.extend(subscribe_update_token_rid(version, 0x42).await);
 				}
 				let h = serve_with_auth(version, auth, script);
-				let rt = h.publisher.runtime.clone();
 				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 					.await
 					.unwrap();
 				let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
 				assert!(futures::poll!(serving.as_mut()).is_pending());
-				let first = requests.next().await.unwrap().accept(grant_all_expiring(&rt, Some(60)));
+				let first = requests.next().await.unwrap().accept(grant_all_expiring(Some(60)));
 				for _ in 0..50 {
 					assert!(futures::poll!(serving.as_mut()).is_pending());
 					settle().await;
@@ -18392,7 +18385,7 @@ mod serve_tests {
 					_ => panic!("token update reached verifier"),
 				};
 				assert!(Wire::read(&h.log, version).sent(ietf::RequestOk::ID).is_none());
-				let mut issued = next.accept(grant_all_expiring(&rt, None));
+				let mut issued = next.accept(grant_all_expiring(None));
 				for _ in 0..50 {
 					assert!(futures::poll!(serving.as_mut()).is_pending());
 					settle().await;
@@ -18408,7 +18401,7 @@ mod serve_tests {
 						Poll::Ready(Some(request)) => request,
 						_ => panic!("queued resume token never reached verifier"),
 					};
-					let resumed = request.accept(grant_all_expiring(&rt, None));
+					let resumed = request.accept(grant_all_expiring(None));
 					for _ in 0..50 {
 						assert!(futures::poll!(serving.as_mut()).is_pending());
 						settle().await;
@@ -18497,7 +18490,6 @@ mod serve_tests {
 		script.extend(subscribe_update_token_rid(VERSION, 0x42).await);
 		script.extend(subscribe_update_token_rid(VERSION, 0x44).await);
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18517,16 +18509,16 @@ mod serve_tests {
 			let release = release.clone();
 			async move {
 				let first = requests.next().await.unwrap();
-				let mut held = vec![first.accept(grant_all_expiring(&rt, None))];
+				let mut held = vec![first.accept(grant_all_expiring(None))];
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				let a = requests.next().await.unwrap();
 				release.notified().await;
-				held.push(a.accept(grant_all_expiring(&rt, None)));
+				held.push(a.accept(grant_all_expiring(None)));
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				// 0x42 then 0x44: reached only if neither was dropped from the buffer.
 				loop {
 					let renewal = requests.next().await.unwrap();
-					held.push(renewal.accept(grant_all_expiring(&rt, None)));
+					held.push(renewal.accept(grant_all_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				}
 			}
@@ -18572,7 +18564,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18586,7 +18577,7 @@ mod serve_tests {
 		// Accept the initial token, then never answer a renewal, so the buffer only grows.
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18627,7 +18618,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18640,7 +18630,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18674,7 +18664,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18687,7 +18676,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18721,7 +18710,6 @@ mod serve_tests {
 			script.extend(subscribe_update_bare_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18734,7 +18722,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18792,7 +18780,6 @@ mod serve_tests {
 			let mut script = subscribe_update_token_rid(version, 0x40).await;
 			script.extend(subscribe_update_bare_rid(version, 0x42).await);
 			let h = serve_with_auth(version, auth, script);
-			let rt = h.publisher.runtime.clone();
 
 			let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 			group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18807,7 +18794,7 @@ mod serve_tests {
 				let release = release.clone();
 				async move {
 					let first = requests.next().await.unwrap();
-					let _held = first.accept(grant_all_expiring(&rt, None));
+					let _held = first.accept(grant_all_expiring(None));
 					let renewal = requests.next().await.unwrap();
 					release.notified().await;
 					renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -18861,7 +18848,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -18874,7 +18860,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18991,7 +18977,6 @@ mod serve_tests {
 
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -19008,7 +18993,7 @@ mod serve_tests {
 			async move {
 				// The first grant lasts 60s; the renewal is refused.
 				let first = requests.next().await.unwrap();
-				let _issued = first.accept(grant_all_expiring(&rt, Some(60)));
+				let _issued = first.accept(grant_all_expiring(Some(60)));
 				answered.fetch_add(1, Ordering::Relaxed);
 				let renewal = requests.next().await.unwrap();
 				renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -19065,7 +19050,6 @@ mod serve_tests {
 		const VERSION: Version = Version::Draft18;
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(group.key_time(), b"frame".as_slice()).unwrap();
@@ -19083,7 +19067,7 @@ mod serve_tests {
 				let mut held = Vec::new();
 				// The first grant lapses in 60s.
 				let first = requests.next().await.expect("a request");
-				held.push(first.accept(grant_all_expiring(&rt, Some(60))));
+				held.push(first.accept(grant_all_expiring(Some(60))));
 				popped.fetch_add(1, Ordering::Relaxed);
 				// The renewal is popped but never answered: a slow or hung acceptor.
 				let _slow = requests.next().await.expect("a renewal");

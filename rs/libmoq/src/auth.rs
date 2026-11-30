@@ -129,7 +129,7 @@ impl Auth {
 	fn grant_info(&self, id: Id, dst: &mut moq_grant) -> Result<(), Error> {
 		let record = self.grant.get(id).ok_or(Error::NotFound)?;
 		let expires = record.grant.as_ref().and_then(|grant| grant.expires);
-		let remaining = expires.map(|expires| expires.saturating_duration_since(moq_net::time::Instant::now()));
+		let remaining = expires.map(|expires| expires.saturating_duration_since(kio::clock::wall()));
 		*dst = moq_grant {
 			present: record.grant.is_some(),
 			publish: record.publish_views.as_ptr(),

@@ -12892,11 +12892,11 @@ mod tests {
 
 	/// A grant to publish everything, lapsing in `secs` (or never), on the subscriber's clock:
 	/// what an announcing peer's token must carry.
-	fn publish_grant_expiring(runtime: &crate::time::Deadlines, secs: Option<u64>) -> crate::auth::Grant {
+	fn publish_grant_expiring(secs: Option<u64>) -> crate::auth::Grant {
 		crate::auth::Grant {
 			publish: crate::Prefixes::all(),
 			subscribe: crate::Prefixes::new(),
-			expires: secs.map(|s| runtime.now().checked_add(std::time::Duration::from_secs(s)).unwrap()),
+			expires: secs.map(|s| kio::clock::wall().checked_add(std::time::Duration::from_secs(s)).unwrap()),
 		}
 	}
 	/// An out-of-band request token, the only kind a session verifies.
@@ -13389,7 +13389,6 @@ mod tests {
 		for version in [Version::Draft18] {
 			let (mut subscriber, mut requests, _cred, consumer, session) =
 				auth_announce_harness(version, publish_namespace_update_with_token(version).await);
-			let rt = subscriber.runtime.clone();
 			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
@@ -13401,10 +13400,10 @@ mod tests {
 					let mut held = Vec::new();
 					// The first grant lapses in 60s; the renewal never expires.
 					let first = requests.next().await.expect("a request");
-					held.push(first.accept(publish_grant_expiring(&rt, Some(60))));
+					held.push(first.accept(publish_grant_expiring(Some(60))));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let renewal = requests.next().await.expect("a renewal");
-					held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+					held.push(renewal.accept(publish_grant_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					std::future::pending::<()>().await
 				}
@@ -13466,14 +13465,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let request = requests.next().await.expect("a request");
-			let _held = request.accept(publish_grant_expiring(&rt, Some(60)));
+			let _held = request.accept(publish_grant_expiring(Some(60)));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -13529,7 +13527,6 @@ mod tests {
 			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
 				let (mut subscriber, mut requests, _cred, consumer, session) =
 					auth_announce_harness(version, Vec::new());
-				let rt = subscriber.runtime.clone();
 				let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 					.await
 					.unwrap();
@@ -13544,7 +13541,7 @@ mod tests {
 					futures::future::Either::Left((request, _)) => request,
 					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
 				};
-				let enforced = request.accept(publish_grant_expiring(&rt, Some(60)));
+				let enforced = request.accept(publish_grant_expiring(Some(60)));
 				for _ in 0..50 {
 					assert!(
 						futures::poll!(run.as_mut()).is_pending(),
@@ -13607,14 +13604,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![script]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let request = requests.next().await.expect("a request");
-			let _held = request.accept(publish_grant_expiring(&rt, None));
+			let _held = request.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -13648,7 +13644,6 @@ mod tests {
 		for version in [Version::Draft18] {
 			let (mut subscriber, mut requests, _cred, _consumer, session) =
 				auth_announce_harness(version, publish_namespace_update_with_token(version).await);
-			let rt = subscriber.runtime.clone();
 			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
@@ -13659,7 +13654,7 @@ mod tests {
 				async move {
 					// The first grant lasts 60s; the renewal is refused.
 					let first = requests.next().await.expect("a request");
-					let _issued = first.accept(publish_grant_expiring(&rt, Some(60)));
+					let _issued = first.accept(publish_grant_expiring(Some(60)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let renewal = requests.next().await.expect("a renewal");
 					renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -13844,7 +13839,6 @@ mod tests {
 		const VERSION: Version = Version::Draft18;
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness(VERSION, publish_namespace_update_with_token_and_cluster(VERSION).await);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -13862,13 +13856,12 @@ mod tests {
 		});
 
 		let acceptor = {
-			let rt = rt.clone();
 			async move {
 				let mut held = Vec::new();
 				let first = requests.next().await.expect("a request");
-				held.push(first.accept(publish_grant_expiring(&rt, Some(60))));
+				held.push(first.accept(publish_grant_expiring(Some(60))));
 				let renewal = requests.next().await.expect("a renewal");
-				held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+				held.push(renewal.accept(publish_grant_expiring(None)));
 				std::future::pending::<()>().await
 			}
 		};
@@ -13931,7 +13924,6 @@ mod tests {
 		script.extend(publish_namespace_update_token_rid(VERSION, 0x05, None, Some(1)).await);
 		script.extend(publish_namespace_update_token_rid(VERSION, 0x07, Some(hop_path(&[7, 11])), None).await);
 		let (mut subscriber, mut requests, _cred, consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -13953,20 +13945,19 @@ mod tests {
 		let release = std::sync::Arc::new(Release::default());
 		let answered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 		let acceptor = {
-			let rt = rt.clone();
 			let answered = answered.clone();
 			let release = release.clone();
 			async move {
 				let first = requests.next().await.expect("a request");
-				let mut held = vec![first.accept(publish_grant_expiring(&rt, None))];
+				let mut held = vec![first.accept(publish_grant_expiring(None))];
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				let a = requests.next().await.expect("a renewal");
 				release.notified().await;
-				held.push(a.accept(publish_grant_expiring(&rt, None)));
+				held.push(a.accept(publish_grant_expiring(None)));
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				loop {
 					let renewal = requests.next().await.expect("a renewal");
-					held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+					held.push(renewal.accept(publish_grant_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				}
 			}
@@ -14014,7 +14005,6 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -14022,7 +14012,7 @@ mod tests {
 		// Accept the initial token, then never answer a renewal, so the buffer only grows.
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14074,14 +14064,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14119,14 +14108,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14163,14 +14151,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14214,14 +14201,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![script]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);

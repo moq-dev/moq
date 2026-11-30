@@ -90,8 +90,6 @@ struct Shared {
 	subscriptions: crate::session::Slots,
 	/// Holds this session's listings: one per broadcast, the newest replacing the rest.
 	lister: crate::broadcast::Owner,
-	// The clock the session's timers and auth replies read.
-	runtime: crate::time::Deadlines,
 	estimate: kio::UncountedProducer<crate::session::Estimate>,
 	/// The peer's latest PROBE target, which the session's sender probes up to.
 	peer_target: kio::Producer<crate::bandwidth::Rate>,
@@ -296,7 +294,6 @@ impl Publisher {
 				owed: AtomicUsize::new(0),
 				subscriptions: config.subscriptions,
 				lister: crate::broadcast::Owner::new(),
-				runtime: config.runtime.clone(),
 				estimate: config.estimate,
 				peer_target: kio::Producer::new(crate::bandwidth::Rate::ZERO),
 				peer_targets: Default::default(),
@@ -679,7 +676,7 @@ impl AuthServe {
 			match state.next() {
 				Some(reply) => {
 					drop(state);
-					if !Self::write(&self.shared, stream, reply)? {
+					if !Self::write(stream, reply)? {
 						self.unsupported = true;
 						issue.lock().refused();
 					}
@@ -695,13 +692,12 @@ impl AuthServe {
 	}
 
 	fn write(
-		shared: &Shared,
 		stream: &mut Stream<Transport, Version>,
 		reply: crate::auth::Reply,
 	) -> Result<bool, Error> {
 		let msg = match reply {
 			crate::auth::Reply::Grant(grant) => {
-				let now = shared.runtime.now();
+				let now = kio::clock::wall();
 				lite::AuthReply::Ok(lite::AuthOk {
 					publish: grant.publish,
 					subscribe: grant.subscribe,

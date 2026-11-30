@@ -93,8 +93,8 @@ pub struct Grant {
 	pub publish: Prefixes,
 	/// The broadcasts this side may subscribe to from the peer.
 	pub subscribe: Prefixes,
-	/// When the grant lapses, or `None` for never.
-	pub expires: Option<Instant>,
+	/// The wall-clock time the grant lapses at, or `None` for never.
+	pub expires: Option<kio::clock::Wall>,
 }
 
 impl Grant {
@@ -135,8 +135,8 @@ impl Grant {
 	}
 }
 
-/// The earlier of two optional deadlines, where `None` is never.
-fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+/// The earlier of two optional expiries, where `None` is never.
+fn earliest(a: Option<kio::clock::Wall>, b: Option<kio::clock::Wall>) -> Option<kio::clock::Wall> {
 	match (a, b) {
 		(Some(a), Some(b)) => Some(a.min(b)),
 		(a, b) => a.or(b),
@@ -2291,7 +2291,7 @@ impl Held {
 					if !self.kind.covers(&grant, self.path.as_str()) {
 						return Poll::Ready(Refusal::new(Error::Unauthorized, "request token no longer granted"));
 					}
-					self.deadline.set(grant.expires);
+					self.deadline.set(deadline(&self.clock, grant.expires));
 					self.grant = grant;
 					self.epoch += 1;
 					// Re-poll: the new deadline may already have lapsed, or another reply may
@@ -2337,12 +2337,12 @@ impl RequestGrant {
 		if !live(clock, kind, path.as_str(), &grant) {
 			return Err(Refusal::new(Error::Unauthorized, "request token not granted"));
 		}
-		let mut deadline = crate::time::Deadline::new(clock);
-		deadline.set(grant.expires);
+		let mut lapse = crate::time::Deadline::new(clock);
+		lapse.set(deadline(clock, grant.expires));
 		Ok(Self(std::sync::Arc::new(std::sync::Mutex::new(Held {
 			verdict,
 			grant,
-			deadline,
+			deadline: lapse,
 			path,
 			kind,
 			hold,
@@ -2407,7 +2407,8 @@ impl RequestGrant {
 			return Err(Refusal::new(Error::Unauthorized, "renewal not granted"));
 		}
 		held.verdict = verdict;
-		held.deadline.set(grant.expires);
+		let at = deadline(&held.clock, grant.expires);
+		held.deadline.set(at);
 		held.grant = grant;
 		held.epoch += 1;
 		Ok(())
@@ -2459,7 +2460,17 @@ fn latch(ended: &kio::Producer<Option<Refusal>>, refusal: Refusal) {
 /// Whether `grant` covers a `kind` request at `path` and has not already expired: admitting
 /// an expired one until its deadline fires would let others act on it meanwhile.
 fn live(clock: &crate::time::Deadlines, kind: RequestKind, path: &str, grant: &Grant) -> bool {
-	kind.covers(grant, path) && grant.expires.is_none_or(|expires| expires > clock.now())
+	kind.covers(grant, path) && deadline(clock, grant.expires).is_none_or(|at| at > clock.now())
+}
+
+/// The instant on `clock` a grant expiring at `expires` lapses at: one already past is now, and
+/// one beyond the clock's range is never.
+fn deadline(clock: &crate::time::Deadlines, expires: Option<kio::clock::Wall>) -> Option<Instant> {
+	// The instant first, so a pause between the two reads shortens the grant instead of
+	// extending it.
+	let now = clock.now();
+	let remaining = expires?.saturating_duration_since(kio::clock::wall());
+	now.checked_add(remaining)
 }
 
 /// Whether the acceptor granted the token behind `issue` and still holds the grant, for a
@@ -3739,7 +3750,7 @@ mod request_token_tests {
 			let mut requests = handle.handle().requests();
 			let first = handle.verify_request(token(b"shared", 0), None);
 			let second = handle.verify_request(token(b"shared", 0), None);
-			let issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+			let issued = requests.next().await.unwrap().accept(grant_in(60));
 			let mut grants = Vec::new();
 			for verdict in [first, second] {
 				let answer = verdict.grant().await;
@@ -3755,10 +3766,10 @@ mod request_token_tests {
 					.unwrap(),
 				);
 			}
-			issued.update(grant_in(&runtime, 30));
+			issued.update(grant_in(30));
 			for grant in &grants {
 				assert!(grant.poll_ended(&kio::Waiter::noop()).is_pending());
-				assert_eq!(grant.grant(), grant_in(&runtime, 30));
+				assert_eq!(grant.grant(), grant_in(30));
 			}
 			if revoke {
 				issued.revoke(SessionError::Unauthorized, "revoked");
@@ -3841,12 +3852,12 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 		let mut gate = Gate::new(handle.clone(), crate::Path::default(), Direction::Publish).discovery();
 		let verdict = gate.verify(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+		let _issued = requests.next().await.unwrap().accept(grant_in(60));
 		let answer = verdict.grant().await;
 		gate.admit(&runtime, (verdict, answer)).unwrap();
 
 		let renewal = gate.verify(token(b"jwt2", 0), None);
-		let _issued2 = requests.next().await.unwrap().accept(grant_in(&runtime, 600));
+		let _issued2 = requests.next().await.unwrap().accept(grant_in(600));
 		kio::clock::sleep(Duration::from_secs(61)).await;
 		let pending = kio::wait(|waiter| Poll::Ready(gate.poll_token_ended(waiter).is_pending())).await;
 		assert!(pending, "the old grant lapsed ahead of its granted replacement");
@@ -4136,11 +4147,11 @@ mod request_token_tests {
 
 	use std::time::Duration;
 
-	fn grant_in(runtime: &crate::time::Deadlines, secs: u64) -> Grant {
+	fn grant_in(secs: u64) -> Grant {
 		Grant {
 			publish: Prefixes::new(),
 			subscribe: Prefixes::all(),
-			expires: runtime.now().checked_add(Duration::from_secs(secs)),
+			expires: kio::clock::wall().checked_add(Duration::from_secs(secs)),
 		}
 	}
 
@@ -4151,7 +4162,7 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let grant = grant_in(&runtime, 60);
+		let grant = grant_in(60);
 		let expires = grant.expires;
 		let _issued = requests.next().await.unwrap().accept(grant);
 		let answered = verdict.grant().await.unwrap();
@@ -4176,8 +4187,8 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let expired = || Grant {
-			expires: Some(runtime.now()),
-			..grant_in(&runtime, 0)
+			expires: Some(kio::clock::wall()),
+			..grant_in(0)
 		};
 
 		let verdict = handle.verify_request(token(b"old", 0), None);
@@ -4197,7 +4208,7 @@ mod request_token_tests {
 		);
 
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+		let _issued = requests.next().await.unwrap().accept(grant_in(60));
 		let answered = verdict.grant().await;
 		let request_grant = RequestGrant::new(
 			&runtime,
@@ -4225,7 +4236,7 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let first = grant_in(&runtime, 60);
+		let first = grant_in(60);
 		let first_expires = first.expires;
 		let _issued = requests.next().await.unwrap().accept(first);
 		let answered = verdict.grant().await.unwrap();
@@ -4241,7 +4252,7 @@ mod request_token_tests {
 
 		// A REQUEST_UPDATE carrying a fresh token the acceptor accepts with a later expiry.
 		let renewal = handle.verify_request(token(b"jwt2", 0), None);
-		let second = grant_in(&runtime, 600);
+		let second = grant_in(600);
 		let second_expires = second.expires;
 		let _issued2 = requests.next().await.unwrap().accept(second);
 		let renewed = renewal.grant().await;
@@ -4263,7 +4274,7 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
 		// Held for the request's life, so only the deadline (not a drop) ends it.
-		let _issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+		let _issued = requests.next().await.unwrap().accept(grant_in(60));
 		let answered = verdict.grant().await.unwrap();
 		let request_grant = RequestGrant::new(
 			&runtime,
@@ -4290,7 +4301,7 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+		let issued = requests.next().await.unwrap().accept(grant_in(60));
 		let answered = verdict.grant().await.unwrap();
 		let request_grant = RequestGrant::new(
 			&runtime,
@@ -4305,7 +4316,7 @@ mod request_token_tests {
 		assert!(pending, "the first grant stands");
 
 		// Extended before the old expiry, and read only after it.
-		let extended = grant_in(&runtime, 600);
+		let extended = grant_in(600);
 		let expires = extended.expires;
 		issued.update(extended);
 		kio::clock::sleep(Duration::from_secs(61)).await;
@@ -4326,7 +4337,7 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(&runtime, 60));
+		let _issued = requests.next().await.unwrap().accept(grant_in(60));
 		let answered = verdict.grant().await.unwrap();
 		let request_grant = RequestGrant::new(
 			&runtime,
@@ -4339,7 +4350,7 @@ mod request_token_tests {
 		.unwrap();
 
 		let renewal = request_grant.verify_renewal(&handle, token(b"jwt2", 0));
-		let second = grant_in(&runtime, 600);
+		let second = grant_in(600);
 		let second_expires = second.expires;
 		let _issued2 = requests.next().await.unwrap().accept(second);
 		kio::clock::sleep(Duration::from_secs(61)).await;
@@ -4364,7 +4375,7 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let first = grant_in(&runtime, 60);
+		let first = grant_in(60);
 		let first_expires = first.expires;
 		let _issued = requests.next().await.unwrap().accept(first);
 		let answered = verdict.grant().await.unwrap();

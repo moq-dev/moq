@@ -769,7 +769,7 @@ async fn tokened_uplink(dialer: &origin::Producer, acceptor: &origin::Producer) 
 }
 
 /// A grant of the `publish` prefixes, subscribing to everything and lapsing at `expires`.
-fn grant(publish: &[&str], expires: Option<kio::clock::Instant>) -> auth::Grant {
+fn grant(publish: &[&str], expires: Option<kio::clock::Wall>) -> auth::Grant {
 	let mut grant = auth::Grant::all();
 	grant.publish = (publish.iter())
 		.map(|prefix| Prefix::try_from(*prefix).unwrap())
@@ -804,12 +804,13 @@ async fn a_grant_union_crosses_the_scoped_boundary_each_way() {
 	// scope by every grant the acceptor issues, and floors certify only inside it.
 	uplink.server.auth().authorize(&grant(&["local"], None));
 	let wide_expires = kio::clock::now().saturating_add(Duration::from_secs(30));
+	let wide_wall = kio::clock::wall().saturating_add(Duration::from_secs(30));
 	kio::clock::sim::spawn(async move {
 		let mut held = Vec::new();
 		while let Some(request) = requests.next().await {
 			match request.token().as_ref() {
 				b"wide" => {
-					let issued = request.accept(grant(&[""], Some(wide_expires)));
+					let issued = request.accept(grant(&[""], Some(wide_wall)));
 					// Revoking a token's grant once it expires is the acceptor's job.
 					kio::clock::sim::spawn(async move {
 						kio::clock::sleep_until(wide_expires).await;
