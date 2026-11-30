@@ -27,7 +27,3 @@ Implementation notes (agent):
 - About 50 files call `.established()` or `connect(..)`, mostly tests; that migration is mechanical. Update `doc/` examples and the binding tests that waited for `Connected` after `connect`.
 
 Public API: breaking in `moq-tokio` (`Client::connect`, `Client::publish`, and `Client::consume` return `Connecting`; `Connection::established`/`poll_established` removed), `moq-net` (`Dials` no longer retries a first dial), `@moq/net` (same `Dials` behavior), and `moq-ffi` (`MoqClient::connect` resolves on establishment and returns the first dial's error). Migration: replace `client.connect(url).established().await?` with `client.connect(url).await?`, and take a monitor or persistent handle before the first session from `Connecting`. Record the error moving from `closed()` to `connect()` in [BREAKING.md](/BREAKING.md) section 1.5, since FFI's signature stays the same. Wire: none.
-
-## Related
-
-- [Reconcile moq-net, @moq/net, and @moq/clock breaking APIs](/quest/m2/api-audit/net-and-clock.md) - other `moq-net`/`@moq/net` breaking changes before the cut
