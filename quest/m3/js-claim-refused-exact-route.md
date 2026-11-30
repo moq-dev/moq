@@ -23,6 +23,10 @@ announcement, in either order; the Rust integration test
 the path winner's identity into the slot's selection (the Rust `superseded`) and
 end the stranded reads the claim refused, in both announcement orders.
 
+Decided 2026-11-30 (maintainer, [moq-dev/moq#10008](https://github.com/moq-dev/moq/pull/10008#issuecomment-7272393016)):
+✅ the Rust front's fix lands first and the JS front follows in this quest, with
+its own reproduction (rejected: mirroring JS in that PR).
+
 Public API: none expected. Wire: none.
 
 ## Related
