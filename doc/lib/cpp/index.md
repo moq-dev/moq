@@ -125,6 +125,7 @@ use one source timeline; omitting it keeps an independent offset. A timebase bel
 its broadcast and does not keep it open. `MediaContainerProducer` takes chunks split
 anywhere, so a raw byte stream needs no other importer.
 `moq::ContainerFormat::fmp4()` splits each fragment into one frame per sample.
+`moq::ContainerFormat::mp4()` does the same for a regular MP4, its `moov` before or after its media.
 Media times are exact `moq::Timestamp{value, scale}` records, `value` units at `scale` units
 per second, and read back at the track's timescale, so a 90 kHz tick republishes unchanged.
 An untimed track has no time: its frames carry `moq::Timestamp{key, std::nullopt}`, the

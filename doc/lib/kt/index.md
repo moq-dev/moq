@@ -35,6 +35,7 @@ timeline; omitting it keeps an independent offset. A timebase belongs to its bro
 and does not keep it open. `ContainerProducer` takes chunks split anywhere, so a raw
 byte stream needs no other importer.
 `ContainerFormat.fmp4()` splits each fragment into one frame per sample.
+`ContainerFormat.mp4()` does the same for a regular MP4, its `moov` before or after its media.
 Construct readers with `CatalogConsumer.subscribe`, `TrackConsumer.subscribe`, or
 `GroupConsumer.fetch`; the last two take a catalog `Rendition` and follow its broadcast and
 track themselves. For arrival-order reads, decode each group from

@@ -71,9 +71,9 @@ pub enum Config {
 /// keyframe at or after the edit's start, and the last is the last one in decode order that
 /// presents before the edit's end. The pictures decoding before it that present at or after the
 /// end are kept, since it may reference them, so a B-frame before the end still decodes. A sample
-/// of a leading picture that presents before the edit's start is left out. An Opus track keeps the samples its OpusHead pre-skip
-/// covers, which a decoder given the catalog entry's description trims, as the fMP4 import
-/// publishes them.
+/// of a leading picture that presents before the edit's start is left out. An Opus track keeps
+/// the samples its OpusHead pre-skip covers, which a decoder given the catalog entry's description
+/// trims, as the fMP4 import publishes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Sample {
