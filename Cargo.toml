@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "rs/bench-harness",
     "rs/hang",
     "rs/kio",
     "rs/libmoq",
@@ -38,6 +39,7 @@ members = [
     "rs/moq-v4l",
     "rs/moq-video",
     "rs/moq-wasm",
+    "rs/test-env",
     "rs/uniffi-bindgen",
 ]
 default-members = [
@@ -129,7 +131,11 @@ humantime-serde = "1.1.1"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 io-uring = "0.7.14"
 jsonwebtoken = "11"
-kio = { version = "0.6.4", path = "rs/kio" }
+# The release line's crates stay on the published kio 0.6, while `rs/kio` is main's kio,
+# published here as 0.7.0 ahead of the 0.22.0 cut. The cut's merge of main moves them all to 0.7.
+kio = "0.6.4"
+# kio 0.7's macros, unchanged since kio-macros 0.1.0 published.
+kio-macros = "0.1.0"
 lazy_static = "1.5"
 libc = "0.2"
 libloading = "0.9"
@@ -243,12 +249,6 @@ web-transport-trait = "0.4"
 web-transport-wasm = "0.6"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 zeroize = { version = "1", features = ["derive"] }
-
-[patch.crates-io]
-# web-transport-iroh depends on kio from crates.io. Without
-# this, the lock carries a second kio whose pin drifts behind the member, and the
-# next publish that reaches both fails to resolve a single version (#3551).
-kio = { path = "rs/kio" }
 
 [profile.dev]
 panic = "abort"
