@@ -497,11 +497,13 @@ pub(super) enum Lifecycle {
 	/// It may carry packets, once its address validates
 	Open,
 	/// One end sent PATH_ABANDON, so nothing more is sent on it; it stays only to acknowledge the
-	/// peer's late packets until the discard timer frees it (section 3.4)
+	/// peer's late packets, and is freed once both of these hold (section 3.4)
 	Abandoned {
 		reason: Reason,
 		/// Whether the peer's own PATH_ABANDON arrived, which ours must answer if it came first
 		answered: bool,
+		/// Whether the discard timer ran out the wait for late packets
+		waited: bool,
 	},
 }
 

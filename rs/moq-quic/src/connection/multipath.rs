@@ -371,6 +371,7 @@ impl Connection {
 		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
+		self.register_reset_token(id);
 		self.reset_path_idle(now, id);
 		self.reset_keep_alive(now, id);
 		self.arm_liveness(Some(id));
@@ -391,6 +392,7 @@ impl Connection {
 		p.lifecycle = Lifecycle::Abandoned {
 			reason,
 			answered: matches!(reason, Reason::Remote(_)),
+			waited: false,
 		};
 		p.data.challenge = None;
 		p.prev = None;
@@ -448,9 +450,16 @@ impl Connection {
 	/// send on it, and freeing them would answer with a stateless reset, closing the connection.
 	/// The path keeps its ID meanwhile, so the path limit bounds what it holds.
 	pub(super) fn discard_path(&mut self, now: Instant, path: PathId) {
-		if let Some(Lifecycle::Abandoned { answered: false, .. }) = self.paths.get(path).map(|p| p.lifecycle) {
-			trace!(%path, "path waits for the peer's PATH_ABANDON to be freed");
-			return;
+		if let Some(Path {
+			lifecycle: Lifecycle::Abandoned { answered, waited, .. },
+			..
+		}) = self.paths.get_mut(path)
+		{
+			*waited = true;
+			if !*answered {
+				trace!(%path, "path waits for the peer's PATH_ABANDON to be freed");
+				return;
+			}
 		}
 		let Some(p) = self.paths.remove(path) else {
 			return;
@@ -703,10 +712,11 @@ impl Connection {
 			Some(p) => match &mut p.lifecycle {
 				// Answered with a PATH_ABANDON of our own (RFC 10069 section 3.4)
 				Lifecycle::Open => self.abandon(now, path, Reason::Remote(code), TransportErrorCode::NO_ERROR),
-				Lifecycle::Abandoned { answered, .. } => {
+				Lifecycle::Abandoned { answered, waited, .. } => {
 					*answered = true;
-					// A path whose late packets had their time already waited only for this
-					if p.timers.get(PathTimer::Discard).is_none() {
+					// A path whose late packets had their time already waited only for this. It is
+					// freed once this packet is handled, which may still be one of its own.
+					if *waited {
 						p.timers.set(PathTimer::Discard, now);
 					}
 				}

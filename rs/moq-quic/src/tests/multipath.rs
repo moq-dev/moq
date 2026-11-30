@@ -339,6 +339,22 @@ fn refuses_a_path_past_the_limit() {
 }
 
 /// A multipath frame is an unknown frame type to a connection that did not negotiate multipath
+/// The client issues its second path's CIDs, with their reset tokens, before that path opens:
+/// once it does, the server expects a stateless reset on it from the client's second address,
+/// not the first path's
+#[test]
+fn reset_token_follows_its_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let token = pair.server_conn_mut(server_ch).reset_token(id).unwrap();
+	let mut reset = vec![0x40; 64];
+	reset[64 - RESET_TOKEN_SIZE..].copy_from_slice(&token);
+	let second = pair.extra[0].addr;
+	assert!(pair.server.endpoint.is_stateless_reset(second, &reset));
+	assert!(!pair.server.endpoint.is_stateless_reset(pair.client.addr, &reset));
+}
+
 #[test]
 fn refuses_multipath_frames_without_multipath() {
 	let _guard = subscribe();

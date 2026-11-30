@@ -4369,7 +4369,10 @@ impl Connection {
 		let p = &mut self.paths[path];
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
-		mem::replace(&mut p.data, data)
+		let old = mem::replace(&mut p.data, data);
+		// A reset now comes from the new address, even while the path keeps its CID
+		self.register_reset_token(path);
+		old
 	}
 
 	/// Handle a change in the local address, i.e. an active migration of the path carrying data
@@ -4399,15 +4402,30 @@ impl Connection {
 
 	/// Switch `path` to the stateless reset token of the peer's CID it now sends to
 	fn set_reset_token(&mut self, path: PathId, reset_token: ResetToken) {
-		let remote = self
-			.paths
-			.get(path)
-			.map_or_else(|| self.paths[self.data_path].data.remote, |p| p.data.remote);
-		self.endpoint_events
-			.push_back(EndpointEventInner::ResetToken(path, remote, reset_token));
 		if let Some(cids) = self.cids.get_mut(path) {
 			cids.reset_token = Some(reset_token);
 		}
+		self.register_reset_token(path);
+	}
+
+	/// Tell the endpoint which stateless reset token `path` expects from which address
+	///
+	/// A path the peer issued CIDs for before it opened has no address yet: it registers once it
+	/// opens, so a reset from its own address, not another path's, reaches the connection.
+	pub(super) fn register_reset_token(&mut self, path: PathId) {
+		if let (Some(p), Some(token)) = (
+			self.paths.get(path),
+			self.cids.get(path).and_then(|cids| cids.reset_token),
+		) {
+			self.endpoint_events
+				.push_back(EndpointEventInner::ResetToken(path, p.data.remote, token));
+		}
+	}
+
+	/// The stateless reset token `path` expects from the peer
+	#[cfg(test)]
+	pub(crate) fn reset_token(&self, path: PathId) -> Option<ResetToken> {
+		self.cids.get(path)?.reset_token
 	}
 
 	/// Issue an initial set of connection IDs to the peer upon connection, for every path either
