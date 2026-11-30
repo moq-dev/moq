@@ -163,6 +163,11 @@ pub enum Error {
 		limit: f64,
 	},
 
+	/// An export's source fell a delay behind again before the clock re-acquired on its last
+	/// lag had steered once.
+	#[error("the source keeps falling behind the delay after the clock re-acquired on its lag")]
+	Lag,
+
 	/// A publisher an export handed off from queued media after its handoff deadline.
 	#[error("a retired publisher queued after its handoff deadline")]
 	Retired,
@@ -301,6 +306,7 @@ impl From<crate::jitter::Error> for Error {
 	fn from(err: crate::jitter::Error) -> Self {
 		match err {
 			crate::jitter::Error::Drift { ppm, limit } => Self::Drift { ppm, limit },
+			crate::jitter::Error::Lag => Self::Lag,
 			crate::jitter::Error::Retired => Self::Retired,
 		}
 	}

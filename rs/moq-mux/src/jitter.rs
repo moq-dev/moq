@@ -16,6 +16,10 @@ pub(crate) enum Error {
 	/// The source's clock runs further off ours than the output's may follow.
 	#[error("the source's clock runs {ppm:+.1} ppm off ours, past the {limit:.0} ppm the output's may follow")]
 	Drift { ppm: f64, limit: f64 },
+	/// The source fell a delay behind again before the clock re-acquired for its last lag had
+	/// steered once.
+	#[error("the source keeps falling behind the delay after the clock re-acquired on its lag")]
+	Lag,
 	/// A publisher handed off from queued a frame after its handoff deadline.
 	#[error("a retired publisher queued after its handoff deadline")]
 	Retired,
@@ -501,8 +505,13 @@ pub(crate) enum Push {
 /// What goes before a track's first frame out is [`Buffer::trimmed`], not lost; what drops
 /// after it is [`Buffer::dropped`].
 ///
-/// A skipped group leaves the timeline where it was, so it keeps the clock: frames it made
-/// late are dropped like any other. A source that restarts its timeline (a declared
+/// A skipped group leaves the timeline where it was, so it keeps the clock. A late frame
+/// that lags its track's last one by more than [`STEP`] of the delay is held while the
+/// buffer tells a paused source from a stalled path: a backlog that catches up, a lag that
+/// does not hold, or a track that kept arriving keeps the clock, and what is late drops; a
+/// lag every track keeps opens a new generation anchored on it. A source that falls the
+/// delay behind again before that clock has steered once fails [`Buffer::push`] with
+/// [`Error::Lag`]. A source that restarts its timeline (a declared
 /// marker) has moved it, so once frames have gone out the restart opens a new generation,
 /// whose clock is acquired the same way, though never ahead of a deadline already given
 /// out. So does a step with no marker at all, as a changeover between two encoders whose clocks
@@ -542,9 +551,12 @@ pub(crate) enum Push {
 /// 13818-1 2.4.2.1 allows one: within [`MAX_DRIFT`] of ours, changing by at most
 /// [`MAX_SLEW`]. A source past that is counted, and once it has cost half the delay
 /// [`Buffer::push`] fails. What anchoring on frames that reached us late or early left is
-/// not charged to it, while the clock pulls it shut. So a move in latency smaller than half
-/// the delay never fails; early on, one past it that the floors so far trace as a line reads
-/// as the rate, as a source that far off would.
+/// not charged to it, while the clock pulls it shut. A step in latency is not a rate: from
+/// a frame that lags its track's last one by more than [`STEP`] of the delay, the rate holds
+/// until every lagging track has caught up, or for half the window, when the floors so far
+/// are shifted by each track's step and the fit goes on from the new latency. So a move in
+/// latency the delay absorbs never fails, early or late, and a source past the limit still
+/// does.
 ///
 /// A zero delay holds nothing and drops nothing: each frame goes out as soon as it is
 /// read, ordered only among the frames read together.
@@ -594,6 +606,9 @@ pub(crate) struct Engine<K, T> {
 	margin: Option<f64>,
 	/// The [`MARGIN`] under way: when its first frame was read, and the least time to spare so far.
 	spare: Option<(Instant, f64)>,
+	/// The generation a lag past the delay opened, until its clock first steers. A frame that
+	/// misses its deadline there is a lag the re-acquisition did not fix.
+	resynced: Option<u64>,
 }
 
 /// How often the clock is steered, in our time: long enough that the floor covers a
@@ -618,6 +633,11 @@ const MAX_SLEW: f64 = 0.075 / 27e6;
 /// How close two tracks' depths under their envelopes are to fit them equally, in seconds: a
 /// nanosecond, the resolution of the times they are measured from.
 const FIT: f64 = 1e-9;
+/// How much of the delay a frame may lag its track's last frame by, past what their decode
+/// times account for, as jitter: more is a suspected step in the source's phase. A step under
+/// it that the fit reads as drift costs less than the half of the delay that fails
+/// [`Buffer::push`].
+const STEP: f64 = 0.25;
 
 /// The decode timeline's mapping onto ours: where a frame decoding at `base` is due, less the
 /// delay, and how much longer than the decode timeline ours runs.
@@ -641,6 +661,10 @@ struct Acquire<K, T> {
 	tracks: BTreeMap<K, Held>,
 	/// A track crossed a group boundary while these frames were being read.
 	grouped: bool,
+	/// A restart or an unmarked step moved the timeline, so it opens a generation. Without one
+	/// it was opened by a frame that missed its deadline on the clock, and ends back on that
+	/// clock if the frame it would anchor on still makes it there.
+	moved: bool,
 }
 
 /// What one track holds of an acquisition.
@@ -675,6 +699,26 @@ impl<K: Ord, T> Acquire<K, T> {
 			}
 		}
 		freshest
+	}
+
+	/// Whether its frames lag as a source flowing again behind a pause does: they kept coming
+	/// for `step` after it began, each track's last as far behind its decode time as its first,
+	/// within `step`. A path narrower than the media lags each frame more than the last, and a
+	/// frame that stalled alone has none behind it.
+	fn paused(&self, step: Duration) -> bool {
+		let step = step.as_nanos() as i128;
+		let behind = |frame: &Arrival<T>| since(self.since, frame.arrived) - frame.decode.as_nanos();
+		let flowing = (self.frames.iter()).any(|(_, frame)| since(self.since, frame.read) >= step);
+		flowing
+			&& self.tracks.keys().all(|key| {
+				let mut lags = (self.frames.iter())
+					.filter(|(held, _)| held == key)
+					.map(|(_, frame)| behind(frame));
+				let first = lags.next();
+				first
+					.zip(lags.last().or(first))
+					.is_none_or(|(first, last)| (last - first).abs() <= step)
+			})
 	}
 
 	/// When it ends: once a frame that could still go out on time falls due on the freshest
@@ -716,6 +760,19 @@ struct Steer<K> {
 	/// measurement found, in seconds: what anchoring on frames that reached us late or early
 	/// left, which the rate did not cost.
 	startup: Option<f64>,
+	/// The tracks whose frames lag a suspected step behind their last frame before it.
+	suspect: BTreeMap<K, Suspect>,
+}
+
+/// A track lagging a suspected step in the source's phase, while the step is judged.
+struct Suspect {
+	/// Its last frame before the step: when it arrived and when it decodes.
+	arrived: Instant,
+	decode: Decode,
+	/// When its first frame behind the step decodes, in seconds.
+	since: f64,
+	/// How far its latest frame lagged the one before the step, in seconds.
+	lag: f64,
 }
 
 impl<K> Default for Steer<K> {
@@ -728,11 +785,34 @@ impl<K> Default for Steer<K> {
 			source: None,
 			offset: None,
 			startup: None,
+			suspect: BTreeMap::new(),
 		}
 	}
 }
 
 impl<K: Ord> Steer<K> {
+	/// Move every floor measured before the suspected step down by it, so the fit runs on from
+	/// the source's new phase, and the startup gap with them, so the step is not charged to
+	/// the rate. The floors' own series moves by the least step among the tracks they hold, a
+	/// track that never lagged counting none.
+	fn rebase(&mut self) {
+		let suspect = &self.suspect;
+		let lag = |key: &K| suspect.get(key).map_or(0.0, |suspect| suspect.lag);
+		let mut least = f64::INFINITY;
+		for (key, series) in self.tracks.iter_mut() {
+			let lag = lag(key);
+			least = least.min(lag);
+			series.iter_mut().for_each(|(_, phase)| *phase -= lag);
+		}
+		if least.is_finite() {
+			self.phase.iter_mut().for_each(|(_, phase)| *phase -= least);
+			if let Some(startup) = &mut self.startup {
+				*startup -= least;
+			}
+		}
+		self.suspect.clear();
+	}
+
 	/// The source's rate and the floor's phase now. The rate is the slope of the envelope of
 	/// whichever track in `heard`, of those heard in at least half the floors, lies closest
 	/// under its own at the median, so a spell of queueing on it shorter than half the window
@@ -846,6 +926,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			out_of_tolerance: 0,
 			margin: None,
 			spare: None,
+			resynced: None,
 		}
 	}
 
@@ -893,8 +974,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.acquire
 			.as_ref()
 			.is_some_and(|acquire| acquire.tracks.contains_key(&key));
-		let Some(clock) = self.clock.filter(|_| !held && !self.jumps(&key, &arrival)) else {
-			self.hold(key, arrival);
+		let jumps = !held && self.jumps(&key, &arrival);
+		let late = !held && !jumps && self.late(&key, &arrival);
+		if late && self.resynced.is_some() && self.resynced == self.clock.map(|clock| clock.generation) {
+			return Err(Error::Lag);
+		}
+		let Some(clock) = self.clock.filter(|_| !held && !jumps && !late) else {
+			self.hold(key, arrival, jumps);
 			return Ok(Push::Queued);
 		};
 		if let Some(previous) = self.lagging(&key, &arrival) {
@@ -988,10 +1074,40 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		restarted || (unmarked && (forward || back))
 	}
 
+	/// Whether a frame of a track on the clock's generation, crossing no restart, misses its
+	/// deadline there behind a step in its arrival, once frames have gone out. It may lag a
+	/// pause in its source, which the clock should re-acquire a delay behind, or lead a backlog
+	/// a stall released, whose fresher frames still make the clock: it is held to tell which
+	/// ([`Acquire::moved`]). A frame late with no step behind it is drift, which
+	/// [`Self::steer`] judges, and is dropped. Replaying, each clock is anchored on its first
+	/// frame, so a frame read with its backlog is never told apart from one the source sent
+	/// late, and is dropped too.
+	fn late(&self, key: &K, arrival: &Arrival<T>) -> bool {
+		let (Some(clock), Some(track)) = (self.clock, self.tracks.get(key)) else {
+			return false;
+		};
+		let deadline = self.deadline(&clock, arrival.decode);
+		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
+		let (arrived, decode) = match self.steer.suspect.get(key) {
+			Some(suspect) => (suspect.arrived, suspect.decode),
+			None => (track.arrived, track.decode),
+		};
+		let step = (self.delay.as_nanos() as f64 * STEP) as i128;
+		let lag = since(arrived, arrival.arrived) - (arrival.decode.as_nanos() - decode.as_nanos());
+		self.released.is_some()
+			&& !self.delay.is_zero()
+			&& !self.replay
+			&& !shed && track.generation == clock.generation
+			&& track.restart == arrival.restart
+			&& deadline.is_none_or(|deadline| deadline < arrival.arrived)
+			&& lag > step
+	}
+
 	/// Hold a frame for the generation being acquired, starting one if none is, and anchor it
 	/// when output is polled after a track starts a new group. Without a delay, or replaying,
-	/// it anchors at once.
-	fn hold(&mut self, key: K, arrival: Arrival<T>) {
+	/// it anchors at once. A frame that `moved` the timeline makes the acquisition open a
+	/// generation.
+	fn hold(&mut self, key: K, arrival: Arrival<T>, moved: bool) {
 		let generation = self.clock.map_or(0, |clock| clock.generation + 1);
 		let acquire = self.acquire.get_or_insert_with(|| Acquire {
 			generation,
@@ -999,7 +1115,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			frames: Vec::new(),
 			tracks: BTreeMap::new(),
 			grouped: false,
+			moved,
 		});
+		acquire.moved |= moved;
 		let held = acquire.tracks.entry(key.clone()).or_insert(Held {
 			mid: false,
 			bytes: 0,
@@ -1034,6 +1152,31 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				(key, frame)
 			}
 		};
+		// Opened on a late frame, but the frame it would anchor on makes the clock, as the
+		// backlog a stall released does once it catches up; or the lag did not hold as a
+		// pause's does; or a track it does not hold was heard meanwhile, so the source kept
+		// sending and only the path of those it holds stalled. Its frames go back on the clock,
+		// and those it made late drop there.
+		let step = Duration::from_secs_f64(self.delay.as_secs_f64() * STEP);
+		if let Some(clock) = self.clock.filter(|_| !acquire.moved)
+			&& (self
+				.deadline(&clock, fresh.decode)
+				.is_some_and(|deadline| deadline >= fresh.arrived)
+				|| !acquire.paused(step)
+				|| self.tracks.iter().any(|(key, track)| {
+					!acquire.tracks.contains_key(key)
+						&& track.generation == clock.generation
+						&& track.arrived >= acquire.since
+				})) {
+			for (key, frame) in acquire.frames {
+				let deadline = self.deadline(&clock, frame.decode);
+				self.queue(key, frame, clock.generation, deadline, false);
+			}
+			return;
+		}
+		// Otherwise the lag outlasted the delay: a pause in the source, which the new clock
+		// follows. A frame missing its deadline on it before it steers is one this did not fix.
+		self.resynced = (self.clock.is_some() && !acquire.moved).then_some(acquire.generation);
 		let mut clock = Clock {
 			generation: acquire.generation,
 			anchor: match acquiring {
@@ -1201,6 +1344,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// has moved its deadline.
 		let slack = since(arrival.read, deadline) as f64 / 1e9;
 		let phase = slack - delay - (self.steer.steered + elapsed * clock.drift);
+		// A step begun before the hold would end long after its frames, with the phase now
+		// extrapolated from them past the floors seen.
+		if self.suspected(key, arrival, now) {
+			self.steer.floor = None;
+			return Ok(());
+		}
 		let floor = self.steer.floor.get_or_insert_with(|| Floor {
 			tracks: BTreeMap::new(),
 			began: arrival.read,
@@ -1217,6 +1366,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(());
 		};
 		let floor = self.steer.floor.take().expect("a floor");
+		if self.resynced == Some(clock.generation) {
+			self.resynced = None;
+		}
 		let (mut phase, mut at) = floor
 			.tracks
 			.values()
@@ -1329,6 +1481,57 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		Ok(())
 	}
 
+	/// Whether a suspected step in the source's phase is being judged as a frame decoding at
+	/// `now` seconds arrives, which holds the drift fit: a pause in the source that the delay
+	/// absorbs moves the phase, not the rate, and fitting the tracks that did not lag alone
+	/// would hand the rate to one whose send-ahead wanders. A frame lagging its track's last by
+	/// more than [`STEP`] of the delay starts one; the track's frames are then judged against
+	/// its last frame before the step, and clear it once they catch up within that, as a
+	/// stall's backlog does, or once the track falls silent for a [`STEER`]. One that holds for
+	/// half the [`RATE_WINDOW`], longer than any spell of queueing the envelope passes over, is
+	/// the source's new phase, and the fit is rebased onto it.
+	fn suspected(&mut self, key: &K, arrival: &Arrival<T>, now: f64) -> bool {
+		let step = self.delay.as_secs_f64() * STEP;
+		let tracks = &self.tracks;
+		self.steer.suspect.retain(|suspected, _| {
+			suspected == key
+				|| tracks
+					.get(suspected)
+					.is_some_and(|track| arrival.arrived.saturating_duration_since(track.arrived) < STEER)
+		});
+		let lag = |arrived: Instant, decode: Decode| {
+			(since(arrived, arrival.arrived) - (arrival.decode.as_nanos() - decode.as_nanos())) as f64 / 1e9
+		};
+		match self.steer.suspect.get_mut(key) {
+			Some(suspect) => {
+				suspect.lag = lag(suspect.arrived, suspect.decode);
+				if suspect.lag <= step {
+					self.steer.suspect.remove(key);
+				}
+			}
+			None => {
+				if let Some(track) = self.tracks.get(key)
+					&& lag(track.arrived, track.decode) > step
+				{
+					let suspect = Suspect {
+						arrived: track.arrived,
+						decode: track.decode,
+						since: now,
+						lag: lag(track.arrived, track.decode),
+					};
+					self.steer.suspect.insert(key.clone(), suspect);
+				}
+			}
+		}
+		let first = (self.steer.suspect.values())
+			.map(|suspect| suspect.since)
+			.reduce(f64::min);
+		if first.is_some_and(|since| now - since >= RATE_WINDOW / 2.0) {
+			self.steer.rebase();
+		}
+		!self.steer.suspect.is_empty()
+	}
+
 	/// When a frame of `generation` decoding at `decode` goes out: on the current clock, or on the
 	/// previous one while that generation's tail is still going out.
 	pub fn at(&self, generation: u64, decode: Decode) -> Option<Instant> {
@@ -1368,7 +1571,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// When the acquisition under way ends, unless a track starts a new group first.
 	fn acquired_by(&self) -> Option<Instant> {
 		self.acquire.as_ref().map(|acquire| {
-			if acquire.grouped && self.heard(acquire) {
+			if acquire.grouped && (acquire.moved || self.clock.is_none()) && self.heard(acquire) {
 				acquire.since
 			} else {
 				self.ends(acquire)
@@ -1412,7 +1615,20 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 
 	/// When `acquire` ends: a track not yet heard from may be the one sent latest, so until
 	/// every expected track has delivered it waits, two delays at most.
+	///
+	/// One opened on a late frame waits for the backlog a stall would release behind it, whose
+	/// fresher frames land back on the clock: it ends as the first frame it holds that is on
+	/// time there falls due, so none is held past its deadline, and a delay after it began at
+	/// the latest, which a pause in the source outlasts. Ending as a held frame fell due on the
+	/// freshest frame's clock would judge a backlog read in pieces on its stalest part.
 	fn ends(&self, acquire: &Acquire<K, T>) -> Instant {
+		if let Some(clock) = self.clock.filter(|_| !acquire.moved) {
+			return (acquire.frames.iter())
+				.filter_map(|(_, frame)| self.deadline(&clock, frame.decode).filter(|due| *due >= frame.arrived))
+				.chain([acquire.since.saturating_add(self.delay)])
+				.min()
+				.expect("an end");
+		}
 		match self.heard(acquire) {
 			true => acquire.end(self.delay),
 			false => acquire.since.saturating_add(2 * self.delay),
@@ -2754,8 +2970,9 @@ mod tests {
 		stray(0).await;
 	}
 
-	/// A skipped group whose timeline carried on keeps the clock: a frame it made late is
-	/// dropped, and the next on-time frame goes out on the same generation.
+	/// A skipped group whose timeline carried on keeps the clock: the frame it made late is held
+	/// until the backlog behind it shows the stall caught up, then dropped, and the next
+	/// on-time frame goes out on the same generation, when it was due.
 	#[tokio::test(start_paused = true)]
 	async fn a_skip_keeps_the_clock() {
 		let start = kio::clock::now();
@@ -2767,10 +2984,15 @@ mod tests {
 		// Group 1 is skipped: frames from 100 ms on arrive after a 250 ms stall.
 		let stalled = start.saturating_add(Duration::from_millis(350));
 		tokio::time::advance(stalled - kio::clock::now()).await;
-		assert_eq!(buffer.push(1, arrival(stalled, 200, "a200")).unwrap(), Push::Late);
+		assert_eq!(buffer.push(1, arrival(stalled, 200, "a200")).unwrap(), Push::Queued);
 		assert_eq!(buffer.push(1, arrival(stalled, 300, "a300")).unwrap(), Push::Queued);
-		tokio::time::advance(Duration::from_millis(100)).await;
+		assert_eq!(
+			buffer.next_deadline(),
+			Some(start.saturating_add(Duration::from_millis(400)))
+		);
+		tokio::time::advance(Duration::from_millis(50)).await;
 		assert_eq!(released(&mut buffer), [("a300", 0)]);
+		assert_eq!(buffer.dropped(), 1);
 	}
 
 	/// A skip after which a frame is due more than a delay further ahead of its arrival than
@@ -3341,6 +3563,141 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// What [`lagged`] saw.
+	struct Lagged {
+		err: Option<Error>,
+		dropped: u64,
+		/// The source's rate the buffer measured at the end.
+		drift: Option<f64>,
+		/// Each frame's generation, in the order they went out.
+		out: Vec<u64>,
+		pushed: usize,
+	}
+
+	/// The buffer [`lagged`] runs: a 2 s delay, as `moq export ts --passthrough --delay 2s`.
+	const LAGGED: Duration = Duration::from_secs(2);
+
+	/// Feed `secs` of 10 fps frames of two tracks through a [`LAGGED`] buffer from a source whose
+	/// clock runs `ppm` slower than ours, each sent as it decodes with a few ms of jitter that
+	/// changes every steering step and reaching us `lag(sent)` seconds later. Output is polled
+	/// whenever a frame falls due or an acquisition ends, as the caller's timer would.
+	async fn lagged(ppm: f64, secs: f64, lag: impl Fn(f64) -> f64) -> Lagged {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let mut buffer = Buffer::new(LAGGED);
+		buffer.expect([1, 2]);
+		let mut run = Lagged {
+			err: None,
+			dropped: 0,
+			drift: None,
+			out: Vec::new(),
+			pushed: 0,
+		};
+		for k in 0..(secs * 10.0) as u64 {
+			let decode = k as f64 / 10.0;
+			let sent = decode * (1.0 + ppm * 1e-6);
+			let jitter = ((k / 20) * 3) % 5;
+			let arrived = start.saturating_add(Duration::from_secs_f64(sent + lag(sent) + jitter as f64 * 0.002));
+			while let Some(due) = buffer.next_deadline().filter(|due| *due < arrived) {
+				clock.advance(due.max(clock.now()));
+				run.out
+					.extend(released(&mut buffer).into_iter().map(|(_, generation)| generation));
+			}
+			clock.advance(arrived.max(clock.now()));
+			for track in [1, 2] {
+				let frame = Arrival {
+					arrived,
+					read: arrived,
+					decode: Decode::from_nanos((decode * 1e9).round() as i128),
+					restart: 0,
+					sync: true,
+					leading: false,
+					bytes: 0,
+					item: "v",
+				};
+				if let Err(err) = buffer.push(track, frame) {
+					run.err = Some(err);
+					return run;
+				}
+				run.pushed += 1;
+			}
+			run.out
+				.extend(released(&mut buffer).into_iter().map(|(_, generation)| generation));
+		}
+		run.dropped = buffer.dropped();
+		run.drift = buffer.drift();
+		run
+	}
+
+	/// Asserts `run` neither failed nor dropped a frame, went out in generations up to `last` in
+	/// turn, and let go of everything but what is still within the delay at the end.
+	fn assert_carried_on(run: &Lagged, last: u64, case: &str) {
+		assert!(run.err.is_none(), "{case}: {:?}", run.err);
+		assert_eq!(run.dropped, 0, "{case}");
+		assert!(run.out.is_sorted(), "{case}: a generation went out after the next");
+		assert_eq!(run.out.last(), Some(&last), "{case}");
+		let held = 2 * ((LAGGED.as_secs_f64() * 10.0).ceil() as usize + 1);
+		assert!(
+			run.out.len() + held >= run.pushed,
+			"{case}: {} of {} went out",
+			run.out.len(),
+			run.pushed
+		);
+	}
+
+	/// A source that pauses and resumes where it stopped, as a playout server or a stalled
+	/// encoder does, has every later frame reach us the pause behind its slot. A pause the delay
+	/// absorbs keeps the clock and the output unbroken; one past it re-acquires the clock once,
+	/// a delay behind the frames after it, so the output pauses where the source did. Neither
+	/// drops a frame nor reads the lag as drift, whether the export has run 7.5 s, with a few
+	/// floors fitted, or 120 s, and with the source's clock on ours or 25 ppm either side.
+	#[tokio::test(start_paused = true)]
+	async fn a_paused_source_carries_on() {
+		for at in [7.5, 120.0] {
+			for (pause, last) in [(1.0, 0), (2.5, 1)] {
+				for ppm in [0.0, 25.0, -25.0] {
+					let secs = at + RATE_WINDOW / 2.0 + RATE_WINDOW;
+					let run = lagged(ppm, secs, |sent| if sent >= at { pause } else { 0.0 }).await;
+					let case = format!("{pause} s pause at {at} s, {ppm} ppm");
+					assert_carried_on(&run, last, &case);
+					let drift = run.drift.expect("a measurement") * 1e6;
+					assert!((drift + ppm).abs() < 1.0, "{case}: measured {drift} ppm");
+				}
+			}
+		}
+	}
+
+	/// A 1.1 s stall that then drains 10 % faster than the media lags no frame past its
+	/// deadline: the output goes out unbroken on the clock it had.
+	#[tokio::test(start_paused = true)]
+	async fn a_stall_that_drains_keeps_the_clock() {
+		for at in [7.5, 120.0] {
+			for ppm in [0.0, 25.0, -25.0] {
+				let run = lagged(ppm, at + 400.0, |sent| match sent >= at {
+					true => (1.1 - (sent - at) / 11.0).max(0.0),
+					false => 0.0,
+				})
+				.await;
+				assert_carried_on(&run, 0, &format!("stall at {at} s, {ppm} ppm"));
+			}
+		}
+	}
+
+	/// A source that falls a delay further behind again before the clock it was re-acquired on
+	/// has steered once is not one a re-acquisition fixes: the push fails, so a supervisor
+	/// restarts the export, rather than drop every frame.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_the_resync_does_not_fix_fails() {
+		let run = lagged(0.0, 60.0, |sent| match sent {
+			_ if sent < 20.0 => 0.0,
+			_ if sent < 21.0 => 2.5,
+			_ => 5.0,
+		})
+		.await;
+		assert!(matches!(run.err, Some(Error::Lag)), "{:?}", run.err);
 	}
 
 	/// A source within what the clock may follow never fails, though its first frames reached
