@@ -929,7 +929,10 @@ enum Ending {
 	Open,
 	/// [`MoqSession::cancel`] aborted the session; `drain` records a later [`MoqSession::shutdown`],
 	/// which reports `err` rather than racing the abort.
-	Cancelled { err: MoqError, drain: bool },
+	Cancelled {
+		err: MoqError,
+		drain: bool,
+	},
 	Draining(Shutdown),
 }
 

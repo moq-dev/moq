@@ -58,9 +58,10 @@ class Session:
         A client session resolves when its connection stops for good: it raises the
         terminal error when the connection gave up, and returns normally after a local
         :meth:`cancel`. After :meth:`shutdown`, it waits for the drain and raises
-        delivery failures, or raises the cancel's error if :meth:`cancel` came first. Transient drops the reconnect loop rides out
-        do not resolve this; watch :meth:`state_changed` for those. A server-accepted session
-        reports a requested drain's result, otherwise raises the session's close reason."""
+        delivery failures, or raises the cancel's error if :meth:`cancel` came first.
+        Transient drops the reconnect loop rides out do not resolve this; watch
+        :meth:`state_changed` for those. A server-accepted session reports a requested
+        drain's result, otherwise raises the session's close reason."""
         await self._inner.closed()
 
     def state(self) -> ConnectionState:

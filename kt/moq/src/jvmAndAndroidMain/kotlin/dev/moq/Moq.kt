@@ -109,8 +109,8 @@ internal constructor(
     /**
      * Request a draining close now; await `session.closed()` for its result, then [close] to
      * release the session. `moq-lite-05` and newer wait for the peer to receive finished tails;
-     * older Lite versions and IETF wait only for transport ACKs. After `session.cancel()` there
-     * is nothing to drain, and `session.closed()` throws the cancel's error.
+     * older Lite versions and IETF wait only for transport ACKs. After `session.cancel()` there is
+     * nothing to drain, and `session.closed()` throws the cancel's error.
      */
     fun shutdown() {
         session.shutdown()
