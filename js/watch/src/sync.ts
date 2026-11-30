@@ -614,6 +614,15 @@ export class Sync {
 	 */
 	readonly video = new Signal<boolean>(true);
 
+	/**
+	 * Whether a group's delay applies: linked to an open shared sync and in step with it. The latency
+	 * controls show the delay then but don't set it; refused, out of step, or once the group closes,
+	 * the member plays alone at its own, which they set again.
+	 * @internal
+	 */
+	readonly grouped: Getter<boolean>;
+	#grouped = new Signal(false);
+
 	// Created after the clock, which refuses a renamed input before anything needs closing.
 	#signals: Effect;
 
@@ -623,6 +632,7 @@ export class Sync {
 		this.in = this.#clock.in;
 		this.out = this.#clock.out;
 		this.playing = this.#clock.playing;
+		this.grouped = this.#grouped;
 
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runTarget.bind(this));
@@ -632,6 +642,13 @@ export class Sync {
 		this.#signals.run(this.#runDelay.bind(this));
 		this.#signals.run(this.#runMaxDelay.bind(this));
 		this.#signals.run(this.#runStartup.bind(this));
+		this.#signals.run(this.#runGrouped.bind(this));
+	}
+
+	#runGrouped(effect: Effect): void {
+		const group = effect.get(this.in.sync);
+		const open = group !== undefined && !effect.get(group.#clock.closed);
+		this.#grouped.set(open && !effect.get(this.out.outOfSync));
 	}
 
 	/**

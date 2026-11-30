@@ -49,12 +49,11 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 	globalThis.requestAnimationFrame = () => 0;
 	globalThis.cancelAnimationFrame = () => {};
 
-	const group = new Signal<object | undefined>({});
-	const outOfSync = new Signal(false);
+	const grouped = new Signal(true);
 	const delay = new Signal<unknown>("auto");
 	const watch = {
 		controls: { delay },
-		sync: { in: { sync: group }, out: { delay: new Signal(Duration.millis(300)), outOfSync } },
+		sync: { grouped, out: { delay: new Signal(Duration.millis(300)) } },
 		get delay() {
 			return delay.peek();
 		},
@@ -81,17 +80,18 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 		chips[3].listeners.get("click")?.({});
 		expect(delay.peek()).toBe("auto");
 
-		// Out of step, the member plays alone at its own delay, which the presets set again.
-		outOfSync.set(true);
+		// Once the group's delay no longer applies, as out of step, the member plays alone at its own
+		// delay, which the presets set again.
+		grouped.set(false);
 		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
 		chips[2].listeners.get("click")?.({});
 		expect(delay.peek()).toEqual(Duration.millis(250));
-		outOfSync.set(false);
+		grouped.set(true);
 		delay.set("auto");
 
-		// Out of the group, likewise.
-		group.set(undefined);
+		// Likewise once it applies and lets go again, as when the group closes.
+		grouped.set(false);
 		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
 		expect(auto.classes.has("chip--active")).toBe(true);

@@ -1250,6 +1250,41 @@ describe("group", () => {
 		},
 	);
 
+	it("reports the group's delay as applying only while linked to an open group and in step", async () => {
+		const groupSignal = new Signal<Sync | undefined>(new Sync({ cap: Duration.millis(500) }));
+		const group = groupSignal.peek();
+		const a = new Sync({ sync: groupSignal, clock: zero(1000) });
+		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = member(group, 1000);
+		const c = member(group, 1000);
+		await flush();
+		expect(a.grouped.peek()).toBe(true);
+
+		// Out of step, A plays alone at its own delay: it trails B and C by 2s, past the cap.
+		video.received(Duration.millis(1000), at(7000));
+		b.video.received(Duration.millis(1000), at(5000));
+		c.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(true);
+		expect(a.grouped.peek()).toBe(false);
+
+		// Back in step, then the group closes while A stays linked: A plays alone again.
+		video.reset();
+		video.received(Duration.millis(3000), at(7050));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(a.grouped.peek()).toBe(true);
+		group?.close();
+		await flush();
+		expect(a.grouped.peek()).toBe(false);
+
+		groupSignal.set(undefined);
+		await flush();
+		expect(a.grouped.peek()).toBe(false);
+
+		for (const sync of [a, b.sync, c.sync]) sync.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();

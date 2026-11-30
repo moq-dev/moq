@@ -3,7 +3,7 @@ import type { Effect } from "@moq/signals";
 import { formatMillis } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element";
-import { bufferControl, grouped } from "./buffer-control";
+import { bufferControl } from "./buffer-control";
 
 type Preset = { label: string; value: "auto" | number };
 
@@ -25,7 +25,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const buttons = PRESETS.map((preset) => {
 		const chip = DOM.create("button", { className: "chip", type: "button" }, preset.label);
 		parent.event(chip, "click", () => {
-			if (grouped(watch)) return;
+			if (watch.sync.grouped.peek()) return;
 			watch.delay = preset.value === "auto" ? "auto" : Duration.millis(preset.value);
 		});
 		chips.appendChild(chip);
@@ -34,7 +34,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const held = grouped(watch, effect);
+		const held = effect.get(watch.sync.grouped);
 		for (const { preset, chip } of buttons) {
 			const active =
 				preset.value === "auto"
@@ -57,7 +57,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const held = grouped(watch, effect);
+		const held = effect.get(watch.sync.grouped);
 		const delay = effect.get(watch.sync.out.delay);
 		const suffix = held ? " (group)" : mode === "auto" ? " (auto)" : "";
 		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;

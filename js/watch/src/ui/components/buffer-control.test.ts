@@ -34,11 +34,10 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 	globalThis.requestAnimationFrame = () => 0;
 	globalThis.cancelAnimationFrame = () => {};
 
-	const group = new Signal<object | undefined>({});
-	const outOfSync = new Signal(false);
+	const grouped = new Signal(true);
 	const delay = new Signal<unknown>("auto");
 	const watch = {
-		sync: { in: { sync: group }, out: { delay: new Signal(Duration.millis(300)), outOfSync } },
+		sync: { grouped, out: { delay: new Signal(Duration.millis(300)) } },
 		get delay() {
 			return delay.peek();
 		},
@@ -56,16 +55,17 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 		press();
 		expect(delay.peek()).toBe("auto");
 
-		// Out of step, the member plays alone at its own delay, which the control sets again.
-		outOfSync.set(true);
+		// Once the group's delay no longer applies, as out of step, the member plays alone at its own
+		// delay, which the control sets again.
+		grouped.set(false);
 		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
-		outOfSync.set(false);
+		grouped.set(true);
 		delay.set("auto");
 
-		// Out of the group, likewise.
-		group.set(undefined);
+		// Likewise once it applies and lets go again, as when the group closes.
+		grouped.set(false);
 		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));

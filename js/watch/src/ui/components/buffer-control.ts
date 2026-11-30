@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import type { Effect, Getter } from "@moq/signals";
+import type { Effect } from "@moq/signals";
 import type { BufferedRanges } from "../..";
 import type MoqWatch from "../../element";
 
@@ -8,16 +8,6 @@ const MIN_RANGE = 0;
 const RANGE_STEP = 10;
 const DEFAULT_MAX = 4000;
 const LABEL_WIDTH = 48;
-
-/**
- * Whether the member plays in step with a `<moq-sync>`, whose delay then applies: the latency controls
- * show it but don't set it. Out of step or refused, the member plays alone at its own, which they set again.
- * Subscribes through `effect` when given, else peeks.
- */
-export function grouped(watch: MoqWatch, effect?: Effect): boolean {
-	const get = <T>(signal: Getter<T>) => (effect ? effect.get(signal) : signal.peek());
-	return get(watch.sync.in.sync) !== undefined && !get(watch.sync.out.outOfSync);
-}
 
 function drawRanges(
 	canvas: HTMLCanvasElement,
@@ -139,8 +129,9 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	let dragging = false;
 	let hasInteracted = false;
 
+	// While a group's delay applies, the control shows the delay but doesn't set it.
 	parent.run((effect) => {
-		const disabled = grouped(watch, effect);
+		const disabled = effect.get(watch.sync.grouped);
 		viz.setAttribute("aria-disabled", disabled.toString());
 		viz.tabIndex = disabled ? -1 : 0;
 		help.style.display = disabled || hasInteracted ? "none" : "";
@@ -171,7 +162,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	};
 
 	parent.event(viz, "mousedown", (e) => {
-		if (grouped(watch)) return;
+		if (watch.sync.grouped.peek()) return;
 		dragging = true;
 		viz.classList.add("buffer-visualization--dragging");
 		interact();
@@ -189,7 +180,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(viz, "keydown", (e) => {
-		if (grouped(watch)) return;
+		if (watch.sync.grouped.peek()) return;
 		let delta = 0;
 		if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 			delta = RANGE_STEP;
