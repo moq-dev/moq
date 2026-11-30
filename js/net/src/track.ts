@@ -5186,6 +5186,11 @@ export class Subscriber {
 		const stale: Run[] = [];
 		for (const covered of fills.covered(start, end, asker)) {
 			drift ??= this.#drift();
+			// Under no budget nothing expires, so the first run still owed ends the look.
+			if (drift.budget.isUniform() && drift.budget.widest() === NO_MAX_DELAY) {
+				owed = covered.start;
+				break;
+			}
 			// A stretch under one budget with no group the cache let go of inside it shares one
 			// successor, so its newest key judges it. One that landed late restarts the clock of the
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
