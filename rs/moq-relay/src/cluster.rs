@@ -2721,9 +2721,7 @@ impl Cluster {
 					None => drop(serving),
 				}
 			},
-			async {
-				while retiring.next().await.is_some() {}
-			}
+			async { while retiring.next().await.is_some() {} }
 		);
 		Ok(())
 	}

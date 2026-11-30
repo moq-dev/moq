@@ -249,9 +249,8 @@ impl SessionRegistration {
 /// `Session` (or the producers held by the element) tears it down.
 pub(crate) struct Session {
 	join: tokio::task::JoinHandle<()>,
-	/// The reconnect loop's only handle, which [`stop`](Self::stop) takes to end it. Dropping it
-	/// with the session tears the loop down.
-	connection: Option<moq_tokio::Connecting>,
+	/// The reconnect loop, held so [`stop`](Self::stop) can end it.
+	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before the process exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -335,7 +334,7 @@ impl Session {
 		Ok((
 			Self {
 				join,
-				connection: Some(reconnect),
+				connection: reconnect,
 				client,
 				status,
 				send_bandwidth,
@@ -397,14 +396,11 @@ impl Session {
 	/// Aborting only cancels the loop at its next await point, and a worker may be mid-dial. Without the
 	/// wait, that dial outlives the state change an application waits on before it exits (`gst-launch`
 	/// right after NULL).
-	pub fn stop(mut self) {
+	pub fn stop(self) {
 		self.join.abort();
-		let monitor = self.connection_stats.clone();
-		if let Some(connecting) = self.connection.take() {
-			crate::connection::end(connecting);
-		}
+		self.connection.abort(moq_net::Error::Cancel);
 		crate::block_on(async {
-			crate::connection::closed(&monitor).await;
+			crate::connection::closed(&self.connection_stats).await;
 			// A clone, since `Drop` keeps the fields in place; it closes the shared endpoint.
 			self.client.clone().close().await;
 		});
@@ -679,12 +675,11 @@ mod tests {
 	// The losing order of a stop: the status task polls only after the loop it follows has ended.
 	#[test]
 	fn a_local_stop_is_not_a_session_failure() {
-		let (mut session, monitor) = started();
+		let (session, monitor) = started();
 		let completion = session.completion();
 		let status = session.status().clone();
-		let connecting = session.connection.take().unwrap();
-		let watched = Watched::new(&connecting);
-		crate::connection::end(connecting);
+		let watched = Watched::new(&session.connection);
+		session.connection.abort(moq_net::Error::Cancel);
 		crate::block_on(crate::connection::closed(&monitor));
 		crate::block_on(forward_registered(
 			watched,

@@ -157,7 +157,7 @@ impl SessionController {
 		let join = RUNTIME.spawn(STREAMING.scope(element.clone(), async move {
 			let result = task.await;
 			// A session that ends on its own releases the transport now rather than at stop.
-			crate::connection::end(task_connection);
+			task_connection.abort(moq_net::Error::Cancel);
 			// Stopping cuts the session short, which is not a failure.
 			if let Err(err) = result
 				&& !*shutdown_rx.borrow()
@@ -215,7 +215,7 @@ impl SessionController {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
 			let monitor = connection.monitor();
-			crate::connection::end(connection);
+			connection.abort(moq_net::Error::Cancel);
 			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
@@ -3877,16 +3877,11 @@ mod session_tests {
 		let monitor = connection.monitor();
 		let weak = element.downgrade();
 		let origin = origin.consume();
-		let session = SessionController::spawn(
-			client,
-			connection,
-			element.downgrade(),
-			move |shutdown| async move {
-				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_path(&origin, "room", std::future::pending())
-					.await
-			},
-		);
+		let session = SessionController::spawn(client, connection, element.downgrade(), move |shutdown| async move {
+			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
+				.follow_path(&origin, "room", std::future::pending())
+				.await
+		});
 		(session, monitor)
 	}
 

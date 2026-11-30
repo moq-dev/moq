@@ -932,7 +932,9 @@ pub struct Connection {
 
 impl std::fmt::Debug for Connection {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Connection").field("state", &self.monitor().state()).finish()
+		f.debug_struct("Connection")
+			.field("state", &self.monitor().state())
+			.finish()
 	}
 }
 
@@ -947,7 +949,7 @@ impl std::fmt::Debug for Connection {
 /// [`Client::with_dials`]: call [`Client::connect`] again. Only an established session
 /// reconnects.
 ///
-/// Clones share the dial, and dropping the last cancels it. The handles it exposes are the
+/// Clones share the dial: dropping the last, or [`abort`](Self::abort), cancels it. The handles it exposes are the
 /// [`Connection`]'s own, so tracks can reserve bandwidth and a watcher can read progress while
 /// the first dial runs.
 #[derive(Clone)]
@@ -972,6 +974,13 @@ impl Connecting {
 			Err(state) => stopped(&state),
 		};
 		Poll::Ready(res.map(|()| self.connection.clone()))
+	}
+
+	/// Stop the loop now, for every clone, closing a session already established with `err`;
+	/// see [`Connection::abort`]. Awaiting a clone then returns [`Error::Stopped`] if no session
+	/// was established.
+	pub fn abort(&self, err: moq_net::Error) {
+		self.connection.abort(err);
 	}
 
 	/// Observe the first dial's progress, and the connection's after it.
@@ -2269,13 +2278,10 @@ mod tests {
 		let dead_a = dead().await;
 		let dead_b = dead().await;
 		let addrs = Addrs::collect([dead_a, dead_b, live.clone()]).expect("not empty");
-		let connection = kio::clock::timeout(
-			WALK_TIMEOUT,
-			client().with_reconnect(false).connect(addrs),
-		)
-		.await
-		.expect("the walk must not hang")
-		.expect("the live address must connect");
+		let connection = kio::clock::timeout(WALK_TIMEOUT, client().with_reconnect(false).connect(addrs))
+			.await
+			.expect("the walk must not hang")
+			.expect("the live address must connect");
 		assert_eq!(connection.connects(), 1);
 		assert!(
 			sessions.recv().await.is_some(),
@@ -3093,10 +3099,7 @@ mod tests {
 			"{:?}",
 			state.phase
 		);
-		assert!(
-			connection.version().is_some(),
-			"the handle dropped the serving session"
-		);
+		assert!(connection.version().is_some(), "the handle dropped the serving session");
 		assert!(
 			connection
 				.draining()
@@ -3169,7 +3172,9 @@ mod tests {
 			.init(Default::default())
 			.unwrap()
 			.with_subscriber(subscriber.clone())
-			.connect(url(&format!("tcp://{HOST}:1/"))).await.unwrap();
+			.connect(url(&format!("tcp://{HOST}:1/")))
+			.await
+			.unwrap();
 		let monitor = connection.monitor();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let _reading = reading(&origin, &subscriber, "cam").await;
@@ -3221,7 +3226,9 @@ mod tests {
 			.init(Default::default())
 			.unwrap()
 			.with_subscriber(subscriber.clone())
-			.connect(url(&format!("tcp://{addr}/"))).await.unwrap();
+			.connect(url(&format!("tcp://{addr}/")))
+			.await
+			.unwrap();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let reading = reading(&origin, &subscriber, "cam").await;
 
@@ -3264,10 +3271,7 @@ mod tests {
 			.unwrap()
 			.connect(url(&format!("tcp://{addr}/")));
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
-		let connection = kio::clock::timeout(WAIT, connection)
-			.await
-			.unwrap()
-			.unwrap();
+		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
 
 		let hold = connection.hold();
 		let drained = tokio::spawn(connection.drain(DRAIN));
@@ -3341,7 +3345,9 @@ mod tests {
 			.init(Default::default())
 			.unwrap()
 			.with_subscriber(subscriber.clone())
-			.connect(url(&format!("tcp://{addr}/"))).await.unwrap();
+			.connect(url(&format!("tcp://{addr}/")))
+			.await
+			.unwrap();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let reading = reading(&origin, &subscriber, "cam").await;
 
@@ -3714,7 +3720,6 @@ mod tests {
 		let connection = client
 			.with_publisher(&publish)
 			.connect("moqt://relay.example.com/".parse::<Url>().unwrap())
-			
 			.await
 			.expect("the dial failed");
 
@@ -3730,10 +3735,10 @@ mod tests {
 		);
 	}
 
-	/// With dials, a peer unreachable at first is retried instead of ending the loop: every dial
-	/// asks for its own tokens and reads why the last one failed, and failing one ends the loop.
+	/// With dials, a peer unreachable at first ends the first connect as fixed tokens do, closing
+	/// the dials it took. Connecting again with fresh dials, as an app retries, reaches the peer.
 	#[tokio::test(start_paused = true)]
-	async fn dials_retry_a_peer_unreachable_at_first() {
+	async fn dials_fail_fast_until_established() {
 		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
 		let config = crate::connect::Config {
 			version: vec![version],
@@ -3746,7 +3751,7 @@ mod tests {
 			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
 				let attempt = counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				Box::pin(async move {
-					if attempt < 2 {
+					if attempt == 0 {
 						return Err(Error::Io(std::sync::Arc::new(std::io::Error::other("unreachable"))));
 					}
 					let versions = moq_net::Versions::from(version);
@@ -3800,41 +3805,52 @@ mod tests {
 			},
 		));
 
-		let dials = Dials::new();
-		let answerer = dials.clone();
-		let failures = tokio::spawn(async move {
-			let mut failures = Vec::new();
-			while let Some(dial) = answerer.next().await {
-				failures.push(dial.failure().map(ToString::to_string));
-				dial.present(vec![format!("sig-{}", failures.len()).parse().unwrap()]);
-			}
-			failures
-		});
-		let client = client.with_dials(dials);
+		// Answer every dial, recording why the last one failed, until the dials end.
+		let answer = |dials: &Dials| {
+			let answerer = dials.clone();
+			tokio::spawn(async move {
+				let mut failures = Vec::new();
+				while let Some(dial) = answerer.next().await {
+					failures.push(dial.failure().map(ToString::to_string));
+					dial.present(vec![format!("sig-{}", failures.len()).parse().unwrap()]);
+				}
+				failures
+			})
+		};
 		let url = "moqt://relay.example.com/".parse::<Url>().unwrap();
-		let connection = client
+
+		let dials = Dials::new();
+		let failures = answer(&dials);
+		let err = client
+			.clone()
+			.with_dials(dials)
 			.connect(url.clone())
-			
 			.await
-			.expect("gave up on a peer unreachable at first");
-		assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
+			.expect_err("retried a peer unreachable at first");
+		assert!(err.to_string().contains("unreachable"), "{err}");
+		assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+		assert_eq!(
+			failures.await.unwrap(),
+			[None],
+			"the failed connect left its dials open"
+		);
+
+		let dials = Dials::new();
+		let failures = answer(&dials);
+		let client = client.with_dials(dials);
+		let connection = client.connect(url.clone()).await.expect("the retry connected");
 		// The dials serve one connection: a clone's later one ends instead of sharing them.
-		let again = client.clone().connect(url).await;
-		let err = again.err().expect("a second connection shared the dials");
+		let err = client
+			.clone()
+			.connect(url)
+			.await
+			.expect_err("a second connection shared the dials");
 		assert_eq!(
 			err.to_string(),
 			Error::from(moq_net::reconnect::Failure::Taken).to_string()
 		);
 		connection.close().await.unwrap();
-		let failures = failures.await.unwrap();
-		assert_eq!(failures.len(), 3);
-		assert!(failures[0].is_none());
-		assert!(
-			failures[1..]
-				.iter()
-				.all(|failure| failure.as_deref().is_some_and(|f| f.contains("unreachable"))),
-			"{failures:?}"
-		);
+		assert_eq!(failures.await.unwrap(), [None]);
 	}
 }
 

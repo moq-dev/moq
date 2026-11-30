@@ -7986,10 +7986,10 @@ async fn wait_phase(
 	Ok(state)
 }
 
-/// A failing first dial ends the session with its error, even after its Client is released,
-/// rather than retrying: nothing has ever connected, so the cause is likely setup.
+/// A failing first dial ends the connect with its error rather than retrying: nothing has ever
+/// connected, so the cause is likely setup.
 #[tokio::test]
-async fn session_state_names_a_failing_first_dial() {
+async fn connect_names_a_failing_first_dial() {
 	// Nextest runs each test in its own process, so this one starts the runtime on a clock
 	// only it moves: the dial times out when the test says, not when the host is slow.
 	assert!(
@@ -8011,11 +8011,8 @@ async fn session_state_names_a_failing_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
-	let state = session.state();
-	assert!(matches!(state.phase, MoqConnectionPhase::Connecting { .. }));
-	assert_eq!(state.connects, 0);
-	drop(client);
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn(async move { client.connect(url).await.err() });
 	// The dial fixes its deadline before it sends, so once its first packet lands, passing
 	// the timeout fails it.
 	kio::clock::timeout(TIMEOUT, silent.recv_from(&mut [0; 2048]))
@@ -8023,22 +8020,8 @@ async fn session_state_names_a_failing_first_dial() {
 		.unwrap()
 		.unwrap();
 	clock.advance(DIAL).unwrap();
-	let state = kio::clock::timeout(TIMEOUT, session.state_changed(state.revision))
-		.await
-		.unwrap()
-		.unwrap();
-	assert!(
-		matches!(
-			state.phase,
-			MoqConnectionPhase::Closed {
-				failure: Some(MoqError::Connect { .. })
-			}
-		),
-		"{:?}",
-		state.phase
-	);
-	assert_eq!(state.connects, 0);
-	assert!(matches!(session.closed().await, Err(MoqError::Connect { .. })));
+	let err = kio::clock::timeout(TIMEOUT, connecting).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Connect { .. })), "{err:?}");
 }
 
 /// The accepting side of a session reports its own lifecycle, and the client reads the
@@ -8063,7 +8046,11 @@ async fn session_state_reports_an_accepted_session() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		async move { client.connect(url).await }
+	});
 	let request = kio::clock::timeout(TIMEOUT, server.accept())
 		.await
 		.unwrap()
@@ -8073,13 +8060,14 @@ async fn session_state_reports_an_accepted_session() {
 		.await
 		.unwrap()
 		.unwrap();
-	let connected = kio::clock::timeout(
-		TIMEOUT,
-		wait_phase(&session, |phase| matches!(phase, MoqConnectionPhase::Connected { .. })),
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	// Connect resolves only once the session is established.
+	let session = kio::clock::timeout(TIMEOUT, connecting)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	let connected = session.state();
+	assert!(matches!(connected.phase, MoqConnectionPhase::Connected { .. }));
 	assert_eq!(connected.connects, 1);
 	let initial_accepted = accepted.state();
 	assert!(matches!(initial_accepted.phase, MoqConnectionPhase::Connected { .. }));
@@ -8303,12 +8291,11 @@ async fn one_shot_client_close_surfaces_through_closed() {
 	server.cancel();
 }
 
-/// A rejection at the MoQ layer reaches the client as an untyped transport
-/// close, which the reconnect loop retries like any other drop. One-shot mode
-/// is how a caller observes the rejection directly; mirrors py
-/// test_server_request_close, which drives the same path through the bindings.
+/// A rejection at the MoQ layer refuses the first session before it is established, so connect
+/// returns it; mirrors py test_server_request_close, which drives the same path through the
+/// bindings.
 #[tokio::test]
-async fn rejected_session_surfaces_through_closed() {
+async fn rejected_session_fails_the_connect() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8340,15 +8327,11 @@ async fn rejected_session_surfaces_through_closed() {
 	})
 	.unwrap();
 
-	// The connect is optimistic, so the rejection lands as the session's terminal close.
-	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+	let err = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
 		.expect("connect timed out")
-		.expect("connect failed");
-	let err = kio::clock::timeout(TIMEOUT, cs.closed())
-		.await
-		.expect("closed timed out")
-		.expect_err("a rejected session must surface as an error");
+		.err()
+		.expect("a rejected session must fail the connect");
 	assert!(err.is_auth(), "an unauthorized rejection read as {err:?}");
 
 	reject.abort();
@@ -8776,8 +8759,9 @@ async fn session_protocol_codes_cross_the_ffi() {
 		server.cancel();
 	}
 }
+/// Cancelling the client aborts a connect whose first dial is still running.
 #[tokio::test]
-async fn cancelling_a_session_aborts_its_first_dial() {
+async fn cancelling_the_client_aborts_its_first_dial() {
 	let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	let addr = silent.local_addr().unwrap();
 	let client = MoqClient::new(MoqClientConfig {
@@ -8791,18 +8775,22 @@ async fn cancelling_a_session_aborts_its_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
-	let revision = session.state().revision;
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		async move { client.connect(url).await.err() }
+	});
+	// Its first packet shows the dial is under way.
+	kio::clock::timeout(TIMEOUT, async {
+		silent.set_nonblocking(true).unwrap();
+		let silent = tokio::net::UdpSocket::from_std(silent).unwrap();
+		silent.recv_from(&mut [0; 2048]).await.unwrap();
+	})
+	.await
+	.unwrap();
 	client.cancel();
-	session.cancel(0);
-	kio::clock::timeout(TIMEOUT, session.closed()).await.unwrap().unwrap();
-	let state = session.state_changed(revision).await.unwrap();
-	assert!(matches!(state.phase, MoqConnectionPhase::Closed { .. }));
-	assert_eq!(state.connects, 0);
-	assert!(matches!(
-		session.state_changed(state.revision).await,
-		Err(MoqError::Closed)
-	));
+	let err = kio::clock::timeout(TIMEOUT, connecting).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Cancelled)), "{err:?}");
 }
 
 #[tokio::test]

@@ -91,12 +91,7 @@ async fn main() -> anyhow::Result<()> {
 		let audio_track = write(catalog.audio(track, Container::legacy(Kind::Audio), config)?, audio())?;
 		catalog.finish()?;
 
-		let session = client
-			.clone()
-			.with_publisher(&origin)
-			.connect(url)
-			.established()
-			.await?;
+		let session = client.clone().with_publisher(&origin).connect(url).await?;
 		route.announce()?;
 		println!("hls ready");
 		let mut commands = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -111,12 +106,7 @@ async fn main() -> anyhow::Result<()> {
 		return Ok(());
 	}
 
-	let session = client
-		.clone()
-		.with_subscriber(origin.clone())
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_subscriber(origin.clone()).connect(url).await?;
 	kio::clock::timeout(Duration::from_secs(30), async {
 		let broadcast = origin
 			.consume()

@@ -317,7 +317,6 @@ mod tests {
 				.with_publisher(publisher.origin.consume())
 				.with_reconnect(false)
 				.connect(fixture.url.clone())
-				
 				.await
 				.expect("publisher connects");
 

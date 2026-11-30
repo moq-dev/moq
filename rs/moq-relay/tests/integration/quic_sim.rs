@@ -153,7 +153,6 @@ fn a_drain_waits_on_no_vanished_peer() {
 		let _vanished = client(&network, PUBLISHER, &relay)
 			.with_reconnect(false)
 			.connect(url)
-			.established()
 			.await
 			.expect("connect");
 		let gone = SocketAddr::new(PUBLISHER, CLIENT_PORT);

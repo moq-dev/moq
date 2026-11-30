@@ -72,7 +72,6 @@ async fn main() -> anyhow::Result<()> {
 		.with_publisher(&origin)
 		.with_subscriber(origin.clone())
 		.connect(args.url)
-		.established()
 		.await?;
 	let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
 	if args.role == "publish" {

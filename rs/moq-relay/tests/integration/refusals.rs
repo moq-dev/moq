@@ -124,7 +124,7 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 		true => client().with_publisher(origin.consume()),
 		false => client().with_subscriber(origin),
 	};
-	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout");
 	if let Ok(session) = connected {
@@ -324,7 +324,7 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		let connection = client()
 			.with_reconnect(false)
 			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
-		let session = connection.established().await.unwrap();
+		let session = connection.await.unwrap();
 		session.abort(error);
 		kio::clock::timeout(TIMEOUT, async {
 			loop {

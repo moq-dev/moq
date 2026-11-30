@@ -104,7 +104,6 @@ async fn run(relay: bool, js_publishes: bool) {
 					.with_subscriber(local.clone())
 					.with_reconnect(false)
 					.connect(url.clone())
-					.established()
 					.await
 					.unwrap(),
 			);
@@ -204,7 +203,6 @@ async fn run(relay: bool, js_publishes: bool) {
 					.with_publisher(&local)
 					.with_reconnect(false)
 					.connect(url.clone())
-					.established()
 					.await
 					.unwrap(),
 			);

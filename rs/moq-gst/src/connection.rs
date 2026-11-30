@@ -130,6 +130,18 @@ impl Settings {
 	}
 }
 
+/// Wait until the reconnect loop `monitor` follows has closed.
+pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
+	use moq_tokio::connection::Phase;
+	let mut state = monitor.state();
+	while !matches!(state.phase, Phase::Closed { .. }) {
+		match monitor.state_changed(state.revision).await {
+			Ok(next) => state = next,
+			Err(_) => break,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -203,25 +215,5 @@ mod tests {
 		assert!(quic.keylog.is_some());
 		settings.set("connect-version", &"moq-lite-99".to_value());
 		assert!(settings.resolve().unwrap_err().to_string().contains("moq-lite-99"));
-	}
-}
-
-/// Stop the reconnect loop `connecting` holds the last handle to, whether or not a session was
-/// established: abort the live session, then drop the dial, which ends the loop.
-pub(crate) fn end(connecting: moq_tokio::Connecting) {
-	if let std::task::Poll::Ready(Ok(connection)) = connecting.poll_established(&kio::Waiter::noop()) {
-		connection.abort(moq_net::Error::Cancel);
-	}
-}
-
-/// Wait until the reconnect loop `monitor` follows has closed.
-pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
-	use moq_tokio::connection::Phase;
-	let mut state = monitor.state();
-	while !matches!(state.phase, Phase::Closed { .. }) {
-		match monitor.state_changed(state.revision).await {
-			Ok(next) => state = next,
-			Err(_) => break,
-		}
 	}
 }

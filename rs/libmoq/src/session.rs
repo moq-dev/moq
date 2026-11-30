@@ -238,11 +238,14 @@ impl Session {
 			let res = ffi::run(publish_driver.watch(consume_driver.watch(Box::pin(async move {
 				tokio::select! {
 					// close() requested: drain what the session queued, then close it. Before a
-					// session is established there is nothing to drain: dropping the dial cancels it.
+					// session is established there is nothing to drain: the dial just stops.
 					_ = closed => match connecting.poll_established(&kio::Waiter::noop()) {
 						std::task::Poll::Ready(Ok(connection)) => connection.close().await.map_err(map_connect_error),
 						std::task::Poll::Ready(Err(err)) => Err(map_connect_error(err)),
-						std::task::Poll::Pending => Ok(()),
+						std::task::Poll::Pending => {
+							connecting.abort(moq_net::Error::Cancel);
+							Ok(())
+						}
 					},
 					res = Self::report(callback, &connecting, &monitor) => res,
 				}

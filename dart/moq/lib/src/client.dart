@@ -56,11 +56,9 @@ final class ConnectOptions {
   /// The WebSocket fallback raced against QUIC for `http(s)` URLs.
   final WebSocketConfig? websocket;
 
-  /// Set true for a one-shot dial. By default a session whose credential the peer accepted,
-  /// or that the peer drained with a GOAWAY (or, on moq-lite 03/04, which never answer it,
-  /// that stayed up 1s), redials with backoff whenever the transport
-  /// drops; before then, a failed dial or a closed session, such as a refused
-  /// credential, ends it with that error instead.
+  /// Set true for a one-shot dial. By default an established session redials
+  /// with backoff whenever the transport drops. The first dial never retries:
+  /// [Moq.connect] throws its error instead.
   final bool once;
 
   /// Retry pacing for the automatic reconnect.
@@ -188,7 +186,7 @@ void logLevel(String level) => moqLogLevel(level: level);
 final class Moq {
   final Client _client;
 
-  /// The connecting or connected raw MoQ session, disposed by [close].
+  /// The established raw MoQ session, disposed by [close].
   final Session session;
 
   Future<void>? _closing;
@@ -197,10 +195,13 @@ final class Moq {
 
   /// Connect to a relay at [url].
   ///
-  /// Resolves without waiting for the dial, which runs in the background:
-  /// watch `session.state()` for its progress, and await `session.closed()`
-  /// for the error a failed first dial or a refused credential ends it with.
-  /// A config the native side cannot use throws here.
+  /// Resolves once the first session is established: the peer accepted its
+  /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
+  /// never answer it, it stayed up 1s. Throws the first dial's error instead,
+  /// such as `ConnectMoqException` or a refused credential (see `isAuth`),
+  /// and never retries it: call again to retry. Once established, watch
+  /// `session.state()` for reconnects. A config the native side cannot use
+  /// throws too.
   ///
   /// With neither [ConnectOptions.publish] nor [ConnectOptions.consume]
   /// given, both sides of the session share one origin, so a broadcast

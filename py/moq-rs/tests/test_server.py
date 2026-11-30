@@ -139,12 +139,13 @@ async def test_client_reconnects_and_resumes_announcements():
             ) as client:
                 session = client.session
                 assert session is not None
-                state = await wait_phase(session, moq.ConnectionPhase.CONNECTED)
+                # Entering returned once the relay accepted the session, so the drop below redials.
+                state = session.state()
+                assert isinstance(state.phase, moq.ConnectionPhase.CONNECTED)
                 assert state.connects == 1
                 assert session.stats().version is not None
 
-                # Kill the transport under the client, like a relay restart. CONNECTED
-                # means the peer accepted the session, so the drop redials.
+                # Kill the transport under the client, like a relay restart.
                 await asyncio.wait_for(accepted.wait(), timeout=10)
                 sessions[0].cancel(0)
 
@@ -176,8 +177,8 @@ async def test_client_reconnects_and_resumes_announcements():
                 pass
 
 
-async def test_session_state_names_a_failing_first_dial():
-    """A first dial that reaches no session ends the session with its error rather than retrying."""
+async def test_failing_first_dial_fails_enter():
+    """A first dial that reaches no session fails entering the client rather than retrying."""
     import socket
 
     # A socket that never answers holds the port, so the dial times out.
@@ -190,55 +191,46 @@ async def test_session_state_names_a_failing_first_dial():
             bind="127.0.0.1:0",
             timeout=timedelta(milliseconds=100),
             websocket=moq.WebSocketConfig(enabled=False),
-            backoff=moq.Backoff(
-                initial=timedelta(milliseconds=50),
-                multiplier=2,
-                max=timedelta(milliseconds=200),
-                timeout=None,
-            ),
         )
-        async with client:
-            session = client.session
-            assert session is not None
-            state = session.state()
-            assert isinstance(state.phase, moq.ConnectionPhase.CONNECTING)
-            assert state.connects == 0
-            state = await asyncio.wait_for(session.state_changed(state.revision), timeout=10)
-            assert isinstance(state.phase, moq.ConnectionPhase.CLOSED)
-            assert isinstance(state.phase.failure, moq.Error.Connect)
-            assert state.connects == 0
-            with pytest.raises(moq.Error.Connect):
-                await asyncio.wait_for(session.closed(), timeout=10)
+        with pytest.raises(moq.Error.Connect):
+            async with client:
+                pass
+        assert client.session is None
 
 
-async def test_viewer_holds_without_an_estimate():
-    """A viewer on a session that has not connected reads no estimate."""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
-        silent.bind(("127.0.0.1", 0))
-        host, port = silent.getsockname()
-        client = moq.Client(
-            f"https://{host}:{port}",
-            tls=moq.ClientTls(insecure=True),
-            bind="127.0.0.1:0",
-            websocket=moq.WebSocketConfig(enabled=False),
-        )
-        async with client:
-            session = client.session
-            assert session is not None
-            viewers = session.viewers()
-            viewer = viewers.watch(1_000_000)
-            viewer.update(2_000_000)
-            viewers.set_target(0)
-            viewers.set_target(None)
-            assert viewer.rate() is None
-            # Past what a PROBE target carries: refused.
-            with pytest.raises(moq.Error.OutOfRange):
-                viewers.watch(2**53)
-            with pytest.raises(moq.Error.OutOfRange):
-                viewers.set_target(2**53)
-            session.cancel(0)
+async def test_viewers_watch_update_and_target():
+    """Viewers are wired through the session; the moq-ffi tests cover how the estimate divides."""
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
+        serve_task = asyncio.create_task(server.serve())
+        try:
+            async with moq.Client(
+                f"https://{server.local_addr}",
+                tls=moq.ClientTls(insecure=True),
+                bind="127.0.0.1:0",
+                once=True,
+            ) as client:
+                session = client.session
+                assert session is not None
+                viewers = session.viewers()
+                viewer = viewers.watch(1_000_000)
+                # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
+                assert (viewer.rate() or 0) <= 1_000_000
+                viewer.update(500_000)
+                assert (viewer.rate() or 0) <= 500_000
+                viewers.set_target(0)
+                viewers.set_target(None)
+                # Past what a PROBE target carries: refused.
+                with pytest.raises(moq.Error.OutOfRange):
+                    viewers.watch(2**53)
+                with pytest.raises(moq.Error.OutOfRange):
+                    viewers.set_target(2**53)
+                session.cancel(0)
+        finally:
+            serve_task.cancel()
+            try:
+                await serve_task
+            except asyncio.CancelledError:
+                pass
 
 
 async def test_server_close_releases_port():
@@ -283,7 +275,7 @@ async def test_nested_enter_is_refused():
 
 
 async def test_server_request_close():
-    """A session reports when the server rejects its request as unauthorized."""
+    """Connect raises an auth error when the server rejects its request as unauthorized."""
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
 
         async def reject_loop() -> None:
@@ -296,19 +288,12 @@ async def test_server_request_close():
                 moq_ffi.MoqClientConfig(
                     bind="127.0.0.1:0",
                     tls=moq_ffi.MoqClientTls(insecure=True),
-                    # One-shot, so this dial's outcome is what surfaces here rather than
-                    # whatever the reconnect loop eventually reports.
-                    once=True,
                 )
             )
-            # Network rejection belongs to the immediately returned session.
-            session = await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
-            with pytest.raises(moq_ffi.MoqError) as closed:  # type: ignore[arg-type]
-                await asyncio.wait_for(session.closed(), timeout=5.0)
-            assert moq.is_auth(closed.value)
-            state = session.state()
-            assert isinstance(state.phase, moq_ffi.MoqConnectionPhase.CLOSED)
-            assert state.phase.failure is not None
+            # The refusal fails the connect itself.
+            with pytest.raises(moq_ffi.MoqError) as refused:  # type: ignore[arg-type]
+                await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
+            assert moq.is_auth(refused.value)
         finally:
             reject_task.cancel()
             try:

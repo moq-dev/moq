@@ -216,10 +216,8 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 
 // Backoff is the retry pacing for automatic reconnects: the delay starts at
 // Initial, multiplies by Multiplier after each failed attempt, and caps at Max.
-// After Timeout of consecutive failures the connection gives up for good. Until the
-// peer has accepted a session's credential or drained a session with a GOAWAY
-// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
-// closed session, such as a refused credential, ends the connection with its
+// After Timeout of consecutive failures the connection gives up for good. It
+// paces only redials of an established session: Dial returns the first dial's
 // error rather than retrying.
 //
 // A nil duration means the native default (1s, 5s, and no give-up), so a partial
@@ -263,11 +261,12 @@ type Client struct {
 	closeErr  error
 }
 
-// Dial starts a MoQ connection and returns without waiting for its first native dial to succeed. Cancel ctx
-// to abort an in-flight connect. Until the peer has accepted a session's credential or drained a session with a GOAWAY
-// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed
-// dial or a closed session, such as a refused credential, closes the session with its error (see Session.Closed)
-// rather than retrying.
+// Dial connects to url and returns once the first session is established: the peer
+// accepted its credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
+// never answer it, it stayed up 1s. It returns the error instead if the first dial
+// fails or the peer closes the session before then, such as ErrConnect or a refused
+// credential (see IsAuth), and never retries it: call Dial again. Once established,
+// the session reconnects with Backoff unless Once is set. Cancel ctx to abort the dial.
 func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()
 	if err != nil {

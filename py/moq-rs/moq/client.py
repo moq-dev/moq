@@ -61,10 +61,14 @@ class Client:
 
         client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
 
-    The session automatically reconnects with backoff when the transport drops, and
+    Entering returns once the first session is established. It raises the first dial's
+    error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
+    (see ``moq.is_auth``), and never retries it: enter again to retry.
+
+    Once established, the session reconnects with backoff when the transport drops, and
     broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot
     dial, or a :class:`Backoff` to tune the retry pacing; watch
-    :meth:`Session.state_changed` for the connect/disconnect transitions.
+    :meth:`Session.state_changed` for the disconnect/reconnect transitions.
 
     ``versions`` restricts the protocol versions offered, most preferred first, spelled
     like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
@@ -193,7 +197,7 @@ class Client:
 
     @property
     def session(self) -> Session | None:
-        """The connecting or connected session, or `None` before connecting / after exit."""
+        """The established session, or `None` before entering / after exit."""
         return self._state.session if isinstance(self._state, _Connected) else None
 
 

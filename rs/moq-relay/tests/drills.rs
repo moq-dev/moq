@@ -473,8 +473,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 		client(&url)
 			.with_publisher(&publisher)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timed out")
@@ -487,8 +486,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 		client(&url)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("subscriber connect timed out")
@@ -557,8 +555,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 		client(&url)
 			.with_subscriber(rejoin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("rejoin connect timed out")
@@ -604,11 +601,20 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 		.broadcast()
 		.create_track(TRACK, timed())
 		.expect("create track");
-	let publish_loop = client(&url).publish(publisher.consume()).expect("no connect url");
+	let publish_loop = kio::clock::timeout(
+		TIMEOUT,
+		client(&url).publish(publisher.consume()).expect("no connect url"),
+	)
+	.await
+	.expect("publisher connect timed out")
+	.expect("publisher connect failed");
 
 	let subscriber = moq_tokio::origin::spawn();
 	let subscribed = subscriber.consume();
-	let subscribe_loop = client(&url).consume(subscriber).expect("no connect url");
+	let subscribe_loop = kio::clock::timeout(TIMEOUT, client(&url).consume(subscriber).expect("no connect url"))
+		.await
+		.expect("subscriber connect timed out")
+		.expect("subscriber connect failed");
 
 	write_group(&mut track, b"before");
 	let mut reader = subscribe(&subscribed, "live").await;
@@ -725,8 +731,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		client(&url)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("subscriber connect timed out")
@@ -746,8 +751,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		client(&url)
 			.with_publisher(&first)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timed out")
@@ -788,8 +792,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		client(&url)
 			.with_publisher(&second)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("republisher connect timed out")
@@ -1093,8 +1096,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 		client_on(&url, credit(lane, quic()), lite07)
 			.with_publisher(&publisher)
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("publisher connect timed out")
@@ -1109,8 +1111,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 		client_on(&url, credit(lane, quic()), downstream)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("subscriber connect timed out")
@@ -1401,8 +1402,7 @@ async fn no_publisher_never_delivers(lane: Lane) {
 		client(&url)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("subscriber connect timed out")
@@ -1497,7 +1497,6 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 		.with_publisher(&publisher)
 		.with_reconnect(false)
 		.connect(publish_url)
-		.established()
 		.await
 		.unwrap();
 	let subscriber = moq_tokio::origin::spawn();
@@ -1508,7 +1507,6 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 		.with_subscriber(subscriber)
 		.with_reconnect(false)
 		.connect(path.url.clone())
-		.established()
 		.await
 		.unwrap();
 	write_group(&mut track, b"warmup");

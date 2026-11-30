@@ -127,7 +127,7 @@ fn offering(version: Vec<moq_net::Version>) -> moq_tokio::Client {
 }
 
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")
@@ -450,7 +450,7 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 	// Reconnecting, so the GOAWAY that lands with the relay's acceptance leaves the drained
 	// session readable as the predecessor, where a one-shot loop ends on it.
 	let arriving = tokio::spawn(async move {
-		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url).established())
+		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url))
 			.await
 			.expect("connect timeout")
 			.expect("connect failed")
@@ -917,12 +917,9 @@ async fn uring_refusals_reach_metrics() {
 		(2, format!("moql://127.0.0.1:{port}/rooms")),
 	] {
 		let url: url::Url = url.parse().expect("parse url");
-		let connected = kio::clock::timeout(
-			TIMEOUT,
-			client().with_reconnect(false).connect(url.clone()).established(),
-		)
-		.await
-		.expect("connect timeout");
+		let connected = kio::clock::timeout(TIMEOUT, client().with_reconnect(false).connect(url.clone()))
+			.await
+			.expect("connect timeout");
 		if let Ok(connection) = connected {
 			let _ = kio::clock::timeout(TIMEOUT, connection.closed())
 				.await

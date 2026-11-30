@@ -1680,7 +1680,13 @@ async fn dials_fail_fast_until_established() {
 		.unwrap()
 		.with_dials(dials.clone());
 	let mut run = Run::default();
-	let ended = drive(&mut machine, &[(peer.clone(), Peer::Fail(Verdict::Retry))], &mut run, |_| false).await;
+	let ended = drive(
+		&mut machine,
+		&[(peer.clone(), Peer::Fail(Verdict::Retry))],
+		&mut run,
+		|_| false,
+	)
+	.await;
 	assert!(matches!(ended, Some(Err(TestError::Dial))), "{ended:?}");
 	assert_eq!(run.tokens, [Some("sig-1".into())]);
 	assert_eq!(*failures.lock().unwrap(), [None]);
