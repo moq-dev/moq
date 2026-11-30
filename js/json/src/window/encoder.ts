@@ -1,5 +1,6 @@
 import { MAX_FRAME_BYTES, TAIL_BYTES, tailCharge } from "../limits.ts";
 import { stringify } from "../parse.ts";
+import type { Span } from "./decoder.ts";
 
 /** Frames (header included) in one group before a new group is forced, matching the Snapshot cap. Bounds how many operations a joiner must replay after its checkpoint. */
 const MAX_GROUP_FRAMES = 1024;
@@ -109,6 +110,11 @@ export class Encoder<T> {
 	/** Absolute index the next pushed record will take. */
 	get end(): number {
 		return this.#start + this.#window.length;
+	}
+
+	/** Absolute index of the oldest retained record, and of the next to be pushed. */
+	get range(): Span {
+		return { start: this.#offset, end: this.end };
 	}
 
 	/**

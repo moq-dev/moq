@@ -1,9 +1,15 @@
 package dev.moq
 
+import dev.moq.audio.Codec as AudioCodec
 import dev.moq.audio.Consumer as AudioConsumer
+import dev.moq.audio.DecoderOutput as AudioDecoderOutput
+import dev.moq.audio.EncoderInput as AudioEncoderInput
+import dev.moq.audio.EncoderOutput as AudioEncoderOutput
+import dev.moq.audio.Frame as AudioFrame
 import dev.moq.audio.Producer as AudioProducer
 import dev.moq.audio.ProducerOptions as AudioProducerOptions
 import dev.moq.audio.ReadFrame as AudioReadFrame
+import dev.moq.audio.SampleFormat as AudioSampleFormat
 import dev.moq.json.SnapshotConfig
 import dev.moq.json.SnapshotConsumer
 import dev.moq.json.SnapshotProducer
@@ -21,11 +27,18 @@ import dev.moq.json.push
 import dev.moq.json.update
 import dev.moq.json.valuesAs
 import dev.moq.media.*
+import dev.moq.video.Codec as VideoCodec
 import dev.moq.video.Consumer as VideoConsumer
+import dev.moq.video.DecoderOutput as VideoDecoderOutput
+import dev.moq.video.EncoderInput as VideoEncoderInput
+import dev.moq.video.EncoderOutput as VideoEncoderOutput
+import dev.moq.video.Frame as VideoFrame
 import dev.moq.video.FrameRate as VideoFrameRate
+import dev.moq.video.PixelFormat as VideoPixelFormat
 import dev.moq.video.Producer as VideoProducer
 import dev.moq.video.ProducerOptions as VideoProducerOptions
 import dev.moq.video.ReadFrame as VideoReadFrame
+import dev.moq.video.softwareEncoder
 import java.net.DatagramSocket
 import java.net.InetAddress
 import kotlin.test.Test
@@ -42,9 +55,11 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
@@ -81,7 +96,7 @@ class SmokeTest {
             val requests = broadcast.requests().datagrams()
             val consumer = broadcast.consume().datagrams("events")
             consumer.setPriority(12)
-            val request = requests.requested()
+            val request = assertNotNull(requests.requested())
             assertEquals("events", request.name())
             assertEquals(12.toByte(), request.priority())
             val producer = request.accept(null)
@@ -138,7 +153,7 @@ class SmokeTest {
     fun `stream abort preserves protocol details`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("errors", null)
-            val producer = track.appendGroup(Timestamp.unscaled(0uL))
+            val producer = track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL)))
             val group = broadcast.consume().fetchGroup("errors", 0uL, FetchGroupOptions())
             producer.abort(404u)
             val error = assertFailsWith<MoqException.Protocol> { group.readFrame() }
@@ -149,26 +164,22 @@ class SmokeTest {
     }
 
     /**
-     * Exercises the [Moq.connect] facade end to end without a network: a bogus dial failure reaches
-     * the returned session through [Session.closed]. Also proves the native lib loads through the
-     * transitive `moq-ffi` dependency. One-shot mode, since the default reconnect would retry the
-     * dial with backoff instead of failing.
+     * Exercises the [Moq.connect] facade end to end without a network: a bogus first dial fails the
+     * connect itself, which never retries it. Also proves the native lib loads through the
+     * transitive `moq-ffi` dependency.
      */
     @Test
     fun `connect fails fast and surfaces a MoqException`() = runTest {
         val ex =
             assertFailsWith<MoqException> {
                 Moq.connect(
-                        "https://localhost:0/test",
-                        ClientConfig(tls = ClientTls(insecure = true), once = true),
-                    )
-                    .use { moq ->
-                        moq.session.closed()
-                    }
+                    "https://localhost:0/test",
+                    ClientConfig(tls = ClientTls(insecure = true)),
+                )
             }
         assertTrue(
-            ex.isShutdown || ex is MoqException.Connect || ex is MoqException.Url,
-            "expected shutdown/connect/url error, got: $ex",
+            ex is MoqException.Connect || ex is MoqException.Url,
+            "expected connect/url error, got: $ex",
         )
     }
 
@@ -179,21 +190,50 @@ class SmokeTest {
      */
     @Test
     fun `connect accepts the websocket fallback knobs`() = runTest {
-        assertFailsWith<MoqException> {
+        assertFailsWith<MoqException.Connect> {
             Moq.connect(
-                    "https://localhost:0/test",
-                    ClientConfig(
-                        tls = ClientTls(insecure = true),
-                        once = true,
-                        websocket =
-                            WebSocketConfig(enabled = false, delay = java.time.Duration.ZERO),
-                    ),
-                )
-                .use { moq -> moq.session.closed() }
+                "https://localhost:0/test",
+                ClientConfig(
+                    tls = ClientTls(insecure = true),
+                    websocket = WebSocketConfig(enabled = false, delay = java.time.Duration.ZERO),
+                ),
+            )
         }
         assertFailsWith<MoqException.Config> {
             Moq.connect("https://localhost:0/test", ClientConfig(versions = listOf("moq-lite-99")))
         }
+    }
+
+    /** Closing releases the session handle without blocking, and a second close does nothing. */
+    @Test
+    fun `close releases the session without blocking`() = runTest {
+        Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+            )
+            .use { server ->
+                // Not requests().first(): ending that collection cancels the server.
+                val accepted = async { server.server.accept()!!.accept() }
+                val moq =
+                    Moq.connect(
+                        "https://${server.localAddr}",
+                        ClientConfig(
+                            bind = "127.0.0.1:0",
+                            tls = ClientTls(insecure = true),
+                            once = true,
+                        ),
+                    )
+                moq.close()
+                assertFailsWith<IllegalStateException> { moq.session.state() }
+                moq.close()
+                accepted.await().cancel(0u)
+            }
+    }
+
+    @Test
+    fun `retry reports whether asking again can succeed`() {
+        assertEquals(Retry.SAME, MoqException.Busy().retry)
+        assertEquals(Retry.SAME, MoqException.Dropped().retry)
+        assertEquals(Retry.NEVER, MoqException.NotFound().retry)
     }
 
     /** A settings UI reads its defaults and menus from the library rather than repeating them. */
@@ -324,13 +364,13 @@ class SmokeTest {
                     "events",
                     TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000_000uL),
                 )
-            val group = track.appendGroup(Timestamp(0uL, 1_000_000uL))
-            group.writeFrame(
-                Frame(
-                    payload = "cached".encodeToByteArray(),
-                    timestamp = Timestamp(0uL, 1_000_000uL),
+            val group =
+                track.appendGroup(
+                    Frame(
+                        payload = "cached".encodeToByteArray(),
+                        timestamp = Timestamp(0uL, 1_000_000uL),
+                    )
                 )
-            )
             group.finish()
 
             val fetched =
@@ -344,6 +384,42 @@ class SmokeTest {
             assertEquals(0uL, fetched.start())
             assertEquals("cached", fetched.readFrame()?.payload?.decodeToString())
             assertNull(fetched.readFrame())
+        }
+    }
+
+    @Test
+    fun `a metadata subscription reads frame headers`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val track =
+                broadcast.publishTrack(
+                    "video",
+                    TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000_000uL),
+                )
+            val meta = broadcast.consume().subscribeMeta("video", null)
+            assertEquals(1_000_000uL, meta.info().timescale)
+
+            val group =
+                track.appendGroup(
+                    Frame(
+                        payload = "key".encodeToByteArray(),
+                        timestamp = Timestamp(0uL, 1_000_000uL),
+                    )
+                )
+            group.writeFrame(Frame(payload = ByteArray(0), timestamp = Timestamp(1uL, 1_000_000uL)))
+            group.finish()
+            track.finish()
+
+            val groups = meta.groupsAsArrived().map { it.start() to it.headers().toList() }.toList()
+            assertEquals(
+                listOf(
+                    0uL to
+                        listOf(
+                            FrameHeader(size = 3uL, timestamp = Timestamp(0uL, 1_000_000uL)),
+                            FrameHeader(size = 0uL, timestamp = Timestamp(1uL, 1_000_000uL)),
+                        )
+                ),
+                groups,
+            )
         }
     }
 
@@ -362,10 +438,10 @@ class SmokeTest {
                     TrackInfo(maxAge = null, timescale = 1_000_000uL),
                 )
             for (ms in 0uL until 3uL) {
-                val group = track.appendGroup(Timestamp(ms, 1_000uL))
-                group.writeFrame(
-                    Frame(payload = "x".encodeToByteArray(), timestamp = Timestamp(ms, 1_000uL))
-                )
+                val group =
+                    track.appendGroup(
+                        Frame(payload = "x".encodeToByteArray(), timestamp = Timestamp(ms, 1_000uL))
+                    )
                 group.finish()
             }
             val consumer =
@@ -376,8 +452,8 @@ class SmokeTest {
                                 min = java.time.Duration.ZERO,
                                 max = java.time.Duration.ofSeconds(10),
                             ),
-                        ranges = listOf(Range(start = Timestamp.unscaled(0uL))),
-                        order = Order.ASCENDING,
+                        ranges =
+                            listOf(Range(start = Timestamp.unscaled(0uL), order = Order.ASCENDING)),
                     )
                 )
             val starts = List(3) { checkNotNull(consumer.recvGroup()).start() }
@@ -386,50 +462,33 @@ class SmokeTest {
     }
 
     @Test
-    fun `abortUnwanted keeps a reader that joined late`() = runTest {
+    fun `releasing a producer ends an on-demand track`() = runTest {
         BroadcastProducer().use { broadcast ->
-            val track = broadcast.publishTrack("status", null)
-            val demand = track.demand()
-            while (demand.wantedChanged()) {}
+            broadcast.requests().use { requests ->
+                val idle = broadcast.publishTrack("idle", null)
+                val idleDemand = idle.demand()
+                while (idleDemand.wantedChanged()) {}
+                idle.close()
+                assertFailsWith<MoqException.Closed> { idleDemand.wantedChanged() }
 
-            val late = track.consume(null)
-            assertFalse(track.abortUnwanted(7u))
-            track.writeFrame(
-                Frame(
-                    payload = "still serving".encodeToByteArray(),
-                    timestamp = Timestamp.unscaled(0uL),
-                )
-            )
-            assertEquals("still serving", late.readFrame()?.payload?.decodeToString())
+                val track = broadcast.publishTrack("status", null)
+                val demand = track.demand()
+                while (demand.wantedChanged()) {}
+                val late = broadcast.consume().subscribeTrack("status", null)
+                track.close()
 
-            while (!demand.wantedChanged()) {}
-            late.cancel()
-            while (demand.wantedChanged()) {}
-            assertTrue(track.abortUnwanted(7u))
-            assertFailsWith<MoqException.Closed> { track.abortUnwanted(7u) }
-        }
-    }
-
-    @Test
-    fun `readFrame skips empty then populated groups`() = runTest {
-        BroadcastProducer().use { broadcast ->
-            val track =
-                broadcast.publishTrack(
-                    "status",
-                    TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000_000uL),
+                val request = assertNotNull(requests.requestedTrack())
+                assertEquals("status", request.name())
+                val next = request.accept(null)
+                next.writeFrame(
+                    Frame(
+                        payload = "served again".encodeToByteArray(),
+                        timestamp = Timestamp.unscaled(0uL),
+                    )
                 )
-            val consumer = track.consume(null)
-            track.appendGroup(Timestamp(0uL, 1_000_000uL)).finish()
-            track.appendGroup(Timestamp(1_000uL, 1_000_000uL)).finish()
-            track.writeFrame(
-                Frame(
-                    payload = "populated".encodeToByteArray(),
-                    timestamp = 2.milliseconds.toTimestamp(),
-                )
-            )
-            val frame = consumer.readFrame()
-            assertEquals("populated", frame?.payload?.decodeToString())
-            assertEquals(Timestamp(2_000uL, 1_000_000uL), frame?.timestamp)
+                assertEquals("served again", late.readFrame()?.payload?.decodeToString())
+                late.cancel()
+            }
         }
     }
 
@@ -712,28 +771,94 @@ class SmokeTest {
         }
     }
 
+    /**
+     * A native encoder serves a track asked for again after its producer was released while read.
+     */
     @Test
-    fun `json abortUnwanted keeps a reader that joined late`() = runTest {
+    fun `native encoders serve a renewal`() = runTest {
         BroadcastProducer().use { broadcast ->
-            val track =
-                broadcast.publishTrack(
-                    "events",
-                    TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL),
+            broadcast.requests().use { requests ->
+                val catalog = CatalogProducer(broadcast)
+                val mic =
+                    AudioProducerOptions(
+                        input =
+                            AudioEncoderInput(
+                                format = AudioSampleFormat.F32,
+                                sampleRate = 48_000u,
+                                channels = 1u,
+                            ),
+                        output = AudioEncoderOutput(codec = AudioCodec.opus()),
+                    )
+                val audio = AudioProducer(catalog, mic.copy(track = "mic"))
+                var late = broadcast.consume().subscribeTrack("mic", null)
+                audio.close()
+                var request = assertNotNull(requests.requestedTrack())
+                assertEquals("mic", request.name())
+                val served = AudioProducer.requested(catalog, request, mic)
+                repeat(3) { index ->
+                    served.write(
+                        AudioFrame(
+                            timestamp = Timestamp(index.toULong() * 960uL, 48_000uL),
+                            data = ByteArray(960 * 4),
+                        )
+                    )
+                }
+                assertNotNull(late.readFrame())
+                late.cancel()
+
+                val camera =
+                    VideoProducerOptions(
+                        input =
+                            VideoEncoderInput(
+                                format = VideoPixelFormat.rgba(),
+                                width = 320u,
+                                height = 240u,
+                                framerate = VideoFrameRate(30u, 1u),
+                            ),
+                        output =
+                            VideoEncoderOutput(
+                                codec = VideoCodec.h264(),
+                                backend = softwareEncoder,
+                            ),
+                    )
+                val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
+                late = broadcast.consume().subscribeTrack("camera", null)
+                video.close()
+                request = assertNotNull(requests.requestedTrack())
+                assertEquals("camera", request.name())
+                val next = VideoProducer.requested(catalog, request, camera)
+                next.write(
+                    VideoFrame(
+                        timestamp = Timestamp(0uL, 1_000_000uL),
+                        data = ByteArray(320 * 240 * 4) { 0x80.toByte() },
+                    )
                 )
-            val producer = StreamProducer(broadcast, track)
-            val demand = producer.demand()
-            while (demand.wantedChanged()) {}
+                next.finish()
+                assertNotNull(late.readFrame())
+                late.cancel()
+            }
+        }
+    }
 
-            val late = StreamConsumer(broadcast.consume().subscribeTrack("events", null))
-            assertFalse(producer.abortUnwanted(7u))
-            producer.append("\"still serving\"", Timestamp(0uL, 1_000uL))
-            assertEquals("\"still serving\"", late.next()?.value)
+    @Test
+    fun `json release serves a reader that joined late`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            broadcast.requests().use { requests ->
+                val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
+                val producer = StreamProducer(broadcast, broadcast.publishTrack("events", info))
+                val demand = producer.demand()
+                while (demand.wantedChanged()) {}
 
-            while (!demand.wantedChanged()) {}
-            late.cancel()
-            while (demand.wantedChanged()) {}
-            assertTrue(producer.abortUnwanted(7u))
-            assertFailsWith<MoqException.Closed> { producer.abortUnwanted(7u) }
+                val late = StreamConsumer(broadcast.consume().subscribeTrack("events", null))
+                producer.close()
+
+                val request = assertNotNull(requests.requestedTrack())
+                assertEquals("events", request.name())
+                val next = StreamProducer(broadcast, request.accept(info))
+                next.append("\"served again\"", Timestamp(0uL, 1_000uL))
+                assertEquals("\"served again\"", late.next()?.value)
+                late.cancel()
+            }
         }
     }
 
@@ -853,7 +978,7 @@ class SmokeTest {
     }
 
     @Test
-    fun `server listens, publishes, and streams requests`() = runTest {
+    fun `server listens and reports its certificate`() = runTest {
         Server.listen(
                 ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
             )
@@ -863,11 +988,6 @@ class SmokeTest {
                 val fingerprints = server.certFingerprints()
                 assertEquals(1, fingerprints.size)
                 assertEquals(64, fingerprints[0].length)
-
-                server.route("live", RouteOptions(hidden = true)).use { route ->
-                    route.announce()
-                    route.withdraw()
-                }
             }
     }
 
@@ -875,7 +995,7 @@ class SmokeTest {
     fun `a flow releases its handle however collection ends`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("thrown", null)
-            track.appendGroup(Timestamp.unscaled(0uL)).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL))).finish()
             // Finished, so a handle left open would read the end instead of failing.
             track.finish()
             val consumer = broadcast.consume().subscribeTrack("thrown", null)
@@ -898,6 +1018,17 @@ class SmokeTest {
     }
 
     @Test
+    fun `closing the server ends its requests flow`() = runTest {
+        val server =
+            Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+            )
+        server.close()
+        server.close()
+        assertEquals(emptyList(), server.requests().toList())
+    }
+
+    @Test
     fun `sessions advertise the wrapper ahead of moq-ffi`() = runTest {
         Server.listen(
                 ServerConfig(
@@ -907,49 +1038,57 @@ class SmokeTest {
                 )
             )
             .use { server ->
+                // Connect returns once the server accepts, so read the request alongside it.
+                val accepted = async {
+                    val request = server.server.accept()!!
+                    request.peerImplementation() to request.accept()
+                }
                 Moq.connect(
                         "https://${server.localAddr}",
                         ClientConfig(
                             versions = listOf("moq-lite-07-wip"),
                             tls = ClientTls(insecure = true),
+                            once = true,
                         ),
                     )
                     .use {
-                        server.requests().first().use { request ->
-                            val advertised = request.peerImplementation()
-                            assertTrue(
-                                advertised?.startsWith("moq-kt/") == true,
-                                "advertised: $advertised",
-                            )
-                        }
+                        val (implementation, session) = accepted.await()
+                        assertTrue(
+                            implementation?.startsWith("moq-kt/") == true,
+                            "advertised: $implementation",
+                        )
+                        session.cancel(0u)
                     }
             }
     }
 
     @Test
-    fun `viewers watch, update, and release before the session connects`() = runTest {
+    fun `viewers watch, update, and release`() = runTest {
         Server.listen(
                 ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
             )
             .use { server ->
+                val accepted = async { server.server.accept()!!.accept() }
                 Moq.connect(
                         "https://${server.localAddr}",
-                        ClientConfig(tls = ClientTls(insecure = true)),
+                        ClientConfig(tls = ClientTls(insecure = true), once = true),
                     )
                     .use { moq ->
                         val viewers: Viewers = moq.viewers()
-                        // The server never accepts, so there is no receive estimate to divide.
                         val viewer: Viewer = viewers.watch(4_000_000uL)
                         viewer.use {
-                            assertNull(it.rate())
+                            // Whether QUIC has a receive estimate yet varies, but a slice never
+                            // exceeds its ceiling.
+                            assertTrue((it.rate() ?: 0uL) <= 4_000_000uL)
                             it.update(1_000_000uL)
-                            assertNull(it.rate())
+                            assertTrue((it.rate() ?: 0uL) <= 1_000_000uL)
                         }
                         viewers.setTarget(0uL)
                         viewers.setTarget(null)
                         // Past what a PROBE target carries: refused.
                         assertFailsWith<MoqException.OutOfRange> { viewers.watch(1uL shl 53) }
                     }
+                accepted.await().cancel(0u)
             }
     }
 
@@ -981,7 +1120,7 @@ class SmokeTest {
                 val announced = consumer.announced(AnnounceConfig())
                 val first = assertIs<AnnounceEventPresent>(announced.nextRoute())
                 assertEquals("live", first.announce.prefix)
-                assertEquals(route.instance(), first.announce.route.instance)
+                assertEquals(route.identity(), first.announce.route.identity)
 
                 route.withdraw()
                 val retracted = assertIs<AnnounceEventAbsent>(announced.nextRoute())
@@ -991,7 +1130,7 @@ class SmokeTest {
                 // Announcing again continues the same stream.
                 route.announce()
                 val again = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertEquals(route.instance(), again.announce.route.instance)
+                assertEquals(route.identity(), again.announce.route.identity)
                 consumer.request("live")
             }
         }
@@ -1049,31 +1188,31 @@ class SmokeTest {
     }
 
     @Test
-    fun `a new instance restarts followers but stays listed`() = runTest {
+    fun `a new identity restarts followers but stays listed`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
             val consumer = origin.consume()
             val announced = consumer.announced(AnnounceConfig())
-            val following = consumer.follow("instance", null)
-            origin.route("instance", RouteOptions()).use { first ->
+            val following = consumer.follow("identity", null)
+            origin.route("identity", RouteOptions()).use { first ->
                 val present = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertFalse(present.announce.route.instance.isMinted())
-                assertEquals(first.instance(), present.announce.route.instance)
+                assertFalse(present.announce.route.identity.isMinted())
+                assertEquals(first.identity(), present.announce.route.identity)
                 assertNotNull(following.available()).close()
 
-                val camera = Instance.parse("camera")
-                origin.route("instance", RouteOptions(instance = camera, epoch = 1uL)).use { second
+                val camera = Identity.parse("camera")
+                origin.route("identity", RouteOptions(identity = camera, epoch = 1uL)).use { second
                     ->
                     assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent.
+                    // The takeover was not listed, so the next event is the path going absent,
+                    // and the absence retracts the identity it listed.
                     first.withdraw()
                     second.withdraw()
                     val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(camera, absent.announce.route.instance)
-                    assertEquals("camera", absent.announce.route.instance.toString())
+                    assertEquals(first.identity(), absent.announce.route.identity)
                 }
 
-                assertFailsWith<MoqException.InvalidInstance> { Instance.parse("") }
+                assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
             }
             following.cancel()
         }
@@ -1097,14 +1236,17 @@ class SmokeTest {
     }
 
     @Test
-    fun `announced pattern reports captures`() = runTest {
+    fun `announced lists a prefix and refuses a wildcard`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
-            val announced =
-                origin.consume().announced(AnnounceConfig(prefix = "room", filter = "*/chat"))
-            origin.route("room/alice/chat", RouteOptions()).use {
-                val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertEquals("room/alice/chat", update.announce.prefix)
-                assertEquals(listOf("alice"), update.announce.captures)
+            val announced = origin.consume().announced(AnnounceConfig(prefix = "room/alice"))
+            origin.route("room/bob/chat", RouteOptions()).use {
+                origin.route("room/alice/chat", RouteOptions()).use {
+                    val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
+                    assertEquals("room/alice/chat", update.announce.prefix)
+                }
+            }
+            assertFailsWith<MoqException.InvalidPrefix> {
+                origin.consume().announced(AnnounceConfig(prefix = "room/*"))
             }
         }
     }
@@ -1119,7 +1261,7 @@ class SmokeTest {
                 val request = assertNotNull(dynamic.requested())
                 assertEquals("live/cam", request.path())
                 request.route(RouteOptions(hidden = true)).use { job ->
-                    assertEquals(dynamic.instance(), job.instance())
+                    assertEquals(dynamic.identity(), job.identity())
                     job.broadcast().use { fill ->
                         // Only announcing answers the requester.
                         job.announce()
@@ -1138,10 +1280,25 @@ class SmokeTest {
     fun `raw track supports sparse groups and a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("sparse", null)
-            track.createGroup(2uL).finish()
+            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
             track.finishAt(5uL)
-            track.createGroup(4uL).finish()
-            assertFailsWith<MoqException> { track.createGroup(5uL) }
+            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
+            assertFailsWith<MoqException> {
+                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
+            }
+            track.finish()
+        }
+    }
+
+    /** A group finishes at its known end, and an end below its start is refused. */
+    @Test
+    fun `raw group finishes at a known end`() {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("ends", null)
+            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            assertFailsWith<MoqException> {
+                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+            }
             track.finish()
         }
     }
@@ -1284,21 +1441,24 @@ class SmokeTest {
     }
 
     /**
-     * Over moq-lite-06, whose wire carries no instance, the session mints one: passing it back pins
-     * `request` and `follow`, while its text parsed is another, named instance that nothing serves.
+     * Over moq-lite-06, whose wire carries no identity, the session mints one: passing it back pins
+     * `request` and `follow`, while its text parsed is another, named identity that nothing serves.
      */
     @Test
-    fun `an announced instance pins request and follow`() = runTest {
+    fun `an announced identity pins request and follow`() = runTest {
         val version = listOf("moq-lite-06")
+        // Sessions are isolated by default, so serve the route through a shared publish origin.
+        val origin = OriginProducer(OriginConfig())
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = version,
                     tls = ServerTls(generate = listOf("localhost")),
+                    publish = origin,
                 )
             )
             .use { server ->
-                server.route("live", RouteOptions()).use {
+                origin.route("live", RouteOptions()).use {
                     // Not requests().first(): ending that collection cancels the server.
                     val accepted = async { server.server.accept()!!.accept() }
                     OriginProducer(OriginConfig()).use { viewer ->
@@ -1316,7 +1476,7 @@ class SmokeTest {
                                 val session = accepted.await()
                                 val present =
                                     assertIs<AnnounceEventPresent>(moq.announced().nextRoute())
-                                val minted = present.announce.route.instance
+                                val minted = present.announce.route.identity
                                 assertTrue(minted.isMinted())
 
                                 moq.request("live", minted)
@@ -1324,7 +1484,7 @@ class SmokeTest {
                                 assertNotNull(following.available()).close()
                                 following.cancel()
 
-                                val named = Instance.parse(minted.text())
+                                val named = Identity.parse(minted.text())
                                 assertFalse(named.isMinted())
                                 assertEquals(minted.text(), named.toString())
                                 assertNotEquals(minted, named)
@@ -1334,28 +1494,24 @@ class SmokeTest {
                     }
                 }
             }
+        origin.close()
     }
 
-    /** The returned Session owns its pending dial even after Client cancellation. */
+    /** Cancelling the client stops a connect still waiting on its first dial. */
     @Test
-    fun `session owns and cancels its first dial`() = runTest {
-        // A bound socket that never answers keeps the first dial pending, so `connects`
-        // cannot advance between the read below and the cancel.
+    fun `cancelling the client stops its first dial`() = runTest {
+        // A bound socket that never answers keeps the first dial pending until the cancel.
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { silent ->
-            val client =
-                Client(
-                    ClientConfig(
-                        bind = "127.0.0.1:0",
-                        tls = ClientTls(insecure = true),
-                        once = true,
-                    )
-                )
-            val session = client.connect("https://127.0.0.1:${silent.localPort}")
-            client.cancel()
-            assertEquals(0uL, session.state().connects)
-            session.cancel(0u)
-            session.closed()
-            assertIs<ConnectionPhaseClosed>(session.state().phase)
+            Client(ClientConfig(bind = "127.0.0.1:0", tls = ClientTls(insecure = true))).use {
+                client ->
+                // Caught inside, so the failure doesn't also cancel the test's scope.
+                val connecting =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { client.connect("https://127.0.0.1:${silent.localPort}") }
+                    }
+                client.cancel()
+                assertIs<MoqException.Cancelled>(connecting.await().exceptionOrNull())
+            }
         }
     }
 
@@ -1443,7 +1599,7 @@ class SmokeTest {
             origin.route("video-decode-frame", RouteOptions(hidden = true)).use { route ->
                 route.broadcast().use { broadcast ->
                     val video =
-                        VideoProducer(
+                        VideoProducer.open(
                             CatalogProducer(broadcast),
                             VideoProducerOptions(
                                 input =
@@ -1456,7 +1612,7 @@ class SmokeTest {
                                 output =
                                     VideoEncoderOutput(
                                         codec = VideoCodec.h264(),
-                                        kind = softwareEncoder,
+                                        backend = softwareEncoder,
                                     ),
                                 track = "camera",
                                 bandwidth = null,

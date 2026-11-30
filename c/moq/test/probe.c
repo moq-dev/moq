@@ -238,34 +238,18 @@ static void *await(result *pending, const char *what)
 	return pending->value;
 }
 
-static void on_state(void *user_data, moq_error *error, moq_connection_state *value)
-{
-	on_value(user_data, error, value);
-}
-
-/* Waits for the state after `state`, which it frees. */
-static moq_connection_state *next_state(moq_session *session, moq_connection_state *state)
-{
-	result changed = {0};
-	moq_task *task = moq_session_state_changed(session, state->revision, on_state, &changed);
-	moq_connection_state *next = await(&changed, "state_changed");
-	moq_task_free(task);
-	moq_connection_state_free(state);
-	return next;
-}
-
 static void on_announce(void *user_data, moq_error *error, moq_announce_event *value)
 {
 	on_value(user_data, error, value);
 }
 
-/* Over moq-lite-06, whose wire carries no instance, the session mints the announced one.
- * Passed back as is, it pins request and follow; its text, parsed, names another instance. */
-static void minted_instance(void)
+/* Over moq-lite-06, whose wire carries no identity, the session mints the announced one.
+ * Passed back as is, it pins request and follow; its text, parsed, names another identity. */
+static void minted_identity(void)
 {
-	moq_instance *empty = NULL;
-	moq_error *error = moq_instance_parse("", &empty);
-	CHECK(error && error->tag == MOQ_ERROR_INVALID_INSTANCE && !empty);
+	moq_identity *empty = NULL;
+	moq_error *error = moq_identity_parse("", &empty);
+	CHECK(error && error->tag == MOQ_ERROR_INVALID_IDENTITY && !empty);
 	moq_error_free(error);
 
 	moq_origin_config origin_config = moq_origin_config_default();
@@ -322,37 +306,37 @@ static void minted_instance(void)
 	moq_announce_event *event = await(&next, "announce event");
 	moq_task_free(task);
 	CHECK(event && event->tag == MOQ_ANNOUNCE_EVENT_PRESENT);
-	moq_instance *minted = event->present.announce.route.instance;
-	CHECK(moq_instance_is_minted(minted));
+	moq_identity *minted = event->present.announce.route.identity;
+	CHECK(moq_identity_is_minted(minted));
 
 	result requested = {0};
 	task = moq_origin_consumer_request(consumer, "live", minted, on_broadcast, &requested);
-	moq_broadcast_consumer_free(await(&requested, "request the minted instance"));
+	moq_broadcast_consumer_free(await(&requested, "request the minted identity"));
 	moq_task_free(task);
 	moq_following *following = NULL;
-	ok(moq_origin_consumer_follow(consumer, "live", minted, &following), "follow the minted instance");
+	ok(moq_origin_consumer_follow(consumer, "live", minted, &following), "follow the minted identity");
 	result available = {0};
 	task = moq_following_available(following, on_broadcast, &available);
-	moq_broadcast_consumer *followed = await(&available, "available the minted instance");
+	moq_broadcast_consumer *followed = await(&available, "available the minted identity");
 	CHECK(followed);
 	moq_broadcast_consumer_free(followed);
 	moq_task_free(task);
 
-	/* A handle's == compares pointers, so moq_instance_eq compares instances. */
-	char *text = moq_instance_text(minted);
-	moq_instance *named = NULL;
-	ok(moq_instance_parse(text, &named), "parse the minted text");
+	/* A handle's == compares pointers, so moq_identity_eq compares identities. */
+	char *text = moq_identity_text(minted);
+	moq_identity *named = NULL;
+	ok(moq_identity_parse(text, &named), "parse the minted text");
 	moq_string_free(text);
-	CHECK(!moq_instance_is_minted(named));
-	CHECK(!moq_instance_eq(named, minted) && moq_instance_ne(named, minted));
-	CHECK(moq_instance_eq(minted, minted));
+	CHECK(!moq_identity_is_minted(named));
+	CHECK(!moq_identity_eq(named, minted) && moq_identity_ne(named, minted));
+	CHECK(moq_identity_eq(minted, minted));
 	result refused = {0};
 	task = moq_origin_consumer_request(consumer, "live", named, on_broadcast, &refused);
 	CHECK(pump(&refused.done, 5000));
 	CHECK(refused.error && refused.error->tag == MOQ_ERROR_PROTOCOL && !refused.value);
 	moq_error_free(refused.error);
 	moq_task_free(task);
-	moq_instance_free(named);
+	moq_identity_free(named);
 	moq_announce_event_free(event);
 
 	moq_following_cancel(following);
@@ -393,7 +377,7 @@ int main(void)
 	moq_subscription bare = moq_subscription_default();
 	CHECK(!bare.delay.max.has_value);
 
-	minted_instance();
+	minted_identity();
 
 	/* A synchronous error is a returned value with Rust's Display message. */
 	moq_server_config unbound_config = moq_server_config_default();
@@ -415,12 +399,12 @@ int main(void)
 	moq_route *route = NULL;
 	ok(moq_origin_producer_route(origin, "probe", &route_options, &route), "route");
 	moq_broadcast_producer *broadcast = moq_route_broadcast(route);
-	moq_instance *instance = moq_route_instance_id(route);
-	CHECK(instance && !moq_instance_is_minted(instance));
-	char *text = moq_instance_text(instance);
+	moq_identity *identity = moq_route_identity(route);
+	CHECK(identity && !moq_identity_is_minted(identity));
+	char *text = moq_identity_text(identity);
 	CHECK(text && text[0] != '\0');
 	moq_string_free(text);
-	moq_instance_free(instance);
+	moq_identity_free(identity);
 	moq_track_info info = moq_track_info_default();
 	info.timescale.has_value = true;
 	info.timescale.value = 1000000;
@@ -549,8 +533,8 @@ int main(void)
 	moq_route_free(route);
 	moq_origin_producer_free(origin);
 
-	/* A first dial that fails still returns the session, whose state ends closed with the
-     * dial's error rather than retrying; the server is gone, so the dial fails. */
+	/* A first dial that fails ends the connect with its error rather than retrying; the server
+     * is gone, so the dial fails. */
 	moq_client_config retry_config = moq_client_config_default();
 	retry_config.timeout.has_value = true;
 	retry_config.timeout.value = 100000000; /* 100ms */
@@ -560,18 +544,14 @@ int main(void)
 	ok(moq_client_new(&retry_config, &retrying), "client new");
 	result dialing = {0};
 	task = moq_client_connect(retrying, url, on_session, &dialing);
-	moq_session *redialing = await(&dialing, "failing connect");
-	moq_task_free(task);
-	moq_connection_state *state = moq_session_state(redialing);
-	while (state->phase.tag != MOQ_CONNECTION_PHASE_CLOSED) {
-		CHECK(state->phase.tag == MOQ_CONNECTION_PHASE_CONNECTING);
-		state = next_state(redialing, state);
+	if (!pump(&dialing.done, 5000)) {
+		fprintf(stderr, "failing connect timed out\n");
+		abort();
 	}
-	CHECK(state->phase.closed.failure);
-	CHECK(state->phase.closed.failure->tag == MOQ_ERROR_CONNECT);
-	CHECK(state->connects == 0);
-	moq_connection_state_free(state);
-	moq_session_free(redialing);
+	moq_task_free(task);
+	CHECK(dialing.error);
+	CHECK(dialing.error->tag == MOQ_ERROR_CONNECT);
+	moq_error_free(dialing.error);
 	moq_client_free(retrying);
 
 	/* A read whose frame arrives just before shutdown has its callback in flight, so it may run

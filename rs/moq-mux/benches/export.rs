@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hang::catalog::{AAC, AudioConfig};
-use moq_mux::catalog::hang::Container;
+use moq_mux::catalog::hang::Wire;
 use moq_mux::container::{Frame, Kind};
 use moq_net::Timestamp;
 
@@ -47,13 +47,14 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 			.unwrap();
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-		publishers.push(catalog.audio(track, Container::Legacy(Kind::Audio), config).unwrap());
+		publishers.push(catalog.audio(track, Wire::legacy(Kind::Audio), config).unwrap());
 	}
 	for track in &mut publishers {
 		for index in 0..frames {
 			track
 				.write(Frame {
 					timestamp: Timestamp::from_millis(index as u64 * 20).unwrap(),
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"audio-frame"),
 					keyframe: index == 0,
@@ -271,7 +272,7 @@ async fn prepare_video(
 	description.extend_from_slice(&[1, 0, 4, 0x68, 0xce, 0x3c, 0x80]);
 	config.description = Some(description.into());
 	config.container = hang::catalog::Container::Legacy;
-	let mut video = catalog.video(track, Container::Legacy(Kind::Video), config).unwrap();
+	let mut video = catalog.video(track, Wire::legacy(Kind::Video), config).unwrap();
 	for index in 0..count {
 		let pts = match pattern {
 			"pyramid" | "step-back" => {
@@ -293,6 +294,7 @@ async fn prepare_video(
 		video
 			.write(Frame {
 				timestamp: Timestamp::from_scale(pts, 90_000).unwrap(),
+				decode: None,
 				duration: None,
 				payload: payload.into(),
 				keyframe: index == 0,

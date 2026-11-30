@@ -2,7 +2,7 @@
 
 ## Goal
 
-After a link outage in either direction, `moq-quic` resumes sending within
+After a link outage in either direction, `kuic` resumes sending within
 about one RTT of the path's return, and the outage doesn't leave smoothed RTT
 inflated. Today a 5 s one-way outage leaves the relay's next send 2.4 s after
 the link returns, on its backed-off probe timer. A two-way outage raises
@@ -20,7 +20,7 @@ Decided 2026-11-12 (maintainer, `/quest-import` of
 `quic-careful-resume` stays deleted until a redial's ramp is measured; the
 issue reasons it but has not isolated it.
 
-Verified in `moq-quic`'s connection code:
+Verified in `kuic`'s connection code:
 
 - One-way outage. `on_loss_detection_timeout` arms `probe_when_heard` once
   ([moq-dev/moq#6178](https://github.com/moq-dev/moq/pull/6178)), and
@@ -31,6 +31,10 @@ Verified in `moq-quic`'s connection code:
 - Two-way outage. `RttEstimator::update` takes the first acknowledgment after
   the return as an ordinary sample, which spans the outage (about 5 s), with
   no outlier guard.
+- Additional root causes reported by `kixel-ai/kixel.ai` m1 (`quest/m1/fleet/flap-stall.md`,
+  promoted to m1 on 2026-11-26): a stretched `3 * PTO` (~29 s) idle timeout
+  after a link flap and a full congestion window holding back ACKs on path
+  return. Check both alongside the probe and RTT fixes above.
 
 Recommended fixes, to be confirmed by measurement:
 

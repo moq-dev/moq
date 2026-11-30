@@ -1,7 +1,7 @@
 ---
 name: quest-merge
-description: Queue a PR to land, running /quest-iterate first when it needs work.
+description: Use when a reviewed PR is picked to land and needs readiness checks and queueing. Not for fixing PRs, pushing commits, or waiting on GitHub checks.
 ---
 
 Run `quest skill merge` and follow its output.
-If `quest` is not installed, follow https://github.com/moq-dev/quest/blob/main/SETUP.md first.
+If `quest` is not installed, follow https://github.com/kixel-ai/quest/blob/main/SETUP.md first.

@@ -5,8 +5,8 @@ set -euo pipefail
 # Usage: ./build.sh [--target TARGET] [--output DIR] [--ffi-dir DIR]
 #
 # The archive holds what `cmake --install` lays out: the moq-ffi staticlib, the wrapper and
-# generated headers, the generated source, the CMake package, and moq-cpp.pc. Needs cargo, cmake,
-# and uniffi-bindgen-cpp on PATH. The version is cpp/moq/VERSION.
+# generated headers, the generated source, the CMake package, moq-cpp.pc, and the license
+# notices. Needs cargo, cmake, and uniffi-bindgen-cpp on PATH. The version is cpp/moq/VERSION.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -67,6 +67,12 @@ rm -rf "$PACKAGE_DIR"
 cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DMOQ_FFI_DIR="$FFI_DIR"
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --config Release --prefix "$PACKAGE_DIR"
+
+# The workspace's dual license, plus the BSD notice of the vendored Opus (rs/kopus) that the
+# moq-ffi staticlib links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/kopus/LICENSE:LICENSE-OPUS; do
+    cp "$SCRIPT_DIR/../../${license%%:*}" "$PACKAGE_DIR/${license##*:}"
+done
 
 # A placeholder the configure step missed would reach a consumer's linker as a literal.
 # Comments are skipped: configure_package_config_file names @PACKAGE_INIT@ in one.

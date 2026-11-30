@@ -8,7 +8,7 @@ use crate::{
 	channel::{Channel, Mut, Ref},
 	consumer::{self, Consumer},
 	waiter::*,
-	weak::{ProducerWeak, Weak},
+	weak::{ProducerPassive, Weak},
 };
 
 /// The producing side of a shared state channel.
@@ -68,12 +68,9 @@ impl<T> Producer<T> {
 	/// this never takes the count from zero, so once it reads zero it stays there until a
 	/// `consume`: a holder that saw the channel unwanted never finds it wanted again.
 	pub fn join(&self) -> Option<Consumer<T>> {
-		self.counts
-			.consumers
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-				(count > 0).then(|| count + 1)
-			})
-			.ok()?;
+		if !self.counts.join_consumers() {
+			return None;
+		}
 		Some(Consumer {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
@@ -89,7 +86,7 @@ impl<T> Producer<T> {
 	/// a consumer that appeared in the gap. Commit through this instead, and take
 	/// [`Unwanted::Wanted`] as "a consumer got there first, keep going".
 	///
-	/// Pair it with [`ProducerWeak::try_consume`], which refuses to mint a consumer for
+	/// Pair it with [`ProducerPassive::try_consume`], which refuses to mint a consumer for
 	/// a closed channel: between the two, a consumer either exists in time to
 	/// decline the teardown or is never handed out at all.
 	pub fn write_unwanted(&self) -> Unwanted<'_, T> {
@@ -109,9 +106,11 @@ impl<T> Producer<T> {
 		Unwanted::Idle(Mut::new(state))
 	}
 
-	/// Close the channel, notifying all consumers.
-	pub fn close(&self) -> Result<(), Ref<'_, T>> {
-		self.write()?.close();
+	/// Close the channel, notifying all consumers, or [`Closed`] if it already was.
+	///
+	/// Returns no guard, so a caller can't hold the lock by keeping the result.
+	pub fn close(&self) -> Result<(), Closed> {
+		self.write().map_err(|_| Closed)?.close();
 		Ok(())
 	}
 
@@ -228,13 +227,13 @@ impl<T> Producer<T> {
 	}
 
 	/// Returns `true` if both producers share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 
-	/// Create a [`ProducerWeak`] reference that doesn't affect the producer/consumer ref counts.
-	pub fn weak(&self) -> ProducerWeak<T> {
-		ProducerWeak {
+	/// Create an [`ProducerPassive`], a handle that doesn't affect the producer/consumer ref counts.
+	pub fn passive(&self) -> ProducerPassive<T> {
+		ProducerPassive {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
@@ -242,8 +241,8 @@ impl<T> Producer<T> {
 
 	/// Create a [`Weak`] reference that owns nothing, not even the state allocation.
 	///
-	/// Use this instead of [`Self::weak`] for a handle stored inside the state itself,
-	/// where a [`ProducerWeak`] would keep the allocation alive through its own value.
+	/// Use this instead of [`Self::passive`] for a handle stored inside the state itself,
+	/// where a [`ProducerPassive`] would keep the allocation alive through its own value.
 	pub fn downgrade(&self) -> Weak<T> {
 		Weak {
 			state: Arc::downgrade(&self.state),
@@ -267,7 +266,7 @@ impl<T> Drop for Producer<T> {
 	fn drop(&mut self) {
 		{
 			// The count moves under the state lock, in step with the closed flag it
-			// decides. Decrementing outside it would let `ProducerWeak::produce` slip
+			// decides. Decrementing outside it would let `ProducerPassive::upgrade` slip
 			// between the decrement and the close, handing back a producer for a
 			// channel that is about to close.
 			let state = self.state.read();
@@ -305,6 +304,18 @@ pub enum Unwanted<'a, T> {
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// A closed channel refuses writes and closes once, handing back its final value.
+	#[test]
+	fn a_closed_channel_refuses_writes() {
+		let producer = Producer::new(7u32);
+		producer.close().expect("open");
+		match producer.write() {
+			Ok(_) => panic!("a closed channel took a write"),
+			Err(value) => assert_eq!(*value, 7),
+		}
+		assert!(producer.close().is_err(), "a channel closed twice");
+	}
 
 	/// `join` adds to the readers present and never revives a channel they all left.
 	#[test]

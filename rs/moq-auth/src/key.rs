@@ -4,7 +4,7 @@ use crate::{Algorithm, Claims};
 use base64::Engine;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header};
 use pkcs1::der::Encode;
-use rind::signature::{EcdsaKeyPair, Ed25519KeyPair, sign};
+use rind::{ecdsa, ed25519};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -143,9 +143,6 @@ pub struct RsaPrivateKey {
 	/// The first CRT coefficient.
 	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
 	pub qi: Vec<u8>,
-	/// Other prime information. Multi-prime RSA is refused on import.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub oth: Option<Vec<RsaAdditionalPrime>>,
 }
 
 const RSA_PRIVATE_FIELDS: [&str; 6] = ["d", "p", "q", "dp", "dq", "qi"];
@@ -211,20 +208,6 @@ impl RsaPrivateKey {
 		};
 		encode().map_err(|e| crate::Error::Crypto(e.to_string()))
 	}
-}
-
-/// Additional prime information for multi-prime RSA keys.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RsaAdditionalPrime {
-	/// The prime factor.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub r: Vec<u8>,
-	/// The factor's CRT exponent.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub d: Vec<u8>,
-	/// The factor's CRT coefficient.
-	#[serde(serialize_with = "serialize_base64url", deserialize_with = "deserialize_base64url")]
-	pub t: Vec<u8>,
 }
 
 /// JWK, almost to spec (<https://datatracker.ietf.org/doc/html/rfc7517>) but not quite the same
@@ -296,21 +279,13 @@ impl Jwk {
 	/// is discoverable from here, and `import`/`export` rather than `validate` because the
 	/// `validate` methods elsewhere in this crate check without converting.
 	pub fn import(self) -> crate::Result<Key> {
-		crate::crypto::init()?;
+		crate::crypto::init();
 
 		if let Some(scope) = &self.scope {
 			scope.validate()?;
 		}
 
 		self.validate_material()?;
-
-		if let KeyMaterial::RSA {
-			private: Some(private), ..
-		} = &self.material
-			&& private.oth.is_some()
-		{
-			return Err(crate::Error::Crypto("multi-prime RSA (oth) is unsupported".into()));
-		}
 
 		Ok(Key {
 			jwk: self,
@@ -466,8 +441,8 @@ impl Key {
 		std::fs::read_to_string(&path)?.parse()
 	}
 
-	/// Encode the key as base64url-encoded JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the key as base64url-encoded JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_base64(&self) -> crate::Result<String> {
 		let json = serde_json::to_string(self)?;
 		Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()))
 	}
@@ -477,7 +452,7 @@ impl Key {
 	/// A key carrying private material is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
-		let encoded = self.to_str()?;
+		let encoded = self.to_base64()?;
 		crate::fs::write(path.as_ref(), &encoded, self.is_private())?;
 		Ok(())
 	}
@@ -548,7 +523,7 @@ impl Key {
 
 		// `Jwk::import` already matched the algorithm, curve, and coordinates to the material.
 		let decoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => DecodingKey::from_secret(secret),
+			KeyMaterial::OCT { ref secret } => DecodingKey::from_secret(secret)?,
 			KeyMaterial::EC { ref x, ref y, .. } => DecodingKey::from_ec_components(
 				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
 				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y).as_ref(),
@@ -570,7 +545,7 @@ impl Key {
 		}
 
 		let encoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => EncodingKey::from_secret(secret),
+			KeyMaterial::OCT { ref secret } => EncodingKey::from_secret(secret)?,
 			KeyMaterial::EC {
 				ref curve,
 				ref x,
@@ -579,21 +554,21 @@ impl Key {
 			} => {
 				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
 				let algorithm = match curve {
-					EllipticCurve::P256 => &sign::ECDSA_P256_SHA256_FIXED,
-					EllipticCurve::P384 => &sign::ECDSA_P384_SHA384_FIXED,
+					EllipticCurve::P256 => &ecdsa::sign::P256_SHA256_FIXED,
+					EllipticCurve::P384 => &ecdsa::sign::P384_SHA384_FIXED,
 					_ => return Err(KeyError::InvalidCurve("EC").into()),
 				};
 
 				// rind refuses a `d` whose public key is not this `x` and `y`.
 				let point = [&[0x04][..], x.as_slice(), y.as_slice()].concat();
 				let pair =
-					EcdsaKeyPair::from_scalar_and_public_key(algorithm, d, &point).map_err(crate::Error::crypto)?;
+					ecdsa::KeyPair::from_scalar_and_public_key(algorithm, d, &point).map_err(crate::Error::crypto)?;
 				EncodingKey::from_ec_der(pair.to_pkcs8().as_ref())
 			}
 			KeyMaterial::OKP { ref d, ref x, .. } => {
 				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
 
-				let pair = Ed25519KeyPair::from_seed_and_public_key(d, x).map_err(crate::Error::crypto)?;
+				let pair = ed25519::KeyPair::from_seed_and_public_key(d, x).map_err(crate::Error::crypto)?;
 				EncodingKey::from_ed_der(pair.to_pkcs8().as_ref())
 			}
 			KeyMaterial::RSA {
@@ -820,7 +795,7 @@ mod tests {
 	#[test]
 	fn test_key_from_str_valid() {
 		let key = create_test_key();
-		let json = key.to_str().unwrap();
+		let json = key.to_base64().unwrap();
 		let loaded_key = Key::from_str(&json).unwrap();
 
 		assert_eq!(loaded_key.algorithm, key.algorithm);
@@ -909,9 +884,9 @@ mod tests {
 	}
 
 	#[test]
-	fn test_key_to_str() {
+	fn test_key_to_base64() {
 		let key = create_test_key();
-		let encoded = key.to_str().unwrap();
+		let encoded = key.to_base64().unwrap();
 
 		// Should be base64url, not raw JSON
 		assert!(!encoded.contains('{'));
@@ -1024,7 +999,7 @@ mod tests {
 
 		// The derived key agrees with one parsed cold from the same JWK, and the original key
 		// rejects the token it did not sign.
-		let cold = Key::from_str(&derived.to_str().unwrap()).unwrap();
+		let cold = Key::from_str(&derived.to_base64().unwrap()).unwrap();
 		assert_eq!(derived_token, cold.sign(&claims).unwrap());
 		assert!(cold.verify(&derived_token).is_ok());
 		assert!(key.verify(&derived_token).is_err());
@@ -1576,22 +1551,8 @@ mod tests {
 	#[test]
 	fn private_rsa_rejects_other_primes() {
 		let key = Key::generate(Algorithm::RS256, None).unwrap();
-		let mut jwk = key.export();
-		let KeyMaterial::RSA {
-			private: Some(private), ..
-		} = &mut jwk.material
-		else {
-			unreachable!();
-		};
-		private.oth = Some(vec![]);
-		assert!(
-			jwk.clone()
-				.import()
-				.expect_err("oth must be refused")
-				.to_string()
-				.contains("oth")
-		);
-		let json = serde_json::to_value(jwk).unwrap();
+		let mut json = serde_json::to_value(&key).unwrap();
+		json["oth"] = serde_json::json!([]);
 		assert!(
 			serde_json::from_value::<Key>(json)
 				.expect_err("oth must be refused")

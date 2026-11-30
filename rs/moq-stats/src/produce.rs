@@ -17,7 +17,7 @@ use crate::{
 
 /// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
 /// the `with_*` setters (e.g.
-/// `Config::new().with_origin(origin).with_prefix(".foo")`), then hand it
+/// `Config::new().with_origin(origin).with_prefix(".foo".parse()?)`), then hand it
 /// to [`Producer::new`].
 ///
 /// With no origin set the resulting producer is a no-op: its registry is
@@ -31,10 +31,10 @@ pub struct Config {
 	pub origin: Option<origin::Producer>,
 	/// Top-level path stats are published under (default `.stats`). The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
-	/// `node` is unset), announced under a fresh [`Instance`](moq_net::Instance) each time. Also the
+	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
 	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
 	/// more stats.
-	pub prefix: Path,
+	pub prefix: moq_net::Prefix,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
 	/// multi-segment (e.g. `sjc/1`, `sjc/2`) so a region with multiple hosts can
@@ -90,7 +90,7 @@ impl Config {
 	pub fn new() -> Self {
 		Self {
 			origin: None,
-			prefix: Path::from_static(".stats"),
+			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
 			depth: 0,
@@ -107,8 +107,8 @@ impl Config {
 	}
 
 	/// Override the top-level prefix (default `.stats`).
-	pub fn with_prefix(mut self, prefix: impl Into<Path>) -> Self {
-		self.prefix = prefix.into();
+	pub fn with_prefix(mut self, prefix: moq_net::Prefix) -> Self {
+		self.prefix = prefix;
 		self
 	}
 
@@ -181,7 +181,13 @@ impl Producer {
 	/// until the last [`Producer`] clone is dropped. Spawning it is the caller's,
 	/// so the caller decides what a panic in it ends. With no origin the producer
 	/// is a no-op: its registry is disabled and the publisher returns at once.
-	pub fn new(config: Config) -> (Self, Publisher) {
+	///
+	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero, and
+	/// [`Error::InvalidPrefix`](crate::Error::InvalidPrefix) if `config.prefix` is no broadcast path.
+	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
+		if config.interval.is_zero() {
+			return Err(crate::Error::ZeroInterval);
+		}
 		let Config {
 			origin,
 			prefix,
@@ -201,22 +207,21 @@ impl Producer {
 				registry: Registry::disabled(),
 				_keepalive: None,
 			};
-			return (producer, Publisher(Run::Done));
+			return Ok((producer, Publisher(Run::Done)));
 		};
 
-		// The prefix is a literal path, so its subtree claim cannot fail.
-		let exclude = moq_net::Pattern::subtree(prefix.as_str()).expect("the stats prefix is a literal path");
-		let mut registry = moq_net::stats::Config::new().with_exclude(exclude.clone());
+		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
+		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
-			registry = registry.with_exclude_rooted(exclude);
+			registry = registry.with_exclude_rooted(prefix);
 		}
 		let registry = Registry::new(registry);
 		let keepalive = Arc::new(Keepalive);
 		let task = Task {
 			registry: registry.clone(),
 			origin,
-			prefix,
+			prefix: path,
 			node,
 			depth,
 			linger,
@@ -232,7 +237,7 @@ impl Producer {
 			registry,
 			_keepalive: Some(keepalive),
 		};
-		(producer, publisher)
+		Ok((producer, publisher))
 	}
 
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
@@ -385,7 +390,7 @@ struct Stamp {
 /// never moves a timestamp back.
 fn since_epoch(at: Instant) -> Duration {
 	let (instant, wall) = kio::clock::origin();
-	let base = wall.saturating_duration_since(kio::clock::Wall::MOQ_EPOCH);
+	let base = wall.saturating_duration_since(moq_net::time::EPOCH);
 	match at.checked_duration_since(instant) {
 		Some(after) => base + after,
 		None => base.saturating_sub(instant.saturating_duration_since(at)),
@@ -649,24 +654,33 @@ impl<T: Serialize> Snapshot<T> {
 			{
 				return Ok(None);
 			}
+			// The group ends where the next begins, so a lite-07 reader accounts its span.
 			if let Some(group) = self.group.take() {
-				group.finish()?;
+				group.finish_at(start)?;
 			}
-			if self.fresh && self.largest.is_none() {
-				self.track.skip_groups(0..start);
-			}
-			self.group = Some(self.track.append_group(timestamp)?);
+			// Appending the first group skips every start below it, which only a fresh name may
+			// claim; otherwise it is created, and later appends skip from it.
+			let group = match self.fresh || self.largest.is_some() {
+				true => self
+					.track
+					.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
+				false => self
+					.track
+					.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
+			};
+			self.group = Some(group);
 			self.largest = Some(start);
 			self.opened = Some(stamp.group);
 			#[cfg(feature = "bench")]
 			{
 				self.held = len;
 			}
-		}
-		let group = self.group.as_mut().expect("a delta follows a snapshot");
-		if let Err(err) = group.write_frame(timestamp, frame.payload.clone()) {
-			let _ = self.group.take().unwrap().finish();
-			return Err(err.into());
+		} else {
+			let group = self.group.as_mut().expect("a delta follows a snapshot");
+			if let Err(err) = group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone())) {
+				let _ = self.group.take().unwrap().finish();
+				return Err(err.into());
+			}
 		}
 		if !self.deltas {
 			self.group.take().unwrap().finish()?;
@@ -687,18 +701,10 @@ impl<T: Serialize> Snapshot<T> {
 		Ok(self.track.clone().finish().map(drop)?)
 	}
 
-	/// End the track, unlisting it, only while nobody wants it, returning whether it ended. The
-	/// check and the end are one step on the track, so a reader joining in between keeps it
-	/// instead of finding it ended. Nobody reads the abort that ends it.
-	fn reclaim(&mut self) -> bool {
-		if self.track.clone().abort_unwanted(moq_net::Error::Cancel).is_err() {
-			return false;
-		}
-		// The track's abort already failed the open group.
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(moq_net::Error::Cancel);
-		}
-		true
+	/// Whether nobody wants the track, so dropping it ends it. A reader joining before the drop
+	/// is handed back to the broadcast's handler as a fresh request.
+	fn unwanted(&self) -> bool {
+		!self.track.demand().wanted()
 	}
 }
 
@@ -761,9 +767,9 @@ impl<V: Serialize> Output<V> {
 		}
 	}
 
-	/// End the track if nobody wants it, returning whether it ended; see [`Snapshot::reclaim`].
-	fn reclaim(&mut self) -> bool {
-		self.snapshot.reclaim()
+	/// Whether nobody wants the track, so dropping it ends it; see [`Snapshot::unwanted`].
+	fn unwanted(&self) -> bool {
+		self.snapshot.unwanted()
 	}
 
 	/// Publish this drain's entries (`{}` when there are none) and clear them
@@ -925,7 +931,7 @@ fn tier_entry<'a, V: Default>(tiers: &'a mut HashMap<Tier, V>, tier: &Tier) -> &
 }
 
 /// The always-present `totals.json` track and its per-tier sums. Never pruned
-/// while the broadcast lives, so it is cumulative within the broadcast instance.
+/// while the broadcast lives, so it is cumulative within the broadcast identity.
 struct TotalsTrack {
 	output: Output<Totals>,
 	sums: Cumulative<Totals>,
@@ -1255,7 +1261,7 @@ impl NodePublisher {
 	/// Announce a broadcast at `advertised` with its totals track and, at depth 0,
 	/// the one bucket's track, which both live for the publisher's life.
 	fn create(task: &Task, advertised: &Path) -> Option<Self> {
-		// A fresh instance per announcement: a restart is a new broadcast, so no relay
+		// A fresh identity per announcement: a restart is a new broadcast, so no relay
 		// resumes it from groups cached under the old one.
 		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
 			Ok(route) => route,
@@ -1267,7 +1273,7 @@ impl NodePublisher {
 		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
 
 		let name = totals_track();
-		let totals = match Output::create(route.broadcast(), &name) {
+		let totals = match Output::create(route.broadcast(), name) {
 			Ok(output) => TotalsTrack {
 				output,
 				sums: Cumulative::new(),
@@ -1435,10 +1441,10 @@ impl NodePublisher {
 	/// Any other name is rejected: a bucket's track is served only while it is
 	/// listed.
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
-		// Reclaim before adopting, so a request for a track just reclaimed is
+		// Drop the unwanted before adopting, so a reader that joined as one dropped is
 		// served again by this very drain.
-		self.presence.retain(|_, track| !track.output.reclaim());
-		self.prefixes.retain(|_, track| !track.output.reclaim());
+		self.presence.retain(|_, track| !track.output.unwanted());
+		self.prefixes.retain(|_, track| !track.output.unwanted());
 
 		// Pop everything queued, keeping one request per name so each track is
 		// built from an actual request.
@@ -1614,7 +1620,8 @@ fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::
 
 /// Run a test producer's publisher on the ambient runtime.
 #[cfg(test)]
-pub(crate) fn spawned((producer, publisher): (Producer, Publisher)) -> Producer {
+pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
+	let (producer, publisher) = built.expect("a valid test config");
 	tokio::spawn(publisher.run());
 	producer
 }
@@ -1639,28 +1646,33 @@ mod tests {
 		}
 	}
 
-	/// Reclaiming ends a track only while nobody wants it, in one step with a reader's
-	/// arrival: a reader that joined since the last drain keeps the track open and live.
-	#[test]
-	fn reclaim_spares_a_track_a_reader_joined() {
+	/// Dropping a track nobody wants ends it cleanly, and a reader that joined before the drop
+	/// is handed to the broadcast's handler as a fresh request rather than failing.
+	#[kio::test]
+	async fn dropping_an_unwanted_track_serves_a_late_reader_again() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast.create_track("t.json", info()).unwrap();
-		let mut snapshot = Snapshot::<Frame<u64>>::new(track.clone(), config());
+		let mut requests = broadcast.requests();
+		let consumer = broadcast.consume();
 		let frame = |n| Frame {
 			entries: vec![(Path::from_static("a"), n)],
 		};
+
+		let mut snapshot = Snapshot::<Frame<u64>>::new(broadcast.create_track("t.json", info()).unwrap(), config());
 		snapshot.update(&frame(1), stamp(1)).unwrap();
-		assert!(!track.demand().wanted(), "nobody reads it yet");
+		assert!(snapshot.unwanted(), "nobody reads it yet");
+		let demand = snapshot.track.demand();
+		drop(snapshot);
+		assert!(matches!(demand.closed().await, Ok(())));
 
-		// Joins after the unwanted reading a two-step check acted on.
-		let reader = track.subscribe(None);
-		assert!(!snapshot.reclaim(), "the reader keeps it");
-		assert!(!track.is_closed());
-		assert!(snapshot.update(&frame(2), stamp(2)).unwrap().is_some(), "still live");
-
+		let mut snapshot = Snapshot::<Frame<u64>>::new(broadcast.create_track("t.json", info()).unwrap(), config());
+		snapshot.update(&frame(1), stamp(1)).unwrap();
+		assert!(snapshot.unwanted());
+		// Joins after the unwanted reading the drain acted on.
+		let reader = consumer.track("t.json").unwrap().subscribe(None).await.unwrap();
+		drop(snapshot);
+		let again = requests.requested_track().await.unwrap();
+		assert_eq!(again.name(), "t.json");
 		drop(reader);
-		assert!(snapshot.reclaim(), "unwanted again");
-		assert!(track.is_closed());
 	}
 
 	/// A joiner once the deltas outweigh the track's ratio gets a fresh snapshot group in
@@ -1697,6 +1709,40 @@ mod tests {
 		assert_eq!(snapshot.largest, Some(6_000), "started at its drain's timestamp");
 		assert!(snapshot.update(&frame(10), stamp(6)).unwrap().is_some());
 		assert_eq!(snapshot.largest, Some(6_000), "the next change is a delta");
+	}
+
+	#[test]
+	fn a_zero_interval_is_refused() {
+		let built = Producer::new(Config::new().with_interval(Duration::ZERO));
+		assert!(matches!(built, Err(crate::Error::ZeroInterval)));
+	}
+
+	/// A group closed because the next one starts ends where that one begins, so a
+	/// lite-07 reader accounts the span between them.
+	#[tokio::test]
+	async fn a_group_ends_where_the_next_starts() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		// Uncompressed, so the refresh ratio is judged on the plain frame sizes.
+		let track = broadcast
+			.create_track("t.json", info().with_compression(moq_net::track::Compression::None))
+			.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(track.clone(), moq_json::snapshot::Config::default());
+		let frame = |n| Frame {
+			entries: vec![(Path::from_static("a"), n)],
+		};
+
+		let mut cursor = track.subscribe(None);
+		// A snapshot and nine deltas: past the track's refresh ratio.
+		for n in 0..10 {
+			snapshot.update(&frame(n), stamp(5)).unwrap();
+		}
+		let first = cursor.recv_group().await.unwrap().unwrap();
+		assert_eq!(first.end(), None, "open until the next group");
+
+		// A joiner asks for a fresh group, which closes the first at its own start.
+		let _late = track.subscribe(None);
+		assert!(snapshot.update(&frame(9), stamp(6)).unwrap().is_some());
+		assert_eq!(first.end(), Some(6_000));
 	}
 
 	/// A relay origin, and the cache pool its copies are billed to.
@@ -1891,8 +1937,9 @@ mod tests {
 				link(&middle, &edge, version).await,
 			];
 			let at = |secs| Timestamp::from_secs(secs).unwrap();
-			let mut first = track.append_group(at(1)).unwrap();
-			first.write_frame(at(1), b"{}".to_vec()).unwrap();
+			let mut first = track
+				.append_group(moq_net::frame::Frame::new(at(1), b"{}".to_vec()))
+				.unwrap();
 
 			let consumer = edge.consume().with_hidden(true);
 			let remote = consumer.request(".stats/node", None).await.unwrap();
@@ -1910,14 +1957,17 @@ mod tests {
 			// Keys below where the subscription began were never this reader's.
 			let mut reading = ordered.next_group().await.unwrap().unwrap();
 			assert_eq!(reading.read_frame().await.unwrap().unwrap().payload, b"{}".as_slice());
-			first.write_frame(at(2), b"{\"a\":1}".to_vec()).unwrap();
+			first
+				.write_frame(moq_net::frame::Frame::new(at(2), b"{\"a\":1}".to_vec()))
+				.unwrap();
 			assert_eq!(
 				reading.read_frame().await.unwrap().unwrap().payload,
 				b"{\"a\":1}".as_slice()
 			);
 
-			let mut second = track.append_group(at(3)).unwrap();
-			second.write_frame(at(3), b"{\"a\":1}".to_vec()).unwrap();
+			let second = track
+				.append_group(moq_net::frame::Frame::new(at(3), b"{\"a\":1}".to_vec()))
+				.unwrap();
 			// A latest-only reader at the edge sees the next group arrive there.
 			let mut latest = remote.track("t.json").unwrap().subscribe(None).await.unwrap();
 			while latest.recv_group().await.unwrap().unwrap().start != second.start {}
@@ -2013,7 +2063,7 @@ mod tests {
 	use std::collections::BTreeMap;
 
 	use moq_net::stats::{Registry, Tier};
-	use moq_net::{Instance, Timestamp, broadcast, track};
+	use moq_net::{Identity, Timestamp, broadcast, track};
 
 	use super::*;
 	use crate::{PrefixFrame, PresenceFrame, TotalsFrame};
@@ -2079,11 +2129,11 @@ mod tests {
 
 			if frames > 0 {
 				let mut group = producer
-					.append_group(Timestamp::from_millis(0).unwrap())
+					.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
 					.expect("group");
-				for _ in 0..frames {
+				for _ in 1..frames {
 					group
-						.write_frame(Timestamp::ZERO, vec![0u8; frame_size])
+						.write_frame(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
 						.expect("write");
 				}
 				group.finish().expect("close");
@@ -2312,46 +2362,46 @@ mod tests {
 		))
 	}
 
-	/// A producer restarted on the same origin ends its old instance and announces
+	/// A producer restarted on the same origin ends its old identity and announces
 	/// the same path under a new one.
 	#[tokio::test(start_paused = true)]
-	async fn restarted_producer_announces_a_new_instance() {
+	async fn restarted_producer_announces_a_new_identity() {
 		let origin = produce_origin();
 		let mut events = origin.consume().with_hidden(true).routes();
 
 		let first = node_producer(&origin);
 		drive_tick().await;
-		let [(path, true, before)] = &take_instances(&mut events)[..] else {
+		let [(path, true, before)] = &take_identities(&mut events)[..] else {
 			panic!("expected one announce");
 		};
 		assert_eq!(path, ".stats/node/sjc");
 
 		drop(first);
 		drive_tick().await;
-		assert_eq!(take_instances(&mut events), [(path.clone(), false, before.clone())]);
+		assert_eq!(take_identities(&mut events), [(path.clone(), false, before.clone())]);
 
 		let _second = node_producer(&origin);
 		drive_tick().await;
-		let [(after_path, true, after)] = &take_instances(&mut events)[..] else {
+		let [(after_path, true, after)] = &take_identities(&mut events)[..] else {
 			panic!("expected one announce");
 		};
 		assert_eq!(after_path, path);
-		assert_ne!(after, before, "a restart mints a new instance");
+		assert_ne!(after, before, "a restart mints a new identity");
 	}
 
-	/// A restart while the old instance is still announced (a route the mesh
-	/// has not withdrawn yet) takes the path at once: the newer instance restarts
+	/// A restart while the old identity is still announced (a route the mesh
+	/// has not withdrawn yet) takes the path at once: the newer identity restarts
 	/// it, so a reader re-requests the new broadcast instead of stalling on the
-	/// old one, while the old subscription stays on the old instance.
+	/// old one, while the old subscription stays on the old identity.
 	#[tokio::test(start_paused = true)]
-	async fn restart_replaces_a_still_announced_instance() {
+	async fn restart_replaces_a_still_announced_identity() {
 		let origin = produce_origin();
 		let mut events = origin.consume().with_hidden(true).routes();
 
 		let first = node_producer(&origin);
 		let _f1 = feed(first.registry(), Tier::default(), "foo/bar", true, 1, 100).await;
 		drive_tick().await;
-		let [(path, true, before)] = &take_instances(&mut events)[..] else {
+		let [(path, true, before)] = &take_identities(&mut events)[..] else {
 			panic!("expected one announce");
 		};
 		let stats = origin.consume().request(path.as_str(), None).await.expect("resolve");
@@ -2365,8 +2415,8 @@ mod tests {
 		let second = node_producer(&origin);
 		let _f2 = feed(second.registry(), Tier::default(), "foo/bar", true, 1, 30).await;
 		drive_tick().await;
-		let [(started, true, after)] = &take_instances(&mut events)[..] else {
-			panic!("expected the new instance to restart the path");
+		let [(started, true, after)] = &take_identities(&mut events)[..] else {
+			panic!("expected the new identity to restart the path");
 		};
 		assert_eq!(started, path);
 		assert_ne!(after, before);
@@ -2387,18 +2437,19 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		drop(stale);
 
 		let _newer = node_producer(&origin);
 		drive_tick().await;
-		let [(_, true, _)] = &take_instances(&mut events)[..] else {
+		let [(_, true, _)] = &take_identities(&mut events)[..] else {
 			panic!("expected the newer producer's announce");
 		};
 
 		publisher.run().await;
 		drive_tick().await;
-		assert_eq!(take_instances(&mut events), []);
+		assert_eq!(take_identities(&mut events), []);
 	}
 
 	/// Cancelling a running publisher ends its tracks deliberately, so a reader
@@ -2410,7 +2461,8 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		let task = tokio::spawn(publisher.run());
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;
@@ -2539,12 +2591,12 @@ mod tests {
 				.subscribe(None)
 				.await
 				.expect("subscribe");
-			let mut group = video
-				.append_group(Timestamp::from_millis(video.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+			let group = video
+				.append_group(moq_net::frame::Frame::new(
+					Timestamp::from_millis(video.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					vec![0u8; size],
+				))
 				.expect("group");
-			group
-				.write_frame(Timestamp::from_millis(group.start).unwrap(), vec![0u8; size])
-				.expect("write");
 			group.finish().expect("close");
 			let mut group = sub.recv_group().await.expect("recv").expect("group");
 			while group.read_frame().await.expect("read").is_some() {}
@@ -2731,13 +2783,13 @@ mod tests {
 	}
 
 	/// The announce events buffered so far in delivery order, as
-	/// `(path, active, instance)`.
-	fn take_instances(events: &mut origin::Routes) -> Vec<(String, bool, Instance)> {
+	/// `(path, active, identity)`.
+	fn take_identities(events: &mut origin::Routes) -> Vec<(String, bool, Identity)> {
 		use futures::FutureExt;
 		let mut out = Vec::new();
 		while let Some(Some((update, active))) = next_update(events).now_or_never() {
-			let instance = update.route.instance().clone();
-			out.push((update.prefix.as_str().to_string(), active, instance));
+			let identity = update.route.identity().clone();
+			out.push((update.prefix.as_str().to_string(), active, identity));
 		}
 		out
 	}
@@ -3133,8 +3185,9 @@ mod tests {
 			subs.push(track.subscribe(None).await.expect("subscribe"));
 		}
 		{
-			let mut group = video.append_group(Timestamp::from_millis(0).unwrap()).expect("group");
-			group.write_frame(Timestamp::ZERO, vec![0u8; 10]).expect("write");
+			let group = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; 10]))
+				.expect("group");
 			group.finish().expect("close");
 		}
 		drive_tick().await;
@@ -3574,7 +3627,7 @@ mod tests {
 		// Empty, acme lingers: still listed, its totals keeping the ended session.
 		drop(acme);
 		let lingering = start.saturating_add(Duration::from_secs(9));
-		let stats = crate::Consumer::new(broadcast.clone(), Default::default());
+		let stats = crate::Consumer::new(broadcast.clone());
 		let mut acme = stats.bucket(moq_net::Path::from_static("acme")).await.unwrap();
 		let mut frame = pumping_at(&mut drain, lingering, acme.next()).await.unwrap().unwrap();
 		while !frame.tiers[""].labels.is_empty() {
@@ -3623,7 +3676,7 @@ mod tests {
 		let (producer, origin) = bucketed_producer(Duration::ZERO);
 		let registry = producer.registry();
 		let (_, broadcast) = announced(&origin).await;
-		let stats = crate::Consumer::new(broadcast.clone(), Default::default());
+		let stats = crate::Consumer::new(broadcast.clone());
 		// The listed run's name, and the start of its first group, which nothing comes before.
 		let run = async |broadcast: &moq_net::broadcast::Consumer| {
 			let name = crate::listed_bucket_track(broadcast, &moq_net::Path::from_static("acme")).await;
@@ -3715,7 +3768,7 @@ mod tests {
 			roots: false,
 		})
 		.unwrap();
-		let stats = crate::Consumer::new(drain.node.route.broadcast().consume(), Default::default());
+		let stats = crate::Consumer::new(drain.node.route.broadcast().consume());
 
 		let _acme = registry
 			.tier(Tier::default())
@@ -3769,7 +3822,7 @@ mod tests {
 		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
 		let registry = producer.registry();
 		let (_, broadcast) = announced(&origin).await;
-		let stats = crate::Consumer::new(broadcast.clone(), Default::default());
+		let stats = crate::Consumer::new(broadcast.clone());
 
 		// Each feed holds a session labelled `feed`, its own bucket.
 		let _acme = feed(registry, Tier::default(), "acme/live", true, 1, 100).await;

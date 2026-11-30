@@ -8,6 +8,8 @@
 
 use crate::WithMax as _;
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -51,11 +53,10 @@ fn publish_finished(origin: &moq_net::origin::Producer) -> (moq_net::origin::Rou
 	let mut track = broadcast.broadcast().create_track("video", timed()).unwrap();
 	broadcast.announce().unwrap();
 	for key in 0..3u64 {
-		let mut group = track.append_next().unwrap();
-		for frame in 0..2 {
-			group
-				.write_frame(group.at_start(), format!("{key}-{frame}").into_bytes())
-				.unwrap();
+		let mut frames = frames(key).into_iter();
+		let mut group = track.append_next(frames.next().unwrap()).unwrap();
+		for frame in frames {
+			group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
 		}
 		group.finish().unwrap();
 	}
@@ -185,8 +186,7 @@ async fn a_subscribe_after_track_status_keeps_timestamps() {
 			crate::support::wanted(track.demand()).await.unwrap();
 			// Far from any arrival time, so a frame stamped on arrival cannot pass.
 			let stamp = Timestamp::from_millis(123_456).unwrap();
-			let mut group = track.append_group(stamp).unwrap();
-			group.write_frame(stamp, b"frame".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(stamp, b"frame".as_ref())).unwrap();
 			group.finish().unwrap();
 
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -218,8 +218,8 @@ async fn a_relay_fetches_without_subscribing_upstream() {
 /// [`publish_finished`] reports. Our moq-transport publishers answer only a one-group FETCH.
 async fn subscribe_history(track: &moq_net::track::Consumer) -> moq_net::track::Subscriber {
 	let subscription = moq_net::track::Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges([support::keys(1..2)]);
+		.with_ranges([support::keys(1..2)])
+		.ordered(moq_net::track::Order::Ascending);
 	kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
 		.await
 		.expect("subscribe timed out")
@@ -331,9 +331,12 @@ async fn a_relay_serves_a_bounded_read_of_history_without_subscribing_upstream()
 
 /// Write group `key` of [`frames`] to a live track.
 fn write_group(track: &moq_net::track::Producer, key: u64) {
-	let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-	for frame in frames(key) {
-		group.write_frame(group.at_start(), frame).unwrap();
+	let mut frames = frames(key).into_iter();
+	let mut group = track
+		.create_group(Frame::new(track.key_time(key), frames.next().unwrap()))
+		.unwrap();
+	for frame in frames {
+		group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
 	}
 	group.finish().unwrap();
 }
@@ -375,7 +378,7 @@ async fn fetched_copy(upstream_version: Version, version: Version) -> FetchedCop
 	options.client_subscribe = Some(relay.clone());
 	let upstream = connect_mock(options).await;
 
-	// The fetch learns Largest Object (2, 1) from TRACK_STATUS, and subscribes nowhere.
+	// The fetch learns Largest Object (2, 1) from TRACK_STATUS, and a FETCH subscribes nowhere.
 	let fetcher = produce_origin(3);
 	let mut options = MockConnectOptions::new(version);
 	options.server_publish = Some(relay.consume());
@@ -383,7 +386,21 @@ async fn fetched_copy(upstream_version: Version, version: Version) -> FetchedCop
 	let fetching = connect_mock(options).await;
 	let fetched = resolve(&fetcher).await;
 	assert_eq!(fetch(&fetched, 2).await.expect("fetch"), frames(2), "{version}");
-	assert!(track.subscription().is_none(), "{version}: the fetch subscribed");
+	match version.is_lite() {
+		// A lite-07 fetch is a bounded SUBSCRIBE, and the relay can't tell the group of the
+		// Largest Object TRACK_STATUS reported is whole, so it subscribes upstream for it
+		// until the fetch ends, leaving the copy unfed.
+		true => {
+			let mut watch = track.clone();
+			while watch.subscription().is_some() {
+				kio::clock::timeout(TIMEOUT, watch.subscription_changed())
+					.await
+					.expect("the fetch's subscription ends")
+					.unwrap();
+			}
+		}
+		false => assert!(track.subscription().is_none(), "{version}: the fetch subscribed"),
+	}
 
 	// The edge moves on, so an answer from the earlier report would be stale.
 	write_group(&track, 3);
@@ -509,8 +526,8 @@ async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
 			// bounded feed never delivers.
 			let copy = remote.track("video").unwrap();
 			let subscription = moq_net::track::Subscription::default()
-				.with_order(moq_net::track::Order::Ascending)
 				.with_ranges([support::keys(1..3)])
+				.ordered(moq_net::track::Order::Ascending)
 				.with_max(None);
 			let mut sub = kio::clock::timeout(TIMEOUT, copy.subscribe(subscription))
 				.await
@@ -539,9 +556,9 @@ async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
 /// absolute start on every draft, draft 18 included.
 #[kio::test]
 async fn a_resumed_bounded_subscription_keeps_its_cached_start() {
-	let versions = moq_net::Versions::all();
+	let versions = support::keyed_versions();
 	for max_age in [None, Some(Duration::from_secs(30))] {
-		for version in versions.iter().copied().chain(["moq-lite-07-wip".parse().unwrap()]) {
+		for version in versions.iter().copied() {
 			kio::clock::timeout(TIMEOUT, async {
 				let publisher = produce_origin(1);
 				let (broadcast, track) = publish_live(&publisher, timed().with_max_age(max_age), 1);
@@ -602,8 +619,8 @@ async fn a_relay_accounts_for_every_group_in_multi_group_history() {
 	] {
 		let copy = fetched_copy(upstream.parse().unwrap(), downstream.parse().unwrap()).await;
 		let subscription = moq_net::track::Subscription::default()
-			.with_order(moq_net::track::Order::Ascending)
 			.with_ranges([support::keys(1..3)])
+			.ordered(moq_net::track::Order::Ascending)
 			.with_max(None);
 		let mut sub = copy.fresh.subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();

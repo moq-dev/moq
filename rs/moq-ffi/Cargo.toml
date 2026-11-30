@@ -19,8 +19,9 @@ crate-type = ["staticlib", "cdylib"]
 [features]
 # The OpenH264 software H.264 fallback (vendored C++) for video. Off for
 # development and linting; `cargo build-ffi` (.cargo/config.toml), maturin, and
-# CI's tests turn it on. It is the only encoder on API-24 Android and the Apple
-# simulators, so every release build needs it.
+# CI's tests turn it on. Automatic selection reaches it only when no hardware
+# codec opens, and it is the only encoder on the Apple simulators, so every
+# release build carries it.
 openh264 = ["moq-video/openh264"]
 # Test-only hooks for the host suites: control of the runtime clock (`just py test`) and a
 # count of moq's heap (the Dart leak tests). Released builds leave it off, so they never
@@ -37,17 +38,15 @@ moq-json = { workspace = true, features = ["async"] }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true }
-# `nvidia` and `vaapi` back on, matching rs/libmoq: the workspace turns
-# moq-video's defaults off for `capture` (device code the bindings don't
-# expose), and the codecs are collateral rather than the goal. Nothing is paid for them off Linux, since
+# The hardware codecs back on: the workspace turns moq-video's defaults off for
+# `capture` (device code the bindings don't expose), and the codecs are
+# collateral rather than the goal. Each costs nothing off its own platform:
 # cudarc / moq-nvenc / libloading / moq-vaapi sit behind
-# `cfg(target_os = "linux")` and Android is `target_os = "android"`. On Linux
-# both dlopen the driver, so the wrappers still link GPU-less and start
-# driverless, and neither needs anything on the build host.
-moq-video = { workspace = true, features = ["nvidia", "vaapi"] }
-# Blocking on `encode::Sink` from the synchronous producer exports; see
-# `video::block_on` for why not a tokio helper.
-pollster = { workspace = true }
+# `cfg(target_os = "linux")`, and MediaCodec's `ndk` behind
+# `cfg(target_os = "android")`. On Linux NVIDIA and VAAPI dlopen the driver, so
+# the wrappers still link GPU-less and start driverless. MediaCodec needs API 26,
+# the Android floor every build here targets.
+moq-video = { workspace = true, features = ["mediacodec", "nvidia", "vaapi"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
@@ -70,6 +69,8 @@ moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test
 # The video tests encode with OpenH264, the one encoder a GPU-less host has, so
 # they turn it on without the `openh264` feature.
 moq-video = { path = "../moq-video", features = ["openh264"] }
+# Blocks on a call from a plain foreign thread, as a host without an executor does.
+pollster = { workspace = true }
 # Runs the key log tests with `SSLKEYLOGFILE` set or unset, in a child process.
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }

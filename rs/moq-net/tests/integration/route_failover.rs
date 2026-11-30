@@ -17,6 +17,8 @@ use crate::mesh_withdraw::{PRODUCTION, PRODUCTION_LATENCY_MS};
 use crate::path_routes::{DEBOUNCE, HOLD, lite07};
 use crate::route_change::{payload, produce_origin, timed};
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -152,21 +154,20 @@ impl Feed {
 	async fn run(&mut self, count: u64) {
 		for _ in 0..count {
 			let index = self.written.len() as u64;
-			if index.is_multiple_of(FRAMES) {
-				if let Some(group) = self.group.take() {
-					group.finish().unwrap();
-				}
-				self.group = Some(
-					self.track
-						.append_group(Timestamp::from_millis(index / FRAMES).unwrap())
-						.unwrap(),
-				);
-			}
-			let group = self.group.as_mut().unwrap();
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
-			group
-				.write_frame(timestamp, payload(index / FRAMES, index % FRAMES))
-				.unwrap();
+			let frame = payload(index / FRAMES, index % FRAMES);
+			match self.group.as_mut() {
+				Some(group) if !index.is_multiple_of(FRAMES) => {
+					group.write_frame(Frame::new(timestamp, frame)).unwrap()
+				}
+				_ => {
+					if let Some(group) = self.group.take() {
+						group.finish().unwrap();
+					}
+					// Each group starts at its first frame.
+					self.group = Some(self.track.append_group(Frame::new(timestamp, frame)).unwrap());
+				}
+			}
 			self.written
 				.push(kio::clock::now().saturating_duration_since(self.start));
 			kio::clock::sleep(self.step).await;
@@ -193,7 +194,7 @@ async fn reader_of(
 	let remote = node.consume().request(path, None).await.unwrap();
 	let prefs = track::Subscription::default()
 		.with_max(Duration::from_secs(60))
-		.with_order(track::Order::Ascending);
+		.ordered(track::Order::Ascending);
 	let mut sub = remote.track(name).unwrap().subscribe(prefs).await.unwrap();
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
@@ -374,7 +375,7 @@ const MOVE: u64 = 75;
 
 /// `P` publishes `live` to `A` and `B`, and the relay `R` pulls both, preferring `A`. A
 /// reader on `D`, one hop past `R`, follows `live` while `R`'s route to `P` moves four
-/// times between next hops, each a move to a usable route with the same instance:
+/// times between next hops, each a move to a usable route with the same identity:
 ///
 /// 1. `C` joins, cheaper than `A`, though its own upstream to `P` lags 150 ms each way,
 ///    so its ROUTE reaches `R` well after `A`'s;
@@ -926,10 +927,10 @@ async fn a_move_overlaps_the_routes_until_the_new_one_delivers() {
 
 /// Pins a duplicate subscription, a decision on moq-dev/moq#8881. A worker `W` claims
 /// `pool` and answers a request for `pool/p` with the exact route, under the claim's
-/// instance; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
+/// identity; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
 /// through the claim, a request naming `W`'s route at depth 1; once the answer's route
 /// arrives, `E1` moves onto it, now naming depth 2, and `R` serves that from another front,
-/// which asks `W` again: one Instance and track, two subscriptions on the one link,
+/// which asks `W` again: one Identity and track, two subscriptions on the one link,
 /// differing only in depth, and `E2` and `E3`, asking after the answer, join the second.
 ///
 /// `W` sends the route and its answer to the first subscription at once, on two streams,
@@ -1042,7 +1043,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 }
 
 /// A moq-transport relay that announces back a name it learned from us, which is
-/// unsupported (the multicast epic's item 10): its wire carries no path or Instance, so the
+/// unsupported (the multicast epic's item 10): its wire carries no path or Identity, so the
 /// name looks like a nearer publisher. `R` pulls `live` from its publisher `P` over a link
 /// it ranks below the moq-transport ones, and publishes to `M`, which `N` pulls. `O`, a
 /// relay of another make, claims `live` toward `R` and answers by reading it from `N`,

@@ -2,16 +2,16 @@
 
 ## Goal
 
-A caller with its own event loop and UDP socket runs moq sessions over moq-quic, with no
-runtime in the library. The driver owns moq-quic's endpoint, its connections, and TLS. The
+A caller with its own event loop and UDP socket runs moq sessions over kuic, with no
+runtime in the library. The driver owns kuic's endpoint, its connections, and TLS. The
 caller hands it each datagram it receives, sends each one the driver returns, and polls it
 on each wake and at the deadline the poll returns. Its connections implement moq-net's
 `transport::poll::Session`, so moq-net's `Client::connect` and `Server::accept` take them.
 No tokio or io_uring is in its dependency tree.
 
-The first consumer is [moq-dev/rust2](https://github.com/moq-dev/rust2)'s exporter,
+The first consumer is [kixel-ai/rust2](https://github.com/kixel-ai/rust2)'s exporter,
 whose C, C++, and Kotlin bindings drive it from their own loops
-([sessions on sans-IO QUIC](https://github.com/moq-dev/rust2/blob/main/quest/m3/session-quic.md),
+([sessions on sans-IO QUIC](https://github.com/kixel-ai/rust2/blob/main/quest/m3/session-quic.md),
 which rust2 keeps in its deferred milestone).
 
 ## Plan
@@ -19,10 +19,10 @@ which rust2 keeps in its deferred milestone).
 Moved to m4 2026-11-12 (maintainer, /quest-audit): its only consumer is deferred in rust2.
 
 Decided with the maintainer on 2026-10-28, from
-[moq-dev/rust2#215](https://github.com/moq-dev/rust2/pull/215):
+[kixel-ai/rust2#215](https://github.com/kixel-ai/rust2/pull/215):
 
 - **The waits and driver poll forms have landed.**
-  Once moq-quic owns its waits, a driver is I/O, timers, and a lock. This one is the
+  Once kuic owns its waits, a driver is I/O, timers, and a lock. This one is the
   timers and the lock, with the caller doing the I/O. Built earlier, it would carry the
   waiter tables that waits deletes.
 - **Pull, like moq-net's `Driver`s.** The caller passes in each received datagram with its
@@ -35,7 +35,7 @@ Decided with the maintainer on 2026-10-28, from
 
 Open, for whoever starts it:
 
-- Where it lives: a module in moq-quic, which doesn't depend on moq-net today, or a crate
+- Where it lives: a module in kuic, which doesn't depend on moq-net today, or a crate
   of its own.
 - Whether it ships with WebTransport over HTTP/3, sharing
   the drivers' `quic::web` API (moq-tokio's is public only under

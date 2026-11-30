@@ -189,7 +189,7 @@ impl Backend for Vaapi {
 			// moq-vaapi places the IDRs but reports only the bytes.
 			let keyframe = keyframe_annexb(self.codec, &annexb);
 			self.ready
-				.push_back(Encoded::new(Bytes::from(annexb), frame.timestamp, keyframe));
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(annexb), keyframe));
 		}
 		Ok(())
 	}
@@ -258,8 +258,8 @@ mod tests {
 
 	use super::*;
 	use crate::decode::backend as decode_backend;
-	use crate::decode::{Codec as DecodeCodec, Config as DecodeConfig, Kind as DecodeKind};
-	use crate::encode::{Encoder as CrateEncoder, Kind as EncodeKind};
+	use crate::decode::{Backend as DecodeBackend, Codec as DecodeCodec, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Encoder as CrateEncoder};
 	use crate::{FrameRate, Output, Size};
 
 	const WIDTH: u32 = 320;
@@ -271,7 +271,7 @@ mod tests {
 
 	fn config_at(size: Size) -> Config {
 		Config {
-			kind: EncodeKind::Named(NAME.into()),
+			backend: EncodeBackend::Named(NAME.into()),
 			..Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap())
 		}
 	}
@@ -290,7 +290,7 @@ mod tests {
 
 	fn decoder(name: &str, output: Output) -> Box<dyn decode_backend::Backend> {
 		let config = DecodeConfig {
-			kind: DecodeKind::Named(name.into()),
+			backend: DecodeBackend::Named(name.into()),
 			output,
 			..DecodeConfig::new()
 		};
@@ -395,7 +395,7 @@ mod tests {
 		let rgba = gradient_rgba(size);
 		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
 		let frames: Vec<Frame> = (0..5)
-			.map(|i| Frame::new(Surface::rgba(&rgba, size).unwrap(), at(i)))
+			.map(|i| Frame::new(at(i), Surface::rgba(&rgba, size).unwrap()))
 			.collect();
 
 		for frame in round_trip(&mut backend, &frames) {
@@ -414,7 +414,7 @@ mod tests {
 
 		// A software-encoded source stream, decoded by VA-API into DMA-BUFs.
 		let mut source = CrateEncoder::new(&Config {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..Config::new(WIDTH, HEIGHT, FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -424,7 +424,7 @@ mod tests {
 			if i == 0 {
 				source.cut().unwrap();
 			}
-			let frame = Frame::new(Surface::rgba(&rgba, size).unwrap(), at(i));
+			let frame = Frame::new(at(i), Surface::rgba(&rgba, size).unwrap());
 			for encoded in source.encode_all(&frame).unwrap() {
 				frames.extend(hardware.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap());
 			}
@@ -457,7 +457,7 @@ mod tests {
 			eprintln!("skipping: no VA-API device to allocate a BGRX surface on");
 			return;
 		};
-		let frame = Frame::new(Surface::DmaBuf(buffer), at(0));
+		let frame = Frame::new(at(0), Surface::DmaBuf(buffer));
 
 		let scaled = frame
 			.resize(Size::new(WIDTH, HEIGHT), &crate::resize::Config::default())
@@ -496,7 +496,7 @@ mod tests {
 		};
 		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
 
-		let decoded = round_trip(&mut backend, &[Frame::new(Surface::DmaBuf(buffer), at(0))]);
+		let decoded = round_trip(&mut backend, &[Frame::new(at(0), Surface::DmaBuf(buffer))]);
 		assert!(
 			backend.gpu_frames > 0 && backend.refused.is_empty(),
 			"the encoder fell back to the CPU"
@@ -512,7 +512,7 @@ mod tests {
 		// radeonsi encodes H.265 no narrower than 384.
 		let size = Size::new(640, 480);
 		let Ok(mut backend) = Vaapi::new(&Config {
-			kind: EncodeKind::Named(NAME.into()),
+			backend: EncodeBackend::Named(NAME.into()),
 			codec: Codec::H265,
 			..Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap())
 		}) else {
@@ -527,10 +527,10 @@ mod tests {
 				eprintln!("skipping: no VA-API device to allocate a BGRX surface on");
 				return;
 			};
-			frames.push(Frame::new(Surface::DmaBuf(buffer), at(i)));
+			frames.push(Frame::new(at(i), Surface::DmaBuf(buffer)));
 		}
 		let config = DecodeConfig {
-			kind: DecodeKind::Named(NAME.into()),
+			backend: DecodeBackend::Named(NAME.into()),
 			output: Output::Cpu,
 			..DecodeConfig::new()
 		};
@@ -563,7 +563,7 @@ mod tests {
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
 		let frames: Vec<Frame> = (0..6)
-			.map(|i| Frame::new(Surface::rgba(&rgba, size).unwrap(), at(i)))
+			.map(|i| Frame::new(at(i), Surface::rgba(&rgba, size).unwrap()))
 			.collect();
 		for (index, frame) in frames.iter().enumerate() {
 			if index == 3 {
@@ -660,7 +660,7 @@ mod tests {
 		let frames: Vec<Frame> = (0..3)
 			.map(|i| {
 				let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
-				Frame::new(Surface::DmaBuf(buffer), at(i))
+				Frame::new(at(i), Surface::DmaBuf(buffer))
 			})
 			.collect();
 
@@ -680,7 +680,7 @@ mod tests {
 		let expected = I420::from_rgba(&gradient_rgba(size), WIDTH * 4, size).unwrap();
 		let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
 		let half = Size::new(WIDTH / 2, HEIGHT / 2);
-		let scaled = Frame::new(Surface::DmaBuf(buffer), at(0))
+		let scaled = Frame::new(at(0), Surface::DmaBuf(buffer))
 			.resize(half, &crate::resize::Config::default())
 			.expect("resize");
 		let Surface::I420(ref pixels) = scaled.surface else {
@@ -704,7 +704,7 @@ mod tests {
 			(Size::new(1920, 1080), Color::BT601, BT601_DESCRIBED),
 		] {
 			let config = Config {
-				kind: EncodeKind::Named(NAME.into()),
+				backend: EncodeBackend::Named(NAME.into()),
 				color: Some(color),
 				..Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap())
 			};
@@ -713,7 +713,7 @@ mod tests {
 				return;
 			};
 			let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
-			let frame = Frame::new(Surface::rgba(&rgba, size).unwrap(), at(0));
+			let frame = Frame::new(at(0), Surface::rgba(&rgba, size).unwrap());
 			let encoded = backend.encode_all(&frame, true).unwrap();
 			let annexb = &encoded.first().expect("a keyframe").payload;
 			assert_eq!(declared_color(annexb), Some(described), "{size} SPS color description");
@@ -737,7 +737,7 @@ mod hardware_tests {
 		const FRAMES: usize = 12;
 		let size = Size::new(1920, 1080);
 		let mut config = Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
-		config.kind = encode::Kind::Hardware;
+		config.backend = encode::Backend::Hardware;
 		let mut source = encode::Encoder::new(&config).expect("hardware source encoder");
 		assert_eq!(source.name(), NAME, "run on a VA-API host without NVIDIA");
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
@@ -747,7 +747,7 @@ mod hardware_tests {
 			level: 40,
 		});
 		let mut config = decode::Config::new();
-		config.kind = decode::Kind::Hardware;
+		config.backend = decode::Backend::Hardware;
 		config.output = Output::Native;
 		let mut decoder = decode::Decoder::new(&video, &config).expect("hardware source decoder");
 		assert_eq!(decoder.name(), crate::decode::backend::vaapi::NAME);
@@ -756,7 +756,7 @@ mod hardware_tests {
 		let mut frames = Vec::new();
 		for index in 0..FRAMES {
 			let timestamp = Timestamp::from_micros(index as u64 * 33_333).unwrap();
-			let frame = Frame::new(Surface::I420(pixels.clone()), timestamp);
+			let frame = Frame::new(timestamp, Surface::I420(pixels.clone()));
 			for packet in source.encode_all(&frame).expect("encode source") {
 				frames.extend(
 					decoder
@@ -786,7 +786,7 @@ mod hardware_tests {
 			let mut output = decode::Decoder::new(
 				&video,
 				&decode::Config {
-					kind: decode::Kind::Hardware,
+					backend: decode::Backend::Hardware,
 					output: Output::Native,
 					..decode::Config::new()
 				},

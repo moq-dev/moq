@@ -17,7 +17,7 @@ from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implemen
 from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
-from .types import Instance
+from .types import Identity
 
 CongestionControl = MoqCongestionControl
 
@@ -61,10 +61,14 @@ class Client:
 
         client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
 
-    The session automatically reconnects with backoff when the transport drops, and
+    Entering returns once the first session is established. It raises the first dial's
+    error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
+    (see ``moq.is_auth``), and never retries it: enter again to retry.
+
+    Once established, the session reconnects with backoff when the transport drops, and
     broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot
     dial, or a :class:`Backoff` to tune the retry pacing; watch
-    :meth:`Session.state_changed` for the connect/disconnect transitions.
+    :meth:`Session.state_changed` for the disconnect/reconnect transitions.
 
     ``versions`` restricts the protocol versions offered, most preferred first, spelled
     like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
@@ -75,7 +79,8 @@ class Client:
     ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
     through :meth:`tokens`.
 
-    ``timeout`` bounds one connect, dial and handshake together (zero waits forever).
+    ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
+    ``timeout_unlimited=True`` waits forever instead.
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
@@ -89,6 +94,7 @@ class Client:
         versions: Sequence[str] = (),
         tokens: Sequence[str] = (),
         timeout: timedelta | None = None,
+        timeout_unlimited: bool = False,
         race: timedelta | None = None,
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
@@ -107,6 +113,7 @@ class Client:
             versions=_strs(versions, "versions"),
             tokens=_strs(tokens, "tokens"),
             timeout=timeout,
+            timeout_unlimited=timeout_unlimited,
             race=race,
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
@@ -157,34 +164,34 @@ class Client:
             state.inner.cancel()
 
     def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, instance: Instance | None = None, epoch: int = 0
+        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
     ) -> Route:
         """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
 
         See :meth:`OriginProducer.route`.
         """
-        return self._connected().publisher.route(path, hidden=hidden, cost=cost, instance=instance, epoch=epoch)
+        return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity, epoch=epoch)
 
-    def announced(self, prefix: str = "", *, filter: str | None = None, hidden: bool = False) -> AnnounceConsumer:
-        """Async-iterate broadcasts under ``prefix`` matching an optional pattern.
+    def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
+        """Async-iterate broadcasts at or beneath ``prefix``.
 
         See :meth:`OriginConsumer.announced`.
         """
-        return self._connected().consumer.announced(prefix, filter=filter, hidden=hidden)
+        return self._connected().consumer.announced(prefix, hidden=hidden)
 
-    def follow(self, path: str, *, instance: Instance | None = None) -> Following:
-        """Follow the broadcast at exactly ``path`` across its publisher instances.
+    def follow(self, path: str, *, identity: Identity | None = None) -> Following:
+        """Follow the broadcast at exactly ``path`` across its publisher identities.
 
         See :meth:`OriginConsumer.follow`.
         """
-        return self._connected().consumer.follow(path, instance=instance)
+        return self._connected().consumer.follow(path, identity=identity)
 
-    async def request(self, path: str, *, instance: Instance | None = None) -> BroadcastConsumer:
-        """Request the broadcast at ``path``, resolving one publisher instance as soon as it can be served.
+    async def request(self, path: str, *, identity: Identity | None = None) -> BroadcastConsumer:
+        """Request the broadcast at ``path``, resolving one publisher identity as soon as it can be served.
 
         See :meth:`OriginConsumer.request`.
         """
-        return await self._connected().consumer.request(path, instance=instance)
+        return await self._connected().consumer.request(path, identity=identity)
 
     def _connected(self) -> _Connected:
         if not isinstance(self._state, _Connected):
@@ -193,7 +200,7 @@ class Client:
 
     @property
     def session(self) -> Session | None:
-        """The connecting or connected session, or `None` before connecting / after exit."""
+        """The established session, or `None` before entering / after exit."""
         return self._state.session if isinstance(self._state, _Connected) else None
 
 
@@ -204,6 +211,7 @@ def connect(
     versions: Sequence[str] = (),
     tokens: Sequence[str] = (),
     timeout: timedelta | None = None,
+    timeout_unlimited: bool = False,
     race: timedelta | None = None,
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
@@ -227,6 +235,7 @@ def connect(
         versions=versions,
         tokens=tokens,
         timeout=timeout,
+        timeout_unlimited=timeout_unlimited,
         race=race,
         resolution_delay=resolution_delay,
         tls=tls,

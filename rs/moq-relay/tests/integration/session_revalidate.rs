@@ -59,7 +59,7 @@ impl Script {
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|r| r.event == Event::Revalidate)
+			.filter(|r| matches!(r.event, Event::Revalidate { .. }))
 			.map(|r| r.id.clone())
 			.collect()
 	}
@@ -103,8 +103,8 @@ impl Script {
 		script.seen.lock().unwrap().push(request.clone());
 		script.arrived.send_replace(());
 		let answer = match request.event {
-			Event::Connect | Event::Attach => script.connect.lock().unwrap().clone(),
-			Event::Revalidate => script.revalidate.lock().unwrap().clone(),
+			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
 		};
@@ -161,7 +161,7 @@ impl Fixture {
 	}
 
 	async fn spawn(auth: moq_relay::auth::Auth, websocket: bool) -> Self {
-		let _ = rind_rustls::default_provider().unwrap().install_default();
+		let _ = rind_rustls::default_provider().install_default();
 		let sessions = moq_relay::session::Registry::new();
 		let mut internal_config = internal::Config::default();
 		internal_config.listen = Some("127.0.0.1:0".parse().unwrap());
@@ -181,8 +181,9 @@ impl Fixture {
 			let mut web_config = web::Config::default();
 			web_config.ws = true;
 			web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-			let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+			let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 				.with_sessions(sessions.clone())
+				.build()
 				.bind()
 				.expect("bind web listener");
 			let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -280,8 +281,7 @@ async fn connect(url: url::Url, bind: &str) -> moq_tokio::Connection {
 		client_at(bind)
 			.with_subscriber(moq_tokio::origin::spawn())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -328,7 +328,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 	assert_eq!(script.ends().len(), 1);
 }
 
-/// A path pattern and a CIDR each match the right subset of three sessions.
+/// A path prefix and a CIDR each match the right subset of three sessions.
 #[tokio::test]
 async fn path_and_cidr_select_a_subset() {
 	let script = Script::new(grant());
@@ -343,7 +343,7 @@ async fn path_and_cidr_select_a_subset() {
 		session.unwrap_or_else(|| panic!("{path} is listed")).id.clone()
 	};
 
-	let (status, path) = fixture.list("?path=demo/**").await;
+	let (status, path) = fixture.list("?prefix=demo").await;
 	assert_eq!(status, reqwest::StatusCode::OK);
 	assert_eq!(path.sessions.len(), 2);
 	assert!(path.sessions.iter().all(|s| s.path.starts_with("/demo/")));
@@ -364,7 +364,7 @@ async fn path_and_cidr_select_a_subset() {
 	assert_eq!(cidr.sessions[0].id, "net");
 
 	script.on_revalidate(Answer::Status(403));
-	let (status, nudged) = fixture.revalidate("?path=demo/**").await;
+	let (status, nudged) = fixture.revalidate("?prefix=demo").await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 	let mut ids = nudged.ids.clone();
 	ids.sort();

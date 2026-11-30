@@ -6,6 +6,7 @@
 //! pin the storage traffic that composition produces: a segment GETs only objects of the requested
 //! rendition, and a cached one none.
 
+use moq_net::frame::Frame;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -152,11 +153,16 @@ impl Recording {
 		for &frames in groups {
 			let mut group = source
 				.media
-				.append_group(Timestamp::from_micros(frames[0]).unwrap())
+				.append_group(Frame::new(
+					Timestamp::from_micros(frames[0]).unwrap(),
+					legacy(track, frames[0], true),
+				))
 				.unwrap();
-			for (index, &micros) in frames.iter().enumerate() {
+			for &micros in &frames[1..] {
 				let timestamp = Timestamp::from_micros(micros).unwrap();
-				group.write_frame(timestamp, legacy(track, micros, index == 0)).unwrap();
+				group
+					.write_frame(Frame::new(timestamp, legacy(track, micros, false)))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}

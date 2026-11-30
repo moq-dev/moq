@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use crate::container::test_util::Lazy;
+
 use bytes::Bytes;
 use kio::clock::Instant;
 
@@ -74,14 +76,17 @@ async fn import(data: &[u8]) -> Imported {
 				objects.push(Object {
 					group: group.start,
 					micros,
+					transport: frame.timestamp,
 					payload: Bytes::new(),
 				});
 				continue;
 			}
+			let transport = frame.timestamp;
 			let frame = hang::container::Frame::decode(frame.payload).unwrap();
 			objects.push(Object {
 				group: group.start,
 				micros: frame.timestamp.as_micros().unwrap() as u64,
+				transport,
 				payload: frame.payload,
 			});
 		}
@@ -180,7 +185,7 @@ fn publish(
 	let start = Instant::now();
 	let task = tokio::spawn(async move {
 		let _keep = (&broadcast, &keep);
-		let mut group: Option<(u64, moq_net::group::Producer)> = None;
+		let mut group: Option<(u64, Lazy)> = None;
 		let mut skips = skips.into_iter().peekable();
 		let mut due = Duration::ZERO;
 		for (i, object) in objects.into_iter().enumerate() {
@@ -193,20 +198,24 @@ fn publish(
 				while let Some(run) = skips.next_if(|run| run.end <= object.group) {
 					track.skip_groups(run);
 				}
-				let info = moq_net::group::Info { start: object.group };
-				group = Some((object.group, track.create_group(info).unwrap()));
+				group = Some((object.group, Lazy::new(&track)));
 			}
 			let timestamp = moq_net::Timestamp::from_micros(object.micros).unwrap();
 			let group = &mut group.as_mut().unwrap().1;
 			if object.payload.is_empty() {
-				group.write_frame(timestamp, Bytes::new()).unwrap();
+				group.write_frame(object.transport, Bytes::new()).unwrap();
 				continue;
 			}
-			let frame = hang::container::Frame {
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
 				timestamp,
 				payload: object.payload,
-			};
-			frame.write_to(group).unwrap();
+			}
+			.encode(&mut buf)
+			.unwrap();
+			group.write_frame(object.transport, buf.freeze()).unwrap();
+			// The importer keyed each group by its first frame, which recreates it at the same start.
+			assert_eq!(group.start, object.group);
 		}
 		if let Some((sequence, group)) = group {
 			end(sequence, group, &cut);
@@ -231,7 +240,7 @@ fn publish(
 }
 
 /// Finish `group`, or abort it as evicted if it is one of the `cut`.
-fn end(sequence: u64, group: moq_net::group::Producer, cut: &[u64]) {
+fn end(sequence: u64, group: Lazy, cut: &[u64]) {
 	match cut.contains(&sequence) {
 		true => group.abort(moq_net::Error::Old).unwrap(),
 		false => {
@@ -379,6 +388,7 @@ fn an_object_spreads_across_a_pcr_interval_its_drift_stretched() {
 	let start = Instant::now();
 	let frame = Frame {
 		timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+		decode: None,
 		duration: None,
 		payload: Bytes::from(vec![0x47; 3 * RUN]),
 		keyframe: true,
@@ -783,8 +793,9 @@ async fn a_backlog_stays_in_the_source_until_due() {
 	let mut objects = import(KYRION).await.objects;
 	// Keep the capture in one retained group: joining newer groups is a separate
 	// live-edge policy, while this regression bounds an unread group itself.
+	let first = objects[0].group;
 	for object in &mut objects {
-		object.group = 0;
+		object.group = first;
 	}
 	let origin = objects[0].micros;
 	for delay in [Duration::ZERO, Duration::from_millis(100)] {
@@ -826,9 +837,9 @@ async fn a_backlog_stays_in_the_source_until_due() {
 	}
 }
 
-/// The instance that takes the path once the first stops, and when.
+/// The identity that takes the path once the first stops, and when.
 struct Restart {
-	instance: moq_net::Instance,
+	identity: moq_net::Identity,
 	/// How long after the first's last object it starts.
 	after: Duration,
 	/// How far behind the first's last object its clock starts, or `None` to carry on from the
@@ -839,10 +850,10 @@ struct Restart {
 }
 
 impl Restart {
-	/// `instance` a second after the first stops, on the source's clock.
-	fn new(instance: moq_net::Instance) -> Self {
+	/// `identity` a second after the first stops, on the source's clock.
+	fn new(identity: moq_net::Identity) -> Self {
 		Self {
-			instance,
+			identity,
 			after: Duration::from_secs(1),
 			back: None,
 			from: 3,
@@ -850,12 +861,12 @@ impl Restart {
 	}
 }
 
-/// A clip into its second group published as instance `first`, ending as `ending` says, then
+/// A clip into its second group published as identity `first`, ending as `ending` says, then
 /// from a later group on as `second` says, released through a [`Follower`](super::Follower)
-/// with `stitch`. Returns what it released, how it ended, and the objects each instance
+/// with `stitch`. Returns what it released, how it ended, and the objects each identity
 /// published.
 async fn follow(
-	first: moq_net::Instance,
+	first: moq_net::Identity,
 	ending: Ending,
 	second: Restart,
 	stitch: bool,
@@ -870,7 +881,7 @@ async fn follow(
 	let mut groups: Vec<u64> = objects.iter().map(|object| object.group).collect();
 	groups.dedup();
 	assert!(groups.len() >= 5, "{} groups", groups.len());
-	// The first instance stops partway into its second group.
+	// The first identity stops partway into its second group.
 	let before = objects.iter().position(|object| object.group == groups[1]).unwrap() + 2;
 	let from = objects
 		.iter()
@@ -881,6 +892,12 @@ async fn follow(
 		let rewind = tail[0].micros - head.last().unwrap().micros + back.as_micros() as u64;
 		for object in &mut tail {
 			object.micros -= rewind;
+			// The track counts microseconds, so its keys and transport times rewind with it.
+			object.group -= rewind;
+			object.transport = object
+				.transport
+				.checked_sub(moq_net::Timestamp::from_micros(rewind).unwrap())
+				.unwrap();
 		}
 	}
 
@@ -889,7 +906,7 @@ async fn follow(
 	let paced = pcr(head[0].micros);
 	let _first = republish_route(
 		&origin,
-		moq_net::origin::RouteOptions::default().with_instance(first, 0),
+		moq_net::origin::RouteOptions::default().with_identity(first, 0),
 		head.clone(),
 		move |i, object| paced(i, object) + Duration::from_millis(40),
 		ending,
@@ -914,13 +931,13 @@ async fn follow(
 		}
 	});
 
-	// The second instance starts after the first's last object, at its own PCR pace.
+	// The second identity starts after the first's last object, at its own PCR pace.
 	let down = Duration::from_micros(head.last().unwrap().micros - head[0].micros) + second.after;
 	kio::clock::sleep(down).await;
 	let paced = pcr(tail[0].micros);
 	let _second = republish_route(
 		&origin,
-		moq_net::origin::RouteOptions::default().with_instance(second.instance, 0),
+		moq_net::origin::RouteOptions::default().with_identity(second.identity, 0),
 		tail.clone(),
 		move |i, object| paced(i, object) + Duration::from_millis(40),
 		Ending::Finish,
@@ -930,11 +947,11 @@ async fn follow(
 }
 
 /// An import killed under the release leaves its route lingering, silent, while its restart, a
-/// new instance, takes the path: stitching, the release switches to it at once and writes its
-/// packets from its first group, after everything the first instance delivered, none of it late.
+/// new identity, takes the path: stitching, the release switches to it at once and writes its
+/// packets from its first group, after everything the first identity delivered, none of it late.
 #[tokio::test(start_paused = true)]
 async fn a_stitched_release_carries_on_into_a_restarted_import() {
-	let (first, second) = (moq_net::Instance::random(), moq_net::Instance::random());
+	let (first, second) = (moq_net::Identity::random(), moq_net::Identity::random());
 	let (released, end, head, tail) = follow(first, Ending::Silent, Restart::new(second), true).await;
 	assert_paced(&released, &[&head, &tail]);
 	let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
@@ -944,7 +961,7 @@ async fn a_stitched_release_carries_on_into_a_restarted_import() {
 	);
 	assert!(
 		matches!(end, Some(Ok(()))),
-		"the second instance's finish ends it: {end:?}"
+		"the second identity's finish ends it: {end:?}"
 	);
 }
 
@@ -954,10 +971,10 @@ async fn a_stitched_release_carries_on_into_a_restarted_import() {
 /// them, on its own pace and none of it late.
 #[tokio::test(start_paused = true)]
 async fn a_stitched_release_carries_on_into_a_rewound_clock() {
-	let (first, second) = (moq_net::Instance::random(), moq_net::Instance::random());
+	let (first, second) = (moq_net::Identity::random(), moq_net::Identity::random());
 	// It starts at once, while the first's last objects still wait out the delay.
 	let second = Restart {
-		instance: second,
+		identity: second,
 		after: Duration::from_millis(40),
 		back: Some(Duration::from_millis(300)),
 		from: 3,
@@ -967,43 +984,45 @@ async fn a_stitched_release_carries_on_into_a_rewound_clock() {
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
 }
 
-/// Without stitching the release stays on the silent instance, so the restart is never written.
+/// Without stitching the release stays on the silent identity, so the restart is never written.
 #[tokio::test(start_paused = true)]
-async fn an_unstitched_release_stays_on_the_instance_it_started_on() {
-	let (first, second) = (moq_net::Instance::random(), moq_net::Instance::random());
+async fn an_unstitched_release_stays_on_the_identity_it_started_on() {
+	let (first, second) = (moq_net::Identity::random(), moq_net::Identity::random());
 	let (released, end, head, _) = follow(first, Ending::Silent, Restart::new(second), false).await;
 	assert!(payloads(&released) == bytes(head.iter().map(|object| &object.payload)));
-	assert!(end.is_none(), "still waiting on the first instance: {end:?}");
+	assert!(end.is_none(), "still waiting on the first identity: {end:?}");
 }
 
-/// The same instance returning on a new route after its first went resumes on the same clock:
+/// The same identity returning on a new route after its first went resumes on the same clock:
 /// what it missed is a gap, and both runs go out, stitching or not. What the release buffered
-/// when the route went still goes out on its pace, not in a burst once the instance returns.
+/// when the route went still goes out on its pace, not in a burst once the identity returns.
 #[tokio::test(start_paused = true)]
-async fn the_same_instance_returning_resumes_the_release() {
-	let instance = moq_net::Instance::random();
+async fn the_same_identity_returning_resumes_the_release() {
+	let identity = moq_net::Identity::random();
 	let gone = Ending::Abort(moq_net::Error::Unroutable);
-	let (released, end, head, tail) = follow(instance.clone(), gone, Restart::new(instance), false).await;
+	let (released, end, head, tail) = follow(identity.clone(), gone, Restart::new(identity), false).await;
 	assert_paced(&released, &[&head, &tail]);
 	assert!(matches!(end, Some(Ok(()))), "the return's finish ends it: {end:?}");
 }
 
-/// The same instance returning, while what it last delivered still waits out the delay, with the
-/// group it was reading published again from its start: the release carries on past that group
-/// rather than writing again the objects it already took from it.
+/// The same identity returning, while what it last delivered still waits out the delay, with the
+/// group it was reading published again from its start: the release carries on within that group
+/// right after the objects it already took from it, writing none of them again and losing none
+/// after them.
 #[tokio::test(start_paused = true)]
-async fn the_same_instance_returning_skips_the_group_it_was_reading() {
-	let instance = moq_net::Instance::random();
+async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading() {
+	let identity = moq_net::Identity::random();
 	let gone = Ending::Abort(moq_net::Error::Unroutable);
 	let again = Restart {
-		instance: instance.clone(),
+		identity: identity.clone(),
 		after: Duration::from_millis(300),
 		back: None,
 		from: 1,
 	};
-	let (released, end, head, tail) = follow(instance, gone, again, false).await;
+	let (released, end, head, tail) = follow(identity, gone, again, false).await;
 	let reading = head.last().unwrap().group;
-	let past: Vec<Object> = tail.into_iter().filter(|object| object.group != reading).collect();
-	assert_paced(&released, &[&head, &past]);
+	let taken = head.iter().filter(|object| object.group == reading).count();
+	assert!(tail[..taken].iter().all(|object| object.group == reading));
+	assert_paced(&released, &[&head, &tail[taken..]]);
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
 }

@@ -19,7 +19,7 @@ small examples. The [API reference](/lib/js/api/) covers every package; source l
 | Package | Does |
 | --- | --- |
 | [@moq/net](/lib/js/net) | The pub/sub layer: connections, broadcasts, tracks, groups, frames, discovery. |
-| [@moq/pattern](/lib/js/api/pattern) | Exact path patterns: grammar, matching, and set algebra. Re-exported by `@moq/net` and `@moq/auth`. |
+| [@moq/qmux](https://www.npmjs.com/package/@moq/qmux) | WebTransport over WebSockets fallback with QMux framing, used by `@moq/net`. |
 | [@moq/hang](/lib/js/hang) | The media layer: catalog types and containers. |
 | [@moq/libav](/lib/js/api/libav) | libav.js decoding Opus and AAC, which `@moq/hang` loads as its WebCodecs fallback in Node, Bun, and browsers without `AudioDecoder`. LGPL-2.1-or-later. |
 | [@moq/watch](/lib/js/watch) | Subscribe, decode, and render. `<moq-watch>` plus an optional UI overlay. |
@@ -58,8 +58,8 @@ With a bundler, `bun add @moq/watch @moq/publish` and import the same
 registration). Add `/ui` for the ready-made control overlays. Every attribute
 is also a typed, reactive JS property, and the elements expose their internal
 pipeline (`broadcast`, `video`, `audio`, `signals`) for apps that want more.
-They work in React, Vue, Solid, and plain HTML alike; `@moq/signals` ships
-React and Solid adapters for the reactive state.
+They work in React, Vue, Solid, and plain HTML alike; see [Signals](./signals) for
+bridging the reactive state into a framework.
 
 ## JavaScript API
 

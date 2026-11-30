@@ -4,6 +4,7 @@ pub mod harness;
 pub mod mock;
 pub mod schedule;
 
+use moq_net::frame::Frame;
 use std::ops::{Bound, RangeBounds};
 
 use futures::channel::mpsc;
@@ -14,17 +15,100 @@ use moq_net::{Timestamp, datagram, goaway, group, origin, track};
 pub trait AppendNext {
 	/// Append a group starting one past the largest start the track holds, or at 0 on an empty
 	/// track, so consecutive appends land on consecutive keys and skip nothing between them.
-	fn append_next(&self) -> moq_net::Result<group::Producer>;
+	/// Its first frame is `data` at that key.
+	fn append_next(&self, data: impl moq_net::IntoBytes) -> moq_net::Result<group::Producer>;
+
+	/// The timestamp of the key [`Self::append_next`] would take.
+	fn next_start(&self) -> Timestamp;
+
+	/// Group key `key` as a timestamp in the track's timescale, for a first frame at that key.
+	fn key_time(&self, key: u64) -> Timestamp;
 }
 
 impl AppendNext for track::Producer {
-	fn append_next(&self) -> moq_net::Result<group::Producer> {
-		let key = self.largest().map_or(0, |largest| largest.group + 1);
-		let start = match self.info().timescale {
-			Some(scale) => Timestamp::new(key, scale).map_err(|_| moq_net::Error::TimestampMismatch)?,
+	fn append_next(&self, data: impl moq_net::IntoBytes) -> moq_net::Result<group::Producer> {
+		self.append_group(Frame::new(self.next_start(), data))
+	}
+
+	fn next_start(&self) -> Timestamp {
+		self.key_time(self.largest().map_or(0, |largest| largest.group + 1))
+	}
+
+	fn key_time(&self, key: u64) -> Timestamp {
+		match self.info().timescale {
+			Some(scale) => Timestamp::new(key, scale).expect("a key the scale holds"),
 			None => Timestamp::unscaled(key),
-		};
-		self.append_group(start)
+		}
+	}
+}
+
+/// A group opened by its first frame, for tests that write each frame of a group in one loop.
+#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+pub struct LazyGroup {
+	track: track::Producer,
+	/// Where the group starts unless its first frame says otherwise.
+	start: Timestamp,
+	/// Whether the group is appended, declaring the keys below it skipped, or created.
+	append: bool,
+	group: Option<group::Producer>,
+}
+
+#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+impl LazyGroup {
+	/// The group [`AppendNext::append_next`] would append.
+	pub fn append(track: &track::Producer) -> Self {
+		Self {
+			start: track.next_start(),
+			track: track.clone(),
+			append: true,
+			group: None,
+		}
+	}
+
+	/// A group created at `key`, as [`track::Producer::create_group`] does.
+	pub fn create(track: &track::Producer, key: u64) -> Self {
+		Self {
+			start: track.key_time(key),
+			track: track.clone(),
+			append: false,
+			group: None,
+		}
+	}
+
+	/// Where the group starts.
+	pub fn at_start(&self) -> Timestamp {
+		self.start
+	}
+
+	/// Write a frame at `timestamp`, the first of which opens the group there.
+	pub fn write_frame(&mut self, timestamp: Timestamp, data: impl moq_net::IntoBytes) -> moq_net::Result<()> {
+		match &mut self.group {
+			Some(group) => group.write_frame(Frame::new(timestamp, data)),
+			None => {
+				let group = match self.append {
+					true => self.track.append_group(Frame::new(timestamp, data))?,
+					false => self.track.create_group(Frame::new(timestamp, data))?,
+				};
+				self.start = self.track.key_time(group.start);
+				self.group = Some(group);
+				Ok(())
+			}
+		}
+	}
+
+	/// The open group, once a frame opened it.
+	pub fn group(&mut self) -> &mut group::Producer {
+		self.group.as_mut().expect("a frame opened the group")
+	}
+
+	/// Finish the group, which a frame opened.
+	pub fn finish(self) -> moq_net::Result<group::Finished> {
+		self.group.expect("a frame opened the group").finish()
+	}
+
+	/// Finish the group at `end`, which a frame opened.
+	pub fn finish_at(self, end: u64) -> moq_net::Result<group::Finished> {
+		self.group.expect("a frame opened the group").finish_at(end)
 	}
 }
 
@@ -49,6 +133,31 @@ impl AtStart for group::Producer {
 	}
 }
 
+/// Setting every range's priority or order at once, as tests that ask one of either do.
+#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+pub trait EveryRange {
+	/// These preferences with every range sent in `order`.
+	fn ordered(self, order: track::Order) -> Self;
+	/// These preferences with every range sent at `priority`.
+	fn prioritized(self, priority: i8) -> Self;
+}
+
+impl EveryRange for track::Subscription {
+	fn ordered(mut self, order: track::Order) -> Self {
+		for range in &mut self.ranges {
+			range.order = order;
+		}
+		self
+	}
+
+	fn prioritized(mut self, priority: i8) -> Self {
+		for range in &mut self.ranges {
+			range.priority = priority;
+		}
+		self
+	}
+}
+
 /// The groups from the one containing `keys`' start through the one containing its end, as
 /// times: on a track whose groups start at consecutive keys, the groups with those keys.
 ///
@@ -69,7 +178,11 @@ pub fn keys(keys: impl RangeBounds<u64>) -> track::Range {
 		Some(start) => track::Start::Time(start),
 		None => track::Start::Oldest,
 	};
-	track::Range { start, end }
+	track::Range {
+		start,
+		end,
+		..Default::default()
+	}
 }
 
 /// Wait until anyone wants the track.
@@ -206,6 +319,19 @@ impl Draining for goaway::Consumer {
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()
+}
+
+/// Whether a copy received over `version` can be asked for a group by key: lite-05/06 number
+/// groups by sequence, so a copy over them answers only requests naming none.
+#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+pub fn keyed(version: &moq_net::Version) -> bool {
+	!matches!(version.alpn(), "moq-lite-05" | "moq-lite-06")
+}
+
+/// [`every_version`] whose copies can be asked for a group by key; see [`keyed`].
+#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+pub fn keyed_versions() -> Vec<moq_net::Version> {
+	every_version().into_iter().filter(keyed).collect()
 }
 
 /// splitmix64, so every platform builds the same seeded cases.

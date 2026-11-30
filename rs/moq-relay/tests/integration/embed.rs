@@ -7,6 +7,7 @@
 //! live QUIC subscriber, then stops the owner through its shutdown trigger
 //! and proves `run` returned with its sockets closed.
 
+use moq_net::frame::Frame;
 #[cfg(not(target_os = "linux"))]
 use std::net::SocketAddr;
 use std::net::TcpListener;
@@ -22,7 +23,7 @@ fn timed() -> moq_net::track::Info {
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -35,7 +36,7 @@ fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -64,11 +65,7 @@ async fn assert_owner_stopped(quic: SocketAddr, http: SocketAddr) {
 	// Without the Linux socket-inode proof, probe the listeners. A closed UDP
 	// port never answers, so this only ends at the timeout.
 	let url: url::Url = format!("https://{quic}/").parse().expect("parse url");
-	let after = kio::clock::timeout(
-		Duration::from_millis(500),
-		client().with_reconnect(false).connect(url).established(),
-	)
-	.await;
+	let after = kio::clock::timeout(Duration::from_millis(500), client().with_reconnect(false).connect(url)).await;
 	assert!(
 		matches!(after, Err(_) | Ok(Err(_))),
 		"QUIC still accepted after the owner stopped"
@@ -159,7 +156,7 @@ async fn stop(trigger: moq_relay::shutdown::Trigger, running: tokio::task::JoinH
 /// Load, mount a custom route, clone the origin, run the owner, prove QUIC
 /// plus HTTP, then stop it through the trigger and prove its sockets closed.
 async fn embed_and_stop(mut config: Config) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 
 	// No drain window: the sessions are already gone by the time the owner
 	// stops, and the test should not wait out the default.
@@ -279,12 +276,12 @@ async fn embed_and_stop(mut config: Config) {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let url: url::Url = format!("https://{quic}/").parse().expect("parse url");
@@ -296,8 +293,7 @@ async fn embed_and_stop(mut config: Config) {
 		client()
 			.with_reconnect(false)
 			.with_subscriber(subscriber_origin)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -445,7 +441,7 @@ async fn uring_custom_route_and_quic() {
 /// The WebRTC media path on the QUIC port reaches the embedder's feed, whichever
 /// worker read it, and the feed's reply leaves from the QUIC port.
 async fn webrtc_feed(mut config: Config) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	config.drain_timeout = Some((Duration::ZERO).into());
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let quic = relay.quic_addr().expect("quic listener bound");
@@ -513,7 +509,7 @@ async fn worker_tokio_webrtc_feed() {
 /// An embedder-owned accept loop joins the relay's own /metrics exposition.
 #[tokio::test]
 async fn embedded_listener_health_reaches_metrics() {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());

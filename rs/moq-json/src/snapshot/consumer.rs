@@ -23,7 +23,7 @@ pub struct Config {
 	pub max_size: Option<usize>,
 
 	/// Delivery priority of the consumer's subscription, higher first, as
-	/// [`Subscription::priority`](moq_net::track::Subscription::priority).
+	/// [`Range::priority`](moq_net::track::Range::priority).
 	pub priority: i8,
 
 	/// The reader's playout delay behind the live edge: the subscription's
@@ -66,12 +66,13 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// and fails if it cannot. A [compressed](moq_net::track::Info::compression) track reads the
 	/// same: moq-net inflates it.
 	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
-		let subscription = moq_net::track::Subscription::default()
-			.with_priority(config.priority)
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
 				min: Some(config.delay),
 				max: Some(config.delay),
-			})]);
+			},
+		)
+		.with_priority(config.priority)]);
 		let name = track.name().to_string();
 		let mut track = Track::Subscribing(track.subscribe(subscription).into_inner());
 		// Join now when the track already resolves, as an in-process one does, so the publisher
@@ -86,10 +87,20 @@ impl<T: DeserializeOwned> Consumer<T> {
 		}
 	}
 
+	/// Wait for the consumer's own subscription to resolve, returning the track's info.
+	///
+	/// Fails with the subscription's error, such as a refused or missing track, on that same
+	/// subscription a read would use: no second request, and no window between them.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
+		Poll::Ready(Ok(std::task::ready!(self.track.poll_ordered(waiter))?.info().clone()))
+	}
+
 	/// Get the next state and its exact frame timestamp, or `None` once the track ends.
 	///
 	/// Skips every group a newer one has superseded. Finish the current group's buffered frames
-	/// before taking the next. Lost groups resynchronize from a later snapshot.
+	/// before taking the next. A group that fails, whatever with, resynchronizes from a later
+	/// snapshot; only the track's own error ends the reader.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		self.poll_read(waiter, false)
@@ -143,23 +154,14 @@ impl<T: DeserializeOwned> Consumer<T> {
 					advanced = Some(frame.timestamp);
 				}
 				Poll::Ready(Ok(None)) => self.group = None,
-				// Judged by stream code, so a group the publisher reset as old is the same loss as
-				// one this side dropped.
-				Poll::Ready(Err(err))
-					if matches!(
-						moq_net::StreamError::from(&err),
-						moq_net::StreamError::Old
-							| moq_net::StreamError::Evicted
-							| moq_net::StreamError::TooFarBehind
-							| moq_net::StreamError::GroupTooLarge
-					) =>
-				{
-					// A later group starts a fresh snapshot.
+				// A failed group is that group's gap, whatever it failed with: a later group starts
+				// a fresh snapshot, and only the track's own error, from the next group read, ends
+				// the reader.
+				Poll::Ready(Err(err)) => {
 					tracing::warn!(track = self.name, group = group.start, error = ?err,
 						"snapshot group lost; waiting for a newer one");
 					self.group = None;
 				}
-				Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
 				Poll::Pending => break,
 			}
 		}
@@ -200,15 +202,20 @@ impl Track {
 		}
 	}
 
-	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+	/// The resolved subscription, waiting for it first.
+	fn poll_ordered(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
 		if let Self::Subscribing(pending) = self {
 			*self = Self::Ordered(Box::new(std::task::ready!(pending.poll_ok(waiter))?.ordered()));
 		}
 		let Self::Ordered(track) = self else {
 			unreachable!("resolved above")
 		};
+		Poll::Ready(Ok(track))
+	}
+
+	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
 		// A snapshot is the newest group's content, so a group given up on changes nothing.
-		track.poll_next_group(waiter)
+		std::task::ready!(self.poll_ordered(waiter))?.poll_next_group(waiter)
 	}
 }
 
@@ -228,10 +235,9 @@ mod subscription {
 		};
 		let _consumer = Consumer::<serde_json::Value>::new(track.consume(), config);
 		let subscription = track.subscription().expect("the consumer subscribed");
-		assert_eq!(subscription.priority, 5);
 		assert_eq!(
 			subscription.ranges,
-			[moq_net::track::Range::from(moq_net::track::Start::LATEST)]
+			[moq_net::track::Range::from(moq_net::track::Start::LATEST).with_priority(5)]
 		);
 	}
 
@@ -255,6 +261,51 @@ mod subscription {
 				max: Some(delay),
 			})]
 		);
+	}
+
+	#[test]
+	fn info_resolves_on_the_consumers_own_subscription() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track("data").unwrap();
+		let mut consumer =
+			Consumer::<serde_json::Value>::new(broadcast.consume().track("data").unwrap(), Config::default());
+		let waiter = kio::Waiter::noop();
+		assert!(consumer.poll_info(&waiter).is_pending());
+		let scale = moq_net::Timescale::new(90_000).unwrap();
+		let mut producer = crate::snapshot::Producer::new(
+			request.accept(moq_net::track::Info::default().with_timescale(scale)),
+			crate::snapshot::Config::default(),
+		);
+		let Poll::Ready(Ok(info)) = consumer.poll_info(&waiter) else {
+			panic!("the accepted track resolves")
+		};
+		assert_eq!(info.timescale, Some(scale));
+		producer
+			.update(&serde_json::json!({"n": 1}), moq_net::Timestamp::new(0, scale).unwrap())
+			.unwrap();
+		let Poll::Ready(Ok(Some(value))) = consumer.poll_next(&waiter) else {
+			panic!("the resolved subscription reads")
+		};
+		assert_eq!(value.value["n"], 1);
+	}
+
+	#[test]
+	fn a_refusal_fails_info_and_every_read() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track("data").unwrap();
+		let mut consumer =
+			Consumer::<serde_json::Value>::new(broadcast.consume().track("data").unwrap(), Config::default());
+		// Refused after the consumer subscribed, so only its own subscription can carry it.
+		request.reject(moq_net::Error::NotFound);
+		let waiter = kio::Waiter::noop();
+		assert!(matches!(
+			consumer.poll_info(&waiter),
+			Poll::Ready(Err(crate::Error::Net(moq_net::Error::NotFound)))
+		));
+		assert!(matches!(
+			consumer.poll_next(&waiter),
+			Poll::Ready(Err(crate::Error::Net(moq_net::Error::NotFound)))
+		));
 	}
 }
 

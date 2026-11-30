@@ -1,50 +1,68 @@
+/// One fetched group, holding the live subscription that delivers it, when one does, until
+/// dropped: the group carries no demand of its own, so without it the upstream feed could end
+/// before the group's last frames arrive.
+pub(crate) struct Fetched {
+	/// The group, readable while this lives.
+	pub group: moq_net::group::Consumer,
+	_feed: Option<moq_net::track::Subscriber>,
+}
+
+impl std::ops::Deref for Fetched {
+	type Target = moq_net::group::Consumer;
+
+	fn deref(&self) -> &Self::Target {
+		&self.group
+	}
+}
+
+impl std::ops::DerefMut for Fetched {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.group
+	}
+}
+
 /// Fetch one group of `track`: the one that starts at `start`, or the newest when `None`.
 ///
-/// The newest needs a live subscription to learn its start, since a fetch can
-/// only retrieve a start already known. Once known it is fetched rather than
-/// read off the subscription, so an evicted group is retrieved from upstream
-/// instead of waited on forever. Fails before returning when the group can never
-/// be served: [`moq_net::Error::NotFound`] locally, including a track that ends
-/// before any group, or [`moq_net::StreamError::NotFound`] from upstream.
-pub async fn fetch_group(
-	track: &moq_net::track::Consumer,
-	start: Option<u64>,
-) -> moq_net::Result<moq_net::group::Consumer> {
+/// The newest needs a live subscription to learn its start, kept while the group is read (see
+/// [`moq_net::track::Subscriber::newest_group`]). Fails before returning when the group can
+/// never be served: [`moq_net::Error::NotFound`] locally, including a track that ends before
+/// any group, or [`moq_net::StreamError::NotFound`] from upstream. A group past the live edge
+/// of a track fed over lite-07 is waited for until it is produced.
+pub(crate) async fn fetch_group(track: &moq_net::track::Consumer, start: Option<u64>) -> moq_net::Result<Fetched> {
 	if let Some(start) = start {
-		return track.fetch_group(start, None).await;
+		let group = track.fetch_group(start, None).await?;
+		return Ok(Fetched { group, _feed: None });
 	}
 
-	// The largest names the newest group, even an empty one, possibly before it arrives.
 	let mut subscriber = track.subscribe(None).await?;
-	match subscriber.largest().await {
-		Some(largest) => track.fetch_group(largest.group, None).await,
-		None => Err(moq_net::Error::NotFound),
-	}
+	let group = subscriber.newest_group().await?.ok_or(moq_net::Error::NotFound)?;
+	Ok(Fetched {
+		group,
+		_feed: Some(subscriber),
+	})
 }
 
 #[cfg(test)]
 mod test {
 	use super::*;
 	use futures::FutureExt;
+	use moq_net::frame::Frame;
 
-	/// An empty newest group is still the newest group.
+	/// A newest group whose first frame is still arriving is still the newest group, and keeps
+	/// arriving while it is read.
 	#[test]
-	fn the_newest_group_can_be_empty() {
+	fn the_newest_group_can_be_arriving() {
 		let broadcast = moq_net::broadcast::Info::default().produce();
 		let track = broadcast.create_track("t", moq_net::track::Info::default()).unwrap();
-		let mut first = track
-			.append_group(moq_net::Timestamp::unscaled(
-				track.largest().map_or(0, |largest| largest.group + 1),
-			))
-			.unwrap();
-		first
-			.write_frame(moq_net::Timestamp::unscaled(first.start), &b"a"[..])
+		let first = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"a"[..]))
 			.unwrap();
 		first.finish().unwrap();
-		let _open = track
-			.append_group(moq_net::Timestamp::unscaled(
-				track.largest().map_or(0, |largest| largest.group + 1),
-			))
+		let _arriving = track
+			.append_frame(moq_net::frame::Info {
+				timestamp: moq_net::Timestamp::unscaled(1),
+				size: 1,
+			})
 			.unwrap();
 
 		let handle = broadcast.consume().track("t").unwrap();
@@ -53,5 +71,9 @@ mod test {
 			.expect("the newest group is cached")
 			.unwrap();
 		assert_eq!(group.start, 1);
+		// The subscription that feeds the arriving group stays until the group is let go.
+		assert!(track.subscription().is_some());
+		drop(group);
+		assert!(track.subscription().is_none());
 	}
 }

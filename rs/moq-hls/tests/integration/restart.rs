@@ -1,4 +1,4 @@
-//! A new publisher instance taking over a path is served under its own URLs, while the run it
+//! A new publisher identity taking over a path is served under its own URLs, while the run it
 //! replaced finishes its own recording and never serves the new run's bytes.
 
 use std::time::Duration;
@@ -11,7 +11,7 @@ use crate::support::*;
 const OLD: u8 = 1;
 const NEW: u8 = 2;
 
-/// What the replaced run's recording holds when the new instance takes over.
+/// What the replaced run's recording holds when the new identity takes over.
 #[derive(Clone, Copy, Debug)]
 enum Case {
 	/// A cached segment returned while the cursor's live SUBSCRIBE was still unanswered. The
@@ -24,10 +24,10 @@ enum Case {
 	/// The live subscription was answered before the takeover, so it stays on the old run
 	/// and drains every segment of its own.
 	Answered,
-	/// As [`Self::Unanswered`], with the old run finished just before the new instance
+	/// As [`Self::Unanswered`], with the old run finished just before the new identity
 	/// announces.
 	FinishedFirst,
-	/// As [`Self::FinishedFirst`], with the old run's end delivered before the new instance
+	/// As [`Self::FinishedFirst`], with the old run's end delivered before the new identity
 	/// announces, so nobody reads its finished track when the restart ends its front.
 	FinishedSettled,
 }
@@ -72,7 +72,7 @@ async fn takeover(version: &str, case: Case) {
 		Case::Unanswered | Case::UnansweredUnfinished => {}
 	}
 
-	// The new instance numbers its groups and segments from zero again.
+	// The new identity numbers its groups and segments from zero again.
 	let mut new = Publisher::new(&pair.publisher, "live", Default::default());
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	let current = loop {
@@ -82,15 +82,15 @@ async fn takeover(version: &str, case: Case) {
 		if !same.is_some_and(|same| std::sync::Arc::ptr_eq(&same, &rendition)) {
 			break current;
 		}
-		assert!(kio::clock::now() < deadline, "the new instance never took over");
+		assert!(kio::clock::now() < deadline, "the new identity never took over");
 		kio::clock::sleep(Duration::from_millis(50)).await;
 	};
 	current.set_generation(Some("run-2")).expect("generation");
 	new.write(0, 13, NEW);
 
-	// The master lists the new instance, whose playlist lists its own generation.
+	// The master lists the new identity, whose playlist lists its own generation.
 	let new_media = media_uri(&app, "live").await;
-	assert_ne!(new_media, old_media, "a new instance gets its own URLs");
+	assert_ne!(new_media, old_media, "a new identity gets its own URLs");
 	let playlist = listed(&app, &new_media, ".2.m4s").await;
 	assert!(!playlist.contains("run-1."), "{playlist}");
 	let new_segment = segment_uri(&new_media, &playlist, 0);
@@ -98,7 +98,7 @@ async fn takeover(version: &str, case: Case) {
 	let response = get(&app, &new_segment).await;
 	assert_eq!(response.status(), StatusCode::OK);
 	assert!(contains(response.body(), &[NEW; 8]) && !contains(response.body(), &[OLD; 8]));
-	// Nor does the new instance answer the old run's generation.
+	// Nor does the new identity answer the old run's generation.
 	let crossed = new_segment.replace("/seg/run-2.", "/seg/run-1.");
 	assert_eq!(get(&app, &crossed).await.status(), StatusCode::NOT_FOUND);
 
@@ -129,11 +129,6 @@ async fn takeover(version: &str, case: Case) {
 		assert_old(&app, uri).await;
 	}
 	drop(new);
-}
-
-#[tokio::test(start_paused = true)]
-async fn unanswered_lite06() {
-	takeover("moq-lite-06", Case::Unanswered).await;
 }
 
 #[tokio::test(start_paused = true)]

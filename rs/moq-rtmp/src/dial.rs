@@ -201,7 +201,6 @@ impl Client<Conn> {
 	/// `rtmps://`, then the RTMP handshake and `connect` for its app, advertising a
 	/// `tcUrl` of its scheme, host, port if it names one, and app.
 	pub async fn connect(connect: Connect) -> Result<Self> {
-		moq_crypto::cpu::check()?;
 		let target = Target::parse(&connect.url)?;
 		let tls = match (target.secure, connect.tls) {
 			(true, None) => return Err(anyhow::anyhow!("rtmps:// needs a TLS client configuration").into()),
@@ -228,9 +227,9 @@ impl Client<Conn> {
 						.connect(name, stream)
 						.await
 						.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?;
-					Conn::Tls(Box::new(tls.into()))
+					Conn(crate::server::Transport::Tls(Box::new(tls.into())))
 				}
-				None => Conn::Plain(stream),
+				None => Conn(crate::server::Transport::Plain(stream)),
 			};
 			Self::with_stream_config(conn, &target.app, target.tc_url).await
 		})
@@ -247,7 +246,6 @@ impl<S: Stream> Client<S> {
 	/// The bring-your-own-transport entry point: establish the connection (and any
 	/// TLS) yourself, then hand the stream here.
 	pub async fn with_stream(stream: S, url: &Url) -> Result<Self> {
-		moq_crypto::cpu::check()?;
 		let target = Target::parse(url)?;
 		kio::clock::timeout(
 			crate::server::REQUEST_TIMEOUT,
@@ -434,7 +432,7 @@ impl<S: Stream> Client<S> {
 
 		// The stream key is the ingest credential (`rtmp://host/<app>/<key>`), so the
 		// app and broadcast path stand in for it.
-		tracing::info!(app = %self.app, %path, instance = %publisher.route.instance(), "rtmp play accepted by remote");
+		tracing::info!(app = %self.app, %path, identity = %publisher.route.identity(), "rtmp play accepted by remote");
 
 		let result = self.pull_media(&mut publisher).await;
 		match result {
@@ -677,17 +675,17 @@ struct Publisher {
 	importer: FlvImport,
 	// Finished at a clean end, so the finished broadcast keeps serving the catalog.
 	catalog: moq_mux::catalog::Producer,
-	// Announces the path under this pull's fresh instance, so pulling again replaces it rather
+	// Announces the path under this pull's fresh identity, so pulling again replaces it rather
 	// than resuming into it. Closing its broadcast retracts it before the importer's fill clone drops.
 	route: moq_net::origin::Route,
 	media_deadline: kio::clock::Instant,
 }
 
 impl Publisher {
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> anyhow::Result<Self> {
+	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
 		let route = origin
 			.route(path, moq_net::origin::RouteOptions::default())
-			.map_err(|err| anyhow::anyhow!("broadcast '{path}' could not be published: {err}"))?;
+			.inspect_err(|err| tracing::debug!(%path, %err, "RTMP broadcast could not be published"))?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
 
@@ -708,7 +706,7 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
-	fn finish(self, linger: Duration) -> anyhow::Result<moq_mux::Linger<impl Sized>> {
+	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
 		let Self {
 			importer,
 			mut catalog,
@@ -722,7 +720,7 @@ impl Publisher {
 	}
 
 	/// Flush any buffered media and finish the catalog, then end the broadcast so the origin unannounces it at once.
-	fn close(mut self) -> anyhow::Result<()> {
+	fn close(mut self) -> crate::Result<()> {
 		// Held until the broadcast closes, so the route retracts before the tracks drop.
 		let _importer = self.importer.finish()?;
 		self.catalog.finish()?;
@@ -786,7 +784,7 @@ mod tests {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
-			.with_tls(config);
+			.with_tls(crate::Tls::Optional(config));
 		(server, fingerprint)
 	}
 
@@ -812,7 +810,7 @@ mod tests {
 		});
 
 		let request = tokio::select! {
-			request = server.accept() => request.unwrap(),
+			request = server.accept() => request,
 			result = dial => panic!("dial ended first: {:?}", result.unwrap()),
 		};
 		assert_eq!(
@@ -926,7 +924,7 @@ mod tests {
 		});
 	}
 
-	use crate::server::{Export, Import, Request, Server, accept_stream};
+	use crate::server::{Export, Import, Request, Server};
 
 	/// A broadcast with one AVC keyframe at `live/cam0` and its tracks finished, with the
 	/// importer that keeps them listed and the catalog to finish it with.
@@ -984,7 +982,7 @@ mod tests {
 			let (served, pulled) = (upstream.consume(), downstream.clone());
 			let ingest = downstream.clone();
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish
 						.accept(Import {
 							publisher: &ingest,
@@ -1052,7 +1050,7 @@ mod tests {
 		for push in [true, false] {
 			let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish.reject("no ingest here").await.unwrap(),
 					Request::Play(play) => play.reject("no ingest here").await.unwrap(),
 				}
@@ -1089,15 +1087,15 @@ mod tests {
 		haystack.windows(needle.len()).any(|window| window == needle)
 	}
 
-	/// A push stays on the instance it resolved: a publisher taking over the path never reaches
+	/// A push stays on the identity it resolved: a publisher taking over the path never reaches
 	/// the remote, so the push never splices in another timeline or codec state, and it fails
-	/// once its instance's route dies.
+	/// once its identity's route dies.
 	#[tokio::test(start_paused = true)]
-	async fn a_push_stays_on_its_instance_until_the_route_dies() {
+	async fn a_push_stays_on_its_identity_until_the_route_dies() {
 		const OLD_IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21, 0x00];
 		const OLD_DELTA: &[u8] = &[0x41, 0x9a, 0x02, 0x03];
 		const NEW_IDR: &[u8] = &[0x65, 0x99, 0x99, 0x99, 0x99];
-		let publish = |origin: &origin::Producer, instance: &moq_net::Instance, idr: &[u8]| {
+		let publish = |origin: &origin::Producer, identity: &moq_net::Identity, idr: &[u8]| {
 			let mut vseq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
 			vseq.extend_from_slice(&[0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x1f]);
 			vseq.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]);
@@ -1106,7 +1104,7 @@ mod tests {
 			let route = origin
 				.route(
 					"live/cam0",
-					moq_net::origin::RouteOptions::default().with_instance(instance.clone(), 0),
+					moq_net::origin::RouteOptions::default().with_identity(identity.clone(), 0),
 				)
 				.unwrap();
 			let catalog =
@@ -1121,11 +1119,11 @@ mod tests {
 
 		let upstream = moq_tokio::origin::spawn();
 		let downstream = moq_tokio::origin::spawn();
-		let (old_route, mut old, old_catalog) = publish(&upstream, &moq_net::Instance::random(), OLD_IDR);
+		let (old_route, mut old, old_catalog) = publish(&upstream, &moq_net::Identity::random(), OLD_IDR);
 		let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 		let ingest = downstream.clone();
 		let server = tokio::spawn(async move {
-			let Some(Request::Publish(publish)) = accept_stream(server_io, "127.0.0.1:1935".parse().unwrap())
+			let Some(Request::Publish(publish)) = Request::handshake(server_io, "127.0.0.1:1935".parse().unwrap())
 				.await
 				.unwrap()
 			else {
@@ -1165,10 +1163,10 @@ mod tests {
 		};
 		until(OLD_IDR).await;
 
-		let instance = moq_net::Instance::random();
-		let mut instances = upstream.consume().follow("live/cam0", instance.clone()).unwrap();
-		let (_new_route, _new, _new_catalog) = publish(&upstream, &instance, NEW_IDR);
-		kio::clock::timeout(Duration::from_secs(5), instances.available())
+		let identity = moq_net::Identity::random();
+		let mut identities = upstream.consume().follow("live/cam0", identity.clone()).unwrap();
+		let (_new_route, _new, _new_catalog) = publish(&upstream, &identity, NEW_IDR);
+		kio::clock::timeout(Duration::from_secs(5), identities.available())
 			.await
 			.expect("the new publisher takes over")
 			.unwrap()
@@ -1178,7 +1176,7 @@ mod tests {
 		delta.extend_from_slice(OLD_DELTA);
 		old.decode(&flv::tag(flv::TAG_VIDEO, 40, &delta)).unwrap();
 		until(OLD_DELTA).await;
-		assert!(!contains(&received, NEW_IDR), "the push left its instance");
+		assert!(!contains(&received, NEW_IDR), "the push left its identity");
 
 		old.abort(moq_net::Error::Transport("connection lost".into()));
 		drop(old_catalog);
@@ -1225,7 +1223,7 @@ mod tests {
 		let addr = server.local_addr().unwrap();
 		let consumer = server_origin.consume();
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			assert_eq!(request.tc_url(), Some(format!("rtmp://{addr}/live").as_str()));
 			let Request::Play(play) = request else {
 				panic!("expected a play request");

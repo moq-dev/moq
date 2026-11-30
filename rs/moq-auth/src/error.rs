@@ -114,7 +114,7 @@ pub enum Error {
 
 	/// A grant prefix did not parse, such as one holding a wildcard.
 	#[error(transparent)]
-	Prefix(#[from] moq_pattern::InvalidPrefix),
+	Prefix(#[from] moq_net::InvalidPrefix),
 
 	/// The grant allows nothing, so the session is refused.
 	#[error("grant names nothing; the session is refused")]
@@ -142,7 +142,7 @@ pub enum Error {
 
 	/// A stats label is not a literal path.
 	#[error("invalid stats label: {0}")]
-	InvalidLabel(moq_pattern::InvalidPattern),
+	InvalidLabel(moq_net::InvalidPrefix),
 
 	/// A stats tier is not `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
 	#[error("invalid stats tier {0:?}: use segments of ASCII letters, digits, '.', '_', and '-' joined by '/'")]
@@ -168,6 +168,10 @@ pub enum Error {
 	/// The auth URL has an unsupported scheme, or is a `unix:` URL that names no socket path.
 	#[error("invalid auth URL: {0}")]
 	InvalidUrl(String),
+
+	/// An auth server's listen secret is empty, which any relay would present.
+	#[error("the listen secret is empty")]
+	EmptySecret,
 
 	/// A JWK or claims document couldn't be parsed or serialized.
 	#[error("{0}")]
@@ -196,10 +200,6 @@ pub enum Error {
 	/// Fetching a remote JWKS failed.
 	#[error("{0}")]
 	Other(String),
-
-	/// This CPU lacks a feature the crate's cryptography requires, named in rind's message.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 }
 
 // Dependency errors are flattened to their message so their crates stay out of this crate's

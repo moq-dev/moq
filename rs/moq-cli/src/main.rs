@@ -196,13 +196,13 @@ impl Serving {
 		let lease = match admitted {
 			Ok(lease) => lease,
 			Err(err) => {
-				request.reject(moq_net::SessionError::from(&err)).await.ok();
+				request.reject(moq_net::SessionError::from(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));
 			}
 		};
 
 		// What the grant allows, as origin handles rooted where the session dialed.
-		let token = lease.token();
+		let token = lease.granted();
 		let publish = directions
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
@@ -212,7 +212,7 @@ impl Serving {
 			.then(|| origin.scope(&token.root, &token.publish.path).ok())
 			.flatten();
 		if publish.is_none() && subscribe.is_none() {
-			request.reject(moq_net::SessionError::Unauthorized).await.ok();
+			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
@@ -264,7 +264,7 @@ fn spawn_serve(tasks: &mut JoinSet<anyhow::Result<()>>, mut listener: moq_tokio:
 					return;
 				} else if serving.lan && !is_public_transport(request.transport(), serving.public_quic) {
 					tracing::debug!(path = %request.path(), "refusing a non-peer request on the LAN mesh listener");
-					request.reject(moq_net::SessionError::App(404)).await.ok();
+					request.reject(moq_net::SessionError::App(404));
 					return;
 				} else {
 					match moq_tokio::panic::isolate(serving.serve_client(request)).await {
@@ -343,8 +343,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn run() -> anyhow::Result<()> {
 	// The transport, reqwest, axum-server, and object_store all read rustls's process default.
-	// A CPU rind cannot run on fails here, naming the feature it lacks.
-	moq_tokio::crypto::install_default()?;
+	moq_tokio::crypto::install_default();
 
 	let mut cli = Invocation::parse().await;
 	cli.log.init()?;
@@ -457,10 +456,11 @@ impl Directions {
 /// hops it crossed, and our own Hop ID is one of them, so a broadcast we
 /// publish is never announced back to us.
 ///
-/// Every attachment is up once this returns, so the caller reports readiness then.
+/// Every attachment is set up once this returns, so the caller reports readiness then;
+/// a `--connect` dial may still be running.
 ///
-/// Returns the dialed [`Connection`](moq_tokio::Connection), if any, for a graceful
-/// close, and an allocator over the uplink's bandwidth estimate, for the sources that
+/// Returns the dial's [`Connecting`](moq_tokio::Connecting), if any, which may still be
+/// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
 /// their peak-hold bitrate so the encoder sees what is left. Only an outbound
 /// client has an estimate: a `--listen` publisher's sessions are inbound and
@@ -516,7 +516,7 @@ async fn spawn_moq(
 		// anything connects, and every session probes for its reservations.
 		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
-		tasks.spawn(async move { Ok(closed.closed().await?) });
+		tasks.spawn(async move { Ok(closed.await?.closed().await?) });
 		connection = Some(reconnect);
 	}
 
@@ -536,7 +536,7 @@ struct Attached {
 	/// The client that dialed `--connect`, to close its endpoint on exit.
 	client: Option<moq_tokio::Client>,
 	/// The relay connection, when `--connect` dialed one.
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	shutdown: Option<Shutdown>,
 }
 
@@ -615,9 +615,9 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		let mut stdin = None;
 		let mut stdout = None;
 
-		// Each run publishes its own content and therefore mints its own instance.
-		let instance = moq_net::Instance::random();
-		tracing::info!(%instance, "publisher instance");
+		// Each run publishes its own content and therefore mints its own identity.
+		let identity = moq_net::Identity::random();
+		tracing::info!(%identity, "publisher identity");
 
 		for stage in stages {
 			let name = stage.broadcast(&moq);
@@ -634,12 +634,12 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 						.transpose()?
 						.map(hang::catalog::Echo::new);
 					if let Some(mut publish) =
-						spawn_import(&origin, import, name, instance.clone(), bandwidth.clone(), &mut tasks)?
+						spawn_import(&origin, import, name, identity.clone(), bandwidth.clone(), &mut tasks)?
 					{
 						// Before `run` declares a track, so the `stats` and `echo` sections ride the
 						// first catalog.
 						if report {
-							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connection::monitor))?;
+							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connecting::monitor))?;
 						}
 						if let Some(echo) = echo {
 							publish = publish.with_echo(echo)?;
@@ -651,7 +651,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 					if export.sink.is_stdout() {
 						claim("stdout", &mut stdout, &name)?;
 					}
-					let monitor = connection.as_ref().map(moq_tokio::Connection::monitor);
+					let monitor = connection.as_ref().map(moq_tokio::Connecting::monitor);
 					spawn_export(&origin, export, name, monitor, &mut tasks, &mut recordings)?;
 				}
 				other => unreachable!("`{}` is not a stage", other.name()),
@@ -694,12 +694,14 @@ async fn stop(
 /// first delivers what it queued, such as the finished tracks at stdin EOF, since
 /// the client's close discards it.
 async fn detach(
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	client: Option<moq_tokio::Client>,
 	cluster: &moq_relay::cluster::Cluster,
 ) {
-	if let Some(connection) = connection
-		&& let Err(err) = connection.close().await
+	// Stops a first dial still running, for every clone, so the endpoint's close never cuts
+	// off a session it establishes.
+	if let Some(connecting) = connection
+		&& let Err(err) = connecting.close().await
 	{
 		tracing::warn!(%err, "closed before delivering everything");
 	}
@@ -748,7 +750,7 @@ fn display_name(name: &str) -> &str {
 
 /// Route one stage's source INTO the shared Origin, exposing it to the MoQ network.
 ///
-/// The sources announced once per run take `instance`; the ingest gateways and
+/// The sources announced once per run take `identity`; the ingest gateways and
 /// `ts --program all` mint their own per connection or program.
 ///
 /// Returns the pipeline that has to run on the caller's thread, for the sources
@@ -757,7 +759,7 @@ fn spawn_import(
 	origin: &moq_net::origin::Producer,
 	import: Import,
 	name: String,
-	instance: moq_net::Instance,
+	identity: moq_net::Identity,
 	bandwidth: moq_net::bandwidth::Allocator,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Publish>> {
@@ -796,7 +798,7 @@ fn spawn_import(
 			let name = require_broadcast(name, "import ts --program all")?;
 			Publish::ts_programs(origin.clone(), moq_net::Path::new(&name)?, config)
 		} else {
-			Publish::stdin(origin, &name, instance, &format, config)?
+			Publish::stdin(origin, &name, identity, &format, config)?
 		}
 		.with_linger(ingest.linger);
 		publish.announce()?;
@@ -805,7 +807,7 @@ fn spawn_import(
 		match import.source {
 			ImportSource::Hls(hls) => {
 				warn_if_missing_format(&name);
-				tasks.spawn(hls::import(target(name), hls, instance));
+				tasks.spawn(hls::import(target(name), hls, identity));
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
@@ -841,7 +843,7 @@ fn spawn_import(
 						},
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_import(target(name), url, instance));
+					tasks.spawn(webrtc::connect_import(target(name), url, identity));
 				}
 			}
 			ImportSource::Archive(args) => {
@@ -850,7 +852,7 @@ fn spawn_import(
 					import.max_age.is_none(),
 					"`--max-age` does not apply to `import archive`"
 				);
-				tasks.spawn(archive::import(origin.clone(), name, args, instance));
+				tasks.spawn(archive::import(origin.clone(), name, args, identity));
 			}
 			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
@@ -858,7 +860,7 @@ fn spawn_import(
 				let route = origin
 					.route(
 						&name,
-						moq_net::origin::RouteOptions::hidden().with_instance(instance, 0),
+						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
 				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?;
@@ -1276,6 +1278,7 @@ mod tests {
 	mod listen_admission {
 		use super::*;
 		use futures::FutureExt;
+		use moq_net::frame::Frame;
 		use std::time::Duration;
 
 		const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1283,7 +1286,7 @@ mod tests {
 		struct Listening {
 			tasks: JoinSet<anyhow::Result<()>>,
 			admissions: moq_relay::auth::Admissions,
-			connection: moq_tokio::Connection,
+			connection: moq_tokio::Connecting,
 			consumer: moq_net::origin::Consumer,
 			_shutdown: Shutdown,
 			_broadcast: moq_net::origin::Route,
@@ -1292,7 +1295,7 @@ mod tests {
 
 		impl Listening {
 			async fn new(timeout: &str) -> Self {
-				moq_tokio::crypto::install_default().unwrap();
+				moq_tokio::crypto::install_default();
 				let cli = Invocation::try_parse_from([
 					"moq",
 					"--listen-tcp-bind",
@@ -1313,9 +1316,8 @@ mod tests {
 					.unwrap();
 				let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 				let track = broadcast.broadcast().create_track("status", info).unwrap();
-				let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-				group
-					.write_frame(moq_net::Timestamp::ZERO, b"admitted".as_ref())
+				let group = track
+					.append_group(Frame::new(moq_net::Timestamp::ZERO, b"admitted".as_ref()))
 					.unwrap();
 				group.finish().unwrap();
 				let (auth, admissions) = moq_relay::auth::Auth::embedded("test-cli");
@@ -1337,7 +1339,7 @@ mod tests {
 				let consumer = origin.consume();
 				let mut client = moq_tokio::connect::Config::default();
 				// Only the listener's deadline may end the undecided admission.
-				client.timeout = Some(Duration::ZERO.into());
+				client.timeout = Some(moq_tokio::cli::Bound::NONE);
 				let client = client
 					.init(Default::default())
 					.unwrap()
@@ -1364,12 +1366,12 @@ mod tests {
 			tokio::time::pause();
 			tokio::time::advance(Duration::from_millis(500)).await;
 			assert!(
-				listening.connection.closed().now_or_never().is_none(),
+				listening.connection.clone().into_future().now_or_never().is_none(),
 				"admission ended before its deadline"
 			);
 			tokio::time::advance(Duration::from_secs(1)).await;
 			tokio::time::resume();
-			let error = kio::clock::timeout(TIMEOUT, listening.connection.closed())
+			let error = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 				.await
 				.unwrap()
 				.unwrap_err();
@@ -1382,8 +1384,8 @@ mod tests {
 		}
 
 		#[tokio::test]
-		async fn a_late_admission_within_the_deadline_or_with_zero_timeout_serves() {
-			for timeout in ["12s", "0"] {
+		async fn a_late_admission_within_the_deadline_or_without_one_serves() {
+			for timeout in ["12s", "none"] {
 				let mut listening = Listening::new(timeout).await;
 				let admission = listening.admissions.next().await.unwrap();
 				tokio::time::pause();
@@ -1392,7 +1394,7 @@ mod tests {
 				// Poll already-woken deadlines before making the decision ready.
 				tokio::task::yield_now().await;
 				assert!(
-					listening.connection.closed().now_or_never().is_none(),
+					listening.connection.clone().into_future().now_or_never().is_none(),
 					"{timeout}: decided before the grant"
 				);
 				admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
@@ -1400,7 +1402,7 @@ mod tests {
 					moq_auth::Prefixes::all(),
 				)));
 				tokio::time::resume();
-				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone().established())
+				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 					.await
 					.unwrap()
 					.unwrap();
@@ -1514,8 +1516,9 @@ mod tests {
 			.unwrap();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		let track = broadcast.broadcast().create_track("live", info).unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group.write_frame(moq_net::Timestamp::ZERO, b"live".as_ref()).unwrap();
+		let group = track
+			.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let reader = relay.consume();
@@ -1563,7 +1566,7 @@ mod tests {
 	/// drop without its close.
 	#[tokio::test]
 	async fn a_stream_bind_failure_starts_no_dial() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a port");
 		let addr = occupied.local_addr().expect("occupied address").to_string();
 		let invocation = Invocation::try_parse_from([
@@ -1677,7 +1680,7 @@ mod tests {
 	/// client TLS the way the relay does rather than refuse after validate.
 	#[tokio::test]
 	async fn cluster_api_url_http_attaches_client_tls() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let invocation =
 			Invocation::try_parse_from(["moq", "--cluster-api-url", "https://api.example/peers", "import", "ts"])
 				.expect("parse");
@@ -1702,7 +1705,7 @@ mod tests {
 	/// port with a WAN cluster peer starts instead of colliding with itself.
 	#[tokio::test]
 	async fn a_fixed_connect_bind_with_a_cluster_peer_starts() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		// Borrow a free port from the OS, then hand it to `--connect-bind`.
 		let bind = std::net::UdpSocket::bind("127.0.0.1:0")
 			.expect("probe socket")

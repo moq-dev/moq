@@ -319,7 +319,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 
 			// Junk first: it must not be fatal, and whatever answer it draws
 			// must be smaller than it was, so the socket is never an
-			// amplifier. moq-quic answers a packet naming no connection with a
+			// amplifier. kuic answers a packet naming no connection with a
 			// stateless reset, which is what tells a
 			// peer holding stale state to give up.
 			let junk = [0u8; 64];
@@ -334,7 +334,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 			sock.set_read_timeout(Some(Duration::from_secs(5)))?;
 
 			// The long-header type bits are version-specific. These bits mean
-			// 0-RTT in v1, which moq-quic drops unanswered, so a reply proves we
+			// 0-RTT in v1, which kuic drops unanswered, so a reply proves we
 			// negotiate the version before interpreting them.
 			let mut packet = Vec::new();
 			packet.push(0xD0); // long header, fixed bit, unknown-version type
@@ -732,7 +732,7 @@ fn connections_share_one_tx_buffer_fairly() {
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 				.expect("second client socket");
 			let mut second_config = dial_config();
-			second_config.transport.idle_timeout = Duration::from_millis(500);
+			second_config.transport.idle_timeout = Some(Duration::from_millis(500));
 			let started = kio::clock::now();
 			let second = quic::client::connect(second_sock, &second_config, server, "localhost").await;
 			let elapsed = kio::clock::now() - started;
@@ -785,7 +785,7 @@ fn cancelling_a_dial_releases_its_connection() {
 	worker
 		.block_on(async {
 			let mut config = dial_config();
-			config.transport.idle_timeout = Duration::from_secs(30);
+			config.transport.idle_timeout = Some(Duration::from_secs(30));
 			let mut dial = Box::pin(client.connect(&config, server.local_addr(), "localhost"));
 			std::future::poll_fn(|cx| {
 				assert!(

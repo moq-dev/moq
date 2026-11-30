@@ -2,11 +2,10 @@
 
 ## Goal
 
-After the first `qmux` crate built from `rs/qmux` in this repository is on
-crates.io, moq-dev/web-transport no longer publishes `qmux`: its `rs/qmux`
-is removed from its workspace or marked `release = false` in its
-release-plz config (dropping the entry alone leaves it publishable), and its README
-points at moq-dev/moq, so one repository owns the crate name.
+moq-dev/web-transport stops publishing `qmux` before the first `qmux` crate
+built from this repository's `rs/qmux` is on crates.io. Web-transport sets
+`release = false` in its release-plz config, and its README points at
+moq-dev/moq, so one repository owns the crate name.
 
 Check crates.io's published `qmux` (`cargo info qmux` run outside this
 workspace, which otherwise reports the local package; its repository names moq-dev/moq) and the

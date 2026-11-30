@@ -5,6 +5,7 @@ import { Handle as AuthHandle } from "../auth.ts";
 import { ended } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
 import { ConnectTimeout, error, reason } from "../error.ts";
+import type { Cost } from "../hop.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Follow } from "../util/observed.ts";
@@ -24,7 +25,8 @@ import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
-import { DEFAULT_TIMEOUT } from "./handshake.ts";
+import { checkCost, DEFAULT_TIMEOUT } from "./handshake.ts";
+import { check as checkKeepAlive, type KeepAlive } from "./keep_alive.ts";
 import type { Session } from "./session.ts";
 import { estimates, type Probe } from "./stats.ts";
 import { tick } from "./ticker.ts";
@@ -57,8 +59,9 @@ type Signed = { tokens: readonly string[]; left: Duration } | Extract<Answer, { 
  * including an attempt that outlives {@link ConnectProps.timeout}, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
- * Tokens from {@link Dials} retry from the first failure too: each dial asks the app, which
- * reads why the last one failed and stops the URL by failing the dial.
+ * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
+ * rather than a dial; once a session was established, each redial asks the app, which reads why
+ * the last one failed on {@link Dial.failure} and stops the URL by failing the dial.
  *
  * A GOAWAY off a session that outlived {@link Backoff.healthy} migrates at once, unless it
  * sends the connection back to an endpoint that already redirected it elsewhere and the
@@ -213,8 +216,8 @@ export type ReloadStatus = "connecting" | "connected" | "disconnected";
  * {@link Backoff}), a failed attempt or a closed session sets {@link Reload.error}
  * rather than retrying, so a setup mistake such as an
  * untrusted certificate or no version in common surfaces at once. A page opened before its
- * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable.
- * With {@link Dials}, which ask the app at every dial, it backs off and asks again instead.
+ * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable,
+ * {@link Dials} included.
  *
  * @internal
  */
@@ -275,7 +278,7 @@ export class Reload {
 	/**
 	 * Divides this connection's send-rate estimate among the tracks sharing it.
 	 *
-	 * The same instance across reconnects, so reservations survive a drop. The
+	 * The same identity across reconnects, so reservations survive a drop. The
 	 * estimate is `undefined` while disconnected, which tells a sender to hold
 	 * its rate rather than encode at zero. It is sampled from the transport only
 	 * while a reservation reads it, so the first reservation after none waits one
@@ -288,7 +291,7 @@ export class Reload {
 	/**
 	 * Divides this connection's receive estimate among the broadcasts watched over it.
 	 *
-	 * The same instance across reconnects, so viewers survive a drop, and every session
+	 * The same identity across reconnects, so viewers survive a drop, and every session
 	 * the loop dials sends their ceilings summed as its PROBE target. A live viewer
 	 * requests PROBE; viewers report `undefined` while disconnected.
 	 */
@@ -317,11 +320,17 @@ export class Reload {
 	/** WebTransport options applied to each connection attempt (not reactive). */
 	webtransport?: WebTransportProps;
 
+	/** The keep-alive each connection runs (not reactive); see {@link ConnectProps.keepAlive}. */
+	readonly keepAlive?: KeepAlive;
+
 	/** WebSocket fallback options applied to each connection attempt (not reactive). */
 	websocket: WebSocketProps | undefined;
 
 	/** The bound on each connection attempt. See {@link ConnectProps.timeout}. */
 	readonly timeout?: Duration;
+
+	/** The price of each session's link. See {@link ConnectProps.cost}. */
+	readonly cost?: Cost;
 
 	/**
 	 * The origin whose broadcasts are served, spanning reconnects (not reactive).
@@ -443,8 +452,12 @@ export class Reload {
 		this.urlAuth = props?.urlAuth;
 		this.webtransport = props?.webtransport;
 		this.websocket = props?.websocket;
+		checkKeepAlive({ keepAlive: props?.keepAlive });
+		this.keepAlive = props?.keepAlive;
 		// Validated here, like the versions, rather than by every attempt.
 		this.timeout = props?.timeout;
+		checkCost(props?.cost);
+		this.cost = props?.cost;
 		this.publish = props?.publish;
 		this.consume = props?.consume;
 
@@ -669,9 +682,11 @@ export class Reload {
 									: this.websocket,
 								versions: this.versions,
 								webtransport: this.webtransport,
+								keepAlive: this.keepAlive,
 								timeout,
 								publish: this.publish,
 								consume: this.consume,
+								cost: this.cost,
 								auth: this.auth,
 								viewers: this.viewers,
 								signal,
@@ -750,8 +765,8 @@ export class Reload {
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
-						// No error kind is read. With Dials, the next dial's answer decides instead.
-						if (this.#establishedHref !== href && !this.#dials) {
+						// No error kind is read.
+						if (this.#establishedHref !== href) {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
@@ -840,8 +855,7 @@ export class Reload {
 
 				// Attempts fail fast until a session was established: a URL whose peer never accepted
 				// one is more likely misconfigured than restarting, and only the app can fix that.
-				// With Dials the app is asked at every dial anyway, so its answer decides.
-				if (this.#establishedHref !== href && !this.#dials) {
+				if (this.#establishedHref !== href) {
 					console.warn("connection failed, not retrying:", err);
 					this.#giveUp(error(err));
 					return;

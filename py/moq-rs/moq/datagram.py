@@ -122,11 +122,12 @@ class DatagramRequests(_Stream[DatagramRequest]):
     def __init__(self, inner: MoqDatagramRequests) -> None:
         self._inner = inner
 
-    async def requested(self) -> DatagramRequest:
-        """Wait for the next datagram track requested by a consumer."""
-        return DatagramRequest(await self._inner.requested())
+    async def requested(self) -> DatagramRequest | None:
+        """Wait for the next datagram track requested by a consumer, or ``None`` once the broadcast closes."""
+        request = await self._inner.requested()
+        return None if request is None else DatagramRequest(request)
 
-    async def _next(self) -> DatagramRequest:
+    async def _next(self) -> DatagramRequest | None:
         return await self.requested()
 
     def cancel(self) -> None:

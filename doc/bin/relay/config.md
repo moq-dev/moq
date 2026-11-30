@@ -18,7 +18,7 @@ Precedence is CLI, then env, then file, then defaults.
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
 version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07-wip.
-timeout = "30s"                      # Handshake deadline. "0" waits forever.
+timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
 secret = "/etc/moq/reset.key"        # File holding 64 hex chars. Omit for a random key.
@@ -112,8 +112,8 @@ Transport tuning, applied to accepted and dialed connections alike.
 [quic]
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-# keep_alive = "3s"                  # Ping interval; unset or "0s" derives it from the idle timeout.
+idle_timeout = "10s"                 # Drop a connection after this long with nothing on it; "none" never does. Default.
+# ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
@@ -136,7 +136,7 @@ sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
 QUIC uses the smaller of the two endpoints' values, so this also bounds the
 other end.
 
-Leave `keep_alive` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
+Leave `ping_interval` unset to derive it from the idle timeout both ends settle
 on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
 advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
 matching change here. If neither end sets an idle timeout, pings still run every
@@ -211,8 +211,12 @@ Zero admits no entries of that kind, not unlimited entries.
 `live_edges` bounds the newest group of every track a session publishes to the
 relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
 publisher holding many quiet tracks would otherwise hold one group each past
-any budget. Past the bound, the frames of the session's own live edges are
-shed, the one that moved longest ago first. A viewer reaching a shed frame
+any budget. Past the bound, the session's own live edges are shed in delivery's
+priority order: the lowest-priority track first, and among equals the edge that
+moved longest ago. Frames viewers already read go before any frame a viewer is
+still owed, a compressed track's decoded copies included, except where other
+fetches share the group's content: those go with their whole edge. A viewer
+reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
 are never touched. Here zero means no bound.
@@ -322,7 +326,7 @@ credential to dial come from `[cluster]`, so the relay refuses to start with
 
 ```toml
 [connect]
-timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+timeout = "30s"                      # Dial plus handshake. "none" waits forever; zero is refused.
 tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
 tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API). Reloaded on change.
 tls.key = "relay.key"
@@ -405,7 +409,7 @@ roots = true                         # Also give each root its own stats under <
 Each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
-Each run announces under a fresh [instance](/concept/moq-lite#publisher-instances),
+Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
 so a restart is a new broadcast at the same path. Each bucket is a
 [track](/concept/stats#bucket-tracks) of that broadcast, and one returning after
 its linger restarts its counters under a new run id without an announce. The

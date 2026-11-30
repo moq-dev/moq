@@ -32,10 +32,14 @@ capture encode (`moq import capture --codec h265`), an S in m3, with H.265
 transcode output out of scope. Not chosen: making H.265 transcode output a
 prerequisite inside this quest.
 
-- Learn the minimum rather than hard-coding 384. libva has no minimum
-  picture-size attribute (only `VAConfigAttribMaxPictureWidth`/`Height`), so
-  it comes from the failed open or a per-driver table. Check what NVENC and
-  VideoToolbox report for the same case.
+- Learn the minimum rather than hard-coding 384. libva exposes
+  `VASurfaceAttribMinWidth` and `VASurfaceAttribMinHeight`
+  (`rs/moq-vaapi/src/bindings/libva.rs`): query both on the selected encode
+  `VaConfig`, as `alignment()` in `rs/moq-vaapi/src/encode/h265.rs` queries
+  the alignment, and treat an omitted attribute as unknown. No failed-open
+  parsing or per-driver table (found re-reviewing
+  [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)). Check what
+  NVENC and VideoToolbox report for the same case.
 
 Decided 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): the probe stays private, and the typed error names the minimum width. It becomes public only when a consumer asks.
 
@@ -43,4 +47,4 @@ Public API: the encode error names the minimum size; the probe stays private. Wi
 
 ## Related
 
-- [Vulkan Video encode on AMD](/quest/m5/vulkan-encode.md) - may report a different minimum
+- [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - may report a different minimum

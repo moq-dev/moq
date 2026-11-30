@@ -68,6 +68,7 @@ use futures::FutureExt;
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use serde_json::{Value, json};
@@ -275,16 +276,6 @@ mod test {
 		(Producer::new(track, config), consumer)
 	}
 
-	#[test]
-	#[should_panic(expected = "checkpoint_records must be positive")]
-	fn zero_checkpoint_records_is_rejected() {
-		let config = Config {
-			checkpoint_records: Some(0),
-			..Default::default()
-		};
-		let _ = Encoder::<Value>::new(config);
-	}
-
 	/// An abort after finish changes nothing a reader sees: every group finished, so one still
 	/// draining gets the rest of the window and the clean end, not the error.
 	#[test]
@@ -309,29 +300,25 @@ mod test {
 		Consumer::new(track, consumer::Config::default())
 	}
 
-	/// A timed track whose first group starts at 0 but whose first frame is at ten seconds, so a
-	/// group a frame at [`rewound`] opens is published by `append_group` and then refused by
-	/// `write_frame` for starting before that frame. That stands in for any post-`append_group`
-	/// write failure (the reported one is a frame over moq-net's 32 MB per-group cache) without
-	/// allocating 32 MB to provoke it.
+	/// A timed track whose newest group starts at ten seconds, so a group a frame at [`rewound`]
+	/// would open is refused for starting before it.
 	fn rejecting_track() -> moq_net::track::Producer {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(
+		track
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(10_000).unwrap(),
 				bytes::Bytes::from_static(b"{}"),
-			)
+			))
+			.unwrap()
+			.finish()
 			.unwrap();
-		group.finish().unwrap();
 		track
 	}
 
-	/// Past [`rejecting_track`]'s first group start but before its first frame, so a group opened
-	/// at it is refused.
+	/// Before [`rejecting_track`]'s newest group, so a group opened at it is refused.
 	fn rewound() -> moq_net::Timestamp {
 		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
@@ -493,7 +480,9 @@ mod test {
 
 	#[test]
 	fn bounded_checkpoints_keep_a_following_consumer_contiguous() {
-		let config = Config::default().with_ops(false).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut live = Live::new(config);
 		for n in 0..6 {
 			live.push(n);
@@ -508,7 +497,9 @@ mod test {
 
 	#[test]
 	fn a_late_consumer_skips_to_the_bounded_checkpoint() {
-		let config = Config::default().with_ops(false).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		let mut latest = None;
 		for n in 0..5 {
@@ -537,7 +528,7 @@ mod test {
 
 	#[test]
 	fn pops_cross_the_omitted_checkpoint_prefix() {
-		let config = Config::default().with_checkpoint_records(2);
+		let config = Config::default().with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		for n in 0..5 {
 			encoder.push(&rec(n)).unwrap().commit();
@@ -663,16 +654,13 @@ mod test {
 
 	#[test]
 	fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
-		// Each loss as this side raises it, then as a publisher's reset carries it.
+		// Any failure is that group's gap: a loss this side raises, one a publisher's reset carries,
+		// or the publisher's own abort.
 		for err in [
-			moq_net::Error::Old,
 			moq_net::Error::Lagged,
-			moq_net::Error::Evicted,
-			moq_net::Error::GroupTooLarge,
 			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::Stream(moq_net::StreamError::TooFarBehind),
-			moq_net::Error::Stream(moq_net::StreamError::Evicted),
-			moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge),
+			moq_net::Error::Stream(moq_net::StreamError::Internal),
+			moq_net::Error::App(7),
 		] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
@@ -684,8 +672,9 @@ mod test {
 			let first = encoder.push(&rec(0)).unwrap();
 			let payload = first.payload.clone();
 			first.commit();
-			let mut lost = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-			lost.write_frame(moq_net::Timestamp::ZERO, payload).unwrap();
+			let lost = track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, payload))
+				.unwrap();
 			assert_eq!(
 				drain(&mut consumer),
 				vec![Event::Push {
@@ -698,11 +687,11 @@ mod test {
 			let second = encoder.push(&rec(1)).unwrap();
 			let payload = second.payload.clone();
 			second.commit();
-			let mut checkpoint = track.append_group(moq_net::Timestamp::from_millis(1).unwrap()).unwrap();
-			checkpoint
-				.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), payload)
+			track
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), payload))
+				.unwrap()
+				.finish()
 				.unwrap();
-			checkpoint.finish().unwrap();
 			let _track = track.finish().unwrap();
 
 			assert_eq!(
@@ -793,41 +782,14 @@ mod test {
 		assert_eq!(header.timestamp, ms(200));
 	}
 
-	/// An op may carry a timestamp older than its group's first frame, but a new group must start
-	/// past that frame, so a refresh whose newest timestamp is still the group's own start waits for
-	/// a later edit, then restates the window there.
+	/// A group's timestamps never decrease, so an edit below the newest one is refused.
 	#[test]
-	fn a_refresh_after_older_edits_waits_for_a_later_one() {
-		let (waiter, woken) = crate::refresh::flagged();
+	fn an_edit_below_the_newest_is_refused() {
 		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
-		let (mut producer, _track) = producer_on(
-			Config::default(),
-			timed().with_refresh(moq_net::track::Refresh::default().with_ratio(1)),
-		);
-		for (n, at) in [130, 110, 120, 115].into_iter().enumerate() {
-			producer.push(&rec(n as u64), ms(at)).unwrap();
-		}
-
-		let mut late = producer.consume();
-		assert!(
-			producer.poll_refresh(&waiter).is_pending(),
-			"no group may share the open group's start"
-		);
-		woken.take();
-		producer.push(&rec(4), ms(140)).unwrap();
-		assert!(woken.take(), "the later edit wakes the parked refresh");
-		assert!(matches!(producer.poll_refresh(&waiter), Poll::Ready(Ok(()))));
-		let mut fresh = std::iter::from_fn(|| match late.poll_recv_group(&waiter) {
-			Poll::Ready(Ok(Some(group))) => Some(group),
-			_ => None,
-		})
-		.last()
-		.expect("the fresh group");
-		let Poll::Ready(Ok(Some(header))) = fresh.poll_read_frame(&waiter) else {
-			panic!("expected the restating header");
-		};
-		assert_eq!(fresh.start, 140);
-		assert_eq!(header.timestamp, ms(140));
+		let (mut producer, _track) = producer_on(Config::default(), timed());
+		producer.push(&rec(0), ms(130)).unwrap();
+		assert!(producer.push(&rec(1), ms(110)).is_err());
+		producer.push(&rec(2), ms(140)).unwrap();
 	}
 
 	/// Without a ratio no join asks for a group, and a finished producer stops refreshing.
@@ -895,16 +857,17 @@ mod test {
 		let mut subscriber = track.subscribe(None).ordered();
 		let mut producer = Producer::<Value>::new(track, Config::default());
 
-		// Rewound past the first group, so the header group is published before the write fails.
+		// Before the track's newest group, so the header group is refused and publishes nothing.
 		assert!(producer.push(&rec(1), rewound()).is_err());
 		assert_eq!(producer.range(), 0..0);
 		assert!(producer.window().is_empty());
 
 		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_next_group(&waiter) else {
-			panic!("the rejected group's header was published");
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_next_group(&waiter) else {
+			panic!("the track's own group is there");
 		};
-		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
+		assert_eq!(group.start, 10_000);
+		assert!(subscriber.poll_next_group(&waiter).is_pending());
 	}
 
 	#[test]
@@ -1090,7 +1053,8 @@ mod test {
 			.produce()
 			.create_track("test", moq_net::track::Info::default().with_max_age(None))
 			.unwrap();
-		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+		let replay = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending)]);
 		let mut groups = track.subscribe(replay);
 		let mut producer = Producer::<Value>::new(track, Config::default());
 

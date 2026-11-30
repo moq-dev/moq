@@ -29,7 +29,7 @@ async fn handshake(server_keylog: bool, client_keylog: bool) -> Vec<String> {
 		request.with_publisher(&server_origin).ok().await
 	};
 	let client = client.with_publisher(&origin);
-	let connect = client.with_reconnect(false).connect(url).established();
+	let connect = client.with_reconnect(false).connect(url);
 	let (accepted, connected) = tokio::join!(accept, connect);
 	accepted.expect("server handshake failed");
 	let _session = connected.expect("client handshake failed");

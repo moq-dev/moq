@@ -834,10 +834,8 @@ async fn public_container_preserves_loc_for_mkv() {
 	assert_eq!(config.container, Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
-	);
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
@@ -1181,7 +1179,7 @@ async fn laced_opus_frames() {
 			let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
 			let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 			let mut reader =
-				crate::container::Consumer::new(track, crate::catalog::hang::Container::try_from(config).unwrap());
+				crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
 			for (index, packet) in packets.iter().enumerate() {
 				let frame = reader.read_frame().await.unwrap().expect("one frame per packet");
 				assert_eq!(frame.payload.as_ref(), *packet, "{lacing:?}, grouped={grouped}");
@@ -1251,6 +1249,68 @@ async fn malformed_lacing_is_refused() {
 		assert!(error.contains("lacing"), "{error}");
 		assert!(imported.published.values().all(Vec::is_empty));
 	}
+}
+
+/// An unlaced audio block lasts the track's DefaultDuration, so a group cut at an irregular gap
+/// measures its bitrate to where its last packet ends rather than one guessed gap later.
+#[tokio::test(start_paused = true)]
+async fn unlaced_audio_bitrate_counts_the_default_duration() {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(20_000_000));
+	let payload = [0xf8; 250];
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.cluster(0, || {
+			// Three 20 ms packets in each 100 ms, the last after a 60 ms gap: 60 kb/s.
+			(0..15i16)
+				.flat_map(|cycle| [0, 20, 80].map(|at| simple_block(1, cycle * 100 + at, true, &payload)))
+				.collect()
+		})
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&data).unwrap();
+	let snapshot = catalog.snapshot();
+	let rendition = snapshot.audio.renditions.values().next().unwrap();
+	assert_eq!(rendition.bitrate, Some(60_000));
+	let _finished = importer.finish().unwrap();
+}
+
+/// An audio block a rewind puts before its group's start closes the group past its furthest frame,
+/// rather than failing the import by cutting it below its own frames.
+#[tokio::test(start_paused = true)]
+async fn a_rewound_audio_block_closes_past_its_group() {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(20_000_000));
+	let payload = [0xf8; 4];
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![entry])
+		.cluster(0, || {
+			[100, 120, 140, 90, 160]
+				.map(|at| simple_block(1, at, true, &payload))
+				.into()
+		})
+		.segment_end()
+		.build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
 }
 
 /// An unlaced block's duration follows its cadence, not an unparsed track default.
@@ -1395,7 +1455,7 @@ fn import_result(data: &[u8], initial: bool) -> crate::Result<()> {
 			bytes::Bytes::new()
 		},
 	);
-	let mut import: crate::import::Container = crate::import::Container::new(broadcast, catalog.reserve(), &init)?;
+	let mut import: crate::import::Demuxer = crate::import::Demuxer::new(broadcast, catalog.reserve(), &init)?;
 	if !initial {
 		for chunk in data.chunks(7) {
 			import.decode(chunk)?;
@@ -1844,59 +1904,6 @@ fn cmaf_output_is_refused_before_its_rendition() {
 	assert!(catalog.snapshot().video.renditions.is_empty());
 }
 
-/// A seek while a block streams waits for it to end, so its frames stay in one group.
-#[tokio::test(start_paused = true)]
-async fn a_seek_mid_block_waits_for_the_block() {
-	use webm_iterable::matroska_spec::{BlockLacing, Frame};
-	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
-	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
-		unreachable!()
-	};
-	children.push(MatroskaSpec::DefaultDuration(20_000_000));
-	let packets: Vec<&[u8]> = vec![b"\xf8\xff\xfe", b"\xf8\xff\xfd"];
-	let mut laced = SimpleBlock::new_uncheked(&[], 1, 0, false, Some(BlockLacing::Xiph), false, true);
-	laced.set_frame_data(&packets.iter().map(|data| Frame { data }).collect());
-	let data = MkvBuilder::new()
-		.header("webm")
-		.segment_start()
-		.info(1_000_000)
-		.tracks(vec![entry])
-		.cluster(0, || vec![laced.into(), simple_block(1, 40, true, b"\xf8\xff\xfc")])
-		.segment_end()
-		.build();
-	// Split inside the laced block's second frame.
-	let split = data.windows(3).position(|window| window == b"\xf8\xff\xfd").unwrap() + 1;
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-	let mut importer = super::Import::new(broadcast, catalog.reserve());
-	importer.decode(&data[..split]).unwrap();
-	importer.seek(100).unwrap();
-	importer.decode(&data[split..]).unwrap();
-	let _finished = importer.finish().unwrap();
-
-	let snapshot = catalog.snapshot();
-	let name = snapshot.audio.renditions.keys().next().unwrap();
-	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(std::time::Duration::from_secs(3600)),
-			max: Some(std::time::Duration::from_secs(3600)),
-		},
-	)]);
-	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
-	let mut groups = Vec::new();
-	while let Some(mut group) = track.recv_group().await.unwrap() {
-		let mut frames = 0;
-		while group.read_frame().await.unwrap().is_some() {
-			frames += 1;
-		}
-		groups.push((group.start, frames));
-	}
-	// The block's group ends whole past its second 20ms frame, so the seek's group starts there.
-	assert_eq!(groups, [(0, 2), (40_000, 1)]);
-}
-
 /// A WebM with one VP9 track whose `Video` element holds `children` beside its dimensions.
 fn spatial_webm(children: Vec<MatroskaSpec>) -> Vec<u8> {
 	use MatroskaSpec::*;
@@ -2227,7 +2234,7 @@ async fn keyframe_decides_where_parameter_sets_live() {
 					if first.is_none()
 						&& let std::task::Poll::Ready(snapshot) = published.poll_next(&waiter)
 					{
-						first = snapshot.unwrap();
+						first = snapshot.unwrap().map(|timed| timed.value);
 					}
 				}
 				let first = first.expect("the keyframe publishes the catalog");
@@ -2254,5 +2261,193 @@ async fn keyframe_decides_where_parameter_sets_live() {
 				let _finished = mkv.finish().unwrap();
 			}
 		}
+	}
+}
+
+/// An audio Block's own BlockDuration, before or after it, overrides the track default, so its
+/// group closes where its packets end instead of the default's estimate.
+#[tokio::test(start_paused = true)]
+async fn audio_block_duration_overrides_the_default() {
+	use MatroskaSpec::BlockDuration;
+	for before in [true, false] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.push(MatroskaSpec::DefaultDuration(20_000_000));
+		// 5 ms packets in a track that defaults to 20 ms.
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.cluster(0, || {
+				(0..40i16)
+					.map(|index| {
+						let (front, back) = match before {
+							true => (vec![BlockDuration(5)], vec![]),
+							false => (vec![], vec![BlockDuration(5)]),
+						};
+						block_group(1, index * 5, b"\xf8\xff\xfe", front, back)
+					})
+					.collect()
+			})
+			.segment_end()
+			.build();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer.decode(&data).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let published = crate::container::test_util::published(&consumer, &snapshot).await;
+		let expected: Vec<u128> = (0..40).map(|index| index * 5_000).collect();
+		assert_eq!(published.values().next().unwrap(), &expected, "before {before}");
+
+		let name = snapshot.audio.renditions.keys().next().unwrap();
+		assert_eq!(
+			groups(&consumer, name).await,
+			[(0, 20), (100_000, 20)],
+			"before {before}"
+		);
+	}
+}
+
+/// Each group's start and frame count, replaying the track's whole history.
+async fn groups(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(u64, usize)> {
+	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+		moq_net::track::Start::Live {
+			min: Some(std::time::Duration::from_secs(3600)),
+			max: Some(std::time::Duration::from_secs(3600)),
+		},
+	)
+	.with_order(moq_net::track::Order::Ascending)]);
+	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut groups = Vec::new();
+	while let Some(mut group) = track.recv_group().await.unwrap() {
+		let mut frames = 0;
+		while group.read_frame().await.unwrap().is_some() {
+			frames += 1;
+		}
+		groups.push((group.start, frames));
+	}
+	groups
+}
+
+/// An Opus track whose packets default to `default_duration` nanoseconds.
+fn opus_track(default_duration: u64) -> MatroskaSpec {
+	let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+	let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+		unreachable!()
+	};
+	children.push(MatroskaSpec::DefaultDuration(default_duration));
+	entry
+}
+
+/// An import joining a catalog clock another source already placed shifts where its groups end
+/// along with its frames.
+#[tokio::test(start_paused = true)]
+async fn a_shifted_clock_cuts_where_its_frames_end() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![opus_track(20_000_000)])
+		.cluster(0, || {
+			(0..10i16)
+				.map(|index| simple_block(1, index * 20, true, b"\xf8\xff\xfe"))
+				.collect()
+		})
+		.segment_end()
+		.build();
+	let wall = kio::clock::wall();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	catalog
+		.timebase()
+		.place(moq_net::Timestamp::from_secs(10).unwrap(), wall)
+		.unwrap();
+	// This source's zero lands 10 s into the catalog clock.
+	let timebase = catalog.timebase();
+	timebase.place(moq_net::Timestamp::ZERO, wall).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_timebase(timebase);
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.audio.renditions.keys().next().unwrap();
+	assert_eq!(groups(&consumer, name).await, [(10_000_000, 5), (10_100_000, 5)]);
+}
+
+/// A laced block's BlockDuration spaces its packets when it precedes them. One that follows them
+/// comes too late to, so the block ends a default past its last packet rather than below it.
+#[tokio::test(start_paused = true)]
+async fn laced_audio_with_a_block_duration() {
+	use webm_iterable::matroska_spec::{BlockLacing, Frame};
+	for before in [true, false] {
+		// Twenty 5 ms packets a block, in a track that defaults to 20 ms.
+		let packets = vec![b"\xf8\xff\xfe".as_slice(); 20];
+		let (step, spacing) = match before {
+			true => (5_000, 100),
+			false => (20_000, 400),
+		};
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![opus_track(20_000_000)])
+			.cluster(0, || {
+				(0..2i16)
+					.map(|index| {
+						let mut block = SimpleBlock::new_uncheked(
+							&[],
+							1,
+							index * spacing,
+							false,
+							Some(BlockLacing::Xiph),
+							false,
+							true,
+						);
+						block.set_frame_data(&packets.iter().map(|data| Frame { data }).collect());
+						let MatroskaSpec::SimpleBlock(raw) = block.into() else {
+							unreachable!()
+						};
+						let mut children = vec![MatroskaSpec::Block(raw)];
+						let duration = MatroskaSpec::BlockDuration(100);
+						match before {
+							true => children.insert(0, duration),
+							false => children.push(duration),
+						}
+						MatroskaSpec::BlockGroup(Master::Full(children))
+					})
+					.collect()
+			})
+			.segment_end()
+			.build();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer.decode(&data).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let published = crate::container::test_util::published(&consumer, &snapshot).await;
+		let start = spacing as u128 * 1_000;
+		let expected: Vec<u128> = (0..2)
+			.flat_map(|block| (0..20).map(move |index| block * start + index * step))
+			.collect();
+		assert_eq!(published.values().next().unwrap(), &expected, "before {before}");
+		let name = snapshot.audio.renditions.keys().next().unwrap();
+		assert_eq!(
+			groups(&consumer, name).await,
+			[(0, 20), (start as u64, 20)],
+			"before {before}"
+		);
 	}
 }

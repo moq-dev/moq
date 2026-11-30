@@ -19,6 +19,7 @@
 	reason = "custom timings measure the real time the work took, not the ambient clock"
 )]
 
+use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -207,9 +208,9 @@ impl Link {
 		self.next += 1;
 		let timestamp = Timestamp::from_millis(key).unwrap();
 		for track in &self.tracks {
-			let mut group = track.append_group(Timestamp::from_millis(key).unwrap()).unwrap();
-			for _ in 0..FRAMES {
-				group.write_frame(timestamp, self.payload.clone()).unwrap();
+			let mut group = track.append_group(Frame::new(timestamp, self.payload.clone())).unwrap();
+			for _ in 1..FRAMES {
+				group.write_frame(Frame::new(timestamp, self.payload.clone())).unwrap();
 			}
 			group.finish().unwrap();
 		}

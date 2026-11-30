@@ -7,6 +7,7 @@
 	"private": true,
 	"exports": {
 		".": "./src/index.ts",
+		"./dom": "./src/dom.ts",
 		"./stats.css": "./src/stats.css"
 	},
 	"sideEffects": false,
@@ -18,7 +19,7 @@
 		"@moq/signals": "workspace:^"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
+		"@types/bun": "^1.4.5",
 		"@typescript/lib-dom": "npm:@types/web@^0.0.358",
 		"typescript": "7.0.2",
 		"vite": "^8.3.8"

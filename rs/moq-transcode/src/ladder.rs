@@ -29,20 +29,20 @@ impl Rung {
 pub enum Error {
 	/// A rung that encodes nothing: a size that rounds to zero pixels, or no
 	/// bitrate to spend.
-	#[error("rung {short_side}p at {bitrate} bps encodes nothing")]
+	#[error("rung {short_side}p at {} bps encodes nothing", .bitrate.as_bps())]
 	Empty {
 		/// The configured size, before rounding to even.
 		short_side: u32,
-		/// The configured maximum, in bits per second.
-		bitrate: u64,
+		/// The configured maximum.
+		bitrate: moq_net::bandwidth::Rate,
 	},
 
 	/// Two rungs claim the same maximum bitrate, so neither one is the lower of
 	/// the pair.
-	#[error("rungs {first}p and {second}p share a maximum of {bitrate} bps")]
+	#[error("rungs {first}p and {second}p share a maximum of {} bps", .bitrate.as_bps())]
 	DuplicateBitrate {
-		/// The shared maximum, in bits per second.
-		bitrate: u64,
+		/// The shared maximum.
+		bitrate: moq_net::bandwidth::Rate,
 		/// The shorter rung's size, in pixels.
 		first: u32,
 		/// The taller rung's size, in pixels.
@@ -52,16 +52,20 @@ pub enum Error {
 	/// Resolution runs backwards against bitrate: a rung costs more than the one
 	/// below it without being taller, so bitrate and picture disagree on which
 	/// rendition is lower.
-	#[error("rung {short_side}p at {bitrate} bps does not rise above {below_short_side}p at {below_bitrate} bps")]
+	#[error(
+		"rung {short_side}p at {} bps does not rise above {below_short_side}p at {} bps",
+		.bitrate.as_bps(),
+		.below_bitrate.as_bps()
+	)]
 	Unordered {
 		/// The more expensive rung's size, in pixels.
 		short_side: u32,
-		/// The more expensive rung's maximum, in bits per second.
-		bitrate: u64,
+		/// The more expensive rung's maximum.
+		bitrate: moq_net::bandwidth::Rate,
 		/// The cheaper rung's size, in pixels.
 		below_short_side: u32,
-		/// The cheaper rung's maximum, in bits per second.
-		below_bitrate: u64,
+		/// The cheaper rung's maximum.
+		below_bitrate: moq_net::bandwidth::Rate,
 	},
 }
 
@@ -91,7 +95,7 @@ impl Ladder {
 			if rung.short_side < 2 || rung.bitrate.as_bps() == 0 {
 				return Err(Error::Empty {
 					short_side: rung.short_side,
-					bitrate: rung.bitrate.as_bps(),
+					bitrate: rung.bitrate,
 				});
 			}
 			// Normalize before checking uniqueness: odd sizes can share a track name.
@@ -104,7 +108,7 @@ impl Ladder {
 			let (below, rung) = (pair[0], pair[1]);
 			if below.bitrate == rung.bitrate {
 				return Err(Error::DuplicateBitrate {
-					bitrate: rung.bitrate.as_bps(),
+					bitrate: rung.bitrate,
 					first: below.short_side,
 					second: rung.short_side,
 				});
@@ -112,9 +116,9 @@ impl Ladder {
 			if rung.short_side <= below.short_side {
 				return Err(Error::Unordered {
 					short_side: rung.short_side,
-					bitrate: rung.bitrate.as_bps(),
+					bitrate: rung.bitrate,
 					below_short_side: below.short_side,
-					below_bitrate: below.bitrate.as_bps(),
+					below_bitrate: below.bitrate,
 				});
 			}
 		}
@@ -178,7 +182,7 @@ mod tests {
 		assert_eq!(
 			err,
 			Error::DuplicateBitrate {
-				bitrate: 2_500_000,
+				bitrate: moq_net::bandwidth::Rate::from_bps(2_500_000),
 				first: 480,
 				second: 720,
 			}
@@ -199,9 +203,9 @@ mod tests {
 			err,
 			Error::Unordered {
 				short_side: 720,
-				bitrate: 2_500_000,
+				bitrate: moq_net::bandwidth::Rate::from_bps(2_500_000),
 				below_short_side: 720,
-				below_bitrate: 1_200_000,
+				below_bitrate: moq_net::bandwidth::Rate::from_bps(1_200_000),
 			}
 		);
 	}
@@ -219,9 +223,9 @@ mod tests {
 			err,
 			Error::Unordered {
 				short_side: 360,
-				bitrate: 3_000_000,
+				bitrate: moq_net::bandwidth::Rate::from_bps(3_000_000),
 				below_short_side: 1080,
-				below_bitrate: 1_000_000,
+				below_bitrate: moq_net::bandwidth::Rate::from_bps(1_000_000),
 			}
 		);
 	}
@@ -232,14 +236,14 @@ mod tests {
 			Ladder::new([Rung::new(1, moq_net::bandwidth::Rate::from_bps(350_000))]).unwrap_err(),
 			Error::Empty {
 				short_side: 1,
-				bitrate: 350_000
+				bitrate: moq_net::bandwidth::Rate::from_bps(350_000)
 			}
 		);
 		assert_eq!(
 			Ladder::new([Rung::new(240, moq_net::bandwidth::Rate::from_bps(0))]).unwrap_err(),
 			Error::Empty {
 				short_side: 240,
-				bitrate: 0
+				bitrate: moq_net::bandwidth::Rate::from_bps(0)
 			}
 		);
 	}

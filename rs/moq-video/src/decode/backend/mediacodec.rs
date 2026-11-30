@@ -35,6 +35,7 @@ use ndk::media::media_codec::{self, DequeuedInputBufferResult, DequeuedOutputBuf
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
+use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
 use crate::frame::{
 	Surface,
@@ -121,6 +122,10 @@ pub(crate) struct MediaCodec {
 	/// Whether the last acquire found every slot held, so the stall is reported
 	/// once on the way in rather than on every poll.
 	stalled: bool,
+	/// Access units the codec has taken, for the timestamp to give their
+	/// pictures: it carries whole microseconds, which would change a
+	/// [`Timestamp`] at its own scale.
+	submitted: Submitted,
 	/// Pictures acquired from the reader, waiting for `receive`.
 	ready: VecDeque<Frame>,
 }
@@ -241,6 +246,7 @@ impl MediaCodec {
 			pending_images: 0,
 			input: Input::Idle,
 			stalled: false,
+			submitted: Submitted::default(),
 			ready: VecDeque::new(),
 		}))
 	}
@@ -251,7 +257,7 @@ impl MediaCodec {
 	/// none free: a decoder that skips one produces a broken picture until the
 	/// next keyframe, which is a far worse trade than the wait.
 	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp) -> Result<(), Error> {
-		let time = timestamp.as_micros()?.min(u64::MAX as u128) as u64;
+		let time = self.submitted.key(timestamp)?;
 
 		for _ in 0..SUBMIT_ROUNDS {
 			let queued = match self
@@ -288,6 +294,7 @@ impl MediaCodec {
 					self.codec
 						.queue_input_buffer(buffer, 0, access_unit.len(), time, 0)
 						.map_err(|e| codec_err("queue an input buffer", e))?;
+					self.submitted.remember(time, timestamp);
 					self.input = Input::Fed;
 					true
 				}
@@ -368,11 +375,13 @@ impl MediaCodec {
 					let nanos = image
 						.timestamp()
 						.map_err(|e| reader_err("read an image's timestamp", e))?;
-					let timestamp = Timestamp::from_nanos(nanos.max(0) as u64)?;
+					// The codec's microseconds, scaled to nanoseconds, name the access
+					// unit whose exact timestamp the picture gets back.
+					let timestamp = self.submitted.restore(nanos.max(0) as u64 / 1_000)?;
 					let (left, top, width, height) = image_size(&image)?;
 					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height);
 					self.ready
-						.push_back(Frame::new(Surface::HardwareBuffer(buffer), timestamp));
+						.push_back(Frame::new(timestamp, Surface::HardwareBuffer(buffer)));
 				}
 				// The picture is on its way but not queued yet, so it comes out on the
 				// next round rather than being lost.
@@ -500,6 +509,7 @@ impl Backend for MediaCodec {
 		// Whatever the codec still held is dropped by the flush, so no image is
 		// owed any more.
 		self.pending_images = 0;
+		self.submitted.clear();
 		if let Err(err) = self.codec.flush() {
 			self.input = Input::Failed;
 			return Err(codec_err("flush", err));
@@ -590,11 +600,11 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn decodes_what_the_encoder_produced() {
-		use crate::encode::{Config as EncodeConfig, Kind as EncodeKind};
+		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
 
 		let size = crate::Size::new(320, 240);
 		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = EncodeKind::Named(NAME.to_owned());
+		config.backend = EncodeBackend::Named(NAME.to_owned());
 		let mut encoder = crate::encode::Encoder::new(&config).expect("a MediaCodec encoder");
 
 		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
@@ -603,7 +613,7 @@ mod tests {
 		let mut frames = Vec::new();
 		for index in 0..30u64 {
 			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
-			let frame = Frame::new(Surface::I420(i420.clone()), timestamp);
+			let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 			encoder.cut().unwrap();
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
@@ -616,7 +626,7 @@ mod tests {
 
 		// A flush drains the previous stream and leaves the same decoder reusable.
 		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
-		let frame = Frame::new(Surface::I420(i420.clone()), timestamp);
+		let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 		encoder.cut().unwrap();
 		for encoded in encoder.encode_all(&frame).unwrap() {
 			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use moq_quic::{Limits, VarInt, connection::mux};
+use kio::clock::Instant;
+use kuic::{Limits, VarInt, connection::mux};
 
 use crate::Version;
 
@@ -65,11 +66,11 @@ pub struct Config {
 	/// feature (QMux01+), so this is ignored on QMux00. Default: 16382 bytes.
 	pub max_datagram_frame_size: Option<u64>,
 
-	/// How long [`Session::connect`](crate::Session::connect) /
-	/// [`accept`](crate::Session::accept) waits for the peer's transport parameters, or
-	/// `None` to wait indefinitely. Bounds the handshake so a peer that completes the
-	/// transport connection but never sends its parameters can't hang establishment
-	/// forever. Default: 10s.
+	/// How long the handshake may take, or `None` to wait indefinitely: the wait for the
+	/// peer's transport parameters, and before it the TLS handshake or WebSocket upgrade
+	/// that the `tls` and `ws` builders run, which share the one deadline. Bounds it so a
+	/// peer that stalls mid-handshake or never sends its parameters can't hang establishment
+	/// forever. Zero is refused. Default: 10s.
 	pub handshake_timeout: Option<Duration>,
 
 	/// How often to send a `QX_PING` request purely to measure round-trip time, or `None`
@@ -127,6 +128,41 @@ impl Config {
 		}
 	}
 
+	/// When the handshake must finish, if it is bounded: the transport's own handshake, such as
+	/// TLS or a WebSocket upgrade, and the wait for the peer's parameters share it
+	///
+	/// Refuses a zero timeout here, before the transport's own handshake starts, as
+	/// [`to_mux`](Self::to_mux) does for the wait on the peer's parameters.
+	pub(crate) fn handshake_deadline(&self) -> Result<Option<Instant>, crate::Error> {
+		match self.handshake_timeout {
+			Some(timeout) if timeout.is_zero() => Err(crate::Error::InvalidConfig("zero handshake_timeout")),
+			timeout => Ok(timeout.map(|timeout| kio::clock::now().saturating_add(timeout))),
+		}
+	}
+
+	/// This config with only what is left of `deadline` to wait for the peer's parameters,
+	/// failing as [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once none is left
+	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Self, crate::Error> {
+		if let Some(deadline) = deadline {
+			let left = deadline.saturating_duration_since(kio::clock::now());
+			if left.is_zero() {
+				return Err(crate::Error::HandshakeTimeout);
+			}
+			self.handshake_timeout = Some(left);
+		}
+		Ok(self)
+	}
+
+	/// Refuse this config if any of the `offered` wire-format ALPNs would, before the peer
+	/// picks one
+	pub(crate) fn check_offered(&self, offered: &[String]) -> Result<(), crate::Error> {
+		for alpn in offered {
+			let (version, _) = crate::alpn::parse(Some(alpn))?;
+			self.clone().with_negotiated(version, None).to_mux()?;
+		}
+		Ok(())
+	}
+
 	/// The connection's settings, refusing a value the wire cannot carry, the peer would
 	/// refuse, or that never lets a timer rest
 	pub(crate) fn to_mux(&self) -> Result<mux::Config, crate::Error> {
@@ -136,12 +172,15 @@ impl Config {
 		if self.max_datagram_frame_size == Some(0) {
 			return Err(crate::Error::InvalidConfig("zero max_datagram_frame_size; use None"));
 		}
-		// `None` is how to disable these; zero would fire on every poll
+		// `None` is how to disable these; zero would fire on every poll, or fail every handshake
 		if self.idle_timeout == Some(Duration::ZERO) {
 			return Err(crate::Error::InvalidConfig("zero idle_timeout"));
 		}
 		if self.rtt_interval == Some(Duration::ZERO) {
 			return Err(crate::Error::InvalidConfig("zero rtt_interval"));
+		}
+		if self.handshake_timeout == Some(Duration::ZERO) {
+			return Err(crate::Error::InvalidConfig("zero handshake_timeout"));
 		}
 
 		check_limits(&self.limits)?;
@@ -180,6 +219,17 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 		));
 	}
 	Ok(())
+}
+
+/// Run one step of a handshake bounded by `deadline`, failing as
+/// [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once it passes
+pub(crate) async fn within<F: IntoFuture>(deadline: Option<Instant>, step: F) -> Result<F::Output, crate::Error> {
+	match deadline {
+		Some(deadline) => kio::clock::timeout_at(deadline, step)
+			.await
+			.map_err(|_| crate::Error::HandshakeTimeout),
+		None => Ok(step.await),
+	}
 }
 
 #[cfg(test)]
@@ -223,6 +273,11 @@ mod tests {
 			..Config::default()
 		};
 		assert!(matches!(rtt.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		let handshake = Config {
+			handshake_timeout: Some(Duration::ZERO),
+			..Config::default()
+		};
+		assert!(matches!(handshake.to_mux(), Err(crate::Error::InvalidConfig(_))));
 	}
 
 	/// Incomplete messages hold leased credit, so a window that cannot fit the largest unit is

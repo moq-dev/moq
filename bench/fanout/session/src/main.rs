@@ -8,16 +8,37 @@
 use std::hint::black_box;
 
 use bytes::Bytes;
-use moq_net::{Client, Server, Timestamp, Version, cache, origin, transport::memory};
+use moq_net::{Client, Server, Timestamp, Version, cache, origin, track, transport::memory};
 
 /// An origin whose cache holds what the model scenario's does, so neither the relay's nor a
-/// viewer's grows with the groups a run delivers.
-fn origin() -> origin::Producer {
+/// viewer's grows with the groups a run delivers. A relay `proxy`s: on lite-07 an origin
+/// that doesn't sends its peers only its own claims, so the viewers would never be told of
+/// the publisher's broadcast and setup would hang.
+fn origin(proxy: bool) -> origin::Producer {
 	let mut config = origin::Config::default();
+	config.proxy = proxy;
 	config.pool = cache::Pool::new(cache::Config::default().with_capacity(64 * 1024));
 	let (producer, driver) = origin::Producer::new(config);
 	tokio::spawn(moq_net::time::run(driver));
 	producer
+}
+
+/// Start a group holding `payload`, through whichever write API this revision's moq-net has.
+fn append(track: &track::Producer, at: Timestamp, payload: Bytes) -> moq_net::group::Producer {
+	#[cfg(feature = "write-split")]
+	{
+		let mut group = track.append_group(at).unwrap();
+		group.write_frame(at, payload).unwrap();
+		group
+	}
+	#[cfg(feature = "write-pair")]
+	{
+		track.append_group(at, payload).unwrap()
+	}
+	#[cfg(not(any(feature = "write-split", feature = "write-pair")))]
+	{
+		track.append_group(moq_net::frame::Frame::new(at, payload)).unwrap()
+	}
 }
 
 /// Connect `client` to `server` over one in-memory pair, returning both sessions.
@@ -51,8 +72,8 @@ fn main() {
 		.build()
 		.unwrap();
 	runtime.block_on(async move {
-		let relay = origin();
-		let publisher = origin();
+		let relay = origin(true);
+		let publisher = origin(false);
 		let ingest = link(
 			version,
 			Client::new()
@@ -70,7 +91,7 @@ fn main() {
 
 		let mut audience = Vec::new();
 		for _ in 0..viewers {
-			let local = origin();
+			let local = origin(false);
 			let sessions = link(
 				version,
 				Client::new()
@@ -98,8 +119,7 @@ fn main() {
 		// Past the first groups' one-time work, so the zero-cycle run shares it.
 		for start in 0..(16 + cycles) as u64 {
 			let at = Timestamp::from_millis(start).unwrap();
-			let mut group = track.append_group(at).unwrap();
-			group.write_frame(at, payload.clone()).unwrap();
+			let group = append(&track, at, payload.clone());
 			group.finish().unwrap();
 			for (_, _, subscriber) in &mut audience {
 				let mut group = subscriber.recv_group().await.unwrap().expect("a group");

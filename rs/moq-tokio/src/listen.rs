@@ -164,12 +164,11 @@ pub struct Config {
 	/// Maximum time for one accepted connection to finish its handshake: the
 	/// QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, whatever the
 	/// server runs under (admission, say), until the session is accepted. Defaults to
-	/// 30 seconds; set to 0 to wait forever.
+	/// 30 seconds; `none` waits forever, and zero is refused.
 	///
 	/// A peer that connects and then never speaks would otherwise hold its
 	/// connection open indefinitely, since keep-alives count as activity. The
 	/// connection is closed with a timeout code once this passes.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "listen-timeout",
 		long = "listen-timeout",
@@ -177,7 +176,7 @@ pub struct Config {
 		setting = "listen.timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub timeout: Option<crate::cli::Duration>,
+	pub timeout: Option<crate::cli::Bound>,
 
 	/// The certificates to serve and the roots that authenticate mTLS clients
 	/// (`--listen-tls-*`).
@@ -188,7 +187,7 @@ pub struct Config {
 	/// IPv4 address advertised as the QUIC preferred_address.
 	///
 	/// Supporting clients (Chrome M131+) migrate to this address shortly after
-	/// the handshake completes; moq-quic's own client stays on the first. Typical use: handshake on an
+	/// the handshake completes; kuic's own client stays on the first. Typical use: handshake on an
 	/// anycast IP, steady-state on this host's unicast IP.
 	///
 	/// Honored by the QUIC backend. Accept-only, which is why it lives
@@ -474,6 +473,7 @@ impl Config {
 	}
 
 	pub(crate) fn validate(&self) -> crate::Result<()> {
+		self.resolved_timeout()?;
 		if self.tcp.tls == Some(true) && self.tcp.bind.is_none() {
 			return Err(crate::Error::NoBackend("--listen-tcp-tls requires --listen-tcp-bind"));
 		}
@@ -557,10 +557,15 @@ impl Config {
 	}
 
 	/// How long an accepted connection has to finish its handshake, or `None` to wait
-	/// forever: for zero, and for a timeout too long for the clock to reach.
-	pub fn resolved_timeout(&self) -> Option<std::time::Duration> {
-		let timeout = self.timeout.map(Into::into).unwrap_or(DEFAULT_TIMEOUT);
-		(!timeout.is_zero() && kio::clock::now().checked_add(timeout).is_some()).then_some(timeout)
+	/// forever: for `none`, and for a timeout too long for the clock to reach.
+	///
+	/// Refuses a zero timeout, which once meant `none`.
+	pub fn resolved_timeout(&self) -> crate::Result<Option<std::time::Duration>> {
+		let timeout: Option<std::time::Duration> = self.timeout.map_or(Some(DEFAULT_TIMEOUT), Into::into);
+		if timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(crate::Error::ZeroBound("listen.timeout"));
+		}
+		Ok(timeout.filter(|&timeout| kio::clock::now().checked_add(timeout).is_some()))
 	}
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
@@ -606,7 +611,7 @@ impl Config {
 			bind: bind.clone(),
 			versions: self.versions(),
 			implementation: implementation.clone(),
-			timeout: self.resolved_timeout(),
+			timeout: self.resolved_timeout()?,
 			tls: tls.clone(),
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
@@ -650,6 +655,27 @@ mod tests {
 	}
 
 	use super::*;
+
+	/// `none` turns the handshake deadline off; a zero one, which used to, is refused.
+	#[test]
+	fn a_zero_timeout_is_refused() {
+		let mut config = Config {
+			timeout: Some(std::time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(
+			config.validate(),
+			Err(crate::Error::ZeroBound("listen.timeout"))
+		));
+		// Embedders that map the config themselves, skipping validation, are refused too.
+		assert!(matches!(
+			config.server(),
+			Err(crate::Error::ZeroBound("listen.timeout"))
+		));
+		config.timeout = Some(crate::cli::Bound::NONE);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
+		assert!(config.validate().is_ok());
+	}
 
 	/// The SETUP extensions are no setting: a file naming them is refused.
 	#[test]
@@ -957,27 +983,34 @@ peers = "peers.toml"
 	}
 
 	/// The handshake deadline defaults on, from the parser and in code alike, and
-	/// `0s` turns it off.
+	/// `none` turns it off.
 	#[test]
 	fn timeout_defaults_and_disables() {
 		let secs = std::time::Duration::from_secs;
-		assert_eq!(Config::default().resolved_timeout(), Some(DEFAULT_TIMEOUT));
-		assert_eq!(config_from(["test"]).resolved_timeout(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(Config::default().resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(config_from(["test"]).resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
 		assert_eq!(
-			config_from(["test", "--listen-timeout", "3s"]).resolved_timeout(),
+			config_from(["test", "--listen-timeout", "3s"])
+				.resolved_timeout()
+				.unwrap(),
 			Some(secs(3))
 		);
-		assert_eq!(config_from(["test", "--listen-timeout", "0s"]).resolved_timeout(), None);
+		assert_eq!(
+			config_from(["test", "--listen-timeout", "none"])
+				.resolved_timeout()
+				.unwrap(),
+			None
+		);
 
 		let config: Config = toml::from_str(r#"timeout = "4s""#).expect("parse");
-		assert_eq!(config.resolved_timeout(), Some(secs(4)));
+		assert_eq!(config.resolved_timeout().unwrap(), Some(secs(4)));
 
 		// Past the clock's range is forever, not a panic on the first accept.
 		let config = Config {
 			timeout: Some((std::time::Duration::MAX).into()),
 			..Default::default()
 		};
-		assert_eq!(config.resolved_timeout(), None);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
 	}
 }
 
@@ -989,8 +1022,9 @@ mod duration_tests {
 		Config,
 		timeout,
 		"--listen-timeout",
-		|c: &Config| c.resolved_timeout(),
-		|d: std::time::Duration| (!d.is_zero()).then_some(d)
+		// A zero, which once meant no deadline, is refused.
+		|c: &Config| c.resolved_timeout().map_err(|_| ()),
+		|value: std::time::Duration| if value.is_zero() { Err(()) } else { Ok(Some(value)) }
 	);
 }
 

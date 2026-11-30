@@ -6,19 +6,15 @@ import 'version.dart';
 
 /// Scope for discovering announcements.
 final class AnnounceOptions {
-  /// Literal path root beneath the origin.
+  /// The prefix to list with every path beneath it; empty lists every path.
   final String prefix;
-
-  /// Pattern relative to [prefix], or null for every path beneath it.
-  final String? filter;
 
   /// Also list paths with a segment starting with `.` below [prefix].
   final bool hidden;
 
-  const AnnounceOptions({this.prefix = '', this.filter, this.hidden = false});
+  const AnnounceOptions({this.prefix = '', this.hidden = false});
 
-  AnnounceConfig get _ffi =>
-      AnnounceConfig(prefix: prefix, filter: filter, hidden: hidden);
+  AnnounceConfig get _ffi => AnnounceConfig(prefix: prefix, hidden: hidden);
 }
 
 /// Everything [Moq.connect] can be told beyond the URL, named and nested like
@@ -41,8 +37,12 @@ final class ConnectOptions {
   /// rides AUTH. Replace them before they expire through [Moq.tokens].
   final List<String>? tokens;
 
-  /// How long one connect may take, dial and handshake together; zero waits forever.
+  /// How long one connect may take, dial and handshake together. Null uses 30s,
+  /// and zero is refused.
   final Duration? timeout;
+
+  /// Wait forever for a connect instead. Refused with [timeout] set.
+  final bool timeoutUnlimited;
 
   /// Happy Eyeballs: how long before the next resolved address is also dialed.
   final Duration? race;
@@ -60,11 +60,9 @@ final class ConnectOptions {
   /// The WebSocket fallback raced against QUIC for `http(s)` URLs.
   final WebSocketConfig? websocket;
 
-  /// Set true for a one-shot dial. By default a session whose credential the peer accepted,
-  /// or that the peer drained with a GOAWAY (or, on moq-lite 03/04, which never answer it,
-  /// that stayed up 1s), redials with backoff whenever the transport
-  /// drops; before then, a failed dial or a closed session, such as a refused
-  /// credential, ends it with that error instead.
+  /// Set true for a one-shot dial. By default an established session redials
+  /// with backoff whenever the transport drops. The first dial never retries:
+  /// [Moq.connect] throws its error instead.
   final bool once;
 
   /// Retry pacing for the automatic reconnect.
@@ -81,6 +79,7 @@ final class ConnectOptions {
     this.versions,
     this.tokens,
     this.timeout,
+    this.timeoutUnlimited = false,
     this.race,
     this.resolutionDelay,
     this.tls,
@@ -97,6 +96,7 @@ final class ConnectOptions {
     versions: versions ?? const [],
     tokens: tokens ?? const [],
     timeout: timeout,
+    timeoutUnlimited: timeoutUnlimited,
     race: race,
     resolutionDelay: resolutionDelay,
     tls: tls ?? ClientTls(),
@@ -118,11 +118,17 @@ final class QuicConfig {
   /// tracks may want this raised.
   final int? maxStreams;
 
-  /// How long an idle QUIC connection survives before it is dropped.
+  /// How long an idle QUIC connection survives before it is dropped. Null uses
+  /// 10s, and zero is refused.
   final Duration? idleTimeout;
 
-  /// QUIC keep-alive ping interval; zero uses the default.
-  final Duration? keepAlive;
+  /// Never drop an idle connection locally; the peer's idle timeout still
+  /// applies. Refused with [idleTimeout] set.
+  final bool idleTimeoutUnlimited;
+
+  /// How often an idle QUIC connection sends a PING; null derives it from the
+  /// idle timeout both ends settle on, and zero is refused.
+  final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
   final bool? gso;
@@ -143,7 +149,8 @@ final class QuicConfig {
   const QuicConfig({
     this.maxStreams,
     this.idleTimeout,
-    this.keepAlive,
+    this.idleTimeoutUnlimited = false,
+    this.pingInterval,
     this.gso,
     this.mtuDiscovery,
     this.congestionControl,
@@ -154,7 +161,8 @@ final class QuicConfig {
   MoqQuicConfig get _ffi => MoqQuicConfig(
     maxStreams: maxStreams,
     idleTimeout: idleTimeout,
-    keepAlive: keepAlive,
+    idleTimeoutUnlimited: idleTimeoutUnlimited,
+    pingInterval: pingInterval,
     gso: gso,
     mtuDiscovery: mtuDiscovery,
     congestionControl: congestionControl,
@@ -184,16 +192,30 @@ final class WebSocketConfig {
 /// way [ConnectOptions.versions] takes them.
 List<String> versions() => moqVersions();
 
+/// Start native logging at `error`, `warn`, `info`, `debug`, or `trace` (empty
+/// for `info`); a set `RUST_LOG` overrides it. Throws on a second call.
+void logLevel(String level) => moqLogLevel(level: level);
+
 /// A MoQ session with publishing and subscription conveniences.
 final class Moq {
   final Client _client;
 
-  /// The connecting or connected raw MoQ session.
+  /// The established raw MoQ session, disposed by [close].
   final Session session;
+
+  Future<void>? _closing;
 
   Moq._(this.session, this._client);
 
   /// Connect to a relay at [url].
+  ///
+  /// Resolves once the first session is established: the peer accepted its
+  /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
+  /// never answer it, it stayed up 1s. Throws the first dial's error instead,
+  /// such as `ConnectMoqException` or a refused credential (see `isAuth`),
+  /// and never retries it: call again to retry. Once established, watch
+  /// `session.state()` for reconnects. A config the native side cannot use
+  /// throws too.
   ///
   /// With neither [ConnectOptions.publish] nor [ConnectOptions.consume]
   /// given, both sides of the session share one origin, so a broadcast
@@ -208,7 +230,11 @@ final class Moq {
       final session = await client.connect(url: url);
       return Moq._(session, client);
     } catch (_) {
-      client.cancel();
+      try {
+        client.cancel();
+      } finally {
+        client.dispose();
+      }
       rethrow;
     }
   }
@@ -227,22 +253,22 @@ final class Moq {
   ///
   /// Listen to `announced(...).updates()` for a [Stream] of [AnnounceEvent]
   /// that releases the cursor when the subscription ends. A new publisher
-  /// instance keeps its path present, so use [follow] to see it.
+  /// identity keeps its path present, so use [follow] to see it.
   AnnounceConsumer announced({
     AnnounceOptions options = const AnnounceOptions(),
   }) => session.consume().announced(config: options._ffi);
 
   /// Follow the broadcast at exactly [path]: each `available()` resolves the
-  /// next instance serving it, such as a restarted publisher, or null once the
-  /// path goes offline. Pass an [instance] a route reported to follow only that
+  /// next identity serving it, such as a restarted publisher, or null once the
+  /// path goes offline. Pass an [identity] a route reported to follow only that
   /// stream; another one taking over also resolves null.
-  Following follow(String path, {Instance? instance}) =>
-      session.consume().follow(path: path, instance: instance);
+  Following follow(String path, {Identity? identity}) =>
+      session.consume().follow(path: path, identity: identity);
 
-  /// Resolve one publisher instance of the broadcast at [path]. Pass an
-  /// [instance] a route reported to refuse any other stream.
-  Future<BroadcastConsumer> request(String path, {Instance? instance}) =>
-      session.consume().request(path: path, instance: instance);
+  /// Resolve one publisher identity of the broadcast at [path]. Pass an
+  /// [identity] a route reported to refuse any other stream.
+  Future<BroadcastConsumer> request(String path, {Identity? identity}) =>
+      session.consume().request(path: path, identity: identity);
 
   /// The session's bandwidth allocator.
   ///
@@ -270,7 +296,7 @@ final class Moq {
   /// The credentials every dial presents ([ConnectOptions.tokens]), to
   /// replace while running.
   ///
-  /// [Tokens.set_] replaces them, such as before the current ones expire: the
+  /// [TokensSet.set] replaces them, such as before the current ones expire: the
   /// next dial presents them, and a live session with in-band AUTH presents
   /// them at once, withdrawing each replaced token once its replacements are
   /// answered, even when one is refused. An empty token throws
@@ -285,16 +311,25 @@ final class Moq {
   /// verdict. An empty token throws `ConfigMoqException`.
   Credential credential(String token) => session.credential(token: token);
 
-  /// Drain within one second, then stop the client.
+  /// Drain within one second, then stop the client and release [session] and
+  /// the client's native handles. Calling it again returns the same future.
   ///
   /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
-  /// Lite versions and IETF wait only for transport ACKs.
-  Future<void> close() async {
+  /// Lite versions and IETF wait only for transport ACKs. Handles this returned
+  /// earlier, such as [tokens] or [announced], stay yours to release.
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     try {
       session.shutdown();
       await session.closed();
     } finally {
-      _client.cancel();
+      try {
+        _client.cancel();
+      } finally {
+        session.dispose();
+        _client.dispose();
+      }
     }
   }
 }
@@ -307,24 +342,6 @@ extension GrantConsumerUpdates on GrantConsumer {
   /// ends. Ends when the session shuts down, and errors with its close reason
   /// otherwise.
   Stream<Grant?> updates() => _Grants(this);
-}
-
-/// A route's instance under the name the other bindings use.
-extension RouteInstance on MoqRoute {
-  /// The stream this route serves now, or once cancelled, the last one it
-  /// reported or announced under (null if it did neither). A named instance
-  /// never changes. A job's route takes its claim's current one when it first
-  /// announces or when this first reads it, so a hidden job route returns it
-  /// before announcing, and [MoqRoute.announce] fails with `Unroutable` once
-  /// the claim has moved past it.
-  Instance? instance() => instanceId();
-}
-
-/// A claim's instance under the name the other bindings use.
-extension ClaimInstance on MoqClaim {
-  /// The stream this claim serves now. A named instance never changes. Unnamed,
-  /// the claim moves to a fresh one each time a job holding its current one ends.
-  Instance instance() => instanceId();
 }
 
 /// A [Stream] view over an announcement cursor.

@@ -219,10 +219,7 @@ async fn a_listed_track_serves_its_cached_group() {
 	assert_eq!(next(&mut tracks).await, "synced");
 
 	let late = broadcast.broadcast().create_track("late", None).unwrap();
-	let mut group = late.append_next().unwrap();
-	group
-		.write_frame(moq_net::Timestamp::unscaled(group.start), &b"first"[..])
-		.unwrap();
+	let group = late.append_next(&b"first"[..]).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut tracks).await, "+late");
 
@@ -340,7 +337,7 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 	);
 }
 
-/// A relay's listing follows its broadcast onto another route of the same instance when
+/// A relay's listing follows its broadcast onto another route of the same identity when
 /// the serving one dies: a track listed afterwards still reaches the downstream reader.
 ///
 /// `P` is pulled by `A` directly and through `B`; `D` lists through `A`. `A`'s session

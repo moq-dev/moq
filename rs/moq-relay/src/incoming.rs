@@ -2,20 +2,6 @@
 
 use crate::auth;
 
-/// A session whose SETUP awaits the relay's reply: what a [`Connection`](crate::Connection) serves.
-///
-/// Sealed: native requests, io_uring workers' requests, plus in-memory accepted sessions
-/// with `test-support`.
-pub trait Incoming: Sealed {}
-
-impl Incoming for moq_tokio::server::Request {}
-
-#[cfg(uring)]
-impl Incoming for crate::uring::Request {}
-
-#[cfg(feature = "test-support")]
-impl Incoming for Accepted {}
-
 /// A session accepted on any moq-net transport, its SETUP awaiting the relay's reply.
 ///
 /// The auth decider sees the path, query, token, and role the SETUP carried, so the
@@ -34,15 +20,10 @@ impl Accepted {
 	}
 }
 
-/// What a [`Connection`](crate::Connection) needs from its request.
-///
-/// Public in a private module, so [`Incoming`] can name it while nothing outside
-/// this crate can implement it.
-#[expect(
-	async_fn_in_trait,
-	reason = "a sealed trait, so no outside implementor needs a `Send` bound"
-)]
-pub trait Sealed: Sized {
+/// A session whose SETUP awaits the relay's reply: what a [`Connection`](crate::Connection)
+/// needs from its request. Native requests, io_uring workers' requests, plus in-memory
+/// accepted sessions with `test-support`.
+pub(crate) trait Incoming: Sized {
 	/// The running session's protocol driver.
 	type Driver: Send + 'static;
 
@@ -76,8 +57,8 @@ pub trait Sealed: Sized {
 	}
 
 	/// Apply QUIC limits before answering SETUP, which then opens the receive window the
-	/// handshake held back. A transport without moq-quic ignores them.
-	fn with_quic_limits(self, _limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	/// handshake held back. A transport without kuic ignores them.
+	fn with_quic_limits(self, _limits: kuic::Limits) -> anyhow::Result<Self> {
 		Ok(self)
 	}
 
@@ -98,7 +79,7 @@ pub trait Sealed: Sized {
 	fn drive(driver: Self::Driver) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static;
 }
 
-impl Sealed for moq_tokio::server::Request {
+impl Incoming for moq_tokio::server::Request {
 	/// Spawned by [`Request::ok`](moq_tokio::server::Request::ok) on its own task.
 	type Driver = ();
 
@@ -119,7 +100,7 @@ impl Sealed for moq_tokio::server::Request {
 	}
 
 	async fn reject(self, code: moq_net::SessionError) {
-		let _ = moq_tokio::server::Request::reject(self, code).await;
+		moq_tokio::server::Request::reject(self, code);
 	}
 
 	fn pacer(&self) -> Option<auth::Pacer> {
@@ -131,7 +112,7 @@ impl Sealed for moq_tokio::server::Request {
 		}))
 	}
 
-	fn with_quic_limits(self, limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		Ok(moq_tokio::server::Request::with_quic_limits(self, limits)?)
 	}
 
@@ -181,7 +162,7 @@ impl Sealed for moq_tokio::server::Request {
 }
 
 #[cfg(feature = "test-support")]
-impl Sealed for Accepted {
+impl Incoming for Accepted {
 	/// Polled on the connection's own task, so it needs no runtime to spawn on.
 	type Driver = moq_net::Driver;
 

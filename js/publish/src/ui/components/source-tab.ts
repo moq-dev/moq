@@ -1,5 +1,5 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element";
 import type { SourceType } from "../../element";
 import type * as Source from "../../source";

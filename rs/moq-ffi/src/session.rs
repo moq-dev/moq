@@ -29,9 +29,12 @@ pub struct MoqClientConfig {
 	/// session's through [`MoqSession::tokens`].
 	#[uniffi(default = [])]
 	pub tokens: Vec<String>,
-	/// How long one connect may take, dial and handshake together. 0 waits forever.
+	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
 	#[uniffi(default = None)]
 	pub timeout: Option<Duration>,
+	/// Wait forever for a connect instead. Refused with `timeout` set.
+	#[uniffi(default = false)]
+	pub timeout_unlimited: bool,
 	/// Happy Eyeballs: how long before the next resolved address is also dialed. 0 dials
 	/// every address at once.
 	#[uniffi(default = None)]
@@ -79,7 +82,7 @@ pub struct MoqClientTls {
 	/// Skip certificate verification. Local development only.
 	#[uniffi(default = false)]
 	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots.
+	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
 	#[uniffi(default = [])]
 	pub roots: Vec<String>,
 	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
@@ -92,10 +95,12 @@ pub struct MoqClientTls {
 	/// disabling verification.
 	#[uniffi(default = [])]
 	pub fingerprints: Vec<String>,
-	/// PEM certificate chain to present when the relay requires mTLS. Pair with `key`.
+	/// PEM certificate chain file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `key`.
 	#[uniffi(default = None)]
 	pub cert: Option<String>,
-	/// PEM private key to present when the relay requires mTLS. Pair with `cert`.
+	/// PEM private key file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `cert`.
 	#[uniffi(default = None)]
 	pub key: Option<String>,
 	/// Server name to verify the certificate against (SNI), instead of the URL's host.
@@ -115,12 +120,16 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped.
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
-	/// Keep-alive ping interval; zero or unset derives it from the idle timeout.
+	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
+	/// with `idle_timeout` set.
+	#[uniffi(default = false)]
+	pub idle_timeout_unlimited: bool,
+	/// PING interval; 0 is refused. Null derives it from the idle timeout the peers settle on.
 	#[uniffi(default = None)]
-	pub keep_alive: Option<Duration>,
+	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.
 	#[uniffi(default = None)]
 	pub gso: Option<bool>,
@@ -169,12 +178,15 @@ impl MoqCongestionControl {
 	}
 }
 
-impl From<MoqQuicConfig> for moq_tokio::quic::Config {
-	fn from(config: MoqQuicConfig) -> Self {
+impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
+	type Error = MoqError;
+
+	fn try_from(config: MoqQuicConfig) -> Result<Self, MoqError> {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
-		quic.idle_timeout = config.idle_timeout.map(Into::into);
-		quic.keep_alive = config.keep_alive.map(Into::into);
+		// moq-tokio refuses a zero idle timeout or PING interval itself.
+		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
+		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
 		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
@@ -183,7 +195,19 @@ impl From<MoqQuicConfig> for moq_tokio::quic::Config {
 			.keylog
 			.filter(|enabled| *enabled)
 			.map(|_| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
-		quic
+		Ok(quic)
+	}
+}
+
+/// A duration `unlimited` turns off, as moq-tokio's `Bound`; setting both is refused.
+fn bound(value: Option<Duration>, unlimited: bool, name: &str) -> Result<Option<moq_tokio::cli::Bound>, MoqError> {
+	match (value, unlimited) {
+		(Some(_), true) => Err(MoqError::Config {
+			reason: format!("{name} and {name}_unlimited are exclusive"),
+		}),
+		(Some(value), false) => Ok(Some(value.into())),
+		(None, true) => Ok(Some(moq_tokio::cli::Bound::NONE)),
+		(None, false) => Ok(None),
 	}
 }
 
@@ -240,16 +264,7 @@ impl MoqBackoff {
 		if let Some(multiplier) = self.multiplier {
 			backoff.multiplier = multiplier;
 		}
-		backoff.max = match (self.max, self.max_unlimited) {
-			(Some(_), true) => {
-				return Err(MoqError::Config {
-					reason: "backoff max and max_unlimited are exclusive".into(),
-				});
-			}
-			(Some(max), false) => Some(max.into()),
-			(None, true) => Some(moq_tokio::cli::Bound::NONE),
-			(None, false) => None,
-		};
+		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
 	}
@@ -288,14 +303,16 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 	let quic = moq_tokio::quic::Config::default().resolve();
 
 	MoqClientConfig {
-		timeout: Some(resolved.timeout.unwrap_or_default()),
+		timeout: resolved.timeout,
+		timeout_unlimited: resolved.timeout.is_none(),
 		race: Some(resolved.race),
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
-			idle_timeout: Some(quic.idle_timeout.unwrap_or_default()),
+			idle_timeout: quic.idle_timeout,
+			idle_timeout_unlimited: quic.idle_timeout.is_none(),
 			// Unset: derived from the idle timeout the peers negotiate.
-			keep_alive: quic.keep_alive,
+			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
 		websocket: MoqWebSocketConfig {
@@ -365,7 +382,7 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		connect.tokens = parse_tokens(config.tokens)?;
-		connect.timeout = config.timeout.map(Into::into);
+		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 
@@ -385,7 +402,7 @@ impl Client {
 
 		config.backoff.apply(&mut connect.backoff)?;
 
-		let quic = config.quic.into();
+		let quic = config.quic.try_into()?;
 
 		// Building the endpoint here, not at connect, is what surfaces an unreadable
 		// certificate or a half-configured mTLS identity from `new`.
@@ -403,23 +420,34 @@ impl Client {
 		})
 	}
 
-	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
+	/// Start a connection's first dial, with the origins its session will serve.
+	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
 		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
 
-		let connection = self
+		let connecting = self
 			.client
 			.clone()
 			.with_publisher(&publish.inner)
 			.with_subscriber(subscribe.inner.clone())
 			.connect(url);
-
-		Ok(Arc::new(MoqSession::connected(connection, publish, subscribe)))
+		Dialing {
+			connecting,
+			publish,
+			subscribe,
+		}
 	}
 }
 
-/// The terminal error of a connection that had already established a session.
+/// A first dial in flight, and the origins its session will serve.
+struct Dialing {
+	connecting: moq_tokio::Connecting,
+	publish: crate::origin::Origin,
+	subscribe: crate::origin::Origin,
+}
+
+/// The error of a client connection: its first dial's, or the terminal error once established.
 ///
 /// A session that ended carries
 /// a [`moq_net::Error`], and stringifying that into `Connect` would both lose the
@@ -563,14 +591,26 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn setting_tokens_refuses_an_empty_token() {
-		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
-		let session = client.connect("moqt://localhost:1/".into()).await.unwrap();
-		let tokens = session.tokens().expect("a client session has tokens");
+	#[test]
+	fn setting_tokens_refuses_an_empty_token() {
+		let tokens = MoqTokens {
+			inner: moq_net::auth::Tokens::new(Vec::new()),
+		};
 		tokens.set(vec!["a".into(), "b".into()]).unwrap();
 		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
-		session.cancel(0);
+	}
+
+	/// The first connect resolves to the dial's error rather than a session that later closes.
+	#[tokio::test]
+	async fn connect_returns_the_first_dial_error() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		// Port 1 needs root to bind, so nothing listens and TCP refuses at once.
+		let err = client
+			.connect("tcp://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing listens on port 1");
+		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
 	}
 
 	#[test]
@@ -612,26 +652,36 @@ impl MoqClient {
 		}))
 	}
 
-	/// Start a connection without waiting for its first dial to succeed.
+	/// Connect, resolving once the first session is established.
 	///
-	/// Once a session has been established, it automatically reconnects with backoff when
-	/// the transport drops (unless [`MoqClientConfig::once`] is set), and broadcasts
-	/// consumed through it ride out the gap. Until the peer has accepted a session's credential or drained
-	/// a session with a GOAWAY
-	/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s) it fails fast instead: if none of the peer's addresses yields a session, or the peer closes the
-	/// one it accepted, as a relay refusing a credential does, [`MoqSession::closed`] resolves
-	/// with that error, so an app started before its relay is reachable must start the session
-	/// again.
-	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for
-	/// reconnects; [`MoqSession::closed`] waits for the terminal result.
+	/// The first connect fails fast: it returns the error if none of the peer's addresses yields
+	/// a session, or the peer closes the one it accepted before establishing it (accepting its
+	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
+	/// started before its relay is reachable calls this again.
+	///
+	/// Once established, the session reconnects with backoff when the transport drops (unless
+	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
+	/// [`MoqSession::closed`] waits for the terminal result.
 	///
 	/// Both origin sides are always accessible via [`MoqSession::publish`] and
 	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`].
 	///
-	/// Cancel the returned session to stop its dial; cancelling the client stops future calls.
+	/// Cancelling this call, or the client, stops the dial.
 	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
-		self.task.run(|state| async move { state.connect(url).await }).await
+		let dialing = self.task.run(|state| async move { Ok(state.dial(url)) }).await?;
+		// Awaited outside the client's lock, so connects on one client dial side by side.
+		let connection = self
+			.task
+			.unlocked(async { dialing.connecting.await.map_err(map_closed_error) })
+			.await?;
+		Ok(Arc::new(MoqSession::connected(
+			connection,
+			dialing.publish,
+			dialing.subscribe,
+		)))
 	}
 
 	/// Cancel all current and future `connect()` calls.

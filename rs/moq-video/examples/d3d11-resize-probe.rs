@@ -840,7 +840,7 @@ mod probe {
 	fn stream() -> Result<Vec<Vec<u8>>> {
 		let mut config =
 			moq_video::encode::Config::new(SOURCE.width, SOURCE.height, moq_video::FrameRate::new(30, 1).unwrap());
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		let mut encoder = moq_video::encode::Encoder::new(&config).context("openh264 encoder")?;
 
 		let mut out = Vec::new();
@@ -849,8 +849,8 @@ mod probe {
 				encoder.cut().unwrap();
 			}
 			let frame = Frame::new(
-				Surface::I420(gradient(index)),
 				moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(gradient(index)),
 			);
 			encoder.encode(&frame).context("encode")?;
 			while let Some(encoded) = encoder.receive().context("encode")? {
@@ -887,7 +887,7 @@ mod probe {
 	/// mode that does not wedge still says whether it produced a picture.
 	fn report(device: &ID3D11Device, scaled: &ID3D11Texture2D, source: &I420) -> Result<()> {
 		let got = download_i420(device, scaled, TARGET)?;
-		let expected = Frame::new(Surface::I420(source.clone()), moq_net::Timestamp::ZERO)
+		let expected = Frame::new(moq_net::Timestamp::ZERO, Surface::I420(source.clone()))
 			.resize(TARGET, &moq_video::resize::Config::default())
 			.context("cpu resize")?
 			.surface
@@ -1052,7 +1052,7 @@ mod probe {
 		catalog.coded_height = Some(SOURCE.height);
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("mediafoundation".into());
+		config.backend = moq_video::decode::Backend::Named("mediafoundation".into());
 		let mut decoder = moq_video::decode::Decoder::new(&catalog, &config).context("Media Foundation decoder")?;
 
 		let mut frames = Vec::new();
@@ -1116,7 +1116,7 @@ mod probe {
 		catalog.coded_height = Some(SOURCE.height);
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("mediafoundation".into());
+		config.backend = moq_video::decode::Backend::Named("mediafoundation".into());
 		let mut decoder = moq_video::decode::Decoder::new(&catalog, &config).context("Media Foundation decoder")?;
 
 		let units = stream()?;
@@ -1156,7 +1156,7 @@ mod probe {
 						target.height,
 						moq_video::FrameRate::new(30, 1).unwrap(),
 					);
-					config.kind = moq_video::encode::Kind::Named("mediafoundation".into());
+					config.backend = moq_video::encode::Backend::Named("mediafoundation".into());
 					let mut encoder = moq_video::encode::Encoder::new(&config)
 						.with_context(|| format!("ladder rung {rung} hardware encoder"))?;
 					while !stop.load(Ordering::Relaxed) {

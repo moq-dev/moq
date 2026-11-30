@@ -19,13 +19,19 @@ use crate::time::Instant;
 pub(crate) const GRACE: Duration = Duration::from_secs(1);
 
 /// The grace for a subscription with `max_delay`: how long the subscriber was willing to
-/// wait for a late group anyway, or [`GRACE`] without one.
+/// wait for a late group anyway, or [`GRACE`] without one or with no limit, so a wire that
+/// never names a start still gives every gap up in finite time.
 pub(crate) fn grace(max_delay: Duration) -> Duration {
-	match max_delay.is_zero() {
-		true => GRACE,
-		false => max_delay,
+	match max_delay {
+		Duration::ZERO | Duration::MAX => GRACE,
+		max_delay => max_delay,
 	}
 }
+
+/// Maximum number of disjoint runs retained in a single [`Ledger`], bounding memory even when
+/// no grace expires gaps. Past it, an unproven ledger folds its oldest gap and a
+/// [proven](Ledger::proven) one forgets its lowest run (see [`Ledger::forgotten`]).
+pub(crate) const MAX_RUNS: usize = 4096;
 
 /// Heap a ledger keeps per run: the run, its age entry, and its two entries in [`Changes`].
 /// Doubled for half-full `BTreeMap` nodes, as the cache's own overheads are. A track bills
@@ -54,6 +60,15 @@ pub(crate) struct Ledger {
 	// Index both: one due gap must not make every arrival scan all the younger ones.
 	ages: BTreeSet<(Instant, u64)>,
 	grace: Duration,
+	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one
+	// would claim groups were accounted for that never were.
+	proven: bool,
+	// Below this, a proven ledger forgot runs to stay within MAX_RUNS, so a key there it does
+	// not cover may still have been accounted for.
+	forgotten: Option<u64>,
+	// The lowest key ever accounted for, which neither a forgotten run nor a forgotten key
+	// raises: where a feed that declared no start began.
+	lowest: Option<u64>,
 	changes: Changes,
 }
 
@@ -107,13 +122,18 @@ impl Ledger {
 			runs: BTreeMap::new(),
 			ages: BTreeSet::new(),
 			grace,
+			proven: false,
+			forgotten: None,
+			lowest: None,
 			changes: Changes::default(),
 		}
 	}
 
-	/// Change the grace, for a subscription whose max delay changed.
+	/// Change the grace, for a subscription whose max delay changed. A proven ledger keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
-		self.grace = grace;
+		if !self.proven {
+			self.grace = grace;
+		}
 	}
 
 	fn remove(&mut self, start: u64) -> Run {
@@ -123,11 +143,13 @@ impl Ledger {
 		run
 	}
 
-	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`].
+	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`], or past
+	/// [`MAX_RUNS`] on an unproven ledger; a proven one forgets its lowest run there instead.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
 		if groups.is_empty() {
 			return;
 		}
+		self.lowest = Some(self.lowest.map_or(groups.start, |lowest| lowest.min(groups.start)));
 		// Keep the lower run in place when extending it: the in-order path changes
 		// only its end, without reallocating either index or changing its gap's age.
 		let below = self
@@ -160,6 +182,7 @@ impl Ledger {
 			}
 		}
 		self.changes.insert(first..end);
+		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
 	}
 
 	/// Account a live arrival, refreshing a cached incarnation even if its key was
@@ -173,6 +196,37 @@ impl Ledger {
 		{
 			self.changes.insert(start..run.end);
 		}
+	}
+
+	/// Stop counting `key` as accounted for: a group that left before it was whole, which a
+	/// later feed sends again. The gap it leaves is as late as `now`, and so is any gap it
+	/// joins, since a gap keeps one age. Returns whether `key` was counted.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn forget(&mut self, key: u64, now: Instant) -> bool {
+		let Some((&start, run)) = self.runs.range(..=key).next_back() else {
+			return false;
+		};
+		if key >= run.end {
+			return false;
+		}
+		let (end, since) = (run.end, run.since);
+		self.remove(start);
+		if start < key {
+			self.ages.insert((since, start));
+			self.runs.insert(start, Run { end: key, since });
+			self.changes.insert(start..key);
+		}
+		match key.checked_add(1).filter(|&next| next < end) {
+			Some(next) => {
+				self.ages.insert((now, next));
+				self.runs.insert(next, Run { end, since: now });
+				self.changes.insert(next..end);
+			}
+			// The gap above it now reaches down to `key`, so it ages from now too.
+			None => self.demand(key..end, now),
+		}
+		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
+		true
 	}
 
 	/// Fold every gap older than the grace into the runs around it.
@@ -193,9 +247,29 @@ impl Ledger {
 		}
 	}
 
+	/// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, giving
+	/// up on it early, or on a proven ledger, which never gives up on a gap, forget the lowest
+	/// run, claiming less than it was told rather than more.
+	fn give_up_oldest(&mut self) -> bool {
+		if !self.proven {
+			return self.fold_oldest().is_some();
+		}
+		if self.runs.len() < 2 {
+			return false;
+		}
+		let (&start, _) = self.runs.first_key_value().expect("two runs");
+		let run = self.remove(start);
+		self.forgotten = Some(self.forgotten.map_or(run.end, |below| below.max(run.end)));
+		true
+	}
+
 	/// Fold the oldest gap into the runs around it however young, giving up on it early,
-	/// and return the keys it held; `None` when no gap is left to fold.
+	/// and return the keys it held; `None` when no gap is left to fold, or the ledger is
+	/// proven.
 	pub fn fold_oldest(&mut self) -> Option<Range<u64>> {
+		if self.proven {
+			return None;
+		}
 		let first = self.first()?;
 		let &(_, start) = self.ages.iter().find(|(_, start)| *start != first)?;
 		let run = self.remove(start);
@@ -219,6 +293,11 @@ impl Ledger {
 	/// The lowest key accounted for.
 	pub fn first(&self) -> Option<u64> {
 		self.runs.first_key_value().map(|(start, _)| *start)
+	}
+
+	/// The lowest key ever accounted for, even one since forgotten.
+	pub fn lowest(&self) -> Option<u64> {
+		self.lowest
 	}
 
 	/// The exclusive end of the accounted run holding `key`, `None` while it is not.
@@ -260,9 +339,30 @@ impl Ledger {
 	}
 }
 
-// Gap timing shared by a subscription tail and its track's live arrivals.
+// What only a subscription tail and its track's live arrivals use: gap timing, and a proven tail.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Ledger {
+	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
+	/// grace or pool pressure, so it never claims a group it did not account for.
+	pub fn proven() -> Self {
+		let mut ledger = Self::new(Duration::MAX);
+		ledger.prove();
+		ledger
+	}
+
+	/// Make this a [proven](Self::proven) ledger from now on, keeping what it accounted for.
+	pub fn prove(&mut self) {
+		self.proven = true;
+		self.grace = Duration::MAX;
+	}
+
+	/// The exclusive end of the runs a proven ledger forgot, `None` while it forgot none: a key
+	/// below it that the ledger does not cover may have been accounted for, so nothing proves it
+	/// is still owed.
+	pub fn forgotten(&self) -> Option<u64> {
+		self.forgotten
+	}
+
 	/// How long a gap is waited for once a later group opened it.
 	pub fn grace(&self) -> Duration {
 		self.grace
@@ -288,9 +388,16 @@ impl Ledger {
 	/// When the ledger gives up on a missing `group`: once the grace has passed since a later
 	/// group opened the gap below it. `None` while it is accounted for, or while no later
 	/// group has arrived, since nothing says it is late yet.
+	///
+	/// Below what a proven ledger [forgot](Self::forgotten), a group it does not cover is
+	/// given up already: it may have been accounted for, so it is asked again rather than
+	/// waited for.
 	pub fn folds_at(&self, group: u64, grace: Duration) -> Option<Instant> {
 		if self.run_end(group).is_some() {
 			return None;
+		}
+		if self.forgotten.is_some_and(|below| group < below) {
+			return Some(Instant::ZERO);
 		}
 		self.runs.range(group..).next()?.1.since.checked_add(grace)
 	}
@@ -472,6 +579,38 @@ mod tests {
 		assert_eq!(ledger.folds_at(3, GRACE), None);
 	}
 
+	/// A forgotten key reopens as a gap as late as when it was forgotten, splitting its run, and
+	/// one that joins an older gap brings that gap's age up to it, so neither folds early; a key
+	/// never accounted for changes nothing, and where the feed began stays put.
+	#[test]
+	fn a_forgotten_key_is_a_fresh_gap() {
+		let now = Instant::ZERO;
+		let later = now.saturating_add(GRACE);
+		let mut ledger = Ledger::default();
+		arrive(&mut ledger, 0..5, now);
+		arrive(&mut ledger, 7..8, now);
+		assert!(ledger.forget(2, later));
+		assert_eq!(groups(&ledger), vec![0..2, 3..5, 7..8]);
+		assert_eq!(ledger.folds_at(2, GRACE), Some(later.saturating_add(GRACE)));
+		assert_eq!(ledger.folds_at(5, GRACE), Some(now.saturating_add(GRACE)), "untouched");
+		// The last key of a run joins the gap above it, which now ages from the forget.
+		assert!(ledger.forget(4, later));
+		assert_eq!(groups(&ledger), vec![0..2, 3..4, 7..8]);
+		assert_eq!(ledger.folds_at(4, GRACE), Some(later.saturating_add(GRACE)));
+		// A whole run joins the gaps on both sides.
+		assert!(ledger.forget(3, later));
+		assert_eq!(groups(&ledger), vec![0..2, 7..8]);
+		assert_eq!(ledger.folds_at(3, GRACE), Some(later.saturating_add(GRACE)));
+		ledger.expire(now.saturating_add(GRACE));
+		assert_eq!(groups(&ledger), vec![0..2, 7..8], "nothing folds before its new age");
+		assert!(ledger.forget(0, later));
+		assert_eq!(ledger.first(), Some(1));
+		assert_eq!(ledger.lowest(), Some(0));
+		assert!(!ledger.forget(9, later));
+		assert!(!ledger.forget(2, later));
+		assert_eq!(groups(&ledger), vec![1..2, 7..8]);
+	}
+
 	/// Splitting a gap leaves both halves with its age.
 	#[test]
 	fn a_split_gap_keeps_its_age() {
@@ -571,5 +710,59 @@ mod tests {
 				assert_eq!(runs[0], 0..arrival.saturating_sub(retained) * 2 + 1);
 			}
 		}
+	}
+
+	#[test]
+	fn ledger_caps_run_count_at_max_runs_even_with_unbounded_grace() {
+		let start = Instant::now();
+		let mut ledger = Ledger::new(Duration::MAX);
+		let total = (MAX_RUNS + 128) as u64;
+		for i in 0..total {
+			ledger.account(i * 2..i * 2 + 1, start.saturating_add(Duration::from_millis(i)));
+			assert!(ledger.len() <= MAX_RUNS, "ledger grew past MAX_RUNS at i={i}");
+		}
+		assert_eq!(ledger.len(), MAX_RUNS);
+		// The newest gaps remain tracked individually while the oldest folded.
+		let newest = (total - 1) * 2;
+		assert!(ledger.covers(newest..newest + 1));
+		assert!(!ledger.covers(newest - 1..newest));
+	}
+
+	/// A proven ledger never folds a gap to stay within MAX_RUNS: it forgets its lowest run,
+	/// claiming less than it was told, and says how far it forgot.
+	#[test]
+	fn a_proven_ledger_forgets_its_lowest_run_past_max_runs_without_folding() {
+		let now = Instant::ZERO;
+		let mut ledger = Ledger::proven();
+		let cap = MAX_RUNS as u64;
+		for i in 0..cap {
+			ledger.account(i * 2..i * 2 + 1, now);
+		}
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert_eq!(ledger.forgotten(), None);
+
+		// One more run forgets the lowest, folding no gap.
+		ledger.account(cap * 2..cap * 2 + 1, now);
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert_eq!(ledger.forgotten(), Some(1));
+		assert!(!ledger.covers(0..1), "forgotten, not claimed");
+		for i in 1..cap {
+			assert!(!ledger.covers(i * 2 + 1..i * 2 + 2), "gap {} folded", i * 2 + 1);
+			assert!(ledger.covers(i * 2..i * 2 + 1));
+		}
+
+		// Neither grace nor pool pressure folds a gap: shedding forgets the lowest run too.
+		ledger.set_grace(Duration::ZERO);
+		ledger.expire(now.saturating_add(Duration::from_secs(3600)));
+		assert_eq!(ledger.fold_oldest(), None);
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert!(ledger.give_up_oldest());
+		assert_eq!(ledger.forgotten(), Some(3));
+		assert!(!ledger.covers(3..4) && !ledger.covers(2..3));
+		assert!(ledger.covers(4..5));
+		// Below what it forgot, a key it does not cover is asked again, never waited for.
+		assert_eq!(ledger.folds_at(1, Duration::MAX), Some(Instant::ZERO));
+		assert_eq!(ledger.folds_at(5, Duration::MAX), None);
+		assert_eq!(ledger.lowest(), Some(0), "forgetting never raises where the feed began");
 	}
 }

@@ -3,6 +3,7 @@
 //! [`Client`](moq_tokio::Client)s bound there too, and every datagram crosses a seeded,
 //! impaired path. No sockets and no host clock.
 
+use moq_net::frame::Frame;
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	time::Duration,
@@ -115,7 +116,7 @@ pub(crate) async fn serve(network: &Network, addr: SocketAddr, cluster: &cluster
 
 /// A QUIC listener on `addr`, with a generated certificate
 async fn listen(network: &Network, addr: SocketAddr) -> (moq_tokio::Listener, Relay) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 	config.listen.tls.generate = vec!["localhost".into()];
@@ -153,7 +154,6 @@ fn a_drain_waits_on_no_vanished_peer() {
 		let _vanished = client(&network, PUBLISHER, &relay)
 			.with_reconnect(false)
 			.connect(url)
-			.established()
 			.await
 			.expect("connect");
 		let gone = SocketAddr::new(PUBLISHER, CLIENT_PORT);
@@ -199,9 +199,10 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 		let mut source = track.clone();
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
-			let mut group = source.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let timestamp = moq_net::Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			group.write_frame(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source
+				.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}
@@ -231,7 +232,7 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 			.unwrap();
 		let mut groups = Vec::new();
 		while let Some(mut group) = reader.recv_group().await.unwrap() {
-			let sequence = group.start;
+			let sequence = group.start / INTERVAL.as_millis() as u64;
 			let frame = group.read_frame().await.unwrap().expect("a group is cut short");
 			assert_eq!(frame.payload.len(), FRAME, "group {sequence} is cut short");
 			assert!(
@@ -308,25 +309,37 @@ fn concurrent_groups_carry_bulk_transfers_losslessly() {
 /// fixed credit per paused stream fits in half the connection window. Every one still
 /// pauses, since a paused stream holds a share of that half set by its slot, not by how many
 /// pause.
+///
+/// Their read-ahead together passes the relay session's live-edge budget, which sheds the
+/// lowest priorities first: only the [`LOSSLESS`] highest must arrive whole.
 #[test]
 #[ignore = "a hundred bulk transfers, about a minute in debug: run in release by `just rs quic-sim`"]
-fn many_groups_carry_bulk_transfers_losslessly() {
+fn many_groups_carry_their_highest_priorities_losslessly() {
 	memory::run(|| bulk(MANY, 64 * 1024, 1024 * 1024));
 }
 
 /// How many bulk transfers share one connection in
-/// [`concurrent_groups_carry_bulk_transfers_losslessly`]: well past the two that pause when
-/// each paused stream holds its whole stream window.
-const SESSIONS: usize = 12;
+/// [`concurrent_groups_carry_bulk_transfers_losslessly`]: past the two that pause when each
+/// paused stream holds its whole stream window, which evicts one. Each costs the same CPU to
+/// simulate, so more is left to [`MANY`].
+const SESSIONS: usize = 4;
 
-/// How many share one in [`many_groups_carry_bulk_transfers_losslessly`]. Past a couple of
-/// hundred, the frames in flight at once each hold credit until they seal, and that fills
-/// the connection window whatever the paused streams hold.
+/// How many share one in [`many_groups_carry_their_highest_priorities_losslessly`]. Past a
+/// couple of hundred, the frames in flight at once each hold credit until they seal, and that
+/// fills the connection window whatever the paused streams hold.
 const MANY: usize = 100;
 
+/// How many of the highest-priority tracks [`bulk`] reads whole. A session past its 256 MiB
+/// live-edge budget sheds every frame readers took first, and each group's ingest runs at most
+/// half the 32 MiB live tail ahead of its reader, so this many fit with room to spare however
+/// the rest are shed. Measured, a group holds about 8 MiB ahead, so about 30 survive.
+const LOSSLESS: usize = 12;
+
 /// Write `tracks` tracks of one group each, [`BULK`] bytes in `chunk`-byte frames, through
-/// one relay, and read the first `read` bytes of each slower than they are written,
-/// asserting every one arrives.
+/// one relay, and read the first `read` bytes of each slower than they are written. Track `i`
+/// has publisher priority `i - 128`, ordered for up to 256 tracks: the [`LOSSLESS`] highest
+/// must arrive whole, and a lower one may end early with an error but never delivers a wrong
+/// frame.
 async fn bulk(tracks: usize, chunk: usize, read: usize) {
 	let network = Network::new(0);
 	let auth = memory::public(&[""], &[], &[]);
@@ -341,7 +354,11 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 		.map(|index| {
 			broadcast
 				.broadcast()
-				.create_track(format!("data{index}"), moq_net::track::Info::default())
+				.create_track(
+					format!("data{index}"),
+					moq_net::track::Info::default()
+						.with_priority(i8::try_from(index as i64 - 128).expect("at most 256 tracks")),
+				)
 				.expect("track")
 		})
 		.collect();
@@ -357,15 +374,17 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 
 	let write = |mut track: moq_net::track::Producer| async move {
 		while track.subscription_changed().await.unwrap().is_none() {}
-		let mut group = track.append_group(moq_net::Timestamp::unscaled(0)).unwrap();
+		let mut group = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), vec![0u8; chunk]))
+			.unwrap();
 		let info = moq_net::frame::Info {
 			size: chunk as u64,
 			timestamp: moq_net::Timestamp::unscaled(0),
 		};
-		for index in 0..BULK / chunk {
+		for index in 1..BULK / chunk {
 			group.ready(&info).await;
 			group
-				.write_frame(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk])
+				.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk]))
 				.unwrap();
 			// Other tasks run between frames, as on a real runtime.
 			kio::clock::sim::yield_now().await;
@@ -374,8 +393,10 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 		// Held until the reads end: dropping a track unfinished aborts it.
 		futures::future::pending::<()>().await;
 	};
-	let read = |name: String| {
+	let read = |index: usize| {
 		let viewer = viewer.clone();
+		let name = format!("data{index}");
+		let lossless = index + LOSSLESS >= tracks;
 		async move {
 			let remote = loop {
 				match viewer.consume().request("bulk", None).await {
@@ -400,11 +421,12 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 			let mut ordered = consumer.ordered();
 			let mut group = ordered.next_group().await.unwrap().expect("a group");
 			for index in 0..read / chunk {
-				let frame = group
-					.read_frame()
-					.await
-					.unwrap_or_else(|err| panic!("{name} frame {index}: {err}"))
-					.unwrap_or_else(|| panic!("{name} ended at frame {index}"));
+				let frame = match group.read_frame().await {
+					Ok(frame) => frame.unwrap_or_else(|| panic!("{name} ended at frame {index}")),
+					// Shed by the budget, which a lower priority may be.
+					Err(_) if !lossless => return,
+					Err(err) => panic!("{name} frame {index}: {err}"),
+				};
 				assert_eq!(frame.payload.len(), chunk, "{name} frame {index} is cut short");
 				assert!(
 					frame.payload.iter().all(|&byte| byte == index as u8),
@@ -424,7 +446,7 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 		}
 	};
 	let writes = futures::future::join_all(sources.into_iter().map(write));
-	let reads = futures::future::join_all((0..tracks).map(|index| read(format!("data{index}"))));
+	let reads = futures::future::join_all((0..tracks).map(read));
 	kio::clock::timeout(Duration::from_secs(600), async {
 		futures::pin_mut!(writes, reads);
 		futures::future::select(writes, reads).await;

@@ -4,11 +4,14 @@ use std::{fmt, ops::Sub, time::Duration};
 ///
 /// The methods mirror [`std::time::Instant`]'s, except that moving one by a [`Duration`]
 /// has no operator: each caller picks `checked_` or `saturating_`, so a duration past the
-/// clock's range is handled rather than panicking. Instants are only comparable within one clock: the simulator
+/// clock's range is handled rather than panicking. The time between two instants
+/// ([`duration_since`](Self::duration_since) and `-`) saturates to zero when the later one
+/// comes first, as std's does; [`checked_duration_since`](Self::checked_duration_since)
+/// reports that case instead. Instants are only comparable within one clock: the simulator
 /// starts at [`Instant::ZERO`], and the runtime backends count from an origin they
 /// pick once, reading far past zero there so earlier moments stay representable.
-/// On native, [`Instant::into_std`] and [`Instant::from_std`] convert at a third-party
-/// API that takes std's instants.
+/// [`Instant::into_std`] and [`Instant::from_std`] convert at a third-party API that takes
+/// std's instants.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant(u64);
 

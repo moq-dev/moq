@@ -36,6 +36,8 @@ class GradleTest(unittest.TestCase):
             self.write(f"sh/kt/{name}", "exit 0\n")
         self.write("doc/lib/samples.sh", "exit 0\n")
         (self.root / "sh/kt/check-poms.py").write_text("")
+        (self.root / "rs/kopus").mkdir(parents=True)
+        (self.root / "rs/kopus/LICENSE").write_text("")
         (self.root / "kt/moq/src/jvmAndAndroidTest/kotlin/dev/moq/docs").mkdir(parents=True)
         source = self.root / "bindings/uniffi/moq/moq.kt"
         source.parent.mkdir(parents=True)

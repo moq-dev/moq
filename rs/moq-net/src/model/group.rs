@@ -8,7 +8,7 @@
 //! The reader can be cloned, in which case each reader receives a copy of each frame. (fanout)
 //!
 //! Frames are numbered from 0 in write order. A group can be short at its front or its
-//! back but never in the middle: [Producer::start_at] starts it later, so a handle can
+//! back but never in the middle: `Producer::start_at` starts it later, so a handle can
 //! carry the tail of a group whose leading frames came from somewhere else, and
 //! [Producer::finish] ends it wherever writing stopped. [Consumer::with_range] bounds a reader to a sub-range the same way [`track::Subscriber`]
 //! bounds group keys.
@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 
-use crate::{Error, IntoBytes, Result, StreamError, Timestamp};
+use crate::{Error, Result, StreamError, Timestamp};
 
 /// Maximum size of a group copy's live tail, and of one frame.
 ///
@@ -146,13 +146,26 @@ pub(super) struct Partial {
 	scratch: bool,
 }
 
+/// What [`Producer::write_stored`] writes as one whole frame.
+enum Stored {
+	/// A payload frame's bytes.
+	Payload(Bytes),
+	/// A metadata copy's frame header: its declared plain size, and the object fields it
+	/// arrived with.
+	Header {
+		size: u64,
+		fields: Option<Arc<super::object::Fields>>,
+	},
+}
+
 /// A completed frame as a group stores it, with what egress needs beside it.
 pub(super) struct Entry {
 	owner: Mutex<Option<frame::Shared>>,
 	frame: Cached,
 	// The IETF object fields it arrived with, for a relay to forward.
 	fields: Option<Arc<super::object::Fields>>,
-	// A compressed group's inflated size of the stored slice; zero on a plain group.
+	// A compressed group's inflated size of the stored slice, or a metadata copy's declared
+	// frame size beside its empty payload; zero on a plain group.
 	inflated: u64,
 	// Where the frame ends on its copy's [`Pace`] scale, set as it enters the log.
 	end: u64,
@@ -189,9 +202,9 @@ impl Entry {
 		}
 	}
 
-	/// The header and whole payload a reader gets: on a `compressed` group, the stored
-	/// slice with its inflated size.
-	fn read(&self, compressed: bool) -> (frame::Header, frame::Source) {
+	/// The header and whole payload a reader gets: on a `sized` group (compressed, or a
+	/// metadata copy), the stored slice with its declared plain size.
+	fn read(&self, sized: bool) -> (frame::Header, frame::Source) {
 		let info = frame::Info {
 			size: self.frame.payload.len() as u64,
 			timestamp: self.frame.timestamp,
@@ -199,7 +212,7 @@ impl Entry {
 		let header = frame::Header {
 			info,
 			fields: self.fields.clone(),
-			inflated: compressed.then_some(self.inflated),
+			inflated: sized.then_some(self.inflated),
 		};
 		(header, frame::Source::Complete(self.frame.payload.clone()))
 	}
@@ -228,6 +241,9 @@ pub(super) struct GroupState {
 	relay: Option<Box<Relay>>,
 	// Compressed-track state, boxed so a plain group pays one pointer.
 	flate: Option<Box<Flate>>,
+	// Whether this is a metadata copy: each frame its header alone, an empty payload with
+	// its declared size beside it (see [`Producer::write_header`]).
+	meta: bool,
 
 	// The single in-flight frame, if one is open.
 	pub(super) partial: Option<Partial>,
@@ -264,6 +280,10 @@ pub(super) struct GroupState {
 	// How the track judged the start against its neighbors' when frame 0 landed.
 	origin: Origin,
 
+	// Whether a timed frame 0 must sit at the group's key: a group handed out empty, whose
+	// writer stamps frame 0 itself (see [`Producer::keyed`]).
+	keyed: bool,
+
 	// How the group ended, if it did. The finished count outlives an abort that frees the
 	// cache. Mirrored into `Alive::fall` by the one abort path, `Handle::commit_abort`:
 	// anything else ending it would leave track scans reading a group as live.
@@ -283,6 +303,17 @@ pub(super) struct GroupState {
 
 	// How far readers got, which each frame entering the log is measured against.
 	pace: Arc<Pace>,
+
+	// The highest timestamp among the frames shed from the front, in its track's timescale, which
+	// a stream resumed past them still raises a lower frame to (see [`Consumer::highest_below`]).
+	// Kept as a bare value, as the frames' timestamps hold their track's scale.
+	shed_high: u64,
+
+	// Set under this lock once a reader first holds the group, after it counts as one, so a
+	// writer that reads it before the count sees the reader in one or the other: until then
+	// the group is owed to the cursors that admit it (see [`Handle::poll_unowed`]). Atomic only
+	// so a read guard sets it without waking every consumer.
+	held: AtomicBool,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -388,6 +419,7 @@ impl Fall {
 pub(super) struct Adopted {
 	now: Option<u64>,
 	latest: Option<Timestamp>,
+	first: bool,
 }
 
 /// The frames a copy of a group holds, from where it starts, which a successor copy of
@@ -400,6 +432,8 @@ pub(super) struct Head {
 	entries: Vec<Entry>,
 	// Whether `entries` are a compressed group's stored slices.
 	compressed: bool,
+	// Whether `entries` are a metadata copy's headers, which no payload copy adopts.
+	meta: bool,
 }
 
 /// A copy's [`Head`], shared by every reader that could resume its group elsewhere.
@@ -409,7 +443,7 @@ pub(super) struct Head {
 /// nothing, and the frames go with the last reader holding this. A loan (see
 /// [`Self::lent`]) holds a head with no copy behind it.
 pub(super) struct Handoff {
-	state: Option<kio::ConsumerWeak<GroupState>>,
+	state: Option<kio::ConsumerPassive<GroupState>>,
 	salvaged: Mutex<Option<Salvage>>,
 }
 
@@ -599,9 +633,19 @@ struct PlainState {
 	fin: Option<usize>,
 	// The first failure, sticky: every later frame builds on the one that failed.
 	err: Option<Error>,
+	// The first frame each inflate job in flight still needs, which no shed passes: the job
+	// reads its frames back only after the group's guard is released.
+	pins: Vec<usize>,
 	// Why the group released its frames, failing a late inflater rather than billing past
 	// the release.
 	released: Option<Error>,
+}
+
+impl PlainState {
+	/// The lowest frame an inflate job in flight still needs, or none.
+	fn pinned(&self) -> usize {
+		self.pins.iter().copied().min().unwrap_or(usize::MAX)
+	}
 }
 
 impl Plain {
@@ -724,6 +768,25 @@ impl Plain {
 		freed
 	}
 
+	/// Shed the oldest inflated frames a reader took, those ending at or below `read` on the
+	/// group copy's pace scale, as [`GroupState::shed_taken`] does for the slices. Stops short of
+	/// frame `held`, whose slice is still stored, and of every frame an inflate job in flight
+	/// has yet to take.
+	fn shed_taken(&self, read: u64, held: usize) {
+		let mut state = self.lock();
+		while state.base < held.min(state.pinned())
+			&& state
+				.frames
+				.front()
+				.is_some_and(|entry| entry.end != 0 && entry.end <= read)
+		{
+			self.pop(&mut state);
+		}
+		if state.frames.is_empty() {
+			state.frames = VecDeque::new();
+		}
+	}
+
 	/// Whether inflating failed on the group's content, rather than its release.
 	fn malformed(&self) -> bool {
 		let state = self.lock();
@@ -746,9 +809,12 @@ impl Plain {
 struct Inflate {
 	release: Arc<Release>,
 	plain: Arc<Plain>,
+	// The group copy's reader progress, told when inflating lets a reclaim shed more slices.
+	pace: Arc<Pace>,
 	// Local index of the first slice: the copy's inflated length when the read took them.
 	from: usize,
-	// The first frame the read needs, which shedding the inflated copy stops short of.
+	// The first frame the read needs, pinned in `plain` until this job drops, so no shed of
+	// the inflated copy passes it.
 	keep: usize,
 	// Each stored slice, with its declared inflated size.
 	slices: Vec<Entry>,
@@ -761,7 +827,13 @@ impl Inflate {
 	/// Locks per frame, so a release waits on at most one frame's inflation. Call with no
 	/// lock held, since settling the debt takes the track's.
 	fn run(&self, meter: &stats::Meter) {
-		self.inflate(meter);
+		let advanced = self.inflate(meter);
+		// Slices a raw reader took that a taken-frame shed kept for this copy may go now.
+		self.pace.retake();
+		// The inflated copy is shared by every copy of the group, the live edge's too.
+		if advanced {
+			self.pace.decoded();
+		}
 		// The inflated bytes are written like a producer's, so they pay the pool's debt the
 		// same way: a finished track has no writer left to settle it.
 		self.plain.bill.settle();
@@ -770,8 +842,10 @@ impl Inflate {
 	/// [`Self::run`] without settling the pool's debt, so the group's guard may be held.
 	///
 	/// The inflated copy keeps at most [`MAX_CACHE_BYTES`], shedding its oldest frames past
-	/// that, but never one from [`Self::keep`] on.
-	fn inflate(&self, meter: &stats::Meter) {
+	/// that, but never one an inflate job in flight needs, this one's [`Self::keep`] on.
+	/// Returns whether it inflated a frame.
+	fn inflate(&self, meter: &stats::Meter) -> bool {
+		let mut advanced = false;
 		for (index, slice) in (self.from..).zip(&self.slices) {
 			let released = self.release.error.lock().unwrap_or_else(PoisonError::into_inner);
 			if released.is_some() {
@@ -811,7 +885,8 @@ impl Inflate {
 					self.plain.bill.add(cost);
 					state.bytes += cost;
 					state.frames.push_back(entry);
-					while state.bytes > MAX_CACHE_BYTES && state.base < self.keep.min(index) {
+					advanced = true;
+					while state.bytes > MAX_CACHE_BYTES && state.base < state.pinned().min(index) {
 						self.plain.pop(&mut state);
 					}
 					let len = state.base + state.frames.len();
@@ -827,6 +902,7 @@ impl Inflate {
 				}
 			}
 		}
+		advanced
 	}
 
 	/// Inflated local frame `local`, or why it is not.
@@ -836,6 +912,27 @@ impl Inflate {
 			return Err(err.clone());
 		}
 		self.plain.get(local)
+	}
+}
+
+impl Drop for Inflate {
+	fn drop(&mut self) {
+		let held_back = {
+			let mut state = self.plain.lock();
+			if let Some(at) = state.pins.iter().position(|pin| *pin == self.keep) {
+				state.pins.swap_remove(at);
+			}
+			// A reclaim that visited the copy meanwhile left the frames this job pinned, and with
+			// the slices shed there is nothing else to list it for.
+			state.base < state.pinned()
+				&& state
+					.frames
+					.front()
+					.is_some_and(|entry| entry.end != 0 && entry.end <= self.pace.read())
+		};
+		if held_back {
+			self.pace.retake_inflated();
+		}
 	}
 }
 
@@ -862,8 +959,19 @@ pub(crate) struct Wire {
 	pub first_id: u64,
 	pub extensions: bool,
 	pub has_end: bool,
-	pub fetchable: bool,
+	/// The first frame of an ordinal copy that follows an Object ID it lacks with no gap mark.
+	/// The frames before it keep their place in the group; it and every frame after don't.
+	pub hole: Option<u64>,
 	pub last: Option<u64>,
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+impl Wire {
+	/// Whether every Object ID this copy lacks is accounted for, so a FETCH of any part of it
+	/// gets what upstream would answer.
+	pub fn fetchable(&self) -> bool {
+		self.hole.is_none()
+	}
 }
 
 /// Where a group sits in presentation time.
@@ -957,6 +1065,50 @@ impl GroupState {
 		self.log.get(index)
 	}
 
+	/// Each frame's moq-timestamp Object ID and timestamp value in order, from frame 0 through
+	/// any in flight, for the group starting at `start`; `None` once this copy no longer holds
+	/// frame 0. Stops before [`Self::unproven`].
+	///
+	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
+	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
+	/// `timestamp_ids` says whether a relayed copy's wire Object IDs are timestamp IDs.
+	#[cfg(feature = "async")]
+	fn timed_ids(&self, start: u64, timestamp_ids: bool) -> Option<impl Iterator<Item = (u64, u64)> + '_> {
+		let whole = match self.wire() {
+			None => true,
+			// Timestamp IDs skip ticks with no gap mark, so only a copy from the group's first
+			// object whose IDs match the derived ones vouches for holding every frame.
+			Some(wire) if timestamp_ids => wire.first_object && !wire.sparse,
+			// Ordinal IDs declare each skipped ID with a gap, so the frames before the first ID
+			// a copy lacks unaccounted, its head's included, are every frame up to there.
+			Some(_) => true,
+		};
+		if self.held() != 0 || !whole {
+			return None;
+		}
+		let proven = self.unproven(timestamp_ids).map_or(usize::MAX, |hole| hole as usize);
+		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
+		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
+		let mut prior: Option<(u64, u64)> = None;
+		Some(stamps.chain(partial).take(proven).map(move |timestamp| {
+			// A lower timestamp, which only a lite-05/06 copy holds, rides at the highest before
+			// it, as on lite-07 (see `lite::Clock::encode_delta`).
+			let dts = prior.map_or(timestamp.value(), |(_, high)| high.max(timestamp.value()));
+			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior.map(|(id, _)| id), dts);
+			prior = Some((id, dts));
+			(id, dts)
+		}))
+	}
+
+	/// The first frame whose moq-timestamp Object ID this ordinal copy can't derive: the
+	/// [hole](Wire::hole) after an Object ID it lacks unaccounted, which may have pushed the
+	/// IDs after it higher. `None` for a copy missing nothing, or one whose wire IDs are
+	/// timestamp IDs, which judges its head by its first ID instead.
+	#[cfg(feature = "async")]
+	fn unproven(&self, timestamp_ids: bool) -> Option<u64> {
+		self.wire().filter(|_| !timestamp_ids)?.hole
+	}
+
 	/// The committed frames held in `start..end`, in order.
 	fn entries(&self, start: usize, end: usize) -> impl Iterator<Item = &Entry> {
 		(start.max(self.held())..end.min(self.committed())).map_while(|index| self.entry(index))
@@ -1028,6 +1180,7 @@ impl GroupState {
 		while self.held() < end
 			&& let Some(entry) = self.front.pop_front()
 		{
+			self.shed_high = self.shed_high.max(entry.frame.timestamp.value());
 			freed += self.unhold(&entry);
 		}
 		// An adopted head's slots were billed by capacity, so the emptied deque frees them.
@@ -1039,6 +1192,7 @@ impl GroupState {
 		if base < end {
 			let (mut charged, mut payload, mut fields, mut shed) = (0, 0, 0, 0);
 			for entry in (base..end).map(|index| self.log.get(index as u64).expect("committed below the end")) {
+				self.shed_high = self.shed_high.max(entry.frame.timestamp.value());
 				shed = entry.end;
 				charged += self.entry_bytes(entry);
 				payload += entry.frame.payload.len() as u64;
@@ -1157,6 +1311,50 @@ impl GroupState {
 		}
 	}
 
+	/// Shed the front frames the fastest reader took, those ending at or below `read` on the
+	/// pace scale: a reader on the group loses nothing it has yet to take, though a slower one
+	/// falls off as after any shed. Frames adopted from a head are off that scale, so the shed
+	/// stops at them. So does a started plain copy's inflated prefix: inflating slices to shed
+	/// them would bill the session more than it frees.
+	///
+	/// The plain copy's own front goes with them: each inflated frame whose slice that reader
+	/// took, by the `end` it kept. A long group's tail shed leaves inflated frames past `read`
+	/// to the plain reader owed them, so the slice front does not bound this. A copy whose
+	/// content other copies share leaves them: those readers' progress is not on its scale.
+	fn shed_taken(&mut self, read: u64) {
+		if self.outcome.error().is_some() {
+			return;
+		}
+		let inflated = match &self.flate {
+			Some(flate) => match flate.plain.len.load(Ordering::Acquire) {
+				0 => usize::MAX,
+				len => len,
+			},
+			None => usize::MAX,
+		};
+		let mut end = self.held();
+		while end < inflated
+			&& let Some(entry) = self.entry(end)
+			&& entry.end != 0
+			&& entry.end <= read
+		{
+			end += 1;
+		}
+		self.shed_frames(end, false);
+		if let Some(flate) = &self.flate
+			&& self.content.is_none()
+		{
+			flate.plain.shed_taken(read, self.held());
+		}
+	}
+
+	/// Whether a frame still arriving bills the session: its payload or its header's fields.
+	fn arriving(&self) -> bool {
+		self.partial
+			.as_ref()
+			.is_some_and(|partial| !partial.scratch && (partial.charged > 0 || partial.fields.is_some()))
+	}
+
 	/// Whether this copy holds no committed frame.
 	fn is_empty(&self) -> bool {
 		self.front.is_empty() && self.log.base() == self.log.end()
@@ -1188,6 +1386,7 @@ impl GroupState {
 	}
 
 	/// Whether the first frame opened, or the group ended without one.
+	#[cfg(debug_assertions)]
 	fn started(&self) -> bool {
 		!matches!(self.timeline, Timeline::Empty) || self.outcome.frames().is_some() || self.outcome.error().is_some()
 	}
@@ -1254,12 +1453,16 @@ impl GroupState {
 		if from <= last && from < self.held() {
 			return Err(self.outcome.error().cloned().unwrap_or(Error::Evicted));
 		}
+		let release = flate
+			.release
+			.clone()
+			.ok_or_else(|| self.outcome.error().cloned().unwrap_or(Error::Dropped))?;
+		// Under the group's guard, so a shed that takes it sees the pin or finds no job.
+		flate.plain.lock().pins.push(first);
 		Ok(Inflate {
-			release: flate
-				.release
-				.clone()
-				.ok_or_else(|| self.outcome.error().cloned().unwrap_or(Error::Dropped))?,
+			release,
 			plain: flate.plain.clone(),
+			pace: self.pace.clone(),
 			from,
 			keep: first,
 			slices: self.entries(from, last + 1).cloned().collect(),
@@ -1293,7 +1496,7 @@ impl GroupState {
 					fields: entry.fields.clone(),
 				})));
 			}
-			let (header, source) = entry.read(self.flate.is_some());
+			let (header, source) = entry.read(self.sized());
 			self.pace.took(entry.end);
 			return Poll::Ready(Ok(Some(Source::Ready(header, source))));
 		}
@@ -1414,11 +1617,37 @@ impl GroupState {
 		self.poll_terminal(index)
 	}
 
-	/// Check frame 0's `timestamp` against the track's `neighbors`, returning how to record
-	/// it. Anything but a timed frame 0 checked under an open local track is unchecked.
-	fn check_start(&self, neighbors: Option<&track::Neighbors>, timestamp: Timestamp) -> Result<Origin> {
+	/// Check the next frame's `timestamp`, returning how to record the group's start.
+	///
+	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
+	/// moq-transport Object ID as their offset from the group's start: a frame below its
+	/// predecessor is [`Error::TimestampMismatch`]. A [legacy](track::Info::legacy) copy is exempt, since a
+	/// released lite-05/06 publisher may stamp decreasing presentation times: lite-07 and
+	/// moq-transport egress send such a frame at the highest time before it.
+	///
+	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
+	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.
+	///
+	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
+	/// checked under an open local track is unchecked, including a relayed copy's first object
+	/// when it starts mid-group.
+	fn check_frame(
+		&self,
+		neighbors: Option<&track::Neighbors>,
+		unchecked: bool,
+		key: u64,
+		timestamp: Timestamp,
+	) -> Result<Origin> {
+		if let Timeline::Timed { latest, .. } = self.timeline
+			&& !unchecked
+			&& timestamp.value() < latest.value()
+		{
+			return Err(Error::TimestampMismatch);
+		}
+		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
 		match (neighbors, timestamp.timed()) {
-			(Some(neighbors), Some(start)) if self.next_index == 0 => neighbors.admit(start),
+			(_, Some(start)) if first && self.keyed && start.value() != key => Err(Error::TimestampMismatch),
+			(Some(neighbors), Some(start)) if first => neighbors.admit(start),
 			_ => Ok(self.origin),
 		}
 	}
@@ -1464,8 +1693,40 @@ impl GroupState {
 		self.relay.as_ref()?.wire.as_ref()
 	}
 
+	/// See [`Handle::last_data_object`].
+	fn last_data_object(&self) -> Option<u64> {
+		match self.wire() {
+			Some(wire) => match self.relay.as_ref().filter(|relay| relay.end_object.is_some()) {
+				Some(relay) => relay.last_before_end,
+				None => wire.last,
+			},
+			None => (self.next_index as u64).checked_sub(1),
+		}
+	}
+
 	fn wire_mut(&mut self) -> Option<&mut Wire> {
 		self.relay.as_mut()?.wire.as_mut()
+	}
+
+	/// Record a relayed object's wire `id` at frame `index` of the group starting at `start`.
+	///
+	/// A copy stays ordinal-aligned while each ID is its ordinal, or, on a track whose Object
+	/// IDs are timestamps (`timestamp_ids`), the moq-timestamp ID its timestamp takes after the
+	/// previous object's (see [`crate::ietf::object::timestamp_object_id`]): either way the
+	/// same frame has the same ID on every copy from frame 0. Anything else, or a copy whose
+	/// first object is not the group's, is sparse.
+	fn relayed(&mut self, id: u64, index: u64, start: u64, timestamp: Timestamp, timestamp_ids: bool) {
+		let offset = self.offset;
+		let Some(wire) = self.wire_mut() else {
+			return;
+		};
+		let prior = wire.last.replace(id);
+		let timed = timestamp_ids && id == crate::ietf::object::timestamp_object_id(start, prior, timestamp.value()).0;
+		if offset == 0 {
+			wire.sparse |= (id != index && !timed) || (!wire.first_object && wire.first_id > 0);
+		} else if !timestamp_ids {
+			wire.sparse |= id != index;
+		}
 	}
 
 	fn canonicalize(&self, index: usize, entry: &mut Entry) -> Result<()> {
@@ -1481,7 +1742,7 @@ impl GroupState {
 			Spec {
 				key,
 				size: entry.frame.payload.len() as u64,
-				inflated: self.flate.as_ref().map(|_| entry.inflated),
+				inflated: self.sized().then_some(entry.inflated),
 			},
 			input,
 			&self.charge,
@@ -1495,6 +1756,12 @@ impl GroupState {
 	/// The cache account of the track this copy belongs to, kept after its frames are freed.
 	pub(super) fn account(&self) -> Option<&Arc<cache::Track>> {
 		self.charge.account()
+	}
+
+	/// Whether each entry carries a declared plain size beside its stored payload: a
+	/// compressed group's slices, or a metadata copy's headers.
+	fn sized(&self) -> bool {
+		self.flate.is_some() || self.meta
 	}
 
 	/// Whether Object IDs left the frame ordinals, so ordinal recovery cannot stitch.
@@ -1551,6 +1818,7 @@ impl GroupState {
 			first_object: start == self.offset && self.first_object(),
 			entries: self.entries(start, self.committed()).cloned().collect(),
 			compressed: self.flate.is_some(),
+			meta: self.meta,
 		})
 	}
 
@@ -1727,9 +1995,10 @@ struct Alive {
 	// Set once frame 0's rewind check ran, so later writes skip the track lock it takes. A
 	// stale false only takes that lock once more.
 	checked: AtomicBool,
-	// Monotone mirror of `GroupState::started` for the first frame or the finish, set after
-	// the group lock is released and before the track is told: a track scan reading a stale
-	// false judges the group frameless until that wake re-judges it.
+	// Monotone mirror of `GroupState::started` for the first frame or the finish, set under
+	// the group lock after `timeline`/`outcome` is updated and before the lock is released:
+	// no reader can observe `GroupState::started()` true (so `poll_started` skips registering)
+	// while seeing a stale false here.
 	started: AtomicBool,
 	// Set once a final drop of this group waits on this copy, a fetched head still filling:
 	// an abort before it finishes makes the drop the group's cut, so cut watchers hear it.
@@ -1743,8 +2012,10 @@ struct Alive {
 	log: kio::log::Reader<Entry>,
 	// The `GroupState::pace` cursors report their reads to.
 	pace: Arc<Pace>,
-	// When the group was created here, on the ambient clock; see [`Consumer::arrived`].
-	arrived: crate::time::Instant,
+	// When the group was created here, on the ambient clock; see [`Consumer::created`].
+	created: crate::time::Instant,
+	// Whether this is a metadata copy, mirroring `GroupState::meta` for reads without its lock.
+	meta: bool,
 }
 
 impl Drop for Producer {
@@ -1807,16 +2078,32 @@ impl Producer {
 	/// Charges the group into `cache`, so its cached bytes count against the budget the
 	/// track evicts toward under memory pressure.
 	pub(super) fn new(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
+		Self::create(info, track, cache, false)
+	}
+
+	/// [`Self::new`] for a metadata copy, which holds each frame's header alone, written with
+	/// [`Self::write_header`]. It stores no compressed stream whatever its track declares,
+	/// since it holds no payload to compress.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn new_meta(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
+		Self::create(info, track, cache, true)
+	}
+
+	fn create(info: Info, track: track::Info, cache: Arc<cache::Track>, meta: bool) -> Self {
 		let state = kio::Producer::<GroupState>::default();
 		let charge = cache.charge();
 		let access = charge.access();
 		let (log, pace) = {
 			let mut state = state.write().ok().expect("a new group is open");
-			if track.compressed() {
+			state.meta = meta;
+			if track.compressed() && !meta {
 				state.flate = Some(Box::new(Flate::new(
 					Arc::new(Plain::new(charge.extra())),
 					charge.extra(),
 				)));
+			}
+			if let Some(report) = cache.report(&charge) {
+				state.pace.report(report);
 			}
 			state.charge = charge;
 			(state.log.reader(), state.pace.clone())
@@ -1830,7 +2117,8 @@ impl Producer {
 			access,
 			log,
 			pace,
-			arrived: super::clock::now(),
+			created: super::clock::now(),
+			meta,
 		});
 		Self {
 			handle: Handle {
@@ -1842,6 +2130,15 @@ impl Producer {
 			},
 			stats: stats::Meter::default(),
 		}
+	}
+
+	/// Refuse a timed frame 0 that is not at the group's key, for a group handed out empty to a
+	/// writer that stamps frame 0 itself: every other path creates the group from frame 0.
+	pub(super) fn keyed(self) -> Self {
+		if let Ok(mut state) = modify(&self.handle.state) {
+			state.keyed = true;
+		}
+		self
 	}
 
 	/// Attach an ingress payload meter, counting this as one delivered group.
@@ -1857,11 +2154,11 @@ impl Producer {
 		self.handle.track.timescale
 	}
 
-	/// Whether the parent track compresses, so a received frame arrives as a stored slice
-	/// with its inflated size ([`frame::Header::inflated`]).
+	/// Whether the parent track compresses and this is no metadata copy, so a received frame
+	/// arrives as a stored slice with its inflated size ([`frame::Header::inflated`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
-		self.handle.track.compressed()
+		self.handle.compressed()
 	}
 
 	/// The track to check this group's start against, while frame 0 may still be unwritten.
@@ -1892,7 +2189,7 @@ impl Producer {
 	/// way. Where the group begins is part of its shape, so this must come before the
 	/// first frame; afterwards it returns [`Error::Closed`]. A second call may raise the
 	/// start but not lower it, since the frame log's first index never moves back.
-	pub fn start_at(&mut self, index: u64) -> Result<()> {
+	pub(crate) fn start_at(&mut self, index: u64) -> Result<()> {
 		let index = usize::try_from(index).map_err(|_| Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		if index == usize::MAX {
 			return Err(Error::BoundsExceeded(crate::coding::BoundsExceeded));
@@ -1925,17 +2222,48 @@ impl Producer {
 		Ok(())
 	}
 
-	/// A helper method to write a frame from a single byte buffer.
+	/// Write a whole `frame`, its payload one contiguous buffer.
 	///
 	/// If you want to write multiple chunks, use [Self::create_frame] to get a frame producer.
 	/// But an upfront size is required.
 	///
-	/// `timestamp` is converted into the parent track's timescale. On a scale-less track it
+	/// Its timestamp is converted into the parent track's timescale. On a scale-less track it
 	/// is [`Timestamp::unscaled`] at this group's start; a frame that doesn't match its track
-	/// is [`Error::TimestampMismatch`].
-	pub fn write_frame<B: IntoBytes>(&mut self, timestamp: Timestamp, data: B) -> Result<()> {
+	/// is [`Error::TimestampMismatch`]. So is one below the previous frame's timestamp: a
+	/// group's timestamps never decrease, so a stream with B-frames stamps decode time and
+	/// carries presentation time in its payload. The frame's [`frame::Frame::created`] is
+	/// replaced with when it enters this group, so a frame copied from another group is restamped.
+	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
+		// A metadata copy holds no payload, so nothing writes one into it.
+		if self.handle.alive.meta {
+			return Err(Error::Unsupported);
+		}
+		self.write_stored(frame.timestamp, Stored::Payload(frame.payload))
+	}
+
+	/// Write the `header` of a frame of `header.info.size` plain bytes into a metadata copy
+	/// (see [`Self::new_meta`]), as a metadata subscription delivers it: no payload, and no
+	/// frame or byte billed. Its object fields are kept for a relay to forward.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn write_header(&mut self, header: frame::Header) -> Result<()> {
+		if !self.handle.alive.meta {
+			return Err(Error::Unsupported);
+		}
+		let stored = Stored::Header {
+			size: header.info.size,
+			fields: header.fields,
+		};
+		self.write_stored(header.info.timestamp, stored)
+	}
+
+	/// Write one whole frame as the group stores it: a payload, or a metadata copy's empty
+	/// one with its declared size beside it.
+	fn write_stored(&mut self, timestamp: Timestamp, stored: Stored) -> Result<()> {
+		let (payload, declared, fields) = match stored {
+			Stored::Payload(payload) => (payload, None, None),
+			Stored::Header { size, fields } => (Bytes::new(), Some(size), fields),
+		};
 		let timestamp = self.handle.track.rescale_in(timestamp, self.handle.info.start)?;
-		let payload = data.into_bytes();
 		if payload.len() as u64 > MAX_CACHE_BYTES {
 			return Err(Error::FrameTooLarge);
 		}
@@ -1953,35 +2281,53 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_start(neighbors.as_ref(), timestamp)?;
+		let origin = state.check_frame(
+			neighbors.as_ref(),
+			self.handle.track.legacy,
+			self.handle.info.start,
+			timestamp,
+		)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
-		let inflated = payload.len() as u64;
+		let inflated = declared.unwrap_or(payload.len() as u64);
 		let payload = match &mut state.flate {
 			Some(flate) => flate.deflate(&payload),
 			None => payload,
 		};
 		let size = payload.len() as u64;
-		if !state.trim(size) {
+		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
+		if !state.trim(size.saturating_add(metadata_bytes)) {
 			return Err(self.abort_too_large(state));
 		}
-		let inflated = if state.flate.is_some() { inflated } else { 0 };
+		let inflated = if state.sized() { inflated } else { 0 };
 		let frame = Cached {
 			timestamp,
 			payload: payload.into(),
-			arrived: super::clock::now(),
+			created: super::clock::now(),
 		};
-		let mut entry = Entry::plain(frame, inflated);
+		let object_id = fields.as_ref().map_or(state.next_index as u64, |fields| fields.id);
+		let mut entry = Entry {
+			fields,
+			..Entry::plain(frame, inflated)
+		};
 		// Checked here too, so a group without shared content skips the call.
 		if state.content.is_some()
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
 			return Err(self.abort_conflict(state, err));
 		}
+		if metadata_bytes > 0 {
+			state.relay().bytes += metadata_bytes;
+			state.charge.add(metadata_bytes);
+		}
+		let index = state.next_index as u64;
+		let timestamp_ids = self.handle.track.timestamp_ids() == Some(true);
+		state.relayed(object_id, index, self.handle.info.start, timestamp, timestamp_ids);
 		let now = state.commit(entry);
 		state.next_index = next_index;
 		state.wrote = true;
 		let bound = state.settle(origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
+		let first = self.handle.mark_started();
 		self.advance_largest(&state);
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
@@ -1989,7 +2335,9 @@ impl Producer {
 			track.first_frame(self.handle.info.start, bound);
 		}
 		drop(track);
-		self.handle.start(producer);
+		if first {
+			self.handle.reveal_started(producer);
+		}
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -1999,9 +2347,11 @@ impl Producer {
 			self.handle.cache.wakes().presented(timestamp);
 		}
 
-		// Ingress payload: one whole frame written.
-		self.stats.frames(1);
-		self.stats.bytes(size);
+		// Ingress payload: one whole frame written. A header alone delivers no frame.
+		if declared.is_none() {
+			self.stats.frames(1);
+			self.stats.bytes(size);
+		}
 		Ok(())
 	}
 
@@ -2016,8 +2366,17 @@ impl Producer {
 	/// unless it fails the group: too large, or held differently by another copy.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
+		if self.handle.alive.meta {
+			return Err(Error::Unsupported);
+		}
+		let mut prev: Option<Timestamp> = None;
 		for frame in frames.filled() {
-			self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
+			let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
+			// The group checks the first against its own frames; the rest are checked here.
+			if !self.handle.track.legacy && prev.is_some_and(|prev| timestamp.value() < prev.value()) {
+				return Err(Error::TimestampMismatch);
+			}
+			prev = Some(timestamp);
 			if frame.payload.len() as u64 > MAX_CACHE_BYTES {
 				return Err(Error::FrameTooLarge);
 			}
@@ -2040,8 +2399,10 @@ impl Producer {
 		state.admit(next_index)?;
 		let first = frames.filled().first().map(|frame| frame.timestamp);
 		let origin = match first {
-			Some(timestamp) => state.check_start(
+			Some(timestamp) => state.check_frame(
 				neighbors.as_ref(),
+				self.handle.track.legacy,
+				self.handle.info.start,
 				self.handle
 					.track
 					.rescale_in(timestamp, self.handle.info.start)
@@ -2067,7 +2428,7 @@ impl Producer {
 		let mut now = None;
 		let mut latest: Option<Timestamp> = None;
 		let mut deflated = deflated.into_iter();
-		let arrived = super::clock::now();
+		let created = super::clock::now();
 		// Validation is done, so the batch is taken by value: a conflict below fails the group,
 		// which the buffer need not survive, and moving each payload spares a refcount round trip.
 		// Only shared canonical content can refuse a frame, so only a group holding it prepares
@@ -2091,7 +2452,7 @@ impl Producer {
 				Cached {
 					timestamp,
 					payload: payload.into(),
-					arrived,
+					created,
 				},
 				inflated,
 			);
@@ -2116,18 +2477,22 @@ impl Producer {
 		state.next_index = next_index;
 		state.wrote = true;
 		let bound = state.settle(origin);
-		if count > 0 {
+		let first = if count > 0 {
 			self.handle.alive.checked.store(true, Ordering::Relaxed);
+			let first = self.handle.mark_started();
 			self.advance_largest(&state);
-		}
+			first
+		} else {
+			false
+		};
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
 		if let Some(track) = &track {
 			track.first_frame(self.handle.info.start, bound);
 		}
 		drop(track);
-		if count > 0 {
-			self.handle.start(producer);
+		if first {
+			self.handle.reveal_started(producer);
 		}
 
 		self.handle.cache.settle(now);
@@ -2148,8 +2513,8 @@ impl Producer {
 	/// build it with doesn't have to match the track. A frame the group cannot take
 	/// aborts the group with the error: [`Error::FrameTooLarge`] if the declared size
 	/// exceeds 32 MiB, what a copy holds (refused before allocating),
-	/// [`Error::TimestampMismatch`] if the timestamp can't be converted, or
-	/// [`Error::Closed`] once the group finished.
+	/// [`Error::TimestampMismatch`] if the timestamp can't be converted or falls below the
+	/// previous frame's, or [`Error::Closed`] once the group finished.
 	///
 	/// The declared size is allocated up front while the frames in flight through the
 	/// origin handle fit its budget, and grows with the bytes written past that, so a
@@ -2162,7 +2527,12 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn create_object(mut self, frame: frame::Header) -> Result<frame::Producer> {
 		let meter = self.chunk_meter(frame.inflated);
-		let (info, buf, admission) = match self.open_frame(frame) {
+		// A metadata copy holds no payload, so nothing streams one into it.
+		let opened = match self.handle.alive.meta {
+			true => Err(Error::Unsupported),
+			false => self.open_frame(frame),
+		};
+		let (info, buf, admission) = match opened {
 			Ok(opened) => opened,
 			Err(err) => {
 				let _ = self.handle.abort(err.clone());
@@ -2212,7 +2582,12 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_start(neighbors.as_ref(), timestamp)?;
+		let origin = state.check_frame(
+			neighbors.as_ref(),
+			self.handle.track.legacy,
+			self.handle.info.start,
+			timestamp,
+		)?;
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
@@ -2257,10 +2632,14 @@ impl Producer {
 			.as_ref()
 			.and_then(|partial| partial.fields.as_ref())
 			.map_or(state.next_index as u64, |fields| fields.id);
-		if let Some(wire) = state.wire_mut() {
-			wire.last = Some(object_id);
-			wire.sparse |= object_id != (next_index - 1) as u64;
-		}
+		let timestamp_ids = self.handle.track.timestamp_ids() == Some(true);
+		state.relayed(
+			object_id,
+			(next_index - 1) as u64,
+			self.handle.info.start,
+			timestamp,
+			timestamp_ids,
+		);
 		state.next_index = next_index;
 		state.wrote = true;
 		// Opening the frame is enough: the header carries the timestamp, so the group's
@@ -2268,13 +2647,16 @@ impl Producer {
 		state.stamp(timestamp);
 		let bound = state.settle(origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
+		let first = self.handle.mark_started();
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
 		if let Some(track) = &track {
 			track.first_frame(self.handle.info.start, bound);
 		}
 		drop(track);
-		self.handle.start(producer);
+		if first {
+			self.handle.reveal_started(producer);
+		}
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2345,7 +2727,7 @@ impl Producer {
 			inflated = size;
 		}
 		// Stamped once readable, so a slow DEFLATE above counts against its lateness.
-		frame.arrived = super::clock::now();
+		frame.created = super::clock::now();
 		let owner = partial
 			.as_ref()
 			.filter(|partial| !partial.scratch && state.content.is_some())
@@ -2427,7 +2809,6 @@ impl Producer {
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
 	/// frame written still reaches its readers, but they can't tell the group is whole, since
 	/// only [`Self::finish_at`] declares the end a media reader checks against.
-	///
 	/// What a producer that doesn't know its group's end calls, and how a relay ends a
 	/// group that expired or arrived partial. Fails with the abort error if the group was
 	/// already aborted.
@@ -2451,9 +2832,12 @@ impl Producer {
 		if let Some(flate) = &mut state.flate {
 			flate.finish(original_fin);
 		}
+		let first = self.handle.mark_started();
 		drop(state);
 		// An empty group counts as content once it ends.
-		self.handle.start(None);
+		if first {
+			self.handle.reveal_started(None);
+		}
 		// A finished group can no longer raise the track's largest, which may end its stream.
 		// A copy a transport bound cut short finished only its own range.
 		if original_fin.is_some() {
@@ -2508,8 +2892,9 @@ impl Producer {
 	/// frame its fastest reader took. Ingest passes its stream's receive credit (see
 	/// [`super::pace::window`]); a local writer passes [`super::pace::AHEAD`].
 	///
-	/// Ready at once while no reader holds the group, so a group nobody watches keeps
-	/// writing and sheds its front, and once it is closed, so the next write surfaces why.
+	/// Ready at once while no reader is owed the group (see [`Handle::poll_unowed`]), so a
+	/// group nobody watches keeps writing and sheds its front, and once it is closed, so the
+	/// next write surfaces why.
 	/// A reader that took every committed frame is waiting on the writer, so a frame
 	/// larger than the window never stalls it, and one whose next frame was shed has
 	/// fallen off the group and is not waited on.
@@ -2520,8 +2905,8 @@ impl Producer {
 		if !pace.ahead(partial, window) {
 			return Poll::Ready(());
 		}
-		// Either wakes the writer: the last reader leaving, or the group closing.
-		if self.handle.poll_unwanted(waiter).is_ready() || self.handle.state.poll_closed(waiter).is_ready() {
+		// Either wakes the writer: nobody left to read the rest, or the group closing.
+		if self.handle.poll_unowed(waiter).is_ready() || self.handle.state.poll_closed(waiter).is_ready() {
 			return Poll::Ready(());
 		}
 		match pace.paced(pace.park(waiter), partial, window) {
@@ -2538,7 +2923,7 @@ impl Producer {
 		if self.handle.state.is_closed() {
 			return None;
 		}
-		self.handle.alive.pace.room(partial, window, self.handle.state.wanted())
+		self.handle.alive.pace.room(partial, window, || self.handle.owed())
 	}
 
 	/// The non-writing observer used by the cache and built-in sessions.
@@ -2550,10 +2935,20 @@ impl Producer {
 	/// One past the index of the last frame written (completed or in-flight), which is
 	/// also the index the next frame will get.
 	///
-	/// Counts any frames the group [started past](Producer::start_at), so it's the group's
+	/// Counts any frames the group started past, so it's the group's
 	/// logical length rather than the number of frames this handle holds.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
+	}
+
+	/// The highest timestamp written so far, or `None` before a timed frame.
+	///
+	/// A group's timestamps never decrease, so a timed frame below it is refused.
+	pub fn latest(&self) -> Option<Timestamp> {
+		match self.handle.state.read().timeline {
+			Timeline::Timed { latest, .. } => Some(latest),
+			_ => None,
+		}
 	}
 
 	/// Whether the group has been aborted (including pool eviction). The track's
@@ -2593,7 +2988,7 @@ impl Producer {
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_write(group: moq_net::group::Finished) {
-/// group.write_frame(None, b"late".as_slice()).unwrap();
+/// group.write_frame(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"late".as_slice())).unwrap();
 /// # }
 /// ```
 pub struct Finished {
@@ -2621,7 +3016,7 @@ impl Finished {
 		self.handle.close_aborted(err)
 	}
 
-	/// The number of frames the group holds, counting any it [started past](Producer::start_at).
+	/// The number of frames the group holds, counting any it started past.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
 	}
@@ -2658,6 +3053,8 @@ impl Handle {
 		}
 		let mut state = modify(&self.state)?;
 		let offset = state.offset as u64;
+		// Called before the frame carrying `id` is written, so it lands here.
+		let next = state.next_index as u64;
 		if let Some(wire) = state.wire_mut() {
 			let missing = match wire.last {
 				None => id.checked_sub(offset).ok_or(Error::MalformedTrack)?,
@@ -2669,8 +3066,12 @@ impl Handle {
 			if wire.last.is_some() && gap.is_some_and(|gap| gap > missing) {
 				return Err(Error::MalformedTrack);
 			}
-			// A first object's gap may also cover IDs below where this copy starts.
-			wire.fetchable &= missing == 0 || gap.is_some_and(|gap| gap >= missing);
+			// A first object's gap may also cover IDs below where this copy starts. Timestamp
+			// Object IDs skip the ticks between frames with no Prior Object ID Gap, so a FETCH
+			// judges such a copy's missing head by its first ID instead (`ietf::publisher`).
+			if self.track.timestamp_ids() != Some(true) && missing > 0 && gap.is_none_or(|gap| gap < missing) {
+				wire.hole.get_or_insert(next);
+			}
 		}
 		Ok(())
 	}
@@ -2875,14 +3276,18 @@ impl Handle {
 			return;
 		};
 		state.shed_all();
-		// Its payload and its header's fields both bill the session.
-		if state
-			.partial
-			.as_ref()
-			.is_some_and(|partial| !partial.scratch && (partial.charged > 0 || partial.fields.is_some()))
-		{
+		if state.arriving() {
 			self.commit_abort(state, Abort::Evicted);
 		}
+	}
+
+	/// Shed the frames this copy's fastest reader took, see [`GroupState::shed_taken`]. A copy
+	/// no reader holds keeps the rest: one not yet handed out is still owed downstream.
+	pub(super) fn shed_taken(&self) {
+		let Ok(mut state) = self.state.write() else {
+			return;
+		};
+		state.shed_taken(self.alive.pace.read());
 	}
 
 	pub(super) fn delivery_size(&self) -> u64 {
@@ -2918,7 +3323,7 @@ impl Handle {
 		};
 		let offset = state.offset;
 		let reaches = head.start.saturating_add(head.entries.len()) >= offset;
-		let same_form = head.compressed == state.flate.is_some();
+		let same_form = head.compressed == state.flate.is_some() && head.meta == state.meta;
 		// A copy that shed its front holds no run from `offset` for the head to precede.
 		let shed = state.held() != offset;
 		if state.outcome.error().is_some() || state.sparse() || !same_form || shed || head.start >= offset || !reaches {
@@ -2990,17 +3395,21 @@ impl Handle {
 				relay.last_before_end = relay.last_before_end.or(Some(offset as u64 - 1));
 			}
 		}
+		let first = self.mark_started();
 		let extra = metadata + growth + if state.content.is_none() { payload } else { 0 };
 		Some(Adopted {
 			now: state.charge.add(extra),
 			latest: head_latest,
+			first,
 		})
 	}
 
 	/// Settle a head [`Self::take_head`] adopted with the track and the cache: the group
 	/// counts as content now, as a first frame would make it.
 	pub(super) fn settle_head(&self, adopted: Adopted) {
-		self.start(None);
+		if adopted.first {
+			self.reveal_started(None);
+		}
 		self.cache.settle(adopted.now);
 		if let Some(latest) = adopted.latest {
 			self.cache.wakes().presented(latest);
@@ -3010,31 +3419,30 @@ impl Handle {
 	/// One past the index of the last frame written (completed or in-flight), which is
 	/// also the index the next frame will get.
 	///
-	/// Counts any frames the group [started past](Producer::start_at), so it's the group's
+	/// Counts any frames the group started past, so it's the group's
 	/// logical length rather than the number of frames this handle holds.
 	// Sessions observe a group while its sole writer belongs to a frame.
 	pub(crate) fn frame_count(&self) -> usize {
 		self.state.read().next_index
 	}
 
-	/// Whether the parent track compresses; see [`Producer::compressed`].
-	#[cfg(feature = "async")]
+	/// Whether this copy stores compressed slices; see [`Producer::compressed`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
-		self.track.compressed()
+		self.track.compressed() && !self.alive.meta
+	}
+
+	/// Whether this is a metadata copy, holding each frame's header alone.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn is_meta(&self) -> bool {
+		self.alive.meta
 	}
 
 	/// The newest object's ID, by its moq-transport object ID when the group carries one,
 	/// else its frame index; `None` before the first frame. A terminal object does not
 	/// count: a publisher's Largest never names the END_OF_GROUP it sends past the last.
 	pub(crate) fn last_data_object(&self) -> Option<u64> {
-		let state = self.state.read();
-		match state.wire() {
-			Some(wire) => match state.relay.as_ref().filter(|relay| relay.end_object.is_some()) {
-				Some(relay) => relay.last_before_end,
-				None => wire.last,
-			},
-			None => (state.next_index as u64).checked_sub(1),
-		}
+		self.state.read().last_data_object()
 	}
 
 	/// Cap the group at `frames`, for a track end inside it, or lift the cap with `None`:
@@ -3147,6 +3555,12 @@ impl Handle {
 		self.alive.fall() != Fall::Live
 	}
 
+	/// Whether the group was aborted only to free its cache, by cache policy or after it
+	/// finished, rather than failed. Reads the mirror, like [`Self::is_aborted`].
+	pub(super) fn is_released(&self) -> bool {
+		self.alive.fall() == Fall::Released
+	}
+
 	/// Why the publisher gave this group up, once it did, rather than cache policy
 	/// skipping it.
 	///
@@ -3184,6 +3598,18 @@ impl Handle {
 				(Some(cap), Some(end)) => end <= cap as u64,
 				(Some(_), None) => false,
 			}
+	}
+
+	/// Mark this copy as back-cut at its current frame count (e.g., a lite-07 stream closed
+	/// with bare FIN at a Position End without GROUP_END), so whole-group fetches do not treat
+	/// it as covering frames past its current end.
+	#[cfg(feature = "async")]
+	pub(crate) fn bound_back(&self) {
+		if let Ok(mut state) = modify(&self.state)
+			&& state.range_end.is_none()
+		{
+			state.range_end = Some(state.next_index);
+		}
 	}
 
 	/// Whether this copy was cut short at the back by its transport request.
@@ -3250,7 +3676,7 @@ impl Handle {
 	/// Whether `other` is a handle to this same group.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Whether the group opened its first frame or finished, so the track counts it as
@@ -3259,7 +3685,14 @@ impl Handle {
 	/// Reads the mirror rather than the group's state, so a track scan holding the track
 	/// lock never takes the group's.
 	pub(super) fn is_started(&self) -> bool {
-		self.alive.started.load(Ordering::Relaxed)
+		self.alive.started.load(Ordering::Acquire)
+	}
+
+	/// Record the first frame opening or the group finishing under the group lock, before
+	/// dropping the guard wakes `poll_started`. Returns `true` the first time, telling the
+	/// caller to notify the track with [`Self::reveal_started`] once the group lock is released.
+	fn mark_started(&self) -> bool {
+		!self.alive.started.swap(true, Ordering::Release)
 	}
 
 	/// The first frame opened or the group finished: tell the track once, so it re-judges
@@ -3268,10 +3701,7 @@ impl Handle {
 	///
 	/// `track` is the track a first frame already reached, so stamping a group upgrades
 	/// its link once.
-	fn start(&self, track: Option<kio::Producer<track::TrackState>>) {
-		if self.alive.started.swap(true, Ordering::Relaxed) {
-			return;
-		}
+	fn reveal_started(&self, track: Option<kio::Producer<track::TrackState>>) {
 		let Some(track) = track.or_else(|| self.cache.track()) else {
 			return;
 		};
@@ -3421,14 +3851,29 @@ impl Handle {
 	/// Create a new consumer for the group.
 	// Sessions observe a group while its sole writer belongs to a frame.
 	pub(crate) fn consume(&self) -> Consumer {
-		self.consumer(self.state.consume())
+		let state = self.state.consume();
+		self.hold();
+		self.consumer(state)
 	}
 
 	/// Create a consumer, or `None` once the group is aborted. Paired with
 	/// [`abort_unwanted`](Self::abort_unwanted): the closed check and the count share its
 	/// lock, so a consumer either exists in time to decline the abort or is never made.
 	pub(super) fn try_consume(&self) -> Option<Consumer> {
-		self.state.weak().try_consume().map(|state| self.consumer(state))
+		let state = self.state.passive().try_consume()?;
+		self.hold();
+		Some(self.consumer(state))
+	}
+
+	/// Mark the group held by a reader that already counts, so its readers all leaving means
+	/// nobody is owed the rest.
+	fn hold(&self) {
+		self.state.read().held.store(true, Ordering::Relaxed);
+	}
+
+	/// Whether a reader ever held the group.
+	fn held(&self) -> bool {
+		self.state.read().held.load(Ordering::Relaxed)
 	}
 
 	fn consumer(&self, state: kio::Consumer<GroupState>) -> Consumer {
@@ -3438,8 +3883,11 @@ impl Handle {
 				timescale: self.track.timescale,
 				#[cfg(feature = "async")]
 				ietf: self.track.ietf(),
-				arrived: self.alive.arrived,
+				#[cfg(feature = "async")]
+				timestamp_ids: self.track.timestamp_ids(),
+				created: self.alive.created,
 				stale_counted: AtomicBool::new(false),
+				stale_under: std::sync::OnceLock::new(),
 			}),
 			cursor: Cursor {
 				state,
@@ -3449,7 +3897,7 @@ impl Handle {
 				prefetch: Prefetch::default(),
 				raw: false,
 				partial: false,
-				compressed: self.track.compressed(),
+				compressed: self.track.compressed() && !self.alive.meta,
 				cache: self.cache.clone(),
 				alive: self.alive.clone(),
 				refreshed: self.cache.pool().now(),
@@ -3470,11 +3918,15 @@ impl Handle {
 	/// none has been opened.
 	pub(super) fn poll_started(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.state.poll(waiter, |state| {
-			if state.started() {
-				Poll::Ready(())
-			} else {
-				Poll::Pending
-			}
+			let started = self.is_started() || self.is_aborted();
+			#[cfg(debug_assertions)]
+			debug_assert_eq!(
+				started,
+				state.started(),
+				"Alive::started/fall mirror diverged from GroupState::started()"
+			);
+			let _ = state;
+			if started { Poll::Ready(()) } else { Poll::Pending }
 		}) {
 			Poll::Ready(_) => Poll::Ready(()),
 			Poll::Pending => Poll::Pending,
@@ -3523,7 +3975,7 @@ impl Handle {
 	pub(crate) fn demand(&self) -> Demand {
 		Demand {
 			key: self.info.start,
-			state: self.state.weak(),
+			state: self.state.passive(),
 			prev: None,
 		}
 	}
@@ -3532,6 +3984,63 @@ impl Handle {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state.poll_wanted_changed(waiter, true).map(drop)
+	}
+
+	/// Whether a reader is owed the rest of the group: one holds it, or none has yet and some
+	/// cursor of its track admits it.
+	fn owed(&self) -> bool {
+		// Held before counted: a reader is marked only once it counts, so seeing the mark first
+		// means its count shows too, unless it already left.
+		let held = self.held();
+		self.state.wanted() || (!held && self.cache.admits().admits(self.info.start))
+	}
+
+	/// Poll until no reader is owed the rest of the group: none holds it, and either one did
+	/// and left, or none has yet and no cursor of its track admits it, the track gone or
+	/// closed included. Ready once the group closes too.
+	///
+	/// A group not yet handed out is owed to the cursors that admit it, since a session ingests
+	/// only groups some reader asked for, and the first to pick it up reads from the start:
+	/// reading on before then would hold more than a window, or shed what that reader wants.
+	/// One every cursor passes over, outside its ranges or past its cap, is owed to nobody.
+	fn poll_unowed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		loop {
+			// Read before the count, as in `owed`.
+			let held = self.held();
+			if self.state.wanted() {
+				match self.state.poll_wanted_changed(waiter, true) {
+					Poll::Pending => return Poll::Pending,
+					Poll::Ready(Ok(_)) => continue,
+					Poll::Ready(Err(_)) => return Poll::Ready(()),
+				}
+			}
+			if held {
+				return Poll::Ready(());
+			}
+			// The track gone or closed leaves nobody to hand it to.
+			let Some(track) = self.cache.track() else {
+				return Poll::Ready(());
+			};
+			if track.poll_closed(waiter).is_ready() {
+				return Poll::Ready(());
+			}
+			if self.cache.admits().poll_passed(self.info.start, waiter).is_ready() {
+				return Poll::Ready(());
+			}
+			match self.state.poll_wanted_changed(waiter, false) {
+				Poll::Ready(Ok(_)) => continue,
+				Poll::Ready(Err(_)) => return Poll::Ready(()),
+				// A reader that arrived and left before that registered shows only here.
+				// One that arrived since is still counted, and its arrival wakes `waiter`.
+				Poll::Pending => {
+					return if self.held() && !self.state.wanted() {
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					};
+				}
+			}
+		}
 	}
 
 	/// The recorded abort reason, or [`Error::Dropped`] if the group closed without one.
@@ -3564,7 +4073,7 @@ fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>)
 /// current value.
 pub struct Demand {
 	key: u64,
-	state: kio::ProducerWeak<GroupState>,
+	state: kio::ProducerPassive<GroupState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -3611,7 +4120,7 @@ impl Demand {
 	/// Resolves once the group's outcome is final: `Ok` once finished, or the abort error.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		settle(self.state.consume_weak().poll(waiter, |state| state.poll_outcome()))
+		settle(self.state.consume_passive().poll(waiter, |state| state.poll_outcome()))
 	}
 
 	fn abort_reason(&self) -> Error {
@@ -3687,7 +4196,7 @@ impl Prefetch {
 		Some(Cached {
 			timestamp: frame.timestamp,
 			payload: self.take_chain().map_or(Payload::Whole(frame.payload), Payload::Chain),
-			arrived: frame.arrived,
+			created: frame.created,
 		})
 	}
 
@@ -3767,7 +4276,7 @@ impl Prefetch {
 		batch.frames[at].write(frame::Frame {
 			timestamp: entry.frame.timestamp,
 			payload,
-			arrived: entry.frame.arrived,
+			created: entry.frame.created,
 		});
 		// Plain frames never allocate the metadata table.
 		match (&entry.fields, &mut batch.fields) {
@@ -3788,8 +4297,8 @@ impl Prefetch {
 	/// A compressed group fills its stored slices, with `raw` their inflated sizes beside
 	/// them, and otherwise returns the job [`Self::inflate`] runs once the guard is released.
 	fn fill(&mut self, state: &GroupState, index: usize, budget: usize, raw: bool) -> Result<Option<Inflate>> {
-		let compressed = state.flate.is_some();
-		self.reset(compressed && raw);
+		let sized = state.sized();
+		self.reset(sized && (raw || state.meta));
 		let end = index.saturating_add(budget.min(Self::CAP));
 		// Below the stored slices, a plain read takes the inflated copy's frames as they are.
 		if index < state.held()
@@ -3808,7 +4317,7 @@ impl Prefetch {
 			.enumerate()
 			.take_while(|(at, entry)| {
 				inflated = inflated.saturating_add(entry.inflated);
-				*at == 0 || raw || inflated <= MAX_CACHE_BYTES
+				*at == 0 || raw || state.meta || inflated <= MAX_CACHE_BYTES
 			})
 			.count();
 		// Taken before any slot is written, so a refusal leaves the batch empty.
@@ -3818,7 +4327,7 @@ impl Prefetch {
 		};
 		let mut end = 0;
 		for entry in state.entries(index, index + count) {
-			end = self.push(entry, compressed && raw);
+			end = self.push(entry, sized && (raw || state.meta));
 		}
 		// The batch is the reader's whatever the group sheds, so it counts as taken.
 		state.pace.took(end);
@@ -3916,6 +4425,10 @@ impl Drop for Batch {
 }
 
 /// Consume a group, frame-by-frame.
+///
+/// A read's error belongs to this group alone, whatever it says: the track reads on, so a
+/// reader moves to the next group rather than matching the error. Only the track's own reads
+/// report that the track ended.
 pub struct Consumer {
 	cursor: Cursor,
 
@@ -4019,9 +4532,13 @@ pub(super) struct Delivery {
 	timescale: Option<Timescale>,
 	#[cfg(feature = "async")]
 	ietf: Option<crate::ietf::Version>,
-	arrived: crate::time::Instant,
+	#[cfg(feature = "async")]
+	timestamp_ids: Option<bool>,
+	created: crate::time::Instant,
 	// Whichever reader observes expiry first records its unread tail only once.
 	pub(super) stale_counted: AtomicBool,
+	// The budget the first verdict judged the group stale under.
+	stale_under: std::sync::OnceLock<std::time::Duration>,
 }
 
 /// Subscriber-specific policy for a group after it was handed out: when it expires, and
@@ -4033,11 +4550,20 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 	/// A reader read the group's end, so it no longer keeps the track wanted.
 	fn ended(&self) {}
 
-	/// Return whether the group is stale, registering `waiter` for anything that
-	/// could change the answer while the group remains live.
+	/// The budget the group was judged stale under, `Duration::MAX` for the publisher's max
+	/// age, or `None` while it is not stale, registering `waiter` for anything that could
+	/// change the answer while the group remains live.
 	/// A logical reader's `recover` supplies its current budget after the original copy is
 	/// gone, asked only once a verdict needs it.
-	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> bool;
+	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
+	-> Option<std::time::Duration>;
+
+	/// Whether the group has aged past `budget`, held to the publisher's max age, as
+	/// [`Self::is_expired`] judges its own, registering `waiter` for anything that could change
+	/// the answer while it has not.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn aged(&self, budget: std::time::Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
+	-> bool;
 
 	/// Keep the reader's budget and cap while following a replacement track's edge.
 	fn for_track(&self, track: &track::Consumer) -> Arc<dyn Expiry>;
@@ -4081,7 +4607,8 @@ struct Cursor {
 	raw: bool,
 
 	// Whether the last frame handed out to stream from this copy was still being written,
-	// until a skip past it. Left uncommitted when the copy fails, it is torn. A whole read
+	// until a skip past it or a header read gives up its payload. Left uncommitted when the
+	// copy fails, it is torn. A whole read
 	// after it follows its commit, so it can leave this set.
 	partial: bool,
 
@@ -4144,6 +4671,19 @@ impl std::ops::Deref for Consumer {
 }
 
 impl Consumer {
+	/// The final frame count once the group has settled (finished or released), or `None`
+	/// while frames may still arrive.
+	#[cfg(feature = "async")]
+	pub(crate) fn settled_frames(&self) -> Option<usize> {
+		self.cursor.state.read().outcome.frames()
+	}
+
+	/// Whether this copy settled at its transport back-cut at or before `index`.
+	pub(super) fn past_cut(&self, index: usize) -> bool {
+		self.cursor.state.read().past_cut(index)
+	}
+
+	/// The last object's ID, the terminal one included, as a relay preserves it for Largest.
 	#[cfg(feature = "async")]
 	pub(crate) fn last_object(&self) -> Option<u64> {
 		let state = self.cursor.state.read();
@@ -4151,6 +4691,109 @@ impl Consumer {
 			Some(wire) => wire.last,
 			None => (state.next_index as u64).checked_sub(1),
 		}
+	}
+
+	/// The last data object's ID, as [`Handle::last_data_object`]: never the terminal object.
+	#[cfg(feature = "async")]
+	pub(crate) fn last_data_object(&self) -> Option<u64> {
+		self.cursor.state.read().last_data_object()
+	}
+
+	/// The ordinal of the last frame written, which a dense Object ID equals.
+	#[cfg(feature = "async")]
+	pub(crate) fn last_frame(&self) -> Option<u64> {
+		(self.cursor.state.read().next_index as u64).checked_sub(1)
+	}
+
+	/// The moq-timestamp Object ID of frame `index` (see [`GroupState::timed_ids`]), or `None`
+	/// when it is not written yet or this copy no longer holds frame 0.
+	#[cfg(feature = "async")]
+	pub(crate) fn timed_id(&self, index: u64) -> Option<u64> {
+		let index = usize::try_from(index).ok()?;
+		self.cursor
+			.state
+			.read()
+			.timed_ids(self.start, self.timestamp_ids() == Some(true))?
+			.nth(index)
+			.map(|(id, _)| id)
+	}
+
+	/// Frame `index`'s moq-timestamp Object ID and the timestamp value it goes out at, as
+	/// [`Self::timed_id`]: the highest through it, since a lite-05/06 copy may hold a lower one.
+	#[cfg(feature = "async")]
+	pub(crate) fn timed_entry(&self, index: u64) -> Option<(u64, u64)> {
+		let index = usize::try_from(index).ok()?;
+		self.cursor
+			.state
+			.read()
+			.timed_ids(self.start, self.timestamp_ids() == Some(true))?
+			.nth(index)
+	}
+
+	/// The highest timestamp of the frames below `index` this copy held, shed ones included, in
+	/// its track's timescale: what a stream resumed at `index` raises a lower frame to, so a frame
+	/// goes out at one time whatever its stream's start. Only a lite-05/06 copy holds a decrease.
+	#[cfg(feature = "async")]
+	pub(crate) fn highest_below(&self, index: u64) -> Option<Timestamp> {
+		let index = usize::try_from(index).ok()?;
+		let state = self.cursor.state.read();
+		let shed = (state.held() > state.offset && state.held() <= index)
+			.then(|| match self.timescale() {
+				Some(scale) => Timestamp::new(state.shed_high, scale).ok(),
+				None => Some(Timestamp::unscaled(state.shed_high)),
+			})
+			.flatten();
+		(state.entries(0, index).map(|entry| entry.frame.timestamp))
+			.chain(shed)
+			.reduce(Timestamp::later)
+	}
+
+	/// The moq-timestamp Object ID of the last frame written. A copy that no longer holds
+	/// frame 0 answers the last timestamp's offset from the start, which the ID is never below.
+	#[cfg(feature = "async")]
+	pub(crate) fn last_timed_id(&self) -> Option<u64> {
+		let state = self.cursor.state.read();
+		let last = state.next_index.checked_sub(1)?;
+		if let Some((id, _)) = state
+			.timed_ids(self.start, self.timestamp_ids() == Some(true))
+			.and_then(|mut ids| ids.nth(last))
+		{
+			return Some(id);
+		}
+		match state.timeline {
+			Timeline::Timed { latest, .. } => Some(latest.value().saturating_sub(self.start)),
+			Timeline::Empty | Timeline::Untimed => None,
+		}
+	}
+
+	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
+	/// written when none is yet; `None` when this copy no longer holds frame 0, or can't derive
+	/// the IDs that far ([`Self::unproven`]).
+	#[cfg(feature = "async")]
+	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
+		let state = self.cursor.state.read();
+		let timestamp_ids = self.timestamp_ids() == Some(true);
+		let mut ids = state.timed_ids(self.start, timestamp_ids)?;
+		match ids.position(|(timed, _)| timed >= id) {
+			Some(index) => Some(index as u64),
+			None if state.unproven(timestamp_ids).is_some() => None,
+			None => Some(state.next_index as u64),
+		}
+	}
+
+	/// The first frame whose moq-timestamp Object ID this copy can't derive, though it holds
+	/// frame 0: an ordinal copy's frame after an Object ID it lacks with no gap mark, or the
+	/// frame count when that ID comes last. The frames before it keep their IDs.
+	#[cfg(feature = "async")]
+	pub(crate) fn unproven(&self) -> Option<u64> {
+		self.cursor.state.read().unproven(self.timestamp_ids() == Some(true))
+	}
+
+	/// Whether the group finished with every frame written, not cut short by its transport.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_finished(&self) -> bool {
+		let state = self.cursor.state.read();
+		state.outcome.frames().is_some() && state.range_end.is_none()
 	}
 
 	#[cfg(feature = "async")]
@@ -4183,12 +4826,11 @@ impl Consumer {
 
 	/// Resolves once the group's outcome is final, wherever this cursor is: `Ok` once
 	/// finished, or the abort error.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		self.cursor.poll(waiter, |state| state.poll_outcome())
 	}
 
-	/// The index of the first frame the group holds (see [`Producer::start_at`]).
+	/// The index of the first frame the group holds (see `Producer::start_at`).
 	pub(crate) fn first_frame(&self) -> u64 {
 		self.cursor.state.read().offset as u64
 	}
@@ -4260,7 +4902,7 @@ impl Consumer {
 			return handoff;
 		}
 		let shared = Arc::new(Handoff {
-			state: Some(self.cursor.state.weak()),
+			state: Some(self.cursor.state.passive()),
 			salvaged: Mutex::default(),
 		});
 		*handoff = Arc::downgrade(&shared);
@@ -4357,12 +4999,16 @@ impl Consumer {
 					recover.failed(index, err);
 					return res;
 				}
+				// A lite-07 Position End cap cut this copy short at `range_end`: distinct from
+				// ordinary cache eviction so route switch-back recovers the missing suffix.
+				Poll::Ready(Err(Error::Evicted)) if self.cursor.state.read().past_cut(index) => Cause::Cut,
 				Poll::Ready(Err(err)) => Cause::Failed(err.clone()),
 				Poll::Pending => Cause::Stalled,
 			};
-			if !recover.wants(cause.error(), waiter) {
+			if !recover.wants(&cause, waiter) {
 				match &cause {
 					Cause::Failed(err) => recover.failed(index, err),
+					Cause::Cut => recover.failed(index, &Error::Evicted),
 					// The copy being read still serves and holds no more than was read, so
 					// nothing continues the group.
 					Cause::Closed if past => {
@@ -4384,6 +5030,14 @@ impl Consumer {
 					if let Some(recover) = self.recover_mut() {
 						recover.failed(index, &err);
 					}
+					// Gone stale while waiting, named by the budget that judged it as
+					// `poll_expiry` does.
+					if let Some(budget) = self.recover().and_then(|recover| recover.stale_under()) {
+						let _ = self.delivery.stale_under.set(budget);
+						if !self.delivery.stale_counted.swap(true, Ordering::Relaxed) {
+							self.stats.stale(self.cursor.unread_content());
+						}
+					}
 					// Nothing continues a group closed short, so it ends where it closed.
 					if closed {
 						self.let_go();
@@ -4401,9 +5055,15 @@ impl Consumer {
 						&& self
 							.expiry
 							.as_ref()
-							.is_some_and(|e| e.is_expired(self.recover(), waiter)) =>
+							.is_some_and(|e| e.is_expired(self.recover(), waiter).is_some()) =>
 				{
 					if !closed {
+						// Named by the budget that judged it, as `poll_expiry` records it.
+						let budget =
+							(self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter));
+						if let Some(budget) = budget {
+							let _ = self.delivery.stale_under.set(budget);
+						}
 						return Poll::Ready(Err(self.fail(Error::Old)));
 					}
 					self.let_go();
@@ -4442,7 +5102,7 @@ impl Consumer {
 		let replacement = ready!(recover.poll(index, &cause, waiter))?;
 		let failed = match cause {
 			Cause::Failed(err) => Some(err),
-			Cause::Stalled | Cause::Closed => None,
+			Cause::Stalled | Cause::Closed | Cause::Cut => None,
 		};
 		// A plain read inflates from frame 0, which a replacement starting later lacks
 		// when the failed route's head was not lent to it.
@@ -4480,6 +5140,14 @@ impl Consumer {
 		self.poll_expiry(waiter, true)
 	}
 
+	/// Whether the group has aged past `budget` under the subscription it was handed out
+	/// under, waking once it does: a range wanting it for that long stops wanting it then,
+	/// though another may still. `false` for a group handed out under none.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn poll_aged(&self, budget: std::time::Duration, waiter: &kio::Waiter) -> bool {
+		(self.expiry.as_ref()).is_some_and(|expiry| expiry.aged(budget, self.recover(), waiter))
+	}
+
 	/// Apply the drift budget to a read that found nothing and is about to park, failing
 	/// it with [`Error::Old`] once the budget gives up.
 	///
@@ -4508,12 +5176,10 @@ impl Consumer {
 	fn poll_expiry(&mut self, waiter: &kio::Waiter, held: bool) -> bool {
 		if !self.expired
 			&& (held || self.expiry_pending())
-			&& self
-				.expiry
-				.as_ref()
-				.is_some_and(|expiry| expiry.is_expired(self.recover(), waiter))
+			&& let Some(budget) = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter))
 		{
 			self.expired = true;
+			let _ = self.delivery.stale_under.set(budget);
 			// Another read, such as `poll_expired`, may judge a frame read parked before it.
 			Idle::disarm(&mut self.idle);
 			if !self.delivery.stale_counted.swap(true, Ordering::Relaxed) {
@@ -4521,6 +5187,13 @@ impl Consumer {
 			}
 		}
 		self.expired
+	}
+
+	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
+	/// age, or `None` while it was not.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn expired_under(&self) -> Option<std::time::Duration> {
+		self.delivery.stale_under.get().copied()
 	}
 
 	/// Whether expiry can still discard content or unblock a group that may grow.
@@ -4548,10 +5221,10 @@ impl Consumer {
 	/// when its header was received, or when it was fetched or created here.
 	///
 	/// Fixed for the consumer's life, so a reader that pulls the group late still measures
-	/// from when it landed, as [`frame::Frame::arrived`] does for each frame. A consumer
+	/// from when it landed, as [`frame::Frame::created`] does for each frame. A consumer
 	/// resumed onto a replacement copy keeps the original group's arrival.
-	pub fn arrived(&self) -> crate::time::Instant {
-		self.delivery.arrived
+	pub fn created(&self) -> crate::time::Instant {
+		self.delivery.created
 	}
 
 	/// The draft the parent track's moq-transport publisher spoke, which serialized every
@@ -4559,6 +5232,13 @@ impl Consumer {
 	#[cfg(feature = "async")]
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.delivery.ietf
+	}
+
+	/// Whether the parent track's moq-transport publisher declared `ID_TIMESCALE`, so its
+	/// Object IDs are moq-timestamp IDs, or `None` for a moq-lite one.
+	#[cfg(feature = "async")]
+	pub(crate) fn timestamp_ids(&self) -> Option<bool> {
+		self.delivery.timestamp_ids
 	}
 
 	/// The index of the next frame this consumer will return.
@@ -4574,7 +5254,7 @@ impl Consumer {
 	///
 	/// `2..=5` includes frames 2 through 5; `2..5` excludes frame 5, and `..0` is the empty
 	/// range. The start skips ahead, clamped *up* to the group's first available frame:
-	/// frames the group never held (see [`Producer::start_at`]) can't be returned, so read
+	/// frames the group never held (see `Producer::start_at`) can't be returned, so read
 	/// [`Self::index`] back to learn where the cursor landed. A start below the cursor is
 	/// ignored, since those frames may already have been handed out. The end is assigned:
 	/// reads past it end cleanly (`None`), as if the group finished there, and an omitted
@@ -4605,7 +5285,7 @@ impl Consumer {
 	/// Advance the read cursor to `index`, skipping every frame below it.
 	///
 	/// Unlike [`Self::with_range`], this does not clamp past a requested frame the group
-	/// never held. A [`Producer::start_at`] floor above `index` makes a read fetch the
+	/// never held. A `Producer::start_at` floor above `index` makes a read fetch the
 	/// frames below it, from a front's route or the track's [`crate::track::Requests`]
 	/// handlers, and surfaces as [`Error::Lagged`] when neither can serve them.
 	pub fn skip_to(&mut self, index: u64) {
@@ -4620,13 +5300,6 @@ impl Consumer {
 	pub fn frame_count(&self) -> usize {
 		let state = self.cursor.state.read();
 		state.outcome.frames().unwrap_or(state.next_index)
-	}
-
-	/// How many frames the group holds for good once its producer closed it, `None` while it
-	/// may still grow or after it failed.
-	#[cfg(feature = "async")]
-	pub(crate) fn settled_frames(&self) -> Option<usize> {
-		self.cursor.state.read().outcome.frames()
 	}
 
 	/// Where the group ends in its track's timescale, once its producer finished it whole
@@ -4669,6 +5342,12 @@ impl Consumer {
 			Idle::disarm(&mut self.idle);
 		}
 		res
+	}
+
+	/// Give up the payload of the frame last handed out, as a header-only read does, so a copy
+	/// failing partway through that frame tears nothing and the read goes on from another route.
+	pub(crate) fn forget_payload(&mut self) {
+		self.cursor.partial = false;
 	}
 
 	/// Pass a read through, releasing the track demand once it reached the group's end,
@@ -5453,7 +6132,7 @@ impl Cursor {
 		let committed = match !self.compressed || raw {
 			true => self.log.read().get(index as u64).ok().flatten().map(|entry| {
 				self.alive.pace.took(entry.end);
-				entry.read(self.compressed)
+				entry.read(self.compressed || self.alive.meta)
 			}),
 			false => None,
 		};
@@ -5527,10 +6206,13 @@ impl Cursor {
 		// The batch is drained: refill it from the log without the lock, unless a plain
 		// read of a compressed group has to inflate under it.
 		if (!self.compressed || self.raw)
-			&& self
-				.prefetch
-				.fill_log(&mut self.log, &self.alive.pace, index, budget, self.compressed)
-				> 0
+			&& self.prefetch.fill_log(
+				&mut self.log,
+				&self.alive.pace,
+				index,
+				budget,
+				self.compressed || self.alive.meta,
+			) > 0
 		{
 			self.refresh_if_stale();
 			let (frames, bytes) = self.prefetch.buffered();
@@ -5630,30 +6312,49 @@ mod test {
 	#[cfg(feature = "async")]
 	use futures::FutureExt;
 
+	/// A group's timestamps never decrease: a frame below its predecessor is refused where it
+	/// is created, by every write path, and a tie is fine.
 	#[test]
-	fn reordered_frames_keep_the_highest_group_pts() {
+	fn a_frame_below_its_predecessor_is_refused() {
+		let ms = |ms| Timestamp::from_millis(ms).unwrap();
 		for mode in 0..3 {
-			let mut group = Info { start: 0 }.produce();
-			let timestamps = [0, 80, 40].map(|ms| Timestamp::from_millis(ms).unwrap());
-			if mode == 1 {
-				let mut frames = frame::Buffer::<3>::new();
-				for timestamp in timestamps {
-					frames.push(Frame::new(timestamp, Bytes::new())).unwrap();
-				}
-				group.write_frames(&mut frames).unwrap();
-			} else {
-				for timestamp in timestamps {
-					if mode == 0 {
-						group.write_frame(timestamp, Bytes::new()).unwrap();
-					} else {
-						let frame = group.create_frame(frame::Info { size: 0, timestamp }).unwrap();
-						group = frame.finish().unwrap();
+			for (start, timestamps, refused) in [
+				(0, [0, 40, 40], None),
+				(0, [0, 80, 40], Some(2)),
+				(10, [15, 12, 20], Some(1)),
+			] {
+				let mut group = Some(Info { start }.produce());
+				let consumer = group.as_ref().unwrap().consume();
+				let timestamps = timestamps.map(ms);
+				let res = match mode {
+					1 => {
+						let mut frames = frame::Buffer::<3>::new();
+						for timestamp in timestamps {
+							frames.push(Frame::new(timestamp, Bytes::new())).unwrap();
+						}
+						group.as_mut().unwrap().write_frames(&mut frames)
 					}
+					_ => timestamps.into_iter().try_for_each(|timestamp| match mode {
+						0 => group.as_mut().unwrap().write_frame(Frame::new(timestamp, Bytes::new())),
+						_ => {
+							let frame = group.take().unwrap().create_frame(frame::Info { size: 0, timestamp })?;
+							group = Some(frame.finish()?);
+							Ok(())
+						}
+					}),
+				};
+				let label = format!("mode {mode}, start {start}");
+				match refused {
+					None => res.unwrap(),
+					Some(_) => assert!(matches!(res, Err(Error::TimestampMismatch)), "{label}: {res:?}"),
 				}
+				// A refused batch writes none of it.
+				let written = match (mode, refused) {
+					(1, Some(_)) => 0,
+					(_, refused) => refused.unwrap_or(3),
+				};
+				assert_eq!(consumer.frame_count(), written, "{label}");
 			}
-			assert_eq!(group.handle.timestamp(), Some(timestamps[0]), "mode {mode}");
-			assert_eq!(group.handle.latest(), Some(timestamps[1]), "mode {mode}");
-			group.finish().unwrap();
 		}
 	}
 
@@ -5668,13 +6369,14 @@ mod test {
 				.map(|ms| Entry::plain(Frame::new(Timestamp::from_millis(ms).unwrap(), Bytes::new()).into(), 0))
 				.collect(),
 			compressed: false,
+			meta: false,
 		};
 		for tail in [None, Some(20), Some(120)] {
 			let mut group = Info { start: 0 }.produce();
 			group.start_at(3).unwrap();
 			if let Some(ms) = tail {
 				group
-					.write_frame(Timestamp::from_millis(ms).unwrap(), Bytes::new())
+					.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), Bytes::new()))
 					.unwrap();
 			}
 			group.handle.adopt_head(&head);
@@ -5699,14 +6401,14 @@ mod test {
 			Default::default(),
 		);
 		timed
-			.write_frame(Timestamp::from_micros(0).unwrap(), Bytes::new())
+			.write_frame(Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::new()))
 			.unwrap();
 		assert_eq!(timed.handle.latest(), Some(Timestamp::from_micros(0).unwrap()));
 		timed.finish().unwrap();
 		let mut untimed = Info { start: 0 }.produce_untimed();
 		assert_eq!(untimed.handle.latest(), None);
 		untimed
-			.write_frame(crate::Timestamp::unscaled(untimed.start), Bytes::new())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(untimed.start), Bytes::new()))
 			.unwrap();
 		assert_eq!(untimed.handle.latest(), None);
 		untimed.finish().unwrap();
@@ -5721,7 +6423,10 @@ mod test {
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let mut group = Producer::new(Info::from(0u64), track::Info::default(), cache);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from_static(b"p"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from_static(b"p"),
+			))
 			.unwrap();
 		let plain = pool.used();
 		// Ten fielded frames span two prefetch batches, then plain frames follow.
@@ -5744,7 +6449,10 @@ mod test {
 		assert!(pool.used() > plain + 10, "the metadata table is charged");
 		for _ in 0..Prefetch::CAP {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from_static(b"p"))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from_static(b"p"),
+				))
 				.unwrap();
 		}
 		let group = group.finish().unwrap();
@@ -5787,6 +6495,62 @@ mod test {
 		assert_eq!(pool.used(), 0);
 	}
 
+	/// A metadata copy keeps each header's object fields, so a relay forwards sparse object
+	/// IDs and properties from it as it would from a payload copy.
+	#[test]
+	#[cfg(feature = "async")]
+	fn metadata_headers_keep_their_object_fields() {
+		let pool = cache::Pool::unbounded();
+		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		let mut group = Producer::new_meta(Info::from(0u64), track::Info::default(), cache);
+		group
+			.set_wire(Wire {
+				sparse: false,
+				first_object: true,
+				first_id: 0,
+				extensions: true,
+				has_end: true,
+				hole: None,
+				last: None,
+			})
+			.unwrap();
+		for (id, size) in [(0, 5), (7, 3)] {
+			group
+				.write_header(frame::Header {
+					info: frame::Info {
+						size,
+						timestamp: Timestamp::unscaled(0),
+					},
+					fields: (id != 0).then(|| {
+						Arc::new(super::super::object::Fields {
+							id,
+							properties: Default::default(),
+						})
+					}),
+					inflated: None,
+				})
+				.unwrap();
+		}
+		let wire = group.wire().unwrap();
+		assert!(wire.sparse, "object 7 at index 1 is sparse");
+		assert_eq!(wire.last, Some(7));
+
+		let group = group.finish().unwrap();
+		let mut objects = group.consume();
+		let waiter = kio::Waiter::noop();
+		for (id, size) in [(None, 5), (Some(7), 3)] {
+			let Poll::Ready(Ok(Some(object))) = objects.poll_read_object(&waiter) else {
+				panic!("object {id:?} is ready");
+			};
+			assert_eq!(object.fields.map(|fields| fields.id), id);
+			assert_eq!(object.inflated, Some(size));
+			assert!(object.frame.payload.is_empty());
+		}
+		drop(objects);
+		group.abort(Error::Cancel).unwrap();
+		assert_eq!(pool.used(), 0);
+	}
+
 	#[test]
 	#[cfg(feature = "async")]
 	fn terminal_metadata_stays_charged_after_frames_are_released() {
@@ -5794,7 +6558,10 @@ mod test {
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let mut group = Producer::new(Info::from(0u64), track::Info::default(), cache);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from_static(b"payload"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from_static(b"payload"),
+			))
 			.unwrap();
 		let fields = super::super::object::Fields {
 			id: 4,
@@ -5825,12 +6592,12 @@ mod test {
 					first_id: 6,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
 			group.mark_gap(6, gap).unwrap();
-			assert_eq!(group.wire().unwrap().fetchable, fetchable, "{gap:?}");
+			assert_eq!(group.wire().unwrap().fetchable(), fetchable, "{gap:?}");
 		}
 	}
 
@@ -5887,7 +6654,9 @@ mod test {
 					.max(kio::log::Writer::<Entry>::HEAP);
 				let before = pool.used();
 				match mode {
-					0 => group.write_frame(group.key_time(), bytes::Bytes::new()).unwrap(),
+					0 => group
+						.write_frame(Frame::new(group.key_time(), bytes::Bytes::new()))
+						.unwrap(),
 					1 => {
 						let mut buffer = frame::Buffer::<1>::new();
 						buffer.push(Frame::new(Timestamp::ZERO, bytes::Bytes::new())).unwrap();
@@ -5924,10 +6693,10 @@ mod test {
 	fn basic_frame_reading() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"frame0"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"frame0")))
 			.unwrap();
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"frame1"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"frame1")))
 			.unwrap();
 		let producer = producer.finish().unwrap();
 
@@ -5945,7 +6714,9 @@ mod test {
 	fn read_frame_preserves_timestamp() {
 		let mut producer = Info { start: 0 }.produce();
 		let timestamp = Timestamp::from_micros(20_000).unwrap();
-		producer.write_frame(timestamp, Bytes::from_static(b"hello")).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp, Bytes::from_static(b"hello")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
@@ -5967,7 +6738,10 @@ mod test {
 		);
 
 		producer
-			.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"hello"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(producer.start),
+				Bytes::from_static(b"hello"),
+			))
 			.unwrap();
 		let producer = producer.finish().unwrap();
 
@@ -5979,6 +6753,139 @@ mod test {
 		let frame = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
 		assert_eq!(frame.timestamp, Timestamp::unscaled(0));
 		assert_eq!(frame.payload, Bytes::from_static(b"hello"));
+	}
+
+	/// `is_started()` must already be true by the moment `poll_started` wakes its waiter, across
+	/// every path that starts a group: a reader woken on `GroupState` release would otherwise see
+	/// `is_started() == false` while `poll_started` sees the started state and skips registering.
+	#[test]
+	fn is_started_is_visible_when_poll_started_wakes() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::task::{Wake, Waker};
+
+		struct Observe {
+			handle: Handle,
+			woken: AtomicBool,
+			started_on_wake: AtomicBool,
+		}
+
+		impl Wake for Observe {
+			fn wake(self: Arc<Self>) {
+				self.wake_by_ref();
+			}
+
+			fn wake_by_ref(self: &Arc<Self>) {
+				self.woken.store(true, Ordering::SeqCst);
+				if self.handle.is_started() {
+					self.started_on_wake.store(true, Ordering::SeqCst);
+				}
+			}
+		}
+
+		let check = |label: &str, handle: &Handle, start: Box<dyn FnOnce()>| {
+			let obs = Arc::new(Observe {
+				handle: handle.clone(),
+				woken: AtomicBool::new(false),
+				started_on_wake: AtomicBool::new(false),
+			});
+			let waiter = kio::Waiter::new(Waker::from(obs.clone()));
+			assert!(handle.poll_started(&waiter).is_pending(), "{label}: starts pending");
+			start();
+			assert!(obs.woken.load(Ordering::SeqCst), "{label}: poll_started waiter woke");
+			assert!(
+				obs.started_on_wake.load(Ordering::SeqCst),
+				"{label}: is_started() was false when poll_started woke"
+			);
+			assert!(
+				handle.poll_started(&kio::Waiter::noop()).is_ready(),
+				"{label}: ready after start"
+			);
+		};
+
+		// 1. write_frame
+		let mut producer = Info { start: 0 }.produce();
+		let handle = producer.handle.clone();
+		check(
+			"write_frame",
+			&handle,
+			Box::new(move || {
+				producer
+					.write_frame(Frame::new(
+						Timestamp::from_millis(10).unwrap(),
+						Bytes::from_static(b"a"),
+					))
+					.unwrap();
+			}),
+		);
+
+		// 2. write_frames
+		let mut producer = Info { start: 0 }.produce();
+		let handle = producer.handle.clone();
+		check(
+			"write_frames",
+			&handle,
+			Box::new(move || {
+				let mut frames = frame::Buffer::<1>::new();
+				frames
+					.push(Frame::new(
+						Timestamp::from_millis(10).unwrap(),
+						Bytes::from_static(b"a"),
+					))
+					.unwrap();
+				producer.write_frames(&mut frames).unwrap();
+			}),
+		);
+
+		// 3. create_frame (create_object)
+		let producer = Info { start: 0 }.produce();
+		let handle = producer.handle.clone();
+		check(
+			"create_frame",
+			&handle,
+			Box::new(move || {
+				let frame = producer
+					.create_frame(frame::Info {
+						size: 1,
+						timestamp: Timestamp::from_millis(10).unwrap(),
+					})
+					.unwrap();
+				drop(frame);
+			}),
+		);
+
+		// 4. finish on an empty group
+		let producer = Info { start: 0 }.produce();
+		let handle = producer.handle.clone();
+		check(
+			"finish",
+			&handle,
+			Box::new(move || {
+				let _ = producer.finish().unwrap();
+			}),
+		);
+
+		// 5. adopt_head (take_head / settle_head)
+		let mut donor = Info { start: 0 }.produce();
+		donor
+			.write_frame(Frame::new(
+				Timestamp::from_millis(10).unwrap(),
+				Bytes::from_static(b"a"),
+			))
+			.unwrap();
+		let handoff = donor.consume().handoff();
+		donor.abort(Error::Cancel).unwrap();
+		let head = handoff.head().expect("salvaged head");
+
+		let mut successor = Info { start: 0 }.produce();
+		successor.start_at(1).unwrap();
+		let handle = successor.handle.clone();
+		check(
+			"adopt_head",
+			&handle,
+			Box::new(move || {
+				successor.handle.adopt_head(&head);
+			}),
+		);
 	}
 
 	/// A track is all timed or all untimed, so a frame that doesn't match it is refused.
@@ -6006,18 +6913,21 @@ mod test {
 
 		let mut untimed = Info { start: 0 }.produce_untimed();
 		assert!(matches!(
-			untimed.write_frame(untimed.key_time(), Bytes::from_static(b"x")),
+			untimed.write_frame(Frame::new(untimed.key_time(), Bytes::from_static(b"x"))),
 			Err(Error::TimestampMismatch)
 		));
 
 		let mut timed = Info { start: 0 }.produce();
 		assert!(matches!(
-			timed.write_frame(crate::Timestamp::unscaled(timed.start), Bytes::from_static(b"x")),
+			timed.write_frame(Frame::new(
+				crate::Timestamp::unscaled(timed.start),
+				Bytes::from_static(b"x")
+			)),
 			Err(Error::TimestampMismatch)
 		));
 		// A scale-less frame carries its group's key, so another key is a mismatch.
 		assert!(matches!(
-			untimed.write_frame(Timestamp::unscaled(1), Bytes::from_static(b"x")),
+			untimed.write_frame(Frame::new(Timestamp::unscaled(1), Bytes::from_static(b"x"))),
 			Err(Error::TimestampMismatch)
 		));
 		assert!(matches!(
@@ -6027,6 +6937,36 @@ mod test {
 			}),
 			Err(Error::TimestampMismatch)
 		));
+	}
+
+	/// A keyed group's timed frame 0 sits at its key on every write path, or lite-07 could not carry
+	/// it; later frames only never decrease.
+	#[test]
+	fn a_timed_frame_0_off_its_key_is_refused() {
+		let at = |ms| Timestamp::from_millis(ms).unwrap();
+		let mut group = Info { start: 100 }.produce().keyed();
+		assert!(matches!(
+			group.write_frame(Frame::new(at(101), Bytes::from_static(b"x"))),
+			Err(Error::TimestampMismatch)
+		));
+		let mut frames = frame::Buffer::<1>::new();
+		frames.push(Frame::new(at(99), Bytes::from_static(b"x"))).unwrap();
+		assert!(matches!(group.write_frames(&mut frames), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			Info { start: 100 }.produce().keyed().create_frame(frame::Info {
+				size: 1,
+				timestamp: at(101)
+			}),
+			Err(Error::TimestampMismatch)
+		));
+		assert_eq!(group.frame_count(), 0);
+		group
+			.write_frame(Frame::new(at(100), Bytes::from_static(b"x")))
+			.unwrap();
+		group
+			.write_frame(Frame::new(at(150), Bytes::from_static(b"y")))
+			.unwrap();
+		group.finish().unwrap();
 	}
 
 	#[test]
@@ -6101,8 +7041,8 @@ mod test {
 			track.subscribe(track::Subscription::default().with_max(std::time::Duration::from_secs(3600)));
 		let groups: Vec<_> = (0..3)
 			.map(|key| {
-				let mut group = track.create_group(Info { start: key }).unwrap();
-				group.write_frame(group.key_time(), b"f".as_ref()).unwrap();
+				let mut group = track.create_empty(Info { start: key }).unwrap();
+				group.write_frame(Frame::new(group.key_time(), b"f".as_ref())).unwrap();
 				group.finish().unwrap()
 			})
 			.collect();
@@ -6150,7 +7090,7 @@ mod test {
 	fn abort_clears_cached_frames() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"data"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"data")))
 			.unwrap();
 
 		// A stale consumer that never reads must not pin the cached frames.
@@ -6178,10 +7118,16 @@ mod test {
 			let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 			let mut producer = Producer::new(Info::from(0u64), track::Info::default(), cache);
 			producer
-				.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"a"))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(producer.start),
+					Bytes::from_static(b"a"),
+				))
 				.unwrap();
 			producer
-				.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"b"))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(producer.start),
+					Bytes::from_static(b"b"),
+				))
 				.unwrap();
 			let handoff = producer.consume().handoff();
 			assert_eq!(handoff.head().map(|head| head.entries.len()), Some(2), "read live");
@@ -6209,7 +7155,10 @@ mod test {
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let mut producer = Producer::new(Info::from(0u64), track::Info::default(), cache);
 		producer
-			.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"a"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(producer.start),
+				Bytes::from_static(b"a"),
+			))
 			.unwrap();
 		let handoff = producer.consume().handoff();
 		producer.handle().abort(Error::Cancel).unwrap();
@@ -6235,7 +7184,10 @@ mod test {
 		);
 		let mut producer = Producer::new(Info::from(0u64), track::Info::default(), source);
 		producer
-			.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"a"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(producer.start),
+				Bytes::from_static(b"a"),
+			))
 			.unwrap();
 		let head = producer.consume().handoff().head().unwrap();
 
@@ -6263,7 +7215,10 @@ mod test {
 		let fail = |key: u64| {
 			let mut producer = Producer::new(Info::from(key), track::Info::default(), cache.clone());
 			producer
-				.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"a"))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(producer.start),
+					Bytes::from_static(b"a"),
+				))
 				.unwrap();
 			let handoff = producer.consume().handoff();
 			producer.abort(Error::Cancel).unwrap();
@@ -6292,7 +7247,10 @@ mod test {
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let mut producer = Producer::new(Info::from(0u64), track::Info::default(), cache);
 		producer
-			.write_frame(crate::Timestamp::unscaled(producer.start), Bytes::from_static(b"a"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(producer.start),
+				Bytes::from_static(b"a"),
+			))
 			.unwrap();
 		let handoff = producer.consume().handoff();
 		producer.handle().abort(Error::Cancel).unwrap();
@@ -6324,6 +7282,7 @@ mod test {
 				0,
 			)],
 			compressed: false,
+			meta: false,
 		};
 		adopter.adopt_head(&head);
 		assert_eq!(
@@ -6351,6 +7310,7 @@ mod test {
 			first_object: true,
 			entries: vec![entry; count],
 			compressed: false,
+			meta: false,
 		};
 		adopter.adopt_head(&head);
 		assert_eq!(adopter.state.read().offset, count, "the head's slots do not fit");
@@ -6382,6 +7342,7 @@ mod test {
 				},
 			],
 			compressed: false,
+			meta: false,
 		};
 		let wire = Wire {
 			sparse: false,
@@ -6389,7 +7350,7 @@ mod test {
 			first_id: 2,
 			extensions: true,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for wired_first in [true, false] {
@@ -6414,11 +7375,14 @@ mod test {
 			);
 			tail.mark_gap(2, None).unwrap();
 			assert!(
-				tail.handle.state.read().wire().unwrap().fetchable,
+				tail.handle.state.read().wire().unwrap().fetchable(),
 				"no gap below the stream"
 			);
-			tail.write_frame(crate::Timestamp::unscaled(tail.start), Bytes::from_static(b"c"))
-				.unwrap();
+			tail.write_frame(Frame::new(
+				crate::Timestamp::unscaled(tail.start),
+				Bytes::from_static(b"c"),
+			))
+			.unwrap();
 			let tail = tail.finish().unwrap();
 
 			let waiter = kio::Waiter::noop();
@@ -6461,6 +7425,7 @@ mod test {
 				Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(), 0),
 			],
 			compressed: false,
+			meta: false,
 		};
 		let pool = cache::Pool::unbounded();
 		let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
@@ -6472,7 +7437,7 @@ mod test {
 			first_id: 2,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();
@@ -6493,7 +7458,7 @@ mod test {
 		let mut writer = Info { start: 0 }.produce();
 		let producer = writer.handle();
 		writer
-			.write_frame(writer.key_time(), Bytes::from_static(b"data"))
+			.write_frame(Frame::new(writer.key_time(), Bytes::from_static(b"data")))
 			.unwrap();
 
 		// A stale consumer keeps the channel (and thus the cache) alive.
@@ -6515,7 +7480,7 @@ mod test {
 			let keep = writer.handle();
 			let producer = writer.handle();
 			writer
-				.write_frame(writer.key_time(), Bytes::from_static(b"data"))
+				.write_frame(Frame::new(writer.key_time(), Bytes::from_static(b"data")))
 				.unwrap();
 			let _consumer = producer.consume();
 			writer.abort(crate::Error::Cancel).unwrap();
@@ -6530,7 +7495,7 @@ mod test {
 			let mut writer = Info { start: 0 }.produce();
 			let producer = writer.handle();
 			writer
-				.write_frame(writer.key_time(), Bytes::from_static(b"data"))
+				.write_frame(Frame::new(writer.key_time(), Bytes::from_static(b"data")))
 				.unwrap();
 			let _consumer = producer.consume();
 			drop(writer);
@@ -6544,7 +7509,7 @@ mod test {
 	fn drop_finished_keeps_cached_frames() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"data"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"data")))
 			.unwrap();
 		let producer = producer.finish().unwrap();
 
@@ -6566,7 +7531,7 @@ mod test {
 		assert!(consumer.next_frame().now_or_never().is_none());
 
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"data"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"data")))
 			.unwrap();
 		producer.finish().unwrap();
 
@@ -6607,7 +7572,7 @@ mod test {
 		let frames = mebibytes(48);
 		for (index, frame) in frames.iter().enumerate() {
 			producer
-				.write_frame(crate::Timestamp::unscaled(producer.start), frame.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(producer.start), frame.clone()))
 				.unwrap();
 			let read = live.read_frame().now_or_never().unwrap().unwrap().unwrap();
 			assert_eq!(read.payload, *frame, "frame {index}");
@@ -6638,7 +7603,7 @@ mod test {
 		let slot = size_of::<Entry>();
 		let count = 2 * MAX_CACHE_BYTES as usize / slot;
 		for _ in 0..count {
-			producer.write_frame(Timestamp::ZERO, Bytes::new()).unwrap();
+			producer.write_frame(Frame::new(Timestamp::ZERO, Bytes::new())).unwrap();
 		}
 		let state = producer.handle.state.read();
 		assert!(state.held() > 0, "the front was shed");
@@ -6678,7 +7643,9 @@ mod test {
 	fn a_group_has_no_frame_cap() {
 		let mut producer = Info { start: 0 }.produce();
 		for _ in 0..10_000 {
-			producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"x")).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"x")))
+				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
 
@@ -6696,7 +7663,7 @@ mod test {
 		// Small frames keep Miri's per-byte cost down; shedding is per frame, not per byte.
 		for index in 0..4u8 {
 			producer
-				.write_frame(Timestamp::ZERO, Bytes::from(vec![index; 1024]))
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![index; 1024])))
 				.unwrap();
 		}
 		let freed = producer.handle.shed(u64::MAX, u64::MAX);
@@ -6713,7 +7680,9 @@ mod test {
 	#[cfg(feature = "async")]
 	fn clone_consumer_independent() {
 		let mut producer = Info { start: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
 
 		let mut c1 = producer.consume();
 		// Read one frame from c1
@@ -6722,7 +7691,9 @@ mod test {
 		// Clone c1, inheriting its index (past first frame).
 		let mut c2 = c1.clone();
 
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"b")))
+			.unwrap();
 		producer.finish().unwrap();
 
 		// c2 should get the second frame (inherited index)
@@ -6738,8 +7709,12 @@ mod test {
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let track = track::Info::timed().with_max_age(max_age);
 		let mut producer = Producer::new(Info { start: 0 }, track, cache);
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"b")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
@@ -6829,7 +7804,7 @@ mod test {
 		let mut producer = Info { start: 0 }.produce();
 		for i in 0..n {
 			producer
-				.write_frame(Timestamp::ZERO, Bytes::from(vec![i as u8; 4]))
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![i as u8; 4])))
 				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
@@ -6848,7 +7823,10 @@ mod test {
 	fn a_group_places_a_time_only_once_it_passes_it_or_finishes() {
 		let frame = |producer: &mut Producer, millis| {
 			producer
-				.write_frame(Timestamp::from_millis(millis).unwrap(), Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		};
 		let mut open = Info { start: 1000 }.produce();
@@ -6880,7 +7858,7 @@ mod test {
 	fn abort_after_finish_keeps_the_clean_end_for_a_drained_reader() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(Timestamp::ZERO, Bytes::from_static(b"hello"))
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"hello")))
 			.unwrap();
 		let producer = producer.finish_at(1).unwrap();
 
@@ -6907,8 +7885,12 @@ mod test {
 	#[cfg(feature = "async")]
 	fn finished_answers_for_the_cursor() {
 		let mut producer = Info { start: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"b")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		let mut drained = producer.consume();
@@ -6932,12 +7914,16 @@ mod test {
 		let mut producer = Info { start: 0 }.produce();
 		let frames = mebibytes(36);
 		for frame in &frames[..8] {
-			producer.write_frame(Timestamp::ZERO, frame.clone()).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, frame.clone()))
+				.unwrap();
 		}
 		let mut consumer = producer.consume();
 		consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
 		for frame in &frames[8..] {
-			producer.write_frame(Timestamp::ZERO, frame.clone()).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, frame.clone()))
+				.unwrap();
 		}
 		let held = producer.handle.state.read().held();
 		assert!((2..=8).contains(&held), "shed into the prefetch: {held}");
@@ -6954,7 +7940,9 @@ mod test {
 	fn interleave_read_and_next_frame() {
 		let mut producer = Info { start: 0 }.produce();
 		for i in 0..5u8 {
-			producer.write_frame(Timestamp::ZERO, Bytes::from(vec![i; 1])).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![i; 1])))
+				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
 
@@ -6978,8 +7966,12 @@ mod test {
 	#[cfg(feature = "async")]
 	fn read_frame_past_cleared_frames_does_not_panic() {
 		let mut producer = Info { start: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"b")))
+			.unwrap();
 
 		let mut consumer = producer.consume();
 		consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
@@ -7000,7 +7992,9 @@ mod test {
 	fn drop_with_partial_batch() {
 		let mut producer = Info { start: 0 }.produce();
 		for _ in 0..Prefetch::CAP {
-			producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"x")).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"x")))
+				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
 
@@ -7047,7 +8041,9 @@ mod test {
 
 		let start = kio::clock::now();
 		let mut producer = Info { start: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
 
 		kio::clock::sleep(Duration::from_millis(10)).await;
 		let mut chunked = producer
@@ -7075,11 +8071,11 @@ mod test {
 
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		let mut consumer = producer.consume();
-		let mut arrived = Vec::new();
+		let mut created = Vec::new();
 		while let Some(frame) = consumer.read_frame().await.unwrap() {
-			arrived.push(frame.arrived().duration_since(start).as_millis());
+			created.push(frame.created().duration_since(start).as_millis());
 		}
-		assert_eq!(arrived, [0, 20, 40, 40], "stamped on completion, a batch at its write");
+		assert_eq!(created, [0, 20, 40, 40], "stamped on completion, a batch at its write");
 	}
 
 	/// A group is stamped when it is created here, and a reader pulling it late from its track
@@ -7094,13 +8090,13 @@ mod test {
 			.create_track("test", None)
 			.unwrap();
 		let mut subscriber = track.subscribe(None);
-		let live = track.create_group(Info { start: 0 }).unwrap();
+		let live = track.create_empty(Info { start: 0 }).unwrap();
 
 		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
-		assert_eq!(alone.consume().arrived(), start);
+		assert_eq!(alone.consume().created(), start);
 		let group = subscriber.recv_group().await.unwrap().expect("the live group");
-		assert_eq!(group.arrived(), start);
-		assert_eq!(group.clone().arrived(), start, "a clone keeps it");
+		assert_eq!(group.created(), start);
+		assert_eq!(group.clone().created(), start, "a clone keeps it");
 
 		alone.finish().unwrap();
 		live.finish().unwrap();
@@ -7133,7 +8129,9 @@ mod test {
 	fn start_at_starts_the_group_later() {
 		let mut producer = Info { start: 0 }.produce();
 		producer.start_at(3).unwrap();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"d")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"d")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		// The frame landed at index 3, so the group's length counts the missing head.
@@ -7161,7 +8159,9 @@ mod test {
 	fn start_at_clamps_up_to_the_first_frame() {
 		let mut producer = Info { start: 0 }.produce();
 		producer.start_at(3).unwrap();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"d")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"d")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		let mut consumer = producer.consume().with_range(1..);
@@ -7179,7 +8179,9 @@ mod test {
 	fn end_at_caps_and_reopens() {
 		let mut producer = Info { start: 0 }.produce();
 		for i in 0..4u8 {
-			producer.write_frame(Timestamp::ZERO, Bytes::from(vec![i])).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![i])))
+				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
 
@@ -7210,7 +8212,9 @@ mod test {
 	fn frame_ranges_preserve_progress_and_make_inclusion_explicit() {
 		let mut producer = Info { start: 0 }.produce();
 		for i in 0..4u8 {
-			producer.write_frame(Timestamp::ZERO, Bytes::from(vec![i])).unwrap();
+			producer
+				.write_frame(Frame::new(Timestamp::ZERO, Bytes::from(vec![i])))
+				.unwrap();
 		}
 		let producer = producer.finish().unwrap();
 		let mut consumer = producer.consume();
@@ -7239,7 +8243,9 @@ mod test {
 	#[cfg(feature = "async")]
 	fn end_at_zero_is_empty() {
 		let mut producer = Info { start: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"x")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"x")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
@@ -7268,7 +8274,9 @@ mod test {
 			"the start never moves back"
 		);
 
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
 		assert!(matches!(producer.start_at(4), Err(Error::Closed)));
 		assert_eq!(producer.frame_count(), 4, "the frame landed at index 3");
 	}
@@ -7335,7 +8343,9 @@ mod test {
 	#[cfg(feature = "async")]
 	fn an_open_frame_reads_its_group() {
 		let mut producer = Info { start: 3 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
 		let mut consumer = producer.consume();
 
 		let mut frame = producer.create_frame(sized(1)).unwrap();
@@ -7380,7 +8390,9 @@ mod test {
 		assert!(producer.poll_closed(&waiter).is_pending());
 		assert!(demand.poll_closed(&waiter).is_pending());
 
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, Bytes::from_static(b"a")))
+			.unwrap();
 		let producer = producer.finish().unwrap();
 		assert!(matches!(handle.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.poll_closed(&waiter), Poll::Ready(Ok(()))));
@@ -7592,19 +8604,19 @@ mod test {
 
 		let frames = mebibytes(80);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), frames[0].clone())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frames[0].clone()))
 			.unwrap();
 		assert_eq!(read_plain(&mut plain).unwrap().unwrap(), frames[0]);
 		// 34 frames behind, past the stored tail but within the inflated one: the slices it
 		// needs inflate before they go.
 		for frame in &frames[1..35] {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), frame.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame.clone()))
 				.unwrap();
 		}
 		for (index, frame) in frames.iter().enumerate().skip(35) {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), frame.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame.clone()))
 				.unwrap();
 			let read = read_plain(&mut plain).unwrap().unwrap();
 			assert_eq!(read, frames[index - 34], "frame {}", index - 34);
@@ -7628,7 +8640,7 @@ mod test {
 		let mut group = compressed_group(&pool);
 		for frame in &mebibytes(40) {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), frame.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame.clone()))
 				.unwrap();
 		}
 		let held = group.handle.state.read().held();
@@ -7653,12 +8665,164 @@ mod test {
 		let mut plain = group.consume();
 		for _ in 0..1_000 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::new())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), Bytes::new()))
 				.unwrap();
 			assert!(read_plain(&mut plain).unwrap().unwrap().is_empty());
 		}
 		let flate = group.handle.state.read().flate.as_ref().unwrap().plain.clone();
 		assert!(flate.lock().bytes >= 1_000 * size_of::<Entry>() as u64);
+	}
+
+	/// A group of four frames whose slices are all inflated, with the pace each frame ends at.
+	/// No reader took any, so nothing is owed to the pace yet.
+	#[cfg(feature = "async")]
+	fn inflated_group(pool: &cache::Pool) -> (Producer, Arc<Plain>, Vec<u64>) {
+		let mut group = compressed_group(pool);
+		for index in 0..4 {
+			group
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(index)))
+				.unwrap();
+		}
+		take_slices(&group.handle, 3).run(&stats::Meter::default());
+		let state = group.handle.state.read();
+		let ends = (0..4).map(|index| state.entry(index).unwrap().end).collect();
+		let copy = state.flate.as_ref().unwrap().plain.clone();
+		drop(state);
+		assert_eq!(copy.len.load(Ordering::Acquire), 4, "every slice inflated");
+		(group, copy, ends)
+	}
+
+	/// A stream resumed past frames the copy shed still raises a lower frame to the highest of
+	/// them, as one that started at frame 0 did.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_highest_below_counts_shed_frames() {
+		let cache = cache::Track::new(
+			cache::Pool::unbounded(),
+			Default::default(),
+			Default::default(),
+			kio::Weak::new(),
+		);
+		let legacy = track::Info {
+			legacy: true,
+			..track::Info::timed()
+		};
+		let mut group = Producer::new(Info::from(0u64), legacy, cache);
+		for at in [0, 40, 20] {
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), b"x".as_slice()))
+				.unwrap();
+		}
+		let consumer = group.consume();
+		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
+		group.handle.state.write().ok().unwrap().shed_frames(2, true);
+		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
+		assert_eq!(consumer.highest_below(3), Some(Timestamp::from_millis(40).unwrap()));
+	}
+
+	/// A taken-frame shed drops the inflated frames of the slices a reader took along with the
+	/// slices, and stops at the first frame that reader has yet to take.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
+		let pool = cache::Pool::unbounded();
+		let (group, plain, ends) = inflated_group(&pool);
+		let billed = plain.bill.size();
+		// Frames 0 and 1 are all that is held of the slices, as after a long group's tail shed.
+		group.handle.state.write().ok().unwrap().shed_frames(2, true);
+		group.handle.state.read().pace.took(ends[0]);
+
+		group.handle.shed_taken();
+		assert_eq!(plain.lock().base, 1, "only the frame its reader took went");
+		assert!(plain.bill.size() < billed, "the inflated frame was billed");
+		assert_eq!(plain.get(1).unwrap(), verbose(1), "an owed frame stayed");
+
+		group.handle.state.read().pace.took(ends[3]);
+		group.handle.shed_taken();
+		let state = plain.lock();
+		assert_eq!(
+			(state.base, state.frames.len()),
+			(4, 0),
+			"every frame a reader took went"
+		);
+		assert_eq!(state.bytes, 0);
+		drop(state);
+		assert!(matches!(plain.get(0), Err(Error::Evicted)));
+		assert_eq!(group.handle.state.read().held(), 4, "the slices went too");
+	}
+
+	/// A copy whose content other copies share leaves the inflated frames alone: a sibling's
+	/// reader, on its own pace scale, may still be owed them, and cannot inflate them again.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_taken_shed_leaves_inflated_frames_shared_content_holds() {
+		let pool = cache::Pool::unbounded();
+		let (group, plain, ends) = inflated_group(&pool);
+		group.handle.activate_content().unwrap().unwrap();
+		group.handle.state.read().pace.took(ends[3]);
+
+		group.handle.shed_taken();
+		assert_eq!(plain.lock().base, 0, "a shared inflated copy was shed");
+		assert_eq!(group.handle.state.read().held(), 4, "the slices still went");
+	}
+
+	/// Once a job that pinned frames from a reclaim is done, the edge lists again for them, even
+	/// when every slice they came from is shed and its reader's progress shows nothing new.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_finished_job_relists_the_frames_it_pinned() {
+		let pool = cache::Pool::unbounded();
+		let cache = cache::Track::new(
+			pool.clone(),
+			Default::default(),
+			cache::Edges::new(Some(1 << 30)),
+			kio::Weak::new(),
+		);
+		let mut group = Producer::new(
+			Info::from(0u64),
+			track::Info::default().with_compression(crate::track::Compression::Deflate),
+			cache.clone(),
+		);
+		for index in 0..4 {
+			group
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(index)))
+				.unwrap();
+		}
+		// Inflated without telling the session, so only the job's drop can list the edge.
+		take_slices(&group.handle, 3).inflate(&stats::Meter::default());
+		let end = group.handle.state.read().entry(3).unwrap().end;
+		// Taken before the copy is the live edge, so it lists nothing; a reclaim that visited
+		// it meanwhile would have left it unlisted the same way.
+		group.handle.state.read().pace.took(end);
+		group.handle.state.write().ok().unwrap().charge.promote();
+		assert!(!cache.listed());
+
+		let job = take_slices(&group.handle, 2);
+		assert!(!cache.listed(), "a job in flight listed the edge");
+		drop(job);
+		assert!(cache.listed(), "the pinned frames went unreported");
+	}
+
+	/// A taken-frame shed never passes the frames an inflate job in flight has yet to take: the
+	/// job reads them back once the group's guard is released, after its slices were counted
+	/// taken, and a later reader reaches the rest only once the job is done.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_taken_shed_leaves_the_frames_of_a_job_in_flight() {
+		let pool = cache::Pool::unbounded();
+		let (group, plain, ends) = inflated_group(&pool);
+		let job = take_slices(&group.handle, 2);
+		group.handle.state.read().pace.took(ends[3]);
+
+		group.handle.shed_taken();
+		assert_eq!(plain.lock().base, 2, "a frame the job needs went");
+		job.run(&stats::Meter::default());
+		assert_eq!(job.get(2).unwrap(), verbose(2));
+		assert_eq!(job.get(3).unwrap(), verbose(3));
+
+		drop(job);
+		group.handle.shed_taken();
+		assert_eq!(plain.lock().base, 4, "the finished job still pinned its frames");
 	}
 
 	/// A batch of large frames that deflate to almost nothing stays within one tail of
@@ -7672,7 +8836,7 @@ mod test {
 		let frame = Bytes::from(vec![7u8; 31 << 20]);
 		for _ in 0..8 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), frame.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame.clone()))
 				.unwrap();
 		}
 		let group = group.finish().unwrap();
@@ -7699,7 +8863,7 @@ mod test {
 		let info = track::Info::default().with_compression(crate::track::Compression::Deflate);
 		let mut concurrent = Producer::new(0u64.into(), info.clone(), account.clone());
 		concurrent
-			.write_frame(crate::Timestamp::unscaled(concurrent.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(concurrent.start), verbose(0)))
 			.unwrap();
 		for key in 1..5u64 {
 			let mut group = Producer::new(key.into(), info.clone(), account.clone());
@@ -7708,7 +8872,7 @@ mod test {
 			let slices: Vec<_> = frames.iter().map(|frame| reference.frame(frame)).collect();
 			for frame in &frames {
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), frame.clone())
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame.clone()))
 					.unwrap();
 			}
 			let group = group.finish().unwrap();
@@ -7724,7 +8888,7 @@ mod test {
 			}
 		}
 		concurrent
-			.write_frame(crate::Timestamp::unscaled(concurrent.start), verbose(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(concurrent.start), verbose(1)))
 			.unwrap();
 		let mut reader = concurrent.consume();
 		assert_eq!(read_plain(&mut reader).unwrap().unwrap(), verbose(0));
@@ -7744,7 +8908,7 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let mut group = compressed_group(&pool);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		// A chunked frame is invisible until its last chunk, then compressed whole.
 		let mut frame = group.create_frame(untimed(verbose(1).len())).unwrap();
@@ -7753,7 +8917,7 @@ mod test {
 		}
 		group = frame.finish().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(2))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(2)))
 			.unwrap();
 		let group = group.finish().unwrap();
 
@@ -7772,7 +8936,7 @@ mod test {
 		);
 		for index in 0..3 {
 			reference
-				.write_frame(crate::Timestamp::unscaled(reference.start), verbose(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(reference.start), verbose(index)))
 				.unwrap();
 		}
 		let _reference = reference.finish().unwrap();
@@ -7831,10 +8995,10 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let fail = |group: &mut Producer| {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 				.unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), verbose(1))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(1)))
 				.unwrap();
 			let handoff = group.consume().handoff();
 			group.handle().abort(Error::Cancel).unwrap();
@@ -7899,7 +9063,7 @@ mod test {
 			let mut group = compressed_group(&pool);
 			for index in 0..3 {
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), verbose(index))
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(index)))
 					.unwrap();
 			}
 			group.finish().unwrap()
@@ -7942,7 +9106,7 @@ mod test {
 		released.bound(Bounds { start: 0, end: Some(2) }).unwrap();
 		for index in 0..2 {
 			released
-				.write_frame(crate::Timestamp::unscaled(released.start), verbose(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(released.start), verbose(index)))
 				.unwrap();
 		}
 		let released = released.finish().unwrap();
@@ -7951,7 +9115,7 @@ mod test {
 		survivor.handle.share_content(content);
 		for index in 0..3 {
 			survivor
-				.write_frame(crate::Timestamp::unscaled(survivor.start), verbose(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(survivor.start), verbose(index)))
 				.unwrap();
 		}
 		let survivor = survivor.finish().unwrap();
@@ -7993,7 +9157,7 @@ mod test {
 		let mut group = compressed_group(&pool).with_meter(meter);
 
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		let mut batch = frame::Buffer::<2>::new();
 		for index in 1..3 {
@@ -8024,7 +9188,7 @@ mod test {
 		let mut group = compressed_group(&pool);
 		for index in 0..2 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), verbose(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(index)))
 				.unwrap();
 		}
 		let mut reader = group.consume();
@@ -8052,6 +9216,7 @@ mod test {
 			first_object: true,
 			entries: vec![entry; 64],
 			compressed: false,
+			meta: false,
 		};
 		let before = adopter.state.read().charge.size();
 		adopter.adopt_head(&head);
@@ -8072,12 +9237,12 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let mut group = compressed_group(&pool);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		let stored = group.handle.state.read().charge.size() + Flate::RELEASE_HEAP;
 		assert_eq!(group.handle.cache_size(), stored + flate::ENCODER_HEAP);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(1)))
 			.unwrap();
 
 		// The read inflates both frames ahead, but the open group may still get a third.
@@ -8100,12 +9265,12 @@ mod test {
 		// A finished group's decoder goes with the last frame it inflates.
 		let mut group = compressed_group(&pool);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		let mut reader = group.consume();
 		assert_eq!(read_plain(&mut reader).unwrap().unwrap(), verbose(0));
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(1)))
 			.unwrap();
 		let group = group.finish().unwrap();
 		let stored = group.handle.state.read().charge.size() + Flate::RELEASE_HEAP;
@@ -8115,10 +9280,10 @@ mod test {
 		// So does one whose reader took the last slice before the group finished.
 		let mut group = compressed_group(&pool);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(1)))
 			.unwrap();
 		let job = take_slices(&group.handle, 1);
 		let group = group.finish().unwrap();
@@ -8135,7 +9300,7 @@ mod test {
 		let mut group = compressed_group(&pool);
 		group.start_at(1).unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(1)))
 			.unwrap();
 		let group = group.finish().unwrap();
 
@@ -8158,10 +9323,10 @@ mod test {
 			let info = track::Info::default().with_compression(compression);
 			let mut first = Producer::new(Info::from(0u64), info.clone(), cache.clone());
 			first
-				.write_frame(crate::Timestamp::unscaled(first.start), verbose(0))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), verbose(0)))
 				.unwrap();
 			first
-				.write_frame(crate::Timestamp::unscaled(first.start), verbose(1))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), verbose(1)))
 				.unwrap();
 			let content = first.handle.activate_content().unwrap().unwrap();
 			let copy = || {
@@ -8172,7 +9337,7 @@ mod test {
 
 			let mut whole = copy();
 			assert!(matches!(
-				whole.write_frame(crate::Timestamp::unscaled(whole.start), verbose(10)),
+				whole.write_frame(Frame::new(crate::Timestamp::unscaled(whole.start), verbose(10))),
 				Err(Error::ProtocolViolation)
 			));
 			assert!(whole.handle.is_aborted());
@@ -8235,9 +9400,22 @@ mod test {
 	}
 
 	impl Expiry for Switch {
-		fn is_expired(&self, _: Option<&crate::model::resume::Recover>, waiter: &kio::Waiter) -> bool {
+		fn is_expired(
+			&self,
+			_: Option<&crate::model::resume::Recover>,
+			waiter: &kio::Waiter,
+		) -> Option<std::time::Duration> {
 			waiter.register(&mut self.0.1.lock().unwrap());
-			self.0.0.load(Ordering::Relaxed)
+			self.0.0.load(Ordering::Relaxed).then_some(std::time::Duration::ZERO)
+		}
+
+		fn aged(
+			&self,
+			_: std::time::Duration,
+			recover: Option<&crate::model::resume::Recover>,
+			waiter: &kio::Waiter,
+		) -> bool {
+			self.is_expired(recover, waiter).is_some()
 		}
 
 		fn for_track(&self, _: &track::Consumer) -> Arc<dyn Expiry> {
@@ -8259,7 +9437,7 @@ mod test {
 	fn a_drained_unfinished_group_expires_as_old() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"a"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"a")))
 			.unwrap();
 
 		let expired = Switch::default();
@@ -8303,7 +9481,7 @@ mod test {
 	fn an_idle_frame_read_parks_for_the_task_polling_it() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"a"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"a")))
 			.unwrap();
 		let mut group = producer.consume();
 		let first = Arc::new(Woken::default());
@@ -8318,7 +9496,7 @@ mod test {
 		let moved = kio::Waiter::new(other.clone().into());
 		assert!(group.poll_read_frame(&moved).is_pending());
 		producer
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"b"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"b")))
 			.unwrap();
 		assert!(other.take(), "the next frame wakes the task that polled last");
 		assert!(matches!(group.poll_read_frame(&moved), Poll::Ready(Ok(Some(_)))));
@@ -8333,7 +9511,7 @@ mod test {
 		for payload in [b"a", b"b", b"c"] {
 			assert!(group.poll_read_frame(&waiter).is_pending());
 			producer
-				.write_frame(crate::Timestamp::ZERO, Bytes::from_static(payload))
+				.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(payload)))
 				.unwrap();
 			assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		}
@@ -8374,7 +9552,7 @@ mod test {
 		let mut producer = Info { start: 0 }.produce();
 		for payload in [b"a", b"b"] {
 			producer
-				.write_frame(crate::Timestamp::ZERO, Bytes::from_static(payload))
+				.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(payload)))
 				.unwrap();
 		}
 		let waiter = kio::Waiter::noop();
@@ -8399,7 +9577,7 @@ mod test {
 		let mut reader = producer.consume();
 		for payload in [b"a", b"b"] {
 			producer
-				.write_frame(crate::Timestamp::ZERO, Bytes::from_static(payload))
+				.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(payload)))
 				.unwrap();
 		}
 		producer.finish().unwrap();
@@ -8421,7 +9599,7 @@ mod test {
 			let handle = producer.handle();
 			for _ in 0..frames {
 				producer
-					.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"x"))
+					.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"x")))
 					.unwrap();
 			}
 			producer.finish().unwrap();
@@ -8435,7 +9613,7 @@ mod test {
 	fn a_fully_read_group_still_reports_its_expiry() {
 		let mut producer = Info { start: 0 }.produce();
 		producer
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"a"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"a")))
 			.unwrap();
 		let producer = producer.finish().unwrap();
 
@@ -8460,7 +9638,7 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let mut group = compressed_group(&pool);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), verbose(0))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), verbose(0)))
 			.unwrap();
 		let group = group.finish().unwrap();
 		let job = take_slices(&group.handle, 0);

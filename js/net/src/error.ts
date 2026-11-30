@@ -5,6 +5,7 @@
  */
 
 import type { Duration } from "@moq/clock";
+import { transportOf } from "./connection/transport.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import { TimeoutError } from "./util/timeout.ts";
@@ -91,6 +92,8 @@ export const StreamCode = Object.freeze(
 		TooFarBehind: 0x5 as StreamCode,
 		/** The track's content could not be parsed. */
 		MalformedTrack: 0x12 as StreamCode,
+		/** The request asks what the publisher can't serve on this track, such as a time on a live-only one. */
+		NotSupported: 0x30 as StreamCode,
 		/** The peer took too long to answer a control request. */
 		ControlTimeout: 0x31 as StreamCode,
 		/** The requested broadcast or track does not exist at the peer. */
@@ -109,6 +112,8 @@ export const StreamCode = Object.freeze(
 		GroupTooLarge: 0x32 as StreamCode,
 		/** A frame's timedness or timestamp doesn't match its track's timescale. */
 		TimestampMismatch: 0x39 as StreamCode,
+		/** The group start will never be produced (declared skipped, or a discontinuity). */
+		Skip: 0x3a as StreamCode,
 	} as const),
 );
 
@@ -337,7 +342,12 @@ export { Session as SessionError, Stream as StreamError, TooFarBehind as Lagged 
 /** The WebTransport-shaped fields a stream reset code arrives in. */
 type StreamErrorLike = { source?: unknown; streamErrorCode?: unknown };
 
-function streamCode(err: unknown): StreamCode | undefined {
+/**
+ * The raw code a transport's stream error carries, or undefined for any other error.
+ *
+ * @internal
+ */
+export function streamCode(err: unknown): StreamCode | undefined {
 	if (typeof err !== "object" || err === null) return undefined;
 
 	const { source, streamErrorCode } = err as StreamErrorLike;
@@ -618,6 +628,23 @@ export function closeError(quic: WebTransport): Promise<Error> {
  */
 export function sessionClosed(err: unknown): boolean {
 	return typeof err === "object" && err !== null && (err as { source?: unknown }).source === "session";
+}
+
+/**
+ * Whether a stream of `quic` failed because the peer reset or stopped it without an application
+ * code of its own, as a browser reports a closing session's WT_SESSION_GONE (as code 0), either raw
+ * or through {@link fromTransport}, rather than on a local error, a session close, or a reset with a
+ * code. Only native WebTransport cannot tell the two apart: the WebSocket fallback reports a
+ * session's close as such, so a code-0 reset there is the peer's internal error.
+ *
+ * @internal
+ */
+export function peerEnded(quic: WebTransport, err: unknown): boolean {
+	if (transportOf(quic) !== "webtransport") return false;
+	const raw = err instanceof Stream ? err.cause : err;
+	if (typeof raw !== "object" || raw === null) return false;
+	const { source, streamErrorCode } = raw as StreamErrorLike;
+	return source === "stream" && (streamErrorCode === 0 || streamErrorCode === null);
 }
 
 /**

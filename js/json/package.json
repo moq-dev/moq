@@ -28,8 +28,8 @@
 		"zod": "^4.5.0"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
-		"fast-check": "^4.10.2",
+		"@types/bun": "^1.4.5",
+		"fast-check": "^4.11.0",
 		"typescript": "7.0.2"
 	}
 }

@@ -3,21 +3,22 @@
 //! A subscription survives its route changing, end to end over real sessions.
 //!
 //! A publisher `P` is pulled by two relays `A` and `B`, both of which re-advertise
-//! it to the subscribing relay `R`. Both routes carry `P`'s instance, so `R` may resume
+//! it to the subscribing relay `R`. Both routes carry `P`'s identity, so `R` may resume
 //! a subscription served through one onto the other. The reader on `R` must see
 //! every frame exactly once, in order, whether the route changes between groups or
 //! in the middle of one, and however it changes.
 //!
-//! Only lite-07 carries the instance. Older lite versions and moq-transport carry none,
+//! Only lite-07 carries the identity. Older lite versions and moq-transport carry none,
 //! so `R` mints one per route and cannot tell the two serve the same bytes: its
 //! subscription stays on its route and ends with it, while a better route restarts the
 //! path for new requests.
 //!
-//! Two publishers sharing one stable instance, a redundant pair, are one source the
+//! Two publishers sharing one stable identity, a redundant pair, are one source the
 //! same way.
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -266,7 +267,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	let mut seen = Vec::new();
 
 	// Group 0 in full through `A`.
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(0, frame)).unwrap();
 		expected.push((0, payload(0, frame)));
@@ -283,7 +284,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	if split == 0 {
 		topology.trigger(trigger).await;
 	}
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		if frame == split && split != 0 {
 			topology.trigger(trigger).await;
@@ -295,7 +296,7 @@ async fn route_change(version: &str, trigger: Trigger, position: Position) {
 	group.finish().unwrap();
 
 	// Group 2 entirely through the replacement.
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(2, frame)).unwrap();
 		expected.push((2, payload(2, frame)));
@@ -332,7 +333,7 @@ async fn route_flaps(version: &str) {
 	let triggers = [Trigger::BetterRoute, Trigger::BetterRouteDies, Trigger::Disconnect];
 	let mut expected = Vec::new();
 	let mut seen = Vec::new();
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES * (triggers.len() as u64 + 1) {
 		if frame % FRAMES == FRAMES / 2
 			&& let Some(trigger) = triggers.get((frame / FRAMES) as usize)
@@ -350,16 +351,16 @@ async fn route_flaps(version: &str) {
 	assert!(rx.try_recv().is_err(), "{version}: trailing delivery");
 }
 
-/// A wire without instances: the subscription stays on `A` while `B` stands by, and
+/// A wire without identities: the subscription stays on `A` while `B` stands by, and
 /// ends when `A`'s route goes instead of resuming through `B`. A re-request then
 /// lands on `B`.
-async fn route_dies_without_instances(version: &str, trigger: Trigger) {
+async fn route_dies_without_identities(version: &str, trigger: Trigger) {
 	let version: Version = version.parse().unwrap();
 	let (mut topology, sub) = Topology::new(version).await;
 	let mut rx = read(sub);
 	topology.standby().await;
 
-	let mut group = topology.track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&topology.track);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(0, frame)).unwrap();
 		assert_eq!(next(&mut rx).await, (0, payload(0, frame)), "{version}");
@@ -367,8 +368,7 @@ async fn route_dies_without_instances(version: &str, trigger: Trigger) {
 	group.finish().unwrap();
 
 	topology.trigger(trigger).await;
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(1, 0)).unwrap();
+	let mut group = topology.track.append_next(payload(1, 0)).unwrap();
 	settle().await;
 	match kio::clock::timeout(Duration::from_secs(10), rx.next())
 		.await
@@ -390,18 +390,17 @@ async fn route_dies_without_instances(version: &str, trigger: Trigger) {
 		.expect("B serves a re-request");
 	let sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
-	group.write_frame(group.at_start(), payload(1, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(1, 1))).unwrap();
 	group.finish().unwrap();
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(2, 0)).unwrap();
+	let _group = topology.track.append_next(payload(2, 0)).unwrap();
 	while next(&mut rx).await != (2, payload(2, 0)) {}
 }
 
 /// `P1 -> A -> R` serves `live`, while `P2 -> B -> R` stands by under another
-/// instance. A follower on `D`, one wire hop beyond `R`, sees the version's restart
+/// identity. A follower on `D`, one wire hop beyond `R`, sees the version's restart
 /// when `A`'s session dies or it withdraws the route after losing `P1`. Its old
 /// subscription fails, and a fresh request reads `P2`'s own bytes.
-async fn route_dies_across_instances(version: &str, trigger: Trigger) {
+async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 	let version: Version = version.parse().unwrap();
 	let publisher_a = produce_origin(1);
 	let publisher_b = produce_origin(2);
@@ -417,7 +416,7 @@ async fn route_dies_across_instances(version: &str, trigger: Trigger) {
 		.unwrap();
 	let track_a = broadcast_a.broadcast().create_track("video", timed()).unwrap();
 	let track_b = broadcast_b.broadcast().create_track("video", timed()).unwrap();
-	assert_ne!(broadcast_a.instance(), broadcast_b.instance());
+	assert_ne!(broadcast_a.identity(), broadcast_b.identity());
 
 	let p_to_a = link(version, &publisher_a, &relay_a).await;
 	let _p_to_b = link(version, &publisher_b, &relay_b).await;
@@ -439,18 +438,17 @@ async fn route_dies_across_instances(version: &str, trigger: Trigger) {
 		.available()
 		.await
 		.unwrap()
-		.expect("the first change is an instance");
+		.expect("the first change is an identity");
 	let sub = first.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
 
 	// A local preference keeps `B` on standby even on versions that carry no
-	// cost, where equal-length routes of different instances rank by a hash.
+	// cost, where equal-length routes of different identities rank by a hash.
 	let standby = relay.clone().with_priority(origin::Priority::new(-1));
 	let _b_to_r = link(version, &relay_b, &standby).await;
 	settle().await;
 
-	let mut group = track_a.append_next().unwrap();
-	group.write_frame(group.at_start(), tagged("A", 0, 0)).unwrap();
+	let group = track_a.append_next(tagged("A", 0, 0)).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut rx).await, (0, tagged("A", 0, 0)), "{version}");
 
@@ -467,7 +465,7 @@ async fn route_dies_across_instances(version: &str, trigger: Trigger) {
 	}
 
 	// Inspect the downstream cursor, not R's model: older wires carry end/start,
-	// while lite-07 starts the next instance before ending the last. An in-place
+	// while lite-07 starts the next identity before ending the last. An in-place
 	// update must fail here.
 	if version.alpn() == "moq-lite-07-wip" {
 		match announced.next().await.expect("announced") {
@@ -478,9 +476,9 @@ async fn route_dies_across_instances(version: &str, trigger: Trigger) {
 			} => {
 				assert_eq!(announce.prefix.as_str(), "live");
 				assert_eq!(
-					announce.route.instance(),
-					&broadcast_b.instance(),
-					"{version} {trigger:?}: restarted onto the wrong instance"
+					announce.route.identity(),
+					&broadcast_b.identity(),
+					"{version} {trigger:?}: restarted onto the wrong identity"
 				);
 			}
 			other => panic!("{version} {trigger:?}: expected a restart, got {other:?}"),
@@ -522,13 +520,12 @@ async fn route_dies_across_instances(version: &str, trigger: Trigger) {
 	assert!(!second.is_clone(&first), "{version}: joined the replaced broadcast");
 	let sub = second.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
-	let mut group = track_b.append_next().unwrap();
-	group.write_frame(group.at_start(), tagged("B", 0, 0)).unwrap();
+	let group = track_b.append_next(tagged("B", 0, 0)).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut rx).await, (0, tagged("B", 0, 0)), "{version} {trigger:?}");
 }
 
-/// A wire without instances: a better route is another source. `R` restarts the path, the
+/// A wire without identities: a better route is another source. `R` restarts the path, the
 /// subscription already on `A` stays there, and a re-request lands on the better route.
 async fn better_route_restarts(version: &str) {
 	let version: Version = version.parse().unwrap();
@@ -546,8 +543,7 @@ async fn better_route_restarts(version: &str) {
 		other => panic!("{version}: expected the route, got {other:?}"),
 	}
 
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(0, 0)).unwrap();
+	let mut group = topology.track.append_next(payload(0, 0)).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 0)), "{version}");
 	let incumbent = consumer.request("live", None).await.unwrap();
 
@@ -562,7 +558,7 @@ async fn better_route_restarts(version: &str) {
 	}
 
 	// The incumbent's subscription carries on through `A`.
-	group.write_frame(group.at_start(), payload(0, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(0, 1))).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 1)), "{version}");
 
 	// A re-request resolves the better route on a fresh broadcast.
@@ -571,8 +567,7 @@ async fn better_route_restarts(version: &str) {
 	let sub = replaced.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut fresh = read(sub);
 	group.finish().unwrap();
-	let mut group = topology.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(1, 0)).unwrap();
+	let _group = topology.track.append_next(payload(1, 0)).unwrap();
 	while next(&mut fresh).await != (1, payload(1, 0)) {}
 	assert_eq!(
 		next(&mut rx).await,
@@ -594,15 +589,15 @@ macro_rules! route_change_tests {
 				}
 
 				#[kio::test]
-				async fn disconnect_restarts_another_instance() {
-					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_instances($version, Trigger::Disconnect))
+				async fn disconnect_restarts_another_identity() {
+					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_identities($version, Trigger::Disconnect))
 						.await
 						.expect("timed out");
 				}
 
 				#[kio::test]
-				async fn unannounce_restarts_another_instance() {
-					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_instances($version, Trigger::Unannounce))
+				async fn unannounce_restarts_another_identity() {
+					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_identities($version, Trigger::Unannounce))
 						.await
 						.expect("timed out");
 				}
@@ -654,37 +649,37 @@ macro_rules! pinned_tests {
 				use super::*;
 
 				async fn run(trigger: Trigger) {
-					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_instances($version, trigger))
+					kio::clock::timeout(TEST_TIMEOUT, route_dies_across_identities($version, trigger))
 						.await
 						.expect("timed out");
 				}
 
 				#[kio::test]
-				async fn disconnect_restarts_another_instance() {
+				async fn disconnect_restarts_another_identity() {
 					run(Trigger::Disconnect).await;
 				}
 
 				#[kio::test]
-				async fn unannounce_restarts_another_instance() {
+				async fn unannounce_restarts_another_identity() {
 					run(Trigger::Unannounce).await;
 				}
 
-				/// Two routes to one publication are still different instances on these wires.
+				/// Two routes to one publication are still different identities on these wires.
 				#[kio::test]
 				async fn disconnect_ends_the_subscription() {
-					kio::clock::timeout(TEST_TIMEOUT, route_dies_without_instances($version, Trigger::Disconnect))
+					kio::clock::timeout(TEST_TIMEOUT, route_dies_without_identities($version, Trigger::Disconnect))
 						.await
 						.expect("timed out");
 				}
 
 				#[kio::test]
 				async fn unannounce_ends_the_subscription() {
-					kio::clock::timeout(TEST_TIMEOUT, route_dies_without_instances($version, Trigger::Unannounce))
+					kio::clock::timeout(TEST_TIMEOUT, route_dies_without_identities($version, Trigger::Unannounce))
 						.await
 						.expect("timed out");
 				}
 
-				/// A better route under another instance wins new requests and announces as a
+				/// A better route under another identity wins new requests and announces as a
 				/// restart, while the incumbent's subscriptions continue.
 				#[kio::test]
 				async fn better_route_keeps_the_incumbent() {
@@ -730,8 +725,12 @@ async fn lagging_route_dies(version: Version) {
 		let preferences = track::Subscription::default().with_max(Duration::from_secs(60));
 		remote.track("video").unwrap().subscribe(preferences).await.unwrap()
 	}
-	fn write(group: &mut moq_net::group::Producer, key: u64, frame: u64) {
-		let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
+	// A group is keyed by its frame 0's millisecond.
+	fn start(key: u64) -> u64 {
+		1_000 + key * 100
+	}
+	fn write(group: &mut support::LazyGroup, key: u64, frame: u64) {
+		let timestamp = Timestamp::from_millis(start(key) + frame).unwrap();
 		group.write_frame(timestamp, payload(key, frame)).unwrap();
 	}
 
@@ -754,25 +753,25 @@ async fn lagging_route_dies(version: Version) {
 	let b_r = lagged(version, &b, &r, Duration::ZERO).await;
 	settle().await;
 
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	for frame in 0..4 {
 		write(&mut group, 0, frame);
 	}
 	group.finish().unwrap();
 	for frame in 0..4 {
-		assert_eq!(next(&mut rx).await, (0, payload(0, frame)), "{version}");
+		assert_eq!(next(&mut rx).await, (start(0), payload(0, frame)), "{version}");
 	}
 
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	write(&mut group, 1, 0);
 	write(&mut group, 1, 1);
-	assert_eq!(next(&mut rx).await, (1, payload(1, 0)), "{version}");
-	assert_eq!(next(&mut rx).await, (1, payload(1, 1)), "{version}");
+	assert_eq!(next(&mut rx).await, (start(1), payload(1, 0)), "{version}");
+	assert_eq!(next(&mut rx).await, (start(1), payload(1, 1)), "{version}");
 	// P moves on while A is still behind.
 	write(&mut group, 1, 2);
 	write(&mut group, 1, 3);
 	group.finish().unwrap();
-	let mut group = track.append_next().unwrap();
+	let mut group = support::LazyGroup::append(&track);
 	for frame in 0..FRAMES {
 		write(&mut group, 2, frame);
 	}
@@ -785,10 +784,10 @@ async fn lagging_route_dies(version: Version) {
 		.map(|frame| (1, frame))
 		.chain((0..FRAMES).map(|frame| (2, frame)))
 	{
-		let timestamp = Timestamp::from_millis(1_000 + key * 100 + frame).unwrap();
+		let timestamp = Timestamp::from_millis(start(key) + frame).unwrap();
 		assert_eq!(
 			next_timed(&mut rx).await,
-			(key, timestamp, payload(key, frame)),
+			(start(key), timestamp, payload(key, frame)),
 			"{version}"
 		);
 	}
@@ -853,9 +852,7 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 	let mut after = BTreeMap::<u64, Vec<String>>::new();
 	for key in 0..=E_NOTICES + 3 {
 		// Each group starts at its first frame, a second after the last.
-		let mut group = track
-			.append_group(Timestamp::from_millis(key * 1_000).unwrap())
-			.unwrap();
+		let mut group = support::LazyGroup::append(&track);
 		for frame in 0..FRAMES {
 			let timestamp = Timestamp::from_millis(key * 1_000 + frame * STEP.as_millis() as u64).unwrap();
 			group.write_frame(timestamp, payload(key, frame)).unwrap();
@@ -959,15 +956,15 @@ struct Replica {
 	origin: origin::Producer,
 	broadcast: moq_net::origin::Route,
 	track: track::Producer,
-	group: Option<moq_net::group::Producer>,
+	group: Option<support::LazyGroup>,
 	link: Option<MockPair>,
 }
 
 /// A redundant pair: `P1` and `P2` publish `live`, each its own stream under its own
-/// instance, priced so `R` starts on `P1`. Each writes frames tagged with its name. When
+/// identity, priced so `R` starts on `P1`. Each writes frames tagged with its name. When
 /// `P1` goes, its broadcast ends rather than stitching `P2`'s groups onto what the reader
 /// already has, and `follow` hands out `P2`'s broadcast next.
-async fn redundant_pair_follows_the_next_instance(version: &str, loss: Loss) {
+async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 	let version: Version = version.parse().unwrap();
 	let subscriber = produce_origin(4);
 	let mut replicas = Vec::new();
@@ -996,12 +993,9 @@ async fn redundant_pair_follows_the_next_instance(version: &str, loss: Loss) {
 	let mut rx = read(first.track("video").unwrap().subscribe(prefs.clone()).await.unwrap());
 	let write = |replicas: &mut Vec<Replica>, key: u64| {
 		for replica in replicas.iter_mut() {
-			let mut group = replica.track.create_group(moq_net::group::Info { start: key }).unwrap();
-			group
-				.write_frame(
-					Timestamp::from_micros(1_000_000 + key * 1_000).unwrap(),
-					tagged(replica.name, key, 0),
-				)
+			let group = replica
+				.track
+				.create_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1033,7 +1027,7 @@ async fn redundant_pair_follows_the_next_instance(version: &str, loss: Loss) {
 		!second.is_clone(&first),
 		"{version} {loss:?}: handed out the old broadcast"
 	);
-	assert_ne!(second.info().instance, first.info().instance, "{version} {loss:?}");
+	assert_ne!(second.info().identity, first.info().identity, "{version} {loss:?}");
 	// A fresh subscription on `P2`'s own stream, starting from its latest group.
 	let mut next_rx = read(second.track("video").unwrap().subscribe(prefs).await.unwrap());
 	assert_eq!(next(&mut next_rx).await, (0, tagged("P2", 0, 0)), "{version} {loss:?}");
@@ -1054,11 +1048,11 @@ async fn redundant_pair_follows_the_next_instance(version: &str, loss: Loss) {
 }
 
 #[kio::test]
-async fn redundant_pair_follows_the_next_instance_when_unreachable() {
+async fn redundant_pair_follows_the_next_identity_when_unreachable() {
 	for version in ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
 		kio::clock::timeout(
 			TEST_TIMEOUT,
-			redundant_pair_follows_the_next_instance(version, Loss::Unreachable),
+			redundant_pair_follows_the_next_identity(version, Loss::Unreachable),
 		)
 		.await
 		.expect("timed out");
@@ -1066,18 +1060,18 @@ async fn redundant_pair_follows_the_next_instance_when_unreachable() {
 }
 
 #[kio::test]
-async fn redundant_pair_follows_the_next_instance_when_the_incumbent_ends() {
+async fn redundant_pair_follows_the_next_identity_when_the_incumbent_ends() {
 	for version in ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
 		kio::clock::timeout(
 			TEST_TIMEOUT,
-			redundant_pair_follows_the_next_instance(version, Loss::Ends),
+			redundant_pair_follows_the_next_identity(version, Loss::Ends),
 		)
 		.await
 		.expect("timed out");
 	}
 }
 
-/// `P1` and `P2` both publish `live` to the relay `R`, each under its own instance, `P2`
+/// `P1` and `P2` both publish `live` to the relay `R`, each under its own identity, `P2`
 /// priced to stand by, and `D` reads through `R`. `P1`'s session to `R` dies mid-group.
 /// `D`'s track ends with the error: a re-request through `R` would be answered by `P2`,
 /// another stream, stitched onto what `D` already read.
@@ -1119,7 +1113,7 @@ async fn replaced_behind_a_relay(version: &str) {
 	let mut dead = None;
 	for key in 0..3 {
 		for replica in &mut replicas {
-			replica.group = Some(replica.track.append_next().unwrap());
+			replica.group = Some(support::LazyGroup::append(&replica.track));
 		}
 		for frame in 0..FRAMES {
 			if key == 1 && frame == FRAMES / 2 {
@@ -1130,10 +1124,11 @@ async fn replaced_behind_a_relay(version: &str) {
 				dead = Some(replica);
 				settle().await;
 			}
-			let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
 			for replica in &mut replicas {
 				let group = replica.group.as_mut().unwrap();
-				group.write_frame(timestamp, tagged(replica.name, key, frame)).unwrap();
+				group
+					.write_frame(group.at_start(), tagged(replica.name, key, frame))
+					.unwrap();
 			}
 			if dead.is_none() {
 				let expected = (key, tagged(replicas[0].name, key, frame));
@@ -1161,21 +1156,21 @@ async fn replaced_behind_a_relay(version: &str) {
 }
 
 #[kio::test]
-async fn replaced_under_another_instance_ends_lite_06() {
+async fn replaced_under_another_identity_ends_lite_06() {
 	kio::clock::timeout(TEST_TIMEOUT, replaced_behind_a_relay("moq-lite-06"))
 		.await
 		.expect("timed out");
 }
 
 #[kio::test]
-async fn replaced_under_another_instance_ends_lite_07() {
+async fn replaced_under_another_identity_ends_lite_07() {
 	kio::clock::timeout(TEST_TIMEOUT, replaced_behind_a_relay("moq-lite-07-wip"))
 		.await
 		.expect("timed out");
 }
 
 /// `P1` publishes a compressed `video` to the relay `R`, and so does `P2` under the same
-/// instance, compressed only when `compress` is set. `D` reads through `R` over lite-07,
+/// identity, compressed only when `compress` is set. `D` reads through `R` over lite-07,
 /// which forwards the compressed bytes. `P1`'s session to `R` dies between groups. A copy
 /// that frames the track the same way resumes. One that doesn't is refused: `D` never
 /// reads `P2`'s groups under `P1`'s framing, and the track ends with the refusal. `D`
@@ -1183,7 +1178,7 @@ async fn replaced_under_another_instance_ends_lite_07() {
 /// refuses it.
 async fn compression_changes_behind_a_relay(compress: bool) {
 	let version: Version = "moq-lite-07-wip".parse().unwrap();
-	let instance = moq_net::Instance::random();
+	let identity = moq_net::Identity::random();
 	let relay = produce_origin(3);
 	let downstream = produce_origin(4);
 	let mut replicas = Vec::new();
@@ -1192,7 +1187,7 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 		let broadcast = publisher
 			.route(
 				"live",
-				origin::RouteOptions::hidden().with_instance(instance.clone(), 0),
+				origin::RouteOptions::hidden().with_identity(identity.clone(), 0),
 			)
 			.unwrap();
 		let track = broadcast
@@ -1240,10 +1235,11 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 			settle().await;
 		}
 		for replica in &mut replicas {
-			let mut group = replica.track.append_next().unwrap();
+			let mut group = support::LazyGroup::append(&replica.track);
 			for frame in 0..FRAMES {
-				let timestamp = Timestamp::from_micros(1_000_000 + key * 100_000 + frame * 1_000).unwrap();
-				group.write_frame(timestamp, tagged(replica.name, key, frame)).unwrap();
+				group
+					.write_frame(group.at_start(), tagged(replica.name, key, frame))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -1262,12 +1258,12 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 	if compress {
 		assert!(rest.is_empty(), "trailing delivery: {rest:?}");
 	} else {
-		// The relay holds both copies and refuses the second itself, which reaches the
-		// reader as the reset of its subscription.
+		// The relay holds both copies and refuses the second itself as unsupported, which
+		// reaches the reader as the reset of its subscription.
 		assert!(
 			matches!(
 				rest.as_slice(),
-				[(u64::MAX, Err(Error::Stream(moq_net::StreamError::Internal)))]
+				[(u64::MAX, Err(Error::Stream(moq_net::StreamError::NotSupported)))]
 			),
 			"the track did not end with the refusal: {rest:?}"
 		);
@@ -1290,7 +1286,7 @@ async fn different_compression_is_refused_behind_a_relay() {
 }
 
 /// `P` serves `video` on demand and replaces its producer partway through the broadcast,
-/// the way a publisher restarts an encoder. The instance lets `P`'s own front resume the
+/// the way a publisher restarts an encoder. The identity lets `P`'s own front resume the
 /// logical track onto the replacement, so `A` and `R` never see the abort. The
 /// replacement continues the track's keys explicitly, so its first group reaches
 /// `R` at once instead of being skipped as one `R` already read.
@@ -1331,8 +1327,8 @@ async fn producer_replaced(version: &str) {
 
 	let first = producers.next().await.unwrap();
 	for key in 0..2 {
-		let mut group = first.append_next().unwrap();
-		assert_eq!(group.start, key, "{version}");
+		let mut group = support::LazyGroup::append(&first);
+		assert_eq!(group.at_start(), first.key_time(key), "{version}");
 		for frame in 0..FRAMES {
 			group.write_frame(group.at_start(), payload(key, frame)).unwrap();
 			assert_eq!(next(&mut rx).await, (key, payload(key, frame)), "{version}");
@@ -1349,7 +1345,7 @@ async fn producer_replaced(version: &str) {
 		.unwrap();
 
 	// The application owns where the replacement starts, so it continues explicitly.
-	let mut group = second.create_group(moq_net::group::Info { start: 2 }).unwrap();
+	let mut group = support::LazyGroup::create(&second, 2);
 	for frame in 0..FRAMES {
 		group.write_frame(group.at_start(), payload(2, frame)).unwrap();
 		assert_eq!(next(&mut rx).await, (2, payload(2, frame)), "{version}");

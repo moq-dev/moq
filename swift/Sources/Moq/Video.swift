@@ -7,13 +7,13 @@ public enum Video {
     public typealias FrameRate = MoqFFI.MoqVideoFrameRate
 
     /// The raw frame layout, resolution, and framerate the caller writes.
-    public typealias EncoderInput = VideoEncoderInput
+    public typealias EncoderInput = MoqFFI.MoqVideoEncoderInput
     /// The codec, bitrate, join interval, and backend preference.
-    public typealias EncoderOutput = VideoEncoderOutput
+    public typealias EncoderOutput = MoqFFI.MoqVideoEncoderOutput
     /// What a `Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
-    public typealias DecoderOutput = VideoDecoderOutput
+    public typealias DecoderOutput = MoqFFI.MoqVideoDecoderOutput
     /// One raw picture with its presentation timestamp.
-    public typealias Frame = VideoFrame
+    public typealias Frame = MoqFFI.MoqVideoFrame
     /// One item a `Consumer` reads, in delivery order: a decoded `.frame`, a `.gap`
     /// where media was lost, or an `.end` where the publisher stopped its encoder.
     public enum Read: Sendable {
@@ -65,11 +65,11 @@ public enum Video {
     /// One encoded access unit from an `Encoder`.
     public typealias Packet = MoqVideoPacket
     /// Selects the video encoder codec. Build one with `Codec.h264()` or `Codec.h265()`.
-    public typealias Codec = VideoCodec
+    public typealias Codec = MoqFFI.MoqVideoCodec
     /// A CPU pixel layout (I420 or RGBA).
-    public typealias PixelFormat = VideoPixelFormat
+    public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
     /// Which encoder implementation to use: automatic, hardware, software, or one named backend.
-    public typealias EncoderKind = VideoEncoderKind
+    public typealias EncoderBackend = MoqFFI.MoqVideoEncoderBackend
 
     /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
     /// H.265) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given
@@ -89,13 +89,42 @@ public enum Video {
             track: String? = nil,
             bandwidth: Allocator? = nil,
             lower: Producer? = nil
-        ) throws {
+        ) async throws {
             try checkDuration(output.join, "join")
-            ffi = try MoqVideoProducer(
+            ffi = try await MoqVideoProducer.open(
                 catalog: catalog.ffi,
                 options: MoqVideoProducerOptions(
                     input: input, output: output, track: track, bandwidth: bandwidth?.ffi,
                     lower: lower?.ffi))
+        }
+
+        private init(_ ffi: MoqVideoProducer) {
+            self.ffi = ffi
+        }
+
+        /// Open a video track on the track a subscriber's `request` asks for, which names it.
+        ///
+        /// This is how an on-demand publisher serves a track asked for again after its producer
+        /// was released while read: pass the settings it was first published with. Settings that
+        /// change the track info its readers hold end the track with `MalformedTrack` and throw here;
+        /// nothing checks the codec settings, which its readers decode with, so keep those too.
+        /// The request must belong to the catalog's broadcast, and a config that can't be encoded
+        /// rejects it with `NotFound`.
+        public static func requested(
+            catalog: Media.CatalogProducer,
+            request: TrackRequest,
+            input: EncoderInput,
+            output: EncoderOutput,
+            bandwidth: Allocator? = nil,
+            lower: Producer? = nil
+        ) async throws -> Producer {
+            try checkDuration(output.join, "join")
+            return Producer(
+                try await MoqVideoProducer.requested(
+                    catalog: catalog.ffi, request: request.ffi,
+                    options: MoqVideoProducerOptions(
+                        input: input, output: output, track: nil, bandwidth: bandwidth?.ffi,
+                        lower: lower?.ffi)))
         }
 
         /// A watch-only handle to whether the video track has subscribers.
@@ -106,9 +135,11 @@ public enum Video {
         /// Encode and publish one raw frame.
         ///
         /// A hardware encoder pipelines, so a call that puts nothing on the wire is
-        /// normal rather than an error.
-        public func write(_ frame: Frame) throws {
-            try ffi.write(frame: frame)
+        /// normal rather than an error. One call runs at a time: a call made while another
+        /// is in flight throws `Busy`, so a capture callback that outruns the encoder drops
+        /// the frame rather than queueing it.
+        public func write(_ frame: Frame) async throws {
+            try await ffi.write(frame: frame)
         }
 
         /// Start a new group at the next written frame.
@@ -118,8 +149,8 @@ public enum Video {
         /// boundaries yourself, aligning groups with something the encoder can't
         /// see such as a scene change. Throws if the selected encoder cannot force
         /// a keyframe; nothing is queued then and groups keep their interval.
-        public func cut() throws {
-            try ffi.cut()
+        public func cut() async throws {
+            try await ffi.cut()
         }
 
         /// Retune the live encoder, in bits per second.
@@ -127,8 +158,8 @@ public enum Video {
         /// Cheap enough to drive from a congestion controller: no keyframe is
         /// forced. Throws if this backend cannot retune while running. That is not
         /// fatal: the encoder keeps its current rate.
-        public func setBitrate(_ bitrate: UInt64) throws {
-            try ffi.setBitrate(bitrate: bitrate)
+        public func setBitrate(_ bitrate: UInt64) async throws {
+            try await ffi.setBitrate(bitrate: bitrate)
         }
 
         /// This encoder's bandwidth reservation, if published against a session allocator.
@@ -136,18 +167,9 @@ public enum Video {
             ffi.reservation().map(Reservation.init)
         }
 
-        /// Abort the track with an application error code, but only while nobody wants it: call it
-        /// once `TrackDemand.wantedChanged()` returns false. Returns true once the track is closed,
-        /// and false, leaving the track open, when a reader joined since; keep serving and wait for
-        /// the next nil on a fresh `demand()`: one that already returned nil misses a reader
-        /// that came and went, and waits on.
-        public func abortUnwanted(errorCode: UInt16) throws -> Bool {
-            try ffi.abortUnwanted(errorCode: errorCode)
-        }
-
         /// Flush any frames the codec is holding and finalize the track.
-        public func finish() throws {
-            try ffi.finish()
+        public func finish() async throws {
+            try await ffi.finish()
         }
     }
 
@@ -201,29 +223,30 @@ public enum Video {
         }
     }
 
-    /// Encodes raw pictures without publishing them.
+    /// Encodes raw pictures without publishing them. One call runs at a time: a call made
+    /// while another is in flight throws `Busy`.
     public final class Encoder: Sendable {
         let ffi: MoqVideoEncoder
 
         /// Open a codec-only encoder.
-        public init(input: EncoderInput, output: EncoderOutput) throws {
+        public init(input: EncoderInput, output: EncoderOutput) async throws {
             try checkDuration(output.join, "join")
-            ffi = try MoqVideoEncoder(input: input, output: output)
+            ffi = try await MoqVideoEncoder.open(input: input, output: output)
         }
 
         /// Submit one picture, whose access units `receive` returns.
-        public func encode(_ frame: Frame) throws { try ffi.encode(frame: frame) }
+        public func encode(_ frame: Frame) async throws { try await ffi.encode(frame: frame) }
 
         /// Pop the oldest ready access unit, or nil while the codec holds the rest; call until nil.
         public func receive() throws -> Packet? { try ffi.receive() }
 
         /// Force the next encoded picture to start a new group.
-        public func cut() throws { try ffi.cut() }
+        public func cut() async throws { try await ffi.cut() }
 
         /// Retune the live encoder in bits per second.
-        public func setBitrate(_ bitrate: UInt64) throws { try ffi.setBitrate(bitrate: bitrate) }
+        public func setBitrate(_ bitrate: UInt64) async throws { try await ffi.setBitrate(bitrate: bitrate) }
 
         /// Mark the end of input, so `receive` returns every access unit the codec still holds, without closing the encoder.
-        public func flush() throws { try ffi.flush() }
+        public func flush() async throws { try await ffi.flush() }
     }
 }

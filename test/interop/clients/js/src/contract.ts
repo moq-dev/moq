@@ -126,13 +126,13 @@ export type Sample = {
 	seq: number;
 	/** Whether the subscriber has resolved an announced broadcast. */
 	broadcastActive: boolean;
-	/** The instance of the active route's stream. */
-	broadcastInstance?: string;
+	/** The identity of the active route's stream. */
+	broadcastIdentity?: string;
 	/** The subscriber's catalog state, which stays offline without an announcement. */
 	broadcastStatus: ReturnType<Broadcast["out"]["status"]["peek"]>;
 	/** Whether this document has received user activation. */
 	userActivated: boolean;
-	/** `performance.now()` when the sample was taken. */
+	/** When the sample was taken, in epoch milliseconds, so it lines up with the pages' stall logs. */
 	at: number;
 
 	/** Whether the canvas holds anything but the renderer's black fill. */
@@ -167,6 +167,14 @@ export type Sample = {
 	audioTimestamp?: number;
 	/** Whether the audio buffer is waiting to refill. */
 	audioStalled: boolean;
+	/**
+	 * The audio received but not yet played, as `[start, end]` media milliseconds: what the network
+	 * delivered and the decoder holds. With `audioBytes` flat, a range here means audio arrived and the
+	 * reader held it; none means nothing arrived.
+	 */
+	audioBuffered: [number, number][];
+	/** Why the selected audio rendition failed, absent while it has not. */
+	audioError?: string;
 	/** How far playback trails the live edge, in milliseconds: the player's resolved sync delay. */
 	delay: number;
 	/** Peak frequency in the tone band, absent until the graph exists. */
@@ -189,6 +197,9 @@ export type Sample = {
 	audioRendition?: string;
 	/** The track the selected audio rendition is served on, which a format change re-mints. */
 	audioTrack?: string;
+	/** The selected audio rendition's catalog `delay` and `jitter`, in milliseconds, which a publisher's catalog update moves. */
+	audioCatalogDelay?: number;
+	audioCatalogJitter?: number;
 	/**
 	 * Root mean square of what reaches `AudioContext.destination`, after the player's volume and mute.
 	 * Absent until the graph exists; zero while nothing is connected to the speakers.
@@ -228,6 +239,25 @@ export type LongFrame = {
 
 /** The `window` property each page keeps its {@link LongFrame} log on. */
 export const LONG_FRAMES = "__moqLongFrames";
+
+/**
+ * A stretch the fixture's main audio rendition stopped moving at one stage: `capture` when its
+ * captured frames stopped reaching the page, `encoder` when the encoder stopped emitting them while
+ * it had a subscriber. A hold that covers a gap the player heard places it; none places nothing,
+ * since a stage that slows without one 100 ms stop can still starve the player.
+ */
+export type AudioHold = {
+	stage: "capture" | "encoder";
+	/** When the stage last moved before the hold, in epoch milliseconds, so it lines up with a window. */
+	at: number;
+	/** How long until it moved again, or until the log was read while it is still held, in milliseconds. */
+	duration: number;
+	/** Whether the stage was still held when the log was read. */
+	open?: boolean;
+};
+
+/** The `window` property the fixture page keeps its {@link AudioHold} log on. */
+export const AUDIO_HOLDS = "__moqAudioHolds";
 
 /**
  * Whether audio plays: the graph runs, the ring is not refilling, and a frame has anchored it. A

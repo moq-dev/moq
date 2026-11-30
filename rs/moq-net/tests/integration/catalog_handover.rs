@@ -3,7 +3,7 @@
 //! A catalog's one open group (a snapshot at frame 0, deltas after) survives its
 //! route changing in the middle of that group, end to end over real sessions.
 //!
-//! A publisher `P` is pulled by two relays `A` and `B` carrying its instance, and `R`
+//! A publisher `P` is pulled by two relays `A` and `B` carrying its identity, and `R`
 //! reads through `A` until the route changes mid-group. The reader already on `R`
 //! continues with the next delta, and every reader after the change (a fresh one, a
 //! returning one, and a burst of short ones) still starts from the snapshot. The
@@ -12,6 +12,7 @@
 //! no catalog.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -112,14 +113,14 @@ impl Topology {
 			.unwrap();
 		let track = broadcast.broadcast().create_track("catalog.json", timed()).unwrap();
 		broadcast.announce().unwrap();
-		let group = track.append_next().unwrap();
+		let group = track.append_next(b"snapshot".as_slice()).unwrap();
 
 		let p_to_a = link(version, &publisher, &relay_a, None).await;
 		let p_to_b = link(version, &publisher, &relay_b, None).await;
 		let a_to_r = link(version, &relay_a, &subscriber, None).await;
 		crate::support::announced(&subscriber.consume(), "live").await;
 
-		let mut topology = Self {
+		Self {
 			version,
 			publisher,
 			relay_a,
@@ -131,15 +132,13 @@ impl Topology {
 			links: vec![p_to_b],
 			_broadcast: broadcast,
 			_track: track,
-			written: Vec::new(),
-		};
-		topology.write("snapshot");
-		topology
+			written: vec!["snapshot".to_string()],
+		}
 	}
 
 	fn write(&mut self, payload: &str) {
 		let at = Timestamp::from_millis(self.written.len() as u64 * 10).unwrap();
-		self.group.write_frame(at, payload.as_bytes()).unwrap();
+		self.group.write_frame(Frame::new(at, payload.as_bytes())).unwrap();
 		self.written.push(payload.to_string());
 	}
 
@@ -470,7 +469,7 @@ macro_rules! handover_tests {
 	};
 }
 
-// Only an instance lets `R` resume onto another route; older wires end the subscription
+// Only an identity lets `R` resume onto another route; older wires end the subscription
 // with its route instead (see `route_change`).
 handover_tests! {
 	lite_07: "moq-lite-07-wip",
@@ -500,9 +499,9 @@ macro_rules! fetch_tests {
 	};
 }
 
-// A fetch needs no instance. moq-transport is left out: its copy goes idle on the leave
-// and still answers from the open group it can no longer feed.
+// A fetch needs no identity. moq-transport is left out: its copy goes idle on the leave
+// and still answers from the open group it can no longer feed, and a lite-05/06 copy refuses
+// a fetch by key.
 fetch_tests! {
-	fetch_lite_06: "moq-lite-06",
 	fetch_lite_07: "moq-lite-07-wip",
 }
