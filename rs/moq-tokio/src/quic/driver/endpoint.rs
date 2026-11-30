@@ -28,8 +28,8 @@ use tracing::{Instrument, Span};
 pub use super::incoming::Incoming;
 pub use crate::quic::driver::runtime::AsyncUdpSocket;
 use crate::quic::driver::{
-	ConnectionEvent, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
-	connection::Connecting,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
+	connection::{Connecting, Watch},
 	events,
 	forward::Forward,
 	runtime::{Slot, wrap_udp_socket},
@@ -37,6 +37,11 @@ use crate::quic::driver::{
 	work_limiter::WorkLimiter,
 };
 pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
+
+/// How long [`Endpoint::close`] waits on its connections before it logs which ones.
+///
+/// A closing period is three PTOs, so a close this slow is not a peer that is merely slow to answer.
+pub(super) const CLOSE_STALL: Duration = Duration::from_secs(5);
 
 /// The UDP socket an [`Endpoint`] runs on: a std [`UdpSocket`](std::net::UdpSocket), or an
 /// [`AsyncUdpSocket`] of your own
@@ -279,7 +284,7 @@ impl Endpoint {
 		self.close_now(error_code, reason);
 		let endpoint = self.clone();
 		async move {
-			endpoint.wait_all_draining().await;
+			endpoint.wait_all_draining_reporting().await;
 			endpoint.inner.slot.release();
 			let state = &mut *endpoint.inner.state.lock().unwrap();
 			// A rebind keeps the old socket until traffic arrives on the new one.
@@ -353,6 +358,38 @@ impl Endpoint {
 			Poll::Pending
 		})
 		.await
+	}
+
+	/// [`wait_all_draining`](Self::wait_all_draining), which logs once who it still waits on after
+	/// [`CLOSE_STALL`]. Only a log: the wait itself is never cut short.
+	async fn wait_all_draining_reporting(&self) {
+		let wait = self.wait_all_draining();
+		tokio::pin!(wait);
+		tokio::select! {
+			() = &mut wait => return,
+			() = kio::clock::sleep(CLOSE_STALL) => {}
+		}
+		self.report_stall();
+		wait.await;
+	}
+
+	/// Log what a close that outlasted [`CLOSE_STALL`] waits on, every connection that has not
+	/// stopped being active with where it stands.
+	fn report_stall(&self) {
+		let endpoint = self.inner.state.lock().unwrap();
+		let connections = &endpoint.recv_state.connections;
+		tracing::warn!(
+			senders = connections.senders.len(),
+			draining = connections.draining.len(),
+			pending_accepts = endpoint.pending_accepts,
+			incoming = endpoint.recv_state.incoming.len(),
+			"endpoint close is still waiting for connections to stop being active",
+		);
+		for (handle, watch) in &connections.watches {
+			if !connections.draining.contains(handle) {
+				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
+			}
+		}
 	}
 
 	/// Set the client configuration [`dial`](Self::dial) uses, so tests need not carry it
@@ -444,6 +481,7 @@ impl Drop for EndpointDriver {
 		// Drop all outgoing channels, signaling the termination of the endpoint to the associated
 		// connections.
 		endpoint.recv_state.connections.senders.clear();
+		endpoint.recv_state.connections.watches.clear();
 		endpoint.recv_state.connections.draining.clear();
 		// `accept` yields nothing once the driver is lost, so queued attempts would hold off
 		// `wait_all_draining` forever.
@@ -629,6 +667,7 @@ impl State {
 			}
 			if event.is_drained() {
 				connections.senders.remove(&ch);
+				connections.watches.remove(&ch);
 				connections.draining.remove(&ch);
 				if self.is_idle() {
 					self.idle_waiters.wake();
@@ -727,6 +766,8 @@ fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 struct ConnectionSet {
 	/// Senders for communicating with the endpoint's connections
 	senders: FxHashMap<ConnectionHandle, events::Sender>,
+	/// The same connections, for a stall report
+	watches: FxHashMap<ConnectionHandle, Watch>,
 	/// The connections in `senders` that are no longer active: closed by the peer, or past
 	/// their closing period
 	draining: FxHashSet<ConnectionHandle>,
@@ -779,7 +820,11 @@ impl ConnectionSet {
 			// transmit a handshake after the endpoint driver has stopped.
 			Lifecycle::DriverLost => drop(send),
 		}
-		Connecting::new(handle, conn, self.sender.clone(), recv, slot, runtime)
+		let connecting = Connecting::new(handle, conn, self.sender.clone(), recv, slot, runtime);
+		if self.senders.contains_key(&handle) {
+			self.watches.insert(handle, connecting.watch());
+		}
+		connecting
 	}
 
 	fn is_empty(&self) -> bool {
@@ -893,6 +938,7 @@ impl RecvState {
 		Self {
 			connections: ConnectionSet {
 				senders: FxHashMap::default(),
+				watches: FxHashMap::default(),
 				draining: FxHashSet::default(),
 				sender,
 				lifecycle: Lifecycle::Running,
