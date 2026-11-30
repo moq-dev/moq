@@ -19,3 +19,5 @@ resets), then read which four extra streams got STOP_SENDING: whether they are Q
 streams the close should leave alone, or streams that opened after the count's snapshot.
 
 Public API: none. Wire: none.
+
+Decided 2026-11-30 (maintainer, /quest-run): ✅ keep this quest in m0 (rejected: m3, drop), because a `just check` flake can turn the merge queue red.
