@@ -6520,8 +6520,8 @@ mod tests {
 	}
 
 	/// A SUBSCRIBE_END below a group already received contradicts that group. lite-05
-	/// specified an inclusive end, and `@moq/net` 0.1.3 to 0.1.9 sent one, so there it only
-	/// costs the early boundary; later drafts abort the track.
+	/// specified an inclusive end, and `@moq/net` 0.1.3 to 0.1.9 sent one, so there the FIN
+	/// ends the track instead; later drafts abort the track.
 	#[kio::test]
 	async fn a_subscribe_end_below_a_received_group() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -15918,20 +15918,16 @@ impl ServeLoop {
 				// one, so the end holds readers at a hole until it fills or
 				// its grace passes. finish_at rejects a boundary at or below a group
 				// already received. lite-05 specified an inclusive end,
-				// and `@moq/net` 0.1.3 to 0.1.9 sent one, so there it
-				// only costs the early boundary: warn, and let the FIN
-				// finish the track. Later drafts made it exclusive, so
-				// the publisher contradicted its own end.
-				let error = end.error.clone().map(Error::from);
-				if let Err(err) = self.serving.end_at(Position::group(end.group), error) {
-					match serve.subscriber.version {
-						Version::Lite05 => {
-							tracing::warn!(track = %serve.name, group = end.group, %err, "invalid subscribe end")
-						}
-						_ => {
-							tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
-							return Err(Error::ProtocolViolation);
-						}
+				// and `@moq/net` 0.1.3 to 0.1.9 sent one, so there the
+				// end is not set early, which would refuse a final group
+				// still in flight: the FIN finishes the track. Later
+				// drafts made it exclusive, so a contradicting end is the
+				// publisher's violation.
+				if serve.subscriber.version != Version::Lite05 {
+					let error = end.error.clone().map(Error::from);
+					if let Err(err) = self.serving.end_at(Position::group(end.group), error) {
+						tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
+						return Err(Error::ProtocolViolation);
 					}
 				}
 				active.end = Some(end.clone());
