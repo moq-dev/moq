@@ -1,5 +1,4 @@
 use super::PublishMode;
-use crate::rml::sessions::StreamMetadata;
 use crate::rml::time::RtmpTimestamp;
 use bytes::Bytes;
 
@@ -65,11 +64,14 @@ pub enum ServerSessionEvent {
 	/// The client is finished publishing on the specified stream key
 	PublishStreamFinished { app_name: String, stream_key: String },
 
-	/// The client is changing metadata properties of the stream being published
-	StreamMetadataChanged {
+	/// The client sent a data message on the stream it publishes, such as
+	/// `@setDataFrame("onMetaData", ...)`, `onCuePoint`, or `onCaptionInfo`. `data` is
+	/// the message payload as received, already validated as AMF0.
+	DataReceived {
 		app_name: String,
 		stream_key: String,
-		metadata: StreamMetadata,
+		data: Bytes,
+		timestamp: RtmpTimestamp,
 	},
 
 	/// Audio data was received from the client
@@ -91,7 +93,7 @@ pub enum ServerSessionEvent {
 	/// The client sent an Amf0 command that was not able to be handled
 	UnhandleableAmf0Command { command_name: String, transaction_id: f64 },
 
-	/// The client sent an Amf0 data message that isn't stream metadata, such as `onCuePoint`
+	/// The client sent an Amf0 data message outside a stream it publishes
 	UnhandleableAmf0Data {},
 
 	/// The client is requesting playback of the specified stream

@@ -652,7 +652,7 @@ fn can_accept_live_publishing_to_requested_stream_key() {
 }
 
 #[test]
-fn can_receive_and_raise_event_for_metadata_from_obs() {
+fn raises_publish_data_with_its_payload() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
@@ -694,31 +694,19 @@ fn can_receive_and_raise_event_for_metadata_from_obs() {
 	assert_eq!(events.len(), 1, "Unexpected number of metadata events");
 
 	match events.remove(0) {
-		ServerSessionEvent::StreamMetadataChanged {
+		ServerSessionEvent::DataReceived {
 			app_name,
 			stream_key,
-			metadata,
+			data,
+			timestamp,
 		} => {
 			assert_eq!(app_name, TEST_APP_NAME, "Unexpected metadata app name");
 			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected metadata stream key");
-			assert_eq!(metadata.video_width, Some(1920), "Unexpected video width");
-			assert_eq!(metadata.video_height, Some(1080), "Unexepcted video height");
-			assert_eq!(metadata.video_codec_id, Some(10), "Unexepcted video codec");
-			assert_eq!(metadata.video_frame_rate, Some(30_f32), "Unexpected framerate");
-			assert_eq!(metadata.video_bitrate_kbps, Some(1200), "Unexpected video bitrate");
-			assert_eq!(metadata.audio_codec_id, Some(7), "Unexpected audio codec");
-			assert_eq!(metadata.audio_bitrate_kbps, Some(96), "Unexpected audio bitrate");
-			assert_eq!(metadata.audio_sample_rate, Some(48000), "Unexpected audio sample rate");
-			assert_eq!(metadata.audio_channels, Some(2), "Unexpected audio channels");
-			assert_eq!(metadata.audio_is_stereo, Some(true), "Unexpected audio is stereo value");
-			assert_eq!(
-				metadata.encoder,
-				Some("Test Encoder".to_string()),
-				"Unexpected encoder value"
-			);
+			// The payload arrives as sent, so a relay can repeat it byte for byte.
+			assert_eq!(data, metadata_payload.data, "Unexpected metadata payload");
+			assert_eq!(timestamp, RtmpTimestamp::new(0), "Unexpected metadata timestamp");
 		}
-
-		_ => panic!("Unexpected event received: {:?}", events[0]),
+		event => panic!("Unexpected event received: {event:?}"),
 	}
 }
 

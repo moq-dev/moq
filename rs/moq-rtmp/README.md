@@ -93,6 +93,25 @@ Two ways to serve `rtmps://`:
   a publisher that sends no media for 30 seconds is dropped, but a play session sitting on
   a quiet broadcast neither reads nor writes, so nothing else would notice.
 
+### Forwarding a publish
+
+`Publish::forward` tees an accepted publish: it publishes into the origin like
+`accept` and relays every message the client sends (audio, video, script data
+such as captions, enhanced-RTMP multitrack) to a remote server unchanged, with
+its timestamp. Open the remote publish first, so the client hears it succeeded
+only once the remote agreed, and reject the client when the remote refuses:
+
+```rust
+let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
+match remote.forward(remote_stream_key).await {
+    Ok(forward) => publish.forward(moq_rtmp::Import::new(&origin, path), forward).await?,
+    Err(_) => publish.reject("the remote refused the publish").await?,
+}
+```
+
+Either side ending ends both: the remote failing or closing drops the client,
+and the client unpublishing or disconnecting does the same at the remote.
+
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on

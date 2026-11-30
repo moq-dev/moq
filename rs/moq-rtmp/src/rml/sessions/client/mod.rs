@@ -513,6 +513,28 @@ impl ClientSession {
 		Ok(ClientSessionResult::OutboundResponse(packet))
 	}
 
+	/// If publishing, sends an AMF0 data message (type 18) whose payload is `data` as given,
+	/// such as script data relayed from another session, on the publishing stream.
+	pub fn publish_data(
+		&mut self,
+		data: Bytes,
+		timestamp: RtmpTimestamp,
+	) -> Result<ClientSessionResult, ClientSessionError> {
+		let ClientState::Publishing = self.current_state else {
+			return Err(ClientSessionError::SessionInInvalidState {
+				current_state: self.current_state.clone(),
+			});
+		};
+		let Some(active_stream_id) = self.active_stream_id else {
+			return Err(ClientSessionError::NoKnownActiveStreamIdWhenRequired);
+		};
+
+		let message = RtmpMessage::Unknown { type_id: 18, data };
+		let payload = message.into_message_payload(timestamp, active_stream_id)?;
+		let packet = self.serializer.serialize(&payload, false, false)?;
+		Ok(ClientSessionResult::OutboundResponse(packet))
+	}
+
 	fn handle_video_data(&self, stream_id: u32, data: Bytes, timestamp: RtmpTimestamp) -> ClientResult {
 		// PlayRequested state is allowed because some servers send video data prior to the
 		// `NetStream.Play.Start` command.

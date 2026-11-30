@@ -34,6 +34,11 @@
 //! source). It reuses the same FLV <-> moq-mux plumbing; only the RTMP client
 //! transport is new.
 //!
+//! The two roles combine into a tee: [`Client::forward`] opens a publish at a remote
+//! server, and [`Publish::forward`] accepts a client's publish into an origin while
+//! relaying every message it sends (media, script data, enhanced-RTMP multitrack) to that
+//! remote as received, so the remote ingests the stream as if the client dialed it.
+//!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
 //!
@@ -73,6 +78,6 @@ mod server;
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
-pub use dial::{Client, Connect, Pull, Push};
+pub use dial::{Client, Connect, Forward, Pull, Push};
 pub use error::{Error, Result};
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};

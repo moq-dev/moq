@@ -15,7 +15,7 @@ use self::outstanding_requests::OutstandingRequest;
 use self::session_state::SessionState;
 use crate::rml::amf0::{Amf0Value, Value, Values};
 use crate::rml::chunk_io::{ChunkDeserializer, ChunkSerializer, Packet};
-use crate::rml::messages::Amf0Message;
+use crate::rml::messages::{Amf0Message, MessagePayload};
 use crate::rml::messages::{PeerBandwidthLimitType, RtmpMessage, UserControlEventType};
 use crate::rml::sessions::StreamMetadata;
 use crate::rml::time::RtmpTimestamp;
@@ -186,7 +186,7 @@ impl ServerSession {
 								object,
 								arguments,
 							)?,
-							Amf0Message::Data(values) => self.handle_amf0_data(values, payload.message_stream_id)?,
+							Amf0Message::Data(_) => self.handle_amf0_data(&payload),
 						};
 						results.append(&mut events);
 						bytes_to_process = &[];
@@ -965,49 +965,28 @@ impl ServerSession {
 		Ok(vec![ServerSessionResult::RaisedEvent(event)])
 	}
 
-	fn handle_amf0_data(
-		&mut self,
-		data: Values<'_>,
-		stream_id: u32,
-	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		// Anything that isn't stream metadata is still raised, so the caller can
-		// account for script data it doesn't carry instead of losing it silently.
-		let event = match self.stream_metadata(data, stream_id) {
-			Some(event) => event,
+	/// Raise a data message on the publishing stream with its payload, so the caller can
+	/// carry or count it; anything else is raised without one.
+	fn handle_amf0_data(&self, payload: &MessagePayload) -> Vec<ServerSessionResult> {
+		let event = match self.publishing(payload.message_stream_id) {
+			Some((app_name, stream_key)) => ServerSessionEvent::DataReceived {
+				app_name,
+				stream_key,
+				data: payload.data.clone(),
+				timestamp: payload.timestamp,
+			},
 			None => ServerSessionEvent::UnhandleableAmf0Data {},
 		};
-
-		Ok(vec![ServerSessionResult::RaisedEvent(event)])
+		vec![ServerSessionResult::RaisedEvent(event)]
 	}
 
-	/// Parse `@setDataFrame("onMetaData", {...})` sent on a stream that is publishing.
-	fn stream_metadata(&self, mut data: Values<'_>, stream_id: u32) -> Option<ServerSessionEvent> {
-		let (Some(Value::Utf8String(command)), Some(Value::Utf8String(name)), Some(object)) =
-			(data.next(), data.next(), data.next())
-		else {
-			return None;
-		};
-		if command != "@setDataFrame" || name != "onMetaData" {
-			return None;
-		}
-
+	/// The app and stream key `stream_id` is publishing, if it is the publishing stream.
+	fn publishing(&self, stream_id: u32) -> Option<(String, String)> {
 		let app_name = self.app_name()?;
-		let StreamState::Publishing { ref stream_key, .. } =
-			self.active_stream.as_ref().filter(|_| stream_id == 1)?.current_state
-		else {
-			return None;
-		};
-
-		let mut metadata = StreamMetadata::new();
-		if let Some(properties) = object.get_object_properties() {
-			metadata.apply_metadata_values(properties);
+		match &self.active_stream.as_ref().filter(|_| stream_id == 1)?.current_state {
+			StreamState::Publishing { stream_key, .. } => Some((app_name, stream_key.clone())),
+			_ => None,
 		}
-
-		Some(ServerSessionEvent::StreamMetadataChanged {
-			stream_key: stream_key.clone(),
-			app_name,
-			metadata,
-		})
 	}
 
 	fn handle_audio_data(
@@ -1016,32 +995,16 @@ impl ServerSession {
 		stream_id: u32,
 		timestamp: RtmpTimestamp,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		let Some(app_name) = self.app_name() else {
-			// Audio data sent before connected, just ignore it.
+		// Audio outside the publishing stream, or before it publishes, is ignored.
+		let Some((app_name, stream_key)) = self.publishing(stream_id) else {
 			return Ok(Vec::new());
 		};
-
-		let publish_stream_key = match self.active_stream.as_ref().filter(|_| stream_id == 1) {
-			Some(ref stream) => {
-				match stream.current_state {
-					StreamState::Publishing {
-						ref stream_key,
-						mode: _,
-					} => stream_key.clone(),
-					_ => return Ok(Vec::new()), // Not a publishing stream so ignore it
-				}
-			}
-
-			None => return Ok(Vec::new()), // Audio sent over an invalid stream, ignore it
-		};
-
 		let event = ServerSessionEvent::AudioDataReceived {
-			stream_key: publish_stream_key,
+			stream_key,
 			app_name,
 			timestamp,
 			data,
 		};
-
 		Ok(vec![ServerSessionResult::RaisedEvent(event)])
 	}
 
@@ -1095,32 +1058,16 @@ impl ServerSession {
 		stream_id: u32,
 		timestamp: RtmpTimestamp,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		let Some(app_name) = self.app_name() else {
-			// Video data sent before connected, just ignore it.
+		// Video outside the publishing stream, or before it publishes, is ignored.
+		let Some((app_name, stream_key)) = self.publishing(stream_id) else {
 			return Ok(Vec::new());
 		};
-
-		let publish_stream_key = match self.active_stream.as_ref().filter(|_| stream_id == 1) {
-			Some(ref stream) => {
-				match stream.current_state {
-					StreamState::Publishing {
-						ref stream_key,
-						mode: _,
-					} => stream_key.clone(),
-					_ => return Ok(Vec::new()), // Not a publishing stream so ignore it
-				}
-			}
-
-			None => return Ok(Vec::new()), // Video sent over an invalid stream, ignore it
-		};
-
 		let event = ServerSessionEvent::VideoDataReceived {
-			stream_key: publish_stream_key,
+			stream_key,
 			app_name,
 			timestamp,
 			data,
 		};
-
 		Ok(vec![ServerSessionResult::RaisedEvent(event)])
 	}
 
