@@ -13,8 +13,15 @@ use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
-	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, cid_queue::CidQueue, congestion,
-	connection::StreamsState, crypto::Keys, frame, packet::{PacketNumber, SpaceId}, range_set::ArrayRangeSet, shared::IssuedCid,
+	Dir, Duration, Instant, SocketAddr, StreamId, TransportError,
+	cid_queue::CidQueue,
+	congestion,
+	connection::StreamsState,
+	crypto::Keys,
+	frame,
+	packet::{PacketNumber, SpaceId},
+	range_set::ArrayRangeSet,
+	shared::IssuedCid,
 };
 
 pub(super) struct PacketSpace {
