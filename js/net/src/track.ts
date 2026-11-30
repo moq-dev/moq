@@ -5186,15 +5186,19 @@ export class Subscriber {
 		const stale: Run[] = [];
 		for (const covered of fills.covered(start, end, asker)) {
 			drift ??= this.#drift();
-			// Starts never rewind, so a stretch under one budget whose newest group is stale under it
-			// is stale throughout.
-			for (const [run] of drift.budget.runs(covered.start, covered.end)) {
-				if (this.#staleAt(run.end - 1n, drift, true)) {
-					stale.push(run);
-					continue;
+			// A stretch under one budget with no group the cache let go of inside it shares one
+			// successor, so its newest key judges it. One that landed late restarts the clock of the
+			// keys below it, so each piece cut at such a group is judged by its own newest key.
+			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
+				for (const run of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+					if (this.#staleAt(run.end - 1n, drift, true)) {
+						stale.push(run);
+						continue;
+					}
+					owed = run.start;
+					break;
 				}
-				owed = run.start;
-				break;
+				if (owed !== undefined) break;
 			}
 			if (owed === undefined) continue;
 			this.#fillWait = true;
@@ -5455,11 +5459,36 @@ export class Subscriber {
 		return this.#askFills(this.#cursor.peek().start, UNBOUNDED, drift);
 	}
 
-	// Ask a fill for the missed run `[start, end)`, but for each stretch under one budget whose
-	// newest group is stale: what was never asked, and again what was asked but is missed again.
+	// `[start, end)` cut below each live group the cache let go of inside it: a group that landed
+	// late bounds the keys below it by its own arrival, so each piece shares one successor and its
+	// newest key judges it. One piece when none lies inside. Mirrors the Rust
+	// `TrackState::split_at_departed`.
+	#splitAtDeparted(start: bigint, end: bigint, drift: Drift): Run[] {
+		const pieces: Run[] = [];
+		const producer = this.#state.producer;
+		let from = start;
+		if (producer && !this.#arrivals) {
+			const departed = departedOf(producer);
+			for (let i = timelineIndex(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
+				const gone = departed[i].start;
+				if (drift.end !== undefined && gone >= drift.end) break;
+				if (!this.#judges(gone, drift.scope)) continue;
+				pieces.push({ start: from, end: gone });
+				from = gone;
+			}
+		}
+		pieces.push({ start: from, end });
+		return pieces;
+	}
+
+	// Ask a fill for the missed run `[start, end)`, but for each stretch under one budget, cut below
+	// each group the cache let go of, whose newest group is stale: what was never asked, and again
+	// what was asked but is missed again.
 	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker): void {
-		for (const [run] of drift.budget.runs(start, end)) {
-			if (!this.#staleAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
+		for (const [stretch] of drift.budget.runs(start, end)) {
+			for (const run of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+				if (!this.#staleAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
+			}
 		}
 	}
 
@@ -5699,9 +5728,9 @@ export class Subscriber {
 		kept.unproven = unproven;
 		// A fill nobody wants any more is withdrawn.
 		if (moved) fills.moved(kept.asker);
-		// Starts never rewind, so a stretch under one budget whose newest group is stale under it is
-		// given up whole: unasked, or withdrawn from the fill still out for it, as `#askFills` gives up
-		// an owed run.
+		// A stretch under one budget, cut below each group the cache let go of, whose newest group is
+		// stale under it is given up whole: unasked, or withdrawn from the fill still out for it, as
+		// `#askFills` gives up an owed run.
 		const giveUp = (run: Run, budget: number) => {
 			kept.asked = removeRun(kept.asked, run.start, run.end);
 			insertStale(kept.stale, run.start, run.end, budget);
@@ -5709,22 +5738,26 @@ export class Subscriber {
 		};
 		for (const run of unproven) {
 			for (const gap of runGaps(keptDone(kept), run.start, run.end)) {
-				for (const [part, budget] of drift.budget.runs(gap.start, gap.end)) {
-					if (this.#staleAt(part.end - 1n, drift, true)) {
-						giveUp(part, budget);
-						continue;
+				for (const [stretch, budget] of drift.budget.runs(gap.start, gap.end)) {
+					for (const part of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+						if (this.#staleAt(part.end - 1n, drift, true)) {
+							giveUp(part, budget);
+							continue;
+						}
+						for (const asked of fills.ask(part.start, part.end, kept.asker))
+							insertRun(kept.asked, asked.start, asked.end);
 					}
-					for (const asked of fills.ask(part.start, part.end, kept.asker))
-						insertRun(kept.asked, asked.start, asked.end);
 				}
 			}
 		}
 		const out: Run[] = [];
 		for (const run of unproven) {
 			for (const covered of [...fills.covered(run.start, run.end, kept.asker)]) {
-				for (const [part, budget] of drift.budget.runs(covered.start, covered.end)) {
-					if (this.#staleAt(part.end - 1n, drift, true)) giveUp(part, budget);
-					else insertRun(out, part.start, part.end);
+				for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
+					for (const part of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+						if (this.#staleAt(part.end - 1n, drift, true)) giveUp(part, budget);
+						else insertRun(out, part.start, part.end);
+					}
 				}
 			}
 		}
