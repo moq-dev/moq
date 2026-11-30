@@ -93,7 +93,7 @@ impl Export {
 		// Checked once here, so a driver without the video processor conversion
 		// fails setup rather than the first copy.
 		let slot = export.reserve()?.expect("an unused pool has room");
-		if let Err(e) = Texture::capture(&export.d3d11, &slot.shared, size) {
+		if let Err(e) = Texture::capture(&export.d3d11, &slot.shared, size, None) {
 			return Err(err(format!("its adapter cannot convert a shared texture to NV12: {e}")));
 		}
 		export.pool.lock().unwrap().free.push(slot);
@@ -248,7 +248,7 @@ impl Copy {
 
 		finish(device, self.submission.clone())?;
 		let slot = self.slot.as_mut().expect("held until drop");
-		let texture = Texture::capture(&self.device, &slot.shared, self.size)?;
+		let texture = Texture::capture(&self.device, &slot.shared, self.size, None)?;
 		unsafe {
 			context.End(&query);
 			// Submits the conversion now rather than whenever the context next

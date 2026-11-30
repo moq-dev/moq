@@ -2256,11 +2256,58 @@ pub mod d3d11 {
 			})
 		}
 
-		/// Convert a BGRA surface someone else recycles (a WGC frame, an exported
+		/// Converts a BGRA surface someone else recycles (a WGC frame, an exported
 		/// render target) to an owned, even-sized NV12 texture.
+		///
+		/// With `scaled` set, the texture has that size instead, so that a
+		/// capture that wants a small picture of a large screen never converts
+		/// it at full size. The conversion scales each axis by at most a half,
+		/// and the NV12 scaler does the rest, on both axes or not at all
+		/// ([`Plan::capture_stage`]). A driver
+		/// that refuses the NV12 pass gets one conversion straight to `scaled`.
+		/// Either way the frame has the color [`Color::infer`] gives its output
+		/// size.
 		#[cfg(any(feature = "capture", feature = "render"))]
-		pub(crate) fn capture(device: &ID3D11Device, source: &ID3D11Texture2D, size: Size) -> Result<Self, Error> {
-			let plan = Plan::capture(size)?;
+		pub(crate) fn capture(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			scaled: Option<Size>,
+		) -> Result<Self, Error> {
+			// Validates the size the caller asked for, and evens it.
+			let direct = Plan::capture(size, scaled)?;
+			let target = direct.target;
+			// The color of the output size, not of the stage, so that a source
+			// does not change its color when its size crosses a halving.
+			let color = Color::infer(target);
+			let stage = Plan::capture_stage(direct.picture, target);
+			if stage == target {
+				return Self::convert(device, source, size, direct, color);
+			}
+			let plan = Plan::capture(size, Some(stage))?.with_color(color)?;
+			match Self::convert(device, source, size, plan, color)?.resize(target.width, target.height) {
+				Ok(scaled) => Ok(scaled),
+				// E.g. no video-processor input view over NV12. One BGRA pass
+				// can alias where the two passes would not, but it keeps the
+				// capture running, as `Surface::resize` does.
+				Err(err) => {
+					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+					WARN_ONCE.call_once(|| tracing::warn!(%err, "NV12 scale failed; converting in one pass"));
+					Self::convert(device, source, size, direct, color)
+				}
+			}
+		}
+
+		/// Converts `source` to NV12 in one video-processor pass, as `plan` says,
+		/// into `color`, which `plan` converts to.
+		#[cfg(any(feature = "capture", feature = "render"))]
+		fn convert(
+			device: &ID3D11Device,
+			source: &ID3D11Texture2D,
+			size: Size,
+			plan: Plan,
+			color: Color,
+		) -> Result<Self, Error> {
 			let mut desc = D3D11_TEXTURE2D_DESC::default();
 			unsafe { source.GetDesc(&mut desc) };
 			if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < size.width || desc.Height < size.height {
@@ -2273,7 +2320,7 @@ pub mod d3d11 {
 				texture: process(device, source, plan)?,
 				width: plan.target.width,
 				height: plan.target.height,
-				color: Some(Color::infer(plan.target)),
+				color: Some(color),
 			})
 		}
 
@@ -2843,7 +2890,7 @@ pub mod d3d11 {
 					}
 				}
 				let source = upload_bgra(&device, size, &pixels);
-				let output = Texture::capture(&device, &source, size).expect("BGRA to NV12");
+				let output = Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
 				let expected_size = Size::new(size.width & !1, size.height & !1);
 				let color = Color::infer(expected_size);
 				assert_eq!(Size::new(output.width, output.height), expected_size);
@@ -2872,14 +2919,54 @@ pub mod d3d11 {
 			}
 		}
 
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn wgc_conversion_scales_to_the_asked_size() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let size = Size::new(3072, 1920);
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			// Two passes halving both axes, two passes halving one, one pass for
+			// an axis kept at the picture size, and one pass for less than a
+			// halving.
+			for scaled in [
+				Size::new(641, 360),
+				Size::new(640, 960),
+				Size::new(640, 1500),
+				Size::new(640, 1920),
+				Size::new(2000, 1500),
+			] {
+				let output = Texture::capture(&device, &source, size, Some(scaled)).expect("BGRA to NV12");
+				let expected = Size::new(scaled.width & !1, scaled.height & !1);
+				let color = Color::infer(expected);
+				assert_eq!(Size::new(output.width, output.height), expected);
+				assert_eq!(output.color, Some(color));
+				assert_red(&output.download_i420().unwrap(), color);
+			}
+		}
+
 		fn assert_red(frame: &I420, color: Color) {
 			assert_eq!(frame.color(), Some(color));
 			let expected = color.coefficients().apply([255, 0, 0]);
-			for (plane, value) in [frame.y(), frame.u(), frame.v()].into_iter().zip(expected) {
-				assert!(
-					plane.iter().all(|sample| sample.abs_diff(value) <= 3),
-					"{color:?}: expected {value}"
-				);
+			let width = frame.width();
+			let planes = [
+				("Y", frame.y(), width),
+				("U", frame.u(), width / 2),
+				("V", frame.v(), width / 2),
+			];
+			for ((name, plane, stride), value) in planes.into_iter().zip(expected) {
+				let off = |sample: &u8| sample.abs_diff(value) > 3;
+				if let Some(index) = plane.iter().position(off) {
+					panic!(
+						"{}x{} {color:?}: {name} expected {value}, saw {} at ({}, {}), {} of {} samples off",
+						width,
+						frame.height(),
+						plane[index],
+						index as u32 % stride,
+						index as u32 / stride,
+						plane.iter().filter(|sample| off(sample)).count(),
+						plane.len(),
+					);
+				}
 			}
 		}
 
@@ -2895,14 +2982,14 @@ pub mod d3d11 {
 			for size in [Size::new(640, 480), Size::new(1280, 720), Size::new(1920, 1080)] {
 				let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 				let source = upload_bgra(&device, size, &pixels);
-				Texture::capture(&device, &source, size)
+				Texture::capture(&device, &source, size, None)
 					.unwrap()
 					.download_i420()
 					.unwrap();
 				let start = std::time::Instant::now();
 				let mut output = None;
 				for _ in 0..32 {
-					output = Some(Texture::capture(&device, &source, size).unwrap());
+					output = Some(Texture::capture(&device, &source, size, None).unwrap());
 				}
 				let submitted = start.elapsed();
 				// Mapping the final result fences the preceding ordered GPU blits.
