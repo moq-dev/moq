@@ -393,10 +393,11 @@ test("ordered owed holes follow zero, narrowed, unlimited, and publisher budgets
 			putGroup(producer, 2n);
 			expect(drainOrdered(reader)).toEqual(maxDelay?.isZero() ? [2n] : []);
 			if (maxDelay === null) {
-				await clock.advance(3_600_000);
-				expect(drainOrdered(reader)).toEqual([]);
-				putGroup(producer, 1n);
-				expect(drainOrdered(reader)).toEqual([1n, 2n]);
+				// A wire that never names a start gives a hole up a grace after it is late, however
+				// unbounded the budget. Mirrors the Rust `next_group_waits_on_an_owed_group_within_the_budget`.
+				const pending = reader.nextGroup();
+				await clock.advance(GRACE.asMillis());
+				expect((await pending)?.start).toBe(2n);
 			} else if (!maxDelay.isZero()) {
 				const pending = reader.nextGroup();
 				reader.update(latest(Duration.ZERO));
@@ -404,6 +405,21 @@ test("ordered owed holes follow zero, narrowed, unlimited, and publisher budgets
 			}
 			reader.close();
 			producer.finish();
+			producer.close();
+		}
+		{
+			// A wire that names every start waits for the hole however long it takes.
+			const producer = receivedTrack();
+			hooks.proveTrack(producer);
+			const reader = producer.subscribe(latest(null)).ordered();
+			putGroup(producer, 0n);
+			putGroup(producer, 2n);
+			expect(drainOrdered(reader)).toEqual([0n]);
+			await clock.advance(3_600_000);
+			expect(drainOrdered(reader)).toEqual([]);
+			putGroup(producer, 1n);
+			expect(drainOrdered(reader)).toEqual([1n, 2n]);
+			reader.close();
 			producer.close();
 		}
 		const producer = receivedTrack({ maxAge: Duration.millis(50) });
@@ -6678,6 +6694,42 @@ test("track: a received copy keeps a join answer past its declared end", () => {
 	}
 });
 
+// A lite-07 copy holding a whole burst for a live join still waiting on its upstream, whose
+// publisher declares the end before answering the join, as the draft lets it: the read is neither
+// over at that end nor placed from the cache, the answer places it, and the copy ends only once its
+// session settles the tail. Mirrors the Rust `an_arrival_read_takes_a_join_answered_after_the_end`
+// and `an_ordered_read_takes_a_join_answered_after_the_end`.
+test("track: a read takes a join answered after the end", async () => {
+	for (const ordered of [false, true]) {
+		const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge: Duration.millis(30_000) });
+		hooks.proveTrack(producer);
+		hooks.answersJoins(producer);
+		const join = withMax({
+			delay: { max: null },
+			order: ordered ? "ascending" : "descending",
+			ranges: [{ start: { live: { min: Duration.millis(1000), max: null } } }],
+		});
+		try {
+			const sub = producer.subscribe(join);
+			const seq = ordered ? sub.ordered() : undefined;
+			const read = () => (seq ? seq.tryNextGroup() : sub.tryRecvGroup());
+			for (const key of [10n, 11n, 12n]) putGroup(producer, key, Number(key));
+			hooks.skipTrackGroups(producer, 0n, 10n);
+			// SUBSCRIBE_END, as its session declares it: the tail is still pending.
+			hooks.endTrack(producer, { group: 13n, frame: 0 }, undefined);
+			expect(read()).toBeUndefined();
+			hooks.answerJoin(producer, 1000, undefined, 10n, NO_MAX_DELAY);
+			hooks.settleTail(producer);
+			const keys: bigint[] = [];
+			for (let group = read(); group; group = read()) keys.push(group.start);
+			expect(keys).toEqual(ordered ? [10n, 11n, 12n] : [12n, 11n, 10n]);
+			expect(await (seq ? seq.nextGroup() : sub.recvGroup())).toBeUndefined();
+		} finally {
+			producer.close();
+		}
+	}
+});
+
 // A declared end may arrive before the groups below it: until it settles the live edge isn't final,
 // so a join the groups held can't prove keeps waiting rather than placing from a stale edge.
 test("track: an unsettled end leaves an unproven live join waiting", () => {
@@ -6951,6 +7003,8 @@ test("a kept-out fill is withdrawn when the range moves", async () => {
 	hooks.poolTrack(unpooled, pool);
 	const producer = unpooled.accept({ maxAge: null });
 	hooks.receiveTrack(producer);
+	// Its wire names every start, so the feed owes a missing group however long it takes.
+	hooks.proveTrack(producer);
 	const requests = producer.requests();
 	const fills: FillGroups[] = [];
 	void (async () => {
@@ -6998,6 +7052,8 @@ test("a kept-out fill is withdrawn when the feed ends", async () => {
 	hooks.poolTrack(unpooled, pool);
 	const producer = unpooled.accept({ maxAge: null });
 	hooks.receiveTrack(producer);
+	// Its wire names every start, so the feed owes a missing group however long it takes.
+	hooks.proveTrack(producer);
 	const requests = producer.requests();
 	const fills: FillGroups[] = [];
 	void (async () => {
@@ -7041,6 +7097,8 @@ test("a kept-out key a fill refused stays given up once the read ends", async ()
 	hooks.poolTrack(unpooled, pool);
 	const producer = unpooled.accept({ maxAge: null });
 	hooks.receiveTrack(producer);
+	// Its wire names every start, so the feed owes a missing group however long it takes.
+	hooks.proveTrack(producer);
 	const requests = producer.requests();
 	const fills: FillGroups[] = [];
 	void (async () => {
@@ -7223,6 +7281,8 @@ test("a bounded read asks again for a kept-out skip its track forgot", async () 
 	hooks.poolTrack(unpooled, pool);
 	const producer = unpooled.accept({ maxAge: null });
 	hooks.receiveTrack(producer);
+	// Its wire names every start, so the feed owes a missing group however long it takes.
+	hooks.proveTrack(producer);
 	const requests = producer.requests();
 	const fills: FillGroups[] = [];
 	void (async () => {
