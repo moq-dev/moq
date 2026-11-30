@@ -7,8 +7,8 @@
 //! Unix with the default transports, since it reads one broadcast over each of them.
 #![cfg(unix)]
 
-use moq_net::frame::Frame;
 use futures::executor::block_on;
+use moq_net::frame::Frame;
 
 /// Serve one broadcast over every default transport and read it back over each.
 #[test]
@@ -27,9 +27,10 @@ fn sessions_without_a_runtime() {
 		)
 		.expect("failed to create track");
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 

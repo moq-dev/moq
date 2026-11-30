@@ -3,9 +3,9 @@
 //! A relay passes on the timestamps it receives over lite-06 and moq-transport, with their
 //! values, even for a group that arrives after a later one.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

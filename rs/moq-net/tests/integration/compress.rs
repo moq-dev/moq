@@ -5,8 +5,8 @@
 //! Negotiated IETF and lite-07 hops keep DEFLATE slices as received. Peers that cannot
 //! signal compression receive the plain frames the relay inflates once for all of them.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

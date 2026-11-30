@@ -4,9 +4,9 @@
 //! reaches the next hop as finished, so a relay does not cache the frames it already has as
 //! the whole group: the served stream resets with `Old`.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;

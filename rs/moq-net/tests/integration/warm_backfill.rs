@@ -9,8 +9,8 @@
 //! nor asks for them, and read only the live edge until it took the cached backfill as
 //! filled.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 

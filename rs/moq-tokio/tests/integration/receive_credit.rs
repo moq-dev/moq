@@ -288,9 +288,10 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 	// Half the window, which only fits once the low frame lets go.
 	let payload = Bytes::from(vec![2u8; WINDOW / 2]);
 	let high_group = high
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone(),
+		))
 		.unwrap();
 	high_group.finish().unwrap();
 	assert_eq!(next_frame(&mut high_sub).await, payload, "{version}");
@@ -298,9 +299,10 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 	// The session survives, and the low track keeps delivering what fits.
 	drop(low_frame);
 	let group = low
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..]))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			&b"after"[..],
+		))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..], "{version}");
@@ -345,10 +347,11 @@ async fn bufferbloat_is_not_a_stuck_window() {
 		tasks.push(tokio::spawn(async move {
 			for _ in 0..ROUNDS {
 				let group = track
-					.append_group(
-						Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1))
+					.append_group(Frame::new(
+						moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1))
 							.unwrap(),
-						payload.clone()))
+						payload.clone(),
+					))
 					.unwrap();
 				group.finish().unwrap();
 				assert_eq!(next_frame(&mut sub).await, payload);
@@ -374,9 +377,10 @@ async fn lite_frame_of_many_windows_completes() {
 
 	let payload = Bytes::from((0..4 * SEGMENTED).map(|i| (i % 251) as u8).collect::<Vec<_>>());
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone(),
+		))
 		.unwrap();
 	group.finish().unwrap();
 
@@ -418,9 +422,10 @@ async fn lite_frame_past_the_window_gives_way() {
 
 	drop(low_frame);
 	let group = low
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..]))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			&b"after"[..],
+		))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..]);
@@ -592,9 +597,10 @@ async fn unidentified_headers_give_way() {
 	setup.raw(false, vec![partial; 2], 1).await;
 	let (track, mut sub) = setup.subscribe("video", 1).await;
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096]))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![3u8; 4096],
+		))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
@@ -769,9 +775,10 @@ async fn partial_control_requests_give_way() {
 	setup.raw(true, vec![partial; 5], 2).await;
 	let (track, mut sub) = setup.subscribe("video", 1).await;
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096]))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![3u8; 4096],
+		))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
@@ -803,9 +810,10 @@ async fn the_largest_unit_completes_under_pressure(version: &str) {
 	// Room for the stream's headers and nothing else.
 	let payload = Bytes::from(vec![2u8; WINDOW - 64]);
 	let group = high
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone(),
+		))
 		.unwrap();
 	group.finish().unwrap();
 	open_partial();
@@ -1116,7 +1124,10 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 							let start = track.largest().map_or(0, |largest| largest.group + 1);
 							sent.lock().unwrap().insert(start, kio::clock::now());
 							let group = track
-								.append_group(Frame::new(moq_net::Timestamp::from_millis(start).unwrap(), payload.clone()))
+								.append_group(Frame::new(
+									moq_net::Timestamp::from_millis(start).unwrap(),
+									payload.clone(),
+								))
 								.unwrap();
 							group.finish().unwrap();
 						}

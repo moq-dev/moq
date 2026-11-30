@@ -7,8 +7,8 @@
 //! Lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
 //! fills below the start the publisher resolved from the budget.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 

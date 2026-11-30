@@ -756,9 +756,9 @@ pub(crate) async fn test_hop(
 
 #[cfg(all(test, feature = "async"))]
 mod hop_tests {
-	use crate::frame::Frame;
-use super::*;
+	use super::*;
 	use crate::Timescale;
+	use crate::frame::Frame;
 	use crate::{Timestamp, frame, model::ProduceTest, track};
 	use std::time::Duration;
 

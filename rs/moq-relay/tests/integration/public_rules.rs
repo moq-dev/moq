@@ -69,9 +69,10 @@ async fn publish(url: url::Url, name: &str) -> Box<dyn std::any::Any> {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
 	let session = kio::clock::timeout(
 		TIMEOUT,

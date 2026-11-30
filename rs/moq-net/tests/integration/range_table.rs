@@ -7,9 +7,9 @@
 //! may. Every group arrives whole: a switch stalls the first route partway through, so the second
 //! supplies the groups the first never delivered and the tail of one it delivered only the head of.
 
-use moq_net::frame::Frame;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

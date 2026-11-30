@@ -2,9 +2,9 @@
 
 //! A reader leaving and rejoining a track relayed over the in-memory mock transport.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;

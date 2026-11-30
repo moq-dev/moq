@@ -82,7 +82,9 @@ impl Room {
 					.route(format!("room/{i}"), moq_net::origin::RouteOptions::default())
 					.unwrap();
 				let track = broadcast.broadcast().create_track("video", timed()).unwrap();
-				let group = track.append_group(Frame::new(Timestamp::ZERO, b"frame".as_ref())).unwrap();
+				let group = track
+					.append_group(Frame::new(Timestamp::ZERO, b"frame".as_ref()))
+					.unwrap();
 				group.finish().unwrap();
 				(broadcast, track)
 			})

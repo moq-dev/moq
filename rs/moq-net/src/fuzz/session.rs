@@ -487,7 +487,9 @@ impl Bystander {
 			payload.push(frame);
 			let payload = Bytes::from(payload);
 			let key = crate::Timestamp::unscaled(group.start);
-			group.write_frame(Frame::new(key, payload.clone())).expect("the bystander's frame");
+			group
+				.write_frame(Frame::new(key, payload.clone()))
+				.expect("the bystander's frame");
 			frames.push(payload);
 		}
 		group.finish().expect("the bystander's group finish");
@@ -787,7 +789,9 @@ fn record(version: Version, scenario: Scenario) -> Vec<Action> {
 					let _ = kio::clock::timeout(timeout, subscribed).await;
 					let mut group = track.append_next().expect("the client's group");
 					let key = crate::Timestamp::unscaled(group.start);
-					group.write_frame(Frame::new(key, Bytes::from_static(b"frame"))).expect("a frame");
+					group
+						.write_frame(Frame::new(key, Bytes::from_static(b"frame")))
+						.expect("a frame");
 					group.finish().expect("the client's group finish");
 					kio::clock::sleep(timeout).await;
 				}

@@ -16,9 +16,9 @@
 //! Two publishers sharing one stable identity, a redundant pair, are one source the
 //! same way.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 

@@ -3,8 +3,8 @@
 //! A track whose newest group stays open past its publisher's cache ceiling, above history
 //! stale under it, still reaches a reader two relays away that asks from the oldest group.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -56,7 +56,9 @@ async fn an_open_group_past_the_ceiling_reaches_an_oldest_reader() {
 	let mut group = producer.append_group(Frame::new(at(1_000), &b"frame"[..])).unwrap();
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	for n in 1..60 {
-		group.write_frame(Frame::new(at(1_000 + n * 1_000), &b"frame"[..])).unwrap();
+		group
+			.write_frame(Frame::new(at(1_000 + n * 1_000), &b"frame"[..]))
+			.unwrap();
 		kio::clock::sleep(Duration::from_secs(1)).await;
 	}
 

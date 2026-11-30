@@ -1661,6 +1661,7 @@ pub struct MoqMediaTrackConsumer {
 #[cfg(test)]
 mod read_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 	use std::time::Duration;
 
 	/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
@@ -1676,7 +1677,7 @@ mod read_tests {
 		}
 		.encode(&mut encoded)
 		.unwrap();
-		track.create_group(at, encoded.freeze()).unwrap()
+		track.create_group(Frame::new(at, encoded.freeze())).unwrap()
 	}
 
 	const WARMUP: Duration = Duration::from_millis(300);
@@ -2055,6 +2056,7 @@ impl MoqMediaGroupConsumer {
 #[cfg(test)]
 mod catalog_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn catalog_handle_keeps_no_broadcast_open() {
@@ -2140,7 +2142,9 @@ mod catalog_tests {
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();
-				let group = track.append_group(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+				let group = track
+					.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+					.unwrap();
 				group.finish().unwrap();
 			}
 			drop(track.finish().unwrap());

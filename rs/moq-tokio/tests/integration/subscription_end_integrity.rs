@@ -166,13 +166,17 @@ async fn round(drop_session: bool) -> (usize, Option<moq_net::Error>) {
 /// Append one group of [`FRAMES`] padded frames.
 fn write_group(track: &moq_net::track::Producer) {
 	let mut group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![0; PADDING]))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![0; PADDING],
+		))
 		.expect("append group");
 	for _ in 1..FRAMES {
 		group
-			.write_frame(Frame::new(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0; PADDING]))
+			.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(group.start).unwrap(),
+				vec![0; PADDING],
+			))
 			.expect("write frame");
 	}
 	group.finish().expect("finish group");

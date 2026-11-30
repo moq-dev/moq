@@ -4,8 +4,8 @@
 //! A route answering behind that copy's cache fails the subscription rather than leave it
 //! waiting, and the next subscribe builds a fresh copy.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -23,7 +23,9 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn write_group(track: &track::Producer, payload: &'static [u8]) {
-	let group = track.create_group(Frame::new(moq_net::Timestamp::unscaled(0), payload)).unwrap();
+	let group = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), payload))
+		.unwrap();
 	group.finish().unwrap();
 }
 
@@ -133,7 +135,9 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 		.create_track("audio", track::Info::default().with_timescale(None))
 		.unwrap();
 	route.announce().unwrap();
-	let g0 = track.create_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..])).unwrap();
+	let g0 = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
+		.unwrap();
 
 	// A reader on the upper relay keeps its copy live after the lower relay leaves.
 	let local = kio::clock::timeout(TIMEOUT, upper.consume().follow("room", None).unwrap().available())
@@ -159,7 +163,9 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 			.unwrap();
 		assert_eq!(next_group(&mut subscriber).await.unwrap(), (0, b"0a".to_vec()));
 		g0.finish().unwrap();
-		let g1 = track.create_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..])).unwrap();
+		let g1 = track
+			.create_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
+			.unwrap();
 		assert_eq!(next_group(&mut subscriber).await.unwrap(), (1, b"1a".to_vec()));
 		let mut kept = kio::clock::timeout(TIMEOUT, keeper.recv_group())
 			.await
@@ -187,7 +193,9 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 		.unwrap();
 	// The upper relay answers the resubscription before the feed moves on.
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	let _g2 = track.create_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..])).unwrap();
+	let _g2 = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
+		.unwrap();
 	loop {
 		let (key, payload) = next_group(&mut subscriber).await.unwrap();
 		if key == 2 {

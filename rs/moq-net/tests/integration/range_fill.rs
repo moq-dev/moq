@@ -4,9 +4,9 @@
 //! than FETCH, and recovers on a SUBSCRIBE of its own what its live subscription will never
 //! send again.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::collections::BTreeSet;
 use std::time::Duration;

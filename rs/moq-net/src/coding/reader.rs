@@ -738,7 +738,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 #[cfg(test)]
 mod tests {
 	use crate::frame::Frame;
-use std::{collections::VecDeque, sync::Arc};
+	use std::{collections::VecDeque, sync::Arc};
 
 	use futures::FutureExt;
 
@@ -1200,7 +1200,9 @@ use std::{collections::VecDeque, sync::Arc};
 		let idle = group.consume();
 		let payload = Bytes::from(vec![0u8; 1 << 20]);
 		for _ in 0..17 {
-			group.write_frame(Frame::new(crate::Timestamp::ZERO, payload.clone())).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::ZERO, payload.clone()))
+				.unwrap();
 		}
 		(group, idle)
 	}

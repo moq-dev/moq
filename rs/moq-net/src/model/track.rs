@@ -5863,13 +5863,13 @@ impl Producer {
 		&self.info
 	}
 
-	/// Create a group whose first frame is `data` at `timestamp`, which is where the group
-	/// starts: its key on the track, in the track's timescale.
+	/// Create a group whose first frame is `frame`, whose timestamp is where the group starts:
+	/// its key on the track, in the track's timescale.
 	///
 	/// It says nothing about the starts around it: groups may be created out of order, and
 	/// an aborted or evicted start created again. A gap it leaves is skipped only once the
 	/// producer says it will not fill it, with [`Self::skip_groups`] or [`Self::append_group`].
-	/// A start already skipped is refused with [`Error::Skipped`], and a `timestamp` that
+	/// A start already skipped is refused with [`Error::Skipped`], and a timestamp that
 	/// doesn't match the track with [`Error::TimestampMismatch`], as [`Self::write_frame`] says.
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
@@ -5877,22 +5877,22 @@ impl Producer {
 	/// group start always name the same content, and nothing checks it, as with
 	/// [`Self::append_group`]. Two writers that may race to one start use
 	/// [`Self::claim_group`] instead.
-	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+	pub fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
 		let group = self.create_unopened(group::Info {
-			start: timestamp.value(),
+			start: frame.timestamp.value(),
 		})?;
-		Self::open_with(group, timestamp, frame.payload)
+		Self::open_with(group, frame)
 	}
 
 	/// [`Self::create_group`], unless another live group already holds the start: then
 	/// `None`, and that group is left alone. The first writer of a start wins.
-	pub fn claim_group(&self, frame: frame::Frame) -> Result<Option<group::Producer>> {
-		let timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+	pub fn claim_group(&self, mut frame: frame::Frame) -> Result<Option<group::Producer>> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
 		match self.claim_unopened(group::Info {
-			start: timestamp.value(),
+			start: frame.timestamp.value(),
 		})? {
-			Some(group) => Self::open_with(group, timestamp, frame.payload).map(Some),
+			Some(group) => Self::open_with(group, frame).map(Some),
 			None => Ok(None),
 		}
 	}
@@ -5924,8 +5924,8 @@ impl Producer {
 	}
 
 	/// Write frame 0 into a group just created for it, ending the group if it is refused.
-	fn open_with(mut group: group::Producer, timestamp: Timestamp, data: bytes::Bytes) -> Result<group::Producer> {
-		match group.write_frame(Frame::new(timestamp, data)) {
+	fn open_with(mut group: group::Producer, frame: frame::Frame) -> Result<group::Producer> {
+		match group.write_frame(frame) {
 			Ok(()) => Ok(group),
 			Err(err) => {
 				let _ = group.abort(err.clone());
@@ -6083,11 +6083,11 @@ impl Producer {
 		Ok(Some((Received::Group(group), adopted)))
 	}
 
-	/// Create the next group, after every group this track holds, whose first frame is `data`
-	/// at `timestamp`, which is where the group starts.
+	/// Create the next group, after every group this track holds, whose first frame is `frame`,
+	/// whose timestamp is where the group starts.
 	///
-	/// A timed track converts `timestamp` into its timescale, as [`Self::write_frame`] does; a
-	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A `timestamp` that
+	/// A timed track converts that timestamp into its timescale, as [`Self::write_frame`] does; a
+	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A timestamp that
 	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
@@ -6103,10 +6103,10 @@ impl Producer {
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
 	/// only corrupts this broadcast for its readers. Datagram sequences name no cached content
 	/// and are exempt.
-	pub fn append_group(&self, frame: frame::Frame) -> Result<group::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
-		let group = self.append_key(timestamp.value())?;
-		Self::open_with(group, timestamp, frame.payload)
+	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		let group = self.append_key(frame.timestamp.value())?;
+		Self::open_with(group, frame)
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
@@ -6166,7 +6166,7 @@ impl Producer {
 		self.append_key(start)
 	}
 
-	/// Append a group holding one frame at `timestamp`, which is where the group starts.
+	/// Append a group holding only `frame`, whose timestamp is where the group starts.
 	///
 	/// The timestamp is converted into the track's timescale. On a scale-less track it is
 	/// [`Timestamp::unscaled`] at the group's key. The group finishes after its frame,
@@ -7747,7 +7747,9 @@ impl EdgesBench {
 	fn quiet(broadcast: &Arc<broadcast::Info>, name: &str, frame: &bytes::Bytes) -> (Producer, group::Producer) {
 		let producer = Producer::new(broadcast.clone(), name, Info::timed());
 		let mut group = producer.append_next().expect("open");
-		group.write_frame(Frame::new(Self::time(&group), frame.clone())).expect("open");
+		group
+			.write_frame(Frame::new(Self::time(&group), frame.clone()))
+			.expect("open");
 		(producer, group)
 	}
 
@@ -7771,7 +7773,9 @@ impl EdgesBench {
 		}
 		self.frames += 1;
 		let time = Self::time(&self.group);
-		self.group.write_frame(Frame::new(time, self.frame.clone())).expect("open");
+		self.group
+			.write_frame(Frame::new(time, self.frame.clone()))
+			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
 	}
@@ -17633,7 +17637,9 @@ mod test {
 		let producer = track_producer("test", None);
 		for key in [1_000, 2_000] {
 			let mut group = producer.append_empty(crate::Timestamp::unscaled(key)).unwrap();
-			group.write_frame(Frame::new(crate::Timestamp::unscaled(key), &b"x"[..])).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		let range = Range {
@@ -17795,7 +17801,9 @@ mod test {
 		assert_eq!((fill.key(), fill.frame_start()), (4, 0), "asks for the head");
 		let mut whole = fill.accept(Info::default()).unwrap().unwrap();
 		for payload in [&b"head0"[..], b"head1", b"tail"] {
-			whole.write_frame(Frame::new(crate::Timestamp::unscaled(4), payload)).unwrap();
+			whole
+				.write_frame(Frame::new(crate::Timestamp::unscaled(4), payload))
+				.unwrap();
 		}
 		whole.finish().unwrap();
 
@@ -18028,7 +18036,9 @@ mod test {
 		std::task::Wake::wake_by_ref(&repoll);
 		assert!(!repoll.known.load(Ordering::SeqCst), "a frameless header shows no edge");
 
-		group.write_frame(Frame::new(crate::Timestamp::unscaled(5), &b"x"[..])).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::unscaled(5), &b"x"[..]))
+			.unwrap();
 		assert!(repoll.known.load(Ordering::SeqCst), "the first frame wakes the reader");
 		// The waiter's waker holds the reader: drop it to free both.
 		repoll.reader.lock().unwrap().1 = None;
@@ -18867,7 +18877,9 @@ mod test {
 		// A finished group with one frame per step of the read loop below.
 		let mut group = producer.create_empty(0u64.into()).unwrap();
 		for _ in 0..10 {
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut reading = subscriber.assert_group();
@@ -18904,7 +18916,9 @@ mod test {
 
 		let mut group = producer.create_empty(0u64.into()).unwrap();
 		for _ in 0..20 {
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut reading = subscriber.assert_group();
@@ -18932,7 +18946,9 @@ mod test {
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 
 		let mut group = producer.create_empty(0u64.into()).unwrap();
-		group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+			.unwrap();
 		group.finish().unwrap();
 		// A second group so seq 0 leaves the protected live edge.
 		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
@@ -19030,7 +19046,9 @@ mod test {
 
 		for seq in 0..2u64 {
 			let mut group = producer.create_empty(seq.into()).unwrap();
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -19189,7 +19207,9 @@ mod test {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 		let producer = track_producer_pooled("test", pool.clone());
 		let mut stalled = producer.append_next().unwrap(); // seq 0, left open
-		stalled.write_frame(Frame::new(stalled.key_time(), b"x".as_slice())).unwrap();
+		stalled
+			.write_frame(Frame::new(stalled.key_time(), b"x".as_slice()))
+			.unwrap();
 		let _open = producer.append_next().unwrap(); // seq 1, the live edge
 
 		elapse(&producer, Duration::from_secs(2));
@@ -19211,7 +19231,9 @@ mod test {
 		);
 		let producer = track_producer_pooled("test", pool.clone());
 		let mut group = producer.append_next().unwrap();
-		group.write_frame(Frame::new(group.key_time(), b"first".as_slice())).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"first".as_slice()))
+			.unwrap();
 		let _open = producer.append_next().unwrap();
 		// Activity written while cleanup was idle gets the new supplied time.
 		let later = now.saturating_add(Duration::from_secs(60));
@@ -19257,7 +19279,9 @@ mod test {
 		let mut _open = Vec::new();
 		for _ in 0..backlog {
 			let mut group = producer.append_next().unwrap();
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			_open.push(group);
 		}
 		let _open = producer.append_next().unwrap(); // the live edge, always protected
@@ -19432,7 +19456,8 @@ mod test {
 			}
 			let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 			let mut held = producer.append_next().unwrap();
-			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x"))).unwrap();
+			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			let mut reading = subscriber.assert_group();
 			assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
@@ -19532,7 +19557,8 @@ mod test {
 			elapse(&producer, Duration::ZERO);
 			let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 			let mut held = producer.append_next().unwrap();
-			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x"))).unwrap();
+			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			let mut reading = subscriber.assert_group();
 			assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
@@ -20181,7 +20207,10 @@ mod test {
 	fn append_at(producer: &mut Producer, millis: u64) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(millis).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -20221,8 +20250,11 @@ mod test {
 		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(400)));
 		append_at(&mut producer, 0);
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(500).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 
 		producer.set_idle();
 		open.abort(Error::Cancel).unwrap();
@@ -20230,7 +20262,10 @@ mod test {
 		let mut answer = producer.create_empty(group::Info { start: 2 }).unwrap();
 		producer.set_live(Some(Position::group(2)), Some(false), None).unwrap();
 		answer
-			.write_frame(Frame::new(Timestamp::from_millis(533).unwrap(), bytes::Bytes::from_static(b"")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(533).unwrap(),
+				bytes::Bytes::from_static(b""),
+			))
 			.unwrap();
 
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(400)));
@@ -20494,8 +20529,11 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		append_at(&mut producer, 0);
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(1000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 
 		producer.set_idle();
 		open.abort(Error::Cancel).unwrap();
@@ -20507,7 +20545,10 @@ mod test {
 		let mut again = producer.create_empty(group::Info { start: 1 }).unwrap();
 		producer.set_live(Some(Position::group(1)), Some(false), None).unwrap();
 		again
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert_eq!(drain(&mut subscriber), vec![1, 0]);
 		assert!(subscriber.poll_drop(&waiter).is_pending(), "nothing was given up");
@@ -20580,8 +20621,11 @@ mod test {
 		append_at(&mut producer, 0);
 		append_at(&mut producer, 1000);
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"a")))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"a"),
+		))
+		.unwrap();
 
 		// Oldest first, so the catch-up starts behind the edge.
 		let mut subscriber = producer.subscribe(
@@ -20596,8 +20640,11 @@ mod test {
 
 		// The edge is still the same group, but its newest presentation moved far
 		// enough that group 1 has fallen out of range.
-		edge.write_frame(Frame::new(Timestamp::from_millis(5000).unwrap(), bytes::Bytes::from_static(b"b")))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(5000).unwrap(),
+			bytes::Bytes::from_static(b"b"),
+		))
+		.unwrap();
 		assert_eq!(drain(&mut subscriber), vec![2]);
 	}
 
@@ -21492,7 +21539,8 @@ mod test {
 		producer.drop_groups(1..2, StreamError::NotFound);
 		write_group(&producer, 2);
 		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Frame::new(Timestamp::from_millis(4).unwrap(), &b"x"[..])).unwrap();
+		ten.write_frame(Frame::new(Timestamp::from_millis(4).unwrap(), &b"x"[..]))
+			.unwrap();
 		ten.finish().unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 		assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
@@ -21986,9 +22034,10 @@ mod test {
 		producer.anchored();
 		producer.start_resolved(1000).unwrap();
 		let mut big = producer.create_empty(group::Info { start: 1000 }).unwrap();
-		big.write_frame(
-			Frame::new(Timestamp::from_millis(1000).unwrap(),
-			bytes::Bytes::from(vec![0u8; 10_000])))
+		big.write_frame(Frame::new(
+			Timestamp::from_millis(1000).unwrap(),
+			bytes::Bytes::from(vec![0u8; 10_000]),
+		))
 		.unwrap();
 		big.finish().unwrap();
 		for (key, below) in [(2000, 1001), (3000, 2001)] {
@@ -22476,7 +22525,9 @@ mod test {
 		producer.anchored();
 		producer.answers_joins();
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..])).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+			.unwrap();
 		group.finish().unwrap();
 		let mut reader = producer.subscribe(both);
 		let starts = |reader: &mut Subscriber| -> Vec<Option<u64>> {
@@ -22531,7 +22582,9 @@ mod test {
 			producer.answers_joins();
 			let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
 			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-			group.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..])).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "waits on its upstream");
 
@@ -22574,7 +22627,9 @@ mod test {
 		producer.anchored();
 		let mut reader = producer.subscribe(past);
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..])).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(drain_groups(&mut reader), vec![0]);
 	}
@@ -22972,7 +23027,10 @@ mod test {
 		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
 		for millis in (1000..=1900).step_by(100) {
 			group
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		let join = Subscription::default()
@@ -22992,7 +23050,10 @@ mod test {
 		for (key, millis) in [(5, 1000), (6, 2000), (7, 3000)] {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -23004,8 +23065,11 @@ mod test {
 		// the budget is the only gate, and this straggler's timestamp is within it. A
 		// consumer that needs key order reorders (or drops) it itself.
 		let mut late = producer.create_empty(group::Info { start: 4 }).unwrap();
-		late.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), bytes::Bytes::from_static(b"late")))
-			.unwrap();
+		late.write_frame(Frame::new(
+			Timestamp::from_millis(500).unwrap(),
+			bytes::Bytes::from_static(b"late"),
+		))
+		.unwrap();
 		late.finish().unwrap();
 		assert_eq!(drain(&mut subscriber), vec![4]);
 	}
@@ -23091,9 +23155,10 @@ mod test {
 		assert!(!pending.is_finished(), "the newer group has no timestamp yet");
 
 		// 2s edge against group 0's 1s reach: a full second past the budget.
-		live.write_frame(
-			Frame::new(Timestamp::from_millis(2000).unwrap(),
-			bytes::Bytes::from_static(b"live")))
+		live.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"live"),
+		))
 		.unwrap();
 		kio::clock::sim::yield_now().await;
 
@@ -23131,9 +23196,10 @@ mod test {
 			.map(|i| {
 				let mut group = producer.append_next().unwrap();
 				group
-					.write_frame(
-						Frame::new(Timestamp::from_micros(i * FRAME).unwrap(),
-						bytes::Bytes::from_static(b"x")))
+					.write_frame(Frame::new(
+						Timestamp::from_micros(i * FRAME).unwrap(),
+						bytes::Bytes::from_static(b"x"),
+					))
 					.unwrap();
 				group
 			})
@@ -23166,9 +23232,10 @@ mod test {
 		// Read `i` can reach its successor's start, `(i + 1) * FRAME`, so an edge at 210ms
 		// puts reads 0..=3 a full 200ms behind and leaves every later one in budget.
 		let mut next = producer.append_next().unwrap();
-		next.write_frame(
-			Frame::new(Timestamp::from_micros(210_000).unwrap(),
-			bytes::Bytes::from_static(b"x")))
+		next.write_frame(Frame::new(
+			Timestamp::from_micros(210_000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
 		.unwrap();
 
 		let woken: Vec<_> = (0..PARKED)
@@ -23228,7 +23295,10 @@ mod test {
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
 		between
-			.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			!woken.load(Ordering::SeqCst),
@@ -23237,13 +23307,19 @@ mod test {
 
 		let mut beyond = producer.append_next().unwrap();
 		beyond
-			.write_frame(Frame::new(Timestamp::from_millis(4000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(4000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(!woken.load(Ordering::SeqCst), "a new edge short of the deadline");
 
 		// The edge's own later frame reaches the deadline.
 		beyond
-			.write_frame(Frame::new(Timestamp::from_millis(11_000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(11_000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			woken.load(Ordering::SeqCst),
@@ -23517,8 +23593,11 @@ mod test {
 		append_at(&mut producer, 1000); // the successor bounds the head's reach
 		let mut between = producer.append_next().unwrap();
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		let edge = edge.finish().unwrap();
 
 		let mut held = subscriber
@@ -23540,7 +23619,10 @@ mod test {
 		// Starts between its neighbors, then runs past the deadline.
 		for millis in [1500, 10_000] {
 			between
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		assert!(
@@ -23599,7 +23681,10 @@ mod test {
 		);
 
 		replacement
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			woken.load(Ordering::SeqCst),
@@ -23631,13 +23716,19 @@ mod test {
 		// Starts below the edge but presents past the deadline.
 		let mut long = producer.append_next().unwrap();
 		for millis in [1500, 10_000] {
-			long.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(millis).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		let edge = edge.finish().unwrap();
 
 		let mut held = subscriber
@@ -23704,7 +23795,10 @@ mod test {
 		);
 
 		received
-			.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(woken.load(Ordering::SeqCst), "the first frame wakes the expired read");
 		let result = next.as_mut().poll(&mut cx);
@@ -23828,7 +23922,9 @@ mod test {
 			]
 		};
 		let write = |group: &mut group::Producer, timestamp| {
-			group.write_frame(Frame::new(timestamp, bytes::Bytes::from_static(b"x"))).unwrap();
+			group
+				.write_frame(Frame::new(timestamp, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 		};
 
 		let mut open = producer.append_next().unwrap();
@@ -23899,9 +23995,10 @@ mod test {
 		let mut open = producer.append_next().unwrap();
 		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from_static(b"key")))
 			.unwrap();
-		open.write_frame(
-			Frame::new(Timestamp::from_millis(1900).unwrap(),
-			bytes::Bytes::from_static(b"tail")))
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(1900).unwrap(),
+			bytes::Bytes::from_static(b"tail"),
+		))
 		.unwrap();
 
 		let mut reading = subscriber.recv_group().await.unwrap().expect("the live group");
@@ -23913,17 +24010,21 @@ mod test {
 
 		// The next GOP opens. The reader is 100ms behind it, inside its 1s budget.
 		let mut next = producer.append_next().unwrap();
-		next.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"key")))
-			.unwrap();
+		next.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"key"),
+		))
+		.unwrap();
 		assert!(
 			futures::poll!(end.as_mut()).is_pending(),
 			"a reader inside its budget is not expired by the next group opening"
 		);
 
 		// A straggler from the old group, still within the budget.
-		open.write_frame(
-			Frame::new(Timestamp::from_millis(1950).unwrap(),
-			bytes::Bytes::from_static(b"late")))
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(1950).unwrap(),
+			bytes::Bytes::from_static(b"late"),
+		))
 		.unwrap();
 		let late = end.await.expect("the straggler is not truncated");
 		assert_eq!(
@@ -24122,8 +24223,11 @@ mod test {
 		// Group 0 spans 0..2000ms; group 1 starts at 2000ms, where group 0 ends.
 		let mut long = producer.append_next().unwrap();
 		for ms in [0u64, 500, 1000, 1500, 2000] {
-			long.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::from_static(b"x")))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		append_at(&mut producer, 2000);
@@ -24145,8 +24249,11 @@ mod test {
 
 		let mut long = producer.append_next().unwrap();
 		for ms in [0u64, 500, 1000] {
-			long.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::from_static(b"x")))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		// Group 0 reaches at most 3s (where group 1 starts), a full second behind the 4s
@@ -24197,7 +24304,10 @@ mod test {
 			));
 			let mut group = track.append_empty(Timestamp::unscaled(0)).unwrap();
 			group
-				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 	}
@@ -24207,7 +24317,10 @@ mod test {
 	fn append_untimed(producer: &mut Producer) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -24399,7 +24512,10 @@ mod test {
 		let _dynamic = producer.requests();
 		let mut successor = producer.create_empty(group::Info { start: 1 }).unwrap();
 		successor
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		successor.finish().unwrap();
 		append_at(&mut producer, 2000);
@@ -24534,9 +24650,10 @@ mod test {
 			.unwrap();
 		let mut fetched = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		fetched
-			.write_frame(
-				Frame::new(Timestamp::from_millis(100_000).unwrap(),
-				bytes::Bytes::from_static(b"fetched")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(100_000).unwrap(),
+				bytes::Bytes::from_static(b"fetched"),
+			))
 			.unwrap();
 		fetched.finish().unwrap();
 		pending.await.unwrap();
@@ -24676,7 +24793,10 @@ mod test {
 		let mut straggler = producer.create_empty(0u64.into()).unwrap();
 		for millis in [0, 60_000] {
 			straggler
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		straggler.finish().unwrap();
@@ -24736,7 +24856,10 @@ mod test {
 		for (key, millis) in [(0, 0), (1, 1000), (8, 8000), (9, 9000)] {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -24744,8 +24867,11 @@ mod test {
 		assert_eq!(drain(&mut producer.subscribe(ranges())), vec![9]);
 
 		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Frame::new(Timestamp::from_millis(10_000).unwrap(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
+		ten.write_frame(Frame::new(
+			Timestamp::from_millis(10_000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		ten.finish().unwrap();
 		assert_eq!(drain(&mut producer.subscribe(ranges())), vec![10]);
 	}
@@ -24762,12 +24888,14 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(budget.clone());
 		let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
-		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x"))).unwrap();
+		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		let mut held = subscriber.recv_group().await.unwrap().expect("group 0");
 		assert!(held.read_frame().await.unwrap().is_some());
 
 		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x"))).unwrap();
+		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		ten.finish().unwrap();
 		let run = Range {
 			start: Start::Live {
@@ -24780,7 +24908,9 @@ mod test {
 		subscriber.update(budget.with_ranges([run])).unwrap();
 		for (key, millis) in [(1, 1000), (19, 19_000)] {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x"))).unwrap();
+			group
+				.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -24806,7 +24936,10 @@ mod test {
 			for key in 0..5 {
 				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 				group
-					.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), bytes::Bytes::from_static(b"x")))
+					.write_frame(Frame::new(
+						Timestamp::from_millis(key).unwrap(),
+						bytes::Bytes::from_static(b"x"),
+					))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -25196,12 +25329,14 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(budget.clone());
 		let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
-		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x"))).unwrap();
+		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		let mut held = subscriber.recv_group().await.unwrap().expect("group 0");
 		assert!(held.read_frame().await.unwrap().is_some());
 
 		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x"))).unwrap();
+		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		ten.finish().unwrap();
 		let run = Range {
 			start: Start::Live {
@@ -25214,7 +25349,9 @@ mod test {
 		subscriber.control().update(budget.with_ranges([run])).unwrap();
 		for (key, millis) in [(1, 1000), (19, 19_000)] {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x"))).unwrap();
+			group
+				.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -25843,7 +25980,9 @@ mod test {
 		producer.finish_at(end).unwrap();
 		let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
 		for _ in 0..5 {
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let consumer = producer.consume();
@@ -25881,7 +26020,9 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
 		for _ in 0..6 {
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		assert!(matches!(
 			producer.finish_at(Position { group: 5, frame: 5 }),
@@ -25901,11 +26042,15 @@ mod test {
 				producer.finish_at(end).unwrap();
 			}
 			let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			if !early {
 				producer.finish_at(end).unwrap();
 			}
-			group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			assert!(matches!(
 				group.write_frame(Frame::new(group.key_time(), b"x".as_slice())),
 				Err(Error::Closed)
@@ -26111,7 +26256,8 @@ mod test {
 	async fn a_finished_group_declares_no_end() {
 		let producer = track_producer("test", Info::timed());
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..])).unwrap();
+		open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+			.unwrap();
 		open.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
 			.unwrap();
 		open.finish().unwrap();
@@ -29501,7 +29647,9 @@ mod test {
 		assert_eq!((fill.frame_start(), fill.frame_end()), (0, Some(4)));
 		let mut prefix = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in 0..4 {
-			prefix.write_frame(Frame::new(prefix.key_time(), b"prefix".as_slice())).unwrap();
+			prefix
+				.write_frame(Frame::new(prefix.key_time(), b"prefix".as_slice()))
+				.unwrap();
 		}
 		prefix.finish().unwrap();
 		let mut bounded = bounded.await.unwrap().with_range(2..).with_end(Some(4));
@@ -29528,7 +29676,9 @@ mod test {
 		assert_eq!((fill.frame_start(), fill.frame_end()), (0, None));
 		let mut complete = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in 0..6 {
-			complete.write_frame(Frame::new(complete.key_time(), b"prefix".as_slice())).unwrap();
+			complete
+				.write_frame(Frame::new(complete.key_time(), b"prefix".as_slice()))
+				.unwrap();
 		}
 		complete.finish().unwrap();
 		let mut whole = whole.await.unwrap();
@@ -29548,7 +29698,8 @@ mod test {
 		let consumer = producer.consume();
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"live".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		for start in (1..100).rev() {
 			let fetched = consumer.fetch_range(
 				0,
@@ -29563,7 +29714,8 @@ mod test {
 			let fill = dynamic.requested_fill_group().await.unwrap();
 			assert_eq!((fill.frame_start(), fill.frame_end()), (start, Some(start + 1)));
 			let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			tail.write_frame(Frame::new(tail.key_time(), b"tail".as_slice())).unwrap();
+			tail.write_frame(Frame::new(tail.key_time(), b"tail".as_slice()))
+				.unwrap();
 			tail.finish().unwrap();
 			assert_eq!(fetched.await.unwrap().index(), start);
 			assert_eq!(producer.state.read().lookup[&0].copies().count(), 2);
@@ -29590,7 +29742,8 @@ mod test {
 		let consumer = producer.consume();
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"live".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		let range = |start, end| FetchOptions {
 			options: group::Fetch {
 				frame_start: start,
@@ -29603,7 +29756,9 @@ mod test {
 			assert_eq!((fill.frame_start(), fill.frame_end()), (frames.start, Some(frames.end)));
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 			for _ in frames {
-				group.write_frame(Frame::new(group.key_time(), b"tail".as_slice())).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		};
@@ -29625,12 +29780,15 @@ mod test {
 		let consumer = producer.consume();
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"live".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		let fill = async |start: u64, end: Option<u64>| {
 			let fill = dynamic.requested_fill_group().await.unwrap();
 			assert_eq!((fill.frame_start(), fill.frame_end()), (start, end));
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			group.write_frame(Frame::new(group.key_time(), b"tail".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
+				.unwrap();
 			group
 		};
 		let tail = consumer.fetch_group(
@@ -29677,7 +29835,9 @@ mod test {
 				(frames.options.frame_start, frames.end)
 			);
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			group.write_frame(Frame::new(group.key_time(), b"copy".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+				.unwrap();
 			group
 		};
 		let fetch = async |key, frames: FetchOptions| {
@@ -29689,7 +29849,8 @@ mod test {
 		for key in 0..2 {
 			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(200).unwrap();
-			live.write_frame(Frame::new(live.key_time(), b"live".as_slice())).unwrap();
+			live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+				.unwrap();
 			lives.push(live);
 		}
 		// A bounded copy beside a cached whole tail never enters the cache.
@@ -29708,7 +29869,10 @@ mod test {
 		producer.abort(Error::Cancel).unwrap();
 		for (mut held, mut fetched) in detached {
 			assert!(matches!(fetched.read_frame().now_or_never(), Some(Err(Error::Cancel))));
-			assert!(held.write_frame(Frame::new(held.key_time(), b"late".as_slice())).is_err());
+			assert!(
+				held.write_frame(Frame::new(held.key_time(), b"late".as_slice()))
+					.is_err()
+			);
 		}
 	}
 
@@ -29735,7 +29899,9 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		for _ in 0..2 {
-			group.write_frame(Frame::new(group.key_time(), b"copy".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut fetched = fetch.await.unwrap();
@@ -29764,7 +29930,9 @@ mod test {
 		let fill = dynamic.requested_fill_group().await.unwrap();
 		assert_eq!(fill.frame_end(), Some(1));
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-		group.write_frame(Frame::new(group.key_time(), b"copy".as_slice())).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+			.unwrap();
 		// The end is reached while the copy is still being written, so only the abort
 		// can find it settled.
 		producer
@@ -29807,7 +29975,9 @@ mod test {
 				.accept(Info::timed())
 				.unwrap()
 				.expect("a fresh group");
-			group.write_frame(Frame::new(group.key_time(), b"head".as_slice())).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"head".as_slice()))
+				.unwrap();
 			group.finish().unwrap();
 			fetch.await.unwrap();
 		};
@@ -29817,7 +29987,8 @@ mod test {
 		for (key, err) in [(0, Error::App(5)), (1, Error::Cancel)] {
 			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(200).unwrap();
-			live.write_frame(Frame::new(live.key_time(), b"live".as_slice())).unwrap();
+			live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+				.unwrap();
 			bounded(key).await;
 			live.abort(err).unwrap();
 		}
@@ -30112,7 +30283,10 @@ mod test {
 		live.finish().unwrap();
 		let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 		newer
-			.write_frame(Frame::new(Timestamp::from_secs(1).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_secs(1).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		newer.finish().unwrap();
 
@@ -30150,7 +30324,10 @@ mod test {
 		live.finish().unwrap();
 		let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 		newer
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		newer.finish().unwrap();
 
@@ -30184,8 +30361,11 @@ mod test {
 			// Its GROUP_END ages it from its own end, with no successor.
 			let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
 			live.start_at(1).unwrap();
-			live.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"delta")))
-				.unwrap();
+			live.write_frame(Frame::new(
+				Timestamp::from_millis(1).unwrap(),
+				bytes::Bytes::from_static(b"delta"),
+			))
+			.unwrap();
 			live.finish_at(2).unwrap();
 			if finished {
 				producer.finish_shared().unwrap();
@@ -30235,7 +30415,10 @@ mod test {
 
 			let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 			newer
-				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"x")))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(1).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			newer.finish().unwrap();
 			if evict {
@@ -30266,9 +30449,10 @@ mod test {
 			for key in 0..2 {
 				let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 				live.start_at(1).unwrap();
-				live.write_frame(
-					Frame::new(crate::Timestamp::unscaled(live.start),
-					bytes::Bytes::from_static(b"delta")))
+				live.write_frame(Frame::new(
+					crate::Timestamp::unscaled(live.start),
+					bytes::Bytes::from_static(b"delta"),
+				))
 				.unwrap();
 				live.finish().unwrap();
 			}
@@ -30285,9 +30469,10 @@ mod test {
 			assert_eq!(requests.len(), 2, "{order:?}: both heads are asked");
 			for request in requests {
 				let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-				head.write_frame(
-					Frame::new(crate::Timestamp::unscaled(head.start),
-					bytes::Bytes::from_static(b"snapshot")))
+				head.write_frame(Frame::new(
+					crate::Timestamp::unscaled(head.start),
+					bytes::Bytes::from_static(b"snapshot"),
+				))
 				.unwrap();
 				head.finish().unwrap();
 			}
@@ -30314,9 +30499,10 @@ mod test {
 
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(
-			Frame::new(crate::Timestamp::unscaled(live.start),
-			bytes::Bytes::from_static(b"delta")))
+		live.write_frame(Frame::new(
+			crate::Timestamp::unscaled(live.start),
+			bytes::Bytes::from_static(b"delta"),
+		))
 		.unwrap();
 		live.finish().unwrap();
 		framed(&producer, 1, 1).finish().unwrap();
@@ -30330,9 +30516,10 @@ mod test {
 
 		sub.update(replay().with_range(1..2)).unwrap();
 		let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-		head.write_frame(
-			Frame::new(crate::Timestamp::unscaled(head.start),
-			bytes::Bytes::from_static(b"snapshot")))
+		head.write_frame(Frame::new(
+			crate::Timestamp::unscaled(head.start),
+			bytes::Bytes::from_static(b"snapshot"),
+		))
 		.unwrap();
 		head.finish().unwrap();
 		assert!(
@@ -30351,9 +30538,10 @@ mod test {
 
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(
-			Frame::new(crate::Timestamp::unscaled(live.start),
-			bytes::Bytes::from_static(b"delta")))
+		live.write_frame(Frame::new(
+			crate::Timestamp::unscaled(live.start),
+			bytes::Bytes::from_static(b"delta"),
+		))
 		.unwrap();
 		live.finish().unwrap();
 		framed(&producer, 1, 1).finish().unwrap();
@@ -30388,7 +30576,8 @@ mod test {
 		// The live copy holds frames 0 and 1, the fetched head frames 0 to 2.
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
+			.unwrap();
 		let fetch = consumer.fetch_group(0, None);
 		let mut head = dynamic
 			.requested_fill_group()
@@ -30412,7 +30601,8 @@ mod test {
 			Err(Error::ProtocolViolation)
 		));
 		assert_eq!(producer.finished(), None);
-		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
+			.unwrap();
 	}
 
 	/// A live group with a fetched head: group 0, fed from frame 1, plus a two-frame head.
@@ -31998,7 +32188,9 @@ mod test {
 		let mut group = producer.append_next().unwrap();
 		let mut reader = group.consume();
 		for _ in 0..3 {
-			group.write_frame(Frame::new(group.key_time(), vec![0u8; unit as usize])).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), vec![0u8; unit as usize]))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		for _ in 0..3 {
@@ -32106,7 +32298,10 @@ mod test {
 		for start in [0, 1_000, 2_000] {
 			let mut group = catalog.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![start as u8; 2_000])))
+				.write_frame(Frame::new(
+					group.key_time(),
+					bytes::Bytes::from(vec![start as u8; 2_000]),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -33008,7 +33203,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(Frame::new(writing.key_time(), &b"key"[..])).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let mut group = subscriber.assert_group();
 		let other = group.clone();
 		drop(subscriber);
@@ -33030,7 +33227,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(Frame::new(writing.key_time(), &b"key"[..])).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let group = subscriber.assert_group();
 		let mut capped = group.clone().with_range(..1);
 		drop(subscriber);
@@ -33049,7 +33248,9 @@ mod test {
 			.abort_unwanted(Error::Cancel)
 			.expect_err("the capped reader can raise its cap");
 
-		writing.write_frame(Frame::new(writing.key_time(), &b"delta"[..])).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"delta"[..]))
+			.unwrap();
 		let mut capped = capped.with_range(..);
 		assert!(matches!(capped.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		writing.finish().unwrap();
@@ -33063,7 +33264,9 @@ mod test {
 	fn a_fetched_group_keeps_its_track_wanted() {
 		let producer = track_producer("test", Info::timed());
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(Frame::new(writing.key_time(), &b"key"[..])).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let group = producer
 			.consume()
 			.fetch_group(0, None)
@@ -35145,7 +35348,9 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let write = |key: u64| {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..])).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		};
 		for key in 0..4 {
@@ -35164,7 +35369,9 @@ mod test {
 		// Answered once its successor 2 arrived a full budget ago, so it lands stale.
 		producer.broadcast.pool.step(budget);
 		let mut filled = fill.accept(1, None).unwrap().expect("a fresh group");
-		filled.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..])).unwrap();
+		filled
+			.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..]))
+			.unwrap();
 		filled.finish().unwrap();
 		drop(fill);
 		write(4);
@@ -35192,7 +35399,9 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let write = |key: u64| {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..])).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		};
 		for key in 0..4 {
@@ -35210,7 +35419,9 @@ mod test {
 		};
 		producer.broadcast.pool.step(budget);
 		let mut filled = fill.accept(1, None).unwrap().expect("a fresh group");
-		filled.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..])).unwrap();
+		filled
+			.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..]))
+			.unwrap();
 		filled.finish().unwrap();
 		drop(fill);
 		write(4);
@@ -37356,7 +37567,9 @@ mod test {
 			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		for group in &mut groups {
-			group.write_frame(Frame::new(Timestamp::unscaled(group.start), &b"x"[..])).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(group.start), &b"x"[..]))
+				.unwrap();
 		}
 		assert_eq!(drain_groups(&mut subscriber), [40, 20, 10, 0]);
 		for group in groups.drain(1..3) {
@@ -37364,7 +37577,9 @@ mod test {
 		}
 		elapse(&producer, budget * 3 / 4);
 		let mut below = producer.create_empty(group::Info { start: 12 }).unwrap();
-		below.write_frame(Frame::new(Timestamp::unscaled(12), &b"x"[..])).unwrap();
+		below
+			.write_frame(Frame::new(Timestamp::unscaled(12), &b"x"[..]))
+			.unwrap();
 		producer
 			.create_empty(group::Info { start: 13 })
 			.unwrap()
@@ -37544,7 +37759,8 @@ mod test {
 						log.push(format!("start {}", group.start));
 						// The cache may have let it go meanwhile.
 						if rng.random_bool(0.5) {
-							let _ = group.write_frame(Frame::new(Timestamp::from_millis(group.start).unwrap(), &b"x"[..]));
+							let _ =
+								group.write_frame(Frame::new(Timestamp::from_millis(group.start).unwrap(), &b"x"[..]));
 						}
 						let _ = group.finish();
 					}
@@ -39619,7 +39835,9 @@ mod test {
 		let mut open = producer.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(Frame::new(open.key_time(), &b"a"[..])).unwrap();
 		let mut finished = producer.create_empty(group::Info { start: 1 }).unwrap();
-		finished.write_frame(Frame::new(finished.key_time(), &b"b"[..])).unwrap();
+		finished
+			.write_frame(Frame::new(finished.key_time(), &b"b"[..]))
+			.unwrap();
 		finished.finish().unwrap();
 
 		let mut held = subscriber.assert_group();
@@ -39913,7 +40131,10 @@ mod test {
 		let mut partial = producer.create_empty(group::Info { start: 2000 }).unwrap();
 		partial.start_at(1).unwrap();
 		partial
-			.write_frame(Frame::new(Timestamp::from_millis(2500).unwrap(), bytes::Bytes::from_static(b"x")))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2500).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		partial.finish().unwrap();
 
@@ -40316,7 +40537,8 @@ mod test {
 					let fill = dynamic.requested_fill_group().await.unwrap();
 					let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 					for frame in start..end {
-						tail.write_frame(Frame::new(tail.key_time(), vec![frame as u8; size])).unwrap();
+						tail.write_frame(Frame::new(tail.key_time(), vec![frame as u8; size]))
+							.unwrap();
 					}
 					let tail = tail.finish().unwrap();
 					deliveries.push(tail.handle());
@@ -40376,7 +40598,8 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(8).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"eight".as_slice())).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"eight".as_slice()))
+			.unwrap();
 		let mut tails = Vec::new();
 		let mut held = Vec::new();
 		for start in [4, 2] {
@@ -40395,7 +40618,8 @@ mod test {
 				)
 				.unwrap()
 				.expect("a fresh group");
-			tail.write_frame(Frame::new(tail.key_time(), vec![start as u8; 4])).unwrap();
+			tail.write_frame(Frame::new(tail.key_time(), vec![start as u8; 4]))
+				.unwrap();
 			let tail = tail.finish().unwrap();
 			held.push(tail.consume().with_range(start..));
 			tails.push(tail);
@@ -40422,7 +40646,9 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		assert!(Arc::ptr_eq(&owner, &refill.handle().content().unwrap()));
-		refill.write_frame(Frame::new(refill.key_time(), b"zero".as_slice())).unwrap();
+		refill
+			.write_frame(Frame::new(refill.key_time(), b"zero".as_slice()))
+			.unwrap();
 		let refill = refill.finish().unwrap();
 		refill.abort(Error::Cancel).unwrap();
 		let mut recreated = producer.create_empty(group::Info { start: 0 }).unwrap();
@@ -40442,7 +40668,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		new.write_frame(Frame::new(new.key_time(), b"new zero".as_slice())).unwrap();
+		new.write_frame(Frame::new(new.key_time(), b"new zero".as_slice()))
+			.unwrap();
 		assert!(!Arc::ptr_eq(&owner, &new.handle().content().unwrap()));
 		assert_eq!(held[0].read_frame().await.unwrap().unwrap().payload.as_ref(), &[4; 4]);
 	}
@@ -40480,7 +40707,9 @@ mod test {
 				.insert_group_request(0, group::Bounds { start: 3, end: Some(5) }, None)
 				.unwrap()
 				.expect("a fresh group");
-			second.write_frame(Frame::new(second.key_time(), b"three".as_slice())).unwrap();
+			second
+				.write_frame(Frame::new(second.key_time(), b"three".as_slice()))
+				.unwrap();
 			let mut second_read = second.consume().with_range(4..);
 			let mut second = second
 				.create_frame(frame::Info {
@@ -40697,7 +40926,9 @@ mod test {
 			.map(|index| bytes::Bytes::from(format!("shared dictionary frame {index}; ").repeat(64)))
 			.collect();
 		for payload in &expected {
-			source.write_frame(Frame::new(source.key_time(), payload.clone())).unwrap();
+			source
+				.write_frame(Frame::new(source.key_time(), payload.clone()))
+				.unwrap();
 		}
 		let source = source.finish().unwrap();
 		let mut stored = arrayvec::ArrayVec::<frame::Object, 16>::new();
@@ -40828,7 +41059,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 3, end: Some(4) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		head.write_frame(Frame::new(head.key_time(), b"three".as_slice())).unwrap();
+		head.write_frame(Frame::new(head.key_time(), b"three".as_slice()))
+			.unwrap();
 		head.finish().unwrap();
 		let identity = Arc::downgrade(&observing.content().unwrap());
 		producer
@@ -40883,7 +41115,8 @@ mod test {
 		const FRAMES: usize = 8192;
 		live.start_at(FRAMES as u64).unwrap();
 		for _ in 0..FRAMES {
-			live.write_frame(Frame::new(live.key_time(), bytes::Bytes::new())).unwrap();
+			live.write_frame(Frame::new(live.key_time(), bytes::Bytes::new()))
+				.unwrap();
 		}
 		let mut head = producer
 			.state
@@ -40893,7 +41126,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::new())).unwrap();
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::new()))
+			.unwrap();
 		let head = head.finish().unwrap();
 		assert_eq!(live.handle().content().unwrap().cost().0, FRAMES + 1);
 		assert_eq!(live.frame_count(), 2 * FRAMES);
@@ -41957,7 +42191,10 @@ mod test {
 			let mut group = producer.create_empty(key.into()).unwrap();
 			for at in frames {
 				group
-					.write_frame(Frame::new(Timestamp::from_millis(*at).unwrap(), bytes::Bytes::from_static(b"f")))
+					.write_frame(Frame::new(
+						Timestamp::from_millis(*at).unwrap(),
+						bytes::Bytes::from_static(b"f"),
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -42236,7 +42473,10 @@ mod test {
 				let mut group = producer.create_empty(key.into()).unwrap();
 				for at in frames {
 					group
-						.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), bytes::Bytes::from_static(b"f")))
+						.write_frame(Frame::new(
+							Timestamp::from_millis(at).unwrap(),
+							bytes::Bytes::from_static(b"f"),
+						))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -42263,7 +42503,10 @@ mod test {
 				let mut group = producer.create_empty(key.into()).unwrap();
 				for at in frames {
 					group
-						.write_frame(Frame::new(Timestamp::from_millis(*at).unwrap(), bytes::Bytes::from_static(b"f")))
+						.write_frame(Frame::new(
+							Timestamp::from_millis(*at).unwrap(),
+							bytes::Bytes::from_static(b"f"),
+						))
 						.unwrap();
 				}
 				group.finish().unwrap();

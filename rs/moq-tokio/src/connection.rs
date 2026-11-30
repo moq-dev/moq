@@ -1701,8 +1701,8 @@ fn terminal(state: &State) -> Error {
 
 #[cfg(test)]
 mod tests {
-	use moq_net::frame::Frame;
 	use super::*;
+	use moq_net::frame::Frame;
 	use url::Url;
 
 	/// Wait until the connection's phase matches `want`, or the error once the loop stops.
@@ -2997,9 +2997,10 @@ mod tests {
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3055,9 +3056,10 @@ mod tests {
 		assert!(monitor.stats().is_some());
 
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let g1 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3506,9 +3508,10 @@ mod tests {
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3537,9 +3540,10 @@ mod tests {
 		assert!(!crate::websocket::won(&url), "the race still skips QUIC's head start");
 
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let mut g1 = kio::clock::timeout(WAIT, sub.recv_group())

@@ -1,4 +1,5 @@
 //! Finite media finish case in the existing interop runner.
+use moq_net::frame::Frame;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -106,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
 			.create_track("live", moq_net::track::Info::default())
 			.context("the track already exists")?;
 		let start = moq_net::Timestamp::unscaled(0);
-		let group = track.append_group(start, b"session-alive".to_vec())?;
+		let group = track.append_group(Frame::new(start, b"session-alive".to_vec()))?;
 		group.finish()?;
 		let _track = track.finish()?;
 		health.announce()?;

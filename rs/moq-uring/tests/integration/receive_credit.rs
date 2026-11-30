@@ -12,8 +12,8 @@
 
 #![cfg(feature = "quic")]
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 use std::task::Poll;
@@ -200,9 +200,10 @@ fn partial_frame_gives_way() {
 			// Half the window, which only fits once the low frame lets go.
 			let payload = Bytes::from(vec![2u8; WINDOW / 2]);
 			let high_group = high
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload.clone()))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload.clone(),
+				))
 				.expect("high group");
 			high_group.finish().expect("finish high");
 			assert_eq!(next_frame(&handle, &mut high_sub).await, payload);
@@ -210,9 +211,10 @@ fn partial_frame_gives_way() {
 			// The session survives, and the low track keeps delivering what fits.
 			drop(low_frame);
 			let group = low
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					&b"after"[..]))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					&b"after"[..],
+				))
 				.expect("after group");
 			group.finish().expect("finish after");
 			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);

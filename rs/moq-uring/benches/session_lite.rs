@@ -200,18 +200,20 @@ mod linux {
 							let start = Instant::now();
 							for _ in 0..iterations {
 								let mut writer = track
-									.append_group(
-										Frame::new(moq_net::Timestamp::from_millis(
+									.append_group(Frame::new(
+										moq_net::Timestamp::from_millis(
 											track.largest().map_or(0, |largest| largest.group + 1),
 										)
 										.unwrap(),
-										frame.clone()))
+										frame.clone(),
+									))
 									.expect("append group");
 								for _ in 1..FRAMES {
 									writer
-										.write_frame(
-											Frame::new(moq_net::Timestamp::from_millis(writer.start).unwrap(),
-											frame.clone()))
+										.write_frame(Frame::new(
+											moq_net::Timestamp::from_millis(writer.start).unwrap(),
+											frame.clone(),
+										))
 										.expect("write frame");
 								}
 								writer.finish().expect("finish group");

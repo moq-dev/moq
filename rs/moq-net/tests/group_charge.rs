@@ -74,7 +74,9 @@ fn measure(frames: usize, payload: usize) -> (usize, u64) {
 
 	// Warm up outside the measurement so the track's own one-time allocations and
 	// any lazy statics aren't billed to the groups.
-	let group = track.append_group(Frame::new(Timestamp::ZERO, vec![0u8; payload])).unwrap();
+	let group = track
+		.append_group(Frame::new(Timestamp::ZERO, vec![0u8; payload]))
+		.unwrap();
 	group.finish().unwrap();
 
 	let before_heap = LIVE.with(Cell::get);

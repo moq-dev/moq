@@ -152,7 +152,9 @@ fn bench_write(c: &mut Criterion) {
 				fresh_group,
 				|mut ctx| {
 					for _ in 0..n {
-						ctx.group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
+						ctx.group
+							.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+							.unwrap();
 					}
 					// Return so the drop happens outside the timed region.
 					ctx
@@ -368,7 +370,9 @@ fn bench_roundtrip(c: &mut Criterion) {
 				fresh_group,
 				|mut ctx| {
 					for _ in 0..n {
-						ctx.group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
+						ctx.group
+							.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+							.unwrap();
 					}
 					let group = ctx.group.finish().unwrap();
 					let mut consumer = group.consume();
@@ -542,7 +546,9 @@ fn bench_compressed_updates(c: &mut Criterion) {
 										track::Info::default().with_compression(moq_net::track::Compression::Deflate),
 									)
 									.unwrap();
-								let group = track.append_group(Frame::new(Timestamp::unscaled(0), payload.clone())).unwrap();
+								let group = track
+									.append_group(Frame::new(Timestamp::unscaled(0), payload.clone()))
+									.unwrap();
 								group.finish().unwrap();
 								track
 							})
@@ -554,7 +560,9 @@ fn bench_compressed_updates(c: &mut Criterion) {
 							for track in &producers {
 								for index in 0..concurrent {
 									let key = (1 + update * concurrent + index) as u64;
-									let group = track.append_group(Frame::new(Timestamp::unscaled(key), payload.clone())).unwrap();
+									let group = track
+										.append_group(Frame::new(Timestamp::unscaled(key), payload.clone()))
+										.unwrap();
 									groups.push(group);
 								}
 								for group in groups.drain(..) {
@@ -716,7 +724,9 @@ fn contended(
 		.create_track("bench", track::Info::default().with_max_age(None))
 		.unwrap();
 	let mut key = 0;
-	let mut group = track.append_group(Frame::new(Timestamp::unscaled(key), payload.clone())).unwrap();
+	let mut group = track
+		.append_group(Frame::new(Timestamp::unscaled(key), payload.clone()))
+		.unwrap();
 	// The group readers move to once theirs ends.
 	let next = Arc::new(Mutex::new(group.consume()));
 	let mut sets: Vec<Vec<(Option<track::Subscriber>, group::Consumer)>> = (0..threads).map(|_| Vec::new()).collect();
@@ -777,7 +787,9 @@ fn contended(
 			let mut opened = 0;
 			if written + burst > ROLL {
 				key += 1;
-				let rolled = track.append_group(Frame::new(Timestamp::unscaled(key), payload.clone())).unwrap();
+				let rolled = track
+					.append_group(Frame::new(Timestamp::unscaled(key), payload.clone()))
+					.unwrap();
 				*next.lock().unwrap() = rolled.consume();
 				let done = std::mem::replace(&mut group, rolled);
 				done.finish().unwrap();
@@ -959,7 +971,9 @@ fn bench_shed(c: &mut Criterion) {
 					|| pooled_group(pool),
 					|mut ctx| {
 						for _ in 0..frames {
-							ctx.group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
+							ctx.group
+								.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+								.unwrap();
 						}
 						ctx
 					},
@@ -998,7 +1012,9 @@ fn bench_paced(c: &mut Criterion) {
 			let mut consumers: Vec<_> = (0..readers).map(|_| ctx.group.consume()).collect();
 			// One frame past the window, so the writer is paced from the first round.
 			for _ in 0..17 {
-				ctx.group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
+				ctx.group
+					.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+					.unwrap();
 			}
 			let wakes = Arc::new(Wakes::default());
 			let writer = kio::Waiter::new(wakes.clone().into());
@@ -1016,7 +1032,9 @@ fn bench_paced(c: &mut Criterion) {
 					};
 					black_box(frame);
 				}
-				ctx.group.write_frame(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
+				ctx.group
+					.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
+					.unwrap();
 			});
 			// A writer still paced parks again on the next round, so wakes trail parks.
 			assert!(parked > 0, "the writer never parked");
@@ -1044,7 +1062,9 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	let broadcast = broadcast::Producer::new(info);
 	let track = broadcast.create_track("bench", track::Info::default()).unwrap();
 	let requests = track.requests();
-	let mut live = track.append_group(Frame::new(Timestamp::unscaled(0), payloads[0].clone())).unwrap();
+	let mut live = track
+		.append_group(Frame::new(Timestamp::unscaled(0), payloads[0].clone()))
+		.unwrap();
 	let mut reader = live.consume();
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = reader.poll_read_frame(&waiter) {}
@@ -1119,7 +1139,10 @@ fn replay_flights(ctx: &Flights, payloads: &[Bytes], readers: usize, apart: usiz
 			{
 				flight
 					.group
-					.write_frame(Frame::new(moq_net::Timestamp::unscaled(flight.group.start), payload.clone()))
+					.write_frame(Frame::new(
+						moq_net::Timestamp::unscaled(flight.group.start),
+						payload.clone(),
+					))
 					.unwrap();
 				flight.next += 1;
 				written += 1;

@@ -13,9 +13,9 @@
 //! acknowledged on arrival, as QUIC does, so its close can drain before the relay reads
 //! them.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -151,9 +151,13 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 	for track in &tracks {
 		for key in 0..GROUPS {
 			let at = |index: u64| Timestamp::from_millis(key * FRAMES + index).unwrap();
-			let mut group = track.append_group(Frame::new(at(0), 0.to_string().into_bytes())).unwrap();
+			let mut group = track
+				.append_group(Frame::new(at(0), 0.to_string().into_bytes()))
+				.unwrap();
 			for index in 1..FRAMES {
-				group.write_frame(Frame::new(at(index), index.to_string().into_bytes())).unwrap();
+				group
+					.write_frame(Frame::new(at(index), index.to_string().into_bytes()))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}

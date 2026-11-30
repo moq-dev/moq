@@ -97,9 +97,10 @@ fn publish(origin: &moq_net::origin::Producer, name: &str) {
 		loop {
 			let start = track.largest().map_or(0, |largest| largest.group + 1);
 			let group = track
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(start).unwrap(),
-					start.to_string().into_bytes()))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(start).unwrap(),
+					start.to_string().into_bytes(),
+				))
 				.expect("append group");
 			group.finish().expect("finish group");
 			kio::clock::sleep(Duration::from_millis(20)).await;

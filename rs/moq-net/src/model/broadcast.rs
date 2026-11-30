@@ -1596,8 +1596,8 @@ impl Consumer {
 
 #[cfg(test)]
 mod test {
+	use super::*;
 	use crate::frame::Frame;
-use super::*;
 
 	#[test]
 	fn a_subscription_is_registered_before_its_request_is_visible() {
@@ -1974,7 +1974,9 @@ use super::*;
 		let waiter = kio::Waiter::noop();
 		let mut subscriber = video.subscribe(None);
 		let mut writing = video.append_next().unwrap();
-		writing.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..])).unwrap();
+		writing
+			.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..]))
+			.unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
 		let mut group = subscriber.assert_group();
@@ -2509,7 +2511,9 @@ use super::*;
 		assert!(futures::poll!(subscribing.as_mut()).is_pending());
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice())).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		kio::clock::sim::yield_now().await;
 		assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
 
@@ -2529,7 +2533,9 @@ use super::*;
 		let subscribing = track.subscribe(None);
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice())).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		drop(staged);
 		assert!(matches!(subscribing.await, Err(Error::Dropped)));
 	}

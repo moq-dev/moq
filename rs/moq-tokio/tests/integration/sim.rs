@@ -220,7 +220,9 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
 			let timestamp = Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			let group = source.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME])).unwrap();
+			let group = source
+				.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}

@@ -105,9 +105,10 @@ async fn workers_serve_quic_and_share_one_origin() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 

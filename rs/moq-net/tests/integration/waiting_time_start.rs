@@ -4,10 +4,10 @@
 //! drives them: the publisher writes group 66, a viewer fetches group 67, which the publisher
 //! serves only from a fill, and a viewer then subscribes from time 66.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -143,7 +143,10 @@ impl Fixture {
 	/// Write [`LIVE`] at the publisher.
 	fn write_live(&self) {
 		let live = Timestamp::unscaled(LIVE);
-		let group = self.track.create_group(Frame::new(live, LIVE.to_string().into_bytes())).unwrap();
+		let group = self
+			.track
+			.create_group(Frame::new(live, LIVE.to_string().into_bytes()))
+			.unwrap();
 		group.finish().unwrap();
 	}
 }

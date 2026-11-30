@@ -3,8 +3,8 @@
 //! How each reader's disposition record settles drops, skips, and evictions through a relay:
 //! a publisher origin, a relay origin, and a viewer origin joined with lite sessions.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -45,7 +45,11 @@ fn at(key: u64) -> Timestamp {
 
 /// Write group `key`, and finish it.
 fn write(source: &track::Producer, key: u64) {
-	source.create_group(Frame::new(at(key), &b"x"[..])).unwrap().finish().unwrap();
+	source
+		.create_group(Frame::new(at(key), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
 }
 
 /// A publisher, a relay subscribing to it, and a viewer subscribing to the relay.
@@ -398,7 +402,10 @@ async fn an_origin_eviction_drop_is_forwarded_final() {
 			let write = |key: u64| {
 				let group = chain
 					.source
-					.create_group(Frame::new(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD]))
+					.create_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
 			};
@@ -480,7 +487,10 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 			for key in 0..WRITTEN {
 				let group = chain
 					.source
-					.create_group(Frame::new(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD]))
+					.create_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
 				// Newest first, the origin would serve the last written: let group 0 take the

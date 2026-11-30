@@ -4,8 +4,8 @@
 //! group upstream holds, including ones the copy received and then evicted: the copy's tail
 //! settled only what its subscription owed, not what a later reader asks for.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -49,7 +49,10 @@ async fn read_back(version: Version, during_tail: bool) {
 	broadcast.announce().unwrap();
 	let write = |start: u64| {
 		let group = track
-			.create_group(Frame::new(Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(), &b"x"[..]))
+			.create_group(Frame::new(
+				Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(),
+				&b"x"[..],
+			))
 			.unwrap();
 		group.finish().unwrap()
 	};

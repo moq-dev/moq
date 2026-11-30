@@ -15050,8 +15050,8 @@ mod filter_tests {
 #[cfg(test)]
 mod stitch_tests {
 
+	use super::*;
 	use crate::frame::Frame;
-use super::*;
 	use crate::{
 		Timestamp,
 		coding::{Encode as _, Encoder},
@@ -16813,7 +16813,9 @@ use super::*;
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(Frame::new(timestamp(0), b"head-0".as_slice())).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		// `remove_subscribe` got there first.
@@ -16839,7 +16841,9 @@ use super::*;
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(Frame::new(timestamp(0), b"head-0".as_slice())).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		let mut fill = Fill::Failed { key: KEY };
@@ -16864,7 +16868,9 @@ use super::*;
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(Frame::new(timestamp(0), b"head-0".as_slice())).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		let mut fill = Fill::Failed { key: KEY };
@@ -17232,7 +17238,9 @@ use super::*;
 		h.subscriber.version = Version::Draft18;
 		// Starts past the incoming group's first object, at `timestamp(0)`.
 		let mut before = h.track.create_empty((KEY - 1).into()).unwrap();
-		before.write_frame(Frame::new(timestamp(4000), b"before".as_slice())).unwrap();
+		before
+			.write_frame(Frame::new(timestamp(4000), b"before".as_slice()))
+			.unwrap();
 		before.finish().unwrap();
 
 		let mut consumer = h.track.subscribe(None);
@@ -19906,8 +19914,8 @@ mod joining_fetch_tests {
 /// the session played by hand and downstream subscribers joining the relay's copy.
 #[cfg(test)]
 mod new_group_tests {
+	use super::*;
 	use crate::frame::Frame;
-use super::*;
 	use crate::{model::ProduceTest, transport::memory};
 
 	async fn settle() {

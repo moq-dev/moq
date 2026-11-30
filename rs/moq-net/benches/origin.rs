@@ -1156,7 +1156,9 @@ fn bench_handoff(c: &mut Criterion) {
 							.route("room/live", moq_net::origin::RouteOptions::default())
 							.unwrap();
 						let track = incumbent.broadcast().create_track("video", timed()).unwrap();
-						let first = track.append_group(Frame::new(Timestamp::ZERO, b"one".as_ref())).unwrap();
+						let first = track
+							.append_group(Frame::new(Timestamp::ZERO, b"one".as_ref()))
+							.unwrap();
 						first.finish().unwrap();
 
 						let resolved = consumer.request("room/live", None).await.unwrap();
@@ -1511,7 +1513,11 @@ fn bench_parked(c: &mut Criterion) {
 					.collect();
 				let _writers: Vec<_> = sources
 					.iter()
-					.map(|source| source.append_group(Frame::new(Timestamp::unscaled(0), b"frame".as_ref())).unwrap())
+					.map(|source| {
+						source
+							.append_group(Frame::new(Timestamp::unscaled(0), b"frame".as_ref()))
+							.unwrap()
+					})
 					.collect();
 				let (subscriptions, mut groups) = runtime.block_on(async {
 					let resolved = producer.consume().request("room/live", None).await.unwrap();

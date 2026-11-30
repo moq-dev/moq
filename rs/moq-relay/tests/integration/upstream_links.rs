@@ -190,9 +190,10 @@ fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let track = route.broadcast().create_track("video", timed()).expect("create track");
 	let writer = tokio::spawn(async move {
 		loop {
-			let Ok(group) = track.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref())) else {
+			let Ok(group) = track.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref(),
+			)) else {
 				break;
 			};
 			if group.finish().is_err() {

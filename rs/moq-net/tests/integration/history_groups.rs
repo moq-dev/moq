@@ -8,9 +8,9 @@
 //! would drop the older group for good. The mock holds the publisher's group streams and
 //! releases them newest first to make that race deterministic.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

@@ -3,10 +3,10 @@
 //! Subscribers asking for different ranges of one track share a single upstream
 //! subscription, and each still gets the groups its own range asks for.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -595,7 +595,10 @@ async fn draft18_updates_narrow_then_widen() {
 		for key in 6..8 {
 			let group = fixture
 				.track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), key.to_be_bytes().as_slice()))
+				.create_group(Frame::new(
+					Timestamp::from_millis(key).unwrap(),
+					key.to_be_bytes().as_slice(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -736,7 +739,10 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			for key in start..future {
 				let group = fixture
 					.track
-					.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), key.to_be_bytes().as_slice()))
+					.create_group(Frame::new(
+						Timestamp::from_millis(key).unwrap(),
+						key.to_be_bytes().as_slice(),
+					))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -920,7 +926,10 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 		}
 		let group = fixture
 			.track
-			.create_group(Frame::new(Timestamp::from_millis(LIVE_MILLIS).unwrap(), b"x".as_slice()))
+			.create_group(Frame::new(
+				Timestamp::from_millis(LIVE_MILLIS).unwrap(),
+				b"x".as_slice(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let _finished = fixture.track.clone().finish().unwrap();

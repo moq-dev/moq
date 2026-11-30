@@ -982,11 +982,17 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 			}
 			let (timestamp, payload) = (frames[f].timestamp, frames[f].payload.clone());
 			match &mut open[t] {
-				Some(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, payload)).unwrap(),
+				Some(group) => group
+					.write_frame(moq_net::frame::Frame::new(timestamp, payload))
+					.unwrap(),
 				// A group is keyed by its first frame, as the published one was.
 				None => {
 					kept[t] = 0;
-					open[t] = Some(producers[t].create_group(moq_net::frame::Frame::new(timestamp, payload)).unwrap());
+					open[t] = Some(
+						producers[t]
+							.create_group(moq_net::frame::Frame::new(timestamp, payload))
+							.unwrap(),
+					);
 				}
 			}
 			let start = open[t].as_ref().unwrap().start;

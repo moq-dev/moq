@@ -274,13 +274,16 @@ async fn an_open_untimed_group_is_cut_at_each_flush() {
 	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
 	subscribed(&data).await;
 
-	let mut open = data.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a")).unwrap();
+	let mut open = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	let head = key(0, 0);
 	let first = get(&store, &format!("data/{head}")).await.unwrap();
 
-	open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b")).unwrap();
+	open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	assert_eq!(get(&store, &format!("data/{head}")).await.unwrap(), first);
@@ -310,11 +313,14 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&data).await;
 
-	let mut open = data.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a")).unwrap();
+	let mut open = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
 	for payload in ["b", "c", "d", "e"] {
 		settle().await;
 		sleep(SECOND / 2).await;
-		open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), payload)).unwrap();
+		open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), payload))
+			.unwrap();
 	}
 	settle().await;
 	sleep(SECOND / 2).await;
@@ -389,9 +395,13 @@ async fn a_restart_mid_group_loses_and_duplicates_nothing() {
 	subscribed(&data).await;
 
 	let mut timed_group = video.create_group(Frame::new(ms(0), "a")).unwrap();
-	let mut untimed_group = data.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a")).unwrap();
+	let mut untimed_group = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
 	timed_group.write_frame(Frame::new(ms(100), "b")).unwrap();
-	untimed_group.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	task.abort();
@@ -399,11 +409,15 @@ async fn a_restart_mid_group_loses_and_duplicates_nothing() {
 
 	// Both groups grow while nothing records them.
 	timed_group.write_frame(Frame::new(ms(200), "c")).unwrap();
-	untimed_group.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "c")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "c"))
+		.unwrap();
 	let task = spawn(&store, &broadcast, config);
 	settle().await;
 	timed_group.write_frame(Frame::new(ms(300), "d")).unwrap();
-	untimed_group.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "d")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "d"))
+		.unwrap();
 	timed_group.finish().unwrap();
 	untimed_group.finish().unwrap();
 	settle().await;

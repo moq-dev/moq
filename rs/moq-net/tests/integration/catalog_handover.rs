@@ -11,8 +11,8 @@
 //! so a reader that starts at frame 0 must not be refused as lagged and left with
 //! no catalog.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;

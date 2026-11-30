@@ -1,7 +1,7 @@
 //! Refresh joins traverse real protocol hops, judged independently from each cache.
-use moq_net::frame::Frame;
 use crate::support::harness::{MockConnectOptions, connect_mock, peer, spawn, subscribed};
 use futures::FutureExt;
+use moq_net::frame::Frame;
 use moq_net::{Version, origin, track};
 use std::time::Duration;
 
@@ -205,7 +205,9 @@ async fn ratio_joins_cross_two_relays() {
 		let mut group = producer
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"key"[..]))
 			.unwrap();
-		group.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), &b"abc"[..])).unwrap();
+		group
+			.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), &b"abc"[..]))
+			.unwrap();
 		let mut received = baseline.recv_group().await.unwrap().unwrap();
 		assert_eq!(received.read_frame().await.unwrap().unwrap().payload.len(), 3);
 		assert_eq!(received.read_frame().await.unwrap().unwrap().payload.len(), 3);
@@ -215,7 +217,9 @@ async fn ratio_joins_cross_two_relays() {
 			producer.demand().poll_refresh(&kio::Waiter::noop()).is_pending(),
 			"ratio equality does not refresh"
 		);
-		group.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), &b"d"[..])).unwrap();
+		group
+			.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), &b"d"[..]))
+			.unwrap();
 		assert_eq!(received.read_frame().await.unwrap().unwrap().payload.len(), 1);
 		let mut joins = Vec::new();
 		for _ in 0..8 {

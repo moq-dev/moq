@@ -1688,8 +1688,8 @@ impl Request {
 
 #[cfg(test)]
 mod tests {
-	use moq_net::frame::Frame;
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// A dead loop's channel closes before its handle resolves; that close must not
 	/// read as a clean stop, or `accept` would disable the stream arm and hang.
@@ -2651,9 +2651,10 @@ mod tests {
 			.create_track("video", timed())
 			.expect("create track");
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref(),
+			))
 			.expect("append group");
 		group.finish().expect("finish group");
 

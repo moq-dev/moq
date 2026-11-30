@@ -4,10 +4,10 @@
 //! after another: each reader gets the group, however its subscription names the start and
 //! whenever it joins as the reader before it lets go.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -94,11 +94,17 @@ async fn each_late_reader_reads_the_finished_group() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(Frame::new(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..]))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 			for frame in 1..FRAMES {
 				group
-					.write_frame(Frame::new(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..]))
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -160,11 +166,17 @@ async fn concurrent_late_readers_read_the_finished_group() {
 			)
 			.unwrap();
 		let mut group = track
-			.append_group(Frame::new(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..]))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_micros(START).unwrap(),
+				&b"frame"[..],
+			))
 			.unwrap();
 		for frame in 1..FRAMES {
 			group
-				.write_frame(Frame::new(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..]))
+				.write_frame(Frame::new(
+					moq_net::Timestamp::from_micros(START + frame).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -233,11 +245,17 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(Frame::new(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..]))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 			for frame in 1..FRAMES {
 				group
-					.write_frame(Frame::new(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..]))
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();

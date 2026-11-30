@@ -8,10 +8,10 @@
 //! session to `E` dies. `B`'s subscription starts at group 1, so `E` FETCHes the frame from
 //! `B`.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::route_change::{link, priced_link, produce_origin, settle, timed};
 use crate::support::harness::{MockConnectOptions, connect_mock};
+use moq_net::frame::Frame;
 
 use moq_net::{Error, Timestamp, Version, frame, origin, stats, track};
 

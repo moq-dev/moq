@@ -679,7 +679,9 @@ impl Model {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
 				let at = Timestamp::from_millis(group).unwrap();
-				writer.write_frame(Frame::new(at, payload(identity, group, part.written))).unwrap();
+				writer
+					.write_frame(Frame::new(at, payload(identity, group, part.written)))
+					.unwrap();
 				part.written += 1;
 			}
 			if part.written == frames(group) {

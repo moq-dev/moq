@@ -1802,8 +1802,8 @@ pub(super) struct Resumed {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
 	use crate::frame::Frame;
-use super::*;
 	use crate::model::ProduceTest as _;
 	use crate::transport::memory;
 

@@ -279,9 +279,10 @@ mod test {
 
 			// The replacement arrives and the reader picks up where the value now lives.
 			let _group = track
-				.create_group(
-					Frame::new(moq_net::Timestamp::from_millis(1).unwrap(),
-					Bytes::from_static(br#"{"a":2}"#)))
+				.create_group(Frame::new(
+					moq_net::Timestamp::from_millis(1).unwrap(),
+					Bytes::from_static(br#"{"a":2}"#),
+				))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 2 })));
 		}
@@ -1055,9 +1056,10 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(10_000).unwrap(),
-				bytes::Bytes::from_static(b"{}")))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(10_000).unwrap(),
+				bytes::Bytes::from_static(b"{}"),
+			))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1175,9 +1177,10 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		let group = track
-			.append_group(
-				Frame::new(moq_net::Timestamp::ZERO,
-				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap())))
+			.append_group(Frame::new(
+				moq_net::Timestamp::ZERO,
+				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
+			))
 			.unwrap();
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let _track = track.finish().unwrap();

@@ -4951,7 +4951,7 @@ fn mirrored_window(reader: &Mirrored) -> Window {
 #[cfg(test)]
 mod test {
 	use crate::frame::Frame;
-use std::time::Duration;
+	use std::time::Duration;
 
 	use futures::FutureExt;
 
@@ -15257,7 +15257,9 @@ use std::time::Duration;
 			if !arrives {
 				for key in 1..=4 {
 					let mut group = b.create_empty(group::Info { start: key }).unwrap();
-					group.write_frame(Frame::new(ts(key * 10_000), b"new".as_ref())).unwrap();
+					group
+						.write_frame(Frame::new(ts(key * 10_000), b"new".as_ref()))
+						.unwrap();
 					group.finish().unwrap();
 				}
 				assert!(matches!(chunks.read_chunk().now_or_never(), Some(Err(Error::Old))));

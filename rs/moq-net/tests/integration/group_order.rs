@@ -7,10 +7,10 @@
 //! the hop into the subscriber and releases them by send order, the way a congested
 //! sender would transmit them.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

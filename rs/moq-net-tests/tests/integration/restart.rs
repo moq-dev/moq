@@ -7,8 +7,8 @@
 //! retires its copy of the old source, so a new subscriber never sees the old
 //! identity's cached groups.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 

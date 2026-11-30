@@ -710,11 +710,12 @@ impl kio::Task for WatchCatalog {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// Create a group whose first frame is `frame`, in the legacy hang framing.
 	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {
 		let mut buf = bytes::BytesMut::new();
 		frame.encode(&mut buf).unwrap();
-		track.create_group(frame.timestamp, buf.freeze()).unwrap()
+		track.create_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
 	}
 
 	/// A millisecond track: the frames written here carry timestamps.
@@ -4203,7 +4204,7 @@ mod tests {
 				.collect();
 			let bytes = muxer.fragment(sequence as u32, &frames, None).unwrap();
 			track
-				.create_group(frames[0].timestamp, bytes)
+				.create_group(Frame::new(frames[0].timestamp, bytes))
 				.unwrap()
 				.finish()
 				.unwrap();

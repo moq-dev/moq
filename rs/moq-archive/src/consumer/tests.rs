@@ -211,9 +211,13 @@ async fn a_recording_round_trips() {
 	for sequence in 0..6 {
 		let pts = |index: u64| Timestamp::from_millis(sequence * 10_000 + index).unwrap();
 		let payload = |index: u64| Bytes::from(vec![sequence as u8, index as u8, 0xff]);
-		let mut group = video.create_group(moq_net::frame::Frame::new(pts(0), payload(0))).unwrap();
+		let mut group = video
+			.create_group(moq_net::frame::Frame::new(pts(0), payload(0)))
+			.unwrap();
 		for index in 1..3 {
-			group.write_frame(moq_net::frame::Frame::new(pts(index), payload(index))).unwrap();
+			group
+				.write_frame(moq_net::frame::Frame::new(pts(index), payload(index)))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		sleep(Duration::from_millis(10)).await;

@@ -215,7 +215,10 @@ impl Mesh {
 		let sequence = self.track.largest().map_or(0, |largest| largest.group + 1);
 		let group = self
 			.track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(sequence).unwrap(), b"l".as_ref()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(sequence).unwrap(),
+				b"l".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		loop {

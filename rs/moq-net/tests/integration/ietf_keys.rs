@@ -3,10 +3,10 @@
 //! moq-transport carries group keys verbatim as Group IDs through a relay on every
 //! supported draft.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

@@ -9,8 +9,8 @@
 //! on, and every fetch gets the whole group written so far. A failing seed is
 //! shrunk to the ops it needs, which the report names.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

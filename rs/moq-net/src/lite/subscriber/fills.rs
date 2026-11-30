@@ -1153,8 +1153,8 @@ impl Drop for Recovery {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
 	use crate::frame::Frame;
-use super::*;
 
 	/// A stale drop of groups a fill asked for is recovered once; a second one stands, and a
 	/// drop of groups no fill asked for refuses nothing.
@@ -1250,7 +1250,10 @@ use super::*;
 		for key in 0..6 {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice()))
+				.write_frame(Frame::new(
+					crate::Timestamp::from_millis(key * 1000).unwrap(),
+					b"x".as_slice(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}

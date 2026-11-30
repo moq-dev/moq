@@ -48,7 +48,9 @@ fn millis(millis: u64) -> Timestamp {
 
 /// Write a one-frame group starting at `key` milliseconds.
 fn land(track: &track::Producer, key: u64) {
-	let group = track.create_group(Frame::new(millis(key), Bytes::from_static(b"x"))).unwrap();
+	let group = track
+		.create_group(Frame::new(millis(key), Bytes::from_static(b"x")))
+		.unwrap();
 	group.finish().unwrap();
 }
 

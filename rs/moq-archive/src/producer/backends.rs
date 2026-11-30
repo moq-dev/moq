@@ -34,7 +34,9 @@ fn source(groups: u64, chat: &[(u64, &[&str])]) -> (broadcast::Producer, [track:
 		.unwrap();
 	for sequence in 0..groups {
 		let pts = |frame: u64| Timestamp::from_millis(sequence * 1_000 + frame * 500).unwrap();
-		let mut group = video.create_group(Frame::new(pts(0), format!("v{sequence}.0"))).unwrap();
+		let mut group = video
+			.create_group(Frame::new(pts(0), format!("v{sequence}.0")))
+			.unwrap();
 		group.write_frame(Frame::new(pts(1), format!("v{sequence}.1"))).unwrap();
 		group.finish().unwrap();
 	}

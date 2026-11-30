@@ -229,9 +229,10 @@ mod tests {
 		async fn write(&mut self, bytes: usize) {
 			let group = self
 				.track
-				.append_group(
-					Frame::new(Timestamp::from_millis(self.track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					vec![0u8; bytes]))
+				.append_group(Frame::new(
+					Timestamp::from_millis(self.track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					vec![0u8; bytes],
+				))
 				.unwrap();
 			group.finish().unwrap();
 			let mut group = self.sub.recv_group().await.unwrap().unwrap();

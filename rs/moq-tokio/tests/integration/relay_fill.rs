@@ -243,9 +243,10 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 		)
 		.expect("a free name");
 	for sequence in 0..GROUPS {
-		let group = track.create_group(
-			Frame::new(Timestamp::from_millis(sequence * 1000)?,
-			format!("group {sequence}").into_bytes()))?;
+		let group = track.create_group(Frame::new(
+			Timestamp::from_millis(sequence * 1000)?,
+			format!("group {sequence}").into_bytes(),
+		))?;
 		group.finish()?;
 	}
 	broadcast.announce()?;

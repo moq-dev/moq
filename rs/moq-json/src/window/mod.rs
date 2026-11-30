@@ -308,9 +308,10 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		track
-			.append_group(
-				Frame::new(moq_net::Timestamp::from_millis(10_000).unwrap(),
-				bytes::Bytes::from_static(b"{}")))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(10_000).unwrap(),
+				bytes::Bytes::from_static(b"{}"),
+			))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -671,7 +672,9 @@ mod test {
 			let first = encoder.push(&rec(0)).unwrap();
 			let payload = first.payload.clone();
 			first.commit();
-			let lost = track.append_group(Frame::new(moq_net::Timestamp::ZERO, payload)).unwrap();
+			let lost = track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, payload))
+				.unwrap();
 			assert_eq!(
 				drain(&mut consumer),
 				vec![Event::Push {

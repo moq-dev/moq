@@ -12,9 +12,9 @@
 //! cargo run -p moq-tokio --example clock -- --connect https://relay.example.com/anon --broadcast clock subscribe
 //! ```
 
-use moq_net::frame::Frame;
 use anyhow::Context;
 use chrono::prelude::*;
+use moq_net::frame::Frame;
 use moq_net::*;
 
 #[derive(usage_rs::Cli, Clone)]
@@ -155,7 +155,9 @@ impl Publisher {
 		loop {
 			// A group starts at its first frame, the minute's base, in the track's milliseconds.
 			let base = now.format("%Y-%m-%d %H:%M:").to_string();
-			let segment = self.track.append_group(Frame::new(Timestamp::from_millis(millis(now)?)?, base))?;
+			let segment = self
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(millis(now)?)?, base))?;
 
 			tokio::spawn(async move {
 				if let Err(err) = Self::send_segment(segment, now).await {
@@ -176,7 +178,10 @@ impl Publisher {
 	async fn send_segment(mut segment: group::Producer, mut now: DateTime<Utc>) -> anyhow::Result<()> {
 		loop {
 			let delta = now.format("%S").to_string();
-			segment.write_frame(Frame::new(moq_net::Timestamp::from_millis(millis(now)?)?, delta.clone()))?;
+			segment.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(millis(now)?)?,
+				delta.clone(),
+			))?;
 
 			let next = now + chrono::Duration::try_seconds(1).unwrap();
 			let next = next.with_nanosecond(0).unwrap();

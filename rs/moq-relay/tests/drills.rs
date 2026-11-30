@@ -356,9 +356,10 @@ fn dial() -> moq_tokio::connect::Config {
 /// Append one finished group carrying `payload`.
 fn write_group(track: &mut moq_net::track::Producer, payload: &[u8]) {
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload,
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 }
@@ -620,9 +621,10 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 	// Nothing more is written, so what the reader is waiting for cannot arrive
 	// ahead of the kill and turn this into a race.
 	let open = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"read".as_ref()))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"read".as_ref(),
+		))
 		.expect("append group");
 	let mut open_reader = kio::clock::timeout(TIMEOUT, reader.groups.recv_group())
 		.await
@@ -1569,7 +1571,10 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	// 5.12Mb/s of media behind a 64kb/s link, for a second.
 	for sequence in 2..22 {
 		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(sequence * 50).unwrap(), payload.clone()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(sequence * 50).unwrap(),
+				payload.clone(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		kio::clock::sleep(Duration::from_millis(50)).await;

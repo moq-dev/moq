@@ -10,9 +10,9 @@
 //! each test waits for both before writing. A datagram and the track's end take different
 //! paths, so each test reads its datagrams before ending the track.
 
-use moq_net::frame::Frame;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

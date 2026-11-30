@@ -3,9 +3,9 @@
 //! A lite-07 relay whose viewers' ranges, merged, outgrow one message asks its upstream for a
 //! covering superset rather than give back the copy every viewer reads through.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

@@ -121,8 +121,8 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 
 #[cfg(test)]
 mod test {
-	use moq_net::frame::Frame;
 	use super::*;
+	use moq_net::frame::Frame;
 	use std::str::FromStr;
 
 	#[test]
@@ -165,7 +165,9 @@ mod test {
 				.unwrap();
 			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 			let published = serde_json::json!({ "echo": { "path": reference } }).to_string();
-			let group = track.append_group(Frame::new(moq_net::Timestamp::ZERO, published)).unwrap();
+			let group = track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, published))
+				.unwrap();
 			group.finish().unwrap();
 			let result = consumer.next().await;
 			if accepted {
@@ -190,7 +192,9 @@ mod test {
 				crate::catalog::AudioConfig::new(crate::catalog::AudioCodec::Opus, 48_000, channels),
 			);
 			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let group = track.append_group(Frame::new(at, published.to_json().unwrap())).unwrap();
+			let group = track
+				.append_group(Frame::new(at, published.to_json().unwrap()))
+				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(
 				consumer.next().await.unwrap(),
@@ -223,7 +227,10 @@ mod test {
 				let mut catalog = Catalog::<()>::default();
 				catalog.sync.interval = Some(std::time::Duration::from_millis(ms));
 				let group = track
-					.append_group(Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), catalog.to_json().unwrap()))
+					.append_group(Frame::new(
+						moq_net::Timestamp::from_millis(ms).unwrap(),
+						catalog.to_json().unwrap(),
+					))
 					.unwrap();
 				group.finish().unwrap();
 			}

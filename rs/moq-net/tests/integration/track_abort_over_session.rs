@@ -3,8 +3,8 @@
 //! A track aborted by its publisher while the broadcast stays announced, read by a
 //! subscriber on the far side of one session.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -92,13 +92,17 @@ async fn recreate(finish: bool) {
 	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 	let remote = origin.consume().request("bench", None).await.unwrap();
 	let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
-	let open = track.create_group(Frame::new(track.key_time(2), b"head".as_ref())).unwrap();
+	let open = track
+		.create_group(Frame::new(track.key_time(2), b"head".as_ref()))
+		.unwrap();
 	let mut group = sub.recv_group().await.unwrap().unwrap();
 	assert_eq!(group.start, 2);
 	group.read_frame().await.unwrap().unwrap();
 	track.abort(moq_net::Error::Cancel).unwrap();
 	let fresh = broadcast.broadcast().create_track("video", timed()).unwrap();
-	let _next = fresh.create_group(Frame::new(fresh.key_time(3), b"next".as_ref())).unwrap();
+	let _next = fresh
+		.create_group(Frame::new(fresh.key_time(3), b"next".as_ref()))
+		.unwrap();
 	drop(open);
 	let result = kio::clock::timeout(Duration::from_secs(2), async {
 		if finish {

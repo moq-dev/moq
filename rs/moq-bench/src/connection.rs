@@ -1,5 +1,5 @@
-use moq_net::frame::Frame;
 use kio::clock::Wall;
+use moq_net::frame::Frame;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -296,7 +296,10 @@ async fn produce(
 		// The remaining frames in the group are zeroed payload.
 		for _ in 0..rolled.group_size {
 			ticker.tick().await;
-			group.write_frame(Frame::new(moq_net::Timestamp::from_millis(millis().max(start))?, zeros.clone()))?;
+			group.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(millis().max(start))?,
+				zeros.clone(),
+			))?;
 			stats.frame_sent(zeros.len());
 		}
 
@@ -634,8 +637,8 @@ impl Drop for Gauge<'_> {
 
 #[cfg(test)]
 mod tests {
-	use moq_net::frame::Frame;
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn a_broadcast_is_established_once_and_its_gauge_drops_with_the_producer() {
@@ -678,7 +681,10 @@ mod tests {
 		assert_eq!(stats.subscriptions_established.load(Ordering::Relaxed), 0);
 		failed.abort(moq_net::Error::Lagged).unwrap();
 		let complete = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), Bytes::from_static(b"{}")))
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				Bytes::from_static(b"{}"),
+			))
 			.unwrap();
 		wait_for(&stats.frames_recv, 2).await;
 		assert!(!stats.ready());
@@ -1023,7 +1029,10 @@ mod tests {
 			"timestamp_ms": 0,
 		});
 		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::ZERO, serde_json::to_vec(&header).unwrap()))
+			.append_group(Frame::new(
+				moq_net::Timestamp::ZERO,
+				serde_json::to_vec(&header).unwrap(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -1099,7 +1108,10 @@ mod tests {
 		// Group `n` starts at its first frame, which carries the header numbering it.
 		fn write_group(track: &mut track::Producer, n: u64, millis: &[u64]) {
 			let mut group = track
-				.append_group(Frame::new(moq_net::Timestamp::from_millis(millis[0]).unwrap(), header(n)))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(millis[0]).unwrap(),
+					header(n),
+				))
 				.unwrap();
 			for &millis in &millis[1..] {
 				let at = moq_net::Timestamp::from_millis(millis).unwrap();

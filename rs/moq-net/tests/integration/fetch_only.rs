@@ -6,10 +6,10 @@
 //! fetchable, and a relay's fetch-only demand puts no live subscription upstream to race
 //! the fetches that report where the track ends.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -332,7 +332,9 @@ async fn a_relay_serves_a_bounded_read_of_history_without_subscribing_upstream()
 /// Write group `key` of [`frames`] to a live track.
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let mut frames = frames(key).into_iter();
-	let mut group = track.create_group(Frame::new(track.key_time(key), frames.next().unwrap())).unwrap();
+	let mut group = track
+		.create_group(Frame::new(track.key_time(key), frames.next().unwrap()))
+		.unwrap();
 	for frame in frames {
 		group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
 	}

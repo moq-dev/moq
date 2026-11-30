@@ -5,8 +5,8 @@
 //! shed, and the origin's handler serves it. The joiner hands over to the live copy once it
 //! catches up, and every flight in the chain then stops.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::sync::{
 	Arc,
 	atomic::{AtomicU64, Ordering},

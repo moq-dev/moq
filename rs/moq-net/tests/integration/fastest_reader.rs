@@ -5,8 +5,8 @@
 //! stream receive credit the relay's transport grants, capped at 16 MiB, half the group's
 //! live tail. A slower reader is never waited on: it falls off the group's front.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -116,7 +116,9 @@ async fn idle_reader(version: &str, window: ReceiveWindow, expected: std::ops::R
 		.expect("group 0");
 	// Within the publisher's own 32 MB tail, so only the relay's pacing holds it back.
 	for _ in 1..30 {
-		group.write_frame(Frame::new(group.at_start(), payload.clone())).unwrap();
+		group
+			.write_frame(Frame::new(group.at_start(), payload.clone()))
+			.unwrap();
 	}
 	group.finish().unwrap();
 
@@ -233,7 +235,9 @@ async fn a_reset_reaches_a_paused_relay() {
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..30 {
-			group.write_frame(Frame::new(group.at_start(), payload.clone())).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(reader.frame_count() < 30, "{version}: the relay never paused");
@@ -265,7 +269,9 @@ async fn a_large_frame_sheds_nothing_an_idle_reader_wants() {
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..15 {
-			group.write_frame(Frame::new(group.at_start(), payload.clone())).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		// Let the relay take what fits, so the publisher's egress has sent every frame the
 		// large one sheds from the publisher's own tail.
@@ -311,7 +317,9 @@ async fn a_session_past_its_credit_cap_reads_on() {
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..30 {
-			group.write_frame(Frame::new(group.at_start(), payload.clone())).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 
@@ -338,7 +346,9 @@ async fn a_slow_reader_falls_off_without_slowing_the_fast_one() {
 		// Well past the 32 MB tail: the fast reader keeps up the whole way.
 		for index in 0..48 {
 			if index > 0 {
-				group.write_frame(Frame::new(group.at_start(), payload.clone())).unwrap();
+				group
+					.write_frame(Frame::new(group.at_start(), payload.clone()))
+					.unwrap();
 			}
 			let frame = kio::clock::timeout(TIMEOUT, fast.read_frame())
 				.await

@@ -4,9 +4,9 @@
 //! fetch, and a closed one without it. Lite-07 says which with GROUP_END; earlier versions
 //! end every group with a bare FIN, so each arrives closed.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

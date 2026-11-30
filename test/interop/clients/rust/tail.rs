@@ -10,6 +10,7 @@
 //! says the subscriber read the last one. `late` writes the head of group 0 before connecting
 //! and the rest only once the harness relays that the subscriber read it, so a join that skips
 //! the head stalls rather than racing the publisher.
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -65,9 +66,9 @@ fn append(
 	frames: impl IntoIterator<Item = Vec<u8>>,
 ) -> anyhow::Result<moq_net::group::Producer> {
 	let mut frames = frames.into_iter();
-	let mut group = track.append_group(at(sequence), frames.next().context("a group has a frame")?)?;
+	let mut group = track.append_group(Frame::new(at(sequence), frames.next().context("a group has a frame")?))?;
 	for frame in frames {
-		group.write_frame(at(sequence), frame)?;
+		group.write_frame(Frame::new(at(sequence), frame))?;
 	}
 	Ok(group)
 }
@@ -198,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
 						"subscriber did not read the head"
 					);
 					for frame in frames(0, mode).into_iter().skip(LATE_HEAD) {
-						group.write_frame(at(0), frame)?;
+						group.write_frame(Frame::new(at(0), frame))?;
 					}
 					group.finish()?;
 					for sequence in 1..LATE_GROUPS {

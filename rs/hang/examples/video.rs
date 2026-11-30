@@ -1,7 +1,7 @@
 // cargo run --example video
-use moq_net::frame::Frame;
 use anyhow::Context;
 use bytes::Bytes;
+use moq_net::frame::Frame;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

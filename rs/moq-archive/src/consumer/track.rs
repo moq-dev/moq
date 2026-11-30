@@ -163,7 +163,10 @@ impl Live {
 					drop(moq_net::Error::TimestampMismatch)?;
 					open.feed = Feed::Refused;
 				}
-				Feed::Unopened => open.feed = Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?),
+				Feed::Unopened => {
+					open.feed =
+						Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+				}
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					if let Some(group) = open.feed.take() {

@@ -98,9 +98,10 @@ async fn publish_version(relay: &cluster::Cluster, auth: &auth::Auth, version: &
 	let streamer = kio::clock::sim::spawn(async move {
 		while running.load(std::sync::atomic::Ordering::Relaxed) {
 			let group = track
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					b"hello".as_ref()))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					b"hello".as_ref(),
+				))
 				.expect("append group");
 			group.finish().expect("finish group");
 			kio::clock::sleep(Duration::from_millis(100)).await;

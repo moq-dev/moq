@@ -1444,7 +1444,11 @@ mod tests {
 	fn create_packet(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
 		let mut buf = bytes::BytesMut::new();
 		hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
-		track.create_group(timestamp, buf.freeze()).unwrap().finish().unwrap();
+		track
+			.create_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+			.unwrap()
+			.finish()
+			.unwrap();
 	}
 
 	/// [`create_packet`] of a 20 ms packet at `micros`, saying no group starts between it and the
@@ -1893,8 +1897,12 @@ mod tests {
 					frame.encode(&mut buf).unwrap();
 					// Appending declares nothing below it, the track's start; a join is created.
 					group = Some(match joined {
-						true => track.create_group(frame.timestamp, buf.freeze()).unwrap(),
-						false => track.append_group(frame.timestamp, buf.freeze()).unwrap(),
+						true => track
+							.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+							.unwrap(),
+						false => track
+							.append_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+							.unwrap(),
 					});
 				}
 			}

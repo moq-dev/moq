@@ -4,9 +4,9 @@
 //! that pad's own streaming thread, so this type is touched from one thread and needs no generation
 //! tagging or cross-thread failure map.
 
-use moq_net::frame::Frame;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use moq_net::frame::Frame;
 
 use moq_mux::import;
 

@@ -3,8 +3,8 @@
 //! A reader stalled before its first read, behind a relay serving it one stream at a time,
 //! loses none of the groups its budget covers: they wait at the relay for stream credit.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 

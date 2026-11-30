@@ -632,7 +632,11 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 
 	let forged = net_track(&name);
 	let mut reader = consuming.consume(forged.subscribe(subscribe_all()), "audio").unwrap();
-	forged.create_group(Frame::new(ms(0), sealed)).unwrap().finish().unwrap();
+	forged
+		.create_group(Frame::new(ms(0), sealed))
+		.unwrap()
+		.finish()
+		.unwrap();
 	assert_eq!(
 		recv_group(&mut reader)
 			.poll_read_frame(&kio::Waiter::noop())
@@ -1189,7 +1193,11 @@ fn grouped_authentication_ends_track() {
 	let mut key = pair.generation.key(semantic, Domain::Group).unwrap();
 	let mut payload = key.protect(1, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap().to_vec();
 	payload[0] ^= 1;
-	pair.net.create_group(Frame::new(ms(1), payload)).unwrap().finish().unwrap();
+	pair.net
+		.create_group(Frame::new(ms(1), payload))
+		.unwrap()
+		.finish()
+		.unwrap();
 
 	let waiter = kio::Waiter::noop();
 	let mut first = recv_group(&mut pair.consumer);
@@ -1256,7 +1264,10 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 	let mut key = pair.generation.key(semantic, Domain::Group).unwrap();
 	let open = pair
 		.net
-		.create_group(Frame::new(ms(0), key.protect(0, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap()))
+		.create_group(Frame::new(
+			ms(0),
+			key.protect(0, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap(),
+		))
 		.unwrap();
 	let open_demand = open.demand();
 

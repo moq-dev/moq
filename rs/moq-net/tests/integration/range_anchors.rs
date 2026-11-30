@@ -7,9 +7,9 @@
 //! by the Min Age: a live join that far behind the live edge where lite-07 carries it, the
 //! oldest group when it is not stated.
 
-use moq_net::frame::Frame;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 

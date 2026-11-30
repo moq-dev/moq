@@ -9,8 +9,8 @@
 //! publisher never reports where a range from that time starts, and the group containing
 //! it never arrives: the subscription must still start, at the oldest group the copy holds.
 
-use moq_net::frame::Frame;
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::track::{Info, Range, Subscription};

@@ -815,7 +815,10 @@ mod tests {
 			let mut track = broadcast.create_track("0x0014-0x70.si", info).unwrap();
 			for revision in 0..2u64 {
 				track
-					.write_frame(Frame::new(Timestamp::from_millis(revision * 100).unwrap(), vec![revision as u8]))
+					.write_frame(Frame::new(
+						Timestamp::from_millis(revision * 100).unwrap(),
+						vec![revision as u8],
+					))
 					.unwrap();
 			}
 			// As the export subscribes: in order, joining live the CLI's default 500 ms back and

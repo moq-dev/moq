@@ -7,8 +7,8 @@
 //! (lite has no FETCH_OK, so one that never answers would pin them for good) or is
 //! partway through the group. A group cut short is aborted, never cached as whole.
 
-use moq_net::frame::Frame;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AtStart;
 
 use std::time::Duration;

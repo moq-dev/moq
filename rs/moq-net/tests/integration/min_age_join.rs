@@ -5,8 +5,8 @@
 //! for each join and starts it exactly where the answer says. A range with no start reads from
 //! the oldest group instead.
 
-use moq_net::frame::Frame;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::{Timestamp, Version, cache, origin, track};

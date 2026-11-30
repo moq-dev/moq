@@ -119,9 +119,10 @@ async fn connect_test(config: ConnectTest<'_>) {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
-			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload))
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload,
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -684,9 +685,10 @@ async fn quic_client_close_drains_finished_track() {
 				track.subscription_changed().await.expect("track closed");
 			}
 			let group = track
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload,
+				))
 				.expect("failed to append group");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
@@ -828,9 +830,10 @@ async fn quic_client_close_drains_migrated_predecessor() {
 			migrated_tx.send(()).unwrap();
 
 			let group = track
-				.append_group(
-					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload))
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload,
+				))
 				.expect("failed to append group");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
