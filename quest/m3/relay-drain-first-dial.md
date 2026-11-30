@@ -1,0 +1,26 @@
+# [S] A draining relay closes a cluster link still on its first dial
+
+## Goal
+
+When a relay drains while a cluster link is still on its first dial, it closes
+that dial instead of dropping it. A session that comes up in that window gets
+a GOAWAY, and the neighbor moves its routes the way it would for any drained
+link, instead of seeing an abrupt close.
+
+## Plan
+
+Found by [moq-dev/moq#9979](https://github.com/moq-dev/moq/pull/9979)'s review.
+The neighbor link's drain in `rs/moq-relay/src/cluster.rs` (`None => drop(serving)`,
+"A first dial still running has nothing to drain") drops a dial that hasn't
+established yet. #9979 added `Connecting::close`, which in one step either
+stops a dial that's still running or drains a session that has just come up.
+Use it here. Then add a sim test where the dial establishes after drain
+begins, and assert that the neighbor receives a GOAWAY.
+
+Decided 2026-11-30 (maintainer, /quest-plan): ✅ m3 (rejected: folding it into
+reversible-drain, Drop), because it is a narrow rollout window, not a
+0.22.0 cut blocker.
+
+## Related
+
+- [Reversible drain](/quest/m3/embedder-slots/reversible-drain.md) - reworks relay drain and pause more broadly
