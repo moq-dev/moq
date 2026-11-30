@@ -71,7 +71,7 @@ mod packet_crypto;
 use packet_crypto::PrevCrypto;
 
 mod paths;
-use paths::{Challenge, Lifecycle, Others, Path, PathData, PathMap};
+use paths::{Challenge, Lifecycle, Path, PathData, PathMap};
 
 mod multipath;
 use multipath::{Cids, Multipath};
@@ -671,8 +671,7 @@ impl Connection {
 		self.observe_waits(now);
 		let data = self.choose_data_path();
 		if self.paths.len() == 1 {
-			let (p, mut others) = self.paths.split(data);
-			return self.core.transmit_on(now, p, &mut others, true, max_datagrams, buf);
+			return self.transmit_on(now, data, true, max_datagrams, buf);
 		}
 		// The paths that carry no data send only their own frames, such as a challenge or a probe,
 		// so they go first and the data path cannot starve them. Each wakes the connection when its
@@ -680,8 +679,7 @@ impl Connection {
 		let others: Vec<PathId> = self.paths.ids().filter(|&id| id != data).collect();
 		let mut pacing = None;
 		for path in others {
-			let (p, mut others) = self.paths.split(path);
-			let transmit = self.core.transmit_on(now, p, &mut others, false, max_datagrams, buf);
+			let transmit = self.transmit_on(now, path, false, max_datagrams, buf);
 			pacing = [pacing, self.core.timers.get(Timer::Pacing)]
 				.into_iter()
 				.flatten()
@@ -694,8 +692,7 @@ impl Connection {
 				return transmit;
 			}
 		}
-		let (p, mut others) = self.paths.split(data);
-		let transmit = self.core.transmit_on(now, p, &mut others, true, max_datagrams, buf);
+		let transmit = self.transmit_on(now, data, true, max_datagrams, buf);
 		if let Some(at) = [pacing, self.core.timers.get(Timer::Pacing)]
 			.into_iter()
 			.flatten()
@@ -704,6 +701,1002 @@ impl Connection {
 			self.core.timers.set(Timer::Pacing, at);
 		}
 		transmit
+	}
+
+	/// The packets to transmit now on `path`, which carries the connection's data, retransmissions,
+	/// and closes only when `data` is set: otherwise just its own acknowledgements, probes,
+	/// challenges, and responses
+	fn transmit_on(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		data: bool,
+		max_datagrams: usize,
+		buf: &mut Vec<u8>,
+	) -> Option<Transmit> {
+		let p = &self.paths[path];
+		// An abandoned path sends nothing more (RFC 10069 section 3.4); its acknowledgements ride
+		// the data path
+		if !p.is_open() {
+			return None;
+		}
+		// Neither can a path without a connection ID of the peer's to send to yet
+		let dst_cid = self.core.cids.get(path)?.remote.as_ref()?.active();
+		let mtu = p.data.current_mtu();
+		let max_datagrams = match self.core.config.segmentation_offload {
+			false => 1,
+			true => max_datagrams,
+		};
+		// `C.send_quantum` bounds one aggregate scheduled and transmitted together as a unit,
+		// which for a GSO batch is its datagram count. Controllers that don't compute one leave
+		// the batch bounded only by what the caller offered.
+		// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
+		let max_datagrams = match p.data.congestion.burst() {
+			Some(send_quantum) => {
+				let datagrams = send_quantum / u64::from(mtu);
+				max_datagrams.min(usize::try_from(datagrams).unwrap_or(usize::MAX).max(1))
+			}
+			None => max_datagrams,
+		};
+		// Rechecked per call since MTU discovery can grow the segments. A lone datagram above the
+		// limit is left to the socket: only an IPv6 path configured past it can carry one.
+		let max_datagrams = max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(mtu)).max(1));
+
+		let mut num_datagrams = 0;
+		// Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
+		// packets, this can be earlier than the start of the current QUIC packet.
+		let mut datagram_start = 0;
+		let mut segment_size = usize::from(mtu);
+		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
+		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
+		// handshake.
+		if let Some(budget) = p.data.anti_amplification_budget() {
+			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
+		}
+		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
+		let min_mtu = Ord::min(self.core.config.min_mtu, mtu);
+		// What this path owes besides the connection's frames, read while it is at hand
+		let challenge_due = p
+			.prev
+			.as_deref()
+			.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending));
+		let keep_alive_probe_due = p.keep_alive_probe;
+		let loss_probes_due = p.spaces.iter().any(|space| space.loss_probes > 0);
+
+		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
+		// previous path still owes stays unsent.
+		if challenge_due
+			&& !self.core.state.is_closed()
+			&& let Some(challenge) = self.send_path_challenge(now, path, buf)
+		{
+			return Some(challenge);
+		}
+		if keep_alive_probe_due
+			&& !self.core.state.is_closed()
+			&& let Some(probe) = self.send_keep_alive_probe(now, path, buf)
+		{
+			return Some(probe);
+		}
+
+		// If we need to send a probe, make sure we have something to send.
+		let has_handshake = self.paths[path].spaces.has(SpaceId::Initial);
+		for space in SpaceId::iter().filter(|&space| loss_probes_due && (has_handshake || space == SpaceId::Data)) {
+			let p = &self.paths[path];
+			if p.spaces[space].loss_probes == 0 {
+				continue;
+			}
+			if space != SpaceId::Data {
+				let pending = &mut self.core.spaces[space].pending;
+				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.core.streams);
+				continue;
+			}
+
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
+			let overhead = self.overhead_1rtt(p, dst_cid.len(), Some(pn));
+			let has_ack_eliciting_data = self.can_send_1rtt(
+				p,
+				data,
+				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(overhead),
+			);
+			let request_immediate_ack = self.peer_supports_ack_frequency();
+
+			let pending = &mut self.core.spaces[space].pending;
+			self.paths[path].spaces[space].maybe_queue_probe(
+				pending,
+				request_immediate_ack,
+				has_ack_eliciting_data,
+				data,
+				&mut self.core.streams,
+			);
+		}
+
+		// Check whether we need to send a close message
+		let close = match self.core.state {
+			State::Drained => {
+				self.paths[path].app_limited = true;
+				return None;
+			}
+			State::Draining { send_close } | State::Closed(state::Closed { send_close, .. }) => {
+				// `send_close` is only reset once the associated packet had been
+				// encoded successfully. The close goes on the data path alone.
+				if !send_close || !data {
+					self.paths[path].app_limited = true;
+					return None;
+				}
+				true
+			}
+			_ => false,
+		};
+
+		// A client is `Connected` before the server has its Finished: it may still be queued
+		// behind the pacer, or lost. A close that replaces it leaves the server unable to complete
+		// its handshake, so it only reads an Initial or Handshake close, which carries no
+		// application code (RFC 9000 §10.2.3). So the Handshake packet carries the unacknowledged
+		// Finished instead, and the server reads the 1-RTT close behind it.
+		let finish_first = close
+			&& self.core.side.is_client()
+			&& self.core.highest_space == SpaceId::Data
+			&& self.core.spaces[SpaceId::Handshake].crypto.is_some()
+			&& self.core.spaces[SpaceId::Handshake]
+				.unacked_crypto(&self.paths[path].spaces[SpaceId::Handshake])
+				.next()
+				.is_some();
+
+		// Check whether we need to send an ACK_FREQUENCY frame
+		// A lost frame already queued its retransmission, which this must not clear
+		if data && let Some(config) = &self.core.config.ack_frequency {
+			self.core.spaces[SpaceId::Data].pending.ack_frequency |= self.core.ack_frequency.should_send_ack_frequency(
+				self.paths[path].data.rtt.get(),
+				config,
+				&self.core.peer_params,
+			) && self.core.highest_space == SpaceId::Data
+				&& self.peer_supports_ack_frequency();
+		}
+
+		// Reserving capacity can provide more capacity than we asked for. However, we are not
+		// allowed to write more than `segment_size`. Therefore the maximum capacity is tracked
+		// separately.
+		let mut buf_capacity = 0;
+
+		let mut coalesce = true;
+		let mut builder_storage: Option<PacketBuilder> = None;
+		let mut sent_frames = None;
+		let mut pad_datagram = false;
+		// Whether the datagram carries the current path's PATH_CHALLENGE
+		let mut challenge_datagram = false;
+		// Whether the datagram's room was cleared to go in flight: the window held it, or it
+		// carries a loss probe or a close. A datagram opened by a bare ACK was not.
+		let mut datagram_cleared = false;
+		let mut pad_datagram_to_mtu = false;
+		// Set when either the congestion window or the pacer held a send back; drives
+		// `app_limited`, since neither case means the application ran dry.
+		let mut send_blocked = false;
+		// Set only when the congestion window itself was full. This is the spec's
+		// `C.is_cwnd_limited`, which a pacing delay must not stand in for.
+		let mut cwnd_blocked = false;
+		// Set once the bandwidth probe sent a duplicate or held one back, which it only does once
+		// the application ran dry
+		let mut probe_filled = false;
+		// Set when the send rate cap held a send back: a local policy, not the path, so the
+		// controller hears it as application-limited.
+		let mut rate_blocked = false;
+		// When the pacer releases data ready to send it held back; a held bandwidth probe
+		// resends data already in flight, so it is not one.
+		let mut pacing_until = None;
+
+		// Whatever still holds a send back sets the pacing timer again, so one that has since
+		// cleared, as when the data it held was reset, wakes nobody. `transmit` keeps the earliest
+		// of the paths'.
+		self.core.timers.stop(Timer::Pacing);
+
+		// Iterate over all spaces and find data to send
+		let mut space_idx = 0;
+		let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
+		// This loop will potentially spend multiple iterations in the same `SpaceId`,
+		// so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
+		while space_idx < spaces.len() {
+			let space_id = spaces[space_idx];
+			// Only path 0 ever ran the handshake
+			if space_id != SpaceId::Data && path != PathId::ZERO {
+				space_idx += 1;
+				continue;
+			}
+			// Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
+			// be able to send an individual frame at least this large in the next 1-RTT
+			// packet. This could be generalized to support every space, but it's only needed to
+			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
+			// don't account for coalesced packets potentially occupying space because frames can
+			// always spill into the next datagram.
+			let (pn, frame_space_1rtt) = match space_id {
+				SpaceId::Data => {
+					let p = &self.paths[path];
+					let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
+					let overhead = self.overhead_1rtt(p, dst_cid.len(), Some(pn));
+					(Some(pn), segment_size.saturating_sub(overhead))
+				}
+				_ => (None, 0),
+			};
+
+			// Is there data or a close message to send in this space?
+			let can_send = self.space_can_send(path, data, space_id, frame_space_1rtt);
+			// The packet still being built isn't in flight yet; assume it gets padded to fill
+			// the segment
+			let untracked_bytes = if let Some(builder) = &builder_storage {
+				buf_capacity - builder.partial_encode.start
+			} else {
+				0
+			} as u64;
+			// With nothing else to send, resend in-flight data while the controller probes
+			let bandwidth_probe =
+				space_id == SpaceId::Data
+					&& data && can_send.is_empty()
+					&& !close && match self.bandwidth_probe_ready(now, path, untracked_bytes, segment_size as u64) {
+					bandwidth_probe::Ready::Idle => false,
+					bandwidth_probe::Ready::Blocked(until) => {
+						if let Some(until) = until {
+							self.core.timers.set(Timer::Pacing, until);
+						}
+						send_blocked = true;
+						probe_filled = true;
+						false
+					}
+					bandwidth_probe::Ready::Send => {
+						probe_filled = true;
+						true
+					}
+				};
+			if (can_send.is_empty() && !bandwidth_probe && (!close || self.core.spaces[space_id].crypto.is_none()))
+				|| (finish_first && space_id == SpaceId::Initial)
+			{
+				space_idx += 1;
+				continue;
+			}
+
+			let p = &self.paths[path];
+			let numbers = &p.spaces[space_id];
+			let mut ack_eliciting = (data && !self.core.spaces[space_id].pending.is_empty(&self.core.streams))
+				|| numbers.ping_pending
+				|| numbers.immediate_ack_pending;
+			if space_id == SpaceId::Data {
+				ack_eliciting |= self.can_send_1rtt(p, data, frame_space_1rtt) || bandwidth_probe;
+			}
+			// ACKs due now go out alone when a limit holds back the data they would ride with:
+			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
+			// the peer's own sending.
+			let acks_alone = space_id == SpaceId::Data && can_send.acks;
+			// Set once a limit held this space's data back and its ACKs went out alone, after
+			// which nothing ack-eliciting may follow in this call
+			let mut held = false;
+
+			pad_datagram_to_mtu |= space_id == SpaceId::Data && self.core.config.pad_to_mtu;
+
+			// Can we append more data into the current buffer?
+			// It is not safe to assume that `buf.len()` is the end of the data,
+			// since the last packet might not have been finished.
+			let buf_end = if let Some(builder) = &builder_storage {
+				buf.len().max(builder.min_size) + builder.tag_len
+			} else {
+				buf.len()
+			};
+
+			let tag_len = self.core.spaces[space_id]
+				.crypto
+				.as_ref()
+				.unwrap()
+				.packet
+				.local
+				.tag_len();
+			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
+				// We need to send 1 more datagram and extend the buffer for that.
+
+				// Is 1 more datagram allowed?
+				if num_datagrams >= max_datagrams {
+					// No more datagrams allowed
+					break;
+				}
+
+				// Anti-amplification counts `total_sent`, which this method updates only at its
+				// end, so the datagrams it already built count too: each is one segment. A
+				// client's Initial, and a server's ack-eliciting one, is padded to `min_mtu`
+				// (RFC 9000 §14.1); when the budget cannot carry that, a later space may still
+				// fit.
+				let padded = space_id == SpaceId::Initial && (self.core.side.is_client() || ack_eliciting);
+				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
+				let built = (segment_size * num_datagrams) as u64;
+				let p = &mut self.paths[path];
+				if p.data.anti_amplification_blocked(built + datagram as u64) {
+					trace!("blocked by anti-amplification");
+					break;
+				}
+				if padded
+					&& p.data
+						.anti_amplification_blocked(built + datagram.max(usize::from(min_mtu)) as u64)
+				{
+					trace!("Initial blocked by anti-amplification");
+					space_idx += 1;
+					continue;
+				}
+
+				// Congestion control and pacing checks
+				// Tail loss probes must not be blocked by congestion, or a deadlock could arise.
+				// Close packets contain only ACKs and CONNECTION_CLOSE, neither of which is
+				// congestion controlled, and must not be blocked either: `ack_eliciting` reflects
+				// pending frames that will never be sent once closing, and a closed connection no
+				// longer processes ACKs, so the window could never drain
+				// (see https://github.com/quinn-rs/quinn/issues/2785)
+				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
+				// §2), so the window holds it too, though the pacer lets an ACK out at once.
+				if (ack_eliciting || padded) && p.spaces[space_id].loss_probes == 0 && !close {
+					debug_assert!(untracked_bytes <= segment_size as u64);
+
+					// A bandwidth probe held back leaves the sender limited by the probe, as
+					// `Ready::Blocked` does, not by the window or the pacer: only data it has to
+					// send counts for those.
+					let bytes_to_send = segment_size as u64 + untracked_bytes;
+					if p.data.in_flight.bytes + bytes_to_send > p.data.congestion.window() {
+						send_blocked = true;
+						cwnd_blocked |= !bandwidth_probe;
+						trace!("blocked by congestion control");
+						if !acks_alone {
+							// We continue instead of breaking here in order to avoid
+							// blocking loss probes queued for higher spaces.
+							space_idx += 1;
+							continue;
+						}
+						held = true;
+					}
+					// Check whether the next datagram is blocked by pacing
+					else if ack_eliciting && let Some(delay) = p.data.congestion.pace(now, bytes_to_send) {
+						self.core.timers.set(Timer::Pacing, delay);
+						send_blocked = true;
+						if !bandwidth_probe {
+							pacing_until = Some(delay);
+						}
+						// Loss probes should be subject to pacing, even though
+						// they are not congestion controlled.
+						trace!("blocked by pacing");
+						if !acks_alone {
+							break;
+						}
+						held = true;
+					}
+				}
+
+				// Loss probes are held to the send rate cap too: it refills with time, unlike the
+				// congestion window, so a probe only waits, and a peer faking loss cannot draw
+				// probes past the cap.
+				if ack_eliciting
+					&& !held && !close
+					&& let Some(delay) = self
+						.core
+						.send_rate
+						.as_mut()
+						.and_then(|cap| cap.delay(now, segment_size as u64 + untracked_bytes))
+				{
+					self.core.timers.set(Timer::Pacing, delay);
+					rate_blocked = true;
+					trace!("blocked by the send rate cap");
+					if !acks_alone {
+						break;
+					}
+					held = true;
+				}
+				if held {
+					trace!("sending ACKs alone");
+					ack_eliciting = false;
+				}
+
+				// Finish current packet
+				if let Some(mut builder) = builder_storage.take() {
+					if pad_datagram {
+						self.pad_datagram(
+							path,
+							&mut builder,
+							min_mtu,
+							buf_capacity - datagram_start,
+							challenge_datagram,
+						);
+					}
+
+					if num_datagrams > 1 || pad_datagram_to_mtu {
+						// If too many padding bytes would be required to continue the GSO batch
+						// after this packet, end the GSO batch here. Ensures that fixed-size frames
+						// with heterogeneous sizes (e.g. application datagrams) won't inadvertently
+						// waste large amounts of bandwidth. The exact threshold is a bit arbitrary
+						// and might benefit from further tuning, though there's no universally
+						// optimal value.
+						//
+						// Additionally, if this datagram is a loss probe and `segment_size` is
+						// larger than `min_mtu`, then padding it to `segment_size` to continue
+						// the GSO batch would risk failure to recover from a reduction in path
+						// MTU. Loss probes are the only packets for which we might grow
+						// `buf_capacity` by less than `segment_size`.
+						const MAX_PADDING: usize = 16;
+						let packet_len_unpadded =
+							cmp::max(builder.min_size, buf.len()) - datagram_start + builder.tag_len;
+						if (packet_len_unpadded + MAX_PADDING < segment_size && !pad_datagram_to_mtu)
+							|| datagram_start + segment_size > buf_capacity
+						{
+							trace!(
+								"GSO truncated by demand for {} padding bytes or loss probe",
+								segment_size - packet_len_unpadded
+							);
+							builder_storage = Some(builder);
+							break;
+						}
+
+						// Pad the current datagram to GSO segment size so it can be included in the
+						// GSO batch.
+						builder.pad_to(segment_size as u16);
+					}
+
+					builder.finish_and_track(now, self, sent_frames.take(), buf);
+
+					if num_datagrams == 1 {
+						// Set the segment size for this GSO batch to the size of the first UDP
+						// datagram in the batch. Larger data that cannot be fragmented
+						// (e.g. application datagrams) will be included in a future batch. When
+						// sending large enough volumes of data for GSO to be useful, we expect
+						// packet sizes to usually be consistent, e.g. populated by max-size STREAM
+						// frames or uniformly sized datagrams.
+						segment_size = buf.len();
+						// Clip the unused capacity out of the buffer so future packets don't
+						// overrun
+						buf_capacity = buf.len();
+
+						// Every later segment is capped at the first one's size. If that is
+						// too small to be worth sending, end the batch so the rest goes out
+						// at full size.
+						if segment_size < MIN_PACKET_SPACE {
+							break;
+						}
+
+						// Check whether the data we planned to send will fit in the reduced segment
+						// size. If not, bail out and leave it for the next GSO batch so we don't
+						// end up trying to send an empty packet. We can't easily compute the right
+						// segment size before the original call to `space_can_send`, because at
+						// that time we haven't determined whether we're going to coalesce with the
+						// first datagram or potentially pad it to `min_mtu`.
+						// A probe's duplicates split to fit any segment.
+						if space_id == SpaceId::Data && !bandwidth_probe {
+							let overhead = self.overhead_1rtt(&self.paths[path], dst_cid.len(), pn);
+							let frame_space_1rtt = segment_size.saturating_sub(overhead);
+							if self.space_can_send(path, data, space_id, frame_space_1rtt).is_empty() {
+								break;
+							}
+						}
+					}
+				}
+
+				// ACKs going alone are no probe, so they leave the probe to a later datagram
+				let probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
+				datagram_cleared = ack_eliciting || padded || close || probe;
+
+				// Allocate space for another datagram
+				let next_datagram_size_limit = match probe {
+					false => segment_size,
+					true => {
+						self.paths[path].spaces[space_id].loss_probes -= 1;
+						// Clamp the datagram to at most the minimum MTU to ensure that loss probes
+						// can get through and enable recovery even if the path MTU has shrank
+						// unexpectedly.
+						cmp::min(segment_size, usize::from(min_mtu))
+					}
+				};
+				buf_capacity += next_datagram_size_limit;
+				if buf.capacity() < buf_capacity {
+					// We reserve the maximum space for sending `max_datagrams` upfront
+					// to avoid any reallocations if more datagrams have to be appended later on.
+					// Benchmarks have shown shown a 5-10% throughput improvement
+					// compared to continuously resizing the datagram buffer.
+					// While this will lead to over-allocation for small transmits
+					// (e.g. purely containing ACKs), modern memory allocators
+					// (e.g. mimalloc and jemalloc) will pool certain allocation sizes
+					// and therefore this is still rather efficient.
+					buf.reserve(max_datagrams * segment_size);
+				}
+				num_datagrams += 1;
+				coalesce = true;
+				pad_datagram = false;
+				challenge_datagram = false;
+				datagram_start = buf.len();
+
+				debug_assert_eq!(
+					datagram_start % segment_size,
+					0,
+					"datagrams in a GSO batch must be aligned to the segment size"
+				);
+			} else {
+				// We can append/coalesce the next packet into the current
+				// datagram, if the window holds it: one behind a bare ACK was never checked.
+				if ack_eliciting
+					&& !close && !datagram_cleared
+					&& self.paths[path].spaces[space_id].loss_probes == 0
+					&& self.paths[path].data.in_flight.bytes + untracked_bytes
+						> self.paths[path].data.congestion.window()
+				{
+					send_blocked = true;
+					cwnd_blocked |= !bandwidth_probe;
+					trace!("blocked by congestion control");
+					if !acks_alone {
+						space_idx += 1;
+						continue;
+					}
+					trace!("sending ACKs alone");
+					held = true;
+					ack_eliciting = false;
+				}
+				// Finish current packet without adding extra padding
+				if let Some(builder) = builder_storage.take() {
+					builder.finish_and_track(now, self, sent_frames.take(), buf);
+				}
+			}
+
+			debug_assert!(buf_capacity - buf.len() >= min_packet_space(space_id));
+
+			//
+			// From here on, we've determined that a packet will definitely be sent.
+			//
+
+			if self.core.spaces[SpaceId::Initial].crypto.is_some()
+				&& space_id == SpaceId::Handshake
+				&& self.core.side.is_client()
+			{
+				// A client stops both sending and processing Initial packets when it
+				// sends its first Handshake packet.
+				self.discard_space(now, SpaceId::Initial);
+			}
+			if let Some(prev) = &mut self.core.prev_crypto {
+				prev.update_unacked = false;
+			}
+
+			debug_assert!(
+				builder_storage.is_none() && sent_frames.is_none(),
+				"Previous packet must have been finished"
+			);
+
+			let builder = builder_storage.insert(PacketBuilder::new(
+				now,
+				path,
+				space_id,
+				dst_cid,
+				buf,
+				buf_capacity,
+				datagram_start,
+				ack_eliciting,
+				self,
+			)?);
+			coalesce = coalesce && !builder.short_header;
+
+			// https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
+			pad_datagram |= space_id == SpaceId::Initial && (self.core.side.is_client() || ack_eliciting);
+
+			if close {
+				trace!("sending CONNECTION_CLOSE");
+				// Encode ACKs before the ConnectionClose message, to give the receiver
+				// a better approximate on what data has been processed. This is
+				// especially important with ack delay, since the peer might not
+				// have gotten any other ACK for the data earlier on.
+				if !self.paths[path].spaces[space_id].pending_acks.ranges().is_empty() {
+					// Reserve room for CONNECTION_CLOSE even when an Initial token leaves
+					// little space after the header.
+					let p = &mut self.paths[path];
+					Self::try_populate_acks(
+						now,
+						// Path 0 acknowledges with ACK, as `populate_packet` does
+						(space_id == SpaceId::Data && path != PathId::ZERO).then_some(path),
+						p.receiving_ecn,
+						None,
+						&mut SentFrames::default(),
+						&mut p.spaces[space_id],
+						buf,
+						&mut self.core.stats,
+						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
+						0,
+					);
+				}
+
+				// All or nothing: part of the flight would not complete the handshake. A flight
+				// too big for one packet (a large client certificate chain) keeps the plain close.
+				// It must also leave room to coalesce the 1-RTT close, or a one-datagram budget
+				// resends this packet on every poll and never reaches the close. Both spaces share
+				// the negotiated suite, so the 1-RTT tag is as long as this one.
+				// Nothing is dequeued, so a close resent for a lost flight carries it again.
+				let finished = &self.core.spaces[space_id];
+				let finished_numbers = &self.paths[path].spaces[space_id];
+				let carry_finished = finish_first
+					&& space_id == SpaceId::Handshake
+					&& buf.len()
+						+ finished
+							.unacked_crypto(finished_numbers)
+							.map(|frame| frame::Crypto::SIZE_BOUND + frame.data.len())
+							.sum::<usize>() + MIN_PACKET_SPACE
+						+ builder.tag_len <= builder.max_size;
+				if carry_finished {
+					for frame in finished.unacked_crypto(finished_numbers) {
+						trace!("CRYPTO: off {} len {}", frame.offset, frame.data.len());
+						frame.encode(buf);
+						self.core.stats.frame_tx.crypto += 1;
+					}
+				} else if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
+					let max_frame_size = builder.max_size - buf.len();
+					match &self.core.state {
+						State::Closed(state::Closed { reason, .. }) => {
+							if space_id == SpaceId::Data || reason.is_transport_layer() {
+								reason.encode(buf, max_frame_size)
+							} else {
+								frame::ConnectionClose {
+									error_code: TransportErrorCode::APPLICATION_ERROR,
+									frame_type: None,
+									reason: String::new(),
+								}
+								.encode(buf, max_frame_size)
+							}
+						}
+						State::Draining { .. } => frame::ConnectionClose {
+							error_code: TransportErrorCode::NO_ERROR,
+							frame_type: None,
+							reason: String::new(),
+						}
+						.encode(buf, max_frame_size),
+						_ => unreachable!("tried to make a close packet when the connection wasn't closed"),
+					}
+				}
+				if space_id == self.core.highest_space {
+					// Don't send another close packet
+					self.core.state.close_sent();
+					// `CONNECTION_CLOSE` is the final packet
+					break;
+				} else {
+					// Send a close frame in every possible space for robustness, per RFC9000
+					// "Immediate Close during the Handshake". Don't bother trying to send anything
+					// else.
+					space_idx += 1;
+					continue;
+				}
+			}
+
+			// Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
+			// validation can occur while the link is saturated. Not in place of ACKs going alone,
+			// as the response counts in flight.
+			if space_id == SpaceId::Data
+				&& !held && num_datagrams == 1
+				&& let current = self.paths[path].data.remote
+				&& let Some((token, remote)) = self.paths[path].responses.pop_off_path(current)
+			{
+				// `unwrap` guaranteed to succeed because `builder_storage` was populated just
+				// above.
+				let mut builder = builder_storage.take().unwrap();
+				trace!("PATH_RESPONSE {:08x} (off-path)", token);
+				buf.write(frame::FrameType::PATH_RESPONSE);
+				buf.write(token);
+				self.core.stats.frame_tx.path_response += 1;
+				builder.pad_to(MIN_INITIAL_SIZE);
+				builder.finish_and_track(
+					now,
+					self,
+					Some(SentFrames {
+						non_retransmits: true,
+						off_path: true,
+						..SentFrames::default()
+					}),
+					buf,
+				);
+				self.core.stats.udp_tx.on_sent(1, buf.len());
+				return Some(Transmit {
+					remote,
+					size: buf.len(),
+					ecn: None,
+					segment_size: None,
+					local_ip: self.paths[path].local_ip,
+					local: self.paths[path].local,
+				});
+			}
+
+			let sent = self.populate_packet(now, path, data, space_id, buf, builder, bandwidth_probe);
+			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
+
+			// ACK-only packets should only be sent when explicitly allowed. If we write them due to
+			// any other reason, there is a bug which leads to one component announcing write
+			// readiness while not writing any data. This degrades performance. The condition is
+			// only checked if the full MTU is available and when potentially large fixed-size
+			// frames aren't queued, so that lack of space in the datagram isn't the reason for just
+			// writing ACKs.
+			debug_assert!(
+				!(sent.is_ack_only(&self.core.streams)
+					&& !can_send.acks
+					&& can_send.other
+					&& (buf_capacity - builder.datagram_start) == self.paths[path].data.current_mtu() as usize
+					&& self.core.streams.datagram_bytes() == 0),
+				"SendableFrames was {can_send:?}, but only ACKs have been written"
+			);
+			pad_datagram |= sent.requires_padding;
+			challenge_datagram |= sent.path_challenge;
+
+			if sent.largest_acked.is_some() {
+				self.paths[path].spaces[space_id].pending_acks.acks_sent();
+				// The timer and the bundling delay belong to 1-RTT ACKs alone
+				if space_id == SpaceId::Data {
+					let delay = self.next_bundled_ack_delay(path);
+					let p = &mut self.paths[path];
+					p.timers.stop(PathTimer::MaxAckDelay);
+					p.next_bundled_ack_time = Some(now.saturating_add(delay));
+				}
+			}
+
+			// Keep information about the packet around until it gets finalized
+			sent_frames = Some(sent);
+
+			// The data a limit held back waits for it to clear, behind the ACKs that went alone
+			if held {
+				break;
+			}
+
+			// Don't increment space_idx.
+			// We stay in the current space and check if there is more data to send.
+		}
+
+		// Finish the last packet
+		if let Some(mut builder) = builder_storage {
+			if pad_datagram {
+				self.pad_datagram(
+					path,
+					&mut builder,
+					min_mtu,
+					buf_capacity - datagram_start,
+					challenge_datagram,
+				);
+			}
+
+			// If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,
+			// then padding it to `segment_size` would risk failure to recover from a reduction in
+			// path MTU.
+			// Loss probes are the only packets for which we might grow `buf_capacity`
+			// by less than `segment_size`.
+			if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
+				builder.pad_to(segment_size as u16);
+			}
+
+			builder.finish_and_track(now, self, sent_frames, buf);
+
+			let p = &mut self.paths[path];
+			self.core
+				.qlog
+				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.core.orig_rem_cid);
+		}
+
+		// Exhausting the packet spaces also catches a partial poll that drains the source.
+		// A full local send buffer prevents writes from reaching this queue; it is a sender
+		// limit, not evidence that the application has no more data.
+		// A path that carries no data is never limited by anything else
+		let app_limited = !data
+			|| rate_blocked
+			|| (space_idx == spaces.len() && !send_blocked && !self.core.streams.send_window_full());
+		let p = &mut self.paths[path];
+		p.app_limited = app_limited;
+		if app_limited {
+			p.data.congestion.on_app_limited(p.data.in_flight.bytes);
+		} else if probe_filled {
+			p.data.congestion.on_probe_filled(p.data.in_flight.bytes);
+		}
+
+		if cwnd_blocked {
+			p.data.congestion.on_cwnd_limited();
+		}
+		// A full window outranks the pacer: the pacer only matters once the window opens. The
+		// check charged a packet still being built a whole segment, so the window is full only if
+		// the finished packets left no room for another.
+		let limit = match (cwnd_blocked && p.data.window_full(), pacing_until) {
+			(true, _) => Some(CongestionLimit::Window),
+			(false, Some(until)) => Some(CongestionLimit::Pacing { until }),
+			(false, None) => None,
+		};
+		p.congestion_wait = limit.map(|limit| (now, limit));
+
+		// Send MTU probe if necessary. Only probe validated paths: probes bypass the
+		// anti-amplification check above, and until a migrated path is validated, its budget is
+		// needed for PATH_CHALLENGE. One still challenged again after a short challenge has not
+		// shown it carries `min_mtu`, let alone more. Whatever held this call's data back holds
+		// the probe too.
+		if buf.is_empty()
+			&& self.core.state.is_established()
+			&& p.data.validated
+			&& p.data.challenge.is_none()
+			&& !send_blocked
+			&& !rate_blocked
+			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
+			&& self.mtu_probe_cleared(now, path, probe_size)
+		{
+			let space_id = SpaceId::Data;
+			let buf_capacity = probe_size as usize;
+			buf.reserve(buf_capacity);
+
+			let mut builder = PacketBuilder::new(now, path, space_id, dst_cid, buf, buf_capacity, 0, true, self)?;
+			let pn = builder.exact_number;
+
+			// We implement MTU probes as ping packets padded up to the probe size
+			buf.write(frame::FrameType::PING);
+			self.core.stats.frame_tx.ping += 1;
+
+			// If supported by the peer, we want no delays to the probe's ACK
+			if self.peer_supports_ack_frequency() {
+				buf.write(frame::FrameType::IMMEDIATE_ACK);
+				self.core.stats.frame_tx.immediate_ack += 1;
+			}
+
+			builder.pad_to(probe_size);
+			let sent_frames = SentFrames {
+				non_retransmits: true,
+				..Default::default()
+			};
+			builder.finish_and_track(now, self, Some(sent_frames), buf);
+			let p = &mut self.paths[path];
+			p.data.mtud.on_probe_sent(pn, probe_size);
+			p.stats.sent_plpmtud_probes += 1;
+			num_datagrams = 1;
+
+			trace!(?probe_size, "writing MTUD probe");
+		}
+
+		if buf.is_empty() {
+			return None;
+		}
+
+		trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
+		self.core.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
+
+		let p = &mut self.paths[path];
+		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
+		Some(Transmit {
+			remote: p.data.remote,
+			size: buf.len(),
+			ecn: if p.data.sending_ecn {
+				Some(EcnCodepoint::Ect0)
+			} else {
+				None
+			},
+			segment_size: match num_datagrams {
+				1 => None,
+				_ => Some(segment_size),
+			},
+			local_ip: p.local_ip,
+			local: p.local,
+		})
+	}
+
+	/// Whether an MTU probe of `size` bytes may go now: it is ack-eliciting data like any other,
+	/// so the congestion window, the pacer, and the send rate cap hold it back too
+	fn mtu_probe_cleared(&mut self, now: Instant, path: PathId, size: u16) -> bool {
+		let size = u64::from(size);
+		if self.paths[path].data.in_flight.bytes + size > self.paths[path].data.congestion.window() {
+			return false;
+		}
+		let delay = self.paths[path]
+			.data
+			.congestion
+			.pace(now, size)
+			.or_else(|| self.core.send_rate.as_mut().and_then(|cap| cap.delay(now, size)));
+		if let Some(delay) = delay {
+			self.core.timers.set(Timer::Pacing, delay);
+			return false;
+		}
+		true
+	}
+
+	/// Pad a datagram to `min_mtu`, or to its `room` when the anti-amplification limit shrank it
+	/// below that. RFC 9000 §8.2.1 exempts such a datagram from padding, and padding past its end
+	/// would run into frames written to fill it; a challenge sent in one is marked short.
+	fn pad_datagram(&mut self, path: PathId, builder: &mut PacketBuilder, min_mtu: u16, room: usize, challenge: bool) {
+		let room = u16::try_from(room).unwrap_or(u16::MAX);
+		if room < min_mtu
+			&& challenge
+			&& let Some(challenge) = &mut self.paths[path].data.challenge
+		{
+			challenge.short = true;
+		}
+		builder.pad_to(min_mtu.min(room));
+	}
+
+	/// Send PATH_CHALLENGE for a previous path if necessary
+	fn send_path_challenge(&mut self, now: Instant, path: PathId, buf: &mut Vec<u8>) -> Option<Transmit> {
+		let (prev_cid, prev_path) = self.paths[path].prev.as_deref_mut()?;
+		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending)?;
+		challenge.pending = false;
+		let token = challenge.token;
+		let remote = prev_path.remote;
+		let prev_cid = *prev_cid;
+		debug_assert_eq!(
+			self.core.highest_space,
+			SpaceId::Data,
+			"PATH_CHALLENGE queued without 1-RTT keys"
+		);
+		buf.reserve(MIN_INITIAL_SIZE as usize);
+
+		let buf_capacity = buf.capacity();
+
+		// Use the previous CID to avoid linking the new path with the previous path. We
+		// don't bother accounting for possible retirement of that prev_cid because this is
+		// sent once, immediately after migration, when the CID is known to be valid. Even
+		// if a post-migration packet caused the CID to be retired, it's fair to pretend
+		// this is sent first.
+		let mut builder = PacketBuilder::new(now, path, SpaceId::Data, prev_cid, buf, buf_capacity, 0, false, self)?;
+		trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
+		buf.write(frame::FrameType::PATH_CHALLENGE);
+		buf.write(token);
+		self.core.stats.frame_tx.path_challenge += 1;
+
+		// An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
+		// to at least the smallest allowed maximum datagram size of 1200 bytes,
+		// unless the anti-amplification limit for the path does not permit
+		// sending a datagram of this size
+		builder.pad_to(MIN_INITIAL_SIZE);
+
+		builder.finish(self, now, buf);
+		self.core.stats.udp_tx.on_sent(1, buf.len());
+
+		Some(Transmit {
+			remote,
+			size: buf.len(),
+			ecn: None,
+			segment_size: None,
+			local_ip: self.paths[path].local_ip,
+			local: self.paths[path].local,
+		})
+	}
+
+	/// Indicate what types of frames are ready to send for the given space
+	///
+	/// A path that carries no `data` has only its own frames to send.
+	fn space_can_send(
+		&mut self,
+		path: PathId,
+		data: bool,
+		space_id: SpaceId,
+		frame_space_1rtt: usize,
+	) -> SendableFrames {
+		if self.core.spaces[space_id].crypto.is_none() {
+			// No keys available for this space
+			return SendableFrames::empty();
+		}
+		let p = &self.paths[path];
+		let numbers = &p.spaces[space_id];
+		let mut can_send = match data {
+			true => self.core.spaces[space_id].can_send(numbers, &self.core.streams),
+			false => SendableFrames {
+				acks: numbers.pending_acks.can_send(),
+				other: numbers.ping_pending || numbers.immediate_ack_pending,
+			},
+		};
+		if space_id == SpaceId::Data {
+			can_send.other |= self.can_send_1rtt(p, data, frame_space_1rtt);
+			// The data path acknowledges for the abandoned paths, which send nothing more
+			can_send.acks |= data
+				&& self.paths.len() > 1
+				&& self
+					.paths
+					.values()
+					.any(|p| !p.is_open() && p.id != path && p.spaces[SpaceId::Data].pending_acks.can_send());
+		}
+		can_send
+	}
+
+	/// The delay to wait after sending an ACK before bundling the next one.
+	///
+	/// This delay prevents waste of peer's resources with processing bundled
+	/// ACKs unnecessarily frequently.
+	///
+	/// If we receive an ack-eliciting packet while this delay is still pending,
+	/// `next_bundled_ack_time` is reset to `now`, which means this delay will be ignored.
+	/// So this delay only matters when we keep sending but stop receiving ack-eliciting
+	/// packets for a while.
+	///
+	/// This should be at least `RTT + peer's max_ack_delay`: since a bundled ACK frame rides
+	/// along with an ack-eliciting frame, the packet carrying it is itself ack-eliciting.
+	/// We should give the peer enough time to acknowledge it.
+	/// Otherwise, we risk bundling another ACK before the peer has even had a chance
+	/// to acknowledge the previous one, which is a waste of remote peer's resources.
+	fn next_bundled_ack_delay(&self, path: PathId) -> Duration {
+		self.paths[path].data.rtt.get() + self.core.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
 	}
 
 	/// Process `ConnectionEvent`s generated by the associated `Endpoint`
@@ -854,7 +1847,7 @@ impl Connection {
 			match timer {
 				Timer::Close => {
 					self.core.state = State::Drained;
-					self.core.report_draining();
+					self.report_draining();
 					self.core.endpoint_events.push_back(EndpointEventInner::Drained);
 				}
 				Timer::Idle => unreachable!("handled ahead of the paths"),
@@ -995,7 +1988,7 @@ impl Connection {
 	/// `reason` from [`poll_closed`](Self::poll_closed), and fails every other wait.
 	pub fn close(&mut self, now: Instant, error_code: VarInt, reason: String) {
 		if !self.core.state.is_closed() {
-			self.core.lose(Error::LocallyClosed {
+			self.lose(Error::LocallyClosed {
 				code: error_code,
 				reason: reason.clone(),
 			});
@@ -1017,8 +2010,22 @@ impl Connection {
 	}
 
 	fn close_inner(&mut self, now: Instant, reason: Close) {
-		let (p, mut others) = self.paths.split(self.paths.lowest());
-		self.core.close_inner(now, p, &mut others, reason);
+		let was_closed = self.core.state.is_closed();
+		if !was_closed {
+			// A peer that never answered the handshake will not answer the close either, so
+			// only the close timer would end the connection's activity. The closing period
+			// still answers a late reply; it just no longer holds up a shutdown.
+			let unanswered = matches!(&self.core.state, State::Handshake(state) if !state.rem_cid_set);
+			self.close_common();
+			self.set_close_timer(now);
+			self.core.state = State::Closed(state::Closed {
+				reason,
+				send_close: true,
+			});
+			if unanswered {
+				self.report_draining();
+			}
+		}
 	}
 
 	/// Control datagrams
@@ -1098,9 +2105,18 @@ impl Connection {
 	/// Update traffic keys spontaneously
 	///
 	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
-	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn force_key_update(&mut self) {
-		self.core.force_key_update();
+		if !self.core.state.is_established() {
+			debug!("ignoring forced key update in illegal state");
+			return;
+		}
+		if self.core.prev_crypto.is_some() {
+			// We already just updated, or are currently updating, the keys. Concurrent key updates
+			// are illegal.
+			debug!("ignoring redundant forced key update");
+			return;
+		}
+		self.update_keys(None, false);
 	}
 
 	/// What the handshake negotiated, once [`poll_handshake_data`](Self::poll_handshake_data) is ready
@@ -1221,7 +2237,7 @@ impl Connection {
 				info.congestion = None;
 			}
 		}
-		self.core.drop_oversized_datagrams(&self.paths[self.core.data_path]);
+		self.datagrams().drop_oversized();
 	}
 
 	/// Modify the number of remotely initiated streams that may be concurrently open
@@ -1353,6 +2369,229 @@ impl Connection {
 		Ok(())
 	}
 
+	/// Handle an ACK, or a PATH_ACK, of `path`'s packets in `space`
+	fn on_ack_received(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		space: SpaceId,
+		ack: frame::Ack,
+	) -> Result<(), TransportError> {
+		// A PATH_ACK of a path this end already freed is late, and ignored (RFC 10069 section 4)
+		let Some(p) = self.paths.get_mut(path) else {
+			return Ok(());
+		};
+		if ack.largest >= p.spaces[space].next_packet_number {
+			return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
+		}
+		// Receive times by packet number, in microseconds since the peer's basis, as we advertise
+		// no exponent
+		let mut received = Vec::new();
+		if let Some(timestamps) = ack.receive_timestamps() {
+			let max = self.core.config.receive_timestamps.map_or(0, |max| max.get() as usize);
+			received.extend(timestamps.take(max + 1));
+			if received.len() > max {
+				return Err(TransportError::PROTOCOL_VIOLATION("too many receive timestamps"));
+			}
+			received.sort_unstable_by_key(|&(packet, _)| packet);
+		}
+
+		// Whether the largest acknowledged packet is new, and whether we still know when it was
+		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
+		// no RTT sample.
+		let numbers = &mut p.spaces[space];
+		let (new_largest, largest_tracked) = if numbers.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
+			numbers.largest_acked_packet = Some(ack.largest);
+			let info = numbers.sent_packets.get(ack.largest);
+			if let Some(info) = info {
+				numbers.largest_acked_packet_sent = info.time_sent;
+			}
+			(true, info.is_some())
+		} else {
+			(false, false)
+		};
+
+		if p.spurious_loss(&ack, space) {
+			p.stats.spurious_congestion_events += 1;
+			p.data.congestion.on_spurious_loss();
+		}
+
+		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+		let mut newly_acked = ArrayRangeSet::new();
+		for range in ack.iter() {
+			p.packet_number_filter.check_ack(space, range.clone())?;
+			for (pn, _) in p.spaces[space].sent_packets.range(range) {
+				newly_acked.insert_one(pn);
+			}
+		}
+
+		if newly_acked.is_empty() {
+			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
+			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
+			// sent history before their ACKs return, while each new one pushes the PTO back.
+			if new_largest {
+				self.detect_lost_packets(now, path, space, true);
+				self.set_loss_detection_timer(now, path);
+			}
+			return Ok(());
+		}
+
+		let mut ack_eliciting_acked = false;
+		// Newly acknowledged packets sent marked on this path, which the peer's ECN counts cover
+		let mut ecn_acked = 0;
+		let mut acked = mem::take(&mut self.core.acked);
+		acked.clear();
+		for packet in newly_acked.elts() {
+			let Some(info) = p.spaces[space].sent_packets.remove(packet) else {
+				continue;
+			};
+			if let Some(largest) = info.largest_acked {
+				if let State::Handshake(state) = &mut self.core.state {
+					state.ack_heard |= space == SpaceId::Handshake;
+				}
+				// Assume ACKs for all packets below the largest acknowledged in `packet` have
+				// been received. This can cause the peer to spuriously retransmit if some of
+				// our earlier ACKs were lost, but allows for simpler state tracking. See
+				// discussion at
+				// https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
+				p.spaces[space].pending_acks.subtract_below(largest);
+			}
+			ack_eliciting_acked |= info.ack_eliciting;
+			let this_path = info.path_generation == p.data.generation();
+			ecn_acked += u64::from(info.ecn && this_path);
+			if info.ecn && !this_path {
+				p.spaces[space].on_prior_path_acked(ack.ecn);
+			}
+
+			// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
+			// the peer's previous 4-tuple sent stays that tuple's, which it may return to.
+			let data = p.sent_data(info.path_generation);
+			if data.mtud.on_acked(space, packet, info.size) {
+				data.congestion.on_mtu_update(data.mtud.current_mtu());
+			}
+
+			// Packet numbers repeat across spaces and paths, and only 1-RTT packets carry
+			// ACK_FREQUENCY. A probe may have taken the packet's retransmits, so its own frames
+			// go unrecorded.
+			if space == SpaceId::Data {
+				self.core.ack_frequency.on_acked(path, packet);
+			}
+
+			let received = received
+				.binary_search_by_key(&packet, |&(packet, _)| packet)
+				.ok()
+				.map(|i| Duration::from_micros(received[i].1));
+			acked.extend(p.on_acked(&info, received));
+			Self::on_frames_acked(
+				&mut self.core.streams,
+				&mut self.core.spaces[SpaceId::Data].pending,
+				info,
+			);
+		}
+
+		if largest_tracked && ack_eliciting_acked {
+			let ack_delay = if space != SpaceId::Data {
+				Duration::from_micros(0)
+			} else {
+				cmp::min(
+					self.core.ack_frequency.peer_max_ack_delay,
+					Duration::from_micros(ack.delay_micros(self.core.peer_params.ack_delay_exponent.0)),
+				)
+			};
+			let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
+			p.data.rtt.update(ack_delay, rtt);
+			if p.data.first_packet_after_rtt_sample.is_none() {
+				p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
+			}
+		}
+
+		// Must be called before crypto/pto_count are clobbered. The losses this ACK reveals reach
+		// the controller before the ACK itself, as RFC 9002's OnAckReceived orders them.
+		self.detect_lost_packets(now, path, space, true);
+
+		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
+		let p = &mut self.paths[path];
+		p.data.congestion.on_ack(congestion::Ack {
+			now,
+			packets: &acked,
+			in_flight: p.data.in_flight.bytes,
+			app_limited: p.app_limited,
+			rtt: p.data.rtt.get(),
+		});
+		let (backed_off, sending_ecn) = (p.pto_count != 0, p.data.sending_ecn);
+		self.core.acked = acked;
+
+		if backed_off && self.peer_completed_address_validation() {
+			self.paths[path].pto_count = 0;
+		}
+
+		// Explicit congestion notification
+		if sending_ecn {
+			if let Some(ecn) = ack.ecn {
+				// We only examine ECN counters from ACKs that we are certain we received in transmit
+				// order, allowing us to compute an increase in ECN counts to compare against the number
+				// of newly acked packets that remains well-defined in the presence of arbitrary packet
+				// reordering.
+				if new_largest {
+					self.process_ecn(now, path, space, ecn_acked, ecn);
+				}
+			} else if ecn_acked > 0 {
+				// A marked packet acknowledged without counts means the marks went unseen
+				// (RFC 9000 §13.4.2.1).
+				debug!("ECN not acknowledged by peer");
+				self.paths[path].data.sending_ecn = false;
+			}
+		}
+
+		self.set_loss_detection_timer(now, path);
+		Ok(())
+	}
+
+	/// Process a new ECN block from an in-order ACK
+	fn process_ecn(&mut self, now: Instant, path: PathId, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
+		let p = &mut self.paths[path];
+		match p.spaces[space].detect_ecn(newly_acked, ecn) {
+			Err(e) => {
+				debug!("halting ECN due to verification failure: {}", e);
+				p.data.sending_ecn = false;
+				// Wipe out the existing value because it might be garbage and could interfere with
+				// future attempts to use ECN on new paths.
+				p.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
+			}
+			Ok(false) => {}
+			// The marks may be the earlier 4-tuple's, whose controller this one's never answers for
+			Ok(true) if ecn.ce <= p.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
+			// While the path validates, its controller hears no congestion signal, as it hears no
+			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
+			// pace at zero.
+			Ok(true) if p.data.challenge.is_some() => {}
+			Ok(true) => {
+				p.stats.congestion_events += 1;
+				p.data.congestion.on_ce(congestion::Ce {
+					now,
+					sent: p.spaces[space].largest_acked_packet_sent,
+				});
+			}
+		}
+	}
+
+	/// Update the streams for the frames of `info`, which the peer acknowledged
+	fn on_frames_acked(streams: &mut StreamsState, pending: &mut Retransmits, info: SentPacket) {
+		if let Some(retransmits) = info.retransmits.get() {
+			for &(id, reliable_size) in retransmits.reset_stream.iter() {
+				streams.reset_acked(id, reliable_size);
+			}
+		}
+
+		for frame in info.stream_frames {
+			let id = frame.id;
+			// A reset held for a peer without RESET_STREAM_AT goes out once it holds the data
+			if let Some(reliable_size) = streams.received_ack_of(frame) {
+				pending.reset_stream.push((id, reliable_size));
+			}
+		}
+	}
+
 	fn set_key_discard_timer(&mut self, space: SpaceId) {
 		let start = self
 			.core
@@ -1370,14 +2609,14 @@ impl Connection {
 	}
 
 	fn on_loss_detection_timeout(&mut self, now: Instant, path: PathId) {
-		if let Some((_, pn_space)) = Core::loss_time_and_space(&self.paths[path]) {
+		if let Some((_, pn_space)) = Self::loss_time_and_space(&self.paths[path]) {
 			// Time threshold loss Detection
 			self.detect_lost_packets(now, path, pn_space, false);
 			self.set_loss_detection_timer(now, path);
 			return;
 		}
 
-		let Some((_, space)) = self.core.pto_time_and_space(now, &self.paths[path]) else {
+		let Some((_, space)) = self.pto_time_and_space(now, &self.paths[path]) else {
 			error!(%path, "PTO expired while unset");
 			return;
 		};
@@ -1489,51 +2728,423 @@ impl Connection {
 		any
 	}
 
-	/// Set `path`'s loss detection timer, for a step that does not hold it
-	fn set_loss_detection_timer(&mut self, now: Instant, path: PathId) {
-		self.core.set_loss_detection_timer(now, &mut self.paths[path]);
-	}
-
-	/// Find `path`'s packets in `pn_space` lost, for a step that does not hold it
 	fn detect_lost_packets(&mut self, now: Instant, path: PathId, pn_space: SpaceId, due_to_ack: bool) {
-		self.core
-			.detect_lost_packets(now, &mut self.paths[path], pn_space, due_to_ack);
+		let mut lost_packets = Vec::<u64>::new();
+		let mut lost_mtu_probes = [None; 2];
+		// InPersistentCongestion: Determine if all packets in the time period before the newest
+		// lost packet, including the edges, are marked lost. PTO computation must always
+		// include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
+		let pto_ack_delay = self.pto_ack_delay(SpaceId::Data);
+		let p = &mut self.paths[path];
+		// The previous 4-tuple's probe too, which stays that tuple's
+		let in_flight_mtu_probes = [
+			p.data.mtud.in_flight_mtu_probe(pn_space),
+			p.prev
+				.as_deref()
+				.and_then(|(_, prev)| prev.mtud.in_flight_mtu_probe(pn_space)),
+		];
+		let rtt = p.data.rtt.conservative();
+		let loss_delay = cmp::max(rtt.mul_f32(self.core.config.time_threshold), TIMER_GRANULARITY);
+
+		let largest_acked_packet = p.spaces[pn_space].largest_acked_packet.unwrap();
+		let packet_threshold = self.core.config.packet_threshold as u64;
+		let mut size_of_lost_packets = 0u64;
+
+		let congestion_period =
+			(p.data.rtt.pto_base() + pto_ack_delay).saturating_mul(self.core.config.persistent_congestion_threshold);
+		let mut persistent_congestion_start: Option<Instant> = None;
+		let mut prev_packet = None;
+		let mut in_persistent_congestion = false;
+
+		let first_packet_after_rtt_sample = p.data.first_packet_after_rtt_sample;
+		let space = &mut p.spaces[pn_space];
+		space.loss_time = None;
+
+		for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+			if prev_packet != Some(packet.wrapping_sub(1)) {
+				// An intervening packet was acknowledged
+				persistent_congestion_start = None;
+			}
+
+			// Packets sent before now - loss_delay are deemed lost.
+			// However, we avoid this subtraction as it can panic and there's no
+			// saturating equivalent of this substraction operation with a Duration.
+			let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
+			if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+				if let Some(i) = in_flight_mtu_probes.iter().position(|&probe| probe == Some(packet)) {
+					// Lost MTU probes are not included in `lost_packets`, because they should not
+					// trigger a congestion control response
+					lost_mtu_probes[i] = Some(packet);
+				} else {
+					lost_packets.push(packet);
+					size_of_lost_packets += info.size as u64;
+					if info.ack_eliciting && due_to_ack {
+						match persistent_congestion_start {
+							// Two ACK-eliciting packets lost more than congestion_period apart, with no
+							// ACKed packets in between
+							Some(start) if info.time_sent.saturating_duration_since(start) > congestion_period => {
+								in_persistent_congestion = true;
+							}
+							// Persistent congestion must start after the first RTT sample
+							None if first_packet_after_rtt_sample.is_some_and(|x| x < (pn_space, packet)) => {
+								persistent_congestion_start = Some(info.time_sent);
+							}
+							_ => {}
+						}
+					}
+				}
+			} else {
+				let next_loss_time = info.time_sent.saturating_add(loss_delay);
+				space.loss_time = Some(space.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
+				persistent_congestion_start = None;
+			}
+
+			prev_packet = Some(packet);
+		}
+
+		p.drain_lost(now, pn_space);
+
+		// OnPacketsLost
+		if !lost_packets.is_empty() {
+			let mut lost = Vec::new();
+			let p = &mut self.paths[path];
+			p.stats.lost_packets += lost_packets.len() as u64;
+			p.stats.lost_bytes += size_of_lost_packets;
+			trace!(%path, "packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
+
+			for &packet in &lost_packets {
+				let p = &mut self.paths[path];
+				let info = p.spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
+				// A packet from another 4-tuple carries another controller's state. While the path
+				// validates, its controller hears no loss, as it hears no ACK (see
+				// `on_packet_acked`): losses alone read as a path that delivers nothing.
+				let generation = p.data.generation();
+				let state = info
+					.congestion
+					.filter(|_| p.data.challenge.is_none() && info.path_generation == generation);
+				if let Some(state) = state {
+					lost.push(congestion::Lost {
+						sent: info.time_sent,
+						bytes: info.size,
+						packet: state,
+					});
+				}
+				self.core
+					.qlog
+					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.core.orig_rem_cid);
+
+				let p = &mut self.paths[path];
+				p.remove_in_flight(&info);
+				// Judged against the ACKs of the 4-tuple that sent it, which `on_ack` feeds the same
+				// way
+				p.sent_data(info.path_generation)
+					.mtud
+					.on_non_probe_lost(pn_space, packet, info.size);
+				// A probe's duplicates leave the loss of their data to the originals
+				if !info.bandwidth_probe {
+					for frame in info.stream_frames {
+						self.core.streams.retransmit(frame);
+					}
+				}
+				if pn_space == SpaceId::Data {
+					self.core.ack_frequency.on_lost(path, packet);
+				}
+				self.core.spaces[pn_space].pending |= info.retransmits;
+
+				self.paths[path].spaces[pn_space].lost_packets.insert(
+					packet,
+					LostPacket {
+						time_sent: info.time_sent,
+						ecn_path: info.ecn.then_some(info.path_generation),
+						congestion_path: state.is_some().then_some(generation),
+					},
+				);
+			}
+
+			let p = &mut self.paths[path];
+			if p.data.mtud.black_hole_detected(now) {
+				p.stats.black_holes_detected += 1;
+				p.data.congestion.on_mtu_update(p.data.mtud.current_mtu());
+				self.datagrams().drop_oversized();
+			}
+			let p = &mut self.paths[path];
+			// The previous 4-tuple's losses close their burst there, and judge only its own MTU
+			if let Some((_, prev)) = p.prev.as_deref_mut()
+				&& prev.mtud.black_hole_detected(now)
+			{
+				p.stats.black_holes_detected += 1;
+				prev.congestion.on_mtu_update(prev.mtud.current_mtu());
+			}
+
+			// Don't apply congestion penalty for lost ack-only packets
+			if !lost.is_empty() {
+				p.stats.congestion_events += 1;
+				p.data.congestion.on_loss(congestion::Loss {
+					now,
+					packets: &lost,
+					in_flight: p.data.in_flight.bytes,
+					persistent: in_persistent_congestion,
+				});
+			}
+		}
+
+		// Handle a lost MTU probe
+		for packet in lost_mtu_probes.into_iter().flatten() {
+			let p = &mut self.paths[path];
+			let info = p.spaces[SpaceId::Data].sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
+			p.remove_in_flight(&info);
+			p.sent_data(info.path_generation).mtud.on_probe_lost();
+			p.stats.lost_plpmtud_probes += 1;
+		}
 	}
 
-	/// Whether the peer validated our address; see [`Core::peer_completed_address_validation`]
+	fn loss_time_and_space(p: &Path) -> Option<(Instant, SpaceId)> {
+		SpaceId::iter()
+			.filter(|&id| p.spaces.has(id))
+			.filter_map(|id| Some((p.spaces[id].loss_time?, id)))
+			.min_by_key(|&(time, _)| time)
+	}
+
+	fn pto_time_and_space(&self, now: Instant, p: &Path) -> Option<(Instant, SpaceId)> {
+		let backoff = 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT));
+		let mut duration = p.data.rtt.pto_base() * backoff;
+
+		if p.data.in_flight.ack_eliciting == 0 {
+			debug_assert!(!self.peer_completed_address_validation());
+			let space = match self.core.highest_space {
+				SpaceId::Handshake => SpaceId::Handshake,
+				_ => SpaceId::Initial,
+			};
+			return Some((now.saturating_add(duration), space));
+		}
+
+		let mut result = None;
+		for space in SpaceId::iter().filter(|&space| p.spaces.has(space)) {
+			if !p.spaces[space].has_in_flight() {
+				continue;
+			}
+			if space == SpaceId::Data {
+				// Skip ApplicationData until the handshake is confirmed (RFC 9002 §6.2.1), which
+				// discards the Handshake keys: a client's 1-RTT probe before then would back off
+				// the PTO that re-sends its Finished.
+				if self.is_handshaking() || self.core.spaces[SpaceId::Handshake].crypto.is_some() {
+					return result;
+				}
+				// Include max_ack_delay and backoff for ApplicationData.
+				duration += self.core.ack_frequency.max_ack_delay_for_pto() * backoff;
+			}
+			let Some(last_ack_eliciting) = p.spaces[space].time_of_last_ack_eliciting_packet else {
+				continue;
+			};
+			let pto = last_ack_eliciting.saturating_add(duration);
+			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
+				result = Some((pto, space));
+			}
+		}
+		result
+	}
+
 	fn peer_completed_address_validation(&self) -> bool {
-		// Path 0 goes only once the handshake is confirmed long before
-		self.paths
-			.get(PathId::ZERO)
-			.is_none_or(|p| self.core.peer_completed_address_validation(p))
+		if self.core.side.is_server() || self.core.state.is_closed() {
+			return true;
+		}
+		// The server is guaranteed to have validated our address if any of our handshake or 1-RTT
+		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
+		// Only path 0 runs while the client cannot tell yet; once it is freed, the handshake was
+		// confirmed long before.
+		let confirmed =
+			self.core.spaces[SpaceId::Data].crypto.is_some() && self.core.spaces[SpaceId::Handshake].crypto.is_none();
+		confirmed
+			|| self.paths.get(PathId::ZERO).is_none_or(|path| {
+				let numbers = &path.spaces;
+				numbers
+					.get(SpaceId::Handshake)
+					.is_some_and(|space| space.largest_acked_packet.is_some())
+					|| numbers[SpaceId::Data].largest_acked_packet.is_some()
+			})
+	}
+
+	fn set_loss_detection_timer(&mut self, now: Instant, path: PathId) {
+		if self.core.state.is_closed() {
+			// No loss detection takes place on closed connections, and `close_common` already
+			// stopped time timer. Ensure we don't restart it inadvertently, e.g. in response to a
+			// reordered packet being handled by state-insensitive code.
+			return;
+		}
+
+		let p = &self.paths[path];
+		let deadline = if !p.is_open() {
+			// An abandoned path recovers nothing more: what it had in flight went to the others
+			None
+		} else if let Some((loss_time, _)) = Self::loss_time_and_space(p) {
+			// Time threshold loss detection.
+			Some(loss_time)
+		} else if p.data.anti_amplification_blocked(1) {
+			// We wouldn't be able to send anything, so don't bother.
+			None
+		} else if p.data.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation() {
+			// There is nothing to detect lost, so no timer is set. However, the client needs to arm
+			// the timer if the server might be blocked by the anti-amplification limit.
+			None
+		} else {
+			// Determine which PN space to arm PTO for.
+			self.pto_time_and_space(now, p).map(|(timeout, _)| timeout)
+		};
+		let timers = &mut self.paths[path].timers;
+		match deadline {
+			Some(at) => timers.set(PathTimer::LossDetection, at),
+			None => timers.stop(PathTimer::LossDetection),
+		}
 	}
 
 	/// Probe Timeout of `path`
 	fn pto(&self, path: PathId, space: SpaceId) -> Duration {
-		self.core.pto(&self.paths[path], space)
-	}
-
-	/// Restart the idle timer, for a step that holds no path
-	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
-		let paths = &self.paths;
-		self.core.reset_idle_timeout(now, |core| core.max_pto_of(paths, space));
-	}
-
-	/// Discard `space_id`'s keys, and what path 0 sent with them
-	fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
-		self.core.discard_space(now, &mut self.paths[PathId::ZERO], space_id);
+		self.paths[path].data.rtt.pto_base() + self.pto_ack_delay(space)
 	}
 
 	/// The longest probe timeout of the connection's paths, which the waits for late packets of
 	/// every path take (RFC 10069 sections 2.5 and 2.6)
 	#[inline]
 	fn max_pto(&self, space: SpaceId) -> Duration {
-		self.core.max_pto_of(&self.paths, space)
+		let base = self.paths.fold(Duration::ZERO, |max, p| max.max(p.data.rtt.pto_base()));
+		base + self.pto_ack_delay(space)
+	}
+
+	/// The peer's ACK delay a probe timeout in `space` allows for
+	#[inline]
+	fn pto_ack_delay(&self, space: SpaceId) -> Duration {
+		match space {
+			SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
+			SpaceId::Data => self.core.ack_frequency.max_ack_delay_for_pto(),
+		}
+	}
+
+	fn on_packet_authenticated(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		space_id: SpaceId,
+		ecn: Option<EcnCodepoint>,
+		packet: Option<u64>,
+		spin: bool,
+	) {
+		let keep_alive = self.keep_alive_at(now);
+		// Update outgoing spin bit, inverting iff we're the client
+		let spin = self.core.side.is_client() ^ spin;
+		// What the packet tells its own path, in one look-up of it
+		let p = &mut self.paths[path];
+		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
+		// Version Negotiation packet.
+		if packet.is_some() {
+			p.heard = p.heard.max(now);
+		}
+		if let Some(at) = keep_alive {
+			p.reset_keep_alive(at);
+		}
+		p.receiving_ecn |= ecn.is_some();
+		// An unprotected packet, such as a late Version Negotiation, may name a handshake space
+		// already discarded
+		if let Some(space) = p.spaces.get_mut(space_id) {
+			if let Some(x) = ecn {
+				space.ecn_counters += x;
+				if x.is_ce() {
+					space.pending_acks.set_immediate_ack_required();
+				}
+			}
+			if let Some(packet) = packet {
+				space.pending_acks.insert_one(packet, now);
+				if packet >= space.rx_packet {
+					space.rx_packet = packet;
+					p.spin = spin;
+				}
+				// Only path 0's ACK frames carry receive timestamps
+				if space_id == SpaceId::Data
+					&& path == PathId::ZERO
+					&& let (Some(log), Some(arrival)) = (&mut self.core.receive_timestamps, self.core.arrival)
+				{
+					log.received(packet, arrival, usize::from(p.data.current_mtu()));
+				}
+			}
+		}
+
+		self.reset_idle_timeout(now, space_id);
+		self.core.permit_idle_reset = true;
+		let Some(packet) = packet else {
+			return;
+		};
+		self.core.heard = self.core.heard.max(now);
+		if let Some(liveness) = &mut self.core.liveness {
+			if liveness.heard(now) {
+				debug!("peer is live again");
+				self.core.streams.waits.wake_stale();
+			}
+			self.arm_liveness(Some(path));
+		}
+		// Without multipath, the connection's idle timer covers its one path
+		if self.core.multipath.is_some() {
+			self.reset_path_idle(now, path);
+		}
+		if self.core.side.is_server()
+			&& self.core.spaces[SpaceId::Initial].crypto.is_some()
+			&& space_id == SpaceId::Handshake
+		{
+			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
+			self.discard_space(now, SpaceId::Initial);
+		}
+
+		self.core
+			.qlog
+			.emit_packet_received(packet, space_id, now, self.core.orig_rem_cid);
+	}
+
+	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
+		let timeout = match &self.core.state {
+			state if state.is_closed() => None,
+			State::Handshake(_) => Some(self.core.config.handshake_timeout),
+			_ => self.core.idle_timeout,
+		};
+		// A deadline too far out to represent never fires.
+		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
+		match deadline {
+			Some(deadline) => self.core.timers.set(Timer::Idle, deadline),
+			None => self.core.timers.stop(Timer::Idle),
+		}
+	}
+
+	/// Restart `path`'s own idle timer, after which a multipath connection abandons it
+	fn reset_path_idle(&mut self, now: Instant, path: PathId) {
+		let Some(timeout) = self.core.idle_timeout else {
+			return;
+		};
+		let pto = self.pto(path, SpaceId::Data);
+		let p = &mut self.paths[path];
+		if !p.is_open() {
+			return;
+		}
+		match now.checked_add(cmp::max(timeout, 3 * pto)) {
+			Some(deadline) => p.timers.set(PathTimer::Idle, deadline),
+			None => p.timers.stop(PathTimer::Idle),
+		}
 	}
 
 	fn reset_keep_alive(&mut self, now: Instant, path: PathId) {
-		if let Some(at) = self.core.keep_alive_at(now) {
+		if let Some(at) = self.keep_alive_at(now) {
 			self.paths[path].reset_keep_alive(at);
+		}
+	}
+
+	/// The keep-alive deadline something sent or heard at `now` sets, if keep-alive PINGs are on
+	///
+	/// A [`KeepAlive`] counts only what the peer sends; see [`Self::arm_liveness`]. A peer may
+	/// advertise an idle timeout whose derived interval is too far out to represent: that
+	/// keep-alive never fires, so its deadline is `Some(None)`.
+	fn keep_alive_at(&self, now: Instant) -> Option<Option<Instant>> {
+		if self.core.liveness.is_some() {
+			return None;
+		}
+		match self.core.ping_interval {
+			Some(interval) if self.core.state.is_established() => Some(now.checked_add(interval)),
+			_ => None,
 		}
 	}
 
@@ -1559,6 +3170,82 @@ impl Connection {
 				p.timers.set(PathTimer::KeepAlive, now.saturating_add(after));
 			}
 		}
+	}
+
+	/// Send the PING-only probe [`Self::probe`] queued on `path`, ahead of anything the
+	/// congestion window or pacer holds back
+	///
+	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
+	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window; the send
+	/// rate cap, a local policy rather than the path's, still holds it. It carries
+	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
+	/// `hard` closes the connection. They stay tracked, so an outage's probes are declared lost
+	/// with the rest and count toward persistent congestion, but only the latest
+	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
+	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
+	fn send_keep_alive_probe(&mut self, now: Instant, path: PathId, buf: &mut Vec<u8>) -> Option<Transmit> {
+		if !self.paths[path].keep_alive_probe || self.core.spaces[SpaceId::Data].crypto.is_none() {
+			return None;
+		}
+		// A path not yet validated gets its probe once it can afford one.
+		if self.paths[path]
+			.data
+			.anti_amplification_blocked(u64::from(self.core.config.min_mtu))
+		{
+			return None;
+		}
+		let dst_cid = self.core.cids.get(path)?.remote.as_ref()?.active();
+		// The send rate cap holds it as it holds a PTO's probe: the cap refills with time, so the
+		// probe only waits.
+		if let Some(at) = self
+			.core
+			.send_rate
+			.as_mut()
+			.and_then(|cap| cap.delay(now, KEEP_ALIVE_PROBE_SIZE))
+		{
+			self.core.timers.set(Timer::KeepAliveProbe, at);
+			return None;
+		}
+		// Another path's probe the cap held back still needs its wake
+		if !self.paths.values().any(|p| p.id != path && p.keep_alive_probe) {
+			self.core.timers.stop(Timer::KeepAliveProbe);
+		}
+		let p = &mut self.paths[path];
+		p.keep_alive_probe = false;
+		if p.keep_alive_probes_sent.len() >= MAX_TRACKED_PROBES
+			&& let Some(old) = p.keep_alive_probes_sent.pop_front()
+			&& let Some(packet) = p.spaces[SpaceId::Data].sent_packets.remove(old)
+		{
+			p.remove_in_flight(&packet);
+		}
+
+		let buf_capacity = usize::from(p.data.current_mtu());
+		buf.reserve(buf_capacity);
+		let builder = PacketBuilder::new(now, path, SpaceId::Data, dst_cid, buf, buf_capacity, 0, true, self)?;
+		trace!(%path, "sending keep-alive probe");
+		buf.write(frame::FrameType::PING);
+		self.core.stats.frame_tx.ping += 1;
+		self.paths[path].keep_alive_probes_sent.push_back(builder.exact_number);
+		builder.finish_and_track(
+			now,
+			self,
+			Some(SentFrames {
+				non_retransmits: true,
+				..SentFrames::default()
+			}),
+			buf,
+		);
+		let p = &mut self.paths[path];
+		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
+		self.core.stats.udp_tx.on_sent(1, buf.len());
+		Some(Transmit {
+			remote: p.data.remote,
+			size: buf.len(),
+			ecn: p.data.sending_ecn.then_some(EcnCodepoint::Ect0),
+			segment_size: None,
+			local_ip: p.local_ip,
+			local: p.local,
+		})
 	}
 
 	/// Arm the keep-alive's stale and silent timers from when the peer was last heard on any path,
@@ -1622,9 +3309,7 @@ impl Connection {
 			_ => unreachable!("first packet must be delivered in Handshake state"),
 		}
 
-		let (p, others) = self.paths.split(PathId::ZERO);
-		self.core
-			.on_packet_authenticated(now, p, &others, SpaceId::Initial, ecn, Some(packet_number), false);
+		self.on_packet_authenticated(now, PathId::ZERO, SpaceId::Initial, ecn, Some(packet_number), false);
 
 		self.process_decrypted_packet(now, PathId::ZERO, remote, Some(packet_number), packet.into())?;
 		if let Some(data) = remaining {
@@ -1743,6 +3428,34 @@ impl Connection {
 		self.core.spaces[space].crypto = Some(crypto);
 		debug_assert!(space as usize > self.core.highest_space as usize);
 		self.core.highest_space = space;
+	}
+
+	fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
+		debug_assert!(space_id != SpaceId::Data);
+		trace!("discarding {:?} keys", space_id);
+		if space_id == SpaceId::Initial {
+			// No longer needed
+			if let ConnectionSide::Client { token, .. } = &mut self.core.side {
+				*token = Bytes::new();
+			}
+		}
+		self.core.spaces[space_id].discard();
+		// Only path 0 ran the handshake, and the handshake is discarded before path 0 can be freed
+		let path = &mut self.paths[PathId::ZERO];
+		let sent_packets = path.spaces[space_id].discard();
+		for packet in sent_packets.into_values() {
+			path.remove_in_flight(&packet);
+		}
+		// Once the handshake is confirmed, which discards its keys after the Initial ones, the path
+		// keeps only its 1-RTT space. A Retry discards the Initial keys alone, and starts again.
+		if space_id == SpaceId::Handshake && self.core.spaces[SpaceId::Initial].crypto.is_none() {
+			path.spaces.end_handshake();
+		}
+		// Discarding keys is progress, so the backoff from probing the old space
+		// must not delay the next one (RFC 9002 A.11). A client never resets it on
+		// an Initial ACK, so this is where its handshake backoff ends.
+		path.pto_count = 0;
+		self.set_loss_detection_timer(now, PathId::ZERO)
 	}
 
 	fn handle_coalesced(
@@ -1959,9 +3672,7 @@ impl Connection {
 				Header::Short { spin, .. } => spin,
 				_ => false,
 			};
-			let (p, others) = self.paths.split(path);
-			self.core
-				.on_packet_authenticated(now, p, &others, packet.header.space(), ecn, number, spin);
+			self.on_packet_authenticated(now, path, packet.header.space(), ecn, number, spin);
 		}
 		let result = self.process_decrypted_packet(now, path, remote, number, packet);
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
@@ -1997,7 +3708,7 @@ impl Connection {
 			// Preserve the original close reason once the connection has closed.
 			self.core.state = State::Drained;
 		} else if let Err(conn_err) = result {
-			self.core.lose(conn_err.clone());
+			self.lose(conn_err.clone());
 			self.core.state = match conn_err {
 				Error::ApplicationClosed(reason) => State::closed(reason),
 				Error::ConnectionClosed(reason) => State::closed(reason),
@@ -2030,7 +3741,7 @@ impl Connection {
 			}
 		}
 		if matches!(self.core.state, State::Draining { .. } | State::Drained) {
-			self.core.report_draining();
+			self.report_draining();
 		}
 		if !was_drained && self.core.state.is_drained() {
 			self.core.endpoint_events.push_back(EndpointEventInner::Drained);
@@ -2140,7 +3851,7 @@ impl Connection {
 							rtt: p.data.rtt.get(),
 						});
 					}
-					Core::on_frames_acked(
+					Self::on_frames_acked(
 						&mut self.core.streams,
 						&mut self.core.spaces[SpaceId::Data].pending,
 						info,
@@ -2316,14 +4027,13 @@ impl Connection {
 					self.read_crypto(packet.header.space(), &frame, payload_len)?;
 				}
 				Frame::Ack(ack) if ack.timestamps.is_none() && ack.path.is_none() => {
-					let p = &mut self.paths[PathId::ZERO];
-					self.core.on_ack_received(now, p, packet.header.space(), ack)?;
+					self.on_ack_received(now, PathId::ZERO, packet.header.space(), ack)?;
 				}
 				// Per RFC 9000 §12.4 Table 3, only a CONNECTION_CLOSE frame of type 0x1c may
 				// appear in Initial or Handshake packets. An application close (0x1d) falls
 				// through to the catch-all arm below.
 				Frame::Close(reason @ Close::Connection(_)) => {
-					self.core.lose(reason.into());
+					self.lose(reason.into());
 					self.core.state = State::Draining { send_close: false };
 					return Ok(());
 				}
@@ -2441,11 +4151,7 @@ impl Connection {
 						None => PathId::ZERO,
 						Some(id) => self.frame_path(id)?,
 					};
-					// A PATH_ACK of a path this end already freed is late, and ignored (RFC 10069
-					// section 4)
-					if let Some(p) = self.paths.get_mut(acked) {
-						self.core.on_ack_received(now, p, SpaceId::Data, ack)?;
-					}
+					self.on_ack_received(now, acked, SpaceId::Data, ack)?;
 				}
 				Frame::Padding | Frame::Ping => {}
 				Frame::Close(reason) => {
@@ -2459,7 +4165,7 @@ impl Connection {
 					if remote == current {
 						// PATH_CHALLENGE on active path, possible off-path packet forwarding
 						// attack. Send a non-probing packet to recover the active path.
-						match self.core.peer_supports_ack_frequency() {
+						match self.peer_supports_ack_frequency() {
 							true => self.immediate_ack(path),
 							false => self.ping_path(path),
 						}
@@ -2657,7 +4363,7 @@ impl Connection {
 		self.core.streams.queue_max_stream_id(pending);
 
 		if let Some(reason) = close {
-			self.core.lose(reason.into());
+			self.lose(reason.into());
 			// Reply with a close of our own, the one packet draining allows (RFC 9000 §10.2.2)
 			self.core.state = State::Draining { send_close: true };
 		}
@@ -2717,7 +4423,7 @@ impl Connection {
 		let prev_pto = self.pto(path, SpaceId::Data);
 
 		let mut prev = self.replace_path(now, path, new_path);
-		self.core.drop_oversized_datagrams(&self.paths[self.core.data_path]);
+		self.datagrams().drop_oversized();
 
 		// Don't clobber the original path if the previous one hasn't been validated yet
 		if prev.challenge.is_none() {
@@ -2768,7 +4474,7 @@ impl Connection {
 			self.core.spaces[SpaceId::Data].pending |= info.retransmits;
 		}
 
-		self.core.drop_oversized_datagrams(&self.paths[self.core.data_path]);
+		self.datagrams().drop_oversized();
 		self.set_loss_detection_timer(now, path);
 		self.report(path);
 	}
@@ -2859,14 +4565,485 @@ impl Connection {
 		self.issue_path_cids(now);
 	}
 
-	/// Stop every timer, as the connection closes
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "private plumbing; a single-use argument struct would only rename the parameters"
+	)]
+	fn populate_packet(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		data: bool,
+		space_id: SpaceId,
+		buf: &mut Vec<u8>,
+		builder: &PacketBuilder,
+		bandwidth_probe: bool,
+	) -> SentFrames {
+		let (max_size, pn) = (builder.max_size, builder.exact_number);
+		let mut sent = SentFrames::default();
+		// The data path acknowledges for the abandoned paths, which send nothing more
+		let abandoned_acks = data && space_id == SpaceId::Data && self.paths.len() > 1;
+		// The ACK_FREQUENCY this packet carries, which every path's controller hears once the
+		// path is no longer borrowed
+		let mut ack_frequency_update = None;
+		let space = &mut self.core.spaces[space_id];
+		let p = &mut self.paths[path];
+		let numbers = &mut p.spaces[space_id];
+		numbers.pending_acks.maybe_ack_non_eliciting();
+
+		let pre_payload_len = buf.len();
+		// A packet planned as ACK-only skipped the limits on ack-eliciting packets, so it must
+		// stay that way (RFC 9002 §7): every other frame waits for a packet the limits let through.
+		let ack_eliciting = builder.ack_eliciting;
+
+		// HANDSHAKE_DONE
+		if data && ack_eliciting && mem::replace(&mut space.pending.handshake_done, false) {
+			buf.write(frame::FrameType::HANDSHAKE_DONE);
+			sent.retransmits.get_or_create().handshake_done = true;
+			// This is just a u8 counter and the frame is typically just sent once
+			self.core.stats.frame_tx.handshake_done = self.core.stats.frame_tx.handshake_done.saturating_add(1);
+		}
+
+		// PING
+		if ack_eliciting && mem::replace(&mut numbers.ping_pending, false) {
+			trace!("PING");
+			buf.write(frame::FrameType::PING);
+			sent.non_retransmits = true;
+			self.core.stats.frame_tx.ping += 1;
+		}
+
+		// IMMEDIATE_ACK
+		if ack_eliciting && mem::replace(&mut numbers.immediate_ack_pending, false) {
+			trace!("IMMEDIATE_ACK");
+			buf.write(frame::FrameType::IMMEDIATE_ACK);
+			sent.non_retransmits = true;
+			self.core.stats.frame_tx.immediate_ack += 1;
+		}
+
+		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
+		if data && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
+			let sequence_number = self.core.ack_frequency.next_sequence_number();
+
+			// Safe to unwrap because this is always provided when ACK frequency is enabled
+			let config = self.core.config.ack_frequency.as_ref().unwrap();
+
+			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
+			let max_ack_delay =
+				self.core
+					.ack_frequency
+					.candidate_max_ack_delay(p.data.rtt.get(), config, &self.core.peer_params);
+
+			trace!(?max_ack_delay, "ACK_FREQUENCY");
+
+			frame::AckFrequency {
+				sequence: sequence_number,
+				ack_eliciting_threshold: config.ack_eliciting_threshold,
+				request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
+				reordering_threshold: config.reordering_threshold,
+			}
+			.encode(buf);
+
+			sent.retransmits.get_or_create().ack_frequency = true;
+
+			self.core
+				.ack_frequency
+				.ack_frequency_sent(path, pn, sequence_number, max_ack_delay);
+			ack_frequency_update = Some((config.ack_eliciting_threshold.into_inner(), max_ack_delay));
+			self.core.stats.frame_tx.ack_frequency += 1;
+		}
+		let numbers = &mut p.spaces[space_id];
+
+		// Only path 0's 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
+		let mut timestamps = self
+			.core
+			.receive_timestamps
+			.as_mut()
+			.filter(|_| space_id == SpaceId::Data && path == PathId::ZERO);
+		// Path 0 keeps acknowledging with ACK, which RFC 10069 section 2.3 still lets it, so a
+		// connection that negotiated multipath sends what it would without until it opens a path
+		let ack_path = (space_id == SpaceId::Data && path != PathId::ZERO).then_some(path);
+
+		// ACK, its receive timestamps leaving half the room to the frames that follow
+		if numbers.pending_acks.can_send() {
+			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
+			Self::try_populate_acks(
+				now,
+				ack_path,
+				p.receiving_ecn,
+				timestamps.as_deref_mut(),
+				&mut sent,
+				numbers,
+				buf,
+				&mut self.core.stats,
+				max_size,
+				reserve,
+			);
+		}
+
+		// The abandoned paths send nothing more, so the data path acknowledges for them
+		// (RFC 10069 section 3.4.3)
+		let p = if abandoned_acks {
+			for abandoned in self.paths.values_mut() {
+				if abandoned.is_open() {
+					continue;
+				}
+				let numbers = &mut abandoned.spaces[SpaceId::Data];
+				if !numbers.pending_acks.can_send_with_other_frames() {
+					continue;
+				}
+				let mut ack = SentFrames::default();
+				Self::try_populate_acks(
+					now,
+					Some(abandoned.id),
+					abandoned.receiving_ecn,
+					None,
+					&mut ack,
+					numbers,
+					buf,
+					&mut self.core.stats,
+					max_size,
+					0,
+				);
+				if ack.largest_acked.is_some() {
+					numbers.pending_acks.acks_sent();
+				}
+			}
+			&mut self.paths[path]
+		} else {
+			p
+		};
+
+		// A frame that rides along, such as the challenge an unvalidated path repeats, waits too
+		if !ack_eliciting {
+			self.ack_frequency_heard(ack_frequency_update);
+			return sent;
+		}
+
+		// PATH_CHALLENGE
+		if buf.len() + 9 < max_size && space_id == SpaceId::Data {
+			// Transmit challenges with every outgoing frame on an unvalidated path
+			if let Some(challenge) = &mut p.data.challenge {
+				// But only send a packet solely for that purpose at most once
+				challenge.pending = false;
+				let token = challenge.token;
+				sent.non_retransmits = true;
+				sent.requires_padding = true;
+				sent.path_challenge = true;
+				trace!("PATH_CHALLENGE {:08x}", token);
+				buf.write(frame::FrameType::PATH_CHALLENGE);
+				buf.write(token);
+				self.core.stats.frame_tx.path_challenge += 1;
+			}
+		}
+
+		// PATH_RESPONSE, one for each challenge received on this path
+		let remote = p.data.remote;
+		while buf.len() + 9 < max_size
+			&& space_id == SpaceId::Data
+			&& let Some(token) = p.responses.pop_on_path(remote)
+		{
+			sent.non_retransmits = true;
+			sent.requires_padding = true;
+			trace!("PATH_RESPONSE {:08x}", token);
+			buf.write(frame::FrameType::PATH_RESPONSE);
+			buf.write(token);
+			self.core.stats.frame_tx.path_response += 1;
+		}
+
+		// Everything that follows belongs to the connection, and goes on the data path alone
+		if !data {
+			return sent;
+		}
+
+		// CRYPTO
+		while buf.len() + frame::Crypto::SIZE_BOUND < max_size {
+			let Some(mut frame) = space.pending.crypto.pop_front() else {
+				break;
+			};
+
+			// Calculate the maximum amount of crypto data we can store in the buffer.
+			// Since the offset is known, we can reserve the exact size required to encode it.
+			// For length we reserve 2bytes which allows to encode up to 2^14,
+			// which is more than what fits into normally sized QUIC frames.
+			let max_crypto_data_size = max_size
+                - buf.len()
+                - 1 // Frame Type
+                - VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
+                - 2; // Maximum encoded length for frame size, given we send less than 2^14 bytes
+
+			let len = frame.data.len().min(2usize.pow(14) - 1).min(max_crypto_data_size);
+
+			let data = frame.data.split_to(len);
+			let truncated = frame::Crypto {
+				offset: frame.offset,
+				data,
+			};
+			trace!("CRYPTO: off {} len {}", truncated.offset, truncated.data.len());
+			truncated.encode(buf);
+			self.core.stats.frame_tx.crypto += 1;
+			sent.retransmits.get_or_create().crypto.push_back(truncated);
+			if !frame.data.is_empty() {
+				frame.offset += len as u64;
+				space.pending.crypto.push_front(frame);
+			}
+		}
+
+		if space_id == SpaceId::Data {
+			self.core.streams.write_control_frames(
+				buf,
+				&mut space.pending,
+				&mut sent.retransmits,
+				&mut self.core.stats.frame_tx,
+				max_size,
+			);
+		}
+
+		// NEW_CONNECTION_ID, and PATH_NEW_CONNECTION_ID for the other paths
+		while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
+			let Some(issued) = space.pending.new_cids.pop() else {
+				break;
+			};
+			// A path freed since needs none
+			let Some(cids) = self.core.cids.get(issued.path) else {
+				continue;
+			};
+			trace!(
+				path = %issued.path,
+				sequence = issued.sequence,
+				id = %issued.id,
+				"NEW_CONNECTION_ID"
+			);
+			NewConnectionId {
+				path: (issued.path != PathId::ZERO).then(|| issued.path.into()),
+				sequence: issued.sequence,
+				retire_prior_to: cids.local.retire_prior_to(),
+				id: issued.id,
+				reset_token: issued.reset_token,
+			}
+			.encode(buf);
+			sent.retransmits.get_or_create().new_cids.push(issued);
+			self.core.stats.frame_tx.new_connection_id += 1;
+		}
+
+		// RETIRE_CONNECTION_ID, and PATH_RETIRE_CONNECTION_ID for the other paths
+		while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
+			let Some((retired, seq)) = space.pending.retire_cids.pop() else {
+				break;
+			};
+			trace!(path = %retired, sequence = seq, "RETIRE_CONNECTION_ID");
+			frame::encode_retire_connection_id((retired != PathId::ZERO).then(|| retired.into()), seq, buf);
+			sent.retransmits.get_or_create().retire_cids.push((retired, seq));
+			self.core.stats.frame_tx.retire_connection_id += 1;
+		}
+
+		// NEW_TOKEN
+		while let Some(remote_addr) = space.pending.new_tokens.pop() {
+			debug_assert_eq!(space_id, SpaceId::Data);
+			let ConnectionSide::Server { server_config } = &self.core.side else {
+				panic!("NEW_TOKEN frames should not be enqueued by clients");
+			};
+
+			if !self.paths.values().any(|p| p.is_open() && p.data.remote == remote_addr) {
+				// NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
+				// useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
+				// frames upon an path change. Instead, when the new path becomes validated,
+				// NEW_TOKEN frames may be enqueued for the new path instead.
+				continue;
+			}
+
+			let token = Token::new(
+				TokenPayload::Validation {
+					ip: remote_addr.ip(),
+					issued: kio::clock::wall(),
+				},
+				&mut self.core.rng,
+			);
+			let new_token = NewToken {
+				token: token.encode(&*server_config.token_key).into(),
+			};
+
+			if buf.len() + new_token.size() >= max_size {
+				space.pending.new_tokens.push(remote_addr);
+				break;
+			}
+
+			new_token.encode(buf);
+			sent.retransmits.get_or_create().new_tokens.push(remote_addr);
+			self.core.stats.frame_tx.new_token += 1;
+		}
+
+		// The multipath frames (RFC 10069 section 4)
+		if space_id == SpaceId::Data && self.core.multipath.is_some() {
+			Self::populate_multipath(
+				multipath::Frames {
+					pending: &mut self.core.spaces[SpaceId::Data].pending,
+					multipath: self.core.multipath.as_deref(),
+					paths: &self.paths,
+					cids: &self.core.cids,
+					stats: &mut self.core.stats.frame_tx,
+				},
+				&mut sent,
+				buf,
+				max_size,
+			);
+		}
+
+		// STREAM and DATAGRAM, interleaved in schedule order
+		if space_id == SpaceId::Data {
+			let written =
+				self.core
+					.streams
+					.write_frames(buf, pre_payload_len..max_size, self.core.config.send_fairness);
+			sent.stream_frames = written.streams;
+			sent.non_retransmits |= written.datagrams > 0;
+			// Only a packet with nothing new to send probes, so its STREAM frames are all
+			// duplicates
+			if bandwidth_probe {
+				debug_assert!(sent.stream_frames.is_empty());
+				sent.stream_frames = self.core.bandwidth_probe.write(
+					&self.paths[path].spaces[SpaceId::Data].sent_packets,
+					&self.core.streams,
+					buf,
+					max_size,
+				);
+				debug_assert!(
+					!sent.stream_frames.is_empty(),
+					"a probe found no in-flight data to resend"
+				);
+				sent.bandwidth_probe = true;
+			}
+			self.core.stats.frame_tx.stream += sent.stream_frames.len() as u64;
+			self.core.stats.frame_tx.datagram += written.datagrams;
+		}
+
+		// Bundle ACK with other frames when there is room for them.
+		// We want to reuse encryption and underlying protocol overhead,
+		// but sending multiple ACKs for a single incoming packet is a waste of peer's resources,
+		// so we have next_bundled_ack_time to control when to send ACKs. It spaces out 1-RTT ACKs
+		// alone: the handshake spaces acknowledge every packet at once anyway.
+		let any_frames_sent = buf.len() > pre_payload_len;
+		let p = &mut self.paths[path];
+		let numbers = &mut p.spaces[space_id];
+		if any_frames_sent
+			&& sent.largest_acked.is_none()
+			&& (space_id != SpaceId::Data || p.next_bundled_ack_time.is_some_and(|time| time <= now))
+			&& numbers.pending_acks.can_send_with_other_frames()
+		{
+			Self::try_populate_acks(
+				now,
+				ack_path,
+				p.receiving_ecn,
+				timestamps,
+				&mut sent,
+				numbers,
+				buf,
+				&mut self.core.stats,
+				max_size,
+				0,
+			);
+		}
+
+		self.ack_frequency_heard(ack_frequency_update);
+		sent
+	}
+
+	/// The peer's acknowledgements of every path follow an ACK_FREQUENCY, so every path's
+	/// controller hears the one a packet carried, as `(threshold, max_ack_delay)`
+	fn ack_frequency_heard(&mut self, update: Option<(u64, Duration)>) {
+		if let Some((threshold, max_ack_delay)) = update {
+			self.paths
+				.values_mut()
+				.for_each(|p| p.data.congestion.on_ack_frequency_update(threshold, max_ack_delay));
+		}
+	}
+
+	/// Tries to write pending ACKs into a buffer if there is enough space: a PATH_ACK when it
+	/// names a `path`
+	///
+	/// If the ACK frame does not fit into the buffer, the ACK frame will not
+	/// be sent at all.
+	///
+	/// This method assumes ACKs are pending, and should only be called if
+	/// `!PendingAcks::ranges().is_empty()` returns `true`.
+	///
+	/// Receive timestamps leave `reserve` bytes free for the frames that follow.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "an associated function, so a caller can lend it disjoint fields of the connection"
+	)]
+	fn try_populate_acks(
+		now: Instant,
+		path: Option<PathId>,
+		receiving_ecn: bool,
+		timestamps: Option<&mut receive_timestamps::Log>,
+		sent: &mut SentFrames,
+		space: &mut NumberSpace,
+		buf: &mut Vec<u8>,
+		stats: &mut Counters,
+		max_size: usize,
+		reserve: usize,
+	) {
+		debug_assert!(!space.pending_acks.ranges().is_empty());
+
+		let ecn = if receiving_ecn { Some(&space.ecn_counters) } else { None };
+
+		let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
+
+		// TODO: This should come from `transport::Config` if that gets configurable.
+		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
+		let delay = delay_micros >> ack_delay_exp.into_inner();
+
+		trace!(
+			?path,
+			"ACK {:?}, Delay = {}us",
+			space.pending_acks.ranges(),
+			delay_micros
+		);
+
+		let no_acks_len = buf.len();
+		let ranges = space.pending_acks.ranges();
+		// Timestamps fill the space left after the ranges, rather than a packet of their own
+		let mut report = timestamps.as_deref().is_some_and(|log| log.any(ranges));
+		frame::Ack::encode(path, delay as _, ranges, ecn, report, buf);
+		// The Receive Timestamps field takes a byte for its count at least; with no room for it,
+		// the ACK goes without the field
+		let room = max_size.saturating_sub(reserve).saturating_sub(buf.len());
+		if report && room == 0 {
+			report = false;
+			buf.truncate(no_acks_len);
+			frame::Ack::encode(path, delay as _, ranges, ecn, false, buf);
+		}
+		if buf.len() > max_size {
+			// The ACK frame is too large. Remove it.
+			buf.truncate(no_acks_len);
+			return;
+		}
+		if let Some(log) = timestamps {
+			if report {
+				log.encode(ranges, room, buf);
+			}
+			log.clear();
+		}
+		sent.largest_acked = space.pending_acks.ranges().max();
+		stats.frame_tx.acks += 1;
+	}
+
 	fn close_common(&mut self) {
-		let (p, mut others) = self.paths.split(self.paths.lowest());
-		self.core.close_common(p, &mut others);
+		trace!("connection closed");
+		for &timer in &Timer::VALUES {
+			self.core.timers.stop(timer);
+		}
+		for path in self.paths.values_mut() {
+			path.stop_timers();
+		}
 	}
 
 	fn set_close_timer(&mut self, now: Instant) {
-		self.core.set_close_timer(now, self.max_pto(self.core.highest_space));
+		// The closing period outlasts the slowest path's late packets (RFC 10069 section 2.6)
+		self.core.timers.set(
+			Timer::Close,
+			now.saturating_add(3 * self.max_pto(self.core.highest_space)),
+		);
 	}
 
 	/// Handle transport parameters received from the peer
@@ -2978,11 +5155,43 @@ impl Connection {
 
 		if result.incoming_key_update {
 			trace!("key update authenticated");
-			self.core.update_keys(Some((path, result.number, now)), true);
+			self.update_keys(Some((path, result.number, now)), true);
 			self.set_key_discard_timer(packet.header.space());
 		}
 
 		Ok(Some(result.number))
+	}
+
+	fn update_keys(&mut self, end_packet: Option<(PathId, u64, Instant)>, remote: bool) {
+		trace!("executing key update");
+		// Generate keys for the key phase after the one we're switching to, store them in
+		// `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
+		// `prev_crypto`.
+		let new = self
+			.core
+			.crypto
+			.next_1rtt_keys()
+			.expect("only called for `Data` packets");
+		self.core.key_phase_size = new.local.confidentiality_limit().saturating_sub(KEY_UPDATE_MARGIN);
+		let old = mem::replace(
+			&mut self.core.spaces[SpaceId::Data]
+				.crypto
+				.as_mut()
+				.unwrap() // safe because update_keys() can only be triggered by short packets
+				.packet,
+			mem::replace(self.core.next_crypto.as_mut().unwrap(), new),
+		);
+		self.core.spaces[SpaceId::Data].sent_with_keys = 0;
+		self.core.prev_crypto = Some(PrevCrypto {
+			crypto: old,
+			end_packet,
+			update_unacked: remote,
+		});
+		self.core.key_phase = !self.core.key_phase;
+	}
+
+	fn peer_supports_ack_frequency(&self) -> bool {
+		self.core.peer_params.min_ack_delay.is_some()
 	}
 
 	#[cfg(test)]
@@ -3055,22 +5264,10 @@ impl Connection {
 	pub(crate) fn forge_packet(&mut self, now: Instant, space: SpaceId, payload: &[u8]) -> Vec<u8> {
 		let mut buf = Vec::new();
 		let dst_cid = self.core.cids[PathId::ZERO].remote().active();
-		let (p, mut others) = self.paths.split(PathId::ZERO);
-		let builder = PacketBuilder::new(
-			now,
-			space,
-			dst_cid,
-			&mut buf,
-			usize::MAX,
-			0,
-			true,
-			&mut self.core,
-			p,
-			&mut others,
-		)
-		.expect("connection can still send");
+		let builder = PacketBuilder::new(now, PathId::ZERO, space, dst_cid, &mut buf, usize::MAX, 0, true, self)
+			.expect("connection can still send");
 		buf.extend_from_slice(payload);
-		builder.finish(&mut self.core, now, &mut buf);
+		builder.finish(self, now, &mut buf);
 		buf
 	}
 
@@ -3216,10 +5413,41 @@ impl Connection {
 		self.paths[PathId::ZERO].data.current_mtu()
 	}
 
+	/// Whether `path` has 1-RTT frames to send: the connection's data when it carries `data`, and
+	/// its own challenges and responses
+	///
+	/// See also `self.space(SpaceId::Data).can_send()`
+	#[inline]
+	fn can_send_1rtt(&self, p: &Path, data: bool, max_size: usize) -> bool {
+		(data && (self.core.streams.can_send_frames(max_size) || self.core.streams.owes_streams_blocked()))
+			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
+			|| p.prev
+				.as_deref()
+				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
+			|| !p.responses.is_empty()
+	}
+
+	/// Record why the connection was lost, failing every wait once it drains what it can
+	///
+	/// The first reason sticks, as [`Self::error`] and [`Self::poll_closed`] report it.
+	fn lose(&mut self, reason: Error) {
+		self.core.streams.waits.lose(reason);
+	}
+
 	/// Terminate the connection instantly, without sending a close packet
 	fn kill(&mut self, reason: Error) {
-		let (p, mut others) = self.paths.split(self.paths.lowest());
-		self.core.kill(p, &mut others, reason);
+		self.close_common();
+		self.lose(reason);
+		self.core.state = State::Drained;
+		self.report_draining();
+		self.core.endpoint_events.push_back(EndpointEventInner::Drained);
+	}
+
+	/// Tell the endpoint the connection is no longer active, the first time it stops being so
+	fn report_draining(&mut self) {
+		if !mem::replace(&mut self.core.draining_reported, true) {
+			self.core.endpoint_events.push_back(EndpointEventInner::Draining);
+		}
 	}
 
 	/// Storage size required for the largest packet known to be supported by the path carrying
@@ -3228,6 +5456,42 @@ impl Connection {
 	/// Buffers passed to [`Connection::poll_transmit`] should be at least this large.
 	pub fn current_mtu(&self) -> u16 {
 		self.paths[self.core.data_path].data.current_mtu()
+	}
+
+	/// Size of non-frame data for a 1-RTT packet on `path`
+	///
+	/// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
+	/// frames. Changes if the length of the remote connection ID changes, which is expected to be
+	/// rare. If `pn` is specified, may additionally change unpredictably due to variations in
+	/// latency and packet loss.
+	fn predict_1rtt_overhead(&self, path: PathId, pn: Option<u64>) -> usize {
+		let cid_len = self
+			.core
+			.cids
+			.get(path)
+			.and_then(|cids| cids.remote.as_ref())
+			.map_or(MAX_CID_SIZE, |cids| cids.active().len());
+		self.overhead_1rtt(&self.paths[path], cid_len, pn)
+	}
+
+	/// [`Self::predict_1rtt_overhead`] on a path at hand, whose packets name a `cid_len`-byte
+	/// connection ID
+	fn overhead_1rtt(&self, p: &Path, cid_len: usize, pn: Option<u64>) -> usize {
+		let pn_len = match pn {
+			Some(pn) => PacketNumber::new(pn, p.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0)).len(),
+			// Upper bound
+			None => 4,
+		};
+		// 1 byte for flags
+		1 + cid_len + pn_len + self.tag_len_1rtt()
+	}
+
+	fn tag_len_1rtt(&self) -> usize {
+		// All supported cipher suites use 16-byte tags before negotiation chooses one.
+		self.core.spaces[SpaceId::Data]
+			.crypto
+			.as_ref()
+			.map_or(16, |keys| keys.packet.local.tag_len())
 	}
 
 	/// Mark `path`'s address as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
@@ -3243,2381 +5507,6 @@ impl Connection {
 		for _ in 0..server_config.validation_token.sent {
 			new_tokens.push(remote);
 		}
-	}
-}
-
-/// The steps of one path's packets, which hold that path borrowed apart from the connection's
-/// other state, so none looks it up again
-impl Core {
-	/// Handle an ACK, or a PATH_ACK, of `p`'s packets in `space`
-	fn on_ack_received(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		space: SpaceId,
-		ack: frame::Ack,
-	) -> Result<(), TransportError> {
-		if ack.largest >= p.spaces[space].next_packet_number {
-			return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
-		}
-		// Receive times by packet number, in microseconds since the peer's basis, as we advertise
-		// no exponent
-		let mut received = Vec::new();
-		if let Some(timestamps) = ack.receive_timestamps() {
-			let max = self.config.receive_timestamps.map_or(0, |max| max.get() as usize);
-			received.extend(timestamps.take(max + 1));
-			if received.len() > max {
-				return Err(TransportError::PROTOCOL_VIOLATION("too many receive timestamps"));
-			}
-			received.sort_unstable_by_key(|&(packet, _)| packet);
-		}
-
-		// Whether the largest acknowledged packet is new, and whether we still know when it was
-		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
-		// no RTT sample.
-		let numbers = &mut p.spaces[space];
-		let (new_largest, largest_tracked) = if numbers.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
-			numbers.largest_acked_packet = Some(ack.largest);
-			let info = numbers.sent_packets.get(ack.largest);
-			if let Some(info) = info {
-				numbers.largest_acked_packet_sent = info.time_sent;
-			}
-			(true, info.is_some())
-		} else {
-			(false, false)
-		};
-
-		if p.spurious_loss(&ack, space) {
-			p.stats.spurious_congestion_events += 1;
-			p.data.congestion.on_spurious_loss();
-		}
-
-		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-		let mut newly_acked = ArrayRangeSet::new();
-		for range in ack.iter() {
-			p.packet_number_filter.check_ack(space, range.clone())?;
-			for (pn, _) in p.spaces[space].sent_packets.range(range) {
-				newly_acked.insert_one(pn);
-			}
-		}
-
-		if newly_acked.is_empty() {
-			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
-			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
-			// sent history before their ACKs return, while each new one pushes the PTO back.
-			if new_largest {
-				self.detect_lost_packets(now, p, space, true);
-				self.set_loss_detection_timer(now, p);
-			}
-			return Ok(());
-		}
-
-		let mut ack_eliciting_acked = false;
-		// Newly acknowledged packets sent marked on this path, which the peer's ECN counts cover
-		let mut ecn_acked = 0;
-		let mut acked = mem::take(&mut self.acked);
-		acked.clear();
-		for packet in newly_acked.elts() {
-			let numbers = &mut p.spaces[space];
-			let Some(info) = numbers.sent_packets.remove(packet) else {
-				continue;
-			};
-			if let Some(largest) = info.largest_acked {
-				if let State::Handshake(state) = &mut self.state {
-					state.ack_heard |= space == SpaceId::Handshake;
-				}
-				// Assume ACKs for all packets below the largest acknowledged in `packet` have
-				// been received. This can cause the peer to spuriously retransmit if some of
-				// our earlier ACKs were lost, but allows for simpler state tracking. See
-				// discussion at
-				// https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-				numbers.pending_acks.subtract_below(largest);
-			}
-			ack_eliciting_acked |= info.ack_eliciting;
-			let this_path = info.path_generation == p.data.generation();
-			ecn_acked += u64::from(info.ecn && this_path);
-			if info.ecn && !this_path {
-				numbers.on_prior_path_acked(ack.ecn);
-			}
-
-			// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
-			// the peer's previous 4-tuple sent stays that tuple's, which it may return to.
-			let data = p.sent_data(info.path_generation);
-			if data.mtud.on_acked(space, packet, info.size) {
-				data.congestion.on_mtu_update(data.mtud.current_mtu());
-			}
-
-			// Packet numbers repeat across spaces and paths, and only 1-RTT packets carry
-			// ACK_FREQUENCY. A probe may have taken the packet's retransmits, so its own frames
-			// go unrecorded.
-			if space == SpaceId::Data {
-				self.ack_frequency.on_acked(p.id, packet);
-			}
-
-			let received = received
-				.binary_search_by_key(&packet, |&(packet, _)| packet)
-				.ok()
-				.map(|i| Duration::from_micros(received[i].1));
-			acked.extend(p.on_acked(&info, received));
-			Self::on_frames_acked(&mut self.streams, &mut self.spaces[SpaceId::Data].pending, info);
-		}
-
-		if largest_tracked && ack_eliciting_acked {
-			let ack_delay = if space != SpaceId::Data {
-				Duration::from_micros(0)
-			} else {
-				cmp::min(
-					self.ack_frequency.peer_max_ack_delay,
-					Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
-				)
-			};
-			let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
-			p.data.rtt.update(ack_delay, rtt);
-			if p.data.first_packet_after_rtt_sample.is_none() {
-				p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
-			}
-		}
-
-		// Must be called before crypto/pto_count are clobbered. The losses this ACK reveals reach
-		// the controller before the ACK itself, as RFC 9002's OnAckReceived orders them.
-		self.detect_lost_packets(now, p, space, true);
-
-		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
-		p.data.congestion.on_ack(congestion::Ack {
-			now,
-			packets: &acked,
-			in_flight: p.data.in_flight.bytes,
-			app_limited: p.app_limited,
-			rtt: p.data.rtt.get(),
-		});
-		let (backed_off, sending_ecn) = (p.pto_count != 0, p.data.sending_ecn);
-		self.acked = acked;
-
-		if backed_off && self.peer_completed_address_validation(p) {
-			p.pto_count = 0;
-		}
-
-		// Explicit congestion notification
-		if sending_ecn {
-			if let Some(ecn) = ack.ecn {
-				// We only examine ECN counters from ACKs that we are certain we received in transmit
-				// order, allowing us to compute an increase in ECN counts to compare against the number
-				// of newly acked packets that remains well-defined in the presence of arbitrary packet
-				// reordering.
-				if new_largest {
-					Self::process_ecn(now, p, space, ecn_acked, ecn);
-				}
-			} else if ecn_acked > 0 {
-				// A marked packet acknowledged without counts means the marks went unseen
-				// (RFC 9000 §13.4.2.1).
-				debug!("ECN not acknowledged by peer");
-				p.data.sending_ecn = false;
-			}
-		}
-
-		self.set_loss_detection_timer(now, p);
-		Ok(())
-	}
-
-	/// Process a new ECN block from an in-order ACK
-	fn process_ecn(now: Instant, p: &mut Path, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
-		match p.spaces[space].detect_ecn(newly_acked, ecn) {
-			Err(e) => {
-				debug!("halting ECN due to verification failure: {}", e);
-				p.data.sending_ecn = false;
-				// Wipe out the existing value because it might be garbage and could interfere with
-				// future attempts to use ECN on new paths.
-				p.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
-			}
-			Ok(false) => {}
-			// The marks may be the earlier 4-tuple's, whose controller this one's never answers for
-			Ok(true) if ecn.ce <= p.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
-			// While the path validates, its controller hears no congestion signal, as it hears no
-			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
-			// pace at zero.
-			Ok(true) if p.data.challenge.is_some() => {}
-			Ok(true) => {
-				p.stats.congestion_events += 1;
-				p.data.congestion.on_ce(congestion::Ce {
-					now,
-					sent: p.spaces[space].largest_acked_packet_sent,
-				});
-			}
-		}
-	}
-
-	/// Update the streams for the frames of `info`, which the peer acknowledged
-	fn on_frames_acked(streams: &mut StreamsState, pending: &mut Retransmits, info: SentPacket) {
-		if let Some(retransmits) = info.retransmits.get() {
-			for &(id, reliable_size) in retransmits.reset_stream.iter() {
-				streams.reset_acked(id, reliable_size);
-			}
-		}
-
-		for frame in info.stream_frames {
-			let id = frame.id;
-			// A reset held for a peer without RESET_STREAM_AT goes out once it holds the data
-			if let Some(reliable_size) = streams.received_ack_of(frame) {
-				pending.reset_stream.push((id, reliable_size));
-			}
-		}
-	}
-
-	fn detect_lost_packets(&mut self, now: Instant, p: &mut Path, pn_space: SpaceId, due_to_ack: bool) {
-		let mut lost_packets = Vec::<u64>::new();
-		let mut lost_mtu_probes = [None; 2];
-		// InPersistentCongestion: Determine if all packets in the time period before the newest
-		// lost packet, including the edges, are marked lost. PTO computation must always
-		// include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
-		let pto_ack_delay = self.pto_ack_delay(SpaceId::Data);
-		// The previous 4-tuple's probe too, which stays that tuple's
-		let in_flight_mtu_probes = [
-			p.data.mtud.in_flight_mtu_probe(pn_space),
-			p.prev
-				.as_deref()
-				.and_then(|(_, prev)| prev.mtud.in_flight_mtu_probe(pn_space)),
-		];
-		let rtt = p.data.rtt.conservative();
-		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
-
-		let largest_acked_packet = p.spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = self.config.packet_threshold as u64;
-		let mut size_of_lost_packets = 0u64;
-
-		let congestion_period =
-			(p.data.rtt.pto_base() + pto_ack_delay).saturating_mul(self.config.persistent_congestion_threshold);
-		let mut persistent_congestion_start: Option<Instant> = None;
-		let mut prev_packet = None;
-		let mut in_persistent_congestion = false;
-
-		let first_packet_after_rtt_sample = p.data.first_packet_after_rtt_sample;
-		let space = &mut p.spaces[pn_space];
-		space.loss_time = None;
-
-		for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
-			if prev_packet != Some(packet.wrapping_sub(1)) {
-				// An intervening packet was acknowledged
-				persistent_congestion_start = None;
-			}
-
-			// Packets sent before now - loss_delay are deemed lost.
-			// However, we avoid this subtraction as it can panic and there's no
-			// saturating equivalent of this substraction operation with a Duration.
-			let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-			if packet_too_old || largest_acked_packet >= packet + packet_threshold {
-				if let Some(i) = in_flight_mtu_probes.iter().position(|&probe| probe == Some(packet)) {
-					// Lost MTU probes are not included in `lost_packets`, because they should not
-					// trigger a congestion control response
-					lost_mtu_probes[i] = Some(packet);
-				} else {
-					lost_packets.push(packet);
-					size_of_lost_packets += info.size as u64;
-					if info.ack_eliciting && due_to_ack {
-						match persistent_congestion_start {
-							// Two ACK-eliciting packets lost more than congestion_period apart, with no
-							// ACKed packets in between
-							Some(start) if info.time_sent.saturating_duration_since(start) > congestion_period => {
-								in_persistent_congestion = true;
-							}
-							// Persistent congestion must start after the first RTT sample
-							None if first_packet_after_rtt_sample.is_some_and(|x| x < (pn_space, packet)) => {
-								persistent_congestion_start = Some(info.time_sent);
-							}
-							_ => {}
-						}
-					}
-				}
-			} else {
-				let next_loss_time = info.time_sent.saturating_add(loss_delay);
-				space.loss_time = Some(space.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
-				persistent_congestion_start = None;
-			}
-
-			prev_packet = Some(packet);
-		}
-
-		p.drain_lost(now, pn_space);
-
-		// OnPacketsLost
-		if !lost_packets.is_empty() {
-			let mut lost = Vec::new();
-			p.stats.lost_packets += lost_packets.len() as u64;
-			p.stats.lost_bytes += size_of_lost_packets;
-			trace!(path = %p.id, "packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
-
-			for &packet in &lost_packets {
-				let info = p.spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
-				// A packet from another 4-tuple carries another controller's state. While the path
-				// validates, its controller hears no loss, as it hears no ACK (see
-				// `on_packet_acked`): losses alone read as a path that delivers nothing.
-				let generation = p.data.generation();
-				let state = info
-					.congestion
-					.filter(|_| p.data.challenge.is_none() && info.path_generation == generation);
-				if let Some(state) = state {
-					lost.push(congestion::Lost {
-						sent: info.time_sent,
-						bytes: info.size,
-						packet: state,
-					});
-				}
-				self.qlog
-					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.orig_rem_cid);
-
-				p.remove_in_flight(&info);
-				// Judged against the ACKs of the 4-tuple that sent it, which `on_ack` feeds the same
-				// way
-				p.sent_data(info.path_generation)
-					.mtud
-					.on_non_probe_lost(pn_space, packet, info.size);
-				// A probe's duplicates leave the loss of their data to the originals
-				if !info.bandwidth_probe {
-					for frame in info.stream_frames {
-						self.streams.retransmit(frame);
-					}
-				}
-				if pn_space == SpaceId::Data {
-					self.ack_frequency.on_lost(p.id, packet);
-				}
-				self.spaces[pn_space].pending |= info.retransmits;
-
-				p.spaces[pn_space].lost_packets.insert(
-					packet,
-					LostPacket {
-						time_sent: info.time_sent,
-						ecn_path: info.ecn.then_some(info.path_generation),
-						congestion_path: state.is_some().then_some(generation),
-					},
-				);
-			}
-
-			if p.data.mtud.black_hole_detected(now) {
-				p.stats.black_holes_detected += 1;
-				p.data.congestion.on_mtu_update(p.data.mtud.current_mtu());
-				self.drop_oversized_datagrams(p);
-			}
-			// The previous 4-tuple's losses close their burst there, and judge only its own MTU
-			if let Some((_, prev)) = p.prev.as_deref_mut()
-				&& prev.mtud.black_hole_detected(now)
-			{
-				p.stats.black_holes_detected += 1;
-				prev.congestion.on_mtu_update(prev.mtud.current_mtu());
-			}
-
-			// Don't apply congestion penalty for lost ack-only packets
-			if !lost.is_empty() {
-				p.stats.congestion_events += 1;
-				p.data.congestion.on_loss(congestion::Loss {
-					now,
-					packets: &lost,
-					in_flight: p.data.in_flight.bytes,
-					persistent: in_persistent_congestion,
-				});
-			}
-		}
-
-		// Handle a lost MTU probe
-		for packet in lost_mtu_probes.into_iter().flatten() {
-			let info = p.spaces[SpaceId::Data].sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
-			p.remove_in_flight(&info);
-			p.sent_data(info.path_generation).mtud.on_probe_lost();
-			p.stats.lost_plpmtud_probes += 1;
-		}
-	}
-
-	fn loss_time_and_space(p: &Path) -> Option<(Instant, SpaceId)> {
-		SpaceId::iter()
-			.filter_map(|id| Some((p.spaces.get(id)?.loss_time?, id)))
-			.min_by_key(|&(time, _)| time)
-	}
-
-	fn pto_time_and_space(&self, now: Instant, p: &Path) -> Option<(Instant, SpaceId)> {
-		let backoff = 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT));
-		let mut duration = p.data.rtt.pto_base() * backoff;
-
-		if p.data.in_flight.ack_eliciting == 0 {
-			debug_assert!(!self.peer_completed_address_validation(p));
-			let space = match self.highest_space {
-				SpaceId::Handshake => SpaceId::Handshake,
-				_ => SpaceId::Initial,
-			};
-			return Some((now.saturating_add(duration), space));
-		}
-
-		let mut result = None;
-		for space in SpaceId::iter() {
-			let Some(numbers) = p.spaces.get(space).filter(|numbers| numbers.has_in_flight()) else {
-				continue;
-			};
-			if space == SpaceId::Data {
-				// Skip ApplicationData until the handshake is confirmed (RFC 9002 §6.2.1), which
-				// discards the Handshake keys: a client's 1-RTT probe before then would back off
-				// the PTO that re-sends its Finished.
-				if self.state.is_handshake() || self.spaces[SpaceId::Handshake].crypto.is_some() {
-					return result;
-				}
-				// Include max_ack_delay and backoff for ApplicationData.
-				duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
-			}
-			let Some(last_ack_eliciting) = numbers.time_of_last_ack_eliciting_packet else {
-				continue;
-			};
-			let pto = last_ack_eliciting.saturating_add(duration);
-			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
-				result = Some((pto, space));
-			}
-		}
-		result
-	}
-
-	/// Whether the peer validated our address, as `p`'s packets would tell
-	fn peer_completed_address_validation(&self, p: &Path) -> bool {
-		if self.side.is_server() || self.state.is_closed() {
-			return true;
-		}
-		// The server is guaranteed to have validated our address if any of our handshake or 1-RTT
-		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
-		// No path but 0 opens before the handshake is confirmed, so until then `p` is path 0.
-		let confirmed = self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none();
-		confirmed || {
-			debug_assert_eq!(p.id, PathId::ZERO);
-			p.spaces
-				.get(SpaceId::Handshake)
-				.is_some_and(|space| space.largest_acked_packet.is_some())
-				|| p.spaces[SpaceId::Data].largest_acked_packet.is_some()
-		}
-	}
-
-	fn set_loss_detection_timer(&self, now: Instant, p: &mut Path) {
-		if self.state.is_closed() {
-			// No loss detection takes place on closed connections, and `close_common` already
-			// stopped time timer. Ensure we don't restart it inadvertently, e.g. in response to a
-			// reordered packet being handled by state-insensitive code.
-			return;
-		}
-
-		let deadline = if !p.is_open() {
-			// An abandoned path recovers nothing more: what it had in flight went to the others
-			None
-		} else if let Some((loss_time, _)) = Self::loss_time_and_space(p) {
-			// Time threshold loss detection.
-			Some(loss_time)
-		} else if p.data.anti_amplification_blocked(1) {
-			// We wouldn't be able to send anything, so don't bother.
-			None
-		} else if p.data.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation(p) {
-			// There is nothing to detect lost, so no timer is set. However, the client needs to arm
-			// the timer if the server might be blocked by the anti-amplification limit.
-			None
-		} else {
-			// Determine which PN space to arm PTO for.
-			self.pto_time_and_space(now, p).map(|(timeout, _)| timeout)
-		};
-		match deadline {
-			Some(at) => p.timers.set(PathTimer::LossDetection, at),
-			None => p.timers.stop(PathTimer::LossDetection),
-		}
-	}
-
-	/// Probe Timeout of `p`
-	fn pto(&self, p: &Path, space: SpaceId) -> Duration {
-		p.data.rtt.pto_base() + self.pto_ack_delay(space)
-	}
-
-	/// The longest probe timeout of `p` and the `others`, which the waits for late packets of
-	/// every path take (RFC 10069 sections 2.5 and 2.6)
-	#[inline]
-	fn max_pto(&self, p: &Path, others: &Others<'_, Path>, space: SpaceId) -> Duration {
-		let base = others.fold(p.data.rtt.pto_base(), |max, p| max.max(p.data.rtt.pto_base()));
-		base + self.pto_ack_delay(space)
-	}
-
-	/// [`Self::max_pto`] of every path in `paths`
-	fn max_pto_of(&self, paths: &PathMap<Path>, space: SpaceId) -> Duration {
-		let base = paths.fold(Duration::ZERO, |max, p| max.max(p.data.rtt.pto_base()));
-		base + self.pto_ack_delay(space)
-	}
-
-	/// The peer's ACK delay a probe timeout in `space` allows for
-	#[inline]
-	fn pto_ack_delay(&self, space: SpaceId) -> Duration {
-		match space {
-			SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
-			SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
-		}
-	}
-
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "private plumbing; a single-use argument struct would only rename the parameters"
-	)]
-	fn on_packet_authenticated(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		others: &Others<'_, Path>,
-		space_id: SpaceId,
-		ecn: Option<EcnCodepoint>,
-		packet: Option<u64>,
-		spin: bool,
-	) {
-		let keep_alive = self.keep_alive_at(now);
-		// Update outgoing spin bit, inverting iff we're the client
-		let spin = self.side.is_client() ^ spin;
-		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
-		// Version Negotiation packet.
-		if packet.is_some() {
-			p.heard = p.heard.max(now);
-		}
-		if let Some(at) = keep_alive {
-			p.reset_keep_alive(at);
-		}
-		p.receiving_ecn |= ecn.is_some();
-		// An unprotected packet, such as a late Version Negotiation, may name a handshake space
-		// already discarded
-		if let Some(space) = p.spaces.get_mut(space_id) {
-			if let Some(x) = ecn {
-				space.ecn_counters += x;
-				if x.is_ce() {
-					space.pending_acks.set_immediate_ack_required();
-				}
-			}
-			if let Some(packet) = packet {
-				space.pending_acks.insert_one(packet, now);
-				if packet >= space.rx_packet {
-					space.rx_packet = packet;
-					p.spin = spin;
-				}
-				// Only path 0's ACK frames carry receive timestamps
-				if space_id == SpaceId::Data
-					&& p.id == PathId::ZERO
-					&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
-				{
-					log.received(packet, arrival, usize::from(p.data.current_mtu()));
-				}
-			}
-		}
-
-		self.reset_idle_timeout(now, |core| core.max_pto(p, others, space_id));
-		self.permit_idle_reset = true;
-		let Some(packet) = packet else {
-			return;
-		};
-		self.heard = self.heard.max(now);
-		if let Some(liveness) = &mut self.liveness {
-			if liveness.heard(now) {
-				debug!("peer is live again");
-				self.streams.waits.wake_stale();
-			}
-			self.arm_liveness_on(p);
-		}
-		// Without multipath, the connection's idle timer covers its one path
-		if self.multipath.is_some() {
-			self.reset_path_idle(now, p);
-		}
-		if self.side.is_server() && self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
-			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
-			self.discard_space(now, p, SpaceId::Initial);
-		}
-
-		self.qlog.emit_packet_received(packet, space_id, now, self.orig_rem_cid);
-	}
-
-	/// Restart the idle timer, which lasts at least three of the longest probe timeout of the
-	/// connection's paths, `max_pto`, worked out only when there is an idle timeout
-	fn reset_idle_timeout(&mut self, now: Instant, max_pto: impl FnOnce(&Self) -> Duration) {
-		let timeout = match &self.state {
-			state if state.is_closed() => None,
-			State::Handshake(_) => Some(self.config.handshake_timeout),
-			_ => self.idle_timeout,
-		};
-		// A deadline too far out to represent never fires.
-		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * max_pto(self))));
-		match deadline {
-			Some(deadline) => self.timers.set(Timer::Idle, deadline),
-			None => self.timers.stop(Timer::Idle),
-		}
-	}
-
-	/// Restart `p`'s own idle timer, after which a multipath connection abandons it
-	fn reset_path_idle(&self, now: Instant, p: &mut Path) {
-		let Some(timeout) = self.idle_timeout else {
-			return;
-		};
-		let pto = self.pto(p, SpaceId::Data);
-		if !p.is_open() {
-			return;
-		}
-		match now.checked_add(cmp::max(timeout, 3 * pto)) {
-			Some(deadline) => p.timers.set(PathTimer::Idle, deadline),
-			None => p.timers.stop(PathTimer::Idle),
-		}
-	}
-
-	/// The keep-alive deadline something sent or heard at `now` sets, if keep-alive PINGs are on
-	///
-	/// A [`KeepAlive`] counts only what the peer sends; see [`Self::arm_liveness`]. A peer may
-	/// advertise an idle timeout whose derived interval is too far out to represent: that
-	/// keep-alive never fires, so its deadline is `Some(None)`.
-	fn keep_alive_at(&self, now: Instant) -> Option<Option<Instant>> {
-		if self.liveness.is_some() {
-			return None;
-		}
-		match self.ping_interval {
-			Some(interval) if self.state.is_established() => Some(now.checked_add(interval)),
-			_ => None,
-		}
-	}
-
-	/// [`Connection::arm_liveness`] on `p` alone, which a packet heard on it restarts
-	fn arm_liveness_on(&mut self, p: &mut Path) {
-		let Some(liveness) = &self.liveness else {
-			return;
-		};
-		if self.state.is_closed() {
-			return;
-		}
-		if p.is_open() {
-			p.timers
-				.set(PathTimer::KeepAlive, p.heard.saturating_add(liveness.probe_after()));
-		}
-		match liveness.stale_at() {
-			Some(at) => self.timers.set(Timer::Stale, at),
-			None => self.timers.stop(Timer::Stale),
-		}
-		self.timers.set(Timer::Silent, liveness.silent_at());
-	}
-
-	/// Discard `space_id`'s keys, and what path 0, `p`, sent with them
-	fn discard_space(&mut self, now: Instant, p: &mut Path, space_id: SpaceId) {
-		debug_assert!(space_id != SpaceId::Data);
-		// Only path 0 ran the handshake, and the handshake is discarded before path 0 can be freed
-		debug_assert_eq!(p.id, PathId::ZERO);
-		trace!("discarding {:?} keys", space_id);
-		if space_id == SpaceId::Initial {
-			// No longer needed
-			if let ConnectionSide::Client { token, .. } = &mut self.side {
-				*token = Bytes::new();
-			}
-		}
-		self.spaces[space_id].discard();
-		let sent_packets = p.spaces[space_id].discard();
-		for packet in sent_packets.into_values() {
-			p.remove_in_flight(&packet);
-		}
-		// Once the handshake is confirmed, which discards its keys after the Initial ones, the path
-		// keeps only its 1-RTT space. A Retry discards the Initial keys alone, and starts again.
-		if space_id == SpaceId::Handshake && self.spaces[SpaceId::Initial].crypto.is_none() {
-			p.spaces.end_handshake();
-		}
-		// Discarding keys is progress, so the backoff from probing the old space
-		// must not delay the next one (RFC 9002 A.11). A client never resets it on
-		// an Initial ACK, so this is where its handshake backoff ends.
-		p.pto_count = 0;
-		self.set_loss_detection_timer(now, p)
-	}
-
-	/// Discard queued datagrams that no longer fit `p`, if it carries the data
-	fn drop_oversized_datagrams(&mut self, p: &Path) {
-		if p.id != self.data_path {
-			return;
-		}
-		if let Some(max_datagram_size) = self.max_datagram_size(p) {
-			self.streams.drop_oversized_datagrams(max_datagram_size);
-		}
-	}
-
-	/// The largest datagram the application may send on `p`, the data path; see
-	/// [`Datagrams::max_size`]
-	fn max_datagram_size(&self, p: &Path) -> Option<usize> {
-		// Disabling datagrams locally disables both directions.
-		self.config.datagram.receive_buffer?;
-		// We use the conservative overhead bound for any packet number, reducing the budget by at
-		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
-		// datagrams to suffer avoidable packet loss.
-		let max_size = frame::Datagram::max_payload(
-			(usize::from(p.data.current_mtu()) - self.predict_1rtt_overhead(p, None)) as u64,
-		)?;
-		let limit = frame::Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
-		Some(limit.min(max_size) as usize)
-	}
-
-	/// Size of non-frame data for a 1-RTT packet on `p`
-	///
-	/// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
-	/// frames. Changes if the length of the remote connection ID changes, which is expected to be
-	/// rare. If `pn` is specified, may additionally change unpredictably due to variations in
-	/// latency and packet loss.
-	fn predict_1rtt_overhead(&self, p: &Path, pn: Option<u64>) -> usize {
-		let cid_len = self
-			.cids
-			.get(p.id)
-			.and_then(|cids| cids.remote.as_ref())
-			.map_or(MAX_CID_SIZE, |cids| cids.active().len());
-		self.overhead_1rtt(p, cid_len, pn)
-	}
-
-	/// [`Self::predict_1rtt_overhead`] on a path whose packets name a `cid_len`-byte connection ID
-	fn overhead_1rtt(&self, p: &Path, cid_len: usize, pn: Option<u64>) -> usize {
-		let pn_len = match pn {
-			Some(pn) => PacketNumber::new(pn, p.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0)).len(),
-			// Upper bound
-			None => 4,
-		};
-		// 1 byte for flags
-		1 + cid_len + pn_len + self.tag_len_1rtt()
-	}
-
-	fn tag_len_1rtt(&self) -> usize {
-		// All supported cipher suites use 16-byte tags before negotiation chooses one.
-		self.spaces[SpaceId::Data]
-			.crypto
-			.as_ref()
-			.map_or(16, |keys| keys.packet.local.tag_len())
-	}
-
-	/// The packets to transmit now on `p`, which carries the connection's data, retransmissions,
-	/// and closes only when `data` is set: otherwise just its own acknowledgements, probes,
-	/// challenges, and responses
-	fn transmit_on(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		others: &mut Others<'_, Path>,
-		data: bool,
-		max_datagrams: usize,
-		buf: &mut Vec<u8>,
-	) -> Option<Transmit> {
-		// An abandoned path sends nothing more (RFC 10069 section 3.4); its acknowledgements ride
-		// the data path
-		if !p.is_open() {
-			return None;
-		}
-		// Neither can a path without a connection ID of the peer's to send to yet
-		let dst_cid = self.cids.get(p.id)?.remote.as_ref()?.active();
-		let mtu = p.data.current_mtu();
-		let max_datagrams = match self.config.segmentation_offload {
-			false => 1,
-			true => max_datagrams,
-		};
-		// `C.send_quantum` bounds one aggregate scheduled and transmitted together as a unit,
-		// which for a GSO batch is its datagram count. Controllers that don't compute one leave
-		// the batch bounded only by what the caller offered.
-		// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
-		let max_datagrams = match p.data.congestion.burst() {
-			Some(send_quantum) => {
-				let datagrams = send_quantum / u64::from(mtu);
-				max_datagrams.min(usize::try_from(datagrams).unwrap_or(usize::MAX).max(1))
-			}
-			None => max_datagrams,
-		};
-		// Rechecked per call since MTU discovery can grow the segments. A lone datagram above the
-		// limit is left to the socket: only an IPv6 path configured past it can carry one.
-		let max_datagrams = max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(mtu)).max(1));
-
-		let mut num_datagrams = 0;
-		// Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
-		// packets, this can be earlier than the start of the current QUIC packet.
-		let mut datagram_start = 0;
-		let mut segment_size = usize::from(mtu);
-		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
-		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
-		// handshake.
-		if let Some(budget) = p.data.anti_amplification_budget() {
-			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
-		}
-		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-		let min_mtu = Ord::min(self.config.min_mtu, mtu);
-		// What this path owes besides the connection's frames, read while it is at hand
-		let challenge_due = p
-			.prev
-			.as_deref()
-			.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending));
-		let keep_alive_probe_due = p.keep_alive_probe;
-		let loss_probes_due = p.spaces.iter().any(|space| space.loss_probes > 0);
-
-		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
-		// previous path still owes stays unsent.
-		if challenge_due
-			&& !self.state.is_closed()
-			&& let Some(challenge) = self.send_path_challenge(now, p, others, buf)
-		{
-			return Some(challenge);
-		}
-		if keep_alive_probe_due
-			&& !self.state.is_closed()
-			&& let Some(probe) = self.send_keep_alive_probe(now, p, others, buf)
-		{
-			return Some(probe);
-		}
-
-		// If we need to send a probe, make sure we have something to send.
-		let has_handshake = p.spaces.has(SpaceId::Initial);
-		for space in SpaceId::iter().filter(|&space| loss_probes_due && (has_handshake || space == SpaceId::Data)) {
-			if p.spaces[space].loss_probes == 0 {
-				continue;
-			}
-			if space != SpaceId::Data {
-				let pending = &mut self.spaces[space].pending;
-				p.spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.streams);
-				continue;
-			}
-
-			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-			let overhead = self.overhead_1rtt(p, dst_cid.len(), Some(pn));
-			let has_ack_eliciting_data = self.can_send_1rtt(
-				p,
-				data,
-				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(overhead),
-			);
-			let request_immediate_ack = self.peer_supports_ack_frequency();
-
-			let pending = &mut self.spaces[space].pending;
-			p.spaces[space].maybe_queue_probe(
-				pending,
-				request_immediate_ack,
-				has_ack_eliciting_data,
-				data,
-				&mut self.streams,
-			);
-		}
-
-		// Check whether we need to send a close message
-		let close = match self.state {
-			State::Drained => {
-				p.app_limited = true;
-				return None;
-			}
-			State::Draining { send_close } | State::Closed(state::Closed { send_close, .. }) => {
-				// `send_close` is only reset once the associated packet had been
-				// encoded successfully. The close goes on the data path alone.
-				if !send_close || !data {
-					p.app_limited = true;
-					return None;
-				}
-				true
-			}
-			_ => false,
-		};
-
-		// A client is `Connected` before the server has its Finished: it may still be queued
-		// behind the pacer, or lost. A close that replaces it leaves the server unable to complete
-		// its handshake, so it only reads an Initial or Handshake close, which carries no
-		// application code (RFC 9000 §10.2.3). So the Handshake packet carries the unacknowledged
-		// Finished instead, and the server reads the 1-RTT close behind it.
-		let finish_first = close
-			&& self.side.is_client()
-			&& self.highest_space == SpaceId::Data
-			&& self.spaces[SpaceId::Handshake].crypto.is_some()
-			&& self.spaces[SpaceId::Handshake]
-				.unacked_crypto(&p.spaces[SpaceId::Handshake])
-				.next()
-				.is_some();
-
-		// Check whether we need to send an ACK_FREQUENCY frame
-		// A lost frame already queued its retransmission, which this must not clear
-		if data && let Some(config) = &self.config.ack_frequency {
-			self.spaces[SpaceId::Data].pending.ack_frequency |=
-				self.ack_frequency
-					.should_send_ack_frequency(p.data.rtt.get(), config, &self.peer_params)
-					&& self.highest_space == SpaceId::Data
-					&& self.peer_supports_ack_frequency();
-		}
-
-		// Reserving capacity can provide more capacity than we asked for. However, we are not
-		// allowed to write more than `segment_size`. Therefore the maximum capacity is tracked
-		// separately.
-		let mut buf_capacity = 0;
-
-		let mut coalesce = true;
-		let mut builder_storage: Option<PacketBuilder> = None;
-		let mut sent_frames = None;
-		let mut pad_datagram = false;
-		// Whether the datagram carries the current path's PATH_CHALLENGE
-		let mut challenge_datagram = false;
-		// Whether the datagram's room was cleared to go in flight: the window held it, or it
-		// carries a loss probe or a close. A datagram opened by a bare ACK was not.
-		let mut datagram_cleared = false;
-		let mut pad_datagram_to_mtu = false;
-		// Set when either the congestion window or the pacer held a send back; drives
-		// `app_limited`, since neither case means the application ran dry.
-		let mut send_blocked = false;
-		// Set only when the congestion window itself was full. This is the spec's
-		// `C.is_cwnd_limited`, which a pacing delay must not stand in for.
-		let mut cwnd_blocked = false;
-		// Set once the bandwidth probe sent a duplicate or held one back, which it only does once
-		// the application ran dry
-		let mut probe_filled = false;
-		// Set when the send rate cap held a send back: a local policy, not the path, so the
-		// controller hears it as application-limited.
-		let mut rate_blocked = false;
-		// When the pacer releases data ready to send it held back; a held bandwidth probe
-		// resends data already in flight, so it is not one.
-		let mut pacing_until = None;
-
-		// Whatever still holds a send back sets the pacing timer again, so one that has since
-		// cleared, as when the data it held was reset, wakes nobody. `transmit` keeps the earliest
-		// of the paths'.
-		self.timers.stop(Timer::Pacing);
-
-		// Iterate over all spaces and find data to send
-		let mut space_idx = 0;
-		let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
-		// This loop will potentially spend multiple iterations in the same `SpaceId`,
-		// so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
-		while space_idx < spaces.len() {
-			let space_id = spaces[space_idx];
-			// Only path 0 ever ran the handshake
-			if space_id != SpaceId::Data && p.id != PathId::ZERO {
-				space_idx += 1;
-				continue;
-			}
-			// Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
-			// be able to send an individual frame at least this large in the next 1-RTT
-			// packet. This could be generalized to support every space, but it's only needed to
-			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
-			// don't account for coalesced packets potentially occupying space because frames can
-			// always spill into the next datagram.
-			let (pn, frame_space_1rtt) = match space_id {
-				SpaceId::Data => {
-					let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-					let overhead = self.overhead_1rtt(p, dst_cid.len(), Some(pn));
-					(Some(pn), segment_size.saturating_sub(overhead))
-				}
-				_ => (None, 0),
-			};
-
-			// Is there data or a close message to send in this space?
-			let can_send = self.space_can_send(p, others, data, space_id, frame_space_1rtt);
-			// The packet still being built isn't in flight yet; assume it gets padded to fill
-			// the segment
-			let untracked_bytes = if let Some(builder) = &builder_storage {
-				buf_capacity - builder.partial_encode.start
-			} else {
-				0
-			} as u64;
-			// With nothing else to send, resend in-flight data while the controller probes
-			let bandwidth_probe =
-				space_id == SpaceId::Data
-					&& data && can_send.is_empty()
-					&& !close && match self.bandwidth_probe_ready(now, p, untracked_bytes, segment_size as u64) {
-					bandwidth_probe::Ready::Idle => false,
-					bandwidth_probe::Ready::Blocked(until) => {
-						if let Some(until) = until {
-							self.timers.set(Timer::Pacing, until);
-						}
-						send_blocked = true;
-						probe_filled = true;
-						false
-					}
-					bandwidth_probe::Ready::Send => {
-						probe_filled = true;
-						true
-					}
-				};
-			if (can_send.is_empty() && !bandwidth_probe && (!close || self.spaces[space_id].crypto.is_none()))
-				|| (finish_first && space_id == SpaceId::Initial)
-			{
-				space_idx += 1;
-				continue;
-			}
-
-			let numbers = &p.spaces[space_id];
-			let mut ack_eliciting = (data && !self.spaces[space_id].pending.is_empty(&self.streams))
-				|| numbers.ping_pending
-				|| numbers.immediate_ack_pending;
-			if space_id == SpaceId::Data {
-				ack_eliciting |= self.can_send_1rtt(p, data, frame_space_1rtt) || bandwidth_probe;
-			}
-			// ACKs due now go out alone when a limit holds back the data they would ride with:
-			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
-			// the peer's own sending.
-			let acks_alone = space_id == SpaceId::Data && can_send.acks;
-			// Set once a limit held this space's data back and its ACKs went out alone, after
-			// which nothing ack-eliciting may follow in this call
-			let mut held = false;
-
-			pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
-
-			// Can we append more data into the current buffer?
-			// It is not safe to assume that `buf.len()` is the end of the data,
-			// since the last packet might not have been finished.
-			let buf_end = if let Some(builder) = &builder_storage {
-				buf.len().max(builder.min_size) + builder.tag_len
-			} else {
-				buf.len()
-			};
-
-			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
-			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
-				// We need to send 1 more datagram and extend the buffer for that.
-
-				// Is 1 more datagram allowed?
-				if num_datagrams >= max_datagrams {
-					// No more datagrams allowed
-					break;
-				}
-
-				// Anti-amplification counts `total_sent`, which this method updates only at its
-				// end, so the datagrams it already built count too: each is one segment. A
-				// client's Initial, and a server's ack-eliciting one, is padded to `min_mtu`
-				// (RFC 9000 §14.1); when the budget cannot carry that, a later space may still
-				// fit.
-				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
-				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
-				let built = (segment_size * num_datagrams) as u64;
-				if p.data.anti_amplification_blocked(built + datagram as u64) {
-					trace!("blocked by anti-amplification");
-					break;
-				}
-				if padded
-					&& p.data
-						.anti_amplification_blocked(built + datagram.max(usize::from(min_mtu)) as u64)
-				{
-					trace!("Initial blocked by anti-amplification");
-					space_idx += 1;
-					continue;
-				}
-
-				// Congestion control and pacing checks
-				// Tail loss probes must not be blocked by congestion, or a deadlock could arise.
-				// Close packets contain only ACKs and CONNECTION_CLOSE, neither of which is
-				// congestion controlled, and must not be blocked either: `ack_eliciting` reflects
-				// pending frames that will never be sent once closing, and a closed connection no
-				// longer processes ACKs, so the window could never drain
-				// (see https://github.com/quinn-rs/quinn/issues/2785)
-				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
-				// §2), so the window holds it too, though the pacer lets an ACK out at once.
-				if (ack_eliciting || padded) && p.spaces[space_id].loss_probes == 0 && !close {
-					debug_assert!(untracked_bytes <= segment_size as u64);
-
-					// A bandwidth probe held back leaves the sender limited by the probe, as
-					// `Ready::Blocked` does, not by the window or the pacer: only data it has to
-					// send counts for those.
-					let bytes_to_send = segment_size as u64 + untracked_bytes;
-					if p.data.in_flight.bytes + bytes_to_send > p.data.congestion.window() {
-						send_blocked = true;
-						cwnd_blocked |= !bandwidth_probe;
-						trace!("blocked by congestion control");
-						if !acks_alone {
-							// We continue instead of breaking here in order to avoid
-							// blocking loss probes queued for higher spaces.
-							space_idx += 1;
-							continue;
-						}
-						held = true;
-					}
-					// Check whether the next datagram is blocked by pacing
-					else if ack_eliciting && let Some(delay) = p.data.congestion.pace(now, bytes_to_send) {
-						self.timers.set(Timer::Pacing, delay);
-						send_blocked = true;
-						if !bandwidth_probe {
-							pacing_until = Some(delay);
-						}
-						// Loss probes should be subject to pacing, even though
-						// they are not congestion controlled.
-						trace!("blocked by pacing");
-						if !acks_alone {
-							break;
-						}
-						held = true;
-					}
-				}
-
-				// Loss probes are held to the send rate cap too: it refills with time, unlike the
-				// congestion window, so a probe only waits, and a peer faking loss cannot draw
-				// probes past the cap.
-				if ack_eliciting
-					&& !held && !close
-					&& let Some(delay) = self
-						.send_rate
-						.as_mut()
-						.and_then(|cap| cap.delay(now, segment_size as u64 + untracked_bytes))
-				{
-					self.timers.set(Timer::Pacing, delay);
-					rate_blocked = true;
-					trace!("blocked by the send rate cap");
-					if !acks_alone {
-						break;
-					}
-					held = true;
-				}
-				if held {
-					trace!("sending ACKs alone");
-					ack_eliciting = false;
-				}
-
-				// Finish current packet
-				if let Some(mut builder) = builder_storage.take() {
-					if pad_datagram {
-						Self::pad_datagram(
-							p,
-							&mut builder,
-							min_mtu,
-							buf_capacity - datagram_start,
-							challenge_datagram,
-						);
-					}
-
-					if num_datagrams > 1 || pad_datagram_to_mtu {
-						// If too many padding bytes would be required to continue the GSO batch
-						// after this packet, end the GSO batch here. Ensures that fixed-size frames
-						// with heterogeneous sizes (e.g. application datagrams) won't inadvertently
-						// waste large amounts of bandwidth. The exact threshold is a bit arbitrary
-						// and might benefit from further tuning, though there's no universally
-						// optimal value.
-						//
-						// Additionally, if this datagram is a loss probe and `segment_size` is
-						// larger than `min_mtu`, then padding it to `segment_size` to continue
-						// the GSO batch would risk failure to recover from a reduction in path
-						// MTU. Loss probes are the only packets for which we might grow
-						// `buf_capacity` by less than `segment_size`.
-						const MAX_PADDING: usize = 16;
-						let packet_len_unpadded =
-							cmp::max(builder.min_size, buf.len()) - datagram_start + builder.tag_len;
-						if (packet_len_unpadded + MAX_PADDING < segment_size && !pad_datagram_to_mtu)
-							|| datagram_start + segment_size > buf_capacity
-						{
-							trace!(
-								"GSO truncated by demand for {} padding bytes or loss probe",
-								segment_size - packet_len_unpadded
-							);
-							builder_storage = Some(builder);
-							break;
-						}
-
-						// Pad the current datagram to GSO segment size so it can be included in the
-						// GSO batch.
-						builder.pad_to(segment_size as u16);
-					}
-
-					builder.finish_and_track(now, self, p, others, sent_frames.take(), buf);
-
-					if num_datagrams == 1 {
-						// Set the segment size for this GSO batch to the size of the first UDP
-						// datagram in the batch. Larger data that cannot be fragmented
-						// (e.g. application datagrams) will be included in a future batch. When
-						// sending large enough volumes of data for GSO to be useful, we expect
-						// packet sizes to usually be consistent, e.g. populated by max-size STREAM
-						// frames or uniformly sized datagrams.
-						segment_size = buf.len();
-						// Clip the unused capacity out of the buffer so future packets don't
-						// overrun
-						buf_capacity = buf.len();
-
-						// Every later segment is capped at the first one's size. If that is
-						// too small to be worth sending, end the batch so the rest goes out
-						// at full size.
-						if segment_size < MIN_PACKET_SPACE {
-							break;
-						}
-
-						// Check whether the data we planned to send will fit in the reduced segment
-						// size. If not, bail out and leave it for the next GSO batch so we don't
-						// end up trying to send an empty packet. We can't easily compute the right
-						// segment size before the original call to `space_can_send`, because at
-						// that time we haven't determined whether we're going to coalesce with the
-						// first datagram or potentially pad it to `min_mtu`.
-						// A probe's duplicates split to fit any segment.
-						if space_id == SpaceId::Data && !bandwidth_probe {
-							let overhead = self.overhead_1rtt(p, dst_cid.len(), pn);
-							let frame_space_1rtt = segment_size.saturating_sub(overhead);
-							if self
-								.space_can_send(p, others, data, space_id, frame_space_1rtt)
-								.is_empty()
-							{
-								break;
-							}
-						}
-					}
-				}
-
-				// ACKs going alone are no probe, so they leave the probe to a later datagram
-				let probe = !held && p.spaces[space_id].loss_probes > 0;
-				datagram_cleared = ack_eliciting || padded || close || probe;
-
-				// Allocate space for another datagram
-				let next_datagram_size_limit = match probe {
-					false => segment_size,
-					true => {
-						p.spaces[space_id].loss_probes -= 1;
-						// Clamp the datagram to at most the minimum MTU to ensure that loss probes
-						// can get through and enable recovery even if the path MTU has shrank
-						// unexpectedly.
-						cmp::min(segment_size, usize::from(min_mtu))
-					}
-				};
-				buf_capacity += next_datagram_size_limit;
-				if buf.capacity() < buf_capacity {
-					// We reserve the maximum space for sending `max_datagrams` upfront
-					// to avoid any reallocations if more datagrams have to be appended later on.
-					// Benchmarks have shown shown a 5-10% throughput improvement
-					// compared to continuously resizing the datagram buffer.
-					// While this will lead to over-allocation for small transmits
-					// (e.g. purely containing ACKs), modern memory allocators
-					// (e.g. mimalloc and jemalloc) will pool certain allocation sizes
-					// and therefore this is still rather efficient.
-					buf.reserve(max_datagrams * segment_size);
-				}
-				num_datagrams += 1;
-				coalesce = true;
-				pad_datagram = false;
-				challenge_datagram = false;
-				datagram_start = buf.len();
-
-				debug_assert_eq!(
-					datagram_start % segment_size,
-					0,
-					"datagrams in a GSO batch must be aligned to the segment size"
-				);
-			} else {
-				// We can append/coalesce the next packet into the current
-				// datagram, if the window holds it: one behind a bare ACK was never checked.
-				if ack_eliciting
-					&& !close && !datagram_cleared
-					&& p.spaces[space_id].loss_probes == 0
-					&& p.data.in_flight.bytes + untracked_bytes > p.data.congestion.window()
-				{
-					send_blocked = true;
-					cwnd_blocked |= !bandwidth_probe;
-					trace!("blocked by congestion control");
-					if !acks_alone {
-						space_idx += 1;
-						continue;
-					}
-					trace!("sending ACKs alone");
-					held = true;
-					ack_eliciting = false;
-				}
-				// Finish current packet without adding extra padding
-				if let Some(builder) = builder_storage.take() {
-					builder.finish_and_track(now, self, p, others, sent_frames.take(), buf);
-				}
-			}
-
-			debug_assert!(buf_capacity - buf.len() >= min_packet_space(space_id));
-
-			//
-			// From here on, we've determined that a packet will definitely be sent.
-			//
-
-			if self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake && self.side.is_client()
-			{
-				// A client stops both sending and processing Initial packets when it
-				// sends its first Handshake packet.
-				self.discard_space(now, p, SpaceId::Initial);
-			}
-			if let Some(prev) = &mut self.prev_crypto {
-				prev.update_unacked = false;
-			}
-
-			debug_assert!(
-				builder_storage.is_none() && sent_frames.is_none(),
-				"Previous packet must have been finished"
-			);
-
-			let builder = builder_storage.insert(PacketBuilder::new(
-				now,
-				space_id,
-				dst_cid,
-				buf,
-				buf_capacity,
-				datagram_start,
-				ack_eliciting,
-				self,
-				p,
-				others,
-			)?);
-			coalesce = coalesce && !builder.short_header;
-
-			// https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
-			pad_datagram |= space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
-
-			if close {
-				trace!("sending CONNECTION_CLOSE");
-				// Encode ACKs before the ConnectionClose message, to give the receiver
-				// a better approximate on what data has been processed. This is
-				// especially important with ack delay, since the peer might not
-				// have gotten any other ACK for the data earlier on.
-				if !p.spaces[space_id].pending_acks.ranges().is_empty() {
-					// Reserve room for CONNECTION_CLOSE even when an Initial token leaves
-					// little space after the header.
-					Self::try_populate_acks(
-						now,
-						// Path 0 acknowledges with ACK, as `populate_packet` does
-						(space_id == SpaceId::Data && p.id != PathId::ZERO).then_some(p.id),
-						p.receiving_ecn,
-						None,
-						&mut SentFrames::default(),
-						&mut p.spaces[space_id],
-						buf,
-						&mut self.stats,
-						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
-						0,
-					);
-				}
-
-				// All or nothing: part of the flight would not complete the handshake. A flight
-				// too big for one packet (a large client certificate chain) keeps the plain close.
-				// It must also leave room to coalesce the 1-RTT close, or a one-datagram budget
-				// resends this packet on every poll and never reaches the close. Both spaces share
-				// the negotiated suite, so the 1-RTT tag is as long as this one.
-				// Nothing is dequeued, so a close resent for a lost flight carries it again.
-				let finished = &self.spaces[space_id];
-				let finished_numbers = &p.spaces[space_id];
-				let carry_finished = finish_first
-					&& space_id == SpaceId::Handshake
-					&& buf.len()
-						+ finished
-							.unacked_crypto(finished_numbers)
-							.map(|frame| frame::Crypto::SIZE_BOUND + frame.data.len())
-							.sum::<usize>() + MIN_PACKET_SPACE
-						+ builder.tag_len <= builder.max_size;
-				if carry_finished {
-					for frame in finished.unacked_crypto(finished_numbers) {
-						trace!("CRYPTO: off {} len {}", frame.offset, frame.data.len());
-						frame.encode(buf);
-						self.stats.frame_tx.crypto += 1;
-					}
-				} else if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
-					let max_frame_size = builder.max_size - buf.len();
-					match &self.state {
-						State::Closed(state::Closed { reason, .. }) => {
-							if space_id == SpaceId::Data || reason.is_transport_layer() {
-								reason.encode(buf, max_frame_size)
-							} else {
-								frame::ConnectionClose {
-									error_code: TransportErrorCode::APPLICATION_ERROR,
-									frame_type: None,
-									reason: String::new(),
-								}
-								.encode(buf, max_frame_size)
-							}
-						}
-						State::Draining { .. } => frame::ConnectionClose {
-							error_code: TransportErrorCode::NO_ERROR,
-							frame_type: None,
-							reason: String::new(),
-						}
-						.encode(buf, max_frame_size),
-						_ => unreachable!("tried to make a close packet when the connection wasn't closed"),
-					}
-				}
-				if space_id == self.highest_space {
-					// Don't send another close packet
-					self.state.close_sent();
-					// `CONNECTION_CLOSE` is the final packet
-					break;
-				} else {
-					// Send a close frame in every possible space for robustness, per RFC9000
-					// "Immediate Close during the Handshake". Don't bother trying to send anything
-					// else.
-					space_idx += 1;
-					continue;
-				}
-			}
-
-			// Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
-			// validation can occur while the link is saturated. Not in place of ACKs going alone,
-			// as the response counts in flight.
-			if space_id == SpaceId::Data
-				&& !held && num_datagrams == 1
-				&& let current = p.data.remote
-				&& let Some((token, remote)) = p.responses.pop_off_path(current)
-			{
-				// `unwrap` guaranteed to succeed because `builder_storage` was populated just
-				// above.
-				let mut builder = builder_storage.take().unwrap();
-				trace!("PATH_RESPONSE {:08x} (off-path)", token);
-				buf.write(frame::FrameType::PATH_RESPONSE);
-				buf.write(token);
-				self.stats.frame_tx.path_response += 1;
-				builder.pad_to(MIN_INITIAL_SIZE);
-				builder.finish_and_track(
-					now,
-					self,
-					p,
-					others,
-					Some(SentFrames {
-						non_retransmits: true,
-						off_path: true,
-						..SentFrames::default()
-					}),
-					buf,
-				);
-				self.stats.udp_tx.on_sent(1, buf.len());
-				return Some(Transmit {
-					remote,
-					size: buf.len(),
-					ecn: None,
-					segment_size: None,
-					local_ip: p.local_ip,
-					local: p.local,
-				});
-			}
-
-			let sent = self.populate_packet(now, p, others, data, space_id, buf, builder, bandwidth_probe);
-			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
-
-			// ACK-only packets should only be sent when explicitly allowed. If we write them due to
-			// any other reason, there is a bug which leads to one component announcing write
-			// readiness while not writing any data. This degrades performance. The condition is
-			// only checked if the full MTU is available and when potentially large fixed-size
-			// frames aren't queued, so that lack of space in the datagram isn't the reason for just
-			// writing ACKs.
-			debug_assert!(
-				!(sent.is_ack_only(&self.streams)
-					&& !can_send.acks
-					&& can_send.other
-					&& (buf_capacity - builder.datagram_start) == p.data.current_mtu() as usize
-					&& self.streams.datagram_bytes() == 0),
-				"SendableFrames was {can_send:?}, but only ACKs have been written"
-			);
-			pad_datagram |= sent.requires_padding;
-			challenge_datagram |= sent.path_challenge;
-
-			if sent.largest_acked.is_some() {
-				p.spaces[space_id].pending_acks.acks_sent();
-				// The timer and the bundling delay belong to 1-RTT ACKs alone
-				if space_id == SpaceId::Data {
-					let delay = self.next_bundled_ack_delay(p);
-					p.timers.stop(PathTimer::MaxAckDelay);
-					p.next_bundled_ack_time = Some(now.saturating_add(delay));
-				}
-			}
-
-			// Keep information about the packet around until it gets finalized
-			sent_frames = Some(sent);
-
-			// The data a limit held back waits for it to clear, behind the ACKs that went alone
-			if held {
-				break;
-			}
-
-			// Don't increment space_idx.
-			// We stay in the current space and check if there is more data to send.
-		}
-
-		// Finish the last packet
-		if let Some(mut builder) = builder_storage {
-			if pad_datagram {
-				Self::pad_datagram(
-					p,
-					&mut builder,
-					min_mtu,
-					buf_capacity - datagram_start,
-					challenge_datagram,
-				);
-			}
-
-			// If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,
-			// then padding it to `segment_size` would risk failure to recover from a reduction in
-			// path MTU.
-			// Loss probes are the only packets for which we might grow `buf_capacity`
-			// by less than `segment_size`.
-			if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
-				builder.pad_to(segment_size as u16);
-			}
-
-			builder.finish_and_track(now, self, p, others, sent_frames, buf);
-
-			self.qlog
-				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
-		}
-
-		// Exhausting the packet spaces also catches a partial poll that drains the source.
-		// A full local send buffer prevents writes from reaching this queue; it is a sender
-		// limit, not evidence that the application has no more data.
-		// A path that carries no data is never limited by anything else
-		let app_limited =
-			!data || rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
-		p.app_limited = app_limited;
-		if app_limited {
-			p.data.congestion.on_app_limited(p.data.in_flight.bytes);
-		} else if probe_filled {
-			p.data.congestion.on_probe_filled(p.data.in_flight.bytes);
-		}
-
-		if cwnd_blocked {
-			p.data.congestion.on_cwnd_limited();
-		}
-		// A full window outranks the pacer: the pacer only matters once the window opens. The
-		// check charged a packet still being built a whole segment, so the window is full only if
-		// the finished packets left no room for another.
-		let limit = match (cwnd_blocked && p.data.window_full(), pacing_until) {
-			(true, _) => Some(CongestionLimit::Window),
-			(false, Some(until)) => Some(CongestionLimit::Pacing { until }),
-			(false, None) => None,
-		};
-		p.congestion_wait = limit.map(|limit| (now, limit));
-
-		// Send MTU probe if necessary. Only probe validated paths: probes bypass the
-		// anti-amplification check above, and until a migrated path is validated, its budget is
-		// needed for PATH_CHALLENGE. One still challenged again after a short challenge has not
-		// shown it carries `min_mtu`, let alone more. Whatever held this call's data back holds
-		// the probe too.
-		if buf.is_empty()
-			&& self.state.is_established()
-			&& p.data.validated
-			&& p.data.challenge.is_none()
-			&& !send_blocked
-			&& !rate_blocked
-			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
-			&& self.mtu_probe_cleared(now, p, probe_size)
-		{
-			let space_id = SpaceId::Data;
-			let buf_capacity = probe_size as usize;
-			buf.reserve(buf_capacity);
-
-			let mut builder = PacketBuilder::new(now, space_id, dst_cid, buf, buf_capacity, 0, true, self, p, others)?;
-			let pn = builder.exact_number;
-
-			// We implement MTU probes as ping packets padded up to the probe size
-			buf.write(frame::FrameType::PING);
-			self.stats.frame_tx.ping += 1;
-
-			// If supported by the peer, we want no delays to the probe's ACK
-			if self.peer_supports_ack_frequency() {
-				buf.write(frame::FrameType::IMMEDIATE_ACK);
-				self.stats.frame_tx.immediate_ack += 1;
-			}
-
-			builder.pad_to(probe_size);
-			let sent_frames = SentFrames {
-				non_retransmits: true,
-				..Default::default()
-			};
-			builder.finish_and_track(now, self, p, others, Some(sent_frames), buf);
-			p.data.mtud.on_probe_sent(pn, probe_size);
-			p.stats.sent_plpmtud_probes += 1;
-			num_datagrams = 1;
-
-			trace!(?probe_size, "writing MTUD probe");
-		}
-
-		if buf.is_empty() {
-			return None;
-		}
-
-		trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
-		self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
-
-		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
-		Some(Transmit {
-			remote: p.data.remote,
-			size: buf.len(),
-			ecn: if p.data.sending_ecn {
-				Some(EcnCodepoint::Ect0)
-			} else {
-				None
-			},
-			segment_size: match num_datagrams {
-				1 => None,
-				_ => Some(segment_size),
-			},
-			local_ip: p.local_ip,
-			local: p.local,
-		})
-	}
-
-	/// Whether an MTU probe of `size` bytes may go now: it is ack-eliciting data like any other,
-	/// so the congestion window, the pacer, and the send rate cap hold it back too
-	fn mtu_probe_cleared(&mut self, now: Instant, p: &mut Path, size: u16) -> bool {
-		let size = u64::from(size);
-		if p.data.in_flight.bytes + size > p.data.congestion.window() {
-			return false;
-		}
-		let delay = p
-			.data
-			.congestion
-			.pace(now, size)
-			.or_else(|| self.send_rate.as_mut().and_then(|cap| cap.delay(now, size)));
-		if let Some(delay) = delay {
-			self.timers.set(Timer::Pacing, delay);
-			return false;
-		}
-		true
-	}
-
-	/// Pad a datagram to `min_mtu`, or to its `room` when the anti-amplification limit shrank it
-	/// below that. RFC 9000 §8.2.1 exempts such a datagram from padding, and padding past its end
-	/// would run into frames written to fill it; a challenge sent in one is marked short.
-	fn pad_datagram(p: &mut Path, builder: &mut PacketBuilder, min_mtu: u16, room: usize, challenge: bool) {
-		let room = u16::try_from(room).unwrap_or(u16::MAX);
-		if room < min_mtu
-			&& challenge
-			&& let Some(challenge) = &mut p.data.challenge
-		{
-			challenge.short = true;
-		}
-		builder.pad_to(min_mtu.min(room));
-	}
-
-	/// Send PATH_CHALLENGE for a previous path if necessary
-	fn send_path_challenge(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		others: &mut Others<'_, Path>,
-		buf: &mut Vec<u8>,
-	) -> Option<Transmit> {
-		let (prev_cid, prev_path) = p.prev.as_deref_mut()?;
-		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending)?;
-		challenge.pending = false;
-		let token = challenge.token;
-		let remote = prev_path.remote;
-		let prev_cid = *prev_cid;
-		debug_assert_eq!(
-			self.highest_space,
-			SpaceId::Data,
-			"PATH_CHALLENGE queued without 1-RTT keys"
-		);
-		buf.reserve(MIN_INITIAL_SIZE as usize);
-
-		let buf_capacity = buf.capacity();
-
-		// Use the previous CID to avoid linking the new path with the previous path. We
-		// don't bother accounting for possible retirement of that prev_cid because this is
-		// sent once, immediately after migration, when the CID is known to be valid. Even
-		// if a post-migration packet caused the CID to be retired, it's fair to pretend
-		// this is sent first.
-		let mut builder = PacketBuilder::new(
-			now,
-			SpaceId::Data,
-			prev_cid,
-			buf,
-			buf_capacity,
-			0,
-			false,
-			self,
-			p,
-			others,
-		)?;
-		trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
-		buf.write(frame::FrameType::PATH_CHALLENGE);
-		buf.write(token);
-		self.stats.frame_tx.path_challenge += 1;
-
-		// An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
-		// to at least the smallest allowed maximum datagram size of 1200 bytes,
-		// unless the anti-amplification limit for the path does not permit
-		// sending a datagram of this size
-		builder.pad_to(MIN_INITIAL_SIZE);
-
-		builder.finish(self, now, buf);
-		self.stats.udp_tx.on_sent(1, buf.len());
-
-		Some(Transmit {
-			remote,
-			size: buf.len(),
-			ecn: None,
-			segment_size: None,
-			local_ip: p.local_ip,
-			local: p.local,
-		})
-	}
-
-	/// Indicate what types of frames are ready to send for the given space
-	///
-	/// A path that carries no `data` has only its own frames to send.
-	fn space_can_send(
-		&mut self,
-		p: &Path,
-		others: &Others<'_, Path>,
-		data: bool,
-		space_id: SpaceId,
-		frame_space_1rtt: usize,
-	) -> SendableFrames {
-		if self.spaces[space_id].crypto.is_none() {
-			// No keys available for this space
-			return SendableFrames::empty();
-		}
-		let numbers = &p.spaces[space_id];
-		let mut can_send = match data {
-			true => self.spaces[space_id].can_send(numbers, &self.streams),
-			false => SendableFrames {
-				acks: numbers.pending_acks.can_send(),
-				other: numbers.ping_pending || numbers.immediate_ack_pending,
-			},
-		};
-		if space_id == SpaceId::Data {
-			can_send.other |= self.can_send_1rtt(p, data, frame_space_1rtt);
-			// The data path acknowledges for the abandoned paths, which send nothing more
-			can_send.acks |= data
-				&& !others.is_empty()
-				&& others
-					.values()
-					.any(|p| !p.is_open() && p.spaces[SpaceId::Data].pending_acks.can_send());
-		}
-		can_send
-	}
-
-	/// The delay to wait after sending an ACK before bundling the next one.
-	///
-	/// This delay prevents waste of peer's resources with processing bundled
-	/// ACKs unnecessarily frequently.
-	///
-	/// If we receive an ack-eliciting packet while this delay is still pending,
-	/// `next_bundled_ack_time` is reset to `now`, which means this delay will be ignored.
-	/// So this delay only matters when we keep sending but stop receiving ack-eliciting
-	/// packets for a while.
-	///
-	/// This should be at least `RTT + peer's max_ack_delay`: since a bundled ACK frame rides
-	/// along with an ack-eliciting frame, the packet carrying it is itself ack-eliciting.
-	/// We should give the peer enough time to acknowledge it.
-	/// Otherwise, we risk bundling another ACK before the peer has even had a chance
-	/// to acknowledge the previous one, which is a waste of remote peer's resources.
-	fn next_bundled_ack_delay(&self, p: &Path) -> Duration {
-		p.data.rtt.get() + self.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
-	}
-
-	/// Send the PING-only probe [`Self::probe`] queued on `path`, ahead of anything the
-	/// congestion window or pacer holds back
-	///
-	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
-	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window; the send
-	/// rate cap, a local policy rather than the path's, still holds it. It carries
-	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
-	/// `hard` closes the connection. They stay tracked, so an outage's probes are declared lost
-	/// with the rest and count toward persistent congestion, but only the latest
-	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
-	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
-	fn send_keep_alive_probe(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		others: &mut Others<'_, Path>,
-		buf: &mut Vec<u8>,
-	) -> Option<Transmit> {
-		if !p.keep_alive_probe || self.spaces[SpaceId::Data].crypto.is_none() {
-			return None;
-		}
-		// A path not yet validated gets its probe once it can afford one.
-		if p.data.anti_amplification_blocked(u64::from(self.config.min_mtu)) {
-			return None;
-		}
-		let dst_cid = self.cids.get(p.id)?.remote.as_ref()?.active();
-		// The send rate cap holds it as it holds a PTO's probe: the cap refills with time, so the
-		// probe only waits.
-		if let Some(at) = self
-			.send_rate
-			.as_mut()
-			.and_then(|cap| cap.delay(now, KEEP_ALIVE_PROBE_SIZE))
-		{
-			self.timers.set(Timer::KeepAliveProbe, at);
-			return None;
-		}
-		// Another path's probe the cap held back still needs its wake
-		if !others.values().any(|p| p.keep_alive_probe) {
-			self.timers.stop(Timer::KeepAliveProbe);
-		}
-		p.keep_alive_probe = false;
-		if p.keep_alive_probes_sent.len() >= MAX_TRACKED_PROBES
-			&& let Some(old) = p.keep_alive_probes_sent.pop_front()
-			&& let Some(packet) = p.spaces[SpaceId::Data].sent_packets.remove(old)
-		{
-			p.remove_in_flight(&packet);
-		}
-
-		let buf_capacity = usize::from(p.data.current_mtu());
-		buf.reserve(buf_capacity);
-		let builder = PacketBuilder::new(now, SpaceId::Data, dst_cid, buf, buf_capacity, 0, true, self, p, others)?;
-		trace!(path = %p.id, "sending keep-alive probe");
-		buf.write(frame::FrameType::PING);
-		self.stats.frame_tx.ping += 1;
-		p.keep_alive_probes_sent.push_back(builder.exact_number);
-		builder.finish_and_track(
-			now,
-			self,
-			p,
-			others,
-			Some(SentFrames {
-				non_retransmits: true,
-				..SentFrames::default()
-			}),
-			buf,
-		);
-		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
-		self.stats.udp_tx.on_sent(1, buf.len());
-		Some(Transmit {
-			remote: p.data.remote,
-			size: buf.len(),
-			ecn: p.data.sending_ecn.then_some(EcnCodepoint::Ect0),
-			segment_size: None,
-			local_ip: p.local_ip,
-			local: p.local,
-		})
-	}
-
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "private plumbing; a single-use argument struct would only rename the parameters"
-	)]
-	fn populate_packet(
-		&mut self,
-		now: Instant,
-		p: &mut Path,
-		others: &mut Others<'_, Path>,
-		data: bool,
-		space_id: SpaceId,
-		buf: &mut Vec<u8>,
-		builder: &PacketBuilder,
-		bandwidth_probe: bool,
-	) -> SentFrames {
-		let (max_size, pn) = (builder.max_size, builder.exact_number);
-		let mut sent = SentFrames::default();
-		// The data path acknowledges for the abandoned paths, which send nothing more
-		let abandoned_acks = data && space_id == SpaceId::Data && !others.is_empty();
-		// The ACK_FREQUENCY this packet carries, which every path's controller hears once the
-		// path is no longer borrowed
-		let mut ack_frequency_update = None;
-		let space = &mut self.spaces[space_id];
-		let numbers = &mut p.spaces[space_id];
-		numbers.pending_acks.maybe_ack_non_eliciting();
-
-		let pre_payload_len = buf.len();
-		// A packet planned as ACK-only skipped the limits on ack-eliciting packets, so it must
-		// stay that way (RFC 9002 §7): every other frame waits for a packet the limits let through.
-		let ack_eliciting = builder.ack_eliciting;
-
-		// HANDSHAKE_DONE
-		if data && ack_eliciting && mem::replace(&mut space.pending.handshake_done, false) {
-			buf.write(frame::FrameType::HANDSHAKE_DONE);
-			sent.retransmits.get_or_create().handshake_done = true;
-			// This is just a u8 counter and the frame is typically just sent once
-			self.stats.frame_tx.handshake_done = self.stats.frame_tx.handshake_done.saturating_add(1);
-		}
-
-		// PING
-		if ack_eliciting && mem::replace(&mut numbers.ping_pending, false) {
-			trace!("PING");
-			buf.write(frame::FrameType::PING);
-			sent.non_retransmits = true;
-			self.stats.frame_tx.ping += 1;
-		}
-
-		// IMMEDIATE_ACK
-		if ack_eliciting && mem::replace(&mut numbers.immediate_ack_pending, false) {
-			trace!("IMMEDIATE_ACK");
-			buf.write(frame::FrameType::IMMEDIATE_ACK);
-			sent.non_retransmits = true;
-			self.stats.frame_tx.immediate_ack += 1;
-		}
-
-		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
-		if data && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
-			let sequence_number = self.ack_frequency.next_sequence_number();
-
-			// Safe to unwrap because this is always provided when ACK frequency is enabled
-			let config = self.config.ack_frequency.as_ref().unwrap();
-
-			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-			let max_ack_delay = self
-				.ack_frequency
-				.candidate_max_ack_delay(p.data.rtt.get(), config, &self.peer_params);
-
-			trace!(?max_ack_delay, "ACK_FREQUENCY");
-
-			frame::AckFrequency {
-				sequence: sequence_number,
-				ack_eliciting_threshold: config.ack_eliciting_threshold,
-				request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
-				reordering_threshold: config.reordering_threshold,
-			}
-			.encode(buf);
-
-			sent.retransmits.get_or_create().ack_frequency = true;
-
-			self.ack_frequency
-				.ack_frequency_sent(p.id, pn, sequence_number, max_ack_delay);
-			ack_frequency_update = Some((config.ack_eliciting_threshold.into_inner(), max_ack_delay));
-			self.stats.frame_tx.ack_frequency += 1;
-		}
-		let numbers = &mut p.spaces[space_id];
-
-		// Only path 0's 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
-		let mut timestamps = self
-			.receive_timestamps
-			.as_mut()
-			.filter(|_| space_id == SpaceId::Data && p.id == PathId::ZERO);
-		// Path 0 keeps acknowledging with ACK, which RFC 10069 section 2.3 still lets it, so a
-		// connection that negotiated multipath sends what it would without until it opens a path
-		let ack_path = (space_id == SpaceId::Data && p.id != PathId::ZERO).then_some(p.id);
-
-		// ACK, its receive timestamps leaving half the room to the frames that follow
-		if numbers.pending_acks.can_send() {
-			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
-			Self::try_populate_acks(
-				now,
-				ack_path,
-				p.receiving_ecn,
-				timestamps.as_deref_mut(),
-				&mut sent,
-				numbers,
-				buf,
-				&mut self.stats,
-				max_size,
-				reserve,
-			);
-		}
-
-		// The abandoned paths send nothing more, so the data path acknowledges for them
-		// (RFC 10069 section 3.4.3)
-		if abandoned_acks {
-			for abandoned in others.values_mut() {
-				if abandoned.is_open() {
-					continue;
-				}
-				let numbers = &mut abandoned.spaces[SpaceId::Data];
-				if !numbers.pending_acks.can_send_with_other_frames() {
-					continue;
-				}
-				let mut ack = SentFrames::default();
-				Self::try_populate_acks(
-					now,
-					Some(abandoned.id),
-					abandoned.receiving_ecn,
-					None,
-					&mut ack,
-					numbers,
-					buf,
-					&mut self.stats,
-					max_size,
-					0,
-				);
-				if ack.largest_acked.is_some() {
-					numbers.pending_acks.acks_sent();
-				}
-			}
-		}
-
-		// A frame that rides along, such as the challenge an unvalidated path repeats, waits too
-		if !ack_eliciting {
-			Self::ack_frequency_heard(p, others, ack_frequency_update);
-			return sent;
-		}
-
-		// PATH_CHALLENGE
-		if buf.len() + 9 < max_size && space_id == SpaceId::Data {
-			// Transmit challenges with every outgoing frame on an unvalidated path
-			if let Some(challenge) = &mut p.data.challenge {
-				// But only send a packet solely for that purpose at most once
-				challenge.pending = false;
-				let token = challenge.token;
-				sent.non_retransmits = true;
-				sent.requires_padding = true;
-				sent.path_challenge = true;
-				trace!("PATH_CHALLENGE {:08x}", token);
-				buf.write(frame::FrameType::PATH_CHALLENGE);
-				buf.write(token);
-				self.stats.frame_tx.path_challenge += 1;
-			}
-		}
-
-		// PATH_RESPONSE, one for each challenge received on this path
-		let remote = p.data.remote;
-		while buf.len() + 9 < max_size
-			&& space_id == SpaceId::Data
-			&& let Some(token) = p.responses.pop_on_path(remote)
-		{
-			sent.non_retransmits = true;
-			sent.requires_padding = true;
-			trace!("PATH_RESPONSE {:08x}", token);
-			buf.write(frame::FrameType::PATH_RESPONSE);
-			buf.write(token);
-			self.stats.frame_tx.path_response += 1;
-		}
-
-		// Everything that follows belongs to the connection, and goes on the data path alone
-		if !data {
-			return sent;
-		}
-
-		// CRYPTO
-		while buf.len() + frame::Crypto::SIZE_BOUND < max_size {
-			let Some(mut frame) = space.pending.crypto.pop_front() else {
-				break;
-			};
-
-			// Calculate the maximum amount of crypto data we can store in the buffer.
-			// Since the offset is known, we can reserve the exact size required to encode it.
-			// For length we reserve 2bytes which allows to encode up to 2^14,
-			// which is more than what fits into normally sized QUIC frames.
-			let max_crypto_data_size = max_size
-                - buf.len()
-                - 1 // Frame Type
-                - VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
-                - 2; // Maximum encoded length for frame size, given we send less than 2^14 bytes
-
-			let len = frame.data.len().min(2usize.pow(14) - 1).min(max_crypto_data_size);
-
-			let data = frame.data.split_to(len);
-			let truncated = frame::Crypto {
-				offset: frame.offset,
-				data,
-			};
-			trace!("CRYPTO: off {} len {}", truncated.offset, truncated.data.len());
-			truncated.encode(buf);
-			self.stats.frame_tx.crypto += 1;
-			sent.retransmits.get_or_create().crypto.push_back(truncated);
-			if !frame.data.is_empty() {
-				frame.offset += len as u64;
-				space.pending.crypto.push_front(frame);
-			}
-		}
-
-		if space_id == SpaceId::Data {
-			self.streams.write_control_frames(
-				buf,
-				&mut space.pending,
-				&mut sent.retransmits,
-				&mut self.stats.frame_tx,
-				max_size,
-			);
-		}
-
-		// NEW_CONNECTION_ID, and PATH_NEW_CONNECTION_ID for the other paths
-		while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
-			let Some(issued) = space.pending.new_cids.pop() else {
-				break;
-			};
-			// A path freed since needs none
-			let Some(cids) = self.cids.get(issued.path) else {
-				continue;
-			};
-			trace!(
-				path = %issued.path,
-				sequence = issued.sequence,
-				id = %issued.id,
-				"NEW_CONNECTION_ID"
-			);
-			NewConnectionId {
-				path: (issued.path != PathId::ZERO).then(|| issued.path.into()),
-				sequence: issued.sequence,
-				retire_prior_to: cids.local.retire_prior_to(),
-				id: issued.id,
-				reset_token: issued.reset_token,
-			}
-			.encode(buf);
-			sent.retransmits.get_or_create().new_cids.push(issued);
-			self.stats.frame_tx.new_connection_id += 1;
-		}
-
-		// RETIRE_CONNECTION_ID, and PATH_RETIRE_CONNECTION_ID for the other paths
-		while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
-			let Some((retired, seq)) = space.pending.retire_cids.pop() else {
-				break;
-			};
-			trace!(path = %retired, sequence = seq, "RETIRE_CONNECTION_ID");
-			frame::encode_retire_connection_id((retired != PathId::ZERO).then(|| retired.into()), seq, buf);
-			sent.retransmits.get_or_create().retire_cids.push((retired, seq));
-			self.stats.frame_tx.retire_connection_id += 1;
-		}
-
-		// NEW_TOKEN
-		while let Some(remote_addr) = space.pending.new_tokens.pop() {
-			debug_assert_eq!(space_id, SpaceId::Data);
-			let ConnectionSide::Server { server_config } = &self.side else {
-				panic!("NEW_TOKEN frames should not be enqueued by clients");
-			};
-
-			if !(p.is_open() && p.data.remote == remote_addr)
-				&& !others.values().any(|p| p.is_open() && p.data.remote == remote_addr)
-			{
-				// NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
-				// useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
-				// frames upon an path change. Instead, when the new path becomes validated,
-				// NEW_TOKEN frames may be enqueued for the new path instead.
-				continue;
-			}
-
-			let token = Token::new(
-				TokenPayload::Validation {
-					ip: remote_addr.ip(),
-					issued: kio::clock::wall(),
-				},
-				&mut self.rng,
-			);
-			let new_token = NewToken {
-				token: token.encode(&*server_config.token_key).into(),
-			};
-
-			if buf.len() + new_token.size() >= max_size {
-				space.pending.new_tokens.push(remote_addr);
-				break;
-			}
-
-			new_token.encode(buf);
-			sent.retransmits.get_or_create().new_tokens.push(remote_addr);
-			self.stats.frame_tx.new_token += 1;
-		}
-
-		// The multipath frames (RFC 10069 section 4)
-		if space_id == SpaceId::Data && self.multipath.is_some() {
-			Connection::populate_multipath(
-				multipath::Frames {
-					pending: &mut self.spaces[SpaceId::Data].pending,
-					multipath: self.multipath.as_deref(),
-					held: p,
-					others,
-					cids: &self.cids,
-					stats: &mut self.stats.frame_tx,
-				},
-				&mut sent,
-				buf,
-				max_size,
-			);
-		}
-
-		// STREAM and DATAGRAM, interleaved in schedule order
-		if space_id == SpaceId::Data {
-			let written = self
-				.streams
-				.write_frames(buf, pre_payload_len..max_size, self.config.send_fairness);
-			sent.stream_frames = written.streams;
-			sent.non_retransmits |= written.datagrams > 0;
-			// Only a packet with nothing new to send probes, so its STREAM frames are all
-			// duplicates
-			if bandwidth_probe {
-				debug_assert!(sent.stream_frames.is_empty());
-				sent.stream_frames =
-					self.bandwidth_probe
-						.write(&p.spaces[SpaceId::Data].sent_packets, &self.streams, buf, max_size);
-				debug_assert!(
-					!sent.stream_frames.is_empty(),
-					"a probe found no in-flight data to resend"
-				);
-				sent.bandwidth_probe = true;
-			}
-			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
-			self.stats.frame_tx.datagram += written.datagrams;
-		}
-
-		// Bundle ACK with other frames when there is room for them.
-		// We want to reuse encryption and underlying protocol overhead,
-		// but sending multiple ACKs for a single incoming packet is a waste of peer's resources,
-		// so we have next_bundled_ack_time to control when to send ACKs. It spaces out 1-RTT ACKs
-		// alone: the handshake spaces acknowledge every packet at once anyway.
-		let any_frames_sent = buf.len() > pre_payload_len;
-		let numbers = &mut p.spaces[space_id];
-		if any_frames_sent
-			&& sent.largest_acked.is_none()
-			&& (space_id != SpaceId::Data || p.next_bundled_ack_time.is_some_and(|time| time <= now))
-			&& numbers.pending_acks.can_send_with_other_frames()
-		{
-			Self::try_populate_acks(
-				now,
-				ack_path,
-				p.receiving_ecn,
-				timestamps,
-				&mut sent,
-				numbers,
-				buf,
-				&mut self.stats,
-				max_size,
-				0,
-			);
-		}
-
-		Self::ack_frequency_heard(p, others, ack_frequency_update);
-		sent
-	}
-
-	/// The peer's acknowledgements of every path follow an ACK_FREQUENCY, so every path's
-	/// controller hears the one a packet carried, as `(threshold, max_ack_delay)`
-	fn ack_frequency_heard(p: &mut Path, others: &mut Others<'_, Path>, update: Option<(u64, Duration)>) {
-		if let Some((threshold, max_ack_delay)) = update {
-			p.data.congestion.on_ack_frequency_update(threshold, max_ack_delay);
-			others
-				.values_mut()
-				.for_each(|p| p.data.congestion.on_ack_frequency_update(threshold, max_ack_delay));
-		}
-	}
-
-	/// Tries to write pending ACKs into a buffer if there is enough space: a PATH_ACK when it
-	/// names a `path`
-	///
-	/// If the ACK frame does not fit into the buffer, the ACK frame will not
-	/// be sent at all.
-	///
-	/// This method assumes ACKs are pending, and should only be called if
-	/// `!PendingAcks::ranges().is_empty()` returns `true`.
-	///
-	/// Receive timestamps leave `reserve` bytes free for the frames that follow.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "an associated function, so a caller can lend it disjoint fields of the connection"
-	)]
-	fn try_populate_acks(
-		now: Instant,
-		path: Option<PathId>,
-		receiving_ecn: bool,
-		timestamps: Option<&mut receive_timestamps::Log>,
-		sent: &mut SentFrames,
-		space: &mut NumberSpace,
-		buf: &mut Vec<u8>,
-		stats: &mut Counters,
-		max_size: usize,
-		reserve: usize,
-	) {
-		debug_assert!(!space.pending_acks.ranges().is_empty());
-
-		let ecn = if receiving_ecn { Some(&space.ecn_counters) } else { None };
-
-		let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
-
-		// TODO: This should come from `transport::Config` if that gets configurable.
-		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
-		let delay = delay_micros >> ack_delay_exp.into_inner();
-
-		trace!(
-			?path,
-			"ACK {:?}, Delay = {}us",
-			space.pending_acks.ranges(),
-			delay_micros
-		);
-
-		let no_acks_len = buf.len();
-		let ranges = space.pending_acks.ranges();
-		// Timestamps fill the space left after the ranges, rather than a packet of their own
-		let mut report = timestamps.as_deref().is_some_and(|log| log.any(ranges));
-		frame::Ack::encode(path, delay as _, ranges, ecn, report, buf);
-		// The Receive Timestamps field takes a byte for its count at least; with no room for it,
-		// the ACK goes without the field
-		let room = max_size.saturating_sub(reserve).saturating_sub(buf.len());
-		if report && room == 0 {
-			report = false;
-			buf.truncate(no_acks_len);
-			frame::Ack::encode(path, delay as _, ranges, ecn, false, buf);
-		}
-		if buf.len() > max_size {
-			// The ACK frame is too large. Remove it.
-			buf.truncate(no_acks_len);
-			return;
-		}
-		if let Some(log) = timestamps {
-			if report {
-				log.encode(ranges, room, buf);
-			}
-			log.clear();
-		}
-		sent.largest_acked = space.pending_acks.ranges().max();
-		stats.frame_tx.acks += 1;
-	}
-
-	/// Whether `path` has 1-RTT frames to send: the connection's data when it carries `data`, and
-	/// its own challenges and responses
-	///
-	/// See also `self.space(SpaceId::Data).can_send()`
-	#[inline]
-	fn can_send_1rtt(&self, p: &Path, data: bool, max_size: usize) -> bool {
-		(data && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
-			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
-			|| p.prev
-				.as_deref()
-				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
-			|| !p.responses.is_empty()
-	}
-
-	fn peer_supports_ack_frequency(&self) -> bool {
-		self.peer_params.min_ack_delay.is_some()
-	}
-
-	fn update_keys(&mut self, end_packet: Option<(PathId, u64, Instant)>, remote: bool) {
-		trace!("executing key update");
-		// Generate keys for the key phase after the one we're switching to, store them in
-		// `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
-		// `prev_crypto`.
-		let new = self.crypto.next_1rtt_keys().expect("only called for `Data` packets");
-		self.key_phase_size = new.local.confidentiality_limit().saturating_sub(KEY_UPDATE_MARGIN);
-		let old = mem::replace(
-			&mut self.spaces[SpaceId::Data]
-				.crypto
-				.as_mut()
-				.unwrap() // safe because update_keys() can only be triggered by short packets
-				.packet,
-			mem::replace(self.next_crypto.as_mut().unwrap(), new),
-		);
-		self.spaces[SpaceId::Data].sent_with_keys = 0;
-		self.prev_crypto = Some(PrevCrypto {
-			crypto: old,
-			end_packet,
-			update_unacked: remote,
-		});
-		self.key_phase = !self.key_phase;
-	}
-
-	/// Update traffic keys before the peer asks, as the confidentiality limit nears
-	fn force_key_update(&mut self) {
-		if !self.state.is_established() {
-			debug!("ignoring forced key update in illegal state");
-			return;
-		}
-		if self.prev_crypto.is_some() {
-			// We already just updated, or are currently updating, the keys. Concurrent key updates
-			// are illegal.
-			debug!("ignoring redundant forced key update");
-			return;
-		}
-		self.update_keys(None, false);
-	}
-
-	/// Stop every timer, `p`'s and the `others`' too, as the connection closes
-	fn close_common(&mut self, p: &mut Path, others: &mut Others<'_, Path>) {
-		trace!("connection closed");
-		for &timer in &Timer::VALUES {
-			self.timers.stop(timer);
-		}
-		p.stop_timers();
-		others.values_mut().for_each(Path::stop_timers);
-	}
-
-	/// Start the closing period, which outlasts the slowest path's late packets (RFC 10069
-	/// section 2.6): `max_pto` is the longest of the paths' in the highest space
-	fn set_close_timer(&mut self, now: Instant, max_pto: Duration) {
-		self.timers.set(Timer::Close, now.saturating_add(3 * max_pto));
-	}
-
-	fn close_inner(&mut self, now: Instant, p: &mut Path, others: &mut Others<'_, Path>, reason: Close) {
-		let was_closed = self.state.is_closed();
-		if !was_closed {
-			// A peer that never answered the handshake will not answer the close either, so
-			// only the close timer would end the connection's activity. The closing period
-			// still answers a late reply; it just no longer holds up a shutdown.
-			let unanswered = matches!(&self.state, State::Handshake(state) if !state.rem_cid_set);
-			self.close_common(p, others);
-			self.set_close_timer(now, self.max_pto(p, others, self.highest_space));
-			self.state = State::Closed(state::Closed {
-				reason,
-				send_close: true,
-			});
-			if unanswered {
-				self.report_draining();
-			}
-		}
-	}
-
-	/// Terminate the connection instantly, without sending a close packet
-	fn kill(&mut self, p: &mut Path, others: &mut Others<'_, Path>, reason: Error) {
-		self.close_common(p, others);
-		self.lose(reason);
-		self.state = State::Drained;
-		self.report_draining();
-		self.endpoint_events.push_back(EndpointEventInner::Drained);
-	}
-
-	/// Tell the endpoint the connection is no longer active, the first time it stops being so
-	fn report_draining(&mut self) {
-		if !mem::replace(&mut self.draining_reported, true) {
-			self.endpoint_events.push_back(EndpointEventInner::Draining);
-		}
-	}
-
-	/// Record why the connection was lost, failing every wait once it drains what it can
-	///
-	/// The first reason sticks, as [`Connection::error`] and [`Connection::poll_closed`] report it.
-	fn lose(&mut self, reason: Error) {
-		self.streams.waits.lose(reason);
 	}
 }
 
@@ -6164,7 +6053,7 @@ mod tests {
 			}
 			let mut sent = SentFrames::default();
 			let mut buf = Vec::new();
-			Core::try_populate_acks(
+			Connection::try_populate_acks(
 				now,
 				None,
 				false,

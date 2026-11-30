@@ -18,8 +18,8 @@ use rand::RngExt;
 use tracing::{debug, trace};
 
 use super::{
-	Challenge, Connection, Error, FrameStats, Lifecycle, Others, Path, PathData, PathMap, PathStats, PathTimer,
-	SentFrames, bandwidth_probe,
+	Challenge, Connection, Error, FrameStats, Lifecycle, Path, PathData, PathMap, PathStats, PathTimer, SentFrames,
+	bandwidth_probe,
 	cid_state::CidState,
 	spaces::{PacketNumberFilter, Retransmits},
 };
@@ -370,9 +370,9 @@ impl Connection {
 		}
 		let pto = path.data.rtt.pto_base() + self.core.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
-		let path = self.paths.insert(id, path);
-		self.core.reset_path_idle(now, path);
+		self.paths.insert(id, path);
 		self.register_reset_token(id);
+		self.reset_path_idle(now, id);
 		self.reset_keep_alive(now, id);
 		self.arm_liveness(Some(id));
 		self.report(id);
@@ -789,15 +789,10 @@ impl Connection {
 		let Frames {
 			pending,
 			multipath,
-			held,
-			others,
+			paths,
 			cids,
 			stats,
 		} = frames;
-		let path_of = |id: PathId| match held.id == id {
-			true => Some(held),
-			false => others.get(id),
-		};
 		let (Some(mp), Some(pending)) = (multipath, pending.multipath.as_deref_mut()) else {
 			return;
 		};
@@ -807,7 +802,7 @@ impl Connection {
 			let Some((path, error_code)) = pending.abandon.pop() else {
 				break;
 			};
-			if path_of(path).is_none() && !mp.is_retired(path) {
+			if !paths.contains(path) && !mp.is_retired(path) {
 				continue;
 			}
 			trace!(%path, %error_code, "PATH_ABANDON");
@@ -829,7 +824,7 @@ impl Connection {
 			let Some(path) = pending.status.pop() else {
 				break;
 			};
-			let Some(p) = path_of(path).filter(|p| p.is_open()) else {
+			let Some(p) = paths.get(path).filter(|p| p.is_open()) else {
 				continue;
 			};
 			let (status, sequence) = p.status;
@@ -883,9 +878,7 @@ impl Connection {
 pub(super) struct Frames<'a> {
 	pub(super) pending: &'a mut Retransmits,
 	pub(super) multipath: Option<&'a Multipath>,
-	/// The path the packet goes out on, and the connection's others
-	pub(super) held: &'a Path,
-	pub(super) others: &'a Others<'a, Path>,
+	pub(super) paths: &'a PathMap<Path>,
 	pub(super) cids: &'a PathMap<Cids>,
 	pub(super) stats: &'a mut FrameStats,
 }
