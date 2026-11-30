@@ -46,6 +46,10 @@ mod tests {
 		kio::clock::sleep(std::time::Duration::from_millis(12_345)).await;
 		let (_, stamp) = session.send_ping_request().unwrap();
 		assert_eq!(stamp, RtmpTimestamp::new(12_345));
+		// RTMP timestamps wrap every 2^32 milliseconds.
+		kio::clock::sleep(std::time::Duration::from_millis(1 << 32)).await;
+		let (_, stamp) = session.send_ping_request().unwrap();
+		assert_eq!(stamp, RtmpTimestamp::new(12_345));
 
 		let (mut session, _) = ktmp::sessions::ClientSession::new(super::client()).unwrap();
 		kio::clock::sleep(std::time::Duration::from_millis(1_000)).await;

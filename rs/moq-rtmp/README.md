@@ -11,7 +11,7 @@ sibling of `moq-srt`, `moq-cli` HLS import/export, and `moq-webrtc`'s WHIP/WHEP.
 legacy RTMP (H.264 + AAC) and enhanced RTMP (E-RTMP: HEVC, AV1, VP9, Opus, AC-3)
 work in each direction, since the codec handling lives in the `moq-mux` FLV
 demuxer/muxer. Pure Rust: the protocol is provided by
-[`ktmp`](https://crates.io/crates/ktmp), with no librtmp or ffmpeg dependency.
+[`ktmp`](https://github.com/moq-dev/kodecs/tree/main/ktmp), with no librtmp or ffmpeg dependency.
 
 ## Library
 
