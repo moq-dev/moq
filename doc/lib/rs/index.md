@@ -57,8 +57,9 @@ let origin = moq_tokio::origin::spawn();
 
 let client = moq_tokio::connect::Config::default().init(Default::default())?;
 let url = url::Url::parse("https://cdn.moq.dev/anon")?;
-// Reconnects on its own; `closed()` resolves when it gives up.
-let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url);
+// Resolves once the first session is established, or with its error. Reconnects on its own
+// after that; `closed()` resolves when it gives up.
+let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url).await?;
 
 // Subscribe: wait for a route, resolve the broadcast at its path, read the catalog.
 let consumer = origin.consume();

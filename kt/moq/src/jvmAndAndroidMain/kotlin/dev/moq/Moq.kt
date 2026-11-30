@@ -129,9 +129,12 @@ internal constructor(
 
     companion object {
         /**
-         * Connect to a relay at [url] and return a connecting [Moq] connection at once, without
-         * waiting for the dial: await `session.closed()` or watch `session.state()` for its
-         * outcome.
+         * Connect to a relay at [url], returning once the first session is established.
+         *
+         * Throws the first dial's error instead, such as `MoqException.Connect` or a refused
+         * credential (see `isAuth`), and never retries it: call again to retry. Once established,
+         * the session reconnects with backoff unless [ClientConfig.once] is set; watch
+         * `session.state()` for its reconnects. Cancelling the call stops the dial.
          *
          * [config] carries the TLS trust, bind address, protocol versions, QUIC and WebSocket
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side
@@ -142,8 +145,8 @@ internal constructor(
          * [announced] (loopback). Wiring either side opts out and isolates the two directions.
          */
         suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
-            // The session owns its dial and reconnects once started, so the client is released
-            // as soon as it hands the session back.
+            // The session owns its reconnects once established, so the client is released as
+            // soon as it hands the session back.
             Client(config.copy(implementation = implementation(config.implementation))).use {
                 Moq(it.connect(url))
             }

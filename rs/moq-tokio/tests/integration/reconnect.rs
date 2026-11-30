@@ -73,7 +73,7 @@ async fn a_handshake_slower_than_the_retry_window_still_lands() {
 		session = sessions.recv() => {
 			session.expect("server stopped accepting");
 		}
-		res = connection.closed() => panic!("gave up mid-handshake: {res:?}"),
+		res = async { connection.await?.closed().await } => panic!("gave up mid-handshake: {res:?}"),
 		_ = kio::clock::sleep(Duration::from_secs(30)) => panic!("never connected"),
 	}
 	dials.recv().await.expect("proxy stopped");
@@ -90,7 +90,7 @@ async fn the_connect_count_advances_on_reconnect() {
 	let url: url::Url = format!("tcp://localhost:{port}/").parse().expect("parse url");
 	let connection = quick_client(Default::default()).connect(url);
 
-	let connection = kio::clock::timeout(Duration::from_secs(10), connection.established())
+	let connection = kio::clock::timeout(Duration::from_secs(10), connection)
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");
@@ -181,7 +181,7 @@ async fn a_protocol_violation_reconnects() {
 	let (port, mut sessions, task) = spawn_server().await;
 	let connection =
 		quick_client(Default::default()).connect(format!("tcp://127.0.0.1:{port}/").parse::<url::Url>().unwrap());
-	let connection = kio::clock::timeout(Duration::from_secs(10), connection.established())
+	let connection = kio::clock::timeout(Duration::from_secs(10), connection)
 		.await
 		.unwrap()
 		.unwrap();
@@ -218,7 +218,7 @@ async fn a_redirect_to_another_host_is_refused_by_default() {
 		.goaway(moq_net::goaway::Goaway::redirect(format!("tcp://127.0.0.1:{port_b}/")))
 		.expect("send goaway");
 
-	let err = kio::clock::timeout(Duration::from_secs(10), connection.closed())
+	let err = kio::clock::timeout(Duration::from_secs(10), async { connection.await?.closed().await })
 		.await
 		.expect("the refusal never ended the connection")
 		.expect_err("a refused redirect must end with an error");
@@ -278,7 +278,7 @@ async fn a_refused_redirect_skips_configured_fallbacks() {
 		.goaway(moq_net::goaway::Goaway::redirect("tcp://127.0.0.1:1/"))
 		.expect("send goaway");
 
-	let err = kio::clock::timeout(Duration::from_secs(10), connection.closed())
+	let err = kio::clock::timeout(Duration::from_secs(10), async { connection.await?.closed().await })
 		.await
 		.expect("the refusal never ended the connection")
 		.expect_err("a refused redirect must end with an error");
@@ -384,7 +384,7 @@ async fn rides_out_a_drain(backoff: moq_tokio::Backoff, drained: usize) {
 		session = served.recv() => {
 			session.expect("server stopped accepting");
 		}
-		res = connection.closed() => panic!("gave up during the drain: {res:?}"),
+		res = async { connection.await?.closed().await } => panic!("gave up during the drain: {res:?}"),
 		_ = kio::clock::sleep(Duration::from_secs(30)) => panic!("never landed after the drain"),
 	}
 }
@@ -504,7 +504,7 @@ async fn a_redirect_loop_stops_at_the_retry_window() {
 	let (url, mut accepts, _tasks) = ping_pong(false).await;
 	let backoff = bounced_backoff(Duration::from_millis(400), Some(Duration::from_millis(300)));
 	let connection = client(backoff).connect(url);
-	let closed = connection.closed();
+	let closed = async { connection.await?.closed().await };
 	tokio::pin!(closed);
 	for hop in 0.. {
 		tokio::select! {
@@ -528,13 +528,13 @@ async fn a_redirect_loop_stops_at_the_retry_window() {
 /// life. A healthy migration restarts the window, while any hop scored as a loop spends it
 /// and ends the connection, so this fails on a backoff the hops should never take.
 async fn migrates_without_backing_off(
-	connection: moq_tokio::Connection,
+	connection: moq_tokio::Connecting,
 	accepts: &mut tokio::sync::mpsc::UnboundedReceiver<kio::clock::Instant>,
 	hops: usize,
 ) {
 	tokio::select! {
 		_ = redial_waits(accepts, hops) => {}
-		res = connection.closed() => panic!("a migration backed off: {res:?}"),
+		res = async { connection.await?.closed().await } => panic!("a migration backed off: {res:?}"),
 	}
 }
 

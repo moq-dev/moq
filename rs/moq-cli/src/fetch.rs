@@ -98,14 +98,15 @@ async fn fetch(
 			deadline,
 		},
 		async {
-			let connection = connection.clone().established().await.context("failed to connect")?;
+			let connection = connection.clone().await.context("failed to connect")?;
 			anyhow::Ok((origin, connection))
 		},
 		out,
 	)
 	.await;
-	// Keep an independent handle outside the timed operation: cancellation of setup or
-	// a read must still send the session close before the runtime can stop.
+	// Keep an independent handle outside the timed operation: cancellation of a read must
+	// still send the session close before the runtime can stop. A deadline that hit during
+	// setup stops a dial that established nothing.
 	let closed = connection.close().await;
 	client.close().await;
 	result?;
@@ -313,7 +314,6 @@ mod tests {
 				.with_publisher(publisher.origin.consume())
 				.with_reconnect(false)
 				.connect(fixture.url.clone())
-				.established()
 				.await
 				.expect("publisher connects");
 

@@ -65,7 +65,7 @@ fn client() -> moq_tokio::Client {
 }
 
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")

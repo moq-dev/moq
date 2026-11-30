@@ -813,7 +813,7 @@ async fn quic_client_close_drains_migrated_predecessor() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -959,7 +959,7 @@ async fn quic_client_close_keeps_predecessor_handover() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -1164,7 +1164,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 

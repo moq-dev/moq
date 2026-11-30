@@ -1179,7 +1179,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -1247,7 +1247,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/deadline").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// The handshake deadline is an io_uring timer, which a paused tokio clock cannot

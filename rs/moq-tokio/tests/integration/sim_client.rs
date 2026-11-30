@@ -49,6 +49,10 @@ fn transports() {
 						network.path(client, server.addr, |path| *path = lossy.clone());
 						network.path(server.addr, client, |path| *path = lossy);
 					});
+				let connection = kio::clock::timeout(TIMEOUT, connection)
+					.await
+					.expect("never connected")
+					.expect("the dial failed");
 				let groups = kio::clock::timeout(TIMEOUT, async {
 					let session = server.sessions.recv().await.expect("the server stopped");
 					let ((), groups) = futures::join!(publisher.run(), read(&server.origin));
@@ -91,7 +95,7 @@ fn happy_eyeballs() {
 				network.path(server, client, |p| *p = path);
 			}
 		});
-		let connection = kio::clock::timeout(TIMEOUT, connection.established())
+		let connection = kio::clock::timeout(TIMEOUT, connection)
 			.await
 			.expect("never connected")
 			.expect("the dial failed");
@@ -123,6 +127,10 @@ fn reconnect() {
 		let tls = identity();
 		let mut server = Server::with_identity(&network, addr, tls.clone()).await;
 		let (connection, publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("the dial failed");
 		let _publisher = publisher;
 		let session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
 			.await
@@ -224,7 +232,7 @@ fn publish(
 	scheme: &str,
 	fingerprints: &[String],
 	paths: impl FnOnce(SocketAddr),
-) -> (moq_tokio::Connection, Publisher) {
+) -> (moq_tokio::Connecting, Publisher) {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.bind = Some(SocketAddr::new(CLIENT, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();

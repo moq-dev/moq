@@ -83,7 +83,6 @@ fn sessions_without_a_runtime() {
 				.with_subscriber(subscriber)
 				.with_reconnect(false)
 				.connect(url.parse::<url::Url>().unwrap())
-				.established()
 				.await
 				.unwrap_or_else(|err| panic!("failed to connect to {url}: {err}"));
 

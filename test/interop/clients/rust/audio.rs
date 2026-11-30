@@ -34,12 +34,7 @@ async fn main() -> anyhow::Result<()> {
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
-	let session = client
-		.clone()
-		.with_subscriber(origin)
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_subscriber(origin).connect(url).await?;
 
 	let broadcast = consumer
 		.follow(&args[2], None)?

@@ -83,7 +83,6 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 
@@ -158,7 +157,6 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 

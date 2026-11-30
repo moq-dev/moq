@@ -467,7 +467,6 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 		.expect("client init")
 		.with_publisher(&origin)
 		.connect(url.clone())
-		.established()
 		.await
 		.expect("connect");
 
@@ -496,7 +495,6 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 	let observer = client(Vec::new())
 		.with_subscriber(subscriber)
 		.connect(url)
-		.established()
 		.await
 		.expect("connect");
 	let mut following = consumer.follow("cam", None).unwrap();
@@ -539,7 +537,7 @@ async fn straggler(port: u16) -> moq_tokio::Connection {
 /// A session to the relay on `port`.
 async fn connect(client: &moq_tokio::Client, port: u16) -> moq_tokio::Connection {
 	let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().expect("parse url");
-	client.connect(url).established().await.expect("connect")
+	client.connect(url).await.expect("connect")
 }
 
 /// A stream-only relay on an ephemeral loopback TCP port, fully public, with a

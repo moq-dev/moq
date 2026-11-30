@@ -44,7 +44,7 @@ const LITE_07: &str = "moq-lite-07-wip";
 
 /// Bound `fut` by [`TEST_TIMEOUT`], panicking with `step` so a hang names the
 /// exact stage that failed instead of a bare "test timed out".
-async fn within<T>(step: &str, fut: impl std::future::Future<Output = T>) -> T {
+async fn within<T>(step: &str, fut: impl IntoFuture<Output = T>) -> T {
 	kio::clock::timeout(TEST_TIMEOUT, fut)
 		.await
 		.unwrap_or_else(|_| panic!("timed out: {step}"))
@@ -646,7 +646,6 @@ async fn connect_once(client: moq_tokio::Client, url: String) -> moq_tokio::Resu
 	client
 		.with_reconnect(false)
 		.connect(url::Url::parse(&url).unwrap())
-		.established()
 		.await
 }
 
@@ -682,8 +681,7 @@ async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
 	let connection = within(
 		"client connects",
 		net.client("client", config)
-			.connect(url::Url::parse(&net.url("upstream")).unwrap())
-			.established(),
+			.connect(url::Url::parse(&net.url("upstream")).unwrap()),
 	)
 	.await
 	.expect("connect");

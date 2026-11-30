@@ -116,7 +116,7 @@ async fn connect(
 	admissions: &mut Admissions,
 	grant: moq_auth::Grant,
 ) -> moq_tokio::Connection {
-	let connecting = client.connect(dial.url()).established();
+	let connecting = client.connect(dial.url());
 	let admitting = async {
 		let admission = admissions.next().await.expect("admission");
 		admission.grant(moq_auth::lease::Consumer::fixed(grant));
