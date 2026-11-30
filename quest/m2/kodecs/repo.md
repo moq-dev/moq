@@ -31,35 +31,29 @@ moq-bot token and entered the dev shell, then failed only because release-plz
 finds no packages in the empty workspace. Each landing fails it the same
 way until the first crate moves in.
 
-Done (2026-11-30, https://github.com/moq-dev/moq/pull/10004): the merge
-queue's workflows are on kodecs's main
-(https://github.com/moq-dev/kodecs/pull/4 and
-https://github.com/moq-dev/kodecs/pull/6): `queue.yml` calls
-`queue-build.yml` at main on `runs-on: [self-hosted, public]`, which runs
-`nix develop --command just ci` through the runners' shared mbx store, and
-`queue-pr.yml` reports `Merge queue / CI` skipped on pull requests. moq-dev's
-`public` runner group admits moq-dev/kodecs and
-`kodecs/.github/workflows/queue-build.yml@refs/heads/main` (set through the
-API; https://github.com/kixel-ai/dotfiles/pull/451 makes each slot's mint keep
-it and lists `queue-pr.yml` in `PULL_REQUEST_WORKFLOWS`). kodecs has a `main`
-ruleset copied from moq's (required `Merge queue / CI`, squash merge queue,
-one entry), left `disabled` for now.
+Done (2026-11-30, https://github.com/moq-dev/moq/pull/10004): kodecs lands
+through GitHub's merge queue. `queue.yml` calls `queue-build.yml` at main on
+`runs-on: [self-hosted, public]`, which runs `nix develop --command just ci`
+through the runners' shared mbx store, and `queue-pr.yml` reports
+`Merge queue / CI` skipped on pull requests
+(https://github.com/moq-dev/kodecs/pull/4,
+https://github.com/moq-dev/kodecs/pull/6). The `main` ruleset copies moq's
+(required `Merge queue / CI`, squash, one entry), and
+https://github.com/moq-dev/kodecs/pull/5, which deleted `.githooks/pre-push`,
+landed through it on `nixos-moq-dev-public-1`. Its first merge groups had sat
+queued because moq-dev's `public` runner group (id 14) listed no
+repositories, so neither moq's queue-build and Nightly nor kodecs could use
+it; the group now admits moq-dev/kodecs and its `queue-build.yml` at main
+(set through the API).
 
 Remaining:
 
-- Make the `public` pool take kodecs's merge-group job. Three merge groups for
-  https://github.com/moq-dev/kodecs/pull/5 sat queued for 26, 6, and 7
-  minutes with both `nixos-moq-dev-public-*` runners online, idle, in group
-  14, with broker sessions created, under both `runs-on: {group: public,
-  labels: public}` and `[self-hosted, public]`, and even while the group's
-  workflow restriction was briefly lifted. No job has ever run on either
-  org's `public` pool, so this is the pool's first job: find why GitHub never
-  assigns it (moq-dev/moq's own queue still runs on `moq-queue`, whose
-  registration is the same apart from the group).
-- Then set the `main` ruleset's enforcement back to `active`, land
-  https://github.com/moq-dev/kodecs/pull/5 (deletes `.githooks/pre-push`)
-  through the queue, land https://github.com/kixel-ai/dotfiles/pull/451, and
-  confirm `repo-settings --org moq-dev check` reports no kodecs drift.
+- Land https://github.com/kixel-ai/dotfiles/pull/451 and let the host deploy
+  it. Each `public` slot's mint (`nixos/scripts/ci-runner-token.sh`) resyncs
+  group 14's repositories and workflows from `poolWorkflows`, so until it
+  deploys, a mint drops kodecs and stalls its queue again. It also lists
+  `queue-pr.yml` in `PULL_REQUEST_WORKFLOWS`, clearing kodecs's one
+  `repo-settings --org moq-dev check` drift.
 - Hardware tests (VA-API, NVENC, V4L2) in kodecs's merge queue: no moq-dev
   GPU runner exists yet. [GPU CI](/quest/m3/gpu-ci.md) plans the NVIDIA one
   for moq-dev/moq; the only GPU runner today is kixel-ai/kixel.ai's
@@ -73,6 +67,7 @@ publish.
 
 ## Waiting
 
+- kixel-ai/dotfiles: https://github.com/kixel-ai/dotfiles/pull/451 lands and the nixos host deploys it, so a `public` slot's mint keeps moq-dev/kodecs in runner group 14; check `gh api orgs/moq-dev/actions/runner-groups/14/repositories` lists moq-dev/kodecs after the deploy
 - Maintainer: No moq-dev GPU runner exists ([GPU CI](/quest/m3/gpu-ci.md), m3, plans the first), so kodecs's queue cannot run kaapi's, nvenk's, or k4l's hardware tests when they move in m2. How should the moves handle them?
   - Move with the hardware tests `#[ignore = "requires ..."]`, gated later by GPU CI (Recommended) - keeps the 0.22 moves on schedule; GPU CI's runner then registers for kodecs too, and its Plan lists kodecs's tests; this quest drops the hardware bullet
   - Pull GPU CI into m2 ahead of the hardware moves - the tests gate from the first move, but the NVIDIA runner container, plus VA-API and vivid hosts, block the 0.22 cut
