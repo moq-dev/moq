@@ -82,6 +82,9 @@ already covers the sparse case the maintainer asked for. Once it lands:
    the cached groups, fix the cause in `moq-net`: a widening re-offers only the groups the new
    budget covers instead of rescanning the whole cached history, in Rust and JS (not
    moq-dev/moq#9783's drop-floor machinery, which the maintainer closed as superseded).
+   Decided 2026-11-30 (maintainer, /quest-run): publishers may instead stop sending
+   `SUBSCRIBE_DROP` on lite-05/06 subscriptions altogether, whichever is simpler; the
+   closing criteria then read zero drops on those versions.
 5. Close the quest when step 1 names only the owed gaps, the 20 ms runs send drops only for the
    groups each widening covers, and the next scheduled Nightly on `main` after
    drop-lite06-rekey-and-timestamps lands passes the bursty rows.
