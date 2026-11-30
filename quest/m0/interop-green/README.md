@@ -191,9 +191,10 @@ every fetch and fill (`NOT_SUPPORTED`, code 48) while three harnesses still aske
 - `Stream credit in browsers`: both lite-06 cells fetched every group the relay reset, and every
   fetch was refused. The page no longer fetches on lite-05/06; the cell still checks the cap, the
   priorities, and that some group stopped early.
-- `Released wire compatibility`: the lite-05/06 `fetch` and `js-publish` cells (13 of them) FETCH
-  through a copy on both ends. They are skipped like the lite-01 to lite-04 ones, which have no FETCH
-  to serve.
+- `Released wire compatibility`: 14 of the 16 lite-05/06 `fetch` and `js-publish` cells have a
+  current relay or a current FETCHing reader, and failed. Cell-scoped planned breaks in
+  `test/interop/compat/planned-breaks.json` cover exactly those, so the release remeasurement re-checks
+  them; the two `relay=released publisher=current js-publish` cells pass and keep running.
 - `Relay fills`: `relay_fill_javascript` ran lite-05 first and failed on its keys (`{4000}`, wanted
   `{4}`). It tests fills, which only lite-07 serves, so it runs lite-07 alone, with the keys the
   groups carry. That exposed [a lite-07 race in the JS copy](/quest/m0/interop-green/relay-fill-below-start.md)
