@@ -6601,6 +6601,8 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(track.demand().wanted.peek()).toBe(true);
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
+		// The group stream can still be in flight once its subscribe stream ends.
+		await settle();
 		expect(served).toEqual([0n, 1n, 2n]);
 	} finally {
 		watching();
