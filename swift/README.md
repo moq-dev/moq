@@ -33,15 +33,14 @@ let session = try await client.connect(to: "https://relay.example.com")
 // origin you passed as Client(publish:consume:), or by a fresh
 // auto-created one. The duplex no-config path (the typical client) shares one
 // origin between both sides.
-let announced = try session.consume.announced(prefix: "demos/", filter: "*/camera")
+let announced = try session.consume.announced(prefix: "demos")
 for try await event in announced {
     // The listing reports each path once while it stays present, even as its publisher
     // restarts; `session.consume.follow(path:)` hands out each new run, or nil once it
     // goes offline.
     guard case .present(let announcement) = event else { continue }
-    // Prefix stays origin-relative; captures reports what * matched.
+    // Prefix stays origin-relative: every path at or beneath `demos`.
     print("got broadcast \(announcement.prefix)")
-    print("captures \(announcement.captures)")
 
     let broadcast = try await session.consume.request(path: announcement.prefix)
     let catalog = try await Media.CatalogConsumer.subscribe(broadcast: broadcast)
@@ -64,7 +63,7 @@ try route.announce() // hidden routes are invisible; hold the route while it sho
 
 Cancelling the surrounding Swift `Task` propagates through to the underlying `cancel()` calls on each consumer. `session.shutdown()` requests a drain immediately; `try await session.closed()` waits for it and throws on delivery failure. `cancel(code: 0)` remains immediate.
 
-A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no payload (`MoqError.Closed`) and some carrying named fields (`MoqError.Transport(reason: "...")`); plain enums round-trip to lowerCamelCase (`AudioSampleFormat.s16`). Selectors Rust can add to are objects with constructors (`AudioCodec.opus()`, `VideoCodec.h264()`, `Compression.deflate()`), and `Transport` and `Video.Surface` carry an `.unknown` case for what this version cannot name yet.
+A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no payload (`MoqError.Closed`) and some carrying named fields (`MoqError.Transport(reason: "...")`); plain enums round-trip to lowerCamelCase (`Audio.SampleFormat.s16`). Selectors Rust can add to are objects with constructors (`Audio.Codec.opus()`, `Video.Codec.h264()`, `Compression.deflate()`), and `Transport` and `Video.Surface` carry an `.unknown` case for what this version cannot name yet.
 
 ## API shape
 

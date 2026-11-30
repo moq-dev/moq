@@ -130,7 +130,7 @@ impl Backend for Relay {
 				.handshake(moq_net::time::Instant::now(), server_link)
 				.await
 				.unwrap();
-			Connection::new(Accepted::new(handshake, moq_auth::Transport::Quic), cluster, auth)
+			Connection::accepted(Accepted::new(handshake, moq_auth::Transport::Quic), cluster, auth)
 				.run()
 				.await;
 		});

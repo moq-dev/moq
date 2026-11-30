@@ -1811,17 +1811,6 @@ impl<E: catalog::Catalog> Import<E> {
 		Ok(())
 	}
 
-	/// Close the current group on every track and reopen at `start`, in each track's timescale.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		for stream in self.streams.values_mut() {
-			stream.seek(start)?;
-		}
-		for section in self.sections.values_mut() {
-			section.seek(start)?;
-		}
-		Ok(())
-	}
-
 	fn finish_stream(&mut self, pid: Pid) -> Result<u64> {
 		match self.streams.get_mut(&pid) {
 			Some(stream) => stream.finish(),
@@ -2211,7 +2200,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	broadcast: &mut moq_net::broadcast::Producer,
 	catalog: &mut crate::catalog::Producer<E>,
 	entry: catalog::Track,
-) -> Result<crate::container::Producer<crate::catalog::hang::Container>> {
+) -> Result<crate::container::Producer<crate::catalog::hang::Wire>> {
 	// Verbatim payloads ride the legacy container, which normalizes the per-frame
 	// timestamp to microseconds on the wire (see `hang::container::Frame::encode`),
 	// so the track declares that timescale to match.
@@ -2227,10 +2216,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	// timeline track can collide), and the `VerbatimEntry` that removes this catalog
 	// entry on drop only exists once this function returns successfully, so an entry
 	// published first would be stranded.
-	let media = catalog.media_raw(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	)?;
+	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
 	let mut guard = catalog.edit()?;
 	let Some(mpegts) = guard.ext.mpegts_mut() else {
@@ -2275,7 +2261,7 @@ impl<E: catalog::Catalog> Drop for VerbatimEntry<E> {
 /// The byte-level reassembly lives in [`SectionReassembler`]; this type owns the
 /// track and catalog entry and places each section on the PCR clock.
 struct SectionStream<E: catalog::Catalog> {
-	track: crate::container::Producer<crate::catalog::hang::Container>,
+	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
 	reassembler: SectionReassembler,
@@ -2380,6 +2366,7 @@ impl<E: catalog::Catalog> SectionStream<E> {
 			adjust_splice(&mut held.payload, offset);
 			self.track.write(crate::container::Frame {
 				timestamp,
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from(held.payload),
 				keyframe: true,
@@ -2396,11 +2383,6 @@ impl<E: catalog::Catalog> SectionStream<E> {
 		if published {
 			self.track.discontinuity()?;
 		}
-		Ok(())
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
 		Ok(())
 	}
 
@@ -2461,7 +2443,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 /// waits for the next PES on the stream, or for the stream to end, to tell whether a sequence
 /// header begins in it.
 struct PesPacketStream<E: catalog::Catalog> {
-	track: crate::container::Producer<crate::catalog::hang::Container>,
+	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
 	/// The PMT `stream_type`, which says whether an unbounded PES is video.
@@ -2627,6 +2609,7 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 			}
 			let frame = crate::container::Frame {
 				timestamp,
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from(held.payload),
 				keyframe: join == Join::Opens,
@@ -2648,11 +2631,6 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 		if published {
 			self.track.discontinuity()?;
 		}
-		Ok(())
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
 		Ok(())
 	}
 
@@ -3319,8 +3297,7 @@ impl<E: catalog::Catalog> Stream<E> {
 	}
 
 	/// Sync was lost: drop whatever partial unit is held and stop vouching for the next
-	/// boundary. This is [`seek`](Self::seek) without reopening the group at a new start, for a
-	/// break the stream recovers from in place.
+	/// boundary, for a break the stream recovers from in place.
 	fn desync(&mut self) {
 		match self {
 			Stream::H264 { split, assembly, .. } => {
@@ -3386,36 +3363,6 @@ impl<E: catalog::Catalog> Stream<E> {
 			Stream::Opus(stream) => stream.discontinuity(published),
 			Stream::Legacy(stream) => stream.discontinuity(published),
 			Stream::PesPacket(stream) => stream.discontinuity(published),
-			Stream::Clock | Stream::Ignored => Ok(()),
-		}
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		match self {
-			Stream::H264 {
-				split,
-				assembly,
-				import,
-				..
-			} => {
-				assembly.reset();
-				split.reset();
-				Ok(import.seek(start)?)
-			}
-			Stream::H265 {
-				split,
-				assembly,
-				import,
-				..
-			} => {
-				assembly.reset();
-				split.reset();
-				Ok(import.seek(start)?)
-			}
-			Stream::Aac(stream) => stream.seek(start),
-			Stream::Opus(stream) => stream.seek(start),
-			Stream::Legacy(stream) => stream.seek(start),
-			Stream::PesPacket(stream) => stream.seek(start),
 			Stream::Clock | Stream::Ignored => Ok(()),
 		}
 	}
@@ -3600,7 +3547,7 @@ impl Resync {
 	}
 
 	/// Whether the offset itself is one nothing has vouched for, which is true from a scan
-	/// (or the start of a stream, or a seek) until the frame it found is published.
+	/// (or the start of a stream, or a discontinuity) until the frame it found is published.
 	fn unconfirmed(&self) -> bool {
 		self.unconfirmed
 	}
@@ -3661,8 +3608,8 @@ impl Resync {
 	/// frame after it has to be confirmed again.
 	///
 	/// The budget resets too. It measures how long *this* run of the stream has gone without
-	/// a frame, and a seek ends that run: carrying the count over would fail a perfectly
-	/// good stream on its first parse failure after seeking away from the damage.
+	/// a frame, and a discontinuity ends that run: carrying the count over would fail a
+	/// perfectly good stream on its first parse failure after it moved past the damage.
 	fn desynced(&mut self) {
 		// A scan in flight is abandoned rather than completed, so the bytes it discarded
 		// still count while the resync it belongs to does not.
@@ -4120,16 +4067,6 @@ impl<E: CatalogExt> AacStream<E> {
 		Ok(())
 	}
 
-	fn seek(&mut self, start: u64) -> Result<()> {
-		// A seek is a discontinuity like any other, and the producer's seek closes the open group.
-		self.group.take();
-		self.desync();
-		if let Some(import) = &mut self.import {
-			import.seek(start)?;
-		}
-		Ok(())
-	}
-
 	/// Close the open group where its last frame stops.
 	fn close_group(&mut self) -> Result<()> {
 		if let (Some(end), Some(import)) = (self.group.take(), &mut self.import) {
@@ -4248,11 +4185,6 @@ impl OpusStream {
 			self.import.discontinuity()?;
 		}
 		Ok(())
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		self.group.take();
-		Ok(self.import.seek(start)?)
 	}
 
 	fn finish(&mut self) -> Result<()> {
@@ -4758,16 +4690,6 @@ impl<E: CatalogExt> LegacyStream<E> {
 		self.desync();
 		if published && let Some(import) = &mut self.import {
 			import.discontinuity()?;
-		}
-		Ok(())
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		// A seek is a discontinuity like any other, and the producer's seek closes the open group.
-		self.group.take();
-		self.desync();
-		if let Some(import) = &mut self.import {
-			import.seek(start)?;
 		}
 		Ok(())
 	}
@@ -5518,7 +5440,7 @@ pub(super) mod test {
 	// so the cue publishes.
 	#[tokio::test(start_paused = true)]
 	async fn pmt_without_cuei_then_with_cuei_upgrades() {
-		use crate::catalog::hang::{Catalog, Container};
+		use crate::catalog::hang::{Catalog, Wire};
 		use crate::container::Consumer;
 		use crate::container::ts::catalog::Ext;
 
@@ -5591,7 +5513,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -6280,10 +6202,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Audio),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -6344,10 +6264,8 @@ pub(super) mod test {
 			.expect("a video track")
 			.clone();
 		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -7371,53 +7289,6 @@ pub(super) mod test {
 		);
 	}
 
-	// A seek is a discontinuity, so whatever vouched for the next boundary no longer holds
-	// and the frame after it is confirmed like any other unvouched-for one.
-	#[tokio::test(start_paused = true)]
-	async fn legacy_confirms_the_first_frame_after_a_seek() {
-		const MP2_PID: u16 = 0x0061;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		let mut opening = mp2_frame(0xAA);
-		opening.extend_from_slice(&mp2_frame(0xBB));
-		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &opening).as_slice())
-			.unwrap();
-
-		// Two seconds in, in the track's microseconds: past the group already published.
-		import.seek(2_000_000).unwrap();
-
-		// Landing mid-frame after the seek, on a fragment that parses as a header but whose
-		// declared frame ends inside a real one.
-		let mut landed = mp2_frame(0)[..4].to_vec();
-		landed.resize(40, 0x11);
-		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &landed).as_slice())
-			.unwrap();
-		let mut real = mp2_frame(0xCC);
-		real.extend_from_slice(&mp2_frame(0xDD));
-		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &real).as_slice())
-			.unwrap();
-		let _finished = import.finish().unwrap();
-
-		// Only the four real frames: the fragment the seek landed inside is dropped rather
-		// than spliced onto the front of the first real frame after it.
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.clone()).collect::<Vec<_>>(),
-			vec![mp2_frame(0xAA), mp2_frame(0xBB), mp2_frame(0xCC), mp2_frame(0xDD)],
-			"published the unvouched-for bytes the seek landed in the middle of"
-		);
-	}
-
 	// A frame that legitimately arrives over many small PES must not trip the resync budget.
 	// The candidate is rescanned each time the buffer grows, and charging those bytes on
 	// every pass would bill a single 8 KiB frame for over a hundred KiB of "discarded" data
@@ -7508,10 +7379,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let published = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await;
 		assert!(
 			matches!(published, Ok(Ok(Some(_)))),
@@ -7684,57 +7553,6 @@ pub(super) mod test {
 		);
 	}
 
-	// A seek is a discontinuity, so the budget spent failing to find a frame before it says
-	// nothing about the stream after it. Carrying it over means a stream that scanned close
-	// to the budget, then seeked somewhere clean, dies on its first parse failure with
-	// "never regained sync" despite being perfectly in sync.
-	#[tokio::test(start_paused = true)]
-	async fn legacy_seek_resets_the_resync_budget() {
-		const MP2_PID: u16 = 0x0061;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		// Burn the budget down to just under the give-up threshold: these discard 147 bytes
-		// and then 150 apiece (a 3-byte partial sync is carried), so 436 of them leaves
-		// 65397 against a 65536 budget.
-		let junk = vec![0x00u8; 150];
-		for i in 0..436 {
-			import
-				.decode(audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, &junk).as_slice())
-				.expect("still under the budget");
-		}
-
-		// Seek away from the damage. Landing mid-frame costs a couple more failures, which
-		// is what tips a carried-over budget past the threshold.
-		import.seek(10).unwrap();
-		for i in 0..2 {
-			import
-				.decode(audio_pes_packet(MP2_PID, i, 270_000, &junk).as_slice())
-				.expect("a seek must not inherit the pre-seek budget");
-		}
-
-		// Then a perfectly good stream.
-		let mut good = mp2_frame(0xAA);
-		good.extend_from_slice(&mp2_frame(0xBB));
-		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &good).as_slice())
-			.expect("a clean stream after a seek must not inherit the pre-seek budget");
-		let _finished = import.finish().unwrap();
-
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.clone()).collect::<Vec<_>>(),
-			vec![mp2_frame(0xAA), mp2_frame(0xBB)],
-			"the post-seek stream should publish normally"
-		);
-	}
-
 	// The AAC counterpart of the above. Worth its own test rather than trusting the shared
 	// `Resync`: this path scans for the ADTS sync byte rather than a descriptor's, and
 	// builds its give-up error from the one `adts::Header::parse` returns.
@@ -7862,7 +7680,7 @@ pub(super) mod test {
 	// A cue is placed at its first section byte, independently of the video PTS.
 	#[tokio::test(start_paused = true)]
 	async fn scte35_cue_stamped_with_pcr_placement() {
-		use crate::catalog::hang::{Catalog, Container};
+		use crate::catalog::hang::{Catalog, Wire};
 		use crate::container::Consumer;
 		use crate::container::ts::catalog::Ext;
 		use moq_net::Timestamp;
@@ -7909,7 +7727,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -8209,7 +8027,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::Legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
 		let mut breaks = 0;
 		while let Ok(Ok(Some(read))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read()).await {
@@ -9530,7 +9348,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::Legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			if !frame.payload.is_empty() {
@@ -10346,12 +10164,13 @@ pub(super) mod test {
 
 		// Each group as published, its empty end marker included.
 		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
-		let subscription = moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(3600)),
 				max: Some(Duration::from_secs(3600)),
-			})])
-			.with_order(moq_net::track::Order::Ascending);
+			},
+		)
+		.with_order(moq_net::track::Order::Ascending)]);
 		let mut track = consumer.track(&name).unwrap().subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();
 		while let Some(mut group) = track.recv_group().await.unwrap() {
@@ -10593,12 +10412,13 @@ pub(super) mod test {
 		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
 
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
-		let subscription = moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(3600)),
 				max: Some(Duration::from_secs(3600)),
-			})])
-			.with_order(moq_net::track::Order::Ascending);
+			},
+		)
+		.with_order(moq_net::track::Order::Ascending)]);
 		let mut track = consumer.track(&name).unwrap().subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();
 		while let Ok(Ok(Some(mut group))) = kio::clock::timeout(Duration::from_millis(50), track.recv_group()).await {
@@ -10646,12 +10466,13 @@ pub(super) mod test {
 		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
 
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
-		let subscription = moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(3600)),
 				max: Some(Duration::from_secs(3600)),
-			})])
-			.with_order(moq_net::track::Order::Ascending);
+			},
+		)
+		.with_order(moq_net::track::Order::Ascending)]);
 		let mut track = consumer.track(&name).unwrap().subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();
 		while let Ok(Ok(Some(mut group))) = kio::clock::timeout(Duration::from_millis(50), track.recv_group()).await {
@@ -10698,12 +10519,13 @@ pub(super) mod test {
 		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
 
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
-		let subscription = moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(3600)),
 				max: Some(Duration::from_secs(3600)),
-			})])
-			.with_order(moq_net::track::Order::Ascending);
+			},
+		)
+		.with_order(moq_net::track::Order::Ascending)]);
 		let mut track = consumer.track(&name).unwrap().subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();
 		while let Ok(Ok(Some(mut group))) = kio::clock::timeout(Duration::from_millis(50), track.recv_group()).await {
@@ -11591,7 +11413,7 @@ pub(super) mod test {
 				.unwrap();
 			let mut reader = crate::container::Consumer::new(
 				track,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 			);
 			assert_eq!(reader.read_frame().await.unwrap().unwrap().payload.as_ref(), CUE);
 			import.handle_pmt(pmt(None)).unwrap();

@@ -123,8 +123,6 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	block: Option<Block>,
 	/// The hvcC CodecPrivate streaming in.
 	hvcc: Option<HvccFilter>,
-	/// A seek waiting for the streaming block to end, since its later frames continue its group.
-	seek: Option<u64>,
 	/// Whether input is still accepted. A refused chunk was never read to its end, so later input
 	/// cannot continue it.
 	input: crate::container::Input,
@@ -176,21 +174,15 @@ struct Record {
 }
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {
-	fn open(
-		&mut self,
-		timestamp: Timestamp,
-		keyframe: bool,
-		duration: Option<Timestamp>,
-		size: usize,
-	) -> crate::Result<Streamed> {
+	fn open(&mut self, frame: crate::container::Frame, size: usize) -> crate::Result<Streamed> {
 		match self {
-			Self::Video(track) => track.open(timestamp, keyframe, duration, size),
-			Self::Audio(track) => track.open(timestamp, keyframe, duration, size),
+			Self::Video(track) => track.open(frame, size),
+			Self::Audio(track) => track.open(frame, size),
 		}
 	}
 
@@ -212,13 +204,6 @@ impl Media {
 		match self {
 			Self::Video(track) => track.cut(timestamp),
 			Self::Audio(track) => track.cut(timestamp),
-		}
-	}
-
-	fn seek(&mut self, start: u64) -> crate::Result<()> {
-		match self {
-			Self::Video(track) => track.seek(start),
-			Self::Audio(track) => track.seek(start),
 		}
 	}
 
@@ -363,7 +348,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			ended: None,
 			block: None,
 			hvcc: None,
-			seek: None,
 			input: crate::container::Input::Open,
 			tracks_seen: false,
 			timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS,
@@ -706,7 +690,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Build the media producer before publishing the rendition. It is fallible (its
 		// timeline track can collide), and a rendition published for a track we then fail
 		// to produce would be advertised to consumers but never served.
-		let wire = crate::catalog::hang::Container::new(
+		let wire = crate::catalog::hang::Wire::new(
 			&self.container,
 			match kind {
 				TrackKind::Video => crate::container::Kind::Video,
@@ -932,7 +916,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					};
 					let size = usize::try_from(size).map_err(|_| moq_net::Error::FrameTooLarge)?;
 					frames.index += 1;
-					let frame = track.track.open(timestamp, keyframe, frames.duration, size)?;
+					let frame = track.track.open(
+						crate::container::Frame {
+							timestamp,
+							decode: None,
+							duration: frames.duration,
+							payload: bytes::Bytes::new(),
+							keyframe,
+						},
+						size,
+					)?;
 					if keyframe && let Some(record) = &mut track.record {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
@@ -1002,8 +995,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	/// The last block's duration is known: close its audio group if it fills a join, then run a
-	/// seek that waited for it.
+	/// The last block's duration is known: close its audio group if it fills a join.
 	fn settle(&mut self) -> Result<()> {
 		if let Some(ended) = self.ended.take()
 			&& let Some(track) = self.tracks.get_mut(&ended.track)
@@ -1028,27 +1020,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				let end = duration.map(|_| self.timebase.shift(end)).transpose()?;
 				track.track.cut(end)?;
 			}
-		}
-		if let Some(start) = self.seek.take() {
-			self.seek(start)?;
-		}
-		Ok(())
-	}
-
-	/// Close the current group on every track and open the next one at `start`.
-	///
-	/// Broadcast-wide: every track inside this MKV import advances together; per-track
-	/// control is intentionally not exposed. While a block streams in, the seek waits for it to end,
-	/// since its later frames continue its group.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.input.check()?;
-		// A seek already waiting runs at that boundary, so a later one waits with it and replaces it.
-		if self.block.is_some() || self.ended.is_some() || self.seek.is_some() {
-			self.seek = Some(start);
-			return Ok(());
-		}
-		for track in self.tracks.values_mut() {
-			track.track.seek(start)?;
 		}
 		Ok(())
 	}
@@ -2342,7 +2313,7 @@ mod tests {
 				)]);
 				let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 				let mut reader =
-					crate::container::Consumer::new(track, crate::catalog::hang::Container::try_from(config).unwrap());
+					crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
 				let mut frames = 0;
 				while reader
 					.read_frame()

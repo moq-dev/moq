@@ -400,7 +400,7 @@ pub struct Rendition {
 
 	config: Config,
 	/// The container its media track carries, to decode a group's first frame.
-	container: Arc<moq_mux::catalog::hang::Container>,
+	container: Arc<moq_mux::catalog::hang::Wire>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
 	interval: Duration,
 	/// The segment length the grid numbers this rendition's segments on (see
@@ -682,7 +682,7 @@ impl Rendition {
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
-		let container = Arc::new(moq_mux::catalog::hang::Container::try_from(config)?);
+		let container = Arc::new(moq_mux::catalog::hang::Wire::try_from(config)?);
 		let media = Media::bind(source, config, track, fanout.lazy)?;
 		let normalized = normalize_video(config);
 		Ok(Self {
@@ -726,7 +726,7 @@ impl Rendition {
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
-		let container = Arc::new(moq_mux::catalog::hang::Container::try_from(config)?);
+		let container = Arc::new(moq_mux::catalog::hang::Wire::try_from(config)?);
 		let media = Media::bind(source, config, track, fanout.lazy)?;
 		let normalized = normalize_audio(config);
 		Ok(Self {
@@ -1763,10 +1763,10 @@ impl Fetch {
 					let range = moq_net::track::Range {
 						start: moq_net::track::Start::Time(first),
 						end: Some(last),
+						order: moq_net::track::Order::Ascending,
+						..Default::default()
 					};
-					let subscription = moq_net::track::Subscription::default()
-						.with_ranges([range])
-						.with_order(moq_net::track::Order::Ascending);
+					let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 					let span = Span::Subscribing(track.subscribe(subscription).into_inner());
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
@@ -2168,7 +2168,7 @@ type Read = (u64, Option<At>);
 struct Follow {
 	track: String,
 	interval: Duration,
-	container: Arc<moq_mux::catalog::hang::Container>,
+	container: Arc<moq_mux::catalog::hang::Wire>,
 	/// Reads each group's picture size.
 	probe: Option<Muxer>,
 	/// The next segment listed starts a new discontinuity.
@@ -2782,7 +2782,7 @@ enum First {
 /// The first frame of the group keyed `start`, or `None` when it can't be read. `probe` reads its
 /// picture size; one it can't parse declares none, leaving the hand-over to arrival order.
 fn first_frame(
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	start: u64,
 	frame: moq_net::frame::Frame,
 	probe: Option<&mut Muxer>,
@@ -3122,6 +3122,7 @@ fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// Decode the code `local` would send on a moq-lite stream reset.
 	fn over_lite(local: &moq_net::Error) -> moq_net::Error {
@@ -3277,9 +3278,11 @@ mod tests {
 					return;
 				};
 				let track = request.accept(moq_net::track::Info::default());
-				let mut group = track.append_group(moq_net::Timestamp::unscaled(0)).unwrap();
-				group
-					.write_frame(moq_net::Timestamp::unscaled(0), Bytes::from_static(b"retained"))
+				let group = track
+					.append_group(Frame::new(
+						moq_net::Timestamp::unscaled(0),
+						Bytes::from_static(b"retained"),
+					))
 					.unwrap();
 				group.finish().unwrap();
 				self.broadcast.close();
@@ -3406,6 +3409,7 @@ mod tests {
 	fn sample(ms: u64, duration_ms: Option<u64>, payload: &'static [u8]) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe: ms == 0,
 			duration: duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()),

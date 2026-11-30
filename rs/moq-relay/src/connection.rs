@@ -29,59 +29,116 @@ impl From<auth::Error> for Rejection {
 /// Build with [`new`](Self::new), attach the optional knobs, then call
 /// [`run`](Self::run) to admit the request through its lease, wire up
 /// publish/subscribe origins, and serve the session until it closes.
-///
-/// The request is a moq-tokio [`Request`](moq_tokio::server::Request), an io_uring
-/// worker's, or an in-memory accepted session when the `test-support` feature is enabled.
-pub struct Connection<R: Incoming = moq_tokio::server::Request> {
+pub struct Connection(Request);
+
+/// The requests a [`Connection`] serves: a moq-tokio one, or an in-memory accepted
+/// session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
+/// since its future is not `Send`.
+#[cfg_attr(
+	feature = "test-support",
+	expect(
+		clippy::large_enum_variant,
+		reason = "the in-memory variant exists only in tests, and each session holds one Connection"
+	)
+)]
+enum Request {
+	Tokio(Serving<moq_tokio::server::Request>),
+	#[cfg(feature = "test-support")]
+	Accepted(Serving<crate::incoming::Accepted>),
+}
+
+impl Connection {
+	/// Wrap an accepted request, resolving origins through `cluster` and
+	/// its grant through `auth`.
+	pub fn new(request: moq_tokio::server::Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Tokio(Serving::new(request, cluster, auth)))
+	}
+
+	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
+	#[cfg(feature = "test-support")]
+	pub fn accepted(request: crate::incoming::Accepted, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Accepted(Serving::new(request, cluster, auth)))
+	}
+
+	/// Set the identifier this connection logs under. Defaults to 0.
+	pub fn with_id(self, id: u64) -> Self {
+		self.map(|lifecycle| lifecycle.with_id(id))
+	}
+
+	/// Attach the relay-wide shutdown broadcast so the session drains with a
+	/// GOAWAY when it fires. Without it the session is cut off on process exit.
+	pub fn with_shutdown(self, shutdown: crate::shutdown::Observer) -> Self {
+		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
+	}
+
+	/// Register this session in the node's live table after it is admitted.
+	/// Without it the session is served but cannot be listed or nudged.
+	pub fn with_sessions(self, sessions: crate::session::Registry) -> Self {
+		self.map(|lifecycle| lifecycle.with_sessions(sessions))
+	}
+
+	/// Admits and serves this connection until it closes, then logs the close. A panic
+	/// ends only this connection, as an error.
+	pub fn run(self) -> impl std::future::Future<Output = ()> + Send {
+		// Picked before the task is built, so the task never holds the admission request:
+		// [`Serving::run`] boxes it into the startup future, freed once the session starts.
+		let Self(request) = self;
+		match request {
+			#[cfg(not(feature = "test-support"))]
+			Request::Tokio(serving) => serving.run(),
+			#[cfg(feature = "test-support")]
+			Request::Tokio(serving) => futures::future::Either::Left(serving.run()),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => futures::future::Either::Right(serving.run()),
+		}
+	}
+
+	fn map(self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		let Self(request) = self;
+		Self(match request {
+			Request::Tokio(serving) => Request::Tokio(serving.map(lifecycle)),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
+		})
+	}
+}
+
+/// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
+pub(crate) struct Serving<R: Incoming> {
 	request: R,
 	lifecycle: Lifecycle,
 }
 
 /// Shared owner of admission, supervision and the connection's log span.
 #[derive(Clone)]
-struct Lifecycle {
+pub(crate) struct Lifecycle {
 	id: u64,
 	span: tracing::Span,
+	remote: Option<std::net::SocketAddr>,
 	cluster: cluster::Cluster,
 	auth: auth::Auth,
 	shutdown: crate::shutdown::Observer,
 	sessions: Option<crate::session::Registry>,
 }
 
-impl<R: Incoming> Connection<R> {
+impl<R: Incoming> Serving<R> {
 	/// Wrap an accepted request, resolving origins through `cluster` and
 	/// its grant through `auth`.
-	pub fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+	pub(crate) fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self {
-			lifecycle: Lifecycle::new(cluster, auth, 0, request.remote()),
+			lifecycle: Lifecycle::new(cluster, auth, request.remote()),
 			request,
 		}
 	}
 
-	/// Set the identifier this connection logs under. Defaults to 0.
-	pub fn with_id(mut self, id: u64) -> Self {
-		self.lifecycle.id = id;
-		self.lifecycle.span = span(id, self.request.remote());
+	/// Configure the session's bookkeeping, as [`Connection`]'s builders do.
+	pub(crate) fn map(mut self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		self.lifecycle = lifecycle(self.lifecycle);
 		self
 	}
 
-	/// Attach the relay-wide shutdown broadcast so the session drains with a
-	/// GOAWAY when it fires. Without it the session is cut off on process exit.
-	pub fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
-		self.lifecycle = self.lifecycle.with_shutdown(shutdown);
-		self
-	}
-
-	/// Register this session in the node's live table after it is admitted.
-	/// Without it the session is served but cannot be listed or nudged.
-	pub fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
-		self.lifecycle = self.lifecycle.with_sessions(sessions);
-		self
-	}
-
-	/// Admits and serves this connection until it closes, then logs the close. A panic
-	/// ends only this connection, as an error.
-	pub fn run(self) -> impl std::future::Future<Output = ()> {
+	/// See [`Connection::run`].
+	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
 		let Self { request, lifecycle } = self;
 		let shared = request.shared().cloned();
 		// Boxed before the task is built, so it is freed once the session starts: the task holds
@@ -122,7 +179,7 @@ impl<R: Incoming> Connection<R> {
 			biased;
 			admitted = Box::pin(lifecycle.on(shared.as_ref(), admit)) => admitted?,
 			() = request.expired() => {
-				lifecycle.cluster.refusals.record(RefusalKind::Unavailable);
+				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable);
 				return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out"));
 			}
 		};
@@ -211,10 +268,11 @@ fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
 }
 
 impl Lifecycle {
-	fn new(cluster: cluster::Cluster, auth: auth::Auth, id: u64, remote: Option<std::net::SocketAddr>) -> Self {
+	fn new(cluster: cluster::Cluster, auth: auth::Auth, remote: Option<std::net::SocketAddr>) -> Self {
 		Self {
-			id,
-			span: span(id, remote),
+			id: 0,
+			span: span(0, remote),
+			remote,
 			cluster,
 			auth,
 			shutdown: crate::shutdown::Observer::disabled(),
@@ -222,12 +280,18 @@ impl Lifecycle {
 		}
 	}
 
-	fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
+	pub(crate) fn with_id(mut self, id: u64) -> Self {
+		self.id = id;
+		self.span = span(id, self.remote);
+		self
+	}
+
+	pub(crate) fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
 		self.shutdown = shutdown;
 		self
 	}
 
-	fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
+	pub(crate) fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
 		self.sessions = Some(sessions);
 		self
 	}
@@ -332,7 +396,7 @@ impl Lifecycle {
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
 		{
-			self.cluster.refusals.record(refusal);
+			self.cluster.shared.refusals.record(refusal);
 		}
 		admitted
 	}
@@ -409,57 +473,63 @@ impl Lifecycle {
 ///
 /// The session handle is `Send + Sync` whatever transport carries it, so this
 /// runs on the shared runtime even for sessions a pinned QUIC worker drives.
-pub async fn supervise(
+pub fn supervise(
 	session: moq_net::Session,
 	lease: auth::Lease,
 	mut serving: crate::shutdown::Serving,
 	registration: Option<crate::session::Registration>,
-) -> anyhow::Result<()> {
+) -> impl std::future::Future<Output = anyhow::Result<()>> {
 	let mut lease = lease.authorizing(&session);
 	let mut shutdown = serving.shutdown.clone();
-	let reported = lease.reported();
-	let result = loop {
-		let nudged = async {
-			match &registration {
-				Some(registration) => registration.nudged().await,
-				None => std::future::pending().await,
+	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
+	// as a local, and this future lives as long as the session.
+	// The arguments above are bound when this is called, not on the first poll: any setup that
+	// can panic belongs inside the block, where the caller's isolation catches it.
+	async move {
+		let reported = lease.reported();
+		let result = loop {
+			let nudged = async {
+				match &registration {
+					Some(registration) => registration.nudged().await,
+					None => std::future::pending().await,
+				}
+			};
+			tokio::select! {
+				// A close withdraws every in-band credential in the same step, so the lease
+				// can end with it; the close is the cause, not a revocation.
+				biased;
+				err = session.closed() => {
+					lease.close_session(&err, session_bytes(&session));
+					break Err(err.into());
+				}
+				why = lease.ended() => {
+					tracing::info!(%why, "lease ended, closing session");
+					session.abort(crate::auth::error(&why));
+					lease.close(why, session_bytes(&session));
+					break Ok(());
+				}
+				_ = shutdown.started() => {
+					tracing::info!("relay shutting down; draining session");
+					// Empty URI: "reconnect to me" (the relay is restarting). The session's
+					// machine runs on its own, so the GOAWAY still reaches the wire while
+					// we wait here, and the drain deadline closes it if the peer stays.
+					serving.drain(&session).await;
+					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
+					break Ok(());
+				}
+				() = nudged => lease.revalidate(),
 			}
 		};
-		tokio::select! {
-			// A close withdraws every in-band credential in the same step, so the lease
-			// can end with it; the close is the cause, not a revocation.
-			biased;
-			err = session.closed() => {
-				lease.close_session(&err, session_bytes(&session));
-				break Err(err.into());
-			}
-			why = lease.ended() => {
-				tracing::info!(%why, "lease ended, closing session");
-				session.abort(crate::auth::error(&why));
-				lease.close(why, session_bytes(&session));
-				break Ok(());
-			}
-			_ = shutdown.started() => {
-				tracing::info!("relay shutting down; draining session");
-				// Empty URI: "reconnect to me" (the relay is restarting). The session's
-				// machine runs on its own, so the GOAWAY still reaches the wire while
-				// we wait here, and the drain deadline closes it if the peer stays.
-				serving.drain(&session).await;
-				lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
-				break Ok(());
-			}
-			() = nudged => lease.revalidate(),
+		// Abort requests are executed by the driver, so observe the transport close first.
+		session.closed().await;
+		serving.closed();
+		if let Some(registration) = &registration {
+			registration.closed();
 		}
-	};
-	// Abort requests are executed by the driver, so observe the transport close first.
-	session.closed().await;
-	serving.closed();
-	if let Some(registration) = &registration {
-		registration.closed();
+		// Keep `serving` and the registration until the end report finishes.
+		reported.await;
+		result
 	}
-	// Keep `serving` and the registration until the end report finishes.
-	reported.await;
-	result
 }
 
 /// The transport's own totals, read once at the end so the `end` event carries
@@ -496,7 +566,7 @@ mod tests {
 		let _logging = tracing::subscriber::set_default(subscriber);
 		let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 		let (auth, _admissions) = auth::Auth::embedded("test");
-		let lifecycle = Lifecycle::new(cluster, auth, 42, None);
+		let lifecycle = Lifecycle::new(cluster, auth, None).with_id(42);
 		let supervision = async {
 			panic!("injected supervision panic");
 			#[expect(

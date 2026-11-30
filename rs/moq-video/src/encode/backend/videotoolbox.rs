@@ -476,7 +476,7 @@ unsafe extern "C-unwind" fn output_callback(
 		return; // dropped frame
 	};
 	match annexb_from_sample(sample, sink.codec) {
-		Ok(Some((payload, keyframe))) => sink.ready.push_back(Encoded::new(payload, sink.timestamp, keyframe)),
+		Ok(Some((payload, keyframe))) => sink.ready.push_back(Encoded::new(sink.timestamp, payload, keyframe)),
 		Ok(None) => {}
 		Err(status) => sink.error = Some(status),
 	}
@@ -724,7 +724,7 @@ mod tests {
 
 		for codec in [Codec::H264, Codec::H265] {
 			let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-			config.kind = crate::encode::Kind::Named(NAME.into());
+			config.backend = crate::encode::Backend::Named(NAME.into());
 			config.codec = codec;
 			config.join = std::time::Duration::from_secs(10);
 			let at = |bps: u64| Config {
@@ -835,8 +835,8 @@ mod tests {
 				for index in 0..3 {
 					let timestamp = moq_net::Timestamp::from_micros(index * 33_333).unwrap();
 					let frame = Frame::new(
-						Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
 						timestamp,
+						Surface::I420(I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap()),
 					);
 					let packets = encoder.encode_all(&frame, index == 1).unwrap();
 					assert_eq!(packets.len(), 1, "{codec:?} {preset:?}");

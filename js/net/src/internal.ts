@@ -18,7 +18,7 @@ import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import * as Path from "./path.ts";
-import type { Timestamp } from "./time.ts";
+import type { Timescale, Timestamp } from "./time.ts";
 import type {
 	Demand,
 	Groups,
@@ -85,15 +85,6 @@ export function groupBounds(groups: Groups = {}): { start: bigint; end?: bigint 
 		return key + ((start ? value.excluded !== undefined : value.included !== undefined) ? 1n : 0n);
 	};
 	return { start: bound(groups.start, true) ?? 0n, end: bound(groups.end, false) };
-}
-
-/**
- * The announce-interest prefix a scope needs on a prefix-shaped wire: its literal head.
- * The peer echoes every suffix beneath it, and the caller filters what arrives. A pattern's
- * literal segments are spelled like a path's, so its head is always a path.
- */
-export function scopeHead(scope: Path.Pattern): Path.Valid {
-	return Path.from(scope.head);
 }
 
 /**
@@ -290,16 +281,6 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
 		out = out ? out.intersect(beneath) : beneath;
 	}
 	return out;
-}
-
-/** Whether the announced prefix's subtree overlaps `scope`. */
-export function scopeOverlaps(scope: Path.Pattern, prefix: Path.Valid): boolean {
-	return scope.overlaps(Path.Pattern.subtree(prefix));
-}
-
-/** What `scope` captures from an exact announced prefix, if it pins every wildcard. */
-export function scopeCaptures(scope: Path.Pattern, prefix: Path.Valid): Path.Pattern[] | undefined {
-	return scope.captures(Path.Pattern.literal(prefix));
 }
 
 /** A half-open run of group keys, `[start, end)`. */
@@ -636,6 +617,14 @@ export interface ResumeShell {
 /** A drift policy a handed-out group keeps applying; see `hooks.expireGroup`. */
 export interface Expiry {
 	expired: () => boolean;
+	/** The budget in milliseconds the group is judged under, which a stale verdict names. */
+	budget?: () => number;
+	/**
+	 * Whether the group aged past `budget` milliseconds, held to the publisher's max age, as
+	 * {@link expired} judges its own: a range wanting it that long stops wanting it then. Arms a
+	 * wakeup on {@link changed} for when it would.
+	 */
+	aged?: (budget: number) => boolean;
 	changed: readonly Getter<unknown>[];
 }
 
@@ -730,6 +719,13 @@ export interface ResumeSource {
 	 */
 	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * The next skip any copy of the track declared, one the front served before too, that `report`
+	 * has yet to report, as it reports it.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined;
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
@@ -787,6 +783,8 @@ export interface ResumeSource {
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
 	window(): Window;
+	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
+	covering(key: bigint): [bigint, number][];
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
 	/** Whether a route's copy serves the reader now. */
@@ -797,6 +795,8 @@ export interface ResumeSource {
 	askUnproven(unproven: Run[]): Run[];
 	/** Whether a group in `land` may still land on a copy this reader keeps; see `hooks.mayLand`. */
 	mayLand(land: Land): boolean;
+	/** Whether an ordered read of a copy this reader keeps waits for a group in `[start, end)`; see `hooks.owes`. */
+	owes(start: bigint, end: bigint): boolean;
 	/** Whether the serving route's copy names every start on its wire; see `hooks.provenTrack`. */
 	proven(): boolean;
 	/** Where the run of keys from `key` the serving copy says no group arrives at ends; see `hooks.holeEnd`. */
@@ -973,6 +973,16 @@ export const hooks: {
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
 	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
+	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
 	 */
@@ -1102,7 +1112,13 @@ export const hooks: {
 	 */
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
-	cachedLargest: (producer: Producer) => Position | undefined;
+	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/**
+	 * The first frame of the finished group `key` cached by a producer whose moq-timestamp Object ID
+	 * at `timescale` is at least `id`, or its frame count when none is or the copy no longer holds
+	 * frame 0; undefined when the group isn't cached and finished. Assigned by `track.ts`.
+	 */
+	finishedTimedFrame: (producer: Producer, key: bigint, id: bigint, timescale: Timescale) => number | undefined;
 	/** A producer's committed {@link Info}, or undefined before it is accepted; assigned by `track.ts`. */
 	acceptedInfo: (producer: Producer) => Info | undefined;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
@@ -1188,6 +1204,14 @@ export const hooks: {
 	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
+	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
+	fillFloorSteps: (subscriber: Subscriber) => number;
+	/**
+	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
+	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
+	 * group it holds has yet to start, which may stop the walk lower.
+	 */
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1226,6 +1250,12 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	servingResolvedKeys: (subscriber: Subscriber, keys: readonly bigint[]) => (Resolved | undefined)[];
+	/**
+	 * The ranges of a subscriber covering group `key`, by key, each with how long in milliseconds it
+	 * keeps the group worth delivering once superseded: a range not yet placed may cover any group up
+	 * to its end. Mirrors the Rust `Subscriber::covering`; assigned by `track.ts`.
+	 */
+	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
 	 * Where a live join a subscriber placed at `placed` starts under `budget` milliseconds, as a
 	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
@@ -1285,6 +1315,12 @@ export const hooks: {
 	 * crate-private `track::Subscriber::parked`. Returns the subscriber.
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
+	/**
+	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
+	 * track's own fill handler answers past the live edge too. Mirrors the Rust
+	 * `Prefs::fetches`.
+	 */
+	fetches: (subscriber: Subscriber, fetches: boolean) => void;
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
@@ -1420,6 +1456,13 @@ export const hooks: {
 	 * reader on any copy it keeps; see {@link Land}.
 	 */
 	mayLand: (subscriber: Subscriber, land: Land) => boolean;
+	/**
+	 * Whether an ordered read of the subscriber still waits for a group in `[start, end)`: one a fill
+	 * it asked has yet to answer, or one its received copy's live feed owes within its budget. Arms
+	 * the read's wakeups for that wait. A front's reader asks the copies it keeps. Mirrors the Rust
+	 * `track::Subscriber::owes`.
+	 */
+	owes: (subscriber: Subscriber, start: bigint, end: bigint) => boolean;
 	/** A subscriber's largest location now, and whether it can still advance. */
 	peekLargest: (subscriber: Subscriber) => { largest?: Position; ended: boolean };
 	/** Whether `position` is a subscriber's largest and its group ended there, so no frame follows it. */
@@ -1455,6 +1498,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1507,6 +1555,18 @@ export const hooks: {
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
+	 * The moq-timestamp Object ID of a group's last frame at `timescale`: a copy without frame 0
+	 * answers its last timestamp's offset from the start, which the ID is never below. Undefined
+	 * before any frame. Assigned by `group.ts`.
+	 */
+	groupLastTimedId: (group: GroupProducer, timescale: Timescale) => bigint | undefined;
+	/**
+	 * The first frame whose moq-timestamp Object ID at `timescale` is at least `id`, or the next
+	 * frame to be written when none is yet; undefined when the copy no longer holds frame 0.
+	 * Assigned by `group.ts`.
+	 */
+	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
+	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
 	 */
@@ -1554,6 +1614,11 @@ export const hooks: {
 	/** Whether a group counts as content: its first frame landed, or it ended. */
 	/** The next absolute frame this reader can serve. Assigned by `group.ts`. */
 	groupIndex: (group: GroupConsumer) => number;
+	/**
+	 * The moq-timestamp Object ID at `timescale` of frame `index`, which the reader still holds
+	 * from frame 0; undefined when it doesn't. Assigned by `group.ts`.
+	 */
+	groupTimedId: (group: GroupConsumer, index: number, timescale: Timescale) => bigint | undefined;
 	groupSettledFrames: (group: GroupConsumer) => number | undefined;
 	groupStarted: (group: GroupConsumer) => boolean;
 	/** The first frame this copy begins at: past 0 for one missing its head. */
@@ -1697,6 +1762,12 @@ export const hooks: {
 	appendNext: () => {
 		throw new Error("track.ts not loaded");
 	},
+	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	appendEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
 	producerLargest: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1763,6 +1834,9 @@ export const hooks: {
 	servingResolvedKeys: () => {
 		throw new Error("track.ts not loaded");
 	},
+	servingCovering: () => {
+		throw new Error("track.ts not loaded");
+	},
 	joinStart: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1788,6 +1862,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	cachedLargest: () => {
+		throw new Error("track.ts not loaded");
+	},
+	finishedTimedFrame: () => {
 		throw new Error("track.ts not loaded");
 	},
 	acceptedInfo: () => {
@@ -1856,6 +1933,12 @@ export const hooks: {
 	fillRuns: () => {
 		throw new Error("track.ts not loaded");
 	},
+	fillFloorSteps: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloor: () => {
+		throw new Error("track.ts not loaded");
+	},
 	askUnproven: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1916,6 +1999,9 @@ export const hooks: {
 	parked: () => {
 		throw new Error("track.ts not loaded");
 	},
+	fetches: () => {
+		throw new Error("track.ts not loaded");
+	},
 	wholeGroups: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1965,6 +2051,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	mayLand: () => {
+		throw new Error("track.ts not loaded");
+	},
+	owes: () => {
 		throw new Error("track.ts not loaded");
 	},
 	peekLargest: () => {
@@ -2066,7 +2155,16 @@ export const hooks: {
 	groupFrameCount: () => {
 		throw new Error("group.ts not loaded");
 	},
+	groupLastTimedId: () => {
+		throw new Error("group.ts not loaded");
+	},
+	groupTimedFrame: () => {
+		throw new Error("group.ts not loaded");
+	},
 	bindGroupTimed: () => {
+		throw new Error("group.ts not loaded");
+	},
+	keyGroup: () => {
 		throw new Error("group.ts not loaded");
 	},
 	limitGroup: () => {
@@ -2118,6 +2216,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	groupIndex: () => {
+		throw new Error("group.ts not loaded");
+	},
+	groupTimedId: () => {
 		throw new Error("group.ts not loaded");
 	},
 	groupSettledFrames: () => {

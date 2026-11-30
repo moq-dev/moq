@@ -8,6 +8,7 @@
 use crate::WithMax as _;
 use crate::route_change::{link, payload, priced_link, produce_origin, settle, timed};
 use crate::support::harness::MockPair;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -56,9 +57,10 @@ async fn a_switch_mid_group_sends_each_frame_over_one_route() {
 	let prefs = track::Subscription::default().with_max(Duration::from_secs(60));
 	let mut sub = remote.track("video").unwrap().subscribe(prefs).await.unwrap();
 
-	let mut group0 = track.append_next().unwrap();
-	group0.write_frame(group0.at_start(), payload(0, 0)).unwrap();
-	group0.write_frame(group0.at_start(), payload(0, 1)).unwrap();
+	let mut group0 = track.append_next(payload(0, 0)).unwrap();
+	group0
+		.write_frame(Frame::new(group0.at_start(), payload(0, 1)))
+		.unwrap();
 	let mut read0 = sub.recv_group().await.unwrap().unwrap();
 	assert_eq!(read0.start, 0);
 	for frame in 0..2 {
@@ -73,8 +75,12 @@ async fn a_switch_mid_group_sends_each_frame_over_one_route() {
 	let b_e = link(version, &relay_b, &relay_e).await;
 	settle().await;
 
-	group0.write_frame(group0.at_start(), payload(0, 2)).unwrap();
-	group0.write_frame(group0.at_start(), payload(0, 3)).unwrap();
+	group0
+		.write_frame(Frame::new(group0.at_start(), payload(0, 2)))
+		.unwrap();
+	group0
+		.write_frame(Frame::new(group0.at_start(), payload(0, 3)))
+		.unwrap();
 	group0.finish().unwrap();
 	settle().await;
 

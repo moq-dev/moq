@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::BytesMut;
-use moq_quic::{
+use kuic::{
 	ConfigError, EndpointEvent, client,
 	connection::Error as ConnectionError,
 	endpoint::{ConnectionHandle, DatagramEvent, Received},
@@ -30,12 +30,13 @@ pub use crate::quic::driver::runtime::AsyncUdpSocket;
 use crate::quic::driver::{
 	ConnectionEvent, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
 	connection::Connecting,
+	events,
 	forward::Forward,
 	runtime::{Slot, wrap_udp_socket},
 	udp_transmit,
 	work_limiter::WorkLimiter,
 };
-pub use moq_quic::endpoint::{CidGenerator, Config, ConnectError};
+pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
 
 /// The UDP socket an [`Endpoint`] runs on: a std [`UdpSocket`](std::net::UdpSocket), or an
 /// [`AsyncUdpSocket`] of your own
@@ -135,7 +136,7 @@ impl Endpoint {
 		let max_udp_payload_size = config.max_udp_payload_size;
 		let rc = EndpointRef::new(
 			Slot::new(socket),
-			moq_quic::endpoint::Endpoint::new(config, allow_mtud)?,
+			kuic::endpoint::Endpoint::new(config, allow_mtud)?,
 			addr,
 			max_udp_payload_size,
 			max_receive_segments,
@@ -211,7 +212,7 @@ impl Endpoint {
 			addr
 		};
 
-		let dial = moq_quic::endpoint::Dial {
+		let dial = kuic::endpoint::Dial {
 			config,
 			remote: addr,
 			server_name,
@@ -269,8 +270,9 @@ impl Endpoint {
 	///
 	/// Every connection closes with `error_code` and `reason`; see [`Connection::close()`].
 	/// The wait does not sit out each connection's closing period, which only repeats the
-	/// close to a peer that already has it. Dropping the future without awaiting it still
-	/// closes the connections, and the socket is released once they finish.
+	/// close to a peer that already has it, and a connection whose driver stopped has no close
+	/// left to send. Dropping the future without awaiting it still closes the connections, and
+	/// the socket is released once they finish.
 	///
 	/// [`Connection::close()`]: crate::quic::driver::connection::Connection::close
 	pub fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + 'static {
@@ -473,7 +475,7 @@ pub(crate) struct EndpointInner {
 }
 
 impl EndpointInner {
-	pub(crate) fn accept(&self, incoming: moq_quic::endpoint::Incoming) -> Result<Connecting, ConnectionError> {
+	pub(crate) fn accept(&self, incoming: kuic::endpoint::Incoming) -> Result<Connecting, ConnectionError> {
 		let mut response_buffer = Vec::new();
 
 		// Phase 1: reserve endpoint state for the connection under the lock.
@@ -527,7 +529,7 @@ impl EndpointInner {
 		result
 	}
 
-	pub(crate) fn refuse(&self, incoming: moq_quic::endpoint::Incoming) {
+	pub(crate) fn refuse(&self, incoming: kuic::endpoint::Incoming) {
 		let mut state = self.state.lock().unwrap();
 		let mut response_buffer = Vec::new();
 		let transmit = state.inner.refuse(incoming, &mut response_buffer);
@@ -535,7 +537,7 @@ impl EndpointInner {
 	}
 
 	/// Answer an unvalidated incoming with a Retry
-	pub(crate) fn retry(&self, incoming: moq_quic::endpoint::Incoming) {
+	pub(crate) fn retry(&self, incoming: kuic::endpoint::Incoming) {
 		let mut state = self.state.lock().unwrap();
 		let mut response_buffer = Vec::new();
 		let transmit = state
@@ -556,7 +558,7 @@ pub(crate) struct State {
 	prev_socket: Option<Box<dyn AsyncUdpSocket>>,
 	/// The address the current socket is bound to, kept once the socket is released
 	local_addr: SocketAddr,
-	inner: moq_quic::endpoint::Endpoint,
+	inner: kuic::endpoint::Endpoint,
 	recv_state: RecvState,
 	driver: Option<Waker>,
 	ipv6: bool,
@@ -669,7 +671,7 @@ impl Drop for State {
 	}
 }
 
-fn respond(transmit: moq_quic::Transmit, response_buffer: &[u8], slot: &Slot) {
+fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 	// Send if there's kernel buffer space; otherwise, drop it
 	//
 	// As an endpoint-generated packet, we know this is an
@@ -713,18 +715,18 @@ fn respond(transmit: moq_quic::Transmit, response_buffer: &[u8], slot: &Slot) {
 }
 
 #[inline]
-fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> moq_quic::EcnCodepoint {
+fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 	match ecn {
-		moq_sock::udp::EcnCodepoint::Ect0 => moq_quic::EcnCodepoint::Ect0,
-		moq_sock::udp::EcnCodepoint::Ect1 => moq_quic::EcnCodepoint::Ect1,
-		moq_sock::udp::EcnCodepoint::Ce => moq_quic::EcnCodepoint::Ce,
+		moq_sock::udp::EcnCodepoint::Ect0 => kuic::EcnCodepoint::Ect0,
+		moq_sock::udp::EcnCodepoint::Ect1 => kuic::EcnCodepoint::Ect1,
+		moq_sock::udp::EcnCodepoint::Ce => kuic::EcnCodepoint::Ce,
 	}
 }
 
 #[derive(Debug)]
 struct ConnectionSet {
 	/// Senders for communicating with the endpoint's connections
-	senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+	senders: FxHashMap<ConnectionHandle, events::Sender>,
 	/// The connections in `senders` that are no longer active: closed by the peer, or past
 	/// their closing period
 	draining: FxHashSet<ConnectionHandle>,
@@ -756,11 +758,11 @@ impl ConnectionSet {
 	fn insert(
 		&mut self,
 		handle: ConnectionHandle,
-		conn: moq_quic::connection::Connection,
+		conn: kuic::connection::Connection,
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Connecting {
-		let (send, recv) = mpsc::unbounded_channel();
+		let (send, recv) = events::channel();
 		match &self.lifecycle {
 			Lifecycle::Running => {
 				self.senders.insert(handle, send);
@@ -803,7 +805,7 @@ pub(crate) struct EndpointRef(Arc<EndpointInner>);
 impl EndpointRef {
 	pub(crate) fn new(
 		slot: Slot,
-		inner: moq_quic::endpoint::Endpoint,
+		inner: kuic::endpoint::Endpoint,
 		local_addr: SocketAddr,
 		max_udp_payload_size: u16,
 		max_receive_segments: usize,
@@ -870,7 +872,7 @@ type PollRecv<'a> = dyn FnMut(&mut Context<'_>, &mut [IoSliceMut<'_>], &mut [Rec
 
 /// State directly involved in handling incoming packets
 struct RecvState {
-	incoming: VecDeque<moq_quic::endpoint::Incoming>,
+	incoming: VecDeque<kuic::endpoint::Incoming>,
 	connections: ConnectionSet,
 	recv_buf: Box<[u8]>,
 	/// Reused buffer that received datagrams are copied into and split into owned slices.
@@ -906,7 +908,7 @@ impl RecvState {
 	fn poll_socket(
 		&mut self,
 		cx: &mut Context<'_>,
-		endpoint: &mut moq_quic::endpoint::Endpoint,
+		endpoint: &mut kuic::endpoint::Endpoint,
 		mut forward: Option<&mut Forward>,
 		recv: &mut PollRecv<'_>,
 		slot: &Slot,
@@ -1010,9 +1012,9 @@ impl RecvState {
 impl RecvState {
 	/// Hand one received datagram to the endpoint, returning whether it reached a connection.
 	fn handle(
-		incoming_queue: &mut VecDeque<moq_quic::endpoint::Incoming>,
+		incoming_queue: &mut VecDeque<kuic::endpoint::Incoming>,
 		connections: &mut ConnectionSet,
-		endpoint: &mut moq_quic::endpoint::Endpoint,
+		endpoint: &mut kuic::endpoint::Endpoint,
 		now: Instant,
 		received: Received,
 		slot: &Slot,
@@ -1049,7 +1051,7 @@ impl RecvState {
 	fn poll_forwards(
 		&mut self,
 		cx: &mut Context<'_>,
-		endpoint: &mut moq_quic::endpoint::Endpoint,
+		endpoint: &mut kuic::endpoint::Endpoint,
 		forward: &mut Forward,
 		ipv6: bool,
 		slot: &Slot,
@@ -1129,7 +1131,7 @@ mod tests {
 		assert!(is_msg_size_err(&size_error));
 
 		for error in [io::ErrorKind::ConnectionReset.into(), size_error] {
-			let mut endpoint = moq_quic::endpoint::Endpoint::new(Config::default(), true).unwrap();
+			let mut endpoint = kuic::endpoint::Endpoint::new(Config::default(), true).unwrap();
 			let (tx, _rx) = mpsc::unbounded_channel();
 			let mut state = RecvState::new(tx, 1, Config::default().max_udp_payload_size);
 			let now = Instant::now();

@@ -67,7 +67,7 @@ use moq_mux::codec::annexb;
 use moq_net::Timestamp;
 
 use super::backend::{self, Backend, Codec};
-use super::{Config, Kind};
+use super::{Backend as Choice, Config};
 use crate::Frame;
 use crate::frame::I420;
 
@@ -138,7 +138,7 @@ const NON_SQUARE: Vector = Vector {
 const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE];
 
 /// Every H.264 decode backend this build could contain, under the name
-/// [`Kind::Named`] selects it by. Platform-gated to what is compiled in; whether
+/// [`Choice::Named`] selects it by. Platform-gated to what is compiled in; whether
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
 	"openh264",
@@ -161,7 +161,7 @@ const CANDIDATES: &[&str] = &[
 /// these run wherever the hardware exists and are silent everywhere else.
 fn open(name: &str) -> Option<Box<dyn Backend>> {
 	let config = Config {
-		kind: Kind::Named(name.to_owned()),
+		backend: Choice::Named(name.to_owned()),
 		..Config::new()
 	};
 	backend::open(&Codec::H264.into(), &config).ok()

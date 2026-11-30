@@ -10,6 +10,7 @@
 use crate::path_routes::{DEBOUNCE, cut, land, lite07, publish, quiesce, record, withdrawn};
 use crate::route_change::{link, next, payload, produce_origin, read, timed};
 use crate::support::{self, AppendNext, AtStart};
+use moq_net::frame::Frame;
 
 use moq_net::{Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
@@ -141,8 +142,7 @@ async fn a_reader_moves_around_a_ring_without_routes() {
 		.unwrap();
 	let mut rx = read(sub);
 
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(0, 0)).unwrap();
+	let mut group = track.append_next(payload(0, 0)).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 0)));
 
 	let moved = kio::clock::now();
@@ -161,10 +161,9 @@ async fn a_reader_moves_around_a_ring_without_routes() {
 		!seen.iter().any(|event| event.kind == support::Kind::Restart),
 		"B keeps the Identity: {seen:?}"
 	);
-	group.write_frame(group.at_start(), payload(0, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(0, 1))).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 1)));
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload(1, 0)).unwrap();
+	let _group = track.append_next(payload(1, 0)).unwrap();
 	assert_eq!(next(&mut rx).await, (1, payload(1, 0)));
 }

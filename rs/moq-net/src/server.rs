@@ -1552,7 +1552,7 @@ mod tests {
 
 		let admission = Admission::default();
 		let active = admission.enter().unwrap();
-		let source = admission.state.weak();
+		let source = admission.state.passive();
 		drop(admission);
 		assert!(source.is_closed(), "an active connection kept its source open");
 		drop(active);

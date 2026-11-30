@@ -3,7 +3,8 @@ import 'package:moq_ffi/moq_ffi.dart';
 // Re-export the UniFFI types without their `Moq` prefix, so consumers spell
 // them the way the Rust API does. These are type aliases, not wrappers: the
 // values are the exact same objects, so every generated method applies
-// unchanged and the prefixed names stay valid. `Delay`, `Subscription`,
+// unchanged. `package:moq/moq.dart` exports only these names, plus the few in
+// its `show` list that have no alias. `Delay`, `Subscription`,
 // `TrackInfo`, `TrackRefresh`, and `Timestamp` are extension types instead,
 // which are the same objects too but add constructors: an omitted max delay or
 // max age is the zero moq-net defaults to, where the generated record leaves it
@@ -17,13 +18,25 @@ import 'package:moq_ffi/moq_ffi.dart';
 //   * `MoqContainer` / `MoqRoute` - `Container` and `Route` are Flutter's, and
 //     an ambiguous import would break every Flutter app that uses them. Its
 //     options and facts are still [RouteOptions] and [RouteInfo].
-//   * `MoqException` - `Exception` is in `dart:core`.
+//     `package:moq/media.dart` aliases `Container`, since it is imported with
+//     a prefix.
+//   * `MoqException` - `Exception` is in `dart:core`. Its variants keep their
+//     generated names, such as `ClosedMoqException`.
 
 /// A MoQ client: configure the TLS/bind knobs, then connect to a relay.
 typedef Client = MoqClient;
 
-/// The credentials a [Client] presents, replaceable while it runs.
+/// The credentials a [Client] presents, replaceable while it runs with
+/// [TokensSet.set].
 typedef Tokens = MoqTokens;
+
+/// Replaces a [Tokens]' credentials under a name Dart allows.
+extension TokensSet on MoqTokens {
+  /// Replace the credentials: the next dial presents [tokens], and a live
+  /// session with in-band AUTH presents them at once. An empty token throws
+  /// `ConfigMoqException`; await `answered()` for the peer's verdict.
+  void set({required List<String> tokens}) => set_(tokens: tokens);
+}
 
 /// A request token a session presents, which a route or [Claim] names with
 /// `setAuth`. Await `answered()` for the peer's verdict; `cancel()` withdraws it
@@ -33,7 +46,9 @@ typedef Credential = MoqCredential;
 /// A live pub/sub session with a relay, exposing publish and consume origins.
 typedef Session = MoqSession;
 
-/// An incoming session awaiting a decision: accept it to handshake, or reject it.
+/// An incoming session awaiting a decision: accept it to handshake, or refuse
+/// it with `reject(code:)`, an application code sent verbatim, or
+/// `rejectUnauthorized()`.
 typedef Request = MoqRequest;
 
 /// The network transport carrying an incoming session.
@@ -70,7 +85,7 @@ typedef RouteOptions = MoqRouteOptions;
 /// A stream of announce events under a prefix.
 typedef AnnounceConsumer = MoqAnnounceConsumer;
 
-/// A literal prefix, an optional relative pattern, and the hidden-path opt-in for announcement discovery.
+/// The prefix to list, with every path beneath it, and the hidden-path opt-in for announcement discovery.
 typedef AnnounceConfig = MoqAnnounceConfig;
 
 /// Follows a specific broadcast path across the publisher identities that serve it.
@@ -86,7 +101,7 @@ typedef RouteInfo = MoqRouteInfo;
 /// identity a route reported back as is, rather than re-parsing its text.
 typedef Identity = MoqIdentity;
 
-/// A route over a prefix: its origin-relative path, required wildcard captures (empty without wildcards), and route metadata.
+/// A route over a prefix: its origin-relative path and route metadata.
 typedef Announce = MoqAnnounce;
 
 /// What an [AnnounceConsumer] yields: [AnnounceEventPresent] or
@@ -179,23 +194,13 @@ extension type Delay._(MoqDelay _delay) implements MoqDelay {
     : this._(MoqDelay(min: min, max: max));
 }
 
-/// Tunes how a track subscription is delivered: priority, delay, ranges, and group ordering.
+/// Tunes how a track subscription is delivered: delay, and ranges, each with its own priority
+/// and group ordering.
 extension type Subscription._(MoqSubscription _subscription)
     implements MoqSubscription {
   /// An omitted `delay` is a bare [Delay], so a bare `Subscription()` is moq-net's defaults.
-  Subscription({
-    int priority = 0,
-    MoqDelay? delay,
-    List<MoqRange>? ranges,
-    MoqOrder? order,
-  }) : this._(
-         MoqSubscription(
-           priority: priority,
-           delay: delay ?? Delay(),
-           ranges: ranges,
-           order: order,
-         ),
-       );
+  Subscription({MoqDelay? delay, List<MoqRange>? ranges})
+    : this._(MoqSubscription(delay: delay ?? Delay(), ranges: ranges));
 }
 
 /// moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and skips a superseded one at once.
@@ -208,11 +213,13 @@ Subscription defaultSubscription() => Subscription._(moqSubscriptionDefaults());
 /// Every end includes its whole group. A null `start` is no start, which the subscription's
 /// [Delay] places: a stated `min` is a live join that far behind the live edge (zero is the
 /// latest group), and an unstated one reaches back as far as `max` allows. A null `end` keeps
-/// following the live edge.
+/// following the live edge. `priority` is how urgently its groups go out, higher first, and
+/// `order` which of them comes first, null for newest first. Before moq-lite-07 the publisher
+/// sends every range at the highest priority any asks, newest first.
 typedef Range = MoqRange;
 
-/// Which group comes first, as the publisher sends them and `recvGroup` returns those held.
-/// Before moq-lite-07 the publisher sends newest first whatever this asks.
+/// Which of a range's groups comes first, as the publisher sends them and `recvGroup` returns
+/// those held. Before moq-lite-07 the publisher sends newest first whatever this asks.
 typedef Order = MoqOrder;
 
 /// A location within a track: a group start and a frame index in it.
@@ -316,10 +323,8 @@ typedef ConnectionState = MoqConnectionState;
 
 /// Retry pacing for the automatic reconnect: initial delay, multiplier, ceiling, and give-up window.
 /// A null field keeps its default, zero means zero (retry at once, or give up
-/// at the first failure), and `maxUnlimited` lifts the ceiling. Until the peer
-/// has accepted a session's credential or drained a session with a GOAWAY
-/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed
-/// session, such as a refused credential, ends the connection with its error
+/// at the first failure), and `maxUnlimited` lifts the ceiling. It paces only
+/// redials of an established session: the first connect throws its error
 /// rather than retrying.
 typedef Backoff = MoqBackoff;
 

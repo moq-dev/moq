@@ -100,6 +100,8 @@ chmod 0644 "$PACKAGE_DIR/lib/gstreamer-1.0/$LIB_FILE"
 cp "$SCRIPT_DIR/README.md" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
+# The plugin links the vendored Opus (rs/kopus) through moq-audio; its BSD notice must ship.
+cp "$WORKSPACE_DIR/rs/kopus/LICENSE" "$PACKAGE_DIR/LICENSE-OPUS"
 
 "$SCRIPT_DIR/scrub.sh" "$PACKAGE_DIR/lib/gstreamer-1.0/$LIB_FILE"
 "$SCRIPT_DIR/smoke.sh" "$PACKAGE_DIR/lib/gstreamer-1.0"

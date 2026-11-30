@@ -119,6 +119,7 @@ async def test_fetch_of_a_dropped_group_is_not_found():
 
     async def reject():
         fill = await dynamic.requested_fill()
+        assert fill is not None
         fill.drop_groups(5, 6)
 
     task = asyncio.create_task(reject())
@@ -178,6 +179,15 @@ def test_protocol_error_helper_covers_known_app_and_unknown():
     assert moq.protocol_error(RuntimeError("nope")) is None
 
 
+def test_retry_helper_classifies_errors():
+    assert moq.retry(moq.Error.Dropped()) == moq.Retry.SAME
+    assert moq.retry(moq.Error.Busy()) == moq.Retry.SAME
+    assert moq.retry(moq.Error.NotFound()) == moq.Retry.NEVER
+    details = moq.ProtocolError(scope=moq.ErrorScope.STREAM, code=0x3A, kind=moq.ProtocolKind.SKIP, message="x")
+    assert moq.retry(moq.Error.Protocol(details)) in set(moq.Retry)
+    assert moq.retry(RuntimeError("nope")) is None
+
+
 def test_error_str_is_rust_display():
     assert str(moq.Error.Closed()) == "closed"
     error = moq.Error.Transport(reason="reset")
@@ -196,12 +206,8 @@ def test_publish_media_lifecycle():
     broadcast.close()
 
 
-def test_publish_media_cut_and_seek():
-    """Audio has no keyframes, so `cut` is the only thing that bounds its groups.
-
-    Without it every packet lands in one group that never closes, which strands
-    late subscribers and the timeline alike.
-    """
+def test_publish_media_cut():
+    """Audio closes its own groups at 100 ms; `cut` still closes one early."""
     broadcast = moq.BroadcastProducer()
     media = moq.media.TrackProducer.audio(
         broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
@@ -211,9 +217,8 @@ def test_publish_media_cut_and_seek():
         media.write_frame(b"opus frame", moq.Timestamp(i * 20_000, 1_000_000))
         media.cut()
 
-    # The same boundary, with the next group's start named explicitly.
     media.write_frame(b"opus frame", moq.Timestamp(60_000, 1_000_000))
-    media.seek(80_000)
+    media.cut()
     media.discontinuity()
     media.write_frame(b"resumed opus frame", moq.Timestamp(100_000, 1_000_000))
 
@@ -462,7 +467,8 @@ async def test_following_restarts_on_a_new_identity():
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
 
     # Another route is another stream: followers restart onto it, while the path stays
-    # present, so neither the re-price nor the restart is listed.
+    # present, so neither the re-price nor the restart is listed, and the absence retracts
+    # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
     second = origin.route("identity", identity=cam, epoch=1)
@@ -472,7 +478,7 @@ async def test_following_restarts_on_a_new_identity():
     second.withdraw()
     absent = await next_route(announced)
     assert isinstance(absent, moq.AnnounceEventAbsent)
-    assert absent.announce.route.identity == cam
+    assert absent.announce.route.identity == first.identity
     following.cancel()
     first.broadcast.close()
     second.broadcast.close()
@@ -532,6 +538,7 @@ async def test_release_ends_an_on_demand_track():
     late = await broadcast.consume().subscribe_track("status")
     del track
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "status"
     track = request.accept()
     track.write_frame(b"served again", moq.Timestamp.unscaled(0))
@@ -547,12 +554,13 @@ async def test_native_encoders_serve_a_renewal():
     dynamic = broadcast.requests()
     catalog = moq.media.CatalogProducer(broadcast)
 
-    mic = moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1)
-    opus = moq.audio.EncoderOutput(codec=moq.AudioCodec.opus())
+    mic = moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1)
+    opus = moq.audio.EncoderOutput(codec=moq.audio.Codec.opus())
     audio = moq.audio.Producer(catalog, mic, opus, track="mic")
     late = await broadcast.consume().subscribe_track("mic")
     del audio
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "mic"
     audio = moq.audio.Producer.requested(catalog, request, mic, opus)
     for i in range(3):
@@ -560,24 +568,25 @@ async def test_native_encoders_serve_a_renewal():
     assert await asyncio.wait_for(late.read_frame(), timeout=5.0) is not None
     late.cancel()
 
-    camera = moq.VideoEncoderInput(
-        format=moq.VideoPixelFormat.rgba(),
+    camera = moq.video.EncoderInput(
+        format=moq.video.PixelFormat.rgba(),
         width=320,
         height=240,
         framerate=moq.video.FrameRate(numerator=30, denominator=1),
     )
-    h264 = moq.VideoEncoderOutput(
-        codec=moq.VideoCodec.h264(),
-        kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+    h264 = moq.video.EncoderOutput(
+        codec=moq.video.Codec.h264(),
+        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
     )
-    video = moq.video.Producer(catalog, camera, h264, track="camera")
+    video = await moq.video.Producer.open(catalog, camera, h264, track="camera")
     late = await broadcast.consume().subscribe_track("camera")
     del video
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "camera"
-    video = moq.video.Producer.requested(catalog, request, camera, h264)
-    video.write(moq.video.Frame(timestamp=moq.Timestamp(0, 1_000_000), data=bytes([0x80]) * (320 * 240 * 4)))
-    video.finish()
+    video = await moq.video.Producer.requested(catalog, request, camera, h264)
+    await video.write(moq.video.Frame(timestamp=moq.Timestamp(0, 1_000_000), data=bytes([0x80]) * (320 * 240 * 4)))
+    await video.finish()
     assert await asyncio.wait_for(late.read_frame(), timeout=5.0) is not None
     late.cancel()
     broadcast.close()
@@ -597,7 +606,7 @@ async def test_publish_track_info_and_subscription():
     info = moq.TrackInfo(priority=5, max_age=timedelta(seconds=2))
     track = broadcast.publish_track("status", info)
 
-    consumer = track.consume(moq.Subscription(priority=3))
+    consumer = track.consume(moq.Subscription(ranges=[moq.Range(priority=3)]))
     track.write_frame(b"ready", moq.Timestamp.unscaled(0))
 
     frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
@@ -613,8 +622,7 @@ async def test_subscribe_meta_reads_headers():
     meta = await broadcast.consume().subscribe_meta("video")
     assert meta.info().timescale == 1_000_000
 
-    group = track.append_group(moq.Timestamp(0, 1_000_000))
-    group.write_frame(b"key", moq.Timestamp(0, 1_000_000))
+    group = track.append_group(b"key", moq.Timestamp(0, 1_000_000))
     group.write_frame(b"", moq.Timestamp(1, 1_000_000))
     group.finish()
     track.finish()
@@ -693,8 +701,7 @@ async def test_subscriber_refresh_returns_once_sent():
     track = broadcast.publish_track("status", moq.TrackInfo(refresh=moq.TrackRefresh(ratio=0)))
     demand = track.demand()
     consumer = track.consume()
-    group = track.append_group(moq.Timestamp.unscaled(0))
-    group.write_frame(b"key", moq.Timestamp.unscaled(0))
+    group = track.append_group(b"key", moq.Timestamp.unscaled(0))
     group.write_frame(b"delta", moq.Timestamp.unscaled(0))
 
     withdrawn = asyncio.ensure_future(consumer.refresh())
@@ -754,8 +761,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     track = broadcast.publish_track("events", moq.TrackInfo(timescale=1_000_000))
     consumer = broadcast.consume()
 
-    cached = track.append_group(moq.Timestamp(0, 1_000_000))
-    cached.write_frame(b"cached", moq.Timestamp(0, 1_000_000))
+    cached = track.append_group(b"cached", moq.Timestamp(0, 1_000_000))
     cached.finish()
 
     fetched = await consumer.fetch_group("events", 0, moq.FetchGroupOptions(priority=3))
@@ -765,6 +771,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     dynamic = track.requests()
     pending = asyncio.create_task(consumer.fetch_group("events", 7, moq.FetchGroupOptions(priority=11)))
     fill = await asyncio.wait_for(dynamic.requested_fill(), timeout=5.0)
+    assert fill is not None
     assert (fill.start, fill.end) == (moq.Position(group=7, frame=0), 8)
     assert fill.priority == 11
     assert fill.wanted() == 7
@@ -772,7 +779,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     assert not fill.is_wanted(8)
 
     produced = fill.accept(7)
-    produced.write_frame(b"archive", moq.Timestamp(140_000, 1_000_000))
+    produced.write_frame(b"archive", moq.Timestamp(7, 1_000_000))
     produced.finish()
 
     fetched = await asyncio.wait_for(pending, timeout=5.0)
@@ -824,6 +831,7 @@ async def test_json_release_ends_an_on_demand_track():
     late = moq.json.StreamConsumer(await broadcast.consume().subscribe_track("events"))
     del producer
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "events"
     producer = moq.json.StreamProducer(broadcast, request.accept(moq.TrackInfo(timescale=1_000)))
     producer.append("served again", moq.Timestamp(0, 1_000))
@@ -955,6 +963,7 @@ async def test_dynamic_track_request():
     subscribe = asyncio.create_task(consumer.subscribe_track("events"))
 
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "events"
     demand = request.demand()
     assert demand.wanted()
@@ -1009,6 +1018,7 @@ async def test_dynamic_track_request_can_publish_media():
     )
 
     track = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert track is not None
     assert track.name == "requested-audio"
 
     media = moq.media.TrackProducer.audio(
@@ -1117,7 +1127,7 @@ def test_raw_append_group_starts_at_its_timestamp():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("seq", moq.TrackInfo(timescale=1_000_000))
 
-    group = track.append_group(moq.Timestamp(2, 1_000))
+    group = track.append_group(b"", moq.Timestamp(2, 1_000))
     assert group.start == 2_000
     group.finish()
 
@@ -1127,8 +1137,8 @@ def test_raw_group_write_multiple_frames():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("chunks", moq.TrackInfo(timescale=1_000_000))
 
-    group = track.append_group(moq.Timestamp(0, 1_000_000))
-    for i in range(10):
+    group = track.append_group(b"frame-0", moq.Timestamp(0, 1_000_000))
+    for i in range(1, 10):
         group.write_frame(f"frame-{i}".encode(), moq.Timestamp(i, 1_000_000))
     group.finish()
 
@@ -1138,15 +1148,14 @@ def test_raw_group_empty_payload():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("empty")
 
-    group = track.append_group(moq.Timestamp.unscaled(0))
-    group.write_frame(b"", moq.Timestamp.unscaled(group.start))
+    group = track.append_group(b"", moq.Timestamp.unscaled(0))
     group.finish()
 
 
 def test_raw_group_write_after_finish_fails():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("t")
-    group = track.append_group(moq.Timestamp.unscaled(0))
+    group = track.append_group(b"", moq.Timestamp.unscaled(0))
     group.finish()
 
     with pytest.raises(Exception):
@@ -1156,7 +1165,7 @@ def test_raw_group_write_after_finish_fails():
 def test_raw_group_abort_after_finish():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("t")
-    group = track.append_group(moq.Timestamp.unscaled(0))
+    group = track.append_group(b"", moq.Timestamp.unscaled(0))
     group.finish()
     group.abort(409)
 
@@ -1181,18 +1190,18 @@ def test_raw_sparse_groups_and_known_end():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("sparse")
 
-    group = track.create_group(2)
+    group = track.create_group(b"", moq.Timestamp.unscaled(2))
     assert group.start == 2
     group.finish()
 
     track.finish_at(5)
-    track.create_group(4).finish()
+    track.create_group(b"", moq.Timestamp.unscaled(4)).finish()
     with pytest.raises(Exception):
-        track.create_group(5)
+        track.create_group(b"", moq.Timestamp.unscaled(5))
     track.finish()
 
     with pytest.raises(Exception):
-        track.append_group(moq.Timestamp.unscaled(5))
+        track.append_group(b"", moq.Timestamp.unscaled(5))
 
 
 def test_raw_parallel_groups():
@@ -1201,14 +1210,12 @@ def test_raw_parallel_groups():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("parallel", moq.TrackInfo(timescale=1_000_000))
 
-    g0 = track.append_group(moq.Timestamp(0, 1_000_000))
-    g1 = track.append_group(moq.Timestamp(1, 1_000_000))
+    g0 = track.append_group(b"a0", moq.Timestamp(0, 1_000_000))
+    g1 = track.append_group(b"b0", moq.Timestamp(1, 1_000_000))
     assert g0.start == 0
     assert g1.start == 1
 
     # A frame lands at or past its group's start and before the next group's.
-    g0.write_frame(b"a0", moq.Timestamp(0, 1_000_000))
-    g1.write_frame(b"b0", moq.Timestamp(1, 1_000_000))
     g0.write_frame(b"a1", moq.Timestamp(0, 1_000_000))
     g0.finish()
     g1.finish()
@@ -1350,15 +1357,13 @@ async def test_ascending_subscription_reads_a_cached_backlog_oldest_first():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("backlog", moq.TrackInfo(max_age=None, timescale=1_000_000))
     for ms in range(3):
-        group = track.append_group(moq.Timestamp(ms, 1_000))
-        group.write_frame(b"x", moq.Timestamp(ms, 1_000))
+        group = track.append_group(b"x", moq.Timestamp(ms, 1_000))
         group.finish()
 
     consumer = track.consume(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
-            ranges=[moq.Range(start=moq.Timestamp.unscaled(0))],
-            order=moq.Order.ASCENDING,
+            ranges=[moq.Range(start=moq.Timestamp.unscaled(0), order=moq.Order.ASCENDING)],
         )
     )
     starts = []
@@ -1375,16 +1380,14 @@ async def test_range_time_starts_at_the_group_containing_it():
     track = broadcast.publish_track("timed", moq.TrackInfo(max_age=None, timescale=1_000))
     for second in range(3):
         # Each group starts at its frame's time, in the track's milliseconds.
-        group = track.create_group(second * 1_000)
-        group.write_frame(b"x", moq.Timestamp(second, 1))
+        group = track.create_group(b"x", moq.Timestamp(second, 1))
         group.finish()
 
     start = moq.Timestamp.unscaled(1_500)
     consumer = track.consume(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
-            ranges=[moq.Range(start=start)],
-            order=moq.Order.ASCENDING,
+            ranges=[moq.Range(start=start, order=moq.Order.ASCENDING)],
         )
     )
     group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
@@ -1397,13 +1400,12 @@ async def test_delay_min_places_a_range_with_no_start():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("joined", moq.TrackInfo(max_age=None, timescale=1_000))
     for second in range(3):
-        group = track.create_group(second * 1_000)
-        group.write_frame(b"x", moq.Timestamp(second, 1))
+        group = track.create_group(b"x", moq.Timestamp(second, 1))
         group.finish()
 
     async def first(min: timedelta | None) -> int:
         consumer = track.consume(
-            moq.Subscription(delay=moq.Delay(min=min, max=None), ranges=[moq.Range()], order=moq.Order.ASCENDING)
+            moq.Subscription(delay=moq.Delay(min=min, max=None), ranges=[moq.Range(order=moq.Order.ASCENDING)])
         )
         group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
         assert group is not None
@@ -1417,11 +1419,10 @@ async def test_raw_group_producer_consume_direct():
     """Consume a single group directly from the group producer."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("group-direct")
-    group = track.append_group(moq.Timestamp.unscaled(0))
+    group = track.append_group(b"a", moq.Timestamp.unscaled(0))
     group_consumer = group.consume()
     assert group_consumer.start == group.start
 
-    group.write_frame(b"a", moq.Timestamp.unscaled(group.start))
     group.write_frame(b"b", moq.Timestamp.unscaled(group.start))
     group.finish()
 
@@ -1462,9 +1463,8 @@ async def test_raw_group_start():
 
         sent_starts = []
         for i in range(3):
-            group = raw.append_group(moq.Timestamp(i, 1_000_000))
+            group = raw.append_group(f"msg-{i}".encode(), moq.Timestamp(i, 1_000_000))
             sent_starts.append(group.start)
-            group.write_frame(f"msg-{i}".encode(), moq.Timestamp(i, 1_000_000))
             group.finish()
 
         received_starts = []
@@ -1495,8 +1495,7 @@ async def test_default_iteration_is_start_order():
     arr_consumer = raw.consume(subscription)
 
     for start in (5, 3):
-        group = raw.create_group(start)
-        group.write_frame(f"group-{start}".encode(), moq.Timestamp.unscaled(start))
+        group = raw.create_group(f"group-{start}".encode(), moq.Timestamp.unscaled(start))
         group.finish()
 
     # Arrival order sees them as produced, newest start first.
@@ -1549,22 +1548,20 @@ async def test_container_group_decodes_arrival_order():
     track = broadcast.publish_track("audio", moq.TrackInfo(timescale=1_000_000))
     consumer = await broadcast.consume().subscribe_track("audio")
 
-    first = track.append_group(moq.Timestamp(1, 1_000))
-    first.write_frame(_legacy(1_000_000, b"a"), moq.Timestamp(1, 1_000))
+    first = track.append_group(_legacy(1_000_000, b"a"), moq.Timestamp(1, 1_000))
     first_media = await _recv_media(consumer)
     frame = await asyncio.wait_for(anext(first_media), timeout=5.0)
     assert (frame.payload, frame.timestamp, frame.keyframe) == (b"a", moq.Timestamp(1_000_000, 1_000_000), True)
 
     # A newer group lands while the first is stalled mid-way.
-    second = track.append_group(moq.Timestamp(2, 1_000))
-    second.write_frame(_legacy(1_040_000, b"c"), moq.Timestamp(2, 1_000))
+    second = track.append_group(_legacy(1_040_000, b"c"), moq.Timestamp(2, 1_000))
     second_media = await _recv_media(consumer)
     assert second_media.start == 2_000
     frame = await asyncio.wait_for(anext(second_media), timeout=5.0)
     assert (frame.payload, frame.timestamp) == (b"c", moq.Timestamp(1_040_000, 1_000_000))
 
     # The stalled group resumes and is still delivered.
-    first.write_frame(_legacy(1_020_000, b"b"), moq.Timestamp(3, 1_000))
+    first.write_frame(_legacy(1_020_000, b"b"), moq.Timestamp(1_500, 1_000_000))
     frame = await asyncio.wait_for(anext(first_media), timeout=5.0)
     assert (frame.payload, frame.timestamp, frame.keyframe) == (b"b", moq.Timestamp(1_020_000, 1_000_000), False)
 
@@ -1580,15 +1577,13 @@ async def test_container_group_takes_over_an_unread_group():
     track = broadcast.publish_track("audio", moq.TrackInfo(timescale=1_000_000))
     consumer = await broadcast.consume().subscribe_track("audio")
 
-    group = track.append_group(moq.Timestamp(1, 1_000))
-    group.write_frame(_legacy(1_000_000, b"a"), moq.Timestamp(1, 1_000))
+    _first = track.append_group(_legacy(1_000_000, b"a"), moq.Timestamp(1, 1_000))
     raw = await _recv_raw(consumer)
     assert await raw.read_frame() is not None
     with pytest.raises(moq.Error.AlreadyCommitted):
         moq.media.GroupConsumer(raw, "audio", _audio())
 
-    group = track.append_group(moq.Timestamp(2, 1_000))
-    group.write_frame(_legacy(1_020_000, b"b"), moq.Timestamp(2, 1_000))
+    _second = track.append_group(_legacy(1_020_000, b"b"), moq.Timestamp(2, 1_000))
     raw = await _recv_raw(consumer)
     media = moq.media.GroupConsumer(raw, "audio", _audio())
     with pytest.raises(moq.Error.Cancelled):
@@ -1603,9 +1598,8 @@ async def test_container_group_fails_loudly():
     track = broadcast.publish_track("audio", moq.TrackInfo(timescale=1_000_000))
     consumer = await broadcast.consume().subscribe_track("audio")
 
-    group = track.append_group(moq.Timestamp(1, 1_000))
     # A truncated varint timestamp: the 2-byte form with only its first byte.
-    group.write_frame(b"\x40", moq.Timestamp(1, 1_000))
+    _group = track.append_group(b"\x40", moq.Timestamp(1, 1_000))
     raw = await _recv_raw(consumer)
     with pytest.raises(moq.Error.Codec):
         moq.media.GroupConsumer(raw, "audio", _audio(cast(moq.media.Container, moq.media.Container.CMAF(init=b""))))
@@ -1628,9 +1622,9 @@ async def test_raw_multi_frame_group():
         broadcast_consumer = await consumer.request(announcement.prefix)
         raw_consumer = await broadcast_consumer.subscribe_track("chunks")
 
-        group_producer = raw.append_group(moq.Timestamp.unscaled(0))
         chunks = [b"chunk-0", b"chunk-1", b"chunk-2"]
-        for chunk in chunks:
+        group_producer = raw.append_group(chunks[0], moq.Timestamp.unscaled(0))
+        for chunk in chunks[1:]:
             group_producer.write_frame(chunk, moq.Timestamp.unscaled(group_producer.start))
         group_producer.finish()
 
@@ -1675,9 +1669,8 @@ async def test_raw_read_frame_preserves_timestamp():
     assert frame.payload == b"ready"
     assert frame.timestamp == moq.Timestamp(12_345, 1_000_000)
 
-    group = track.append_group(moq.Timestamp(23_456, 1_000_000))
+    group = track.append_group(b"group", moq.Timestamp(23_456, 1_000_000))
     group_consumer = group.consume()
-    group.write_frame(b"group", moq.Timestamp(23_456, 1_000_000))
     group.finish()
 
     frame = await group_consumer.read_frame()
@@ -1692,8 +1685,7 @@ async def test_read_frame_skips_remaining_frames_in_group():
     track = broadcast.publish_track("mixed", moq.TrackInfo(max_age=None))
     consumer = track.consume(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
 
-    group = track.append_group(moq.Timestamp.unscaled(0))
-    group.write_frame(b"first", moq.Timestamp.unscaled(group.start))
+    group = track.append_group(b"first", moq.Timestamp.unscaled(0))
     group.write_frame(b"second-ignored", moq.Timestamp.unscaled(group.start))
     group.finish()
 
@@ -1722,69 +1714,9 @@ async def test_read_frame_returns_none_when_track_finished():
     assert await consumer.read_frame() is None
 
 
-async def test_read_frame_skips_empty_group_on_open_track():
-    """An empty completed group is not track EOF while the track is still open."""
-    broadcast = moq.BroadcastProducer()
-    track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000_000))
-    consumer = track.consume()
-
-    track.append_group(moq.Timestamp(0, 1_000_000)).finish()
-
-    read = asyncio.create_task(consumer.read_frame())
-    await polled()
-    assert not read.done(), "empty group must not end an open track"
-
-    track.write_frame(b"after-empty", moq.Timestamp(1_000, 1_000_000))
-    frame = await asyncio.wait_for(read, timeout=5.0)
-    assert frame is not None
-    assert frame.payload == b"after-empty"
-    assert frame.timestamp == moq.Timestamp(1_000, 1_000_000)
-
-
-async def test_read_frame_skips_empty_then_populated_groups():
-    """read_frame() walks past completed empty groups to the next first frame."""
-    broadcast = moq.BroadcastProducer()
-    track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000_000))
-    consumer = track.consume()
-
-    track.append_group(moq.Timestamp(0, 1_000_000)).finish()
-    track.append_group(moq.Timestamp(1_000, 1_000_000)).finish()
-    track.write_frame(b"populated", moq.Timestamp(2_000, 1_000_000))
-
-    frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
-    assert frame is not None
-    assert frame.payload == b"populated"
-    assert frame.timestamp == moq.Timestamp(2_000, 1_000_000)
-
-
-async def test_read_frame_keeps_group_across_cancelled_call():
-    """Cancelling one read_frame() must not drop the group it already acquired."""
-    broadcast = moq.BroadcastProducer()
-    track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000_000))
-    consumer = track.consume()
-
-    group = track.append_group(moq.Timestamp(3_000, 1_000_000))
-    read = asyncio.create_task(consumer.read_frame())
-    await polled()
-    assert not read.done()
-    read.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await read
-
-    group.write_frame(b"kept", moq.Timestamp(3_000, 1_000_000))
-    group.finish()
-    track.finish()
-
-    frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
-    assert frame is not None
-    assert frame.payload == b"kept"
-    assert frame.timestamp == moq.Timestamp(3_000, 1_000_000)
-    assert await asyncio.wait_for(consumer.read_frame(), timeout=5.0) is None
-
-
 def test_audio_encoder_returns_namespaced_records():
     """The codec-only encoder's results are named under ``moq.audio``."""
-    encoder = moq.audio.Encoder(moq.audio.EncoderOutput(codec=moq.AudioCodec.opus(), sample_rate=48000, channels=1))
+    encoder = moq.audio.Encoder(moq.audio.EncoderOutput(codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1))
     encoder.encode([0.0] * encoder.frame_size)
     packet = encoder.receive()
     assert isinstance(packet, moq.audio.Packet)
@@ -1796,9 +1728,9 @@ def test_audio_encoder_returns_namespaced_records():
     assert isinstance(finish, moq.audio.EncoderFinish)
 
 
-def test_video_encoder_submits_and_receives():
+async def test_video_encoder_submits_and_receives():
     """The codec-only video encoder takes pictures and hands back access units one at a time."""
-    encoder = moq.video.Encoder(
+    encoder = await moq.video.Encoder.open(
         moq.video.EncoderInput(
             format=moq.video.PixelFormat.i420(),
             width=64,
@@ -1807,18 +1739,18 @@ def test_video_encoder_submits_and_receives():
         ),
         moq.video.EncoderOutput(
             codec=moq.video.Codec.h264(),
-            kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.SOFTWARE()),
+            backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
         ),
     )
     packets: list[moq.video.Packet] = []
     picture = bytes([0x80]) * (64 * 48 * 3 // 2)
     for i in range(3):
         if i == 2:
-            encoder.cut()
-        encoder.encode(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=picture))
+            await encoder.cut()
+        await encoder.encode(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=picture))
         while (packet := encoder.receive()) is not None:
             packets.append(packet)
-    encoder.flush()
+    await encoder.flush()
     while (packet := encoder.receive()) is not None:
         packets.append(packet)
     assert [packet.keyframe for packet in packets] == [True, False, True]
@@ -1828,7 +1760,7 @@ def test_video_encoder_submits_and_receives():
 def test_audio_encoder_frame_init_and_bitrate():
     """A frame duration sets the frame size, the encoder reports its OpusHead, and the bitrate retunes live."""
     output = moq.audio.EncoderOutput(
-        codec=moq.AudioCodec.opus(), sample_rate=48000, channels=1, frame_duration=timedelta(milliseconds=10)
+        codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1, frame_duration=timedelta(milliseconds=10)
     )
     encoder = moq.audio.Encoder(output)
     assert encoder.frame_size == 480
@@ -1849,24 +1781,25 @@ def test_video_namespace_names_its_configuration_types():
     codec = moq.video.Codec.h264()
     output = moq.video.EncoderOutput(
         codec=codec,
-        kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.AUTO()),
+        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.AUTO()),
     )
     assert output.codec is codec
-    assert isinstance(codec, moq.VideoCodec)
-    assert moq.video.PixelFormat.rgba() == moq.VideoPixelFormat.rgba()
+    assert isinstance(codec, moq.video.Codec)
+    assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
+    assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")
 
 
 def test_encode_audio_with_opus_object():
     """Construct the Opus selection, encode actual audio, release in either order."""
     for codec_first in (True, False):
         broadcast = moq.BroadcastProducer()
-        codec = moq.AudioCodec.opus()
+        codec = moq.audio.Codec.opus()
         output = moq.audio.EncoderOutput(
             codec=codec,
         )
         producer = moq.audio.Producer(
             moq.media.CatalogProducer(broadcast),
-            moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1),
+            moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
             output,
             track="mic",
         )
@@ -1890,9 +1823,9 @@ async def test_audio_consumer_reports_its_playout_delay():
     broadcast = route.broadcast
     audio = moq.audio.Producer(
         moq.media.CatalogProducer(broadcast),
-        moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1),
+        moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
         moq.audio.EncoderOutput(
-            codec=moq.AudioCodec.opus(),
+            codec=moq.audio.Codec.opus(),
         ),
         track="mic",
     )
@@ -1907,9 +1840,9 @@ async def test_audio_consumer_reports_its_playout_delay():
     # left. This test reads every frame it wrote, however late.
     def output(delay: timedelta | None) -> moq.audio.DecoderOutput:
         if delay is None:
-            return moq.audio.DecoderOutput(format=moq.AudioSampleFormat.F32, delay=moq.Delay(max=None))
+            return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=moq.Delay(max=None))
         fixed = moq.Delay(min=delay, max=None)
-        return moq.audio.DecoderOutput(format=moq.AudioSampleFormat.F32, delay=fixed, estimate=False)
+        return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=fixed, estimate=False)
 
     fixed = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(timedelta(milliseconds=80)))
     estimated = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(None))
@@ -1936,10 +1869,10 @@ async def test_decode_video_frame():
     origin = moq.OriginProducer()
     route = origin.route("video-decode-frame")
     broadcast = route.broadcast
-    video = moq.video.Producer(
+    video = await moq.video.Producer.open(
         moq.media.CatalogProducer(broadcast),
-        moq.VideoEncoderInput(
-            format=moq.VideoPixelFormat.rgba(),
+        moq.video.EncoderInput(
+            format=moq.video.PixelFormat.rgba(),
             width=320,
             height=240,
             framerate=moq.video.FrameRate(numerator=30000, denominator=1001),
@@ -1947,18 +1880,18 @@ async def test_decode_video_frame():
         # Software so the encode is deterministic everywhere. uniffi nests each
         # variant inside the enum without declaring it a subclass, so the cast is
         # what makes the variant typecheck.
-        moq.VideoEncoderOutput(
-            codec=moq.VideoCodec.h264(),
-            kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+        moq.video.EncoderOutput(
+            codec=moq.video.Codec.h264(),
+            backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
         ),
         track="camera",
     )
 
     # Seed the track so a subscriber joining below lands on encoded media.
     rgba = bytes([0x80]) * (320 * 240 * 4)
-    video.cut()
+    await video.cut()
     for i in range(10):
-        video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
+        await video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
 
     consumer = origin.consume()
     broadcast_consumer = await asyncio.wait_for(consumer.request("video-decode-frame"), timeout=5.0)
@@ -1970,23 +1903,23 @@ async def test_decode_video_frame():
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
-        video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
+        await video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
 
     frame = await asyncio.wait_for(anext(decoder), timeout=5.0)
     decoder.cancel()
-    assert isinstance(frame, moq.VideoDecodedFrame)
+    assert isinstance(frame, moq.video.DecodedFrame)
     assert frame.timestamp().scale == 1_000_000
     assert frame.surface() is None
 
-    i420 = frame.pixels(moq.VideoPixelFormat.i420())
+    i420 = frame.pixels(moq.video.PixelFormat.i420())
 
     assert len(i420) == frame.width() * frame.height() * 3 // 2
 
-    packed = frame.pixels(moq.VideoPixelFormat.rgba())
+    packed = frame.pixels(moq.video.PixelFormat.rgba())
     assert len(packed) == frame.width() * frame.height() * 4
     assert all(packed[i] == 0xFF for i in range(3, len(packed), 4)), "RGBA output should be opaque"
 
-    video.finish()
+    await video.finish()
     broadcast.close()
 
 
@@ -2094,24 +2027,22 @@ async def test_a_closed_route_leaves_its_replacement_alone():
     replacement.broadcast.close()
 
 
-async def test_announced_pattern_captures():
+async def test_announced_lists_a_prefix_and_refuses_a_wildcard():
     origin = moq.OriginProducer()
     consumer = origin.consume()
-    announced = consumer.announced("room", filter="*/chat")
+    announced = consumer.announced("room/alice")
 
-    # A claim at "room" could serve a match, but its own name is none, so it is not listed.
-    dynamic = origin.claim("room")
-
-    audio = origin.route("room/alice/audio")
+    other = origin.route("room/bob/chat")
     chat = origin.route("room/alice/chat")
     match = await next_route(announced)
     assert isinstance(match, moq.AnnounceEventPresent)
     assert match.announce.prefix == "room/alice/chat"
-    assert match.announce.captures == ["alice"]
+
+    with pytest.raises(moq.Error.InvalidPrefix):
+        consumer.announced("room/*")
 
     announced.cancel()
-    dynamic.cancel()
-    audio.broadcast.close()
+    other.broadcast.close()
     chat.broadcast.close()
 
 
@@ -2127,6 +2058,25 @@ async def test_dynamic_serves_a_request_under_a_prefix():
     await asyncio.wait_for(pending, timeout=5.0)
     dynamic.cancel()
     served.broadcast.close()
+
+
+async def test_cancelling_a_claim_loop_retracts_the_claim():
+    """A break leaves a claim advertised, but cancelling the task waiting in its loop retracts it."""
+    origin = moq.OriginProducer()
+    dynamic = origin.claim("live")
+
+    async def serve() -> None:
+        async for _ in dynamic:
+            pass
+
+    task = asyncio.create_task(serve())
+    await asyncio.sleep(0)  # let it park in the claim's wait
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(Exception) as excinfo:
+        await asyncio.wait_for(dynamic.requested(), timeout=5.0)
+    assert moq.is_shutdown(excinfo.value)
 
 
 async def test_dynamic_and_json_handles_are_async_context_managers():
@@ -2197,11 +2147,21 @@ def test_container_timebase_belongs_to_one_broadcast():
     other.close()
 
 
+async def test_request_handlers_end_when_their_source_closes():
+    broadcast = moq.BroadcastProducer()
+    tracks = broadcast.requests()
+    datagrams = tracks.datagrams()
+    broadcast.close()
+    assert [request async for request in tracks] == []
+    assert [request async for request in datagrams] == []
+
+
 async def test_datagram_only_request_reaches_its_handler():
     broadcast = moq.BroadcastProducer()
     requests = broadcast.requests().datagrams()
     consumer = broadcast.consume().datagrams("events")
     request = await requests.requested()
+    assert request is not None
     assert request.name == "events"
     track = request.accept()
     assert (await consumer.info()).timescale is None

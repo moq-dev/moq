@@ -31,9 +31,6 @@ from moq_ffi import (
     MoqTimestamp,
     MoqTrackInfo,
     MoqTrackRefresh,
-    MoqVideoDecodedFrame,
-    MoqVideoPixelFormat,
-    MoqVideoSurface,
     MoqWebSocketConfig,
     moq_subscription_defaults,
 )
@@ -177,15 +174,24 @@ class Range:
     unstated one reaches back as far as ``max`` allows. A range with a ``start`` is history:
     every group it covers is delivered, bounded only by the publisher's max age, since ``max``
     applies only to ranges with no start. ``end`` is ``None`` to keep following the live edge.
+
+    ``priority`` is in ``-128..=127``, higher first, and defaults to 0, the midpoint. ``order`` is
+    which of its groups comes first, as the publisher sends them and :meth:`recv_group` returns
+    those held, ``None`` for newest first. Before moq-lite-07 the publisher sends every range at
+    the highest priority any asks, newest first.
     """
 
     start: Timestamp | None = None
     end: Timestamp | None = None
+    priority: int = 0
+    order: MoqOrder | None = None
 
     def _ffi(self) -> MoqRange:
         return MoqRange(
             start=None if self.start is None else self.start._ffi(),
             end=None if self.end is None else self.end._ffi(),
+            priority=self.priority,
+            order=self.order,
         )
 
 
@@ -221,20 +227,15 @@ class Delay:
 class Subscription:
     """Subscriber-side delivery preferences, mirroring moq-net's ``track::Subscription``.
 
-    ``priority`` is in ``-128..=127``, higher first, and defaults to 0, the midpoint.
     ``delay`` is where a range with no start begins and how far a non-latest group may fall
-    behind before it is skipped. ``ranges`` are the spans of the track to deliver, ``None`` for
-    one :class:`Range` with no start. ``order`` is which group comes first, as the
-    publisher sends them and :meth:`recv_group` returns those held, ``None`` for newest first.
-    Before moq-lite-07 the publisher sends newest first whatever ``order`` asks.
+    behind before it is skipped. ``ranges`` are the spans of the track to deliver, each with its
+    own priority and order, ``None`` for one :class:`Range` with no start.
 
     A bare ``Subscription()`` has moq-net's defaults, as :meth:`default` does.
     """
 
-    priority: int = 0
     delay: Delay = Delay()
     ranges: Sequence[Range] | None = None
-    order: MoqOrder | None = None
 
     @classmethod
     def default(cls) -> Subscription:
@@ -245,19 +246,15 @@ class Subscription:
         """
         defaults = moq_subscription_defaults()
         return cls(
-            priority=defaults.priority,
             delay=Delay._from_ffi(defaults.delay),
             # The FFI defaults never restrict ranges, so there is no record to convert.
             ranges=None,
-            order=defaults.order,
         )
 
     def _ffi(self) -> MoqSubscription:
         return MoqSubscription(
-            priority=self.priority,
             delay=self.delay._ffi(),
             ranges=None if self.ranges is None else [r._ffi() for r in self.ranges],
-            order=self.order,
         )
 
 
@@ -339,9 +336,7 @@ def _track_info(info: TrackInfo | None) -> MoqTrackInfo | None:
 class Backoff:
     """Retry pacing for the automatic reconnect.
 
-    Until the peer has accepted a session's credential or drained a session with a GOAWAY
-    (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or
-    a closed session, such as a refused credential, ends the connection with its error
+    It paces only redials of an established session: the first connect raises its error
     rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
@@ -402,33 +397,37 @@ class ClientTls:
 
 @dataclass(frozen=True)
 class QuicConfig:
-    """QUIC transport tuning for a :class:`Client`; the WebSocket fallback ignores it.
+    """QUIC transport tuning for a :class:`Client` or :class:`Server`; WebSocket ignores it.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and ``keep_alive``
-    the ping interval (zero uses the default). ``gso`` and ``mtu_discovery`` leave the
+    raised. ``idle_timeout`` is how long an idle connection survives, and
+    ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
+    an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
+    PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
-    decrypting a capture; without ``SSLKEYLOGFILE`` the client refuses to build.
+    decrypting a capture; without ``SSLKEYLOGFILE`` the client or server refuses to build.
     ``None`` keeps the library default throughout.
     """
 
     max_streams: int | None = None
     idle_timeout: timedelta | None = None
-    keep_alive: timedelta | None = None
+    ping_interval: timedelta | None = None
     gso: bool | None = None
     mtu_discovery: bool | None = None
     congestion_control: MoqCongestionControl | None = None
     qlog: str | None = None
     keylog: bool = False
+    idle_timeout_unlimited: bool = field(default=False, kw_only=True)
 
     def _ffi(self) -> MoqQuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
             idle_timeout=self.idle_timeout,
-            keep_alive=self.keep_alive,
+            idle_timeout_unlimited=self.idle_timeout_unlimited,
+            ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,
             congestion_control=self.congestion_control,
@@ -510,32 +509,3 @@ class Grant:
             subscribe=tuple(grant.subscribe),
             expires=grant.expires,
         )
-
-
-class VideoDecodedFrame:
-    """One decoded picture. It owns the decoder's buffer until garbage collected, so drop it promptly."""
-
-    def __init__(self, inner: MoqVideoDecodedFrame) -> None:
-        self._inner = inner
-
-    def timestamp(self) -> Timestamp:
-        """The presentation timestamp, at the track's timescale."""
-        return Timestamp._from_ffi(self._inner.timestamp())
-
-    def width(self) -> int:
-        """The picture's width in pixels."""
-        return self._inner.width()
-
-    def height(self) -> int:
-        """The picture's height in pixels."""
-        return self._inner.height()
-
-    def pixels(self, format: MoqVideoPixelFormat) -> bytes:
-        """The picture converted to tightly packed CPU pixels in ``format``."""
-        return self._inner.pixels(format)
-
-    def surface(self) -> MoqVideoSurface | None:
-        """The decoder's platform surface, when the decoder output asked for one: a
-        ``VideoSurface.PIXEL_BUFFER`` on macOS and iOS, or ``VideoSurface.UNKNOWN`` for a kind
-        this version cannot name yet."""
-        return self._inner.surface()

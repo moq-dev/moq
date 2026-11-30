@@ -3,6 +3,7 @@
 //! [`Client`](moq_tokio::Client)s bound there too, and every datagram crosses a seeded,
 //! impaired path. No sockets and no host clock.
 
+use moq_net::frame::Frame;
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	time::Duration,
@@ -115,7 +116,7 @@ pub(crate) async fn serve(network: &Network, addr: SocketAddr, cluster: &cluster
 
 /// A QUIC listener on `addr`, with a generated certificate
 async fn listen(network: &Network, addr: SocketAddr) -> (moq_tokio::Listener, Relay) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 	config.listen.tls.generate = vec!["localhost".into()];
@@ -153,7 +154,6 @@ fn a_drain_waits_on_no_vanished_peer() {
 		let _vanished = client(&network, PUBLISHER, &relay)
 			.with_reconnect(false)
 			.connect(url)
-			.established()
 			.await
 			.expect("connect");
 		let gone = SocketAddr::new(PUBLISHER, CLIENT_PORT);
@@ -199,9 +199,10 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 		let mut source = track.clone();
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
-			let mut group = source.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let timestamp = moq_net::Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			group.write_frame(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source
+				.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}
@@ -231,7 +232,7 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 			.unwrap();
 		let mut groups = Vec::new();
 		while let Some(mut group) = reader.recv_group().await.unwrap() {
-			let sequence = group.start;
+			let sequence = group.start / INTERVAL.as_millis() as u64;
 			let frame = group.read_frame().await.unwrap().expect("a group is cut short");
 			assert_eq!(frame.payload.len(), FRAME, "group {sequence} is cut short");
 			assert!(
@@ -373,15 +374,17 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 
 	let write = |mut track: moq_net::track::Producer| async move {
 		while track.subscription_changed().await.unwrap().is_none() {}
-		let mut group = track.append_group(moq_net::Timestamp::unscaled(0)).unwrap();
+		let mut group = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), vec![0u8; chunk]))
+			.unwrap();
 		let info = moq_net::frame::Info {
 			size: chunk as u64,
 			timestamp: moq_net::Timestamp::unscaled(0),
 		};
-		for index in 0..BULK / chunk {
+		for index in 1..BULK / chunk {
 			group.ready(&info).await;
 			group
-				.write_frame(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk])
+				.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk]))
 				.unwrap();
 			// Other tasks run between frames, as on a real runtime.
 			kio::clock::sim::yield_now().await;

@@ -3,6 +3,7 @@
 //! Wait for route events over real sockets. The origin's controlled-time tests cover update holds;
 //! elapsed host time here also includes scheduling and cannot bound that behavior.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_mux::catalog::Stream;
@@ -22,7 +23,7 @@ impl Drop for Relay {
 }
 
 async fn relay() -> Relay {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -48,11 +49,11 @@ fn client(version: &str) -> moq_tokio::Client {
 }
 
 fn write(track: &track::Producer, tag: &str) {
-	let mut group = track
-		.append_group(Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
-		.unwrap();
-	group
-		.write_frame(Timestamp::from_millis(group.start).unwrap(), tag.as_bytes().to_vec())
+	let group = track
+		.append_group(Frame::new(
+			Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			tag.as_bytes().to_vec(),
+		))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -144,27 +145,17 @@ async fn replacement(version: &str) {
 	let first_origin = moq_tokio::origin::spawn();
 	let mut first = publish(&first_origin, &a, "A");
 	let first_client = client(LITE_07).with_publisher(&first_origin);
-	let _first_connection = first_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _first_connection = first_client.clone().connect(relay.url.clone()).await.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
 	let viewer = viewer_origin.consume();
 	let watch = |path| {
-		let path = moq_net::Pattern::literal(path).unwrap();
-		viewer.filter(&path).unwrap().routes()
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		viewer.scope("", &prefix).unwrap().routes()
 	};
 	let mut catalog_follow = watch("live/catalog.hang");
 	let mut media_follow = watch("live/media");
 	let viewer_client = client(version).with_subscriber(viewer_origin);
-	let _viewer_connection = viewer_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _viewer_connection = viewer_client.clone().connect(relay.url.clone()).await.unwrap();
 	assert!(matches!(
 		catalog_follow.next().await,
 		Some(origin::RouteEvent {
@@ -183,7 +174,7 @@ async fn replacement(version: &str) {
 	let held = viewer.request("live/catalog.hang", None).await.unwrap();
 	let old = moq_mux::Source::new(viewer.clone(), held);
 	let mut catalog = old.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await.unwrap();
-	let snapshot = catalog.next().await.unwrap().unwrap();
+	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let pinned = old.resolve(reference.broadcast.as_ref()).await.unwrap();
 	let cold = pinned.track("audio").unwrap();
@@ -202,12 +193,7 @@ async fn replacement(version: &str) {
 	// B claims both paths while A's session, catalog, and media producer remain open.
 	let second_origin = moq_tokio::origin::spawn();
 	let second_client = client(LITE_07).with_publisher(&second_origin);
-	let second_connection = second_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let second_connection = second_client.clone().connect(relay.url.clone()).await.unwrap();
 	let second = publish(&second_origin, &b, "B");
 	write(&second.media, "B:1");
 	write(&second.media, "B:2");
@@ -233,7 +219,7 @@ async fn replacement(version: &str) {
 			first.catalog.next_timestamp(),
 		)
 		.unwrap();
-	let later = catalog.next().await.unwrap().unwrap();
+	let later = catalog.next().await.unwrap().unwrap().value;
 	assert_eq!(later.audio.renditions["audio"].bitrate, Some(64_000));
 	assert!(
 		old.resolve(reference.broadcast.as_ref())
@@ -244,15 +230,26 @@ async fn replacement(version: &str) {
 	write(&first.media, "A:1");
 	assert_eq!(read(&mut subscription).await, "A:1");
 
-	// FETCH cannot fill A's missing group from B, even though B has that group cached.
-	assert!(cold.fetch_group(2, None).await.is_err());
-	assert!(media.fetch_group(2, None).await.is_err());
+	// A fetch past A's live edge never reads B's group, though B has that group cached: on
+	// lite-07 it waits for A's own, as any SUBSCRIBE does, and an older FETCH is refused.
+	let mut cold_fetch = std::pin::pin!(cold.fetch_group(2, None));
+	let mut media_fetch = std::pin::pin!(media.fetch_group(2, None));
+	if version != LITE_07 {
+		assert!(cold_fetch.as_mut().await.is_err());
+		assert!(media_fetch.as_mut().await.is_err());
+	}
 	write(&first.media, "A:2");
 	assert_eq!(
 		read(&mut subscription).await,
 		"A:2",
-		"a refused FETCH leaves A's held reader live"
+		"a past-edge fetch leaves A's held reader live"
 	);
+	if version == LITE_07 {
+		for fetch in [cold_fetch, media_fetch] {
+			let mut group = fetch.await.unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"A:2");
+		}
+	}
 	let mut cached = media.fetch_group(0, None).await.unwrap();
 	assert_eq!(cached.read_frame().await.unwrap().unwrap().payload.as_ref(), b"A:0");
 	if let Ok(late) = pinned.track("late")
@@ -273,7 +270,7 @@ async fn replacement(version: &str) {
 		.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let snapshot = fresh_catalog.next().await.unwrap().unwrap();
+	let snapshot = fresh_catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let new = fresh.resolve(reference.broadcast.as_ref()).await.unwrap();
 	if version == LITE_07 {
@@ -296,9 +293,15 @@ async fn replacement(version: &str) {
 	changed(&mut media_follow).await;
 	let returned = viewer.request("live/media", None).await.unwrap();
 	let mut returned = returned.track("audio").unwrap().subscribe(None).await.unwrap();
+	// A latest-group subscription drops a group the moment a newer one arrives, even with its
+	// frame read off but not yet its end. Write the next group only once the first is whole.
+	assert_eq!(
+		read(&mut returned).await,
+		"A:2",
+		"the fallback starts at A's newest group"
+	);
 	write(&first.media, "A:3");
-	let returned_frame = read(&mut returned).await;
-	assert!(returned_frame.starts_with("A:"), "fallback read {returned_frame}");
+	assert_eq!(read(&mut returned).await, "A:3");
 	assert_eq!(read(&mut subscription).await, "A:3");
 }
 
@@ -313,7 +316,6 @@ macro_rules! versions {
 
 versions! {
 	lite07: "moq-lite-07-wip",
-	lite06: "moq-lite-06",
 	ietf22: "moq-transport-22",
 }
 
@@ -401,7 +403,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _worker_connection = client(LITE_07)
 		.with_publisher(&worker_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
@@ -410,7 +411,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _viewer_connection = client(LITE_07)
 		.with_subscriber(viewer_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	assert!(matches!(
@@ -427,7 +427,7 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 		.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let snapshot = catalog.next().await.unwrap().unwrap();
+	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let pinned = source.resolve(reference.broadcast.as_ref()).await.unwrap();
 	assert_eq!(

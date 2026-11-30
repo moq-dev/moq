@@ -7,6 +7,7 @@
 #   ARCH        . package arch: amd64/arm64 (deb) or x86_64/aarch64 (rpm)
 #   PKG_NAME    . deb: gstreamer1.0-moq   rpm: gstreamer1-moq
 #   PLUGIN_PATH . path to the built libgstmoq.so to package
+#   LICENSE_OPUS . rs/kopus/LICENSE, the vendored Opus's BSD notice, which the plugin links
 #   PLUGIN_DIR  . install dir, varies by distro+arch:
 #                   deb amd64:  /usr/lib/x86_64-linux-gnu/gstreamer-1.0
 #                   deb arm64:  /usr/lib/aarch64-linux-gnu/gstreamer-1.0
@@ -30,6 +31,10 @@ license: MIT OR Apache-2.0
 contents:
   - src: ${PLUGIN_PATH}
     dst: ${PLUGIN_DIR}/libgstmoq.so
+    file_info:
+      mode: 0644
+  - src: ${LICENSE_OPUS}
+    dst: /usr/share/doc/${PKG_NAME}/LICENSE-OPUS
     file_info:
       mode: 0644
 

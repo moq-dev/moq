@@ -3,6 +3,7 @@
 //! dial, from the Happy Eyeballs race through the reconnect loop, runs with no sockets and no
 //! host clock.
 
+use moq_net::frame::Frame;
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	time::Duration,
@@ -49,6 +50,10 @@ fn transports() {
 						network.path(client, server.addr, |path| *path = lossy.clone());
 						network.path(server.addr, client, |path| *path = lossy);
 					});
+				let connection = kio::clock::timeout(TIMEOUT, connection)
+					.await
+					.expect("never connected")
+					.expect("the dial failed");
 				let groups = kio::clock::timeout(TIMEOUT, async {
 					let session = server.sessions.recv().await.expect("the server stopped");
 					let ((), groups) = futures::join!(publisher.run(), read(&server.origin));
@@ -91,7 +96,7 @@ fn happy_eyeballs() {
 				network.path(server, client, |p| *p = path);
 			}
 		});
-		let connection = kio::clock::timeout(TIMEOUT, connection.established())
+		let connection = kio::clock::timeout(TIMEOUT, connection)
 			.await
 			.expect("never connected")
 			.expect("the dial failed");
@@ -123,6 +128,10 @@ fn reconnect() {
 		let tls = identity();
 		let mut server = Server::with_identity(&network, addr, tls.clone()).await;
 		let (connection, publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("the dial failed");
 		let _publisher = publisher;
 		let session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
 			.await
@@ -157,7 +166,7 @@ struct Server {
 
 /// A fresh served identity for `localhost`
 fn identity() -> moq_tokio::tls::Serve {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.generate = vec!["localhost".into()];
 	listen.load().expect("generate identity")
@@ -224,7 +233,7 @@ fn publish(
 	scheme: &str,
 	fingerprints: &[String],
 	paths: impl FnOnce(SocketAddr),
-) -> (moq_tokio::Connection, Publisher) {
+) -> (moq_tokio::Connecting, Publisher) {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.bind = Some(SocketAddr::new(CLIENT, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();
@@ -272,9 +281,10 @@ impl Publisher {
 		let mut source = self.track.clone();
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
-			let mut group = source.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let timestamp = Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			group.write_frame(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source
+				.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}
@@ -315,7 +325,8 @@ async fn read(origin: &moq_net::origin::Producer) -> Vec<u64> {
 		.unwrap();
 	let mut groups = Vec::new();
 	while let Some(mut group) = reader.recv_group().await.unwrap() {
-		let sequence = group.start;
+		// Each group is keyed by its frame's millisecond, one interval apart.
+		let sequence = group.start / INTERVAL.as_millis() as u64;
 		let frame = group.read_frame().await.unwrap().expect("a group is cut short");
 		assert_eq!(frame.payload.len(), FRAME, "group {sequence} is cut short");
 		assert!(

@@ -173,27 +173,29 @@ pub(crate) async fn connect(
 }
 
 /// Dial a `tls://host:port` URL: qmux over TLS over TCP, negotiating one of
-/// `protocols` as the TLS ALPN and verifying the server with `tls`.
+/// `protocols` as the TLS ALPN and verifying the server with `tls`, whose ALPN qmux
+/// replaces. `host_name` overrides the URL's host for SNI and verification.
 ///
 /// Resolves and races addresses exactly like [`connect`], through the TLS and
 /// qmux handshakes. The port is required.
 pub(crate) async fn connect_tls(
 	url: Url,
 	protocols: &[&str],
-	tls: &crate::tls::Connect,
+	tls: &rustls::ClientConfig,
+	host_name: Option<&str>,
 	session: &qmux::Config,
 	failover_delay: std::time::Duration,
 	resolution_delay: std::time::Duration,
 ) -> crate::Result<qmux::Session> {
 	let host = url.host().ok_or(Error::MissingHostname)?;
 	let port = url.port().ok_or(Error::MissingPort)?;
-	let name = tls.host_name.clone().unwrap_or_else(|| match &host {
+	let name = host_name.map(str::to_string).unwrap_or_else(|| match &host {
 		url::Host::Domain(name) => name.to_string(),
 		url::Host::Ipv4(ip) => ip.to_string(),
 		url::Host::Ipv6(ip) => ip.to_string(),
 	});
 	crate::tls::server_name(&name)?;
-	let client = qmux::tls::Client::new(std::sync::Arc::new(tls.build()?))
+	let client = qmux::tls::Client::new(std::sync::Arc::new(tls.clone()))
 		.with_protocols(protocols.iter().map(|&alpn| (alpn, &[WIRE_VERSION][..])))
 		.require_protocol()
 		.with_session_config(session.clone());
@@ -241,7 +243,7 @@ async fn connect_addrs(
 /// server that reads each ClientHello so HTTPS and `tls://` share its port.
 ///
 /// From [`crate::Server::tls_acceptor`]: the listen TLS identity, offering the
-/// same `qmux-01.<protocol>` ALPNs as a [`Listener`] serving `tls://`.
+/// same `qmux-01.<protocol>` ALPNs as the server's own `tls://` listener.
 #[derive(Clone)]
 pub struct TlsAcceptor {
 	config: std::sync::Arc<rustls::ServerConfig>,
@@ -283,7 +285,7 @@ impl TlsAcceptor {
 	///
 	/// The negotiated ALPN picks the qmux wire format. The request reports the
 	/// socket's addresses, the SNI, the negotiated ALPN, and a client certificate
-	/// the config's verifier accepted, as a [`Listener`] serving `tls://` does.
+	/// the config's verifier accepted, as the server's own `tls://` listener does.
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
 	pub async fn accept<T>(
@@ -323,7 +325,9 @@ impl TlsAcceptor {
 }
 
 /// Listens for incoming qmux connections on a TCP port, plaintext or TLS.
-pub struct Listener {
+///
+/// Crate-private: embedders serve TCP through [`crate::server::Config`].
+pub(crate) struct Listener {
 	listener: tokio::net::TcpListener,
 	protocols: Vec<String>,
 	health: crate::accept::Health,
@@ -366,8 +370,8 @@ impl Listener {
 		})
 	}
 
-	/// Serve TLS with `config`, built from `serve` with an ALPN list that already
-	/// names each `qmux-01.<protocol>` pair to accept.
+	/// Serve TLS with `config`, built from `serve`, accepting each `qmux-01.<protocol>`
+	/// pair of [`with_protocols`](Self::with_protocols).
 	pub(crate) fn with_tls(mut self, serve: crate::tls::Serve, config: std::sync::Arc<rustls::ServerConfig>) -> Self {
 		self.tls = Some(qmux::tls::Server::new(config).with_session_config(self.session.clone()));
 		self.serve = Some(serve);
@@ -381,12 +385,6 @@ impl Listener {
 		self.session = crate::qmux_config(quic);
 		self.tls = self.tls.map(|tls| tls.with_session_config(self.session.clone()));
 		self
-	}
-
-	/// A live handle to this listener's accept-loop health, for an embedder that
-	/// publishes it (see [`crate::accept`]).
-	pub fn accept_health(&self) -> crate::accept::Health {
-		self.health.clone()
 	}
 
 	/// Report into `health` instead of the one this listener made for itself.
@@ -417,12 +415,8 @@ impl Listener {
 
 	/// Accept the next connection, performing the TLS (when configured) and qmux
 	/// handshakes.
-	///
-	/// A failed `accept(2)` is handled here rather than yielded: it is classified,
-	/// counted, logged, and paced by [`accept_health`](Self::accept_health), then
-	/// retried, because the caller has no better answer than to ask again. A
-	/// per-connection *handshake* failure is still returned as an error.
-	pub async fn accept(&self) -> Result<qmux::Session> {
+	#[cfg(test)]
+	pub(crate) async fn accept(&self) -> Result<qmux::Session> {
 		crate::runtime::scope(async move { self.accept_pending().await.await.map(|(session, _)| session) }).await
 	}
 
@@ -435,7 +429,11 @@ impl Listener {
 		let mut config = self.session.clone();
 		config.version = WIRE_VERSION;
 		config.protocol = qmux::Protocol::Negotiate(self.protocols.clone());
-		let tls = self.tls.clone();
+		// The ALPN names the wire format too, so only the prefixed pairs are accepted.
+		let tls = self.tls.clone().map(|tls| {
+			tls.with_protocols(self.protocols.iter().map(|alpn| (alpn.as_str(), &[WIRE_VERSION][..])))
+				.require_protocol()
+		});
 		async move {
 			let session = match tls {
 				Some(tls) => tls.accept(stream).await.map(crate::spawn_qmux),
@@ -485,7 +483,7 @@ mod tests {
 	/// that does not trust the certificate is refused.
 	#[tokio::test]
 	async fn tls_carries_qmux_and_refuses_an_untrusted_certificate() {
-		crate::crypto::install_default().unwrap();
+		crate::crypto::install_default();
 		let mut listen = crate::listen::Config::default();
 		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		listen.tcp.tls = Some(true);
@@ -502,7 +500,7 @@ mod tests {
 		use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer};
 		use rind_rcgen::KeyPair;
 
-		crate::crypto::install_default().unwrap();
+		crate::crypto::install_default();
 		let dir = tempfile::tempdir().unwrap();
 		let write = |name: &str, contents: String| {
 			let path = dir.path().join(name);
@@ -510,7 +508,7 @@ mod tests {
 			path
 		};
 
-		let ca_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut ca_params = CertificateParams::new(Vec::new())
 			.map(|mut params| {
 				params.serial_number = Some(1u64.into());
@@ -520,7 +518,7 @@ mod tests {
 		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
 		let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 		let issuer = Issuer::from_params(&ca_params, &ca_key);
-		let client_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut client_params = CertificateParams::new(vec!["client.example".to_string()])
 			.map(|mut params| {
 				params.serial_number = Some(1u64.into());
@@ -540,7 +538,7 @@ mod tests {
 			write("client.pem", client_cert.pem()),
 			write(
 				"client.key",
-				pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.to_pkcs8().secret_pkcs8_der())),
+				pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.serialized_der())),
 			),
 		);
 
@@ -556,7 +554,7 @@ mod tests {
 		// CA roots: a certificate is optional, so the token path still works.
 		let server = listen(&|l| l.tls.root = vec![ca.clone()]);
 		let server = server.init(Default::default()).unwrap().listen().await.unwrap();
-		let (server, identity, sni) = mtls_dial(server, Some(&cert))
+		let (server, identity, sni) = mtls_dial(server, Some(&cert), false)
 			.await
 			.expect("CA-rooted certificate refused");
 		let identity = identity.expect("the chain is reported");
@@ -567,16 +565,27 @@ mod tests {
 			"lineage ends at the listener root the client did not send"
 		);
 		assert_eq!(sni.as_deref(), Some("localhost"));
-		let (_server, identity, _) = mtls_dial(server, None).await.expect("token-only client refused");
+		let (server, identity, _) = mtls_dial(server, None, false).await.expect("token-only client refused");
 		assert!(identity.is_none());
+
+		// The dial presents what the client read when it was built, not the files now.
+		let moved = (dir.path().join("moved.pem"), dir.path().join("moved.key"));
+		std::fs::copy(&cert.0, &moved.0).unwrap();
+		std::fs::copy(&cert.1, &moved.1).unwrap();
+		let (_server, identity, _) = mtls_dial(server, Some(&moved), true)
+			.await
+			.expect("certificate files removed after the client was built");
+		assert_eq!(identity.unwrap().name().as_deref(), Some("client.example"));
 	}
 
 	/// Dial `server` over `tls://localhost`, presenting `cert` (a PEM cert and key)
-	/// if given. Returns the server with the accepted request's identity and SNI,
-	/// or `None` when the dial is refused.
+	/// if given, and deleting those files once the client is built when `remove`.
+	/// Returns the server with the accepted request's identity and SNI, or `None`
+	/// when the dial is refused.
 	async fn mtls_dial(
 		mut server: crate::Listener,
 		cert: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+		remove: bool,
 	) -> Option<(crate::Listener, Option<crate::tls::PeerIdentity>, Option<String>)> {
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
@@ -587,6 +596,10 @@ mod tests {
 			config.tls.key = Some(key.clone());
 		}
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		if let (true, Some((cert, key))) = (remove, cert) {
+			std::fs::remove_file(cert).unwrap();
+			std::fs::remove_file(key).unwrap();
+		}
 
 		let accept = tokio::spawn(async move {
 			let request = server.accept().await.unwrap();
@@ -596,7 +609,7 @@ mod tests {
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)
 		});
-		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url).established())
+		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
 			.await
 			.expect("dial timed out");
 		if dialed.is_err() {
@@ -632,12 +645,12 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone())
 		};
-		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false).established()).await;
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
 		assert!(
 			matches!(untrusted, Ok(Err(_))),
 			"an untrusted certificate must be refused"
 		);
-		let session = kio::clock::timeout(Duration::from_secs(5), dial(true).established())
+		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
 			.await
 			.expect("trusted dial timed out")
 			.expect("trusted dial failed");

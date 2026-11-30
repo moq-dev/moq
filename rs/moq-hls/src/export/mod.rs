@@ -167,15 +167,11 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
-	///
-	/// Fails with [`Error::UnsupportedCpu`](crate::Error::UnsupportedCpu) on a CPU its
-	/// cryptography cannot run on.
-	pub fn new(source: moq_mux::Source, config: Config) -> crate::Result<(Self, Driver)> {
-		moq_crypto::cpu::check()?;
-		Ok(Self::start(source, config, None))
+	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
+		Self::start(source, config, None)
 	}
 
-	/// [`new`](Self::new) for a caller that already checked the CPU.
+	/// [`new`](Self::new), reading includes from `origin` when given.
 	pub(crate) fn start(
 		source: moq_mux::Source,
 		config: Config,
@@ -215,7 +211,7 @@ impl Broadcaster {
 	/// [`new`](Self::new), with its driver spawned on the ambient runtime.
 	#[cfg(test)]
 	pub(crate) fn spawned(source: moq_mux::Source, config: Config) -> Self {
-		let (broadcaster, driver) = Self::new(source, config).unwrap();
+		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
 	}
@@ -612,7 +608,7 @@ impl WatchCatalog {
 			unreachable!("reading the catalog");
 		};
 		if let Poll::Ready(next) = consumer.poll_next(waiter) {
-			return Poll::Ready(next.map_err(|err| {
+			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
 			}));
@@ -714,6 +710,14 @@ impl kio::Task for WatchCatalog {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
+	/// Create a group whose first frame is `frame`, in the legacy hang framing.
+	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {
+		let mut buf = bytes::BytesMut::new();
+		frame.encode(&mut buf).unwrap();
+		track.create_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
+	}
+
 	/// A millisecond track: the frames written here carry timestamps.
 	/// A millisecond track with no publisher max age, so a test's playlist window may span more
 	/// media than the default max age keeps fresh.
@@ -738,7 +742,7 @@ mod tests {
 
 	use super::*;
 
-	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Container, R>;
+	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, R>;
 
 	/// The join interval every test catalog declares.
 	const INTERVAL: Duration = Duration::from_secs(2);
@@ -768,7 +772,7 @@ mod tests {
 		config: hang::catalog::VideoConfig,
 	) -> Media<hang::catalog::VideoConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.video(track, container, config).unwrap()
 	}
 
@@ -780,7 +784,7 @@ mod tests {
 		config: hang::catalog::AudioConfig,
 	) -> Media<hang::catalog::AudioConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.audio(track, container, config).unwrap()
 	}
 
@@ -795,6 +799,7 @@ mod tests {
 	fn payload_frame(micros: u64, keyframe: bool, payload: &'static [u8]) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from_static(payload),
 			keyframe,
 			duration: None,
@@ -808,6 +813,7 @@ mod tests {
 		let payload = if keyframe { KEYFRAME } else { &[0x31, 0x00, 0x00][..] };
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::copy_from_slice(payload),
 			keyframe,
 			duration: None,
@@ -1628,14 +1634,13 @@ mod tests {
 
 	/// Open the group of [`Gops::gop`] `index` on `media`, holding one VP8 keyframe at its start.
 	fn keyframe_group(media: &moq_net::track::Producer, index: u64) -> moq_net::group::Producer {
-		let mut group = media.create_group((index * 2_000).into()).unwrap();
-		hang::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(index * 2_000).unwrap(),
-			payload: bytes::Bytes::from_static(KEYFRAME),
-		}
-		.write_to(&mut group)
-		.unwrap();
-		group
+		create_with(
+			media,
+			hang::container::Frame {
+				timestamp: moq_net::Timestamp::from_millis(index * 2_000).unwrap(),
+				payload: bytes::Bytes::from_static(KEYFRAME),
+			},
+		)
 	}
 
 	/// Wait until `rendition` lists at least `count` segments.
@@ -2031,8 +2036,7 @@ mod tests {
 		settle().await;
 		let (_catalog, mut media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let old = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
@@ -2176,6 +2180,7 @@ mod tests {
 			media
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01]),
 					keyframe: true,
 					duration: None,
@@ -2343,7 +2348,7 @@ mod tests {
 		let mut producer = broadcast.broadcast().clone();
 		let catalog = hls_catalog(&mut producer);
 		let track = producer.create_track("video0", timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut media = catalog.video(track, container, video_config()).unwrap();
 		media.write(vp8_frame(0, true)).unwrap();
 		media.write(vp8_frame(33_000, false)).unwrap();
@@ -2715,11 +2720,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_live_fmp4_import_serves_segments_over_lite06() {
-		live_fmp4_segments(Some("moq-lite-06"), false).await;
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn a_live_fmp4_import_serves_segments_over_lite07() {
 		live_fmp4_segments(Some("moq-lite-07-wip"), false).await;
 	}
@@ -2927,40 +2927,6 @@ mod tests {
 		drop((audio, catalog, broadcast));
 	}
 
-	// A group is placed on the grid by its start, not its first frame: groups keyed on the lines'
-	// 500ms multiples whose keyframes land 100ms later still cut 2s segments at the lines.
-	#[tokio::test]
-	async fn a_group_is_placed_by_its_start() {
-		let origin = produce_origin();
-		let broadcast = origin
-			.route("live", moq_net::origin::RouteOptions::default())
-			.expect("publish allowed");
-		settle().await;
-		let catalog = hls_catalog(&mut broadcast.broadcast().clone());
-		let mut audio = audio(&catalog, broadcast.broadcast(), "audio0", opus());
-		for millis in (0..=6_000u64).step_by(500) {
-			audio.seek(millis).unwrap();
-			audio.write(frame((millis + 100) * 1000, true)).unwrap();
-		}
-		audio.cut(None).unwrap();
-
-		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
-		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
-		let rendition = broadcaster.rendition(Kind::Audio, "audio0").expect("audio discovered");
-		let _ = kio::clock::timeout(Duration::from_secs(5), rendition.playable()).await;
-
-		let playlist = rendition.snapshot();
-		assert_eq!(numbers(&playlist), [0, 1, 2]);
-		for segment in &playlist.segments {
-			assert_eq!(segment.duration, Duration::from_secs(2), "segment {}", segment.segment);
-		}
-
-		drop((audio, catalog, broadcast));
-	}
-
-	// Audio and video renditions whose groups start on the same grid lines cut the same
-	// boundaries, with no state shared between them. Video is one group per segment; an audio
-	// segment packs every audio group inside the video segment's span.
 	#[tokio::test]
 	async fn audio_and_video_on_one_grid_line_up() {
 		let origin = produce_origin();
@@ -3040,8 +3006,7 @@ mod tests {
 		media.write(frame(2_000_000, true)).unwrap();
 		media.write(frame(3_000_000, false)).unwrap();
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let rendition = broadcaster
@@ -3100,11 +3065,11 @@ mod tests {
 		broadcast: &mut moq_net::broadcast::Producer,
 		payload: &'static [u8],
 		start_micros: u64,
-	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let track = broadcast.create_track("video0", timed()).unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		for group in 0..3 {
 			let micros = start_micros + group * 2_000_000;
@@ -3203,7 +3168,7 @@ mod tests {
 				.unwrap();
 			let mut media = moq_mux::container::Producer::new(
 				next.broadcast().create_track("video0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 			);
 			media.write(payload_frame(0, true, NEW)).unwrap();
 			let _finished = media.finish().unwrap();
@@ -3444,7 +3409,7 @@ mod tests {
 			start_micros: u64,
 		) -> (
 			moq_net::origin::Route,
-			moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+			moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 		) {
 			let media = self
 				.origin
@@ -3796,39 +3761,25 @@ mod tests {
 		/// Write the group starting at `pts_ms` with a keyframe there and, when `frames` is more
 		/// than one, that many frames a tenth of the interval apart.
 		fn group(&mut self, pts_ms: u64, frames: u64) {
-			let mut group = self.track.create_group(moq_net::group::Info { start: pts_ms }).unwrap();
+			let mut group: Option<moq_net::group::Producer> = None;
 			for index in 0..frames.max(1) {
 				let micros = (pts_ms + index * INTERVAL.as_millis() as u64 / 10) * 1_000;
 				let frame = vp8_frame(micros, index == 0);
-				hang::container::Frame {
+				let frame = hang::container::Frame {
 					timestamp: frame.timestamp,
 					payload: frame.payload,
+				};
+				match &mut group {
+					Some(group) => frame.write_to(group).unwrap(),
+					None => group = Some(create_with(&self.track, frame)),
 				}
-				.write_to(&mut group)
-				.unwrap();
 			}
-			group.finish().unwrap();
+			group.unwrap().finish().unwrap();
 		}
 
 		/// Write the group at `pts_ms` with a single keyframe.
 		fn at(&mut self, pts_ms: u64) {
 			self.group(pts_ms, 1);
-		}
-
-		/// Write the group starting at `start_ms` with a single keyframe at `pts_ms`.
-		fn keyed(&mut self, start_ms: u64, pts_ms: u64) {
-			let mut group = self
-				.track
-				.create_group(moq_net::group::Info { start: start_ms })
-				.unwrap();
-			let frame = vp8_frame(pts_ms * 1_000, true);
-			hang::container::Frame {
-				timestamp: frame.timestamp,
-				payload: frame.payload,
-			}
-			.write_to(&mut group)
-			.unwrap();
-			group.finish().unwrap();
 		}
 
 		/// Write the group at `pts_ms` with a single keyframe declaring a `width`x`height`
@@ -3839,16 +3790,16 @@ mod tests {
 
 		/// [`sized`](Self::sized), declaring a GROUP_END at `end_ms` when given.
 		fn sized_until(&mut self, pts_ms: u64, (width, height): (u16, u16), end_ms: Option<u64>) {
-			let mut group = self.track.create_group(moq_net::group::Info { start: pts_ms }).unwrap();
 			let mut payload = KEYFRAME.to_vec();
 			payload[6..8].copy_from_slice(&width.to_le_bytes());
 			payload[8..10].copy_from_slice(&height.to_le_bytes());
-			hang::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(pts_ms * 1_000).unwrap(),
-				payload: payload.into(),
-			}
-			.write_to(&mut group)
-			.unwrap();
+			let group = create_with(
+				&self.track,
+				hang::container::Frame {
+					timestamp: moq_net::Timestamp::from_micros(pts_ms * 1_000).unwrap(),
+					payload: payload.into(),
+				},
+			);
 			match end_ms {
 				Some(end) => group.finish_at(end).unwrap(),
 				None => group.finish().unwrap(),
@@ -3862,15 +3813,14 @@ mod tests {
 
 		/// Start the group at `pts_ms` with a keyframe, leaving it open for more frames.
 		fn open(&mut self, pts_ms: u64) -> moq_net::group::Producer {
-			let mut group = self.track.create_group(moq_net::group::Info { start: pts_ms }).unwrap();
 			let frame = vp8_frame(pts_ms * 1_000, true);
-			hang::container::Frame {
-				timestamp: frame.timestamp,
-				payload: frame.payload,
-			}
-			.write_to(&mut group)
-			.unwrap();
-			group
+			create_with(
+				&self.track,
+				hang::container::Frame {
+					timestamp: frame.timestamp,
+					payload: frame.payload,
+				},
+			)
 		}
 
 		/// The publisher loses its session: the track fails.
@@ -4252,10 +4202,12 @@ mod tests {
 				.step_by(100)
 				.map(|ms| vp8_frame(ms * 1_000, ms == pts_ms))
 				.collect();
-			let mut group = track.create_group(moq_net::group::Info { start: pts_ms }).unwrap();
 			let bytes = muxer.fragment(sequence as u32, &frames, None).unwrap();
-			group.write_frame(frames[0].timestamp, bytes).unwrap();
-			group.finish().unwrap();
+			track
+				.create_group(Frame::new(frames[0].timestamp, bytes))
+				.unwrap()
+				.finish()
+				.unwrap();
 		};
 		fragment(0, 500, 2_400);
 		fragment(1, 2_500, 4_400);
@@ -4366,14 +4318,14 @@ mod tests {
 		let test = Groups::with(&["video0"], &[]);
 		let video0 = test.publish("video0");
 		let ended = |start: u64, end: u64| {
-			let mut group = video0.track.create_group(moq_net::group::Info { start }).unwrap();
 			let frame = vp8_frame(start * 1_000, true);
-			hang::container::Frame {
-				timestamp: frame.timestamp,
-				payload: frame.payload,
-			}
-			.write_to(&mut group)
-			.unwrap();
+			let group = create_with(
+				&video0.track,
+				hang::container::Frame {
+					timestamp: frame.timestamp,
+					payload: frame.payload,
+				},
+			);
 			group.finish_at(end).unwrap();
 		};
 		// The first group too: its keyframe declares the catalog's picture size, so it is no resize
@@ -4427,14 +4379,14 @@ mod tests {
 	async fn a_peeked_segment_is_never_skipped() {
 		let test = Groups::with(&["video0"], &[]);
 		let mut video0 = test.publish("video0");
-		let mut group = video0.track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let frame = vp8_frame(0, true);
-		hang::container::Frame {
-			timestamp: frame.timestamp,
-			payload: frame.payload,
-		}
-		.write_to(&mut group)
-		.unwrap();
+		let group = create_with(
+			&video0.track,
+			hang::container::Frame {
+				timestamp: frame.timestamp,
+				payload: frame.payload,
+			},
+		);
 		let lost = group.finish().unwrap();
 		video0.at(2_000);
 		test.listed("video0", 0).await;
@@ -4853,9 +4805,7 @@ mod tests {
 		test.sync();
 		let new = test.rendition("video0");
 		// 6 and 7 finish segment 1 past the retire; 8 to 11 are segment 2, which 12 completes.
-		// Group 6 starts at 3s with its keyframe 100ms later.
-		media.keyed(3_000, 3_100);
-		for sequence in 7..13 {
+		for sequence in 6..13 {
 			media.at(sequence * 500);
 		}
 		let snapshot = test.listed("video0", 2).await;
@@ -4872,7 +4822,7 @@ mod tests {
 		);
 		assert_eq!(
 			old.rows().last().and_then(|row| row.content),
-			Some(Duration::from_millis(3_100)),
+			Some(Duration::from_millis(3_000)),
 			"its last sample runs to the replacement's first frame"
 		);
 		let id = segments::Id {
@@ -4964,20 +4914,6 @@ mod tests {
 		);
 	}
 
-	// A lone last frame borrows the gap between the first frames before it, not between the group
-	// starts: groups keyed below their keyframes by different amounts space their media apart.
-	#[tokio::test(start_paused = true)]
-	async fn a_lone_last_frame_borrows_the_media_spacing() {
-		let test = Groups::with(&["video0"], &[]);
-		let mut media = test.publish("video0");
-		media.keyed(0, 1_900);
-		media.keyed(2_000, 2_100);
-		media.finish();
-		let snapshot = test.listed("video0", 1).await;
-		let durations: Vec<_> = snapshot.segments.iter().map(|s| s.duration.as_millis()).collect();
-		assert_eq!(durations, [2_000, 300], "the last frame at 2.1s runs 200ms");
-	}
-
 	// A segment spanning more groups than one request fetches is listed as a gap, never as a
 	// segment that every request refuses.
 	#[tokio::test(start_paused = true)]
@@ -4998,14 +4934,14 @@ mod tests {
 		);
 		// Then two groups on the next lines, at 2s and 4s.
 		for start in (0..=cap).chain([2_000_000, 4_000_000]) {
-			let mut group = media.track.create_group(start.into()).unwrap();
 			let frame = vp8_frame(start, true);
-			hang::container::Frame {
-				timestamp: frame.timestamp,
-				payload: frame.payload,
-			}
-			.write_to(&mut group)
-			.unwrap();
+			let group = create_with(
+				&media.track,
+				hang::container::Frame {
+					timestamp: frame.timestamp,
+					payload: frame.payload,
+				},
+			);
 			group.finish().unwrap();
 		}
 		let snapshot = test.listed("video0", 1).await;

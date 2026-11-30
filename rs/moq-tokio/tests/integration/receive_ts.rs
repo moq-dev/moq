@@ -6,7 +6,7 @@
 //! shaper, and the preset's first step drops the rate below it, so the queue grows from then
 //! on. The sender asks the receiver for receive timestamps, which it stamps from the kernel.
 //! Both signals come from the same ACKs, read by the same trendline detector as the
-//! deterministic comparison in moq-quic's `tests::receive_ts`. `near-zero` measures the noise
+//! deterministic comparison in kuic's `tests::receive_ts`. `near-zero` measures the noise
 //! floor: what the shaper's userspace timing and this host's scheduling add on their own.
 //!
 //! It runs on the wall clock for about two minutes, so it is ignored: `just rs quic-sim` runs
@@ -20,7 +20,7 @@ use std::{
 
 use bytes::Bytes;
 use kio::clock::Instant;
-use moq_congestion::{self as congestion, Controller};
+use kongest::{self as congestion, Controller};
 use moq_tokio::quic::driver;
 
 /// How long the sender runs past the last step, so the shaper sees every phase
@@ -105,14 +105,14 @@ struct Run {
 async fn run(preset: &str) -> Run {
 	let preset = moq_shaper::Preset::load(preset).expect("preset");
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok(rcgen::CertifiedKey { cert, signing_key })
 	})()
 	.unwrap();
-	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 	let server_config =
 		driver::server::Config::with_single_cert(vec![cert.cert.into()], key.into()).expect("server config");
 	let server = driver::endpoint::Endpoint::new(
@@ -295,7 +295,7 @@ fn slope(span: &[Reading]) -> Option<f64> {
 
 /// Runs `preset` and prints its rows of the table, under the same header as the others
 async fn report(preset: &str) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let run = run(preset).await;
 	println!(
 		"| preset | signal | readings/s | noise σ | ceiling | detect @ceiling | detect @{THRESHOLD} | false alarms @{THRESHOLD} |"

@@ -48,7 +48,9 @@ async fn main() -> anyhow::Result<()> {
 	let session = client
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
-		.connect(args.url.clone());
+		.connect(args.url.clone())
+		.await
+		.context("failed to connect")?;
 
 	// Follow the source until it is announced rather than asking once the session
 	// connects: the announcement that makes the path routable may still be in flight.

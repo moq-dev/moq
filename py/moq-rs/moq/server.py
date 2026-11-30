@@ -1,4 +1,4 @@
-"""Server wrapper for accepting incoming sessions with automatic origin wiring."""
+"""Server wrapper for accepting incoming sessions."""
 
 from __future__ import annotations
 
@@ -6,12 +6,11 @@ import asyncio
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from moq_ffi import MoqQuicConfig, MoqRequest, MoqServer, MoqServerConfig, MoqServerTls, MoqTransport
+from moq_ffi import MoqRequest, MoqServer, MoqServerConfig, MoqServerTls, MoqTransport
 
-from ._records import _implementation, _strs
-from .origin import OriginProducer, Route
+from ._records import QuicConfig, _implementation, _strs
+from .origin import OriginProducer
 from .session import Session
-from .types import Identity
 
 # The network transport carrying an incoming session.
 Transport = MoqTransport
@@ -27,11 +26,12 @@ class _Listening(NamedTuple):
 class Request:
     """Wraps MoqRequest, an incoming session that can be accepted or rejected.
 
-    Use `await request.accept()` to complete the handshake, or
-    `await request.reject(code)` to reject with an application error code.
+    Use `await request.accept()` to complete the handshake,
+    `await request.reject(code)` to reject with an application error code, or
+    `await request.reject_unauthorized()` to refuse its credentials.
 
     Dropping a Request without responding closes the underlying connection
-    silently; call `reject(code)` to send an explicit MoQ error.
+    silently; reject it to send an explicit MoQ error.
     """
 
     def __init__(self, inner: MoqRequest) -> None:
@@ -68,8 +68,8 @@ class Request:
     async def accept(self, *, publish: OriginProducer | None = None, consume: OriginProducer | None = None) -> Session:
         """Complete the MoQ handshake and return the established session.
 
-        None inherits the server origin; a supplied origin replaces it.
-        Pass a fresh origin for isolation, or the same origin for both sides.
+        None inherits the server's origin, or gives this session its own when the
+        server has none; a supplied origin replaces it.
 
         The caller must hold the returned session to keep the connection
         alive; dropping it closes the session. Raises `Error.AlreadyResponded`
@@ -83,14 +83,20 @@ class Request:
         )
 
     async def reject(self, code: int) -> None:
-        """Reject the session with the given application error code.
+        """Reject the session with an application error code, sent verbatim.
 
-        Codes 401 and 403 map to the protocol's unauthorized error.
+        Use :meth:`reject_unauthorized` to refuse credentials.
 
-        Raises `Error.AlreadyResponded` if `accept()` or `reject()` has already
-        been called.
+        Raises `Error.AlreadyResponded` if the request was already answered.
         """
         await self._inner.reject(code)
+
+    async def reject_unauthorized(self) -> None:
+        """Reject the session as unauthorized: its credentials don't grant what it asked for.
+
+        Raises `Error.AlreadyResponded` if the request was already answered.
+        """
+        await self._inner.reject_unauthorized()
 
     def cancel(self) -> None:
         """Cancel an in-flight `accept()` or `reject()` call."""
@@ -98,12 +104,15 @@ class Request:
 
 
 class Server:
-    """High-level MoQ server with automatic origin wiring.
+    """High-level MoQ server.
 
-    In simple mode (no origin provided), creates an internal origin automatically::
+    With no origin provided, each accepted session gets its own isolated origin, so
+    sessions don't see each other's broadcasts. Pass an origin to serve broadcasts to
+    every session, or to share what sessions publish::
 
-        async with Server("127.0.0.1:4443", tls_generate=["localhost"]) as server:
-            route = server.route("live")  # announced while held
+        origin = OriginProducer()
+        async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
+            route = origin.route("live")  # announced while held
             await server.serve()
 
     Or hand-roll the accept loop if you need per-request control::
@@ -111,7 +120,7 @@ class Server:
         async with Server("127.0.0.1:4443", tls_generate=["localhost"]) as server:
             async for request in server:
                 if request.path == "/admin":
-                    await request.reject(403)
+                    await request.reject_unauthorized()
                     continue
                 session = await request.accept()  # hold to keep the connection alive
 
@@ -120,18 +129,10 @@ class Server:
     immediately. In-flight sessions stay alive until their handles are dropped
     or `Session.cancel()` is called.
 
-    In advanced mode, provide your own origins for full control::
+    Pass the same origin as ``publish`` and ``consume`` to relay what one session
+    publishes to every other.
 
-        origin = OriginProducer()
-        server = Server(
-            "127.0.0.1:4443",
-            tls_generate=["localhost"],
-            publish=origin,
-            consume=origin,
-        )
-
-    ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
-    decrypting a capture; without ``SSLKEYLOGFILE`` entering the server fails.
+    ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
     """
 
     def __init__(
@@ -142,16 +143,11 @@ class Server:
         tls_key: Sequence[str] = (),
         tls_generate: Sequence[str] = (),
         versions: Sequence[str] = (),
-        max_streams: int | None = None,
-        keylog: bool = False,
+        quic: QuicConfig | None = None,
         publish: OriginProducer | None = None,
         consume: OriginProducer | None = None,
     ) -> None:
-        # If neither origin is provided, create a shared internal one.
-        if publish is None and consume is None:
-            publish = consume = OriginProducer()
-        self._publish_origin = publish
-
+        # With neither origin given, moq-ffi gives each accepted session its own.
         self._config = MoqServerConfig(
             bind=bind,
             versions=_strs(versions, "versions"),
@@ -160,7 +156,7 @@ class Server:
                 key=_strs(tls_key, "tls_key"),
                 generate=_strs(tls_generate, "tls_generate"),
             ),
-            quic=MoqQuicConfig(max_streams=max_streams, keylog=keylog),
+            quic=(quic or QuicConfig())._ffi(),
             implementation=_implementation(),
             publish=None if publish is None else publish._inner,
             consume=None if consume is None else consume._inner,
@@ -215,19 +211,6 @@ class Server:
             raise StopAsyncIteration
         return Request(request)
 
-    def route(
-        self, path: str, *, hidden: bool = False, cost: int = 0, identity: Identity | None = None, epoch: int = 0
-    ) -> Route:
-        """Create a route at ``path`` owning a broadcast served to incoming sessions; hold it
-        to keep it announced.
-
-        See :meth:`OriginProducer.route`.
-        """
-        origin = self._publish_origin
-        if origin is None:
-            raise RuntimeError("no publish origin configured")
-        return origin.route(path, hidden=hidden, cost=cost, identity=identity, epoch=epoch)
-
     async def serve(self) -> None:
         """Accept every session in a loop, holding each one alive until it closes.
 
@@ -238,7 +221,7 @@ class Server:
 
             async for request in server:
                 if request.path == "/admin":
-                    await request.reject(403)
+                    await request.reject_unauthorized()
                     continue
                 session = await request.accept()
         """

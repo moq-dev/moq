@@ -1,21 +1,25 @@
 /**
- * Low Overhead Container (LOC): decode codec bitstreams framed with
- * per-frame timestamp and timescale metadata for MoQ.
+ * Low Overhead Container (LOC): encode and decode codec bitstreams framed with a per-frame
+ * timestamp and optional timescale, as defined in draft-ietf-moq-loc-04.
+ *
+ * A LOC frame is a varint `properties_length`, a block of delta-encoded properties in ascending
+ * type order, and the codec bitstream. Even types carry one varint value, odd types carry
+ * length-prefixed bytes. Only 0x08 (Timescale) and 0x10 (Timestamp) are read; every other
+ * property is skipped on decode and never written on encode.
  *
  * @module
  */
 
-import { Duration } from "@moq/clock";
-import * as Moq from "@moq/net";
+import { Time, Varint } from "@moq/net";
 
-/** A decoded LOC frame: the codec bitstream plus its timing metadata. */
+/** A LOC frame: the codec bitstream plus its timing properties. */
 export interface Frame {
-	/** The codec bitstream payload, with the LOC property block stripped. */
+	/** Presentation timestamp, in units of {@link timescale}, or of the catalog's default when it is absent. */
+	timestamp: number;
+	/** Per-frame timescale override (property 0x08), absent when the frame relies on the catalog's default. */
+	timescale?: Time.Timescale;
+	/** The codec bitstream, the bytes after the property block. */
 	payload: Uint8Array;
-	/** Presentation timestamp, rounded to whole microseconds. */
-	timestamp: Duration;
-	/** True if this frame can be decoded without any preceding frames. */
-	keyframe: boolean;
 }
 
 const PROP_TIMESCALE = 0x08;
@@ -27,81 +31,78 @@ const PROP_TIMESTAMP = 0x10;
 // so it is not accepted here.
 const PROP_TIMESTAMP_DRAFT03 = 0x06;
 
-const DEFAULT_TIMESCALE = 1_000_000;
+/** Decode one LOC frame. Throws on malformed input or a missing timestamp. */
+export function decode(buf: Uint8Array): Frame {
+	const [propsLen, afterLen] = Varint.decode(buf);
+	if (afterLen.byteLength < propsLen) {
+		throw new Error("loc: properties_length exceeds frame size");
+	}
+	const payload = afterLen.subarray(propsLen);
+
+	let timestamp: number | undefined;
+	let timescale: Time.Timescale | undefined;
+	let prevType = 0;
+	let first = true;
+	let cursor = afterLen.subarray(0, propsLen);
+
+	while (cursor.byteLength > 0) {
+		const [delta, afterDelta] = Varint.decode(cursor);
+		const abs = first ? delta : prevType + delta;
+		first = false;
+		prevType = abs;
+		cursor = afterDelta;
+
+		if (abs === PROP_TIMESTAMP || abs === PROP_TIMESTAMP_DRAFT03) {
+			[timestamp, cursor] = Varint.decode(cursor);
+		} else if (abs === PROP_TIMESCALE) {
+			let value: number;
+			[value, cursor] = Varint.decode(cursor);
+			// A zero timescale would divide by zero.
+			if (value === 0) throw new Error("loc: timescale property must be non-zero");
+			timescale = Time.Timescale(value);
+		} else if (abs % 2 === 0) {
+			// An unknown varint property may use all 62 bits, which a number can't hold; skip it.
+			cursor = Varint.decodeBigInt(cursor)[1];
+		} else {
+			const [len, afterLenInner] = Varint.decode(cursor);
+			if (afterLenInner.byteLength < len) {
+				throw new Error("loc: property length exceeds remaining bytes");
+			}
+			cursor = afterLenInner.subarray(len);
+		}
+	}
+
+	if (timestamp === undefined) {
+		throw new Error("loc: frame missing required timestamp property");
+	}
+
+	return timescale === undefined ? { timestamp, payload } : { timestamp, timescale, payload };
+}
 
 /**
- * Decoder for the Low Overhead Container (LOC) defined in
- * draft-ietf-moq-loc-04.
- *
- * Each MoQ frame is a small property block (timestamp, optional per-frame
- * timescale) followed by the codec bitstream payload. Frames without a 0x08
- * timescale property are interpreted as microseconds.
+ * Encode one LOC frame: its 0x10 Timestamp property, preceded by a 0x08 Timescale property when
+ * `timescale` is set. Throws a `RangeError` for a timestamp {@link decode} could not read back.
  */
-export class Format {
-	/** The kind of content carried by the track. */
-	readonly kind: "audio" | "video" | "data";
-
-	/** Configure endpoint metadata for audio or video; opaque data is the default. */
-	constructor(kind: "audio" | "video" | "data" = "data") {
-		this.kind = kind;
+export function encode(frame: Frame): Uint8Array {
+	if (!Number.isSafeInteger(frame.timestamp) || frame.timestamp < 0) {
+		throw new RangeError(`loc: timestamp must be a nonnegative safe integer: ${frame.timestamp}`);
 	}
-
-	/** Return the video-frame or audio-source endpoint for an empty codec payload. */
-	end(frame: Frame): Duration | undefined {
-		return this.kind !== "data" && frame.payload.byteLength === 0 ? frame.timestamp : undefined;
+	// Properties are delta-encoded in ascending type order.
+	const props: Uint8Array[] = [];
+	let prevType = 0;
+	if (frame.timescale !== undefined) {
+		props.push(Varint.encode(PROP_TIMESCALE), Varint.encode(frame.timescale));
+		prevType = PROP_TIMESCALE;
 	}
+	props.push(Varint.encode(PROP_TIMESTAMP - prevType), Varint.encode(frame.timestamp));
 
-	/** Decode one moq-net frame into its LOC frames. On a data track an object with no bytes is the discontinuity marker, so it decodes to no frame. Throws on malformed input. */
-	decode(frame: Uint8Array): Frame[] {
-		if (this.kind === "data" && frame.byteLength === 0) return [];
-		const [propsLen, afterLen] = Moq.Varint.decode(frame);
-		if (afterLen.byteLength < propsLen) {
-			throw new Error("loc: properties_length exceeds frame size");
-		}
-		const props = afterLen.subarray(0, propsLen);
-		const payload = afterLen.subarray(propsLen);
-
-		let timestamp: number | undefined;
-		let timescale: number | undefined;
-		let prevType = 0;
-		let first = true;
-		let cursor = props;
-
-		while (cursor.byteLength > 0) {
-			const [delta, afterDelta] = Moq.Varint.decode(cursor);
-			const abs = first ? delta : prevType + delta;
-			first = false;
-			prevType = abs;
-			cursor = afterDelta;
-
-			if (abs === PROP_TIMESTAMP || abs === PROP_TIMESTAMP_DRAFT03) {
-				[timestamp, cursor] = Moq.Varint.decode(cursor);
-			} else if (abs === PROP_TIMESCALE) {
-				let value: number;
-				[value, cursor] = Moq.Varint.decode(cursor);
-				if (value === 0) {
-					throw new Error("loc: timescale property must be non-zero");
-				}
-				timescale = value;
-			} else if (abs % 2 === 0) {
-				// An unknown varint property may use all 62 bits, which a number can't hold; skip it.
-				cursor = Moq.Varint.decodeBigInt(cursor)[1];
-			} else {
-				const [len, afterLenInner] = Moq.Varint.decode(cursor);
-				if (afterLenInner.byteLength < len) {
-					throw new Error("loc: property length exceeds remaining bytes");
-				}
-				cursor = afterLenInner.subarray(len);
-			}
-		}
-
-		if (timestamp === undefined) {
-			throw new Error("loc: frame missing required timestamp property");
-		}
-
-		const activeTimescale = timescale ?? DEFAULT_TIMESCALE;
-		const micros = Duration.micros(Math.round((timestamp * DEFAULT_TIMESCALE) / activeTimescale));
-
-		return [{ payload, timestamp: micros, keyframe: false }];
+	const propsLen = props.reduce((n, part) => n + part.byteLength, 0);
+	const parts = [Varint.encode(propsLen), ...props, frame.payload];
+	const out = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0));
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.byteLength;
 	}
+	return out;
 }

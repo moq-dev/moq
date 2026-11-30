@@ -380,7 +380,7 @@ ui.run((effect) => {
 // ---------------------------------------------------------------------------
 //
 // We serve the metadata as a separate `meta.json` track *within* the broadcast,
-// using `broadcast.net` (the underlying producer the element exposes). `net` is
+// using `broadcast.out.active` (the underlying producer the element exposes). It is
 // recreated on each (re)connection, so an effect (re)creates the track and seeds
 // it with the latest value; a long cache window lets a late viewer replay the
 // most recent snapshot. The track is advertised in the catalog's `metadata` list
@@ -399,7 +399,7 @@ const setMeta = (value: unknown) => {
 const meta = new Signals.Effect();
 
 meta.run((effect) => {
-	const net = effect.get(publish.broadcast.net);
+	const net = effect.get(publish.broadcast.out.active);
 	if (!net) return;
 
 	// A day-long cache so a viewer joining long after the last edit still replays the value.

@@ -57,6 +57,7 @@ pub use producer::{Finished, Guard, Producer};
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use bytes::Bytes;
@@ -244,15 +245,17 @@ mod test {
 		assert_eq!(values, vec![1, 2, 3]);
 	}
 
-	/// A snapshot group the transport can no longer serve -- `Old` when the relay reclaims a
-	/// superseded group, `Evicted` under memory pressure, `Lagged` past the drift budget -- is not
-	/// fatal. A snapshot reader only wants the newest value, so it drops the group and takes the
-	/// replacement. Regression test for `moq export ts` exiting on `Error: json: old` when a
-	/// catalog group aged out of the relay cache underneath it.
+	/// A failed snapshot group is that group's gap, whatever it failed with: a superseded group
+	/// the relay reclaimed, or a publisher's own abort. A snapshot reader only wants the newest
+	/// value, so it drops the group and takes the replacement.
 	#[test]
 	fn a_lost_group_waits_for_its_replacement() {
-		// Lost on this side, then reset by the publisher: the reader sees the same loss either way.
-		for lost in [moq_net::Error::Old, moq_net::Error::Stream(moq_net::StreamError::Old)] {
+		// Lost on this side, reset by the publisher, or aborted by it: the same gap either way.
+		for lost in [
+			moq_net::Error::Old,
+			moq_net::Error::Stream(moq_net::StreamError::Old),
+			moq_net::Error::App(7),
+		] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -261,9 +264,8 @@ mod test {
 			let waiter = kio::Waiter::noop();
 
 			// Group 0 delivers a value, then stays open with the reader parked on its next frame.
-			let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-			group
-				.write_frame(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+			let group = track
+				.create_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 			assert!(consumer.poll_latest(&waiter).is_pending());
@@ -276,12 +278,11 @@ mod test {
 			);
 
 			// The replacement arrives and the reader picks up where the value now lives.
-			let mut group = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
-			group
-				.write_frame(
+			let _group = track
+				.create_group(Frame::new(
 					moq_net::Timestamp::from_millis(1).unwrap(),
 					Bytes::from_static(br#"{"a":2}"#),
-				)
+				))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 2 })));
 		}
@@ -298,9 +299,8 @@ mod test {
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let waiter = kio::Waiter::noop();
 
-		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+		let group = track
+			.create_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 
@@ -608,34 +608,14 @@ mod test {
 		assert_eq!(frames(&mut fresh), vec![(ms(103), json!({ "n": 3 }))]);
 	}
 
-	/// A delta may carry a timestamp older than its group's first frame, but a new group must start
-	/// past that frame, so a refresh whose newest timestamp is still the group's own start waits for a
-	/// later update, then restates the value there.
+	/// A group's timestamps never decrease, so an update below the newest one is refused.
 	#[test]
-	fn a_refresh_after_older_updates_waits_for_a_later_one() {
+	fn an_update_below_the_newest_is_refused() {
 		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
-		let (mut producer, _track) = producer_on(
-			cfg(true),
-			timed().with_refresh(moq_net::track::Refresh::default().with_ratio(1)),
-		);
-		for (n, at) in [130, 110, 120, 115].into_iter().enumerate() {
-			producer.update(&json!({ "n": n }), ms(at)).unwrap();
-		}
-
-		let mut late = producer.consume();
-		let (waiter, woken) = crate::refresh::flagged();
-		assert!(
-			producer.poll_refresh(&waiter).is_pending(),
-			"no group may share the open group's start"
-		);
-		woken.take();
-
-		producer.update(&json!({ "n": 4 }), ms(140)).unwrap();
-		assert!(woken.take(), "the later update wakes the parked refresh");
-		assert!(matches!(producer.poll_refresh(&waiter), Poll::Ready(Ok(()))));
-		let mut fresh = groups(&mut late).pop().expect("the fresh group");
-		assert_eq!(fresh.start, 140);
-		assert_eq!(frames(&mut fresh), vec![(ms(140), json!({ "n": 4 }))]);
+		let (mut producer, _track) = producer_on(cfg(true), timed());
+		producer.update(&json!({ "n": 0 }), ms(130)).unwrap();
+		assert!(producer.update(&json!({ "n": 1 }), ms(110)).is_err());
+		producer.update(&json!({ "n": 2 }), ms(140)).unwrap();
 	}
 
 	/// A refresh restates the last value written, never one whose update was rejected, and the next
@@ -1068,38 +1048,32 @@ mod test {
 		));
 	}
 
-	/// A timed track whose first group starts at 0 but whose first frame is at ten seconds, so a
-	/// group a frame at [`rewound`] opens is published by `append_group` and then refused by
-	/// `write_frame` for starting before that frame. That stands in for any post-`append_group`
-	/// write failure (the reported one is a frame over moq-net's 32 MB per-group cache) without
-	/// allocating 32 MB to provoke it.
+	/// A timed track whose newest group starts at ten seconds, so a group a frame at [`rewound`]
+	/// would open is refused for starting before it.
 	fn rejecting_track() -> moq_net::track::Producer {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(
+		track
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(10_000).unwrap(),
 				bytes::Bytes::from_static(b"{}"),
-			)
+			))
+			.unwrap()
+			.finish()
 			.unwrap();
-		group.finish().unwrap();
 		track
 	}
 
-	/// Past [`rejecting_track`]'s first group start but before its first frame, so a group opened
-	/// at it is refused.
+	/// Before [`rejecting_track`]'s newest group, so a group opened at it is refused.
 	fn rewound() -> moq_net::Timestamp {
 		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
 
-	/// `append_group` publishes the group before the frame is written, and a rejected frame does not
-	/// close the track. Dropping the handle does not close the group either, so without an explicit
-	/// close a subscriber that advanced into it waits there forever.
+	/// A refused snapshot leaves no group behind for a subscriber to advance into and wait on.
 	#[test]
-	fn a_rejected_snapshot_does_not_strand_an_empty_group() {
+	fn a_rejected_snapshot_publishes_no_group() {
 		let track = rejecting_track();
 		let mut subscriber = track.subscribe(None).ordered();
 		let mut producer = Producer::<Value>::new(track, cfg(false));
@@ -1110,12 +1084,13 @@ mod test {
 		));
 
 		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(mut group))) = subscriber.poll_next_group(&waiter) else {
-			panic!("the group was published, so a subscriber sees it");
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_next_group(&waiter) else {
+			panic!("the track's own group is there");
 		};
+		assert_eq!(group.start, 10_000);
 		assert!(
-			matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))),
-			"the empty group must be closed, not left open for a subscriber to wait in"
+			subscriber.poll_next_group(&waiter).is_pending(),
+			"the refused snapshot published nothing"
 		);
 	}
 
@@ -1201,26 +1176,25 @@ mod test {
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
+		let group = track
+			.append_group(Frame::new(
+				moq_net::Timestamp::ZERO,
+				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
+			))
+			.unwrap();
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let _track = track.finish().unwrap();
 		let waiter = kio::Waiter::noop();
-
-		// Track is finished but the open group is empty: pending, not end-of-stream.
-		assert!(matches!(consumer.poll_latest(&waiter), Poll::Pending));
-
-		group
-			.write_frame(
-				moq_net::Timestamp::ZERO,
-				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
-			)
-			.unwrap();
-		group.finish().unwrap();
 
 		match consumer.poll_latest(&waiter) {
 			Poll::Ready(Ok(Some(value))) => assert_eq!(value.value, json!({ "a": 1 })),
 			other => panic!("expected the catalog value, got {other:?}"),
 		}
+		// Track is finished but its group is still open: pending, not end-of-stream.
+		assert!(matches!(consumer.poll_latest(&waiter), Poll::Pending));
+
+		group.finish().unwrap();
+		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}
 
 	#[test]

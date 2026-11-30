@@ -49,6 +49,6 @@ Found (re-check each on the head; paths under `rs/` unless noted):
   `TypeError`; js/watch `media.ts` `nextMedia`'s invented `finish` and its
   `instanceof NetError.Stream` match.
 
-Out of scope: vendored moq-rtmp `rml` and moq-congestion's libwebrtc port.
+Out of scope: vendored moq-rtmp `rml` and kongest's libwebrtc port.
 
 Public API: none. Wire: none.

@@ -27,7 +27,7 @@ function source(path: string, received: Record<string, Received>) {
 // The feedback broadcasts announced on `origin`, by path.
 function announced(origin: Origin.Producer): Set<string> {
 	const paths = new Set<string>();
-	const listing = origin.announced(Path.Pattern.subtree(Path.empty()));
+	const listing = origin.announced();
 	void (async () => {
 		for (;;) {
 			const entry = await listing.next();
@@ -91,7 +91,7 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		await flush();
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
-			transport: { rtt: 20 },
+			transport: { rtt: Duration.millis(20) },
 			renditions: { video: { frames: 2, bytes: 20 }, audio: { underruns: 1 } },
 		});
 

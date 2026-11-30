@@ -49,8 +49,8 @@ impl ServerIdGenerator {
 	}
 }
 
-impl moq_quic::ConnectionIdGenerator for ServerIdGenerator {
-	fn generate_cid(&mut self) -> moq_quic::ConnectionId {
+impl kuic::ConnectionIdGenerator for ServerIdGenerator {
+	fn generate_cid(&mut self) -> kuic::ConnectionId {
 		use rand::RngExt;
 		let cid_len = self.cid_len();
 		let mut cid = Vec::with_capacity(cid_len);
@@ -58,7 +58,7 @@ impl moq_quic::ConnectionIdGenerator for ServerIdGenerator {
 		cid.push((cid_len - 1) as u8);
 		cid.extend(self.id.iter());
 		cid.extend(rand::rng().random_iter::<u8>().take(self.nonce_len));
-		moq_quic::ConnectionId::new(cid.as_slice())
+		kuic::ConnectionId::new(cid.as_slice())
 	}
 
 	fn cid_len(&self) -> usize {
@@ -90,7 +90,7 @@ impl Map {
 	}
 
 	/// Every peer, by server ID.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "toml"))]
 	pub(crate) fn peers(&self) -> &HashMap<Box<[u8]>, SocketAddr> {
 		&self.by_id
 	}
@@ -164,7 +164,6 @@ impl Forward {
 		key: &[u8; 32],
 		max_udp_payload_size: u16,
 	) -> io::Result<Self> {
-		crate::crypto::check().map_err(io::Error::other)?;
 		socket.set_nonblocking(true)?;
 		let send = socket.try_clone()?;
 		let socket = {

@@ -6,6 +6,7 @@
 //! transport. Payload is measured as each publishing session bills it, which counts payload
 //! bytes and frames sent and nothing for a metadata FRAME.
 
+use crate::frame::Frame;
 use std::time::Duration;
 
 use crate::model::ProduceTest;
@@ -141,14 +142,13 @@ async fn chain_with(upstream: &str, downstream: &str, info: crate::track::Info) 
 	}
 }
 
-/// Write a group of a big frame at `at` ms and an empty one after it.
+/// Write a group at `at` ms of a big frame there and an empty one after it.
 fn write_group(track: &crate::track::Producer, at: u64) {
-	let mut group = track.append_next().unwrap();
-	group
-		.write_frame(Timestamp::from_millis(at).unwrap(), vec![b'x'; BIG])
+	let mut group = track
+		.append_group(Frame::new(Timestamp::from_millis(at).unwrap(), vec![b'x'; BIG]))
 		.unwrap();
 	group
-		.write_frame(Timestamp::from_millis(at + 1).unwrap(), b"".as_slice())
+		.write_frame(Frame::new(Timestamp::from_millis(at + 1).unwrap(), b"".as_slice()))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -201,7 +201,7 @@ async fn metadata_crosses_lite07_hops_without_payload() {
 	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 1)]));
 
 	write_group(&chain.track, 10);
-	assert_eq!(read_headers(&mut sub).await, (1, vec![(BIG as u64, 10), (0, 11)]));
+	assert_eq!(read_headers(&mut sub).await, (10, vec![(BIG as u64, 10), (0, 11)]));
 	assert_eq!(sent(&chain.upstream), (0, 0), "the publisher sent payload");
 	assert_eq!(sent(&chain.downstream), (0, 0), "the relay sent payload");
 }
@@ -290,7 +290,7 @@ async fn metadata_outlives_the_payload_reader_without_payload() {
 	settle().await;
 	let before = (sent(&chain.upstream), sent(&chain.downstream));
 	write_group(&chain.track, 10);
-	assert_eq!(read_headers(&mut meta).await, (1, vec![(BIG as u64, 10), (0, 11)]));
+	assert_eq!(read_headers(&mut meta).await, (10, vec![(BIG as u64, 10), (0, 11)]));
 	settle().await;
 	assert_eq!(
 		(sent(&chain.upstream), sent(&chain.downstream)),
@@ -323,12 +323,13 @@ async fn metadata_over_an_older_session_reads_headers() {
 async fn payload_subscription_continues_from_a_metadata_position() {
 	let chain = chain("moq-lite-07-wip", "moq-lite-07-wip").await;
 	let mut sub = meta(&chain.remote, None).await;
-	let mut group = chain.track.append_next().unwrap();
-	for at in 0..2 {
-		group
-			.write_frame(Timestamp::from_millis(at).unwrap(), vec![b'a' + at as u8; BIG])
-			.unwrap();
-	}
+	let mut group = chain
+		.track
+		.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; BIG]))
+		.unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), vec![b'b'; BIG]))
+		.unwrap();
 
 	let mut headers = recv(&mut sub).await;
 	for _ in 0..2 {
@@ -353,7 +354,7 @@ async fn payload_subscription_continues_from_a_metadata_position() {
 	.expect("subscribe timeout")
 	.expect("subscribe");
 	group
-		.write_frame(Timestamp::from_millis(2).unwrap(), vec![b'c'; BIG])
+		.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), vec![b'c'; BIG]))
 		.unwrap();
 	group.finish().unwrap();
 
@@ -401,13 +402,13 @@ async fn metadata_history_fill_carries_no_payload() {
 	}
 	let mut sub = meta(
 		&chain.remote,
-		crate::track::Subscription::default()
-			.with_ranges([crate::track::Range::from(crate::track::Start::Oldest)])
-			.with_order(crate::track::Order::Ascending),
+		crate::track::Subscription::default().with_ranges([
+			crate::track::Range::from(crate::track::Start::Oldest).with_order(crate::track::Order::Ascending)
+		]),
 	)
 	.await;
-	for (key, at) in [(0, 0), (1, 10), (2, 20)] {
-		assert_eq!(read_headers(&mut sub).await, (key, vec![(BIG as u64, at), (0, at + 1)]));
+	for at in [0, 10, 20] {
+		assert_eq!(read_headers(&mut sub).await, (at, vec![(BIG as u64, at), (0, at + 1)]));
 	}
 	assert_eq!(sent(&chain.upstream), (0, 0), "the publisher sent payload");
 	assert_eq!(sent(&chain.downstream), (0, 0), "the relay sent payload");
@@ -426,7 +427,7 @@ async fn metadata_names_a_compressed_frame_by_its_plain_size() {
 	for producer in [&chain.track, &track] {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), vec![b'z'; BIG])
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'z'; BIG]))
 			.unwrap();
 		group.finish().unwrap();
 	}

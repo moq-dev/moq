@@ -1,11 +1,11 @@
-# [S] moq-quic has every quinn fix it needs
+# [S] kuic has every quinn fix it needs
 
 ## Goal
 
-moq-quic, moq-sock's `udp`, moq-tokio's `quic::driver`, and moq-congestion's
+kuic, moq-sock's `udp`, moq-tokio's `quic::driver`, and kongest's
 Cubic and BBR3 carry every security and correctness fix quinn has landed since
 the last sync, each ported with its regression test or recorded as not
-applying. The fork ledger in `rs/moq-quic/README.md` says how far upstream was
+applying. The fork ledger in `rs/kuic/README.md` says how far upstream was
 checked.
 
 ## Plan
@@ -14,7 +14,7 @@ Recurring child of the [vendor sync](/quest/m3/vendor-sync/README.md), which
 says how each run works and recurs. Decided 2026-10-27 (maintainer): the hard
 fork never merges upstream, so checking upstream is recurring work.
 Decided 2026-11-18 (maintainer, /quest-plan): compatibility with quinn's API
-is not a goal, so moq-quic's API changes freely (as
+is not a goal, so kuic's API changes freely (as
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152) did to its
 streams), and a fix is ported to the fork's shape.
 
@@ -24,7 +24,7 @@ and `0.11.x` through
 [`77a51bdc`](https://github.com/quinn-rs/quinn/commit/77a51bdc5dc8b63bfba30429ab79fbb142bc8e2a),
 and [quinn#2481](https://github.com/quinn-rs/quinn/pull/2481)'s BBR3 through
 [`01b8848d`](https://github.com/quinn-rs/quinn/pull/2481/commits/01b8848dcb321eb17ad4d88dd6f84f28f45a0d6a),
-all recorded in `rs/moq-quic/README.md`'s `Upstream` section with every
+all recorded in `rs/kuic/README.md`'s `Upstream` section with every
 disposition. Start there, and record the new heads in the same place.
 
 Checked 2026-11-14 (/quest-plan): quinn#2481 force-pushed to
@@ -60,9 +60,9 @@ check under `handshake_timeout`, socket setup in `moq_sock::bind`), so check
 the fork's code before porting. A fix to quinn's `Endpoint::client` or
 `server` lands in `moq_sock::bind`, which the driver's test helpers bind
 through. Most of `0.11.x` backports `main`; compare its commits by subject.
-moq-congestion was extracted from moq-quic since the last run, so a
-congestion or pacer fix now lands in `rs/moq-congestion`, while the ledger
-stays in moq-quic's README.
+kongest was extracted from kuic since the last run, so a
+congestion or pacer fix now lands in `rs/kongest`, while the ledger
+stays in kuic's README.
 
 Ruled out: quinn's batched `read_datagrams`
 ([`2697de1e`](https://github.com/quinn-rs/quinn/commit/2697de1e1314cb9f98502b7323acd5bdd836b582))

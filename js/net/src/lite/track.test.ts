@@ -246,6 +246,7 @@ test("refresh ratio and interval survive lite-07 and disappear on legacy wires",
 test("refresh interval rides between the ratio and the compression, plus one like max age", async () => {
 	const info = new TrackInfo({ priority: 0, refresh: 1, refreshInterval: 1500, timescale: 1000 });
 	const encoded = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
-	// The ratio plus one, the interval plus one as a two byte leading-ones varint, then no compression.
+	// The ratio plus one, the interval plus one as a two byte leading-ones varint, then no
+	// compression.
 	expect([...encoded.slice(-4)]).toEqual([0x02, 0x85, 0xdd, 0x00]);
 });

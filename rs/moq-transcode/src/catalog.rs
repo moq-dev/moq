@@ -449,10 +449,10 @@ impl Anchor {
 		// sub-microsecond change on to a producer that refuses it.
 		let same = match (snapshot.sync.clock, anchored) {
 			(None, None) => true,
-			(Some(a), Some(b)) => match (a.wall.scale(), b.wall.scale()) {
+			(Some(a), Some(b)) => match (a.wall().scale(), b.wall().scale()) {
 				(Some(a_scale), Some(b_scale)) => {
-					a.wall.value() as u128 * b_scale.as_u64() as u128
-						== b.wall.value() as u128 * a_scale.as_u64() as u128
+					a.wall().value() as u128 * b_scale.as_u64() as u128
+						== b.wall().value() as u128 * a_scale.as_u64() as u128
 				}
 				_ => a == b,
 			},
@@ -828,7 +828,10 @@ mod tests {
 	/// A transcode on openh264, so a probe is deterministic and never touches a hardware backend.
 	fn software() -> crate::Config {
 		crate::Config {
-			encoder: moq_video::encode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
 			..Default::default()
 		}
 	}
@@ -966,7 +969,7 @@ mod tests {
 		video.insert("large", hevc(1920, 1080)).unwrap();
 
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		match choose_source(&video, &mut Decoders::new(config)).await {
 			Err(Error::Video(moq_video::Error::UnknownDecoder { name, codec, .. })) => {
 				assert_eq!(name, "missing");
@@ -987,7 +990,7 @@ mod tests {
 
 		// Cached as refused without opening, the shape of a probe that failed once.
 		let mut decoders = Decoders::assume(&[]);
-		decoders.config.kind = moq_video::decode::Kind::Software;
+		decoders.config.backend = moq_video::decode::Backend::Software;
 		let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
 		assert_eq!(name, "avc");
 		assert!(decoders.probe(Codec::H264, &source(640, 360, None)).await);
@@ -1082,7 +1085,7 @@ mod tests {
 	#[tokio::test]
 	async fn each_codec_is_probed_once() {
 		let mut config = moq_video::decode::Config::new();
-		config.kind = moq_video::decode::Kind::Named("missing".to_string());
+		config.backend = moq_video::decode::Backend::Named("missing".to_string());
 		let mut decoders = Decoders::new(config);
 
 		// Every catalog edit reshapes the rendition; the H.265 verdict stands.

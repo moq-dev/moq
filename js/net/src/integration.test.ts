@@ -28,7 +28,7 @@ import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream } from "./stream.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Position, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
@@ -132,7 +132,7 @@ async function runPublishSubscribeFlow(protocol: string, version?: number) {
 	expect(entry.kind).toBe("start");
 
 	// Scoped discovery only echoes the suffix on the wire, but presents the whole path.
-	const prefixed = client.routes(Path.Pattern.subtree(Path.from("root")));
+	const prefixed = client.routes(Path.from("root"));
 	const prefixedEntry = await prefixed.next();
 	if (!prefixedEntry) throw new Error("expected prefixed entry");
 	expect(prefixedEntry.prefix).toBe("root/child" as Path.Valid);
@@ -177,7 +177,7 @@ test("integration: lite draft-05", async () => {
 });
 
 test("integration: lite subscription options and updates reach the publisher", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -205,7 +205,7 @@ test("integration: lite subscription options and updates reach the publisher", a
 	})();
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	// A floor of group 1, a concrete group on every draft.
+	// A floor of group 1.
 	const subscriber = remote.track("video").subscribe(
 		withMax({
 			priority: 3,
@@ -217,7 +217,6 @@ test("integration: lite subscription options and updates reach the publisher", a
 	expect(producer.subscription.peek()).toEqual(
 		withMax({
 			priority: 3,
-			// The negotiated lite-06 cannot state a minimum.
 			delay: { max: Duration.millis(250) },
 			order: "descending",
 			ranges: [{ start: 1n, end: 8n }],
@@ -351,7 +350,7 @@ test("integration: lite applies initial and updated group bounds", async () => {
 	const PENDING_ASSERT_MS = 20;
 	const UPDATE_TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -391,12 +390,15 @@ test("integration: lite applies initial and updated group bounds", async () => {
 		expect(((await updated(subscriber.nextGroup())) as { start: bigint } | undefined)?.start).toBe(UPDATED_GROUP);
 		expect(await updated(subscriber.nextGroup())).toBeUndefined();
 
-		// An open range parks at the live edge instead.
+		// An open range parks at the live edge instead, after the open last group its start falls in.
 		subscriber.update(
 			withMax({
 				delay: { max: Duration.millis(REPLAY_LATENCY_MS) },
 				ranges: [{ start: GROUP_COUNT }],
 			}),
+		);
+		expect(((await updated(subscriber.nextGroup())) as { start: bigint } | undefined)?.start).toBe(
+			GROUP_COUNT - 1n,
 		);
 		expect(await settlesWithin(subscriber.nextGroup(), clock, Duration.millis(PENDING_ASSERT_MS))).toBe(false);
 	} finally {
@@ -413,7 +415,7 @@ test("integration: lite refuses an empty requested range on open and on update",
 	const REPLAY_LATENCY_MS = 5000;
 	const TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -592,10 +594,10 @@ test("integration: lite-07 joins a late live join at the live edge", async () =>
 			expect((await first.recvGroup())?.start).toBe(BigInt(key));
 		}
 		// An update that changes no range leaves each report at the edge it joined at.
-		first.update({ ...subscription, priority: 7 });
+		first.update(everyRange({ ...subscription }, { priority: 7 }));
 		await withTimeout(
 			(async () => {
-				while (producer.subscription.peek()?.priority !== 7) await yieldNow();
+				while (topPolicy(producer.subscription.peek())?.priority !== 7) await yieldNow();
 			})(),
 			Duration.millis(1000),
 			"the update never reached the publisher",
@@ -626,7 +628,7 @@ test("integration: lite-07 keeps a covered bounded subscription open", async () 
 
 	const broadcast = publish(origin, Path.from("test"));
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	for (const key of [0n, 1n, 2n, 4n, 5n]) producer.createGroup(key).finish();
+	for (const key of [0n, 1n, 2n, 4n, 5n]) hooks.createEmpty(producer, key).finish();
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	const bounded = (end: bigint) =>
@@ -682,7 +684,7 @@ test("integration: lite-07 serves a time range", async () => {
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	// Keyed by start, as the wire names a group: one per second.
 	for (let start = 0n; start < 10_000n; start += 1000n) {
-		const group = producer.createGroup(start);
+		const group = hooks.createEmpty(producer, start);
 		group.writeFrame(textFrame(`${start}`, Timestamp.fromMillis(Number(start))));
 		group.finish();
 	}
@@ -862,7 +864,7 @@ for (const [protocol, carriesOptIn] of [
 		else expect(await announcedUntil(opted, "visible")).toEqual(["visible"]);
 
 		if (carriesOptIn) {
-			const named = client.routes(Path.Pattern.parse(".x/**"));
+			const named = client.routes(Path.from(".x"));
 			expect(await announcedUntil(named, ".x/y")).toEqual([".x/y"]);
 			named.close();
 		}
@@ -1042,18 +1044,14 @@ test("integration: lite draft-07 fetches a cached group", async () => {
 	const broadcast = publish(origin, Path.from("test"));
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 
-	const group0 = hooks.appendNext(producer);
-	group0.writeFrame({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) });
+	const group0 = producer.appendGroup({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) });
 	group0.writeFrame({ payload: enc.encode("beta"), timestamp: Timestamp.fromMillis(15) });
 	group0.finish();
+	producer.appendGroup({ payload: enc.encode("newer"), timestamp: Timestamp.fromMillis(20) }).finish();
 
-	const group1 = hooks.appendNext(producer);
-	group1.writeFrame({ payload: enc.encode("newer"), timestamp: Timestamp.fromMillis(20) });
-	group1.finish();
-
-	// Fetch group 0 without holding a live subscription; the timestamps round-trip.
+	// Fetch the first group without holding a live subscription; the timestamps round-trip.
 	const remote = wireOf(client).consume(Path.from("test"));
-	const fetched = await remote.track("video").fetchGroup(0n);
+	const fetched = await remote.track("video").fetchGroup(10n);
 
 	const first = await fetched.readFrame();
 	expect(dec.decode(first?.payload)).toBe("alpha");
@@ -1082,7 +1080,7 @@ test.each(["gap", "end"])("integration: lite fetch rejects coalesced misses at %
 	let serving: Promise<void> | undefined;
 	if (missing === "gap") {
 		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-		const group = producer.createGroup(1n);
+		const group = hooks.createEmpty(producer, 1n);
 		group.finish();
 	} else {
 		serving = (async () => {
@@ -1220,11 +1218,10 @@ test("integration: lite draft-07 fetches an in-progress group", async () => {
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 
 	// Open the group and write one frame, but leave it open (in-progress).
-	const group0 = hooks.appendNext(producer);
-	group0.writeFrame({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) });
+	const group0 = producer.appendGroup({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) });
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const fetched = await remote.track("video").fetchGroup(0n);
+	const fetched = await remote.track("video").fetchGroup(10n);
 
 	const first = await fetched.readFrame();
 	expect(dec.decode(first?.payload)).toBe("alpha");
@@ -1346,9 +1343,7 @@ test("integration: lite draft-07 fetch uses the republished track's timescale", 
 	const path = Path.from("test");
 	const first = publish(origin, path);
 	const firstTrack = defined(first.createTrack("video", { timescale: Timescale.MILLI }));
-	const firstGroup = hooks.appendNext(firstTrack);
-	firstGroup.writeFrame({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) });
-	firstGroup.finish();
+	firstTrack.appendGroup({ payload: enc.encode("alpha"), timestamp: Timestamp.fromMillis(10) }).finish();
 
 	// Prime the publisher's TRACK_INFO cache against the predecessor.
 	const remote = wireOf(client).consume(path);
@@ -1356,12 +1351,10 @@ test("integration: lite draft-07 fetch uses the republished track's timescale", 
 
 	const second = publish(origin, path);
 	const secondTrack = defined(second.createTrack("video", { timescale: Timescale.MICRO }));
-	const secondGroup = hooks.appendNext(secondTrack);
-	secondGroup.writeFrame({ payload: enc.encode("beta"), timestamp: Timestamp.fromMicros(1234) });
-	secondGroup.finish();
+	secondTrack.appendGroup({ payload: enc.encode("beta"), timestamp: Timestamp.fromMicros(1234) }).finish();
 
 	// A millisecond timescale would round this to 1000us.
-	const fetched = await remote.track("video").fetchGroup(0n);
+	const fetched = await remote.track("video").fetchGroup(1234n);
 	const frame = await fetched.readFrame();
 	expect(frame?.timestamp?.asMicros()).toBe(1234);
 
@@ -2335,7 +2328,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 
 		// Repeated watch cycles must each give their stream back, not pile up on the peer.
 		for (let i = 1; i <= 3; i++) {
-			const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+			const announced = client.routes(Path.from("room"));
 			expect((await announced.next())?.kind).toBe("start");
 			announced.close();
 			while (ended < i) await changed.promise;
@@ -2367,7 +2360,7 @@ test("moq-lite-07-wip: closing an announce consumer before ANNOUNCE_OK removes i
 		accept(pair.server, url, { publish: new OriginProducer().consume() }),
 	]);
 
-	const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+	const announced = client.routes(Path.from("room"));
 	await until(() => edits.length === 1);
 	announced.close();
 	for (let i = 0; i < 20; i++) await yieldNow();
@@ -2398,7 +2391,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+		const announced = client.routes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2456,7 +2449,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
 
 			// Browse, then play what the listing found.
 			const reader = clientOrigin.consume();
-			const listing = reader.routes(Path.Pattern.subtree(Path.from("room")));
+			const listing = reader.routes(Path.from("room"));
 			expect((await listing.next())?.kind).toBe("start");
 			const request = reader[method](Path.from("room/cam"));
 			await until(() => request.active.peek() !== undefined);
@@ -2537,7 +2530,7 @@ test.each([Ietf.ALPN.DRAFT_18])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+		const announced = client.routes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2869,7 +2862,7 @@ test.each(["request", "follow"] as const)(
 			connect(url, { transport: pair.client, consume: consumer }),
 			accept(pair.server, url, { publish: origin.consume() }),
 		]);
-		const listing = consumer.announced(Path.Pattern.literal(path));
+		const listing = consumer.announced(path);
 		const requested = method === "request" ? consumer.request(path) : consumer.follow(path);
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
@@ -3041,8 +3034,8 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 		const serving = (async () => {
 			const request = await wireOf(broadcast).requested();
 			if (!request) return;
-			const group = hooks.appendNext(request.accept({ timescale: Timescale.MILLI }));
-			const frame = group.createFrame({ size, timestamp: Timestamp.fromMillis(5) });
+			const track = request.accept({ timescale: Timescale.MILLI });
+			const frame = track.appendFrame({ size, timestamp: Timestamp.fromMillis(5) });
 			for (let written = 0; written < size; ) {
 				const chunk = new Uint8Array(Math.min(size - written, MiB + 13));
 				for (let i = 0; i < chunk.byteLength; i++) chunk[i] = byte(written + i);
@@ -3050,7 +3043,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 				written += chunk.byteLength;
 				await yieldNow();
 			}
-			frame.finish();
+			const group = frame.finish();
 			group.writeFrame(textFrame("after"));
 			group.finish();
 		})();
@@ -3098,13 +3091,10 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_22])(
 			const request = await wireOf(broadcast).requested();
 			if (!request) return;
 			const track = request.accept({ timescale: Timescale.MILLI });
-			const head = hooks.appendNext(track);
-			head.writeFrame(textFrame("head", Timestamp.fromMillis(1)));
-			head.finish();
+			track.appendGroup(textFrame("head", Timestamp.fromMillis(1))).finish();
 			await live.promise;
 			// Only the header and one chunk: the receiver must refuse before the rest arrives.
-			const group = hooks.appendNext(track);
-			const frame = group.createFrame({ size: MAX_FRAME_BYTES + 1, timestamp: Timestamp.fromMillis(5) });
+			const frame = track.appendFrame({ size: MAX_FRAME_BYTES + 1, timestamp: Timestamp.fromMillis(5) });
 			frame.write(new Uint8Array(SEGMENT_BYTES));
 		})();
 
@@ -3243,16 +3233,16 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
 			// Unfinished, so its stream holds the only credit.
 			// Each group stamped in sequence order, since the track checks a late group's start.
 			const at = (key: bigint) => Timestamp.fromMillis(1_000 + Number(key));
-			const held = producer.createGroup(2n);
+			const held = hooks.createEmpty(producer, 2n);
 			held.writeFrame(textFrame("held", at(2n)));
 			expect((await settled(subscriber.recvGroup(), "the held group"))?.start).toBe(2n);
 
 			// Late and below the held stream: it waits for credit it cannot make room for.
-			const late = producer.createGroup(0n);
+			const late = hooks.createEmpty(producer, 0n);
 			late.writeFrame(textFrame("late", at(0n)));
 			late.finish();
 
-			const newer = producer.createGroup(3n);
+			const newer = hooks.createEmpty(producer, 3n);
 			newer.writeFrame(textFrame("new", at(3n)));
 			newer.finish();
 			// lite-07 may fill the late group by a fetch first; only group 3 must not wait behind it.

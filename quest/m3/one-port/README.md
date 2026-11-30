@@ -23,7 +23,9 @@ a blocker for this line.
 Deferred to m2 in the 2026-09-30 audit: the consumer is moq.pro's edge. SRT is not blocked upstream:
 [SRT demux](/quest/m3/one-port/srt-demux.md) decided on 2026-09-30 to drive
 sans-io `srt-protocol` directly instead of waiting on a socket abstraction in
-srt-tokio.
+srt-tokio. Since 2026-11-28 it drives `moq-srt`'s own
+[fork](/quest/m3/srt-fork.md) of srt-rs instead, since upstream is
+unmaintained.
 
 Decided 2026-10-05, from moq.pro's audit: `moq-webrtc` taking a fed socket
 ([rtc-feed](/quest/m3/one-port/rtc-feed.md)) joins this line, and
@@ -51,7 +53,7 @@ class to the same inline split.
 RFC 7983 already partitions the first byte: STUN is 0 to 3, DTLS 20 to 63,
 RTP and RTCP 128 to 191. QUIC fills the gaps: a long header is 192 to 255 and
 a short header 64 to 127, as long as the fixed bit is set, so the QUIC
-config disables QUIC-bit greasing (RFC 9287) explicitly. `moq-quic` turns it
+config disables QUIC-bit greasing (RFC 9287) explicitly. `kuic` turns it
 on by default, but the existing shard-steering path already disables it in
 `rs/moq-tokio/src/quic/backend.rs`. The shared demux must apply the same
 requirement to every QUIC endpoint it serves, including an unsharded one.
@@ -78,8 +80,8 @@ and port. `moq-webrtc`'s `Mux` already demuxes STUN by ufrag
 internally and takes a fed socket in
 [WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md). SRT skips `srt-tokio`,
 which accepts a `tokio::net::UdpSocket` but no abstraction, and feeds
-datagrams to sans-io `srt-protocol` as [SRT demux](/quest/m3/one-port/srt-demux.md)
-decided.
+datagrams to `moq-srt`'s sans-io [SRT fork](/quest/m3/srt-fork.md) as
+[SRT demux](/quest/m3/one-port/srt-demux.md) decided.
 
 ### STUN
 

@@ -1035,7 +1035,7 @@ struct MediaProducer {
 
 /// An importer for a container, which may publish several tracks.
 struct ContainerProducer {
-	import: moq_mux::import::Container<Extra>,
+	import: moq_mux::import::Demuxer<Extra>,
 }
 
 /// A byte-stream importer for one codec track, where frame boundaries are inferred.
@@ -1047,7 +1047,7 @@ struct MediaStreamProducer {
 
 /// Imports a container into a broadcast, from chunks split anywhere such as a raw byte stream.
 ///
-/// Released before its finish, it ends each track with `Dropped` (seen elsewhere as `Internal`):
+/// Released before its finish, it ends each track with `Dropped` (a remote reader sees `Internal`):
 /// its input stopped mid-stream, and it serves no on-demand track. Still open when its broadcast
 /// closes, it ends them with `Unroutable`, which a moq-transport reader sees as `Internal`: its
 /// wire has no such code.
@@ -1061,8 +1061,8 @@ pub struct MoqMediaContainerProducer {
 /// Imports complete encoded frames onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -1074,8 +1074,8 @@ pub struct MoqMediaTrackProducer {
 /// Imports a video byte stream onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -1217,7 +1217,7 @@ impl MoqMediaContainerProducer {
 			))
 		})?;
 		let native = moq_mux::import::ContainerInit::new(init.format.0, init.data).with_timebase(timebase);
-		let import = moq_mux::import::Container::new(target, reserved, &native).map_err(|err| MoqError::Codec {
+		let import = moq_mux::import::Demuxer::new(target, reserved, &native).map_err(|err| MoqError::Codec {
 			reason: format!("init failed: {err}"),
 		})?;
 
@@ -1351,32 +1351,14 @@ impl MoqMediaTrackProducer {
 
 	/// Draw a group boundary here.
 	///
-	/// Audio has no boundary of its own (every packet is independently decodable), so this is the
-	/// only thing that gives it groups (one QUIC stream each): call it after the frame that brings
-	/// a group to about 100 ms, so the relay sees the group finish at once. Frames forward as they
-	/// are written either way; a cut per frame costs a stream per packet. Video
-	/// groups at its own keyframes and needs this only to override that.
+	/// Audio closes a group (one QUIC stream) on its own once it holds about 100 ms, and video at
+	/// its keyframes, so this only closes one early, such as at a segment boundary.
 	pub fn cut(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().unwrap();
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.cut(None).map_err(|err| MoqError::Codec {
 			reason: format!("cut failed: {err}"),
-		})?;
-		Ok(())
-	}
-
-	/// Draw a group boundary and start the next group at `start`, in the track's timescale.
-	///
-	/// [`cut`](Self::cut) keyed explicitly rather than at the next keyframe's time, which has to
-	/// come after every group the track holds. Groups are keyed by their first frame's time, so
-	/// two encoders of the same content align without it.
-	pub fn seek(&self, start: u64) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
-		let media = guard.as_mut().ok_or(MoqError::Closed)?;
-		media.import.seek(start).map_err(|err| MoqError::Codec {
-			reason: format!("seek failed: {err}"),
 		})?;
 		Ok(())
 	}
@@ -1434,23 +1416,6 @@ impl MoqMediaContainerProducer {
 			let container = guard.as_mut().ok_or(MoqError::Closed)?;
 			container.import.cut().map_err(|err| MoqError::Codec {
 				reason: format!("cut failed: {err}"),
-			})?;
-			Ok(())
-		})();
-		self.driver.check()?;
-		result
-	}
-
-	/// Start a new segment whose first group starts at `start`, in its track's timescale, after
-	/// every group the track holds.
-	pub fn seek(&self, start: u64) -> Result<(), MoqError> {
-		self.driver.check()?;
-		let result = (|| {
-			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
-			let container = guard.as_mut().ok_or(MoqError::Closed)?;
-			container.import.seek(start).map_err(|err| MoqError::Codec {
-				reason: format!("seek failed: {err}"),
 			})?;
 			Ok(())
 		})();
@@ -1633,9 +1598,9 @@ fn media_frame(mut frame: moq_mux::container::Frame) -> MoqMediaFrame {
 fn media_container(
 	container: MoqContainer,
 	kind: moq_mux::container::Kind,
-) -> Result<moq_mux::catalog::hang::Container, MoqError> {
+) -> Result<moq_mux::catalog::hang::Wire, MoqError> {
 	let container: hang::catalog::Container = container.try_into()?;
-	moq_mux::catalog::hang::Container::new(&container, kind).map_err(|e| MoqError::Codec {
+	moq_mux::catalog::hang::Wire::new(&container, kind).map_err(|e| MoqError::Codec {
 		reason: format!("invalid container: {e}"),
 	})
 }
@@ -1680,7 +1645,7 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 			},
 			moq_mux::container::Read::Gap { timestamp, duration } => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
 			moq_mux::container::Read::End { end, .. } => Self::End { end: end.into() },
 		}
@@ -1690,14 +1655,30 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 /// Reads encoded frames and the breaks between them from a live media track.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackConsumer {
-	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>>,
 }
 
 #[cfg(test)]
 mod read_tests {
 	use super::*;
-	use moq_mux::container::Container as _;
+	use moq_net::frame::Frame;
 	use std::time::Duration;
+
+	/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
+	fn legacy_group(
+		track: &moq_net::track::Producer,
+		at: moq_net::Timestamp,
+		payload: &[u8],
+	) -> moq_net::group::Producer {
+		let mut encoded = bytes::BytesMut::new();
+		hang::container::Frame {
+			timestamp: at,
+			payload: bytes::Bytes::copy_from_slice(payload),
+		}
+		.encode(&mut encoded)
+		.unwrap();
+		track.create_group(Frame::new(at, encoded.freeze())).unwrap()
+	}
 
 	const WARMUP: Duration = Duration::from_millis(300);
 	const DELAY: Duration = Duration::from_millis(200);
@@ -1765,19 +1746,8 @@ mod read_tests {
 		let (_broadcast, track, reader) = subscribe_warmup().await;
 		let mut media = reader.reads.take(|_| Ok(())).unwrap();
 		let write = |micros: u64| {
-			let mut group = track.create_group(micros.into()).unwrap();
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio)
-				.write(
-					&mut group,
-					&[moq_mux::container::Frame {
-						timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-						payload: bytes::Bytes::from_static(b"media"),
-						keyframe: true,
-						duration: None,
-					}],
-				)
-				.unwrap();
-			group.finish().unwrap();
+			let at = moq_net::Timestamp::from_micros(micros).unwrap();
+			legacy_group(&track, at, b"media").finish().unwrap();
 		};
 		// Newest first, all before the first read, each group starting at its frame. The group
 		// at 4.7s covers the min delay alone, so without the warmup the start would skip the one
@@ -1801,7 +1771,6 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio);
 		let reader = MoqMediaTrackConsumer::subscribe(
 			&MoqBroadcastConsumer::new(broadcast.consume()),
 			MoqMediaTrackConfig {
@@ -1832,38 +1801,14 @@ mod read_tests {
 			value,
 			scale: Some(1_000_000),
 		};
-		let mut first = track.create_group(0u64.into()).unwrap();
-		format()
-			.write(
-				&mut first,
-				&[moq_mux::container::Frame {
-					timestamp: timestamp(10_000),
-					payload: bytes::Bytes::from_static(b"encoded"),
-					keyframe: true,
-					duration: None,
-				}],
-			)
-			.unwrap();
-		first.finish().unwrap();
+		legacy_group(&track, timestamp(10_000), b"encoded").finish().unwrap();
 		let Some(MoqMediaRead::Frame { frame }) = reader.next().await.unwrap() else {
 			panic!("expected frame")
 		};
 		assert_eq!(frame.payload, b"encoded");
 		assert_eq!(frame.timestamp, micros(10_000));
 		assert!(frame.keyframe);
-		let mut marker = track.create_group(2u64.into()).unwrap();
-		format()
-			.write(
-				&mut marker,
-				&[moq_mux::container::Frame {
-					timestamp: timestamp(20_000),
-					payload: bytes::Bytes::new(),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
-		marker.finish().unwrap();
+		legacy_group(&track, timestamp(20_000), b"").finish().unwrap();
 		assert!(
 			matches!(reader.next().await.unwrap(), Some(MoqMediaRead::Gap { timestamp, duration }) if timestamp == micros(10_000) && duration == Duration::from_millis(10))
 		);
@@ -1871,19 +1816,7 @@ mod read_tests {
 			reader.next().await.unwrap(),
 			Some(MoqMediaRead::End { end }) if end == micros(20_000)
 		));
-		let mut resumed = track.create_group(3u64.into()).unwrap();
-		format()
-			.write(
-				&mut resumed,
-				&[moq_mux::container::Frame {
-					timestamp: timestamp(20_001),
-					payload: bytes::Bytes::from_static(b"resumed"),
-					keyframe: true,
-					duration: None,
-				}],
-			)
-			.unwrap();
-		resumed.finish().unwrap();
+		legacy_group(&track, timestamp(20_001), b"resumed").finish().unwrap();
 		let Some(MoqMediaRead::Frame { frame }) = reader.next().await.unwrap() else {
 			panic!("end is not EOF")
 		};
@@ -1899,13 +1832,13 @@ mod read_tests {
 #[derive(uniffi::Object)]
 pub struct MoqMediaGroupConsumer {
 	start: u64,
-	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Wire>>,
 }
 
 impl MoqMediaGroupConsumer {
 	fn from_inner(
 		group: moq_net::group::Consumer,
-		container: moq_mux::catalog::hang::Container,
+		container: moq_mux::catalog::hang::Wire,
 		driver: crate::ffi::Background,
 	) -> Self {
 		let inner = moq_mux::container::GroupConsumer::new(group, container);
@@ -1995,6 +1928,9 @@ impl MoqMediaCatalogConsumer {
 	/// reader that holds each update until its media reaches the update's timestamp passes its
 	/// playout delay instead, and reads in order every update it may still need: one stays
 	/// deliverable until it falls `delay` behind the live edge.
+	///
+	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
+	/// fails here rather than on the first `next()`.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
@@ -2003,8 +1939,10 @@ impl MoqMediaCatalogConsumer {
 		broadcast
 			.driver
 			.watch(async {
-				let consumer =
-					hang::catalog::Consumer::new(broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?, delay);
+				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
+				// Resolve on the consumer's own subscription, so a refusal of it fails here.
+				let mut consumer = hang::catalog::Consumer::new(track, delay);
+				kio::wait(|waiter| consumer.poll_info(waiter)).await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 				}))
@@ -2118,6 +2056,7 @@ impl MoqMediaGroupConsumer {
 #[cfg(test)]
 mod catalog_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn catalog_handle_keeps_no_broadcast_open() {
@@ -2162,6 +2101,18 @@ mod catalog_tests {
 		consumer.cancel();
 	}
 
+	/// A broadcast without a catalog fails the subscribe itself, not its first read.
+	#[tokio::test]
+	async fn subscribe_fails_on_a_missing_catalog() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+		let subscribe = MoqMediaCatalogConsumer::subscribe(&consumer, std::time::Duration::ZERO);
+		let result = kio::clock::timeout(std::time::Duration::from_secs(5), subscribe)
+			.await
+			.expect("subscribe hung");
+		assert!(matches!(result, Err(MoqError::NotFound)), "{:?}", result.err());
+	}
+
 	/// Updates that arrive together reach a holding reader in order while it may still play them,
 	/// each with its timestamp; an arrival reader takes only the newest.
 	#[tokio::test]
@@ -2191,8 +2142,9 @@ mod catalog_tests {
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();
-				let mut group = track.append_group(at).unwrap();
-				group.write_frame(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+				let group = track
+					.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+					.unwrap();
 				group.finish().unwrap();
 			}
 			drop(track.finish().unwrap());
@@ -2225,6 +2177,7 @@ mod timebase_tests {
 				0,
 				&[moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_scale(seconds, 1).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![tag]),
 					keyframe: true,
 					duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
@@ -2285,17 +2238,18 @@ mod timebase_tests {
 			audio_chunks.write(fragment(&audio, 3602, 2).to_vec()).unwrap();
 			let mut readers = Vec::new();
 			let snapshot = catalog.snapshot();
-			let containers =
-				snapshot
-					.video
-					.renditions
-					.into_iter()
-					.map(|(name, config)| (name, moq_mux::catalog::hang::Container::try_from(&config).unwrap()))
-					.chain(
-						snapshot.audio.renditions.into_iter().map(|(name, config)| {
-							(name, moq_mux::catalog::hang::Container::try_from(&config).unwrap())
-						}),
-					);
+			let containers = snapshot
+				.video
+				.renditions
+				.into_iter()
+				.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap()))
+				.chain(
+					snapshot
+						.audio
+						.renditions
+						.into_iter()
+						.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap())),
+				);
 			for (name, container) in containers {
 				let track = consumer
 					.track(&name)

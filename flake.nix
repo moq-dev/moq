@@ -36,14 +36,15 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # rust2-bench, which counts each bench's instructions under the Valgrind rust2's own
-    # nixpkgs pins (`just rs instructions`). A bump that moves that Valgrind, or the library
-    # rust2-bench preloads into each counted process, starts new Kixel Quest series, since
-    # either can count differently.
-    rust2 = {
-      url = "github:kixel-ai/rust2";
+    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
+    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
+    # preloads into each counted process, starts new Kixel Quest series, since either can
+    # count differently.
+    swole = {
+      url = "github:kixel-ai/swole";
+      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
+      # would move Valgrind and restart every series.
       inputs.flake-utils.follows = "flake-utils";
-      inputs.quest.follows = "quest";
     };
   };
 
@@ -152,8 +153,6 @@
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             cargo-nextest
-            # Mutation testing of the route and resume code (`just rs mutants`).
-            cargo-mutants
             # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
             release-plz
             # Source-based test coverage (`just rs coverage`).
@@ -297,9 +296,12 @@
             ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
-          # too. nixpkgs marks the Swift compiler it builds with broken on
-          # aarch64-linux, where the check skips instead.
-          ++ lib.optionals (!(stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isAarch64)) [
+          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
+          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
+          # would compile the whole Swift toolchain for one formatter; macOS uses
+          # Xcode's instead (sh/swift/format.sh).
+          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
             swift-format
           ];
 
@@ -738,6 +740,12 @@
                 # What sh/dispatch.sh checks before a scoped `just check` or `just
                 # fix`. IN_NIX_SHELL would also pass inside another project's shell.
                 IN_MOQ_DEV_SHELL = "1";
+
+                # Without it, stdenv links every binary with an RPATH to
+                # `<checkout>/outputs/out/lib`, which never exists, so the same
+                # code built in two checkouts differs by its path and counts
+                # different instructions (quest/m3/repeatable-instruction-counts.md).
+                NIX_NO_SELF_RPATH = "1";
 
                 # Local launchers need the exact build without evaluating the flake again.
                 # QUEST_* belongs to quest itself.

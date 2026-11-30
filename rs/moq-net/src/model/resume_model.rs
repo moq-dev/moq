@@ -9,6 +9,7 @@
 //!
 //! `MOQ_RESUME_SEED` and `MOQ_RESUME_CASES` pick the cases; nightly sweeps a fresh seed.
 
+use crate::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ const IDENTITIES: usize = 2;
 const READERS: usize = 4;
 const PATH: &str = "room/alice";
 /// A budget spanning about three groups.
-const SHORT: Duration = Duration::from_millis(30);
+const SHORT: Duration = Duration::from_millis(3);
 
 fn frames(group: u64) -> usize {
 	1 + (group % 3) as usize
@@ -652,7 +653,7 @@ impl Model {
 		}
 		let parts = copy.groups.entry(group).or_default();
 		if !parts.iter().any(|part| part.from == 0)
-			&& let Ok(writer) = copy.track.create_group(group::Info { start: group })
+			&& let Ok(writer) = copy.track.create_empty(group::Info { start: group })
 		{
 			parts.push(Part {
 				from: 0,
@@ -677,8 +678,10 @@ impl Model {
 		for part in parts.iter_mut() {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
-				let at = Timestamp::from_millis(group * 10 + part.written as u64).unwrap();
-				writer.write_frame(at, payload(identity, group, part.written)).unwrap();
+				let at = Timestamp::from_millis(group).unwrap();
+				writer
+					.write_frame(Frame::new(at, payload(identity, group, part.written)))
+					.unwrap();
 				part.written += 1;
 			}
 			if part.written == frames(group) {

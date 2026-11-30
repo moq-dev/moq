@@ -5,6 +5,7 @@
 //! across the group.
 #![cfg(target_os = "linux")]
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
@@ -20,7 +21,7 @@ const WORKERS: u16 = 4;
 /// A self-signed certificate on disk. Workers refuse `listen.tls.generate`,
 /// since each would generate one of its own and serve a different identity.
 fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -33,7 +34,7 @@ fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -65,7 +66,7 @@ fn client() -> moq_tokio::Client {
 }
 
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")
@@ -80,14 +81,14 @@ async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connect
 /// it is what this asserts, whichever way the placement lands.
 #[tokio::test]
 async fn workers_serve_quic_and_share_one_origin() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let config = worker_config(&cert, &key, WORKERS);
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.addr().expect("workers bound an address").port();
+	let port = relay.quic_addr().expect("workers bound an address").port();
 
 	// The owner keeps the worker group; aborting this task is what joins them.
 	let running = tokio::spawn(relay.run());
@@ -103,12 +104,12 @@ async fn workers_serve_quic_and_share_one_origin() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;

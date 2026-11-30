@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -314,7 +315,7 @@ struct Refreshed<T> {
 }
 
 struct Container {
-	inner: import::Container<Extra>,
+	inner: import::Demuxer<Extra>,
 	driver: crate::ffi::Background,
 	children: Children,
 }
@@ -598,7 +599,7 @@ impl Publish {
 			Some(timebase) => init.with_timebase(timebases.get(&timebase).ok_or(Error::NotFound)?.clone()),
 			None => init,
 		};
-		let container = import::Container::new(broadcast.clone(), catalog.reserve(), &init)?;
+		let container = import::Demuxer::new(broadcast.clone(), catalog.reserve(), &init)?;
 		let children = children.clone();
 		let container = Container {
 			inner: container,
@@ -639,23 +640,11 @@ impl Publish {
 
 	/// Draw a group boundary on this media importer.
 	///
-	/// This ends the open group; the next frame starts a new one. Audio has no boundary of its own
-	/// (every frame is independently decodable), so this is the only thing that gives it groups:
-	/// call it after the frame that brings a group (one QUIC stream) to about 100 ms. Frames
-	/// forward as they are written either way.
+	/// This ends the open group; the next frame starts a new one. Audio closes a group on its own
+	/// once it holds about 100 ms, and video at its keyframes, so this only closes one early.
 	pub fn media_cut(&mut self, media: Id) -> Result<(), Error> {
 		let track = self.media.get_mut(media).ok_or(Error::MediaNotFound)?;
 		track.cut(None)?;
-		Ok(())
-	}
-
-	/// Draw a group boundary and start the next group at `start`, in the track's timescale.
-	///
-	/// [`media_cut`](Self::media_cut) keyed explicitly rather than at the next frame's time, which
-	/// has to come after every group the track holds.
-	pub fn media_seek(&mut self, media: Id, start: u64) -> Result<(), Error> {
-		let track = self.media.get_mut(media).ok_or(Error::MediaNotFound)?;
-		track.seek(start)?;
 		Ok(())
 	}
 
@@ -698,15 +687,6 @@ impl Publish {
 		let container = self.containers.get_mut(container).ok_or(Error::MediaNotFound)?;
 		container.driver.check()?;
 		let result = container.inner.cut();
-		container.driver.check()?;
-		Ok(result?)
-	}
-
-	/// Start a new segment whose first group starts at `start`, in its track's timescale.
-	pub fn container_seek(&mut self, container: Id, start: u64) -> Result<(), Error> {
-		let container = self.containers.get_mut(container).ok_or(Error::MediaNotFound)?;
-		container.driver.check()?;
-		let result = container.inner.seek(start);
 		container.driver.check()?;
 		Ok(result?)
 	}
@@ -1254,17 +1234,28 @@ impl Publish {
 		children.insert(&mut self.tracks, raw, Child::Track)
 	}
 
-	/// Append the next group to a raw track, starting at `start`, returning a group producer.
-	pub fn track_group(&mut self, track: Id, start: moq_net::Timestamp) -> Result<Id, Error> {
+	/// Append the next group to a raw track whose first frame is `payload` at `timestamp`, where
+	/// the group starts, returning a group producer.
+	pub fn track_group(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<Id, Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let group = raw.inner.append_group(start)?;
+		let group = raw
+			.inner
+			.append_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
-	/// Create a raw group starting at `start`, in the track's timescale, which names it.
-	pub fn track_group_at(&mut self, track: Id, start: u64) -> Result<Id, Error> {
+	/// Create a raw group whose first frame is `payload` at `timestamp`, where the group starts,
+	/// without declaring the starts below it skipped.
+	pub fn track_create_group(
+		&mut self,
+		track: Id,
+		timestamp: moq_net::Timestamp,
+		payload: &[u8],
+	) -> Result<Id, Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let group = raw.inner.create_group(moq_net::group::Info { start })?;
+		let group = raw
+			.inner
+			.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
@@ -1280,7 +1271,7 @@ impl Publish {
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		raw.inner
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1554,7 +1545,7 @@ impl Publish {
 		group
 			.as_mut()
 			.ok_or(Error::GroupNotFound)?
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1911,7 +1902,7 @@ fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind
 	if let hang::catalog::Container::Cmaf { .. } = container {
 		return Ok(());
 	}
-	let wire = moq_mux::catalog::hang::Container::new(container, kind)?;
+	let wire = moq_mux::catalog::hang::Wire::new(container, kind)?;
 	moq_mux::container::Container::writable(&wire)
 		.map_err(|err| Error::UnsupportedConfig(format!("{container:?} container: {err}")))
 }

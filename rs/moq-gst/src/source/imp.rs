@@ -122,7 +122,7 @@ struct SessionController {
 	shutdown: watch::Sender<bool>,
 	join: tokio::task::JoinHandle<()>,
 	/// The reconnecting connection, held so [`stop`](Self::stop) can end it and wait for it to close.
-	connection: moq_tokio::Connection,
+	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before `gst-launch` exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -143,7 +143,7 @@ impl SessionController {
 	/// Run `session` as this element's session task, reporting its error on the bus.
 	fn spawn<F, Fut>(
 		client: moq_tokio::Client,
-		connection: moq_tokio::Connection,
+		connection: moq_tokio::Connecting,
 		element: glib::WeakRef<super::MoqSrc>,
 		session: F,
 	) -> Self
@@ -214,8 +214,9 @@ impl SessionController {
 			if !own && let Err(err) = join.await {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
+			let monitor = connection.monitor();
 			connection.abort(moq_net::Error::Cancel);
-			let _ = connection.closed().await;
+			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
 	}
@@ -229,7 +230,7 @@ fn connect_config(settings: &ResolvedSettings) -> moq_tokio::connect::Config {
 /// Start the reconnecting dial and the origin its announcements land in.
 fn connect(
 	settings: &ResolvedSettings,
-) -> Result<(moq_tokio::Client, moq_tokio::Connection, moq_net::origin::Consumer)> {
+) -> Result<(moq_tokio::Client, moq_tokio::Connecting, moq_net::origin::Consumer)> {
 	let config = connect_config(settings);
 
 	// The origin and the connection loop are both spawned tasks.
@@ -840,16 +841,16 @@ impl Session {
 	/// fires.
 	async fn run(
 		&self,
-		connection: &moq_tokio::Connection,
+		connecting: &moq_tokio::Connecting,
 		origin: &moq_net::origin::Consumer,
 		path: &str,
 	) -> Result<()> {
 		// Stop closes the connection only after the session ends, so the dial races shutdown here.
 		let mut shutdown = self.shutdown.clone();
-		tokio::select! {
-			established = kio::wait(|waiter| connection.poll_established(waiter)) => established?,
+		let connection = tokio::select! {
+			established = kio::wait(|waiter| connecting.poll_established(waiter)) => established?,
 			_ = shutdown.changed() => return Ok(()),
-		}
+		};
 
 		// A temporary disconnect keeps the origin alive; only a terminal failure closes the loop.
 		let lost = async {
@@ -1704,7 +1705,7 @@ impl Reader {
 				}
 			}
 		};
-		let container = match moq_mux::catalog::hang::Container::new(
+		let container = match moq_mux::catalog::hang::Wire::new(
 			&shape.container,
 			match kind {
 				TrackKind::Video => moq_mux::container::Kind::Video,
@@ -1740,7 +1741,7 @@ impl Reader {
 struct Play {
 	element: glib::WeakRef<super::MoqSrc>,
 	shape: Shape,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	identity: moq_net::broadcast::Consumer,
 	attached: Attached,
 	timeline: Arc<Timeline>,
@@ -1894,7 +1895,7 @@ impl Play {
 /// Whether `track` holds nothing but its end, polled until one parks without waking itself. Past
 /// one stop marker, any item still unread, or a failure, is not the end, so a publisher's input
 /// never keeps this going.
-fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>) -> bool {
+fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>) -> bool {
 	/// Records a wake of the poll that called it.
 	struct Woken(AtomicBool);
 
@@ -2522,6 +2523,7 @@ mod tests {
 		gst::init().unwrap();
 		let frame = moq_mux::container::Frame {
 			timestamp: Timestamp::from_scale(1 << 60, 1).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::new(),
 			keyframe: true,
 			duration: None,
@@ -2768,7 +2770,7 @@ mod session_tests {
 									.unwrap();
 								moq_mux::container::Producer::new(
 									track,
-									moq_mux::catalog::hang::Container::new(container, kind).unwrap(),
+									moq_mux::catalog::hang::Wire::new(container, kind).unwrap(),
 								)
 							})
 							.collect();
@@ -2795,6 +2797,7 @@ mod session_tests {
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
 								.write(moq_mux::container::Frame {
+									decode: None,
 									timestamp: moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
 										.unwrap(),
 									payload: bytes::Bytes::from_static(&[0xf8]),
@@ -3339,12 +3342,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3484,12 +3488,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0 || i == HEAD,
 					duration: None,
@@ -3627,12 +3632,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		for i in 0..FRAMES {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3685,9 +3691,10 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-		let container = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let keyframe = moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from(vec![0; 64]),
 			keyframe: true,
 			duration: None,
@@ -3851,35 +3858,31 @@ mod session_tests {
 		assert!(super::connect(&unreachable()).is_ok());
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&kio::Waiter::noop()).is_ready()
+	fn is_closed(monitor: &moq_tokio::connection::Monitor) -> bool {
+		matches!(monitor.state().phase, moq_tokio::connection::Phase::Closed { .. })
 	}
 
-	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::Connection) {
+	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::connection::Monitor) {
 		let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
-		let connection = session.connection.clone();
-		(session, connection)
+		let monitor = session.connection.monitor();
+		(session, monitor)
 	}
 
 	/// A session following `room` on `origin` in place of a relay's, beside a dial for stop to end.
 	fn serve(
 		element: &super::super::MoqSrc,
 		origin: &moq_net::origin::Producer,
-	) -> (SessionController, moq_tokio::Connection) {
+	) -> (SessionController, moq_tokio::connection::Monitor) {
 		let (client, connection, _) = super::connect(&unreachable()).unwrap();
+		let monitor = connection.monitor();
 		let weak = element.downgrade();
 		let origin = origin.consume();
-		let session = SessionController::spawn(
-			client,
-			connection.clone(),
-			element.downgrade(),
-			move |shutdown| async move {
-				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_path(&origin, "room", std::future::pending())
-					.await
-			},
-		);
-		(session, connection)
+		let session = SessionController::spawn(client, connection, element.downgrade(), move |shutdown| async move {
+			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
+				.follow_path(&origin, "room", std::future::pending())
+				.await
+		});
+		(session, monitor)
 	}
 
 	/// An origin on the element's runtime, standing in for a relay's.
@@ -3894,9 +3897,9 @@ mod session_tests {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		/// Taken by [`Self::finish_video`] or an abort.
-		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Container>>,
+		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire>>,
 		/// The video track once [`Self::finish_video`] finished it.
-		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container>>,
+		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 		/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
 		clock: gst::Clock,
 		/// The `clock` time of timestamp zero.
@@ -3947,7 +3950,7 @@ mod session_tests {
 			}
 			let video = moq_mux::container::Producer::new(
 				video,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			);
 			Self {
 				route: None,
@@ -3987,6 +3990,7 @@ mod session_tests {
 			let elapsed = (self.clock.time() - self.start).useconds();
 			moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(elapsed).unwrap(),
+				decode: None,
 				payload: bytes::Bytes::from(vec![tag; 64]),
 				keyframe: true,
 				duration: None,
@@ -4024,7 +4028,7 @@ mod session_tests {
 			.as_ref()
 			.unwrap()
 			.connection
-			.clone();
+			.monitor();
 		element.set_state(gst::State::Ready).expect("stop the source");
 		assert!(is_closed(&connection));
 	}
@@ -4395,8 +4399,8 @@ mod session_tests {
 
 	/// The announcements of the routes covering `path` on `origin`.
 	fn watch(origin: &moq_net::origin::Producer, path: &str) -> moq_net::origin::Routes {
-		let path = moq_net::Pattern::literal(path).unwrap();
-		origin.consume().filter(&path).unwrap().routes()
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		origin.consume().scope("", &prefix).unwrap().routes()
 	}
 
 	/// Follow `room` on `origin` past its start.
@@ -4697,7 +4701,7 @@ mod session_tests {
 		let element = element();
 		for cancelled in [false, true] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
-			let legacy = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+			let legacy = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 			let producer = moq_mux::container::Producer::new(
 				broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
 				legacy(),
@@ -4800,7 +4804,7 @@ mod session_tests {
 				.broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		));
 		first.route.as_ref().unwrap().announce().unwrap();
 		assert_eq!(
@@ -4953,7 +4957,7 @@ mod session_tests {
 					.unwrap();
 				let mut track = moq_mux::container::Consumer::new(
 					subscriber,
-					moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 				);
 				while track.read().await.unwrap().is_some() {}
 			};
@@ -5250,7 +5254,7 @@ mod session_tests {
 			.unwrap();
 		let moved = moq_mux::container::Producer::new(
 			moved,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog
@@ -5751,7 +5755,7 @@ mod session_tests {
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 									Admit::Refuse => {
-										request.reject(moq_net::SessionError::Unauthorized).await.unwrap();
+										request.reject(moq_net::SessionError::Unauthorized);
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 								}
@@ -6168,6 +6172,7 @@ mod session_tests {
 				.with_reconnect(false)
 				.connect(relay.url.clone())
 		};
+		let session = super::RUNTIME.block_on(session.into_future()).unwrap();
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut old, 1);
 

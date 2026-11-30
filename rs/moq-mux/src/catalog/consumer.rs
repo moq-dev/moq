@@ -1,8 +1,8 @@
 //! Unified catalog consumer.
 //!
 //! Subscribes to whichever catalog track ([`hang`] or [`msf`]) the broadcast
-//! advertises and yields [`Catalog<E>`](super::hang::Catalog) snapshots so callers
-//! and exporters only deal with one shape.
+//! advertises and yields [`Catalog<E>`](super::hang::Catalog) snapshots, each with the timestamp
+//! it takes effect at, so callers and exporters only deal with one shape.
 
 use std::task::{Poll, ready};
 
@@ -61,12 +61,9 @@ pub(crate) struct Subscribing<E: CatalogExt> {
 }
 
 enum Pending<E: CatalogExt> {
-	/// The hang consumer subscribes itself; its track's info resolving rides on that
-	/// subscription, so a refused catalog fails here as it does for MSF.
-	Hang {
-		consumer: Option<Box<super::hang::Consumer<E>>>,
-		info: moq_net::track::Resolving,
-	},
+	/// The hang consumer subscribes itself and resolves on that subscription, so a refused
+	/// catalog fails here as it does for MSF.
+	Hang(Option<Box<super::hang::Consumer<E>>>),
 	Msf(moq_net::track::Subscribing),
 	Failed(crate::Error),
 }
@@ -76,10 +73,7 @@ impl<E: CatalogExt> Subscribing<E> {
 	pub(crate) fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
 		let pending = match format {
 			CatalogFormat::Hang => match broadcast.track(hang::Catalog::DEFAULT_NAME) {
-				Ok(track) => Pending::Hang {
-					consumer: Some(Box::new(super::hang::Consumer::new(track.clone()))),
-					info: track.info().into_inner(),
-				},
+				Ok(track) => Pending::Hang(Some(Box::new(super::hang::Consumer::new(track)))),
 				Err(err) => Pending::Failed(err.into()),
 			},
 			CatalogFormat::Msf => match broadcast.track(moq_msf::DEFAULT_NAME) {
@@ -93,8 +87,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// The catalog consumer, once the track subscription is confirmed.
 	pub(crate) fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
 		let inner = match &mut self.pending {
-			Pending::Hang { consumer, info } => {
-				ready!(info.poll_ok(waiter))?;
+			Pending::Hang(consumer) => {
+				ready!(consumer.as_mut().expect("resolves once").poll_info(waiter))?;
 				State::Hang(*consumer.take().expect("resolves once"))
 			}
 			Pending::Msf(subscribing) => State::Msf(super::msf::Consumer::new(ready!(subscribing.poll_ok(waiter))?)),
@@ -115,9 +109,9 @@ impl<E: CatalogExt> From<super::hang::Consumer<E>> for Consumer<E> {
 impl<E: CatalogExt> Stream for Consumer<E> {
 	type Ext = E;
 
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Catalog<E>>>> {
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		let next = match &mut self.inner {
-			State::Hang(consumer) => consumer.poll_next(waiter).map_ok(|next| next.map(|timed| timed.value)),
+			State::Hang(consumer) => consumer.poll_next(waiter),
 			State::Msf(consumer) => consumer.poll_next(waiter),
 			State::Closed(_) => return Poll::Ready(Ok(None)),
 		};
@@ -154,6 +148,30 @@ mod tests {
 			);
 			assert_eq!(consumer.format(), format);
 			assert!(consumer.next().await.unwrap().is_none());
+		}
+	}
+	/// Either encoding yields a snapshot at the timestamp the producer stamped it with.
+	#[tokio::test(start_paused = true)]
+	async fn each_format_yields_the_publish_timestamp() {
+		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut producer = super::super::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+			let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
+
+			let at = moq_net::Timestamp::from_millis(60_000).unwrap();
+			producer
+				.mutate(
+					|catalog| {
+						let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+						catalog.audio.renditions.insert("a".to_string(), config);
+					},
+					at,
+				)
+				.unwrap();
+
+			let next = consumer.next().await.unwrap().expect("a snapshot");
+			assert_eq!(next.at, at, "{format:?}");
+			assert!(next.value.audio.renditions.contains_key("a"), "{format:?}");
 		}
 	}
 }

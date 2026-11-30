@@ -20,6 +20,7 @@
 //! send" step is an idle-advance rather than a race.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -67,7 +68,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 	broadcast.announce().unwrap();
 
 	let subscriber = produce_origin(2);
-	let mut options = MockConnectOptions::new("moq-lite-05".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(subscriber.clone());
 	let MockPair { client, server, .. } = connect_mock(options).await;
@@ -121,9 +122,9 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 		.expect("no subscriber appeared")
 		.unwrap();
 
-	let mut head = track.append_next().unwrap();
-	for payload in HEAD {
-		head.write_frame(head.at_start(), payload).unwrap();
+	let mut head = track.append_next(HEAD[0]).unwrap();
+	for payload in &HEAD[1..] {
+		head.write_frame(Frame::new(head.at_start(), *payload)).unwrap();
 	}
 	head.finish().unwrap();
 	kio::clock::timeout(TIMEOUT, drained_rx)
@@ -134,14 +135,13 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 	// The final group opens and its first frame is sent, then the track's end is
 	// declared: SUBSCRIBE_END reaches the subscriber with the group still open, as it
 	// does whenever a finish races a group still in flight.
-	let mut tail = track.append_next().unwrap();
-	tail.write_frame(tail.at_start(), TAIL[0]).unwrap();
+	let mut tail = track.append_next(TAIL[0]).unwrap();
 	let track = track.finish().unwrap();
 	settle().await;
 
 	// The rest of the group, its clean end, and the disconnect happen with no await in
 	// between, so the session has sent none of it when it closes.
-	tail.write_frame(tail.at_start(), TAIL[1]).unwrap();
+	tail.write_frame(Frame::new(tail.at_start(), TAIL[1])).unwrap();
 	tail.finish().unwrap();
 	drop(track);
 	let server = if drop_session {
@@ -193,13 +193,7 @@ async fn a_finished_track_ends_clean_while_its_session_lives() {
 
 /// Every wire the session-death rule covers: lite before and after the track and
 /// subscribe-response streams, and IETF on its shared and per-request control streams.
-const DEATH_VERSIONS: &[&str] = &[
-	"moq-lite-03",
-	"moq-lite-05",
-	"moq-lite-07-wip",
-	"moq-transport-18",
-	"moq-transport-22",
-];
+const DEATH_VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07-wip", "moq-transport-18", "moq-transport-22"];
 
 /// The error the publisher's session is aborted with, carried in the close code.
 const DEATH: moq_net::SessionError = moq_net::SessionError::App(7);
@@ -273,8 +267,7 @@ async fn killed(version: &str, kill: Kill) -> (Option<moq_net::Error>, Option<mo
 	crate::support::wanted(track.demand())
 		.await
 		.expect("no subscriber appeared");
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), HEAD[0]).unwrap();
+	let group = track.append_next(HEAD[0]).unwrap();
 	settle().await;
 
 	match kill {
@@ -372,7 +365,7 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 /// A FETCH cut off by a clean close ends as a cancelled session, whichever side closed.
 #[kio::test]
 async fn a_session_close_cancels_a_pending_fetch_from_either_side() {
-	for version in ["moq-lite-05", "moq-lite-07-wip"] {
+	for version in ["moq-lite-07-wip"] {
 		for kill in [Kill::RemoteClose, Kill::LocalClose] {
 			let err = kio::clock::timeout(TIMEOUT, fetch_killed(version, kill))
 				.await

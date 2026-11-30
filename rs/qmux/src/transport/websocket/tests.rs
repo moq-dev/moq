@@ -62,7 +62,7 @@ impl Sink<Message> for Mock {
 }
 
 fn transport(
-	keep_alive: Option<KeepAlive>,
+	ping: Option<Ping>,
 	max_record_size: u64,
 ) -> (futures::channel::mpsc::UnboundedSender<WsResult>, WsTransport<Mock>) {
 	let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -75,8 +75,8 @@ fn transport(
 		},
 		moq_net::transport::Address::Uri,
 	);
-	if let Some(keep_alive) = keep_alive {
-		transport = transport.with_keep_alive(keep_alive).unwrap();
+	if let Some(ping) = ping {
+		transport = transport.with_ping(ping).unwrap();
 	}
 	transport.bind(&Config {
 		max_record_size,
@@ -93,25 +93,25 @@ fn try_recv(transport: &mut WsTransport<Mock>) -> Poll<Result<Bytes, Error>> {
 	transport.poll_recv(&kio::Waiter::noop())
 }
 
-const KEEP_ALIVE: KeepAlive = KeepAlive {
+const PING: Ping = Ping {
 	interval: Duration::from_millis(10),
 	timeout: Duration::from_millis(50),
 };
 
-/// A silent peer is gone once the keep-alive timeout passes.
+/// A silent peer is gone once the ping timeout passes.
 #[tokio::test(start_paused = true)]
 async fn times_out_a_silent_peer() {
-	let (_peer, mut transport) = transport(Some(KEEP_ALIVE), 16382);
+	let (_peer, mut transport) = transport(Some(PING), 16382);
 	let result = kio::clock::timeout(Duration::from_secs(1), recv(&mut transport))
 		.await
-		.expect("the keep-alive deadline should fire on a silent peer");
+		.expect("the ping deadline should fire on a silent peer");
 	assert!(matches!(result, Err(Error::Closed)), "got {result:?}");
 }
 
 /// Every message the peer sends, control included, restarts its deadline.
 #[tokio::test(start_paused = true)]
 async fn any_message_keeps_the_peer_alive() {
-	let (peer, mut transport) = transport(Some(KEEP_ALIVE), 16382);
+	let (peer, mut transport) = transport(Some(PING), 16382);
 	for _ in 0..4 {
 		kio::clock::sleep(Duration::from_millis(40)).await;
 		peer.unbounded_send(Ok(Message::Pong(Bytes::new()))).unwrap();
@@ -135,10 +135,10 @@ fn step(transport: &mut WsTransport<Mock>) -> Poll<Result<(), Error>> {
 	transport.poll_flush(&kio::Waiter::noop())
 }
 
-/// The keep-alive pings once per interval, the first one interval after start.
+/// It pings once per interval, the first one interval after start.
 #[tokio::test(start_paused = true)]
 async fn pings_each_interval() {
-	let (_peer, mut transport) = transport(Some(KEEP_ALIVE), 16382);
+	let (_peer, mut transport) = transport(Some(PING), 16382);
 	assert!(step(&mut transport).is_ready());
 	assert_eq!(pings(&transport), 0, "pinged on connect");
 	kio::clock::sleep(Duration::from_millis(25)).await;
@@ -154,7 +154,7 @@ async fn pings_each_interval() {
 /// than the receive side's, which nothing wakes until the next tick.
 #[tokio::test(start_paused = true)]
 async fn a_ping_due_on_a_full_socket_goes_out_once_it_drains() {
-	let (_peer, mut transport) = transport(Some(KEEP_ALIVE), 16382);
+	let (_peer, mut transport) = transport(Some(PING), 16382);
 	transport.ws.full = true;
 	kio::clock::sleep(Duration::from_millis(15)).await;
 	assert!(step(&mut transport).is_pending(), "the flush waits for room");
@@ -170,7 +170,7 @@ async fn a_ping_due_on_a_full_socket_goes_out_once_it_drains() {
 /// reply tungstenite queued rather than failing on a Ping it refuses.
 #[tokio::test(start_paused = true)]
 async fn a_close_drops_a_due_ping() {
-	let (peer, mut transport) = transport(Some(KEEP_ALIVE), 16382);
+	let (peer, mut transport) = transport(Some(PING), 16382);
 	kio::clock::sleep(Duration::from_millis(15)).await;
 	peer.unbounded_send(Ok(Message::Close(None))).unwrap();
 	assert!(matches!(try_recv(&mut transport), Poll::Ready(Err(Error::Closed))));
@@ -181,9 +181,9 @@ async fn a_close_drops_a_due_ping() {
 	assert_eq!(pings(&transport), 0);
 }
 
-/// Without a keep-alive, a silent but open peer just leaves `recv` pending.
+/// Without a ping, a silent but open peer just leaves `recv` pending.
 #[tokio::test(start_paused = true)]
-async fn no_keep_alive_never_times_out() {
+async fn no_ping_never_times_out() {
 	let (_peer, mut transport) = transport(None, 16382);
 	let pending = kio::clock::timeout(Duration::from_secs(60), recv(&mut transport)).await;
 	assert!(pending.is_err(), "recv must not resolve without activity");

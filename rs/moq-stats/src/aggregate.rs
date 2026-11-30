@@ -125,8 +125,14 @@ pub struct Consumer {
 impl Consumer {
 	/// Wrap an origin consumer. `config`'s `prefix` must match the producing
 	/// side.
-	pub fn new(origin: origin::Consumer, config: Config) -> Self {
-		Self { origin, config }
+	///
+	/// Returns [`Error::ZeroGrace`](crate::Error::ZeroGrace) if `config.grace` is zero: a
+	/// returning node's counters would be folded into the total and then added again.
+	pub fn new(origin: origin::Consumer, config: Config) -> crate::Result<Self> {
+		if config.grace.is_zero() {
+			return Err(crate::Error::ZeroGrace);
+		}
+		Ok(Self { origin, config })
 	}
 
 	/// A merged reader over the node-wide totals track, folding every node
@@ -134,7 +140,7 @@ impl Consumer {
 	/// without a handshake.
 	pub fn totals(&self) -> TotalsConsumer {
 		TotalsConsumer {
-			inner: self.merged(totals_track()),
+			inner: self.merged(totals_track().to_string()),
 		}
 	}
 
@@ -1226,6 +1232,7 @@ fn subscribing<F: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -1394,8 +1401,9 @@ mod tests {
 		let consumer = egress.request(path, None).await.expect("resolve");
 		let mut sub = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 
-		let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-		group.write_frame(Timestamp::ZERO, vec![0u8; bytes]).unwrap();
+		let group = track
+			.append_group(Frame::new(Timestamp::ZERO, vec![0u8; bytes]))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = sub.recv_group().await.unwrap().unwrap();
 		while group.read_frame().await.unwrap().is_some() {}
@@ -1520,11 +1528,10 @@ mod tests {
 		/// parse, so the subscription errors while the broadcast stays announced.
 		fn fail_traffic(&mut self) {
 			let at = next_stamp(&self.track);
-			let mut group = self
+			let group = self
 				.track
-				.append_group(Timestamp::from_millis(at.value()).unwrap())
+				.append_group(Frame::new(at, b"not json".to_vec()))
 				.expect("append group");
-			group.write_frame(at, b"not json".to_vec()).expect("write frame");
 			group.finish().expect("close group");
 		}
 	}
@@ -1541,7 +1548,7 @@ mod tests {
 		let _fb = feed(&node_b, Tier::default(), "acme", "acme/room", 40).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut traffic = traffic(&agg);
 
 		let frame = read_until_bytes(&mut traffic, "acme/room", 140).await;
@@ -1564,7 +1571,7 @@ mod tests {
 		let fb = feed(&node_b, Tier::default(), "acme", "acme/room", 40).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut traffic = traffic(&agg);
 		read_until_bytes(&mut traffic, "acme/room", 140).await;
 
@@ -1600,7 +1607,7 @@ mod tests {
 		let _fb = feed(&node_b, Tier::default(), "acme", "acme/room", 40).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		read_until_bytes(&mut traffic, "acme/room", 140).await;
 
@@ -1636,7 +1643,7 @@ mod tests {
 		let _fb = feed(&node_b, Tier::default(), "acme", "acme/room", 40).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		read_until_bytes(&mut traffic, "acme/room", 140).await;
 
@@ -1689,7 +1696,7 @@ mod tests {
 		node_a.publish("acme/room", 100);
 		node_b.publish("acme/room", 40);
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut traffic = traffic(&agg);
 		read_until_bytes(&mut traffic, "acme/room", 140).await;
 
@@ -1745,7 +1752,7 @@ mod tests {
 		// A node returning within the grace with its counters intact replaces
 		// its own kept contribution: no traffic counts twice.
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		let (frame, _node_b) = depart_node_a(&origin, &mut traffic).await;
 
@@ -1766,7 +1773,7 @@ mod tests {
 		// intact, its pre-departure traffic counts twice: the accepted, bounded
 		// cost of forgetting it. The total still never regresses.
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		let (frame, _node_b) = depart_node_a(&origin, &mut traffic).await;
 
@@ -1797,7 +1804,7 @@ mod tests {
 		// between the grace elapsing and the return, so the return itself must
 		// fold the expired entry.
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		let (_frame, _node_b) = depart_node_a(&origin, &mut traffic).await;
 
@@ -1815,7 +1822,7 @@ mod tests {
 	/// identity, with its counters intact plus 20.
 	async fn reconnect_minted(after: Duration) -> (TrafficConsumer, NodeBroadcast) {
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		let mut node_a = NodeBroadcast::with_identity(&origin, "acme", "a", moq_net::fuzz::minted_identity());
 		let mut node_b = NodeBroadcast::new(&origin, "acme", "b");
@@ -1879,7 +1886,7 @@ mod tests {
 		// fresh counters: its earlier per-path traffic stays counted, as for a
 		// restart under a named identity, instead of resetting under the new run.
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		let mut node_a = NodeBroadcast::with_identity(&origin, "acme", "a", moq_net::fuzz::minted_identity());
 		let mut node_b = NodeBroadcast::new(&origin, "acme", "b");
@@ -1910,7 +1917,7 @@ mod tests {
 		let mut node_a = NodeBroadcast::new(&origin, "acme", "a");
 		node_a.publish("acme/room", 100);
 
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 		read_until_bytes(&mut traffic, "acme/room", 100).await;
 
@@ -1922,6 +1929,22 @@ mod tests {
 		assert!(traffic.inner.retired.is_empty());
 	}
 
+	#[tokio::test]
+	async fn a_zero_grace_is_refused() {
+		let built = Consumer::new(produce_origin().consume(), Config::new().with_grace(Duration::ZERO));
+		assert!(matches!(built, Err(crate::Error::ZeroGrace)));
+	}
+
+	#[test]
+	fn peer_counters_saturate() {
+		let mut total = Traffic::default();
+		total.bytes = u64::MAX - 1;
+		let mut other = Traffic::default();
+		other.bytes = 5;
+		total.add(other);
+		assert_eq!(total.bytes, u64::MAX);
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn churn_keeps_nodes_bounded() {
 		// Distinct nodes come and go, as identities make every restart do. The
@@ -1931,7 +1954,7 @@ mod tests {
 		const STEP: Duration = Duration::from_secs(15);
 
 		let origin = produce_origin();
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut traffic = traffic(&agg);
 
 		for i in 0..CHURN {
@@ -1981,7 +2004,7 @@ mod tests {
 		node_a.frame.insert("acme/room".to_string(), published);
 		node_a.publish("acme/room", 0);
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut traffic = traffic(&agg);
 		let frame = read_until_bytes(&mut traffic, "acme/room", 100).await;
 		let snap = frame.get("acme/room").expect("entry");
@@ -2022,7 +2045,7 @@ mod tests {
 			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut sessions = sessions(&agg);
 
 		loop {
@@ -2055,7 +2078,7 @@ mod tests {
 			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("acme")));
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut sessions = sessions(&agg);
 
 		loop {
@@ -2113,7 +2136,7 @@ mod tests {
 		let fb = feed(&node_b, Tier::default(), "acme", "acme/room", 40).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut totals = agg.totals();
 		let grew = |before: &Totals, after: &Totals| !after.regressed(before);
 		let frame = read_until(&mut totals.inner, grew, |frame| {
@@ -2146,7 +2169,7 @@ mod tests {
 				.with_depth(1)
 				.with_linger(Duration::ZERO),
 		));
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut bucket = agg.bucket(moq_net::Path::from_static("acme"));
 
 		let session = node
@@ -2241,7 +2264,7 @@ mod tests {
 		node_a.publish(100);
 		node_b.publish(40);
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut totals = agg.totals();
 		let grew = |before: &Totals, after: &Totals| after.publisher.bytes >= before.publisher.bytes;
 		read_until(&mut totals.inner, grew, |frame| frame[""].publisher.bytes == 140).await;
@@ -2266,7 +2289,7 @@ mod tests {
 		let mut node_a = TotalsNode::with_identity(&origin, "a", moq_net::fuzz::minted_identity());
 		node_a.publish(100);
 
-		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE));
+		let agg = Consumer::new(origin.consume(), Config::new().with_grace(GRACE)).unwrap();
 		let mut totals = agg.totals();
 		let grew = |before: &Totals, after: &Totals| after.publisher.bytes >= before.publisher.bytes;
 		read_until(&mut totals.inner, grew, |frame| frame[""].publisher.bytes == 100).await;
@@ -2474,7 +2497,7 @@ mod tests {
 		node.frame.insert("acme/room".into(), raw);
 		node.publish("acme/room", 0);
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut traffic = traffic(&agg);
 		let grew = |before: &Traffic, after: &Traffic| !after.regressed(before);
 		read_until(&mut traffic, grew, |frame| frame.get("acme/room") == Some(&raw)).await;
@@ -2618,7 +2641,7 @@ mod tests {
 		let _fa = feed(&node_a, Tier::default(), "acme", "acme/room", 8).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut presence = agg.presence(moq_net::Path::from_static("acme"));
 		let grew = |before: &Presence, after: &Presence| !after.regressed(before);
 		read_until(&mut presence.inner, grew, |frame| {
@@ -2655,7 +2678,7 @@ mod tests {
 		let _fa = feed(&node_a, Tier::default(), "acme", "acme/room", 8).await;
 		drive_tick().await;
 
-		let agg = Consumer::new(origin.consume(), Config::new());
+		let agg = Consumer::new(origin.consume(), Config::new()).unwrap();
 		let mut prefix = agg.prefix(moq_net::Path::from_static("acme"));
 		let grew = |before: &Prefix, after: &Prefix| !after.regressed(before);
 		let live = |count| {

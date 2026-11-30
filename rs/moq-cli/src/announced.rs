@@ -75,7 +75,7 @@ async fn follow(
 		.client(moq.client.clone())?
 		.with_subscriber(origin.clone())
 		.with_reconnect(false);
-	let connection = client.connect(url).established().await.context("failed to connect")?;
+	let connection = client.connect(url).await.context("failed to connect")?;
 
 	let mut announced = origin.consume().announced();
 
@@ -188,7 +188,7 @@ mod tests {
 
 	impl Fixture {
 		async fn new() -> Self {
-			moq_tokio::crypto::install_default().unwrap();
+			moq_tokio::crypto::install_default();
 			let fixture = moq_relay::test_relay().await.expect("test relay");
 			let ready = fixture.relay.ready();
 			let shutdown = fixture.relay.shutdown_trigger().clone();
@@ -221,7 +221,6 @@ mod tests {
 				.with_publisher(origin.consume())
 				.with_reconnect(false)
 				.connect(fixture.url.clone())
-				.established()
 				.await
 				.expect("publisher connects");
 

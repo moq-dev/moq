@@ -7,6 +7,8 @@
 //! group first: no group below it ever existed, so no relay may start the reader below it, nor
 //! report the keys under it as lost.
 
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::track::{Item, Order, Range, Start, Subscription};
@@ -31,7 +33,7 @@ fn origin(hop: u64) -> origin::Producer {
 /// Write the track's first item as a live publisher does: appended at its wall-clock time.
 fn write(track: &mut track::Producer, key: u64) {
 	track
-		.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 }
 
@@ -66,8 +68,9 @@ async fn first_item(links: u64, early: bool) -> String {
 			.with_ranges([Range {
 				start: Start::Oldest,
 				end: None,
+				..Default::default()
 			}])
-			.with_order(Order::Ascending);
+			.ordered(Order::Ascending);
 		let mut ordered = remote
 			.track("text")
 			.unwrap()

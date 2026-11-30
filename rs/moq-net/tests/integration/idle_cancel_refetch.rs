@@ -4,6 +4,7 @@
 //! fetch of that group still gets every frame (#5348, a release-line regression).
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -35,16 +36,16 @@ async fn a_group_cut_by_an_idle_cancel_is_refetched_whole() {
 		.unwrap();
 	broadcast.announce().unwrap();
 
-	let mut g0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-	g0.write_frame(moq_net::Timestamp::unscaled(g0.start), &b"0a"[..])
+	let g0 = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
 		.unwrap();
 	g0.finish().unwrap();
-	let mut g1 = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
-	g1.write_frame(moq_net::Timestamp::unscaled(g1.start), &b"1a"[..])
+	let mut g1 = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
 		.unwrap();
 
 	let client = produce_origin(2);
-	let mut options = MockConnectOptions::new("moq-lite-06".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(client.clone());
 	let _pair = connect_mock(options).await;
@@ -81,11 +82,11 @@ async fn a_group_cut_by_an_idle_cancel_is_refetched_whole() {
 		.unwrap()
 		.unwrap();
 
-	g1.write_frame(moq_net::Timestamp::unscaled(g1.start), &b"1b"[..])
+	g1.write_frame(Frame::new(moq_net::Timestamp::unscaled(g1.start), &b"1b"[..]))
 		.unwrap();
 	g1.finish().unwrap();
-	let mut g2 = track.create_group(moq_net::group::Info { start: 2 }).unwrap();
-	g2.write_frame(moq_net::Timestamp::unscaled(g2.start), &b"2a"[..])
+	let _g2 = track
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
 		.unwrap();
 
 	let track = remote.track("audio").unwrap();

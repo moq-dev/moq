@@ -1177,6 +1177,10 @@ pub(super) struct Track {
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
 	readers: Readers,
+
+	// What the track's cursors admit, which a group's paced writer asks without the track
+	// lock.
+	admits: track::Admits,
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1326,11 +1330,17 @@ impl Track {
 			declared: AtomicBool::new(false),
 			encoder: Mutex::default(),
 			readers: Readers::default(),
+			admits: track::Admits::default(),
 		});
 		if let Some(key) = track.pool.register(&track) {
 			let _ = track.sweep.set(key);
 		}
 		track
+	}
+
+	/// What the track's cursors admit.
+	pub(super) fn admits(&self) -> &track::Admits {
+		&self.admits
 	}
 
 	/// The pool this track caches into.

@@ -6,7 +6,7 @@ use std::{
 
 use url::Url;
 
-use crate::{Error, Id, moq_protocol_error};
+use crate::{Error, Id, moq_protocol_error, moq_retry};
 
 /// A callback receiving a positive handle/value, zero on clean completion, or a negative error.
 ///
@@ -30,16 +30,16 @@ pub type moq_state_callback = Option<extern "C" fn(user_data: *mut c_void, state
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 pub type moq_follow_callback = Option<extern "C" fn(user_data: *mut c_void, event: crate::moq_follow_event, code: i32)>;
 
-/// Callback for [crate::moq_consume_meta]: each frame's header, then the terminal status.
+/// Callback for [crate::moq_consume_meta]: each frame's header or gap, then the terminal status.
 ///
-/// Each frame arrives with `header` pointing at its [crate::moq_header], valid only during the
-/// call, and `code` `0`. The terminal call passes a NULL `header` and `0` (closed cleanly) or a
-/// negative error whose reason [crate::moq_error] reports inside the callback.
+/// Each arrives with `read` pointing at its [crate::moq_meta_read], valid only during the call,
+/// and `code` `0`. The terminal call passes a NULL `read` and `0` (closed cleanly) or a negative
+/// error whose reason [crate::moq_error] reports inside the callback.
 ///
 /// Runs on libmoq's runtime thread. The callback and `user_data` must be safe to use on that thread.
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
-pub type moq_header_callback =
-	Option<extern "C" fn(user_data: *mut c_void, header: *const crate::moq_header, code: i32)>;
+pub type moq_meta_callback =
+	Option<extern "C" fn(user_data: *mut c_void, read: *const crate::moq_meta_read, code: i32)>;
 
 pub static RUNTIME: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -353,44 +353,44 @@ impl OnFollow {
 	}
 }
 
-/// A [moq_header_callback] and its user data.
+/// A [moq_meta_callback] and its user data.
 #[derive(Clone, Copy)]
-pub struct OnHeader {
+pub struct OnMeta {
 	user_data: *mut c_void,
-	on_header: extern "C" fn(user_data: *mut c_void, header: *const crate::moq_header, code: i32),
+	on_read: extern "C" fn(user_data: *mut c_void, read: *const crate::moq_meta_read, code: i32),
 }
 
-impl OnHeader {
-	/// Wrap a C header callback.
+impl OnMeta {
+	/// Wrap a C metadata callback.
 	///
 	/// # Safety
 	/// - The caller must keep `user_data` valid until the terminal callback.
 	/// - The callback and `user_data` must be safe to use on libmoq's runtime thread.
-	pub unsafe fn new(user_data: *mut c_void, on_header: moq_header_callback) -> Result<Self, Error> {
+	pub unsafe fn new(user_data: *mut c_void, on_read: moq_meta_callback) -> Result<Self, Error> {
 		Ok(Self {
 			user_data,
-			on_header: on_header.ok_or(Error::InvalidPointer)?,
+			on_read: on_read.ok_or(Error::InvalidPointer)?,
 		})
 	}
 
-	/// Deliver one frame's header, borrowed for the call.
-	pub fn header(&self, header: &crate::moq_header) {
-		(self.on_header)(self.user_data, header, 0);
+	/// Deliver one header or gap, borrowed for the call.
+	pub fn read(&self, read: &crate::moq_meta_read) {
+		(self.on_read)(self.user_data, read, 0);
 	}
 }
 
-impl crate::task::Terminal for OnHeader {
+impl crate::task::Terminal for OnMeta {
 	/// Deliver the terminal status, recording its failure first so the callback can read
 	/// `moq_error()`.
 	fn terminal(&self, res: Result<(), Error>) {
 		record_error(&res);
-		(self.on_header)(self.user_data, std::ptr::null(), res.code());
+		(self.on_read)(self.user_data, std::ptr::null(), res.code());
 	}
 }
 
 // SAFETY: The constructor requires the callback and user_data to remain valid and
 // safe to use on libmoq's runtime thread until the terminal callback.
-unsafe impl Send for OnHeader {}
+unsafe impl Send for OnMeta {}
 
 impl crate::task::Terminal for OnFollow {
 	/// Deliver the terminal status, recording its failure first so the callback can read
@@ -501,6 +501,7 @@ impl ReturnCode for Id {
 struct LastError {
 	message: CString,
 	protocol: Option<moq_protocol_error>,
+	retry: moq_retry,
 }
 
 thread_local! {
@@ -522,16 +523,15 @@ fn record_error<C: ReturnCode>(ret: &C) {
 }
 
 fn record(err: &Error) {
-	// CString::new fails only on an interior NUL, which our messages never
-	// contain; skip storing rather than truncating if it ever happens.
-	if let Ok(msg) = CString::new(err.to_string()) {
-		LAST_ERROR.with(|cell| {
-			*cell.borrow_mut() = Some(LastError {
-				message: msg,
-				protocol: err.protocol(),
-			});
+	// A message can quote peer input holding a NUL; escape it so the record always lands.
+	let message = CString::new(err.to_string().replace('\0', "\\0")).expect("NULs escaped");
+	LAST_ERROR.with(|cell| {
+		*cell.borrow_mut() = Some(LastError {
+			message,
+			protocol: err.protocol(),
+			retry: err.retry(),
 		});
-	}
+	});
 }
 
 /// Pointer to this thread's last error message, or null if none was recorded.
@@ -556,6 +556,11 @@ pub fn last_protocol(out: &mut moq_protocol_error) -> bool {
 		}
 		None => false,
 	})
+}
+
+/// This thread's last error's retry verdict, or None if no error was recorded.
+pub fn last_retry() -> Option<moq_retry> {
+	LAST_ERROR.with(|cell| cell.borrow().as_ref().map(|err| err.retry))
 }
 
 /// Parse an i32 handle into an Id.

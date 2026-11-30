@@ -1126,7 +1126,7 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
-		let mut quic = moq_quic::Limits::default();
+		let mut quic = kuic::Limits::default();
 		quic.receive_window = limits.receive_window;
 		self.conn
 			.set_limits(quic)
@@ -1138,7 +1138,7 @@ impl moq_net::transport::poll::Session for Session {
 		keep_alive: moq_net::transport::KeepAlive,
 	) -> Result<(), moq_net::transport::KeepAliveError> {
 		self.conn
-			.set_keep_alive(moq_quic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
+			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
 			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
@@ -1266,19 +1266,17 @@ mod tests {
 		[crate::quic::driver::endpoint::Endpoint; 2],
 		Arc<Gate>,
 	) {
-		crate::crypto::install_default().unwrap();
+		crate::crypto::install_default();
 
 		let CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
 			Ok(rcgen::CertifiedKey { cert, signing_key })
 		})()
 		.unwrap();
-		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-			signing_key.to_pkcs8().secret_pkcs8_der().to_vec(),
-		));
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
 
 		let mut server_config =
 			crate::quic::driver::server::Config::with_single_cert(vec![cert.der().clone()], key).unwrap();

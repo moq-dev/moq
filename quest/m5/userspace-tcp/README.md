@@ -3,8 +3,8 @@
 ## Goal
 
 A relay can serve one TCP listener port from a user-space TCP stack on AF_XDP.
-That stack sends with moq-congestion's controllers and shared pacer, as
-`moq-quic` does, and builds QMux frames only when a segment leaves. A stream
+That stack sends with kongest's controllers and shared pacer, as
+`kuic` does, and builds QMux frames only when a segment leaves. A stream
 reset or expired before then never reaches the wire. Bytes already sent are
 retransmitted as TCP requires. Every peer, browser WebSocket viewers included,
 still speaks plain TCP, so this changes the relay's egress (the server is the
@@ -23,7 +23,7 @@ Decided 2026-11-19 (maintainer, /quest-plan):
 
 - ✅ Kernel `TCP_NOTSENT_LOWAT` first, then this epic, which must beat it
   (rejected: this epic only; the kernel step only). The kernel can't run
-  moq-congestion, so `bandwidth_estimate`, probing, and the realtime
+  kongest, so `bandwidth_estimate`, probing, and the realtime
   controllers ([quic-realtime](/quest/m5/quic-realtime.md)) never reach TCP
   sessions without this epic.
 - ✅ AF_XDP (rejected: TUN, which needs DNAT and costs a syscall and copy per
@@ -31,7 +31,7 @@ Decided 2026-11-19 (maintainer, /quest-plan):
   every packet; DPDK, which takes the NIC from the OS). The XDP program
   redirects only the listener's port and passes everything else (SSH, ARP) to the
   kernel, which never sees the steered packets, so it sends no RST.
-- ✅ Our own sans-IO TCP connection in `moq-quic` (rejected: smoltcp, whose
+- ✅ Our own sans-IO TCP connection in `kuic` (rejected: smoltcp, whose
   congestion control is a closed enum, which has no SACK recovery, and which
   copies data into its own send buffer; a smoltcp fork, a sender rewrite that
   also tracks a diverged upstream). It sits beside the QMux mux and shares the
@@ -40,9 +40,9 @@ Decided 2026-11-19 (maintainer, /quest-plan):
   protocols apart at SYN, and browser `wss://` arrives on 443
   ([one port](/quest/m3/one-port/README.md)). QMux gets late commit; hyper, axum,
   RTMP, and HLS run over an `AsyncRead`/`AsyncWrite` stream on the same stack and
-  still get moq-congestion.
+  still get kongest.
 - ✅ The relay accepts only (rejected: native clients dial too). Clients would
-  need `CAP_NET_ADMIN`, and native publishers that want moq-congestion already
+  need `CAP_NET_ADMIN`, and native publishers that want kongest already
   have QUIC.
 - ✅ Own XDP program and AF_XDP setup, with no C dependencies (rejected: aya,
   which needs bpf-linker and a nightly target for about 30 instructions;
@@ -53,7 +53,7 @@ Decided 2026-11-19 (maintainer, /quest-plan):
   primitive with a `moq-tokio` backend, one XSK per RX queue. The workers adopt
   it later, as they did the UDP demux.
 - ✅ Opt in per listener, and fail loudly (rejected: try XDP and fall back to kernel TCP,
-  which could hide a missing moq-congestion for weeks). The relay config names the
+  which could hide a missing kongest for weeks). The relay config names the
   interface; startup errors if the program or sockets cannot attach. Kernel TCP
   stays the default.
 
@@ -62,7 +62,6 @@ Decided 2026-11-19 by the agent, on the maintainer's "you choose the rest":
 - The [comparison](/quest/m5/userspace-tcp/measure.md) runs a test binary on the
   stack before [the relay wiring](/quest/m5/userspace-tcp/relay.md) starts, so a
   no-win stops this epic before any public config ships.
-- m4: no named consumer waits on it yet; it adds relay config, so it isn't m9.
-  It moves to m3 once a deployment waits on it.
+- Deferred to m5 in the [November quest audit](https://github.com/moq-dev/moq/pull/9703).
 - Linux only, the only platform with AF_XDP. The privileged tests (XDP on a veth
   in a netns) run on a self-hosted Linux runner and skip loudly elsewhere.

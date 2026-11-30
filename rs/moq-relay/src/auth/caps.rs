@@ -52,14 +52,14 @@ impl Caps {
 
 	/// The QUIC limits that hold a connection to these caps: the relay receives what the
 	/// session publishes and sends what it subscribes to, in bytes rather than bits.
-	pub fn limits(&self) -> moq_quic::Limits {
+	pub fn limits(&self) -> kuic::Limits {
 		let rate = |cap: Option<Rate>| match cap {
-			None => moq_quic::Rate::Unlimited,
+			None => kuic::Rate::Unlimited,
 			Some(rate) => {
-				moq_quic::Rate::BytesPerSecond(NonZeroU64::new(rate.as_bps().div_ceil(8)).expect("a positive rate"))
+				kuic::Rate::BytesPerSecond(NonZeroU64::new(rate.as_bps().div_ceil(8)).expect("a positive rate"))
 			}
 		};
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.receive_rate = Some(rate(self.publish));
 		limits.send_rate = Some(rate(self.subscribe));
 		limits
@@ -158,14 +158,14 @@ mod tests {
 		let limits = caps.limits();
 		assert_eq!(
 			limits.receive_rate,
-			Some(moq_quic::Rate::BytesPerSecond(NonZeroU64::new(1_000_001).unwrap()))
+			Some(kuic::Rate::BytesPerSecond(NonZeroU64::new(1_000_001).unwrap()))
 		);
-		assert_eq!(limits.send_rate, Some(moq_quic::Rate::Unlimited));
+		assert_eq!(limits.send_rate, Some(kuic::Rate::Unlimited));
 		let one = Caps {
 			publish: None,
 			subscribe: rate(1),
 		}
 		.limits();
-		assert_eq!(one.send_rate, Some(moq_quic::Rate::BytesPerSecond(NonZeroU64::MIN)));
+		assert_eq!(one.send_rate, Some(kuic::Rate::BytesPerSecond(NonZeroU64::MIN)));
 	}
 }

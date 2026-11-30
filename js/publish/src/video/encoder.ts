@@ -3,17 +3,7 @@ import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	race,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast";
 import { Estimator, type Order } from "../order";
 import { Slot } from "../publication";
@@ -112,20 +102,20 @@ export type EncoderProps = Inputs<EncoderInput> & {
 /** Signals the encoder derives. */
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
 	// until one resolves.
-	catalog: Signal<Catalog.VideoConfig | undefined>;
+	catalog: Getter<Catalog.VideoConfig | undefined>;
 	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
 	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
 	// `bitrateMode: "quantizer"` the encoder picks each frame's QP to keep its output under `bitrate`.
-	resolved: Signal<VideoEncoderConfig | undefined>;
+	resolved: Getter<VideoEncoderConfig | undefined>;
 	// True while encoding: enabled and the rendition has a track, which with the broadcast's
 	// `onDemand: "all"` also takes a subscriber.
-	active: Signal<boolean>;
+	active: Getter<boolean>;
 	// Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
 	// target bitrate.
-	stats: Signal<Stats>;
+	stats: Getter<Stats>;
 };
 
 /**
@@ -149,7 +139,7 @@ export class Encoder {
 	readonly in: Readonlys<EncoderInput>;
 
 	/** The live-editable encoder tuning knobs (codec, dimensions, bitrate, frame rate). */
-	config: Signal<Config | undefined>;
+	readonly config: Signal<Config | undefined>;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -162,7 +152,7 @@ export class Encoder {
 		return this.in.capture.peek();
 	}
 
-	readonly #out: EncoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.VideoConfig | undefined>(undefined),
 		resolved: new Signal<VideoEncoderConfig | undefined>(undefined),
@@ -170,7 +160,7 @@ export class Encoder {
 		stats: new Signal<Stats>({ frames: 0, bytes: 0, keyframes: 0, skipped: 0 }),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<EncoderOutput> = this.#out;
 
 	// The output dimensions of the video in pixels.
 	#dimensions = new Signal<{ width: number; height: number } | undefined>(undefined);
@@ -371,7 +361,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition.track, broadcast.order, broadcast.join, effect);
+			this.#encode(rendition.track, broadcast.order, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we

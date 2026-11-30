@@ -241,13 +241,13 @@ impl Producer {
 
 	/// A handle that mints consumers without being one, so holding it is not demand.
 	pub fn weak(&self) -> Weak {
-		Weak(self.state.weak())
+		Weak(self.state.passive())
 	}
 
 	/// A watch-only handle to whether anyone reads the estimate.
 	pub fn demand(&self) -> Demand {
 		Demand {
-			state: self.state.weak(),
+			state: self.state.passive(),
 			prev: None,
 		}
 	}
@@ -266,7 +266,7 @@ impl Producer {
 /// waits end with [`Error::Dropped`]. Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	state: kio::ProducerWeak<State>,
+	state: kio::ProducerPassive<State>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -313,7 +313,7 @@ impl Default for Producer {
 
 /// Mints [`Consumer`]s on demand without counting as one, nor keeping the channel open.
 #[derive(Clone)]
-pub struct Weak(kio::ProducerWeak<State>);
+pub struct Weak(kio::ProducerPassive<State>);
 
 impl Weak {
 	/// A new consumer, which reports the closure once the producer is gone.

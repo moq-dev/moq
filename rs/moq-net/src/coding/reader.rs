@@ -422,6 +422,14 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		self.poll_with_maybe(waiter, true, |r| r.varint())
 	}
 
+	/// The next varint without consuming it, or `None` if the stream closes cleanly first.
+	pub fn poll_varint_peek_maybe(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<u64>, Error>>
+	where
+		V: Into<Form> + Copy,
+	{
+		self.poll_with_maybe(waiter, false, |r| r.varint())
+	}
+
 	/// The next varint without consuming it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_varint_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64, Error>>
@@ -729,6 +737,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 
 #[cfg(test)]
 mod tests {
+	use crate::frame::Frame;
 	use std::{collections::VecDeque, sync::Arc};
 
 	use futures::FutureExt;
@@ -1191,7 +1200,9 @@ mod tests {
 		let idle = group.consume();
 		let payload = Bytes::from(vec![0u8; 1 << 20]);
 		for _ in 0..17 {
-			group.write_frame(crate::Timestamp::ZERO, payload.clone()).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::ZERO, payload.clone()))
+				.unwrap();
 		}
 		(group, idle)
 	}
@@ -1524,7 +1535,7 @@ mod tests {
 		let mut group = crate::group::Info { start: 0 }.produce();
 		let _idle = group.consume();
 		group
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"x"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"x")))
 			.unwrap();
 		let mut frame = group
 			.create_frame(crate::frame::Info {

@@ -73,10 +73,10 @@ pub(crate) fn frame_size(sample_rate: u32, duration: Duration) -> Result<usize, 
 /// Only a rejected argument or an unimplemented feature is a configuration libopus
 /// refuses. An allocation, internal, or state failure is a fault in the codec, which
 /// no other configuration is more likely to avoid.
-pub(crate) fn error(err: moq_opus::Error, context: &str) -> Error {
+pub(crate) fn error(err: kopus::Error, context: &str) -> Error {
 	let message = format!("libopus {context} failed: {err}");
 	match err {
-		moq_opus::Error::BadArg | moq_opus::Error::Unimplemented => Error::Unsupported(message),
+		kopus::Error::BadArg | kopus::Error::Unimplemented => Error::Unsupported(message),
 		_ => Error::Codec(message),
 	}
 }
@@ -85,8 +85,8 @@ pub(crate) fn error(err: moq_opus::Error, context: &str) -> Error {
 ///
 /// Only a rejected packet is the stream's problem and worth skipping; the rest
 /// mean we handed libopus something wrong, which no later packet fixes.
-pub(crate) fn decode_error(err: moq_opus::Error) -> Error {
-	if err == moq_opus::Error::InvalidPacket {
+pub(crate) fn decode_error(err: kopus::Error) -> Error {
+	if err == kopus::Error::InvalidPacket {
 		return Error::Decode(format!("libopus rejected the packet: {err}"));
 	}
 	error(err, "decode")
@@ -155,7 +155,7 @@ fn self_delimited(data: &[u8]) -> Option<(usize, usize)> {
 	if data.is_empty() {
 		return None;
 	}
-	let framesize = moq_opus::packet::samples_per_frame(data, 48_000).filter(|&size| size > 0)?;
+	let framesize = kopus::packet::samples_per_frame(data, 48_000).filter(|&size| size > 0)?;
 
 	let toc = data[0];
 	let mut pos = 1usize;
@@ -285,7 +285,7 @@ fn parse_size(data: &[u8]) -> Option<(usize, i32)> {
 /// marked packet, so it reads as active. Erring that way keeps the rule from
 /// ever calling real audio silence, which is the direction that matters.
 pub(crate) fn carries_nothing(packet: &[u8]) -> bool {
-	match moq_opus::packet::frame_sizes(packet) {
+	match kopus::packet::frame_sizes(packet) {
 		Ok(sizes) => !sizes.is_empty() && sizes.iter().all(|&size| size == 0),
 		Err(_) => false,
 	}
@@ -310,7 +310,7 @@ mod tests {
 
 	#[test]
 	fn only_argument_failures_are_unsupported() {
-		use moq_opus::Error as Opus;
+		use kopus::Error as Opus;
 		assert!(matches!(error(Opus::BadArg, "ctx"), Error::Unsupported(_)));
 		assert!(matches!(error(Opus::Unimplemented, "ctx"), Error::Unsupported(_)));
 		assert!(matches!(error(Opus::AllocFail, "ctx"), Error::Codec(_)));

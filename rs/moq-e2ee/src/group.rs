@@ -20,7 +20,8 @@ pub struct Frame {
 	pub plaintext: Bytes,
 }
 
-/// Exclusive writer for one group; frames are numbered from 0 in write order.
+/// Exclusive writer for one group; frames are numbered in write order after frame 0, which
+/// opened the group.
 ///
 /// Dropping without [`Self::finish`] or [`Self::abort`] lets the net group close uncleanly.
 pub struct Producer {
@@ -40,7 +41,7 @@ impl Producer {
 			inner: Ok(inner),
 			track,
 			key,
-			next_frame: 0,
+			next_frame: 1,
 		}
 	}
 
@@ -81,7 +82,7 @@ impl Producer {
 			MAX_GROUPED_PAYLOAD,
 		)?;
 		self.next_frame = frame + 1;
-		if let Err(err) = inner.write_frame(timestamp, payload) {
+		if let Err(err) = inner.write_frame(moq_net::frame::Frame::new(timestamp, payload)) {
 			if let Ok(inner) = std::mem::replace(&mut self.inner, Err(Error::Net(err.clone()))) {
 				// The net group may already have ended itself, as it does when it grows too large.
 				let _ = inner.abort(err.clone());

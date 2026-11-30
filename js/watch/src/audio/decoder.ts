@@ -3,17 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import {
-	type Computed,
-	Derived,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets";
 import { base64ToBytes } from "../base64";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
@@ -69,28 +59,28 @@ export type DecoderProps = Inputs<DecoderInput> & {
 /** Signals the decoder derives. */
 export type DecoderOutput = {
 	/** Fatal decode failure, cleared when another source is selected. */
-	error: Signal<Error | undefined>;
-	context: Signal<AudioContext | undefined>;
+	error: Getter<Error | undefined>;
+	context: Getter<AudioContext | undefined>;
 
 	// The root of the audio graph, which can be used for custom visualizations.
 	// Downcast to AudioNode so it matches Publish.Audio
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 
-	sampleRate: Signal<number | undefined>;
-	stats: Signal<Stats | undefined>;
+	sampleRate: Getter<number | undefined>;
+	stats: Getter<Stats | undefined>;
 
 	// The playback timestamp sounding at the speaker, as of the worklet's last report.
-	timestamp: Signal<Duration | undefined>;
+	timestamp: Getter<Duration | undefined>;
 
 	// Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
 	// a push-to-talk mute, is not a stall.
-	stalled: Signal<boolean>;
+	stalled: Getter<boolean>;
 
 	// Whether the publisher finished the selected rendition and the clock reached the end of its audio.
-	ended: Signal<boolean>;
+	ended: Getter<boolean>;
 
 	// Combined buffered ranges (network jitter + decode buffer)
-	buffered: Signal<Container.BufferedRanges>;
+	buffered: Getter<Container.BufferedRanges>;
 };
 
 // What the audio graph is built for. `catalog` is the advertised rate and `sampleRate` the rate the
@@ -104,8 +94,10 @@ type Shape = {
 
 /** Cumulative audio statistics since the decoder started. */
 export interface Stats {
+	/** Number of encoded frames received. */
+	frames: number;
 	/** Number of encoded bytes received. */
-	bytesReceived: number;
+	bytes: number;
 	/** How many times playback ran dry mid-stream; a rising count means the delay is too low. */
 	underruns: number;
 	/** How many times playback skipped ahead, dropping buffered audio rather than playing it faster. */
@@ -128,7 +120,8 @@ export interface Stats {
 
 // The running totals before anything is counted.
 const EMPTY: Stats = {
-	bytesReceived: 0,
+	frames: 0,
+	bytes: 0,
 	underruns: 0,
 	skips: 0,
 	trimmed: Duration.ZERO,
@@ -178,7 +171,7 @@ export class Decoder {
 	// Audio's hold on the clock: its target, startup span, and arrivals.
 	readonly #track: Track;
 
-	readonly #out: DecoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		context: new Signal<AudioContext | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
@@ -190,7 +183,7 @@ export class Decoder {
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// Decode buffer: audio sent to worklet but not yet played
 	#decodeBuffered = new Signal<Container.BufferedRanges>([]);
@@ -347,7 +340,8 @@ export class Decoder {
 		const arrived = arrivedAt(frame.arrival);
 		this.#tally.arrive(key, timestamp, arrived);
 		this.#count(key, { frames: 1, bytes, late: late ? 1 : 0 }, (stats) => ({
-			bytesReceived: stats.bytesReceived + bytes,
+			frames: stats.frames + 1,
+			bytes: stats.bytes + bytes,
 			late: stats.late + (late ? 1 : 0),
 			arrival: { timestamp, wall: arrived },
 		}));
@@ -666,7 +660,7 @@ export class Decoder {
 			run.cleanup(() => this.#finish.set(undefined));
 			const sub = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, playback),
+				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
 			});
@@ -674,7 +668,7 @@ export class Decoder {
 			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
 			const read = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, playback),
+				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
 			});

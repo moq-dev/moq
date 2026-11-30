@@ -10,6 +10,7 @@
 //! says the subscriber read the last one. `late` writes the head of group 0 before connecting
 //! and the rest only once the harness relays that the subscriber read it, so a join that skips
 //! the head stalls rather than racing the publisher.
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -43,17 +44,33 @@ fn write(track: &mut moq_net::track::Producer, mode: Option<&str>) -> anyhow::Re
 	// Declare the end before the final group's payload is even available.
 	track.finish_at(moq_net::track::Position::group(GROUPS))?;
 	for sequence in 0..GROUPS {
-		let mut group = track.append_group(at(sequence))?;
 		if mode == Some("drop") && sequence == 1 {
-			group.abort(moq_net::Error::App(1))?;
+			// Cut while its first frame is still arriving.
+			let size = frames(sequence, mode)[0].len() as u64;
+			let frame = track.append_frame(moq_net::frame::Info {
+				timestamp: at(sequence),
+				size,
+			})?;
+			frame.abort(moq_net::Error::App(1))?;
 			continue;
 		}
-		for frame in frames(sequence, mode) {
-			group.write_frame(at(sequence), frame)?;
-		}
-		group.finish()?;
+		append(track, sequence, frames(sequence, mode))?.finish()?;
 	}
 	Ok(())
+}
+
+/// Append group `sequence` with `frames`, its first frame creating it.
+fn append(
+	track: &moq_net::track::Producer,
+	sequence: u64,
+	frames: impl IntoIterator<Item = Vec<u8>>,
+) -> anyhow::Result<moq_net::group::Producer> {
+	let mut frames = frames.into_iter();
+	let mut group = track.append_group(Frame::new(at(sequence), frames.next().context("a group has a frame")?))?;
+	for frame in frames {
+		group.write_frame(Frame::new(at(sequence), frame))?;
+	}
+	Ok(group)
 }
 
 /// Where group `sequence` starts: its key, in the track's milliseconds, which the groups count up
@@ -123,12 +140,7 @@ async fn main() -> anyhow::Result<()> {
 					.create_datagrams("tail", moq_net::datagram::Info::default())
 					.context("the track already exists")?;
 				route.announce()?;
-				let session = client
-					.clone()
-					.with_publisher(&origin)
-					.connect(url)
-					.established()
-					.await?;
+				let session = client.clone().with_publisher(&origin).connect(url).await?;
 				while kio::wait(|waiter| track.poll_priority_changed(waiter)).await.is_none() {}
 				for sequence in 0..GROUPS {
 					ensure!(
@@ -166,18 +178,9 @@ async fn main() -> anyhow::Result<()> {
 				}
 				let mut head = None;
 				if late {
-					let mut group = track.append_group(at(0))?;
-					for frame in frames(0, mode).into_iter().take(LATE_HEAD) {
-						group.write_frame(at(0), frame)?;
-					}
-					head = Some(group);
+					head = Some(append(&track, 0, frames(0, mode).into_iter().take(LATE_HEAD))?);
 				}
-				let session = client
-					.clone()
-					.with_publisher(&origin)
-					.connect(url)
-					.established()
-					.await?;
+				let session = client.clone().with_publisher(&origin).connect(url).await?;
 				// Held until the reader acknowledged the end, as the producer was.
 				let mut _finished = None;
 				if let Some(mut group) = head {
@@ -186,15 +189,11 @@ async fn main() -> anyhow::Result<()> {
 						"subscriber did not read the head"
 					);
 					for frame in frames(0, mode).into_iter().skip(LATE_HEAD) {
-						group.write_frame(at(0), frame)?;
+						group.write_frame(Frame::new(at(0), frame))?;
 					}
 					group.finish()?;
 					for sequence in 1..LATE_GROUPS {
-						let mut group = track.append_group(at(sequence))?;
-						for frame in frames(sequence, mode) {
-							group.write_frame(at(sequence), frame)?;
-						}
-						group.finish()?;
+						append(&track, sequence, frames(sequence, mode))?.finish()?;
 					}
 					_finished = Some(track.finish()?);
 				} else if !cached {
@@ -215,12 +214,7 @@ async fn main() -> anyhow::Result<()> {
 		}
 		"subscribe" => {
 			let consumer = origin.consume();
-			let session = client
-				.clone()
-				.with_subscriber(origin)
-				.connect(url)
-				.established()
-				.await?;
+			let session = client.clone().with_subscriber(origin).connect(url).await?;
 			let broadcast = consumer
 				.follow(&args[3], None)?
 				.available()
