@@ -414,22 +414,31 @@ impl Client {
 		})
 	}
 
-	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
+	/// Start a connection's first dial, with the origins its session will serve.
+	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
 		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
 
-		let connection = self
+		let connecting = self
 			.client
 			.clone()
 			.with_publisher(&publish.inner)
 			.with_subscriber(subscribe.inner.clone())
-			.connect(url)
-			.await
-			.map_err(map_closed_error)?;
-
-		Ok(Arc::new(MoqSession::connected(connection, publish, subscribe)))
+			.connect(url);
+		Dialing {
+			connecting,
+			publish,
+			subscribe,
+		}
 	}
+}
+
+/// A first dial in flight, and the origins its session will serve.
+struct Dialing {
+	connecting: moq_tokio::Connecting,
+	publish: crate::origin::Origin,
+	subscribe: crate::origin::Origin,
 }
 
 /// The error of a client connection: its first dial's, or the terminal error once established.
@@ -656,7 +665,17 @@ impl MoqClient {
 	/// Cancelling this call, or the client, stops the dial.
 	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
-		self.task.run(|state| async move { state.connect(url).await }).await
+		let dialing = self.task.run(|state| async move { Ok(state.dial(url)) }).await?;
+		// Awaited outside the client's lock, so connects on one client dial side by side.
+		let connection = self
+			.task
+			.unlocked(async { dialing.connecting.await.map_err(map_closed_error) })
+			.await?;
+		Ok(Arc::new(MoqSession::connected(
+			connection,
+			dialing.publish,
+			dialing.subscribe,
+		)))
 	}
 
 	/// Cancel all current and future `connect()` calls.

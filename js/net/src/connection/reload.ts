@@ -59,8 +59,9 @@ type Signed = { tokens: readonly string[]; left: Duration } | Extract<Answer, { 
  * including an attempt that outlives {@link ConnectProps.timeout}, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
- * Tokens from {@link Dials} fail fast the same way; once a session was established, each redial
- * asks the app, which reads why the last one failed and stops the URL by failing the dial.
+ * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
+ * rather than a dial; once a session was established, each redial asks the app, which reads why
+ * the last one failed on {@link Dial.failure} and stops the URL by failing the dial.
  *
  * A GOAWAY off a session that outlived {@link Backoff.healthy} migrates at once, unless it
  * sends the connection back to an endpoint that already redirected it elsewhere and the

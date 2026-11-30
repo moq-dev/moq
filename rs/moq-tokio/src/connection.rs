@@ -1756,7 +1756,7 @@ fn poll_forward(bw: &mut Option<BandwidthConsumer>, out: &BandwidthProducer, wai
 /// this reports [`Error::Stopped`]: [`Connection::closed`] treats that as the `Ok`
 /// it is, and a watcher that only has an error to go on can still tell it apart
 /// from a connection that failed.
-/// What [`Connection::poll_established`] reports for a stopped loop: whether any session was.
+/// What [`Connecting::poll_established`] reports for a stopped loop: whether any session was.
 fn stopped(state: &State) -> crate::Result<()> {
 	match state.connects {
 		0 => Err(terminal(state)),

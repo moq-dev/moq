@@ -507,7 +507,7 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 
 	kio::clock::sleep(Config::default().backoff.healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
-	assert!(matches!(action, Action::Wait(None)), "{action:?}");
+	assert!(matches!(action, Action::Wait(Some(_))), "{action:?}");
 	run.servers.remove(0).abort(Error::Unauthorized);
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
@@ -516,6 +516,42 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 	);
 	assert_eq!(run.dials.len(), 1, "redialed after the refusal");
 	assert!(run.events.is_empty(), "established or retried: {:?}", run.events);
+}
+
+/// A peer that answers the connection credential and has not by the connect deadline fails
+/// the dial like a stalled handshake, closing the session: the first ends the policy with the
+/// timeout, and once a session was established, the walk retries.
+#[kio::test]
+async fn an_unanswered_session_times_out_at_the_connect_deadline() {
+	let timeout = Config::default().timeout.expect("a default connect deadline");
+	for retries in [false, true] {
+		let peer = url("tcp://peer:1/");
+		let started = kio::clock::now();
+		let machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], started).unwrap();
+		let mut machine = if retries { established(machine) } else { machine };
+		let mut run = Run::default();
+		let ended = drive(&mut machine, &[(peer.clone(), Peer::Withhold)], &mut run, |run| {
+			run.dials.len() == 2
+		})
+		.await;
+		kio::clock::timeout(Duration::from_secs(1), run.servers[0].closed())
+			.await
+			.expect("the timed out session stayed open");
+		match retries {
+			false => {
+				assert!(
+					matches!(ended, Some(Err(TestError::Policy(Failure::Timeout(after)))) if after == timeout),
+					"{ended:?}"
+				);
+				assert_eq!(kio::clock::now() - started, timeout, "gave up off the deadline");
+				assert!(run.events.is_empty(), "{:?}", run.events);
+			}
+			true => {
+				assert!(ended.is_none(), "an established policy gave up: {ended:?}");
+				assert_eq!(run.events, ["retrying"]);
+			}
+		}
+	}
 }
 
 /// A GOAWAY establishes the policy however soon it comes, since a refusal never drains a
@@ -942,7 +978,7 @@ async fn an_unanswered_replacement_does_not_serve() {
 	kio::clock::sleep(healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(
-		matches!(action, Action::Wait(None)),
+		matches!(action, Action::Wait(Some(_))),
 		"established by uptime: {action:?}"
 	);
 

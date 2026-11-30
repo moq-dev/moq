@@ -185,11 +185,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 		.init(args.quic.clone())?
 		.with_publisher(&publish)
 		.with_subscriber(consume.clone());
-	let reconnect = client.connect(url).await;
+	// A stop during the first dial still takes the cleanup below.
+	let reconnect = tokio::select! {
+		res = client.connect(url) => Some(res),
+		_ = tokio::signal::ctrl_c() => None,
+	};
 
 	let result = match &reconnect {
-		Err(err) => Err(anyhow::anyhow!("failed to connect: {err}")),
-		Ok(reconnect) => loop {
+		None => Ok(()),
+		Some(Err(err)) => Err(anyhow::anyhow!("failed to connect: {err}")),
+		Some(Ok(reconnect)) => loop {
 			tokio::select! {
 				// We hold the handle, so the loop only stops by giving up.
 				closed = reconnect.closed() => break Err(match closed {

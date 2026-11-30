@@ -66,9 +66,10 @@ export class Dial {
  * whatever starts it, a reconnect, a GOAWAY's handover, a page resuming, or a probe back to
  * WebTransport, so none presents tokens signed for another.
  *
- * A URL never reached stops at its first failure, as with fixed tokens. Once a session was
- * established, answering is how a connection retries: it backs off and asks again, with the
- * reason on {@link Dial.failure}, until a dial {@link Dial.fail}s.
+ * A URL never reached stops at its first failure, as with fixed tokens, reported on the
+ * connection's `error` with no further dial to ask. Once a session was established, answering is
+ * how a connection retries: it backs off and asks again, with the reason on
+ * {@link Dial.failure}, until a dial {@link Dial.fail}s.
  */
 export class Dials {
 	readonly #waiting: Dial[] = [];

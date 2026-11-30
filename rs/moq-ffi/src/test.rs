@@ -8024,6 +8024,63 @@ async fn connect_names_a_failing_first_dial() {
 	assert!(matches!(err, Some(MoqError::Connect { .. })), "{err:?}");
 }
 
+/// Connects on one client dial side by side: one whose peer never answers holds up no other.
+#[tokio::test]
+async fn a_pending_connect_blocks_no_other_on_its_client() {
+	let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let server = MoqServer::new(MoqServerConfig {
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = kio::clock::timeout(TIMEOUT, server.listen()).await.unwrap().unwrap();
+	let client = MoqClient::new(MoqClientConfig {
+		tls: insecure_tls(),
+		bind: Some("127.0.0.1:0".into()),
+		websocket: MoqWebSocketConfig {
+			enabled: Some(false),
+			..Default::default()
+		},
+		..Default::default()
+	})
+	.unwrap();
+	let hanging = tokio::spawn({
+		let client = client.clone();
+		let url = format!("https://{}", silent.local_addr().unwrap());
+		async move { client.connect(url).await.err() }
+	});
+	kio::clock::timeout(TIMEOUT, silent.recv_from(&mut [0; 2048]))
+		.await
+		.unwrap()
+		.unwrap();
+
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		let url = format!("https://{addr}");
+		async move { client.connect(url).await }
+	});
+	let request = kio::clock::timeout(TIMEOUT, server.accept())
+		.await
+		.expect("the second dial waited on the first")
+		.unwrap()
+		.unwrap();
+	let _accepted = kio::clock::timeout(TIMEOUT, request.accept(None, None))
+		.await
+		.unwrap()
+		.unwrap();
+	kio::clock::timeout(TIMEOUT, connecting)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert!(!hanging.is_finished(), "the silent peer's connect resolved");
+
+	client.cancel();
+	let err = kio::clock::timeout(TIMEOUT, hanging).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Cancelled)), "{err:?}");
+}
+
 /// The accepting side of a session reports its own lifecycle, and the client reads the
 /// peer's close of a connected session as an outage it redials.
 #[tokio::test]

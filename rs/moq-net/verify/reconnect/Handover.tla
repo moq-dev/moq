@@ -496,6 +496,32 @@ LiveEnds ==
           /\ EndClosed
     /\ UNCHANGED <<used, dial, dialTo, misdials>>
 
+\* A live session whose peer answers the credential and has not by the dial's
+\* deadline: `poll` checks it after the acceptance and before the GOAWAY and the
+\* close, aborts the session, and fails the attempt as `Abandon` does. A silent
+\* one is established by uptime instead.
+Unanswered == phase = "live" /\ ~sess[live].served /\ ~sess[live].silent
+LiveTimesOut ==
+    /\ queue = <<>>
+    /\ ~PredDue
+    /\ Unanswered
+    /\ ~EstablishDue
+    /\ timer["dial"]
+    /\ sess' = Abort(sess, live)
+    /\ live' = None
+    /\ probe' = "none"
+    /\ IF Retries
+       THEN /\ phase' = "backoff"
+            /\ timer' = [timer EXCEPT !["backoff"] = FALSE]
+            /\ target' = Start
+            /\ queue' = <<>>
+            /\ UNCHANGED pred
+       ELSE /\ Done
+            /\ queue' = <<"Done">>
+            /\ UNCHANGED <<timer, target>>
+    /\ UNCHANGED <<watch, used, dial, dialTo, misdials, lc, lcSess, migrating, spred,
+                   started, ended, probing, established>>
+
 \* `Reconnect::probe`: ask for a probe of the preferred transport, only off an
 \* established session.
 ProbeAsk ==
@@ -552,7 +578,7 @@ ProbeAbandon ==
     /\ UNCHANGED lifeVars
 
 Policy == Pop \/ Retire \/ IdleClose \/ FollowPred \/ Dial \/ Signed \/ SignRefused
-          \/ SignExpires \/ Abandon \/ BackoffEnds \/ Establish \/ LiveEnds \/ ProbeAsk
+          \/ SignExpires \/ Abandon \/ BackoffEnds \/ Establish \/ LiveEnds \/ LiveTimesOut \/ ProbeAsk
           \/ ProbeSigned \/ ProbeAbandon
 
 (***************************************************************************)
@@ -673,7 +699,7 @@ Ages ==
        /\ sess' = [sess EXCEPT ![pred].idle = TRUE]
 
 Tick ==
-    \/ /\ phase \in {"signing", "dialing"} /\ ~timer["dial"]
+    \/ /\ (phase \in {"signing", "dialing"} \/ Unanswered) /\ ~timer["dial"]
        /\ timer' = [timer EXCEPT !["dial"] = TRUE]
        /\ UNCHANGED probe
     \/ /\ phase = "backoff" /\ ~timer["backoff"]
@@ -724,7 +750,7 @@ Seen(s) ==
     ELSE [Unused EXCEPT !.by = sess[s].by, !.closing = sess[s].closing,
                         !.served = sess[s].served]
 Due(t) ==
-    CASE t = "dial" -> timer[t] /\ phase \in {"signing", "dialing"}
+    CASE t = "dial" -> timer[t] /\ (phase \in {"signing", "dialing"} \/ Unanswered)
       [] t = "backoff" -> timer[t] /\ phase = "backoff"
       [] t = "probe" -> timer[t] /\ probe \in {"signing", "dialing"}
       [] t = "handover" -> timer[t] /\ pred # None

@@ -109,7 +109,11 @@ async fn fetch(
 	// setup drops a dial that established nothing.
 	let closed = match connection.poll_established(&kio::Waiter::noop()) {
 		std::task::Poll::Ready(Ok(connection)) => connection.close().await,
-		_ => Ok(()),
+		std::task::Poll::Pending => {
+			connection.abort(moq_net::Error::Cancel);
+			Ok(())
+		}
+		std::task::Poll::Ready(Err(_)) => Ok(()),
 	};
 	client.close().await;
 	result?;

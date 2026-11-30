@@ -967,6 +967,24 @@ impl<T: Send + 'static> Task<T> {
 		result
 	}
 
+	/// Await `future` without the state's lock, with [Self::cancel] able to interrupt it.
+	pub async fn unlocked<R>(&self, future: impl Future<Output = Result<R, MoqError>>) -> Result<R, MoqError> {
+		self.check()?;
+		let mut cancel = self.cancel.subscribe();
+		let result = self
+			.driver
+			.watch(async move {
+				tokio::select! {
+					biased;
+					Ok(_) = cancel.wait_for(Option::is_some) => Err(MoqError::Cancelled),
+					result = future => result,
+				}
+			})
+			.await;
+		self.check()?;
+		result
+	}
+
 	/// Wait for the lock, then run `f`, with [Self::cancel] able to interrupt either.
 	async fn drive<R, F, Fut>(
 		mut cancel: tokio::sync::watch::Receiver<Option<Background>>,
