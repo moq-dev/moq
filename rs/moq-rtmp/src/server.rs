@@ -1795,7 +1795,9 @@ mod tests {
 		});
 	}
 
-	use ktmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+	use ktmp::sessions::{
+		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
+	};
 
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
