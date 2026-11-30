@@ -9287,6 +9287,66 @@ mod tests {
 		}
 	}
 
+	/// A lite-05/06 FETCH stream the transport evicts here is this side's cache policy, so the
+	/// copy it was writing frees its frames, while a peer's reset leaves them lent on to a
+	/// reader that could resume the group elsewhere.
+	#[kio::test]
+	async fn only_a_local_eviction_frees_a_fetched_copy() {
+		for version in [Version::Lite05, Version::Lite06] {
+			for evicted in [false, true] {
+				// Frame 0 of group 4, stamped at 4ms, then the peer goes quiet.
+				let mut script = Vec::new();
+				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
+				encoder.varint(crate::coding::varint::zigzag(4)).unwrap();
+				encoder.bytes(b"x").unwrap();
+				let session = crate::lite::test_transport::ScriptedSession::new(script);
+				let subscriber = Subscriber::new(SubscriberConfig {
+					runtime: crate::clock::sim(),
+					session: crate::driver::Transport::new(session.clone()),
+					origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+					recv_bandwidth: None,
+					version,
+					peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
+					peer_node: None,
+					cost: None,
+					going_away: Default::default(),
+					auth: crate::auth::Link::new(false),
+					announces: Default::default(),
+					viewers: Default::default(),
+				});
+				let serve = TrackServe {
+					validity: Default::default(),
+					route: None,
+					source: None,
+					subscriber,
+					path: Path::from_static("room"),
+					identity: None,
+					node: None,
+					name: "video".into(),
+					meta: false,
+				};
+				let info = track::Info::default()
+					.with_timescale(Timescale::MILLI)
+					.with_max_age(None);
+				let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
+				let dynamic = track.requests();
+				let fetch = track.consume().fetch_group(4, None);
+				let request = dynamic.requested_fill_group().await.unwrap();
+				let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
+				let waiter = kio::Waiter::noop();
+				assert!(kio::Task::poll(&mut run, &waiter).is_pending());
+				let lends = fetch.await.expect("the fetch is answered").lends();
+
+				session.close(match evicted {
+					true => crate::lite::test_transport::Close::Evicted,
+					false => crate::lite::test_transport::Close::ResetStream(crate::StreamError::Evicted.to_code()),
+				});
+				assert!(kio::Task::poll(&mut run, &waiter).is_ready());
+				assert_eq!(lends(), !evicted, "{version} evicted={evicted}");
+			}
+		}
+	}
+
 	#[kio::test]
 	async fn a_claimed_fetch_waits_only_while_wanted() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -18146,7 +18206,7 @@ impl kio::Task for FetchServeRun {
 						cancel(stream);
 						return Poll::Ready(());
 					};
-					let FetchRunState::Ingest { producer, .. } =
+					let FetchRunState::Ingest { producer, stream, .. } =
 						std::mem::replace(&mut self.state, FetchRunState::Done)
 					else {
 						unreachable!()
@@ -18155,6 +18215,11 @@ impl kio::Task for FetchServeRun {
 						// Whole at a GROUP_END's end, else closed; an end the group refuses aborts it.
 						Ok(end) => {
 							let _ = producer.end(end);
+						}
+						// The transport evicting the stream here is this side's cache policy,
+						// not the peer's reset.
+						Err(err) if stream.reader.evicted() => {
+							let _ = producer.abort_local(err);
 						}
 						Err(err) => {
 							let _ = producer.abort(err);

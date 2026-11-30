@@ -1628,7 +1628,7 @@ enum Fetching {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
 		broadcast: moq_net::broadcast::Consumer,
-		_track: moq_net::track::Consumer,
+		track: moq_net::track::Consumer,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
@@ -1775,7 +1775,7 @@ impl Fetch {
 						_binding: binding.clone(),
 						epoch: *epoch,
 						broadcast,
-						_track: track,
+						track,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
 						span,
@@ -1786,6 +1786,7 @@ impl Fetch {
 				}
 				Fetching::Groups {
 					broadcast,
+					track,
 					muxer,
 					frames,
 					span,
@@ -1803,7 +1804,7 @@ impl Fetch {
 							match ready!(span.poll_group(waiter, sequence, broadcast))? {
 								Ok(next) => {
 									groups.next();
-									group.insert(GroupRead::read(next))
+									group.insert(GroupRead::read(track, next))
 								}
 								Err(miss) => {
 									tracing::warn!(
@@ -2966,7 +2967,8 @@ impl Span {
 				Some(moq_net::track::Item::Group(group)) if group.start < sequence => continue,
 				Some(moq_net::track::Item::Group(group)) if group.start == sequence => Ok(Ok(group)),
 				Some(moq_net::track::Item::Gap { range, .. }) if range.end <= sequence => continue,
-				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => unservable(error),
+				// The publisher dropped it, which is final whatever error it named.
+				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => Ok(Err(error)),
 				// Past it, or the span ended without it: it is gone.
 				_ => Ok(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 			});
@@ -2977,6 +2979,11 @@ impl Span {
 /// Fetches one group, then reads its frames through a muxer.
 struct GroupRead {
 	sequence: u64,
+	/// Fetches the group again once a transient failure cuts its read short; taken by that one
+	/// retry.
+	retry: Option<moq_net::track::Consumer>,
+	/// What a sizing read counted of the copy being read, added to the row's once it is whole.
+	counted: Size,
 	state: GroupReading,
 }
 
@@ -2989,16 +2996,35 @@ impl GroupRead {
 	fn new(track: &moq_net::track::Consumer, sequence: u64) -> Self {
 		Self {
 			sequence,
+			retry: Some(track.clone()),
+			counted: Size::default(),
 			state: GroupReading::Fetching(track.fetch_group(sequence, None).into_inner()),
 		}
 	}
 
-	/// Read `group`, already delivered.
-	fn read(group: moq_net::group::Consumer) -> Self {
+	/// Read `group`, already delivered from `track`.
+	fn read(track: &moq_net::track::Consumer, group: moq_net::group::Consumer) -> Self {
 		Self {
 			sequence: group.start,
+			retry: Some(track.clone()),
+			counted: Size::default(),
 			state: GroupReading::Reading(group, Vec::new()),
 		}
+	}
+
+	/// Fetch the group afresh, once, after `err` cut its read short and asking again may
+	/// succeed. A peer's CANCELLED reset ends only that delivery, so the fetch answers whether
+	/// the group is still servable: a whole copy, or a miss such as NotFound.
+	fn refetch(&mut self, err: &moq_net::Error) -> bool {
+		if err.retry() == moq_net::Retry::Never {
+			return false;
+		}
+		let Some(track) = self.retry.take() else {
+			return false;
+		};
+		self.counted = Size::default();
+		self.state = GroupReading::Fetching(track.fetch_group(self.sequence, None).into_inner());
+		true
 	}
 
 	/// Where the group ends, once read to its end, when its GROUP_END says.
@@ -3010,33 +3036,43 @@ impl GroupRead {
 		moq_net::Timestamp::from_micros(end.as_micros().ok()? as u64).ok()
 	}
 
-	/// Count the group's frames and their bytes into `size` as they are read, keeping none; an
-	/// unservable group is an error as in [`poll`](Self::poll).
+	/// Count the group's frames and their bytes into `size` once it is read whole, keeping none;
+	/// an unservable group is an error as in [`poll`](Self::poll).
 	fn poll_size(
 		&mut self,
 		waiter: &kio::Waiter,
 		broadcast: &moq_net::broadcast::Consumer,
 		size: &mut Size,
 	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
-		if let GroupReading::Fetching(fetching) = &mut self.state {
-			match ready!(kio::Task::poll(fetching, waiter)) {
-				Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			}
-		}
-		let GroupReading::Reading(group, _) = &mut self.state else {
-			unreachable!("fetched above");
-		};
 		loop {
-			match ready!(group.poll_read_frame(waiter)) {
-				Ok(Some(frame)) => {
-					size.frames += 1;
-					size.bytes += frame.payload.len();
+			if let GroupReading::Fetching(fetching) = &mut self.state {
+				match ready!(kio::Task::poll(fetching, waiter)) {
+					Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
+					Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
+					Err(err) => return Poll::Ready(Err(err.into())),
 				}
-				Ok(None) => return Poll::Ready(Ok(Ok(()))),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
+			}
+			let GroupReading::Reading(group, _) = &mut self.state else {
+				unreachable!("fetched above");
+			};
+			let err = match ready!(group.poll_read_frame(waiter)) {
+				Ok(Some(frame)) => {
+					self.counted.frames += 1;
+					self.counted.bytes += frame.payload.len();
+					continue;
+				}
+				Ok(None) => {
+					size.frames += self.counted.frames;
+					size.bytes += self.counted.bytes;
+					return Poll::Ready(Ok(Ok(())));
+				}
+				Err(err) => err,
+			};
+			if is_unservable(&err, broadcast) {
+				return Poll::Ready(Ok(Err(err)));
+			}
+			if !self.refetch(&err) {
+				return Poll::Ready(Err(err.into()));
 			}
 		}
 	}
@@ -3046,33 +3082,37 @@ impl GroupRead {
 	///
 	/// A mid-read cache eviction (the group aged out of the relay while we were reading it) is
 	/// such a miss too. Without this the eviction would surface as a 500; it's really the same
-	/// "group gone" 404 as a fetch-time miss.
+	/// "group gone" 404 as a fetch-time miss. A transient failure mid-read fetches the group once
+	/// more (see [`refetch`](Self::refetch)) rather than failing the read or skipping the group.
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
 		muxer: &mut Muxer,
 		broadcast: &moq_net::broadcast::Consumer,
 	) -> Poll<Result<std::result::Result<Vec<moq_mux::container::Frame>, moq_net::Error>>> {
-		if let GroupReading::Fetching(fetching) = &mut self.state {
-			match ready!(kio::Task::poll(fetching, waiter)) {
-				Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			}
-		}
-		let GroupReading::Reading(group, frames) = &mut self.state else {
-			unreachable!("fetched above");
-		};
-		Poll::Ready(match ready!(muxer.poll_read(waiter, group, frames)) {
-			Ok(frames) => Ok(Ok(frames)),
-			Err(err) => {
-				let miss = net_errors(&err).find(|err| is_unservable(err, broadcast)).cloned();
-				match miss {
-					Some(miss) => Ok(Err(miss)),
-					None => Err(err.into()),
+		loop {
+			if let GroupReading::Fetching(fetching) = &mut self.state {
+				match ready!(kio::Task::poll(fetching, waiter)) {
+					Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
+					Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
+					Err(err) => return Poll::Ready(Err(err.into())),
 				}
 			}
-		})
+			let GroupReading::Reading(group, frames) = &mut self.state else {
+				unreachable!("fetched above");
+			};
+			let err = match ready!(muxer.poll_read(waiter, group, frames)) {
+				Ok(frames) => return Poll::Ready(Ok(Ok(frames))),
+				Err(err) => err,
+			};
+			if let Some(miss) = net_errors(&err).find(|err| is_unservable(err, broadcast)) {
+				return Poll::Ready(Ok(Err(miss.clone())));
+			}
+			let cause = net_errors(&err).next().cloned();
+			if !cause.is_some_and(|cause| self.refetch(&cause)) {
+				return Poll::Ready(Err(err.into()));
+			}
+		}
 	}
 }
 
@@ -3084,8 +3124,8 @@ fn is_unservable(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer)
 /// True if a moq-net error means the group left (or hasn't reached) the relay cache: a 404, not
 /// a 500.
 ///
-/// Matches the named local variants and the stream-scoped codes a moq-lite reset
-/// decodes to after [`StreamError::from_code`](moq_net::StreamError::from_code). IETF has
+/// Matches the stream-scoped codes, whether this side found the miss or a moq-lite reset
+/// decoded to it after [`StreamError::from_code`](moq_net::StreamError::from_code). IETF has
 /// no stream-reset value for a miss (`ietf::error::to_stream_code` sends INTERNAL_ERROR),
 /// so one arrives as `Error::Stream(StreamError::Internal)` and answers 500. Inspect the
 /// variant, not a collapsed integer: session unauthorized and stream delivery-timeout are
@@ -3101,16 +3141,12 @@ fn is_cache_miss(err: &moq_net::Error) -> bool {
 
 /// True if the bound publisher is gone, so a listed segment can never be served.
 ///
-/// An application dropping its producer, or a publisher cancelling a group, leaves it
-/// unservable. A peer's CANCELLED reset reads the same as a local cancel: it is the upstream
-/// giving the group up, as permanent a loss here. A session-scoped cancellation alone can leave
-/// its publisher live, so it only counts once the bound broadcast closed.
+/// An application dropping its producer leaves the track unservable. A CANCELLED stream reads
+/// the same whether this side or an upstream peer chose it, and a peer's ends only that
+/// delivery, so it is not a loss: a publisher giving a group up drops it or answers NotFound.
+/// A cancellation counts only once the bound broadcast closed.
 fn is_gone_publisher(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer) -> bool {
-	broadcast.is_closed()
-		|| matches!(
-			err,
-			moq_net::Error::Dropped | moq_net::Error::Stream(moq_net::StreamError::Cancel)
-		)
+	broadcast.is_closed() || matches!(err, moq_net::Error::Dropped)
 }
 
 /// [`is_cache_miss`] for a group read, which reaches us wrapped in whichever container the track
@@ -3380,7 +3416,10 @@ mod tests {
 			"an IETF stream-reset miss on a live publisher must stay 500"
 		);
 		let cancelled = moq_net::Error::Stream(moq_net::StreamError::Cancel);
-		assert!(is_unservable(&cancelled, &live), "a cancelled group is gone");
+		assert!(
+			!is_unservable(&cancelled, &live),
+			"a CANCELLED stream on a live publisher stays retryable"
+		);
 		assert!(!is_unservable(&ietf_miss, &live));
 
 		drop(producer);

@@ -698,15 +698,19 @@ impl RangeWriter {
 
 	/// Settle the run once its stream ends: the groups after the last one written do not
 	/// exist, except that the last group bounded by an object may still hold later objects.
-	/// A failed stream aborts the group it was writing and refuses the rest for now.
-	fn settle(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+	/// A failed stream aborts the group it was writing and refuses the rest for now: as this
+	/// side's cache policy when the transport evicted it here (`evicted`), else as the peer's reset.
+	fn settle(&mut self, res: Result<(), Error>, evicted: bool) -> Result<(), Error> {
 		let fill = self.fetch.fill.clone();
 		let end = self.fetch.last + 1;
 		let res = match res {
 			Ok(()) => Self::close_group(&mut self.current),
 			Err(err) => {
 				if let Some((_, Some(producer))) = self.current.take() {
-					let _ = producer.abort(err.clone());
+					let _ = match evicted {
+						true => producer.abort_local(err.clone()),
+						false => producer.abort(err.clone()),
+					};
 				}
 				Err(err)
 			}
@@ -8015,7 +8019,7 @@ impl RecvGroupFetch {
 		// Completion and abandonment share the slot lock, so a complete group is never
 		// aborted between finishing it and publishing Done to the request handler.
 		let mut state = self.slot.write().ok();
-		let res = writer.settle(res);
+		let res = writer.settle(res, stream.evicted());
 		if let Some(state) = state.as_mut() {
 			**state = GroupFetch::Done;
 		}
@@ -18174,6 +18178,28 @@ mod stitch_tests {
 		assert!(matches!(receive.await, Err(Error::Stream(crate::StreamError::Evicted))));
 	}
 
+	/// A FETCH stream the transport evicts here is this side's cache policy, so the copy it was
+	/// writing frees its frames, while a peer's reset leaves them lent on to a reader that could
+	/// resume the group elsewhere.
+	#[kio::test]
+	async fn only_a_local_eviction_frees_a_fetched_copy() {
+		for evicted in [false, true] {
+			let mut run = GroupFetchRun::stalled(VERSION, group_fetch_objects(KEY, 0, &[b"0"])).await;
+			let (slot, fetch) = run.slot(None, None).await;
+			let session = run.session.clone();
+			let mut receiving = run.subscriber.clone();
+			let mut receive = std::pin::pin!(receiving.recv_group_fetch(&mut run.stream, slot.clone()));
+			assert!(futures::poll!(&mut receive).is_pending());
+			let lends = fetch.await.expect("the group is cached").lends();
+			session.close(match evicted {
+				true => crate::lite::test_transport::Close::Evicted,
+				false => crate::lite::test_transport::Close::ResetStream(0),
+			});
+			assert!(receive.await.is_err());
+			assert_eq!(lends(), !evicted, "evicted={evicted}");
+		}
+	}
+
 	#[kio::test]
 	async fn internal_group_fetch_setup_cancellation_is_cancel() {
 		let mut run = GroupFetchRun::new(VERSION, Vec::new()).await;
@@ -18191,6 +18217,8 @@ mod stitch_tests {
 		subscriber: Subscriber,
 		stream: Reader<crate::transport::boxed::RecvStream, Version>,
 		track: track::Producer,
+		/// The scripted peer, which can still end the stream once it went quiet.
+		session: ScriptedSession,
 		_tasks: (Tasks, TaskSet),
 	}
 
@@ -18230,6 +18258,7 @@ mod stitch_tests {
 				subscriber,
 				stream: Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 				track,
+				session,
 				_tasks: tasks,
 			}
 		}

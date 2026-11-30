@@ -4915,6 +4915,14 @@ impl Consumer {
 		asking(self.expiry.as_ref())
 	}
 
+	/// Ask, once the copy ends, whether it lent its committed frames on rather than freeing
+	/// them; asking holds the hand-off a reader that could resume it elsewhere shares.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn lends(&self) -> impl Fn() -> bool + use<> {
+		let handoff = self.handoff();
+		move || handoff.head().is_some()
+	}
+
 	/// The hand-off of this copy's head, shared by every reader that could resume it
 	/// elsewhere.
 	pub(super) fn handoff(&self) -> Arc<Handoff> {

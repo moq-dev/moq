@@ -25,6 +25,8 @@ pub struct SinkError {
 	code: u32,
 	/// The peer reset this one stream with this code, rather than failing the session.
 	stream: Option<u32>,
+	/// The transport evicted this one stream here, carrying no code.
+	evicted: bool,
 }
 
 impl std::fmt::Display for SinkError {
@@ -36,10 +38,17 @@ impl std::fmt::Display for SinkError {
 impl std::error::Error for SinkError {}
 
 impl crate::transport::Error for SinkError {
+	fn close_kind(&self) -> crate::transport::CloseKind {
+		match self.evicted {
+			true => crate::transport::CloseKind::Evicted,
+			false => crate::transport::CloseKind::Transport,
+		}
+	}
+
 	fn session_error(&self) -> Option<(u32, String)> {
-		match self.stream {
-			Some(_) => None,
-			None => Some((self.code, "closed".to_string())),
+		match (self.stream, self.evicted) {
+			(None, false) => Some((self.code, "closed".to_string())),
+			_ => None,
 		}
 	}
 
@@ -117,6 +126,7 @@ impl Log {
 			.map(|closed| SinkError {
 				code: closed.expect("closed"),
 				stream: None,
+				evicted: false,
 			})
 	}
 
@@ -440,6 +450,7 @@ impl poll::SendStream for SinkSend {
 			return Poll::Ready(Err(SinkError {
 				code,
 				stream: Some(code),
+				evicted: false,
 			}));
 		}
 		match self.finished && !self.unacked_fin {
@@ -996,6 +1007,8 @@ pub enum Close {
 	Reset,
 	/// Reset just this stream with a code, as a peer that gave up on one stream would.
 	ResetStream(u32),
+	/// Fail the read as the transport evicting this stream under receive pressure does.
+	Evicted,
 }
 
 impl poll::Chunks for Script {
@@ -1019,6 +1032,10 @@ impl poll::Chunks for Script {
 				Some(Close::Reset) => Poll::Ready(Err(SinkError::default())),
 				Some(Close::ResetStream(code)) => Poll::Ready(Err(SinkError {
 					stream: Some(code),
+					..Default::default()
+				})),
+				Some(Close::Evicted) => Poll::Ready(Err(SinkError {
+					evicted: true,
 					..Default::default()
 				})),
 				None => self.log.poll_closed(waiter).map(Err),
