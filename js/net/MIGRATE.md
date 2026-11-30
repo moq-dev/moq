@@ -56,12 +56,11 @@ datagram consumers. No application API or wire encoding changes are required.
 
 Create a datagram track with `broadcast.createDatagrams(name, info)` and read it with
 `broadcast.datagrams(name)`. Replace `Track.Producer.appendDatagram(timestamp, payload)`
-with `Datagram.Producer.append(timestamp, payload)`, `insertDatagram(sequence, timestamp, payload)`
-with `insert({ sequence, timestamp, payload })`, and `Subscriber.recvDatagram()` or
+with `Datagram.Producer.write({ timestamp, payload })`, and `Subscriber.recvDatagram()` or
 `Ordered.recvDatagram()` with `Datagram.Consumer.recv()`. The payload type is now
 `Datagram.Datagram`, replacing `Track.Datagram`.
 
-Stream and datagram tracks may share a name, with separate sequence counters. Datagram
+Stream and datagram tracks may share a name. A datagram is keyed by its timestamp alone. Datagram
 consumers start live, have only a priority (`setPriority`), and have no range, order,
 compression, FETCH, or cache API. `finish()` drains existing readers; `abort(error)`
 fails them immediately. Close consumers when done.

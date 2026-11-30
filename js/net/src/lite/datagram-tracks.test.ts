@@ -1,13 +1,13 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as clock from "@moq/clock";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { SessionCode } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
@@ -387,6 +387,45 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				remote.close();
 				client.abort();
 				server.abort();
+				source.close();
+			}
+		});
+	}
+}
+
+// A lite-05/06 subscription counts each datagram it receives in its tail, since its end covers the
+// datagram's key beside the stream's groups, so a stream track ending below a datagram's key never
+// waits out the tail grace for a group that cannot come, whether or not anything reads the datagrams.
+for (const alpn of [ALPN_05, ALPN_06]) {
+	for (const finishedFirst of [false, true]) {
+		test(`${alpn}, datagram track finished first ${finishedFirst}: a stream track's end counts the datagrams it covers`, async () => {
+			using clock = manual();
+			const source = new Origin();
+			const publication = source.route(path, { hidden: true });
+			const datagrams = defined(publication.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+			const track = defined(publication.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+			publication.announce();
+			const pair = createMockTransportPair(alpn);
+			const peers = await Promise.all([
+				connect({ url, transport: pair.client }),
+				accept({ url, transport: pair.server, publish: source.consume() }),
+			]);
+			const remote = wireOf(peers[0]).consume(path);
+			const grouped = remote.track("audio").subscribe();
+			try {
+				track.writeFrame({ timestamp: Timestamp.fromMillis(1), payload: new Uint8Array([9]) });
+				expect((await grouped.recvGroup())?.start).toBe(1n);
+				while (datagrams.priority.peek() !== 0) await datagrams.priority.changed();
+				// A key far above the stream's groups, which the end must cover.
+				datagrams.write({ timestamp: Timestamp.fromMillis(500), payload: new Uint8Array([1]) });
+				await clock.advance(Duration.millis(50));
+				if (finishedFirst) datagrams.finish();
+				track.finish();
+				expect(await settlesWithin(grouped.recvGroup(), clock, Duration.millis(500))).toBe(true);
+			} finally {
+				grouped.close();
+				remote.close();
+				for (const peer of peers) peer.abort();
 				source.close();
 			}
 		});

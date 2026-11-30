@@ -46,9 +46,8 @@ pub const MAX_GROUPED_PLAINTEXT: usize = MAX_GROUPED_PAYLOAD - TAG_LEN;
 /// moq-lite datagram body cap, including its header.
 pub(crate) const MAX_DATAGRAM_BODY: usize = 1200;
 
-/// Widest moq-lite datagram header. Lite-07's is a Type and two varints, and moq-transport's
-/// `OBJECT_DATAGRAM` is similar; the bound stays at the lite-05/06 width, one Subscribe ID,
-/// Sequence, and Timestamp of 9 bytes each, so a hop's choice never changes the cap.
+/// The header bytes a datagram's cap reserves: a fixed 28, more than any version's widest
+/// header, so a hop's choice never changes the cap.
 pub(crate) const MAX_DATAGRAM_HEADER: usize = 28;
 
 /// Largest protected datagram payload: the body cap minus the widest header.

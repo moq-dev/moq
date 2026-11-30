@@ -199,7 +199,7 @@ Protected payload length is `len(plaintext) + 16`.
 A publisher MUST refuse plaintext whose protected payload exceeds the transport limit (`oversize`) before transmission:
 
 - **Grouped frames**: at most `32 MiB - 16` bytes (matching the interoperable 32 MiB grouped-frame cap).
-- **Datagrams**: at most `1200 - 28 - 16 = 1156` bytes, reserving 28 bytes for the widest datagram header (three 9-byte varints, as moq-lite-05/06's Subscribe ID, Sequence, and Timestamp; moq-lite-07 and MOQT need less).
+- **Datagrams**: at most `1200 - 28 - 16 = 1156` bytes, reserving a fixed 28 bytes for the datagram header, more than any version's widest, so a hop's choice never changes the cap.
 
 ## Catalogs
 Catalogs (e.g., {{hang}} `catalog.json` or MSF `catalog`) are ordinary tracks published under their derived physical names.

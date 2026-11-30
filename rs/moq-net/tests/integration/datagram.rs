@@ -863,6 +863,64 @@ async fn a_stream_tracks_datagram_sent_between_its_answer_and_end_arrives() {
 	}
 }
 
+/// A lite-05/06 subscription counts each datagram it receives in its tail, since its end covers
+/// the datagram's key beside the stream's groups, so a stream track ending below a datagram's key
+/// never waits out the tail grace for a group that cannot come, with or without a datagram reader.
+#[kio::test]
+async fn a_legacy_end_counts_the_datagrams_it_covers() {
+	for version in ["moq-lite-05", "moq-lite-06"] {
+		for finished_first in [false, true] {
+			let chain = Chain::new(&[version]).await;
+			let mut track = chain
+				.publication
+				.broadcast()
+				.create_track(TRACK, moq_net::track::Info::default().with_timescale(Timescale::MILLI))
+				.unwrap();
+			let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
+			let remote = chain.remote().await;
+			let mut subscriber = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(None))
+				.await
+				.expect("subscribe timeout")
+				.unwrap_or_else(|err| panic!("{version}: {err:?}"));
+			kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(0)))
+				.await
+				.unwrap_or_else(|_| panic!("{version}: the subscription never carried the datagrams"));
+			track.write_frame(millis(1), &b"frame"[..]).unwrap();
+			let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("a group");
+			group.read_frame().await.unwrap().expect("a frame");
+
+			// A datagram key far above the stream's groups, which the end must cover.
+			producer
+				.write(moq_net::datagram::Datagram::new(millis(500), &b"late"[..]))
+				.unwrap();
+			// Let the datagram cross before the end does.
+			kio::clock::sleep(Duration::from_millis(50)).await;
+			if finished_first {
+				producer.finish();
+			}
+			let started = kio::clock::now();
+			let _track = track.finish().unwrap();
+			assert!(
+				kio::clock::timeout(TIMEOUT, subscriber.recv_group())
+					.await
+					.expect("end timeout")
+					.unwrap()
+					.is_none(),
+				"{version}"
+			);
+			assert!(
+				kio::clock::now() - started < Duration::from_millis(500),
+				"{version}, datagram track finished first: {finished_first}: the end waited {:?} for the datagram's key",
+				kio::clock::now() - started
+			);
+		}
+	}
+}
+
 /// Ending a track must preserve its queued datagrams across the receiver's budget.
 #[kio::test]
 async fn an_ietf_datagram_burst_sent_with_its_end_arrives() {

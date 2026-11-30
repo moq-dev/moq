@@ -1486,6 +1486,14 @@ impl Subscriber {
 			return Ok(None);
 		}
 		let dg = lite::Datagram::decode(payload, self.version)?;
+		// Lite-05/06 key a datagram in the groups' space, where its subscription's end counts it
+		// as owed no stream, whether or not anything reads the datagram track.
+		if let Some(sequence) = dg.sequence
+			&& let Some(entry) = self.subscribes.lock().get(&dg.subscribe)
+			&& let Ok(mut tail) = entry.tail.write()
+		{
+			tail.account(sequence..sequence.saturating_add(1), self.runtime.now());
+		}
 		let Some((mut producer, timescale)) = self.datagram_target(dg.subscribe) else {
 			return Ok(Some(dg.subscribe));
 		};

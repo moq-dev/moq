@@ -3041,7 +3041,7 @@ export class Publisher {
 	async #runDatagrams(
 		track: datagram.Consumer,
 		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number>; keys?: DatagramKeys },
-	): Promise<bigint> {
+	): Promise<void> {
 		if (!this.#datagramWriter) throw new Error("transport does not support datagrams");
 		const info = await track.info();
 		const priority = options.priority ?? hooks.datagramPriority(track);
@@ -3051,16 +3051,14 @@ export class Publisher {
 		const left = hooks.datagramClosed(track);
 		const { writer } = sender;
 		const maxSize = Math.min(DatagramMessage.MAX_SIZE, DatagramStream.maxDatagramSize(this.#quic));
-		let end = 0n;
 		try {
 			for (;;) {
 				const next = await hooks.recvDatagramWire(track);
-				if (!next) return end;
+				if (!next) return;
 				const { datagram, wire } = next;
 				// The key before any rescaling, so datagrams a microsecond apart keep distinct
 				// sequences on a version that carries one.
 				const sequence = wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value);
-				end = max(end, sequence + 1n);
 				// An old subscription uses its stream track's timescale for both kinds. Without one
 				// the track is a scale-less lite-07 one, whose timestamp goes out bare.
 				const timestamp = wireTime(datagram.timestamp, options.stamp ?? {});
@@ -3084,10 +3082,11 @@ export class Publisher {
 				const reason = left.peek();
 				if (reason !== undefined) {
 					if (reason) throw reason;
-					return end;
+					return;
 				}
-				await writer.write(body);
+				// Counted as it is handed over, since the end may settle while the write is pending.
 				if (!hasDatagramTracks(this.version)) options.keys?.record(sequence);
+				await writer.write(body);
 			}
 		} finally {
 			dispose();

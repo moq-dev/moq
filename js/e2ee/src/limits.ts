@@ -55,7 +55,7 @@ export const MAX_GROUPED_PLAINTEXT = MAX_GROUPED_PAYLOAD - TAG_LEN;
 /** moq-lite datagram body cap, including Type, Subscribe ID, and Timestamp. */
 export const MAX_DATAGRAM_BODY = 1200;
 
-/** Widest moq-lite datagram header, sized for legacy lite-05/06's Subscribe ID, Sequence and Timestamp as 9-byte varints plus a Type byte. */
+/** The header bytes a datagram's cap reserves: a fixed 28, more than any version's widest header, so a hop's choice never changes the cap. */
 export const MAX_DATAGRAM_HEADER = 28;
 
 /** Largest protected datagram payload: the body cap minus the widest header. */

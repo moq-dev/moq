@@ -2625,11 +2625,7 @@ impl Request for SubscribeServe {
 					// One datagram a step, beside the groups.
 					let sent = match &mut run.datagrams {
 						Some(datagrams) => match datagrams.poll_send(shared, waiter) {
-							Poll::Ready(true) => true,
-							Poll::Ready(false) => {
-								run.datagrams = None;
-								false
-							}
+							Poll::Ready(sent) => sent,
 							Poll::Pending => false,
 						},
 						None => false,
@@ -2892,7 +2888,9 @@ impl Drop for DatagramHold {
 /// one subscription carries both kinds there. A subscriber keeps the kind it asked for.
 struct LegacyDatagrams {
 	demand: bool,
-	consumer: datagram::Consumer,
+	/// The datagram track, released once it ends so its demand goes, while the keys sent stay
+	/// for the subscription's end.
+	consumer: Option<datagram::Consumer>,
 	id: u64,
 	priority: i8,
 	/// The stream track's timescale, which TRACK_INFO declared for the subscription and so
@@ -2917,7 +2915,7 @@ impl LegacyDatagrams {
 		}
 		Some(Self {
 			demand,
-			consumer,
+			consumer: Some(consumer),
 			id,
 			priority,
 			timescale,
@@ -2937,8 +2935,10 @@ impl LegacyDatagrams {
 	/// Move the datagrams to the subscriber's new `priority`.
 	fn steer(&mut self, priority: i8) {
 		self.priority = priority;
-		if self.demand {
-			self.consumer.set_priority(priority);
+		if self.demand
+			&& let Some(consumer) = &mut self.consumer
+		{
+			consumer.set_priority(priority);
 		}
 		if let Some(send) = &mut self.send {
 			send.steer(priority);
@@ -2949,18 +2949,38 @@ impl LegacyDatagrams {
 	/// name with no datagram track or a sequence the wire cannot carry. The subscription
 	/// goes on either way.
 	fn poll_send(&mut self, shared: &Shared, waiter: &kio::Waiter) -> Poll<bool> {
+		let Some(consumer) = &mut self.consumer else {
+			return Poll::Ready(false);
+		};
 		if self.send.is_none() {
-			let Ok(info) = ready!(self.consumer.poll_info(waiter)) else {
+			let Ok(info) = ready!(consumer.poll_info(waiter)) else {
+				self.consumer = None;
 				return Poll::Ready(false);
 			};
 			let info = info.with_timescale(self.timescale);
-			let stats = self.consumer.delegate();
+			let stats = consumer.delegate();
 			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
 		}
-		let send = self.send.as_mut().expect("set above");
-		match ready!(self.consumer.poll_recv_wire(waiter)) {
-			Ok(Some((datagram, wire))) => Poll::Ready(send.send(datagram, wire).is_ok()),
-			Ok(None) | Err(_) => Poll::Ready(false),
+		self.poll_next(waiter)
+	}
+
+	/// [`Self::poll_send`] once the sender is set.
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<bool> {
+		let (Some(consumer), Some(send)) = (&mut self.consumer, &mut self.send) else {
+			return Poll::Ready(false);
+		};
+		match ready!(consumer.poll_recv_wire(waiter)) {
+			Ok(Some((datagram, wire))) => {
+				let sent = send.send(datagram, wire).is_ok();
+				if !sent {
+					self.consumer = None;
+				}
+				Poll::Ready(sent)
+			}
+			Ok(None) | Err(_) => {
+				self.consumer = None;
+				Poll::Ready(false)
+			}
 		}
 	}
 }
@@ -10710,6 +10730,36 @@ mod serve_group_test {
 			assert_eq!(end, 1_234_568);
 			assert_eq!(spans, [0..1, 3..1_234_567]);
 		}
+	}
+
+	/// A datagram track that ends before its stream track keeps the keys it sent for the
+	/// stream's end, so a client that took a datagram never sees an end at or below it.
+	#[kio::test]
+	async fn legacy_datagram_keys_outlive_their_track() {
+		let mut producer = datagram::Info::default().with_timescale(crate::Timescale::MILLI).produce("events");
+		let session = SinkSession::new(Log::default()).with_datagrams(1200);
+		let mut legacy = LegacyDatagrams {
+			demand: false,
+			consumer: Some(producer.consume()),
+			id: 0,
+			priority: 0,
+			timescale: Some(crate::Timescale::MILLI),
+			send: Some(datagram_send(Version::Lite06, session)),
+		};
+		producer
+			.write(crate::datagram::Datagram::new(
+				Timestamp::new(20, crate::Timescale::MILLI).unwrap(),
+				"d",
+			))
+			.unwrap();
+		let waiter = kio::Waiter::noop();
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(true));
+		producer.finish();
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
+		assert!(legacy.consumer.is_none(), "the ended track's demand is released");
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
+		// The stream ends at 5 while key 20 went out: the end covers it.
+		assert_eq!(legacy.settle(5), (21, vec![5..20]));
 	}
 
 	/// SUBSCRIBE_END covers the highest datagram key without moving the stream track's own end,
