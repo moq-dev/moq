@@ -60,20 +60,13 @@ backfill` now also builds mirror tags proxy.golang.org does not list from
 their trees with `sh/go/modzip`. Built from the mirror's `v0.4.27` tree, modzip
 reproduces the hash sum.golang.org pinned for it.
 
+Cleared 2026-11-29 (/quest-run): moq-dev/moq#9844 is on `release`, and
+`https://go.moq.dev/moq.dev/moq-ffi/@v/list` lists v0.4.28, the mirror's
+newest tag. Only the next `moq-ffi` release through go.moq.dev and the
+mirror's archive remain.
+
 ## Waiting
 
-- moq-dev/moq: [#9844](https://github.com/moq-dev/moq/pull/9844) merges into
-  `release`, so the next `moq-ffi` tag publishes to go.moq.dev. Done when
-  `git show origin/release:sh/go/ffi-origin.sh` succeeds.
-- Maintainer (PC): publish `moq.dev/moq-ffi` v0.4.28, which only the
-  moq-dev/moq-go-ffi mirror holds, to go.moq.dev, with any later tag the
-  mirror took before `release` carried the go.moq.dev publisher. An agent has no key that writes
-  the `go-moq-dev` bucket. From a `main` checkout's dev shell plus rclone
-  (`nix shell .#packaging`), with an R2 token that writes `go-moq-dev`
-  exported as `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, run
-  `just infra go backfill` then `just infra go verify --proxy direct`. Done
-  when `curl -fsS https://go.moq.dev/moq.dev/moq-ffi/@v/list` lists v0.4.28
-  and the mirror's newest tag.
 - Maintainer (action): once a `moq-ffi` release publishes through go.moq.dev
   (its `Publish to go.moq.dev` step succeeds), archive the
   moq-dev/moq-go-ffi mirror with `gh repo archive moq-dev/moq-go-ffi --yes`. Done when

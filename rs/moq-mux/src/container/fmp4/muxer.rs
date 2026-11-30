@@ -7,7 +7,7 @@ use bytes::Bytes;
 use hang::catalog::{AudioConfig, Container as CatalogContainer, VideoCodec, VideoConfig};
 use moq_net::Timestamp;
 
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::codec::av1;
 use crate::container::Frame;
 use crate::container::source::{
@@ -54,7 +54,7 @@ enum Kind {
 /// group has been [`read`](Self::read) to resolve the missing fields from a keyframe.
 pub struct Muxer {
 	kind: Kind,
-	container: HangContainer,
+	container: HangWire,
 	transform: Option<VideoTransform>,
 	/// Resolved codec config record: the catalog `description`, or synthesized by the
 	/// transform from in-band parameter sets.
@@ -380,7 +380,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -422,7 +422,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Video));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(10_066_000).unwrap())).unwrap();
@@ -445,7 +445,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,

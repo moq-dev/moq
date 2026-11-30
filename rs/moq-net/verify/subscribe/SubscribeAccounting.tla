@@ -34,7 +34,7 @@
 (* strictly inside the span, which the publisher then records as told, and *)
 (* a drop of a group the publisher holds whole names the span. Every skip  *)
 (* goes out as a SUBSCRIBE_DROP(SKIP). The track records a start inside a  *)
-(* group's span skipped (`append_group`, or a copy's GROUP_END), and the   *)
+(* group's span skipped (`append_key`, or a copy's GROUP_END), and the   *)
 (* cursor skips it where nothing told it yet, as when the group's stream   *)
 (* was dropped before the group finished.                                  *)
 (*                                                                         *)
@@ -45,6 +45,10 @@
 (* expiry, eviction, and preemption, and when a group finishes whole and   *)
 (* where it ends. Under `Pressure`, so is when the pool's debt folds the   *)
 (* publisher's record of the group.                                        *)
+(*                                                                         *)
+(* A start is its group's frame 0 timestamp, and a group exists from its   *)
+(* first frame, so a group `Finish` ends whole holds a frame. Frames       *)
+(* themselves are left out.                                                *)
 (*                                                                         *)
 (* Scope: the subscription is already started (SUBSCRIBE_START) and covers *)
 (* every start in `Groups`; ranges, fills, and frames are left out.       *)
@@ -183,7 +187,7 @@ CursorGiveUp(g, kind) ==
     /\ UNCHANGED <<late, ends, outq, folded, streams, subVars>>
 
 \* The cursor reaches a start inside a whole group's span, which the track records
-\* skipped (`append_group`, or a copy's GROUP_END), and skips it where nothing told it yet.
+\* skipped (`append_key`, or a copy's GROUP_END), and skips it where nothing told it yet.
 CursorHole(x) ==
     /\ outq = <<>>
     /\ cur[x] = "inner"

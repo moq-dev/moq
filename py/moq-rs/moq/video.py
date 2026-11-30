@@ -16,8 +16,8 @@ from moq_ffi import (
     MoqVideoProducerOptions,
     MoqVideoRead,
 )
+from moq_ffi import MoqVideoEncoderBackend as EncoderBackend
 from moq_ffi import MoqVideoEncoderInput as EncoderInput
-from moq_ffi import MoqVideoEncoderKind as EncoderKind
 from moq_ffi import MoqVideoEncoderOutput as EncoderOutput
 from moq_ffi import MoqVideoFrameRate as FrameRate
 from moq_ffi import MoqVideoPixelFormat as PixelFormat
@@ -310,7 +310,7 @@ __all__ = [
     "DecoderOutput",
     "Encoder",
     "EncoderInput",
-    "EncoderKind",
+    "EncoderBackend",
     "EncoderOutput",
     "End",
     "Frame",

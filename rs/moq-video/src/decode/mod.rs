@@ -29,7 +29,7 @@ mod vui;
 
 pub use backend::{Codec, NAMES};
 pub use consumer::{Consumer, Delay, Options, Read, Start};
-pub use decoder::{Config, Decoder, Kind};
+pub use decoder::{Backend, Config, Decoder};
 pub use sink::Sink;
 
 #[cfg(test)]

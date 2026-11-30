@@ -33,7 +33,7 @@ pub(super) fn stpp(body: &[u8]) -> Result<bool, Error> {
 }
 
 pub(super) struct Track {
-	pub producer: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::TextConfig>,
+	pub producer: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::TextConfig>,
 	pub format: Format,
 	pub defaults: sample::Defaults,
 	pub timescale: Timescale,
