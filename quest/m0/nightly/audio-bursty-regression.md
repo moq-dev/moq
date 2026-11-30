@@ -123,6 +123,26 @@ without a substitute for those drops. What remains is step 4's fix for both path
 lite-05/06 subscription's drop window, and its front's reach below a copy's feed start, at the
 group a no-start join is placed at under its budget, not at key 0.
 
+Decided 2026-11-30 (maintainer, /quest-run): ✅ start the drop window and front reach at the
+budget join (rejected: land the partial fix plus a follow-up quest; the no-SUBSCRIBE_DROP
+fallback plus a grace substitute)
+
+Measured 2026-11-30, after `ee8c4751f0` (the drop floor: lite-05/06 drops below where delivery
+starts are held until a served group lowers the start, and a budget change names the history the
+copy vouches for once):
+
+| Variant | Run | chromium opus bursty: target p95, trimmed ms/min | native opus bursty | Longest chromium arrival gap |
+| --- | --- | --- | --- | --- |
+| drop floor, 20 ms groups | [46530159981](https://github.com/moq-dev/moq/actions/runs/46530159981) | 502, 301 (fail) | 392, 0 (fail, budget 350) | 323 ms |
+| drop floor, 20 ms groups, rerun | [46530165421](https://github.com/moq-dev/moq/actions/runs/46530165421) | 402, 0 (fail, budget 400) | 392, 0 (fail, budget 350) | 176 ms |
+| drop floor, 20 ms, lite-07 publishers, lite-06 players | [46530170138](https://github.com/moq-dev/moq/actions/runs/46530170138) | 762, 560 (fail) | 732, 540 (fail) | 564 ms |
+
+The most drops within 100 ms of a widening fell from 473 (chromium) and 270 (native) on main to
+about 110 and 6, so the widening bursts are gone, but the 20 ms bursty rows still miss their
+budgets by a few ms with nothing trimmed. The 20 ms runs on main and on every variant here also
+fail the mild, step, and wide opus rows, so 20 ms groups miss these budgets for a reason beyond the
+widening drops.
+
 [lite07-finalize](/quest/m2/lite07-finalize.md) and
 [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md), the other two quests the
 maintainer's note names, are not under Required because an m0 quest may not require a later
