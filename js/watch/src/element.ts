@@ -453,8 +453,8 @@ export default class MoqWatch extends HTMLElement {
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
 		this.#connected = true;
-		const group = this.parentElement?.closest("moq-sync");
-		this.#shared.set(group instanceof MoqSync ? group.sync : undefined);
+		const group = enclosingSync(this);
+		this.#shared.set(group?.sync);
 		this.#update();
 		this.style.display = "block";
 		this.style.position = "relative";
@@ -805,6 +805,20 @@ function parseCap(value: string | null): Duration {
 	const parsed = parseDuration(value);
 	if (parsed !== undefined) return parsed;
 	throw new Error(`moq-sync: invalid cap="${value}", expected a duration like "10s"`);
+}
+
+// The `<moq-sync>` holding `element`, looking past the shadow root of any component in between, as
+// a `<camera-tile>` that renders its `<moq-watch>` in its own shadow DOM.
+function enclosingSync(element: Element): MoqSync | undefined {
+	let node: Element | null = element.parentElement;
+	let root: Node = element.getRootNode();
+	for (;;) {
+		const group = node?.closest("moq-sync");
+		if (group) return group instanceof MoqSync ? group : undefined;
+		if (!("host" in root)) return undefined;
+		node = (root as ShadowRoot).host;
+		root = node.getRootNode();
+	}
 }
 
 // `<moq-sync>`'s default style in each document or shadow root holding one: a document's

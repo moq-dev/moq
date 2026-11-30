@@ -108,7 +108,8 @@ Wrap several `<moq-watch>` in a `<moq-sync>` to show the same capture instant in
 every one of them, such as a camera wall or the angles of one event. Each
 broadcast is placed on one timeline through its catalog's
 [`sync.clock`](/concept/hang), so the cameras' clocks must agree (NTP is enough)
-and each publisher must advertise one.
+and each publisher must advertise one. A `<moq-watch>` that a component renders
+in its own shadow DOM joins the `<moq-sync>` holding that component.
 
 ```html
 <moq-sync style="display: grid; grid-template-columns: 1fr 1fr">

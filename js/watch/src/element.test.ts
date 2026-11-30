@@ -170,7 +170,10 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: { closest(selector: string): unknown } | null;
 		connection: { enabled: { peek(): boolean } };
-		sync: { out: { error: { peek(): Error | undefined }; outOfSync: { peek(): boolean } } };
+		sync: {
+			in: { sync: { peek(): unknown } };
+			out: { error: { peek(): Error | undefined }; outOfSync: { peek(): boolean } };
+		};
 		delay: unknown;
 		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
 		connectedCallback(): void;
@@ -191,6 +194,16 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
 		expect(watch.sync.out.outOfSync.peek()).toBe(true);
 		expect(reported).toEqual([watch.sync.out.error.peek()]);
+
+		// Rendered in a component's shadow root, inside the group: it still finds it.
+		watch.disconnectedCallback();
+		watch.parentElement = { closest: () => null };
+		const host = { closest: () => group, getRootNode: () => document };
+		(watch as unknown as { root: unknown }).root = { host };
+		watch.connectedCallback();
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		(watch as unknown as { root: unknown }).root = undefined;
 
 		// Moved out of the group, nothing refuses it.
 		watch.disconnectedCallback();
