@@ -1,8 +1,8 @@
-# Consolidate QMux and moq-quic state machines and verify them
+# Consolidate QMux and kuic state machines and verify them
 
 ## Goal
 
-Eliminate the remaining duplicated connection and async handle state machines between `rs/qmux`, `rs/moq-quic`, `rs/moq-tokio`, and `rs/moq-uring`, and prove the unified state machines with pure `kio::model` checks and deterministic Rust-to-JS wire conformance vectors.
+Eliminate the remaining duplicated connection and async handle state machines between `rs/qmux`, `rs/kuic`, `rs/moq-tokio`, and `rs/moq-uring`, and prove the unified state machines with pure `kio::model` checks and deterministic Rust-to-JS wire conformance vectors.
 
 Boundaries and non-goals: no wire breaks, no breaking public API changes, and no WASM compilation of `js/qmux`.
 
@@ -20,4 +20,4 @@ Joins `m4` (behind the release cut) because consolidation and formal proofs are 
 ## Related
 
 - [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - builds on the shared handle layer later
-- [Fuzz and benchmark coverage for moq-quic](/quest/m4/quic-fuzz-and-bench-coverage.md) - complementary `moq-quic` mux fuzz target
+- [Fuzz and benchmark coverage for kuic](/quest/m4/quic-fuzz-and-bench-coverage.md) - complementary `kuic` mux fuzz target

@@ -1,6 +1,6 @@
 //! rind cryptography shared by native MoQ applications.
 //!
-//! This module re-exports `moq_crypto::provider`, so moq-quic, qmux, and moq-uring share one provider.
+//! This module re-exports `moq_crypto::provider`, so kuic, qmux, and moq-uring share one provider.
 
 pub use moq_crypto::provider::{Provider, install_default, provider};
 

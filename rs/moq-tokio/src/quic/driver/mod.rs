@@ -1,9 +1,9 @@
-//! An async QUIC driver: [`moq_quic`]'s state machine on tokio sockets and timers.
+//! An async QUIC driver: [`kuic`]'s state machine on tokio sockets and timers.
 //!
 //! Public only with the `test-support` feature, for tests, benches, and the QUIC interop
 //! example: it can change in any release. MoQ sessions reach it through `connect` and `listen`.
 //!
-//! It exposes moq-quic streams and datagrams with:
+//! It exposes kuic streams and datagrams with:
 //! [`send::Group`]s that schedule streams and datagrams together, [`send::Stream::reset_at`] to
 //! keep a prefix reliable, [`recv::Stream::poll_lease`] to hold receive credit until a message is
 //! complete, and [`connection::Connection::set_limits`] to change flow control on a live connection.
@@ -67,8 +67,8 @@ mod work_limiter;
 pub(crate) use kio::clock::Instant;
 pub(crate) use std::time::Duration;
 
-pub use moq_quic::{ConfigError, Limits, LimitsError, Rate, VarInt, client, crypto, server, stream, transport};
-pub(crate) use moq_quic::{EcnCodepoint, Transmit};
+pub use kuic::{ConfigError, Limits, LimitsError, Rate, VarInt, client, crypto, server, stream, transport};
+pub(crate) use kuic::{EcnCodepoint, Transmit};
 
 pub(crate) use crate::quic::driver::runtime::{Slot, wrap_udp_socket};
 
@@ -81,7 +81,7 @@ pub(crate) enum ConnectionEvent {
 		error_code: VarInt,
 		reason: String,
 	},
-	Proto(moq_quic::ConnectionEvent),
+	Proto(kuic::ConnectionEvent),
 	/// The endpoint switched sockets
 	#[cfg(test)]
 	Rebind,

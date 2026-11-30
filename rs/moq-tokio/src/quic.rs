@@ -122,12 +122,12 @@ impl std::str::FromStr for CongestionControl {
 }
 
 /// The controller factory a QUIC transport config holds, so every runtime builds the same one.
-impl From<CongestionControl> for std::sync::Arc<dyn moq_congestion::Factory + Send + Sync> {
+impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
-			CongestionControl::Bbr => std::sync::Arc::new(moq_congestion::bbr3::Config::default()),
-			CongestionControl::Cubic => std::sync::Arc::new(moq_congestion::cubic::Config::default()),
-			CongestionControl::Unlimited => std::sync::Arc::new(moq_congestion::Unlimited),
+			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
+			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
+			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
 		}
 	}
 }
@@ -589,9 +589,9 @@ impl Config {
 		self.validate_limits()
 	}
 
-	/// Reject limits QUIC cannot advertise, through moq-quic's own checks.
+	/// Reject limits QUIC cannot advertise, through kuic's own checks.
 	fn validate_limits(&self) -> crate::Result<()> {
-		use moq_quic::{ConfigError, LimitsError};
+		use kuic::{ConfigError, LimitsError};
 
 		// Zero credits nothing, so it would wedge the connection rather than tighten it, and
 		// `Limits` would read it as unset. Refuse it here, where the message can name the knob.
@@ -609,7 +609,7 @@ impl Config {
 		}
 
 		let resolved = self.resolve();
-		let mut transport = moq_quic::transport::Config::default();
+		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
 		transport.ping_interval = resolved.ping_interval;
@@ -688,7 +688,7 @@ pub struct Resolved {
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
 	/// PING interval, or `None` to derive it from the negotiated idle timeout with
-	/// [`moq_quic::transport::ping_interval`].
+	/// [`kuic::transport::ping_interval`].
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
 	pub ping_interval: Option<Duration>,
@@ -699,7 +699,7 @@ pub struct Resolved {
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (moq-quic's connection window is unlimited), so every runtime
+	/// differ (kuic's connection window is unlimited), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
@@ -718,11 +718,11 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
-	/// The flow-control limits as moq-quic and qmux spell them.
-	pub fn limits(&self) -> moq_quic::Limits {
+	/// The flow-control limits as kuic and qmux spell them.
+	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
 
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
@@ -787,7 +787,7 @@ mod tests {
 	/// Against a peer whose idle timeout is no shorter than ours.
 	#[test]
 	fn ping_interval_derives_from_the_idle_timeout() {
-		let derived = |quic: Resolved| moq_quic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		let derived = |quic: Resolved| kuic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
 		// Zero idle seconds stands for `none`.
 		let interval = |idle: u64, ping_interval: Option<Duration>| {
 			derived(

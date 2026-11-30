@@ -773,7 +773,7 @@ pub(crate) struct Request {
 	/// shared runtime, so a task on this worker applies them to the connection.
 	caps: kio::Producer<Option<auth::Caps>>,
 	/// What [`ok`](crate::incoming::Incoming::ok) applies before answering SETUP.
-	quic_limits: moq_quic::Limits,
+	quic_limits: kuic::Limits,
 }
 
 impl crate::incoming::Incoming for Request {
@@ -831,7 +831,7 @@ impl crate::incoming::Incoming for Request {
 		}))
 	}
 
-	fn with_quic_limits(mut self, limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(mut self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		limits.validate()?;
 		self.quic_limits = limits;
 		Ok(self)

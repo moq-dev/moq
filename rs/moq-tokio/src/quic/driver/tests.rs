@@ -18,7 +18,7 @@ use crate::quic::driver::Duration;
 use crate::quic::driver::runtime::{AsyncUdpSocket, wrap_udp_socket};
 use bytes::{Buf, Bytes};
 use kio::clock::{sleep, timeout};
-use moq_quic::RandomConnectionIdGenerator;
+use kuic::RandomConnectionIdGenerator;
 use moq_sock::udp::RecvMeta;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
@@ -1107,7 +1107,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
 	assert!(matches!(
 		error,
 		crate::quic::driver::connection::Error::TransportError(error)
-			if error.code == moq_quic::TransportErrorCode::crypto(0x78)
+			if error.code == kuic::TransportErrorCode::crypto(0x78)
 	));
 	// Repolling wait_idle alone would hide a missing notification now that the endpoint is
 	// idle. Verify that the waiter registered before the failure was actually woken.
@@ -1228,7 +1228,7 @@ async fn close_refuses_queued_incoming() {
 	assert!(matches!(
 		error,
 		crate::quic::driver::connection::Error::ConnectionClosed(close)
-			if close.error_code == moq_quic::TransportErrorCode::CONNECTION_REFUSED
+			if close.error_code == kuic::TransportErrorCode::CONNECTION_REFUSED
 	));
 }
 
@@ -1987,7 +1987,7 @@ async fn dropped_read_leaves_no_waiter() {
 
 			let (waker, wake_counter) = new_count_waker();
 			let mut cx = Context::from_waker(&waker);
-			// A blocking read registers its waiter with moq-quic.
+			// A blocking read registers its waiter with kuic.
 			let mut buf = [0u8; 64];
 			let mut buf = &mut buf[..];
 			let mut read_fut = Box::pin(stream.read(&mut buf));
@@ -2131,7 +2131,7 @@ async fn close_does_not_wait_on_a_dead_driver() {
 	drop(dead);
 }
 
-/// The endpoint hears a connection's end exactly once: moq-quic hands its freed handle to the next
+/// The endpoint hears a connection's end exactly once: kuic hands its freed handle to the next
 /// connection, which a repeat would remove.
 #[tokio::test]
 async fn a_dead_driver_reports_drained_once() {
@@ -2348,7 +2348,7 @@ async fn held_lease_does_not_stall_the_connection() {
 	lease.release();
 }
 
-/// Once `received_reset` reports a reset, moq-quic has freed the stream, so later reads and
+/// Once `received_reset` reports a reset, kuic has freed the stream, so later reads and
 /// leases fail with the same reset instead of finding no stream.
 #[tokio::test]
 async fn reads_after_a_received_reset_fail_with_it() {
@@ -2545,7 +2545,7 @@ async fn unroutable_dial_fails_with_no_viable_path() {
 	let crate::quic::driver::connection::Error::TransportError(err) = err else {
 		panic!("expected a transport error, got {err:?}");
 	};
-	assert_eq!(err.code, moq_quic::TransportErrorCode::NO_VIABLE_PATH);
+	assert_eq!(err.code, kuic::TransportErrorCode::NO_VIABLE_PATH);
 }
 
 /// Once established, a connection treats an unreachable destination as loss: a route that drops
@@ -2625,7 +2625,7 @@ async fn unreachable_handshake_drains_while_held() {
 	let crate::quic::driver::connection::Error::TransportError(err) = connecting_server.await.unwrap_err() else {
 		panic!("expected a transport error");
 	};
-	assert_eq!(err.code, moq_quic::TransportErrorCode::NO_VIABLE_PATH);
+	assert_eq!(err.code, kuic::TransportErrorCode::NO_VIABLE_PATH);
 	timeout(Duration::from_secs(60), server.wait_idle())
 		.await
 		.expect("the failed connection never drained out of the endpoint");

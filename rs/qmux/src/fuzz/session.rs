@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::sim::{self, JoinHandle};
+use kuic::Side;
 use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
-use moq_quic::Side;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
