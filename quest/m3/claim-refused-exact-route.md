@@ -1,13 +1,15 @@
-# [M] A track refused through a claim route moves to the exact route once it is announced
+# [M] A track refused through a claim route stops waiting once the exact route wins its path
 
 ## Goal
 
-A track request that a peer refuses `Unroutable` through a lite-07 claim route
-covering the track's path is asked again through the exact route for that
-path as soon as the exact route's announcement arrives, instead of staying on
-the claim route, neither failing nor re-asked, until its subscriber gives up.
-A refusal from a route that is still the right one stays the track's verdict,
-as today.
+A track that a peer refuses `Unroutable` through a lite-07 claim route covering
+its path stops waiting as soon as the exact route's announcement makes another
+identity win the path: it ends `Unroutable`, so its requester resolves the
+winner on a fresh front, as every new request at the path already does.
+Today it stays stranded on the claim's front, neither failing nor re-asked,
+until its subscriber gives up. A refusal from a route whose identity still
+wins the path is handled as today, and the front keeps serving its other
+tracks on its own identity.
 
 ## Plan
 
@@ -34,15 +36,30 @@ traced failures, at the acceptor A, in the origin front for that path:
 5. The subscription never resolves or fails until the subscriber gives up 5 s
    later.
 
-So the front has the machinery, a track stranded by an unroutable answer from a
-received route waits for the table to move (`strands`, `track.stranded` in
-`rs/moq-net/src/model/front.rs`), but in this sequence the table's move did not
-change the front's selection: the claim route stayed `best` for a path the
-exact route now announces. Start there: find why `<mesh>/<B>/renew/.client`'s
-announcement does not win selection over the `<mesh>/<B>` claim (claim ranking,
-the exact route being announced hidden, or the front not re-selecting on that
-change), and fix the selection or the wake, not with a timed retry, which
-moq-dev/moq#7836's decision 2 rules out.
+Why the claim stayed `best`, from `main` at `5218ba50f`: the front resolved
+through the claim, so it took the claim's identity (`f986a6…`), and `pick` in
+`rs/moq-net/src/model/origin.rs` ranks only routes of a resolved front's own
+identity. The exact route (`23f9bc…`) is never a candidate for that front; a
+claim does not outrank it, since `RouteTable::best_route` ranks the most
+specific tier first and a fresh front at the path picks it. That stickiness is
+decided: a front whose identity another broadcast replaced stays on its own
+identity's routes for its subscribers and never splices onto another
+(maintainer, 2026-10-08, in [route-wakes](/quest/m3/route-wakes.md)); new
+requests take a fresh front on the winner. The gap is the stranded track
+(`strands`, `track.stranded` in `rs/moq-net/src/model/front.rs`): on the table
+moving, `Front::selected` finds its serving route still best and `unstrand`
+asks the same source again (the trace's second `Query`), which refuses again,
+and no route of that identity will ever serve the path.
+
+Recommended fix: `select` in `origin.rs` already reads the path's winner for
+the front's pending request; tell the machine whether the front's identity
+still wins its path (a field on `Event::Selected`, say), and have a front
+whose identity has lost the path end its stranded tracks with their refusal
+instead of asking again, leaving its spliced tracks alone. Not a timed retry,
+which moq-dev/moq#7836's decision 2 rules out. The reproduction should also
+confirm B's refusal is right: if a request naming the claim's identity at a
+path that claim covers should be answered there, the fault is B's and the
+front is right to wait.
 
 Reproduce it first in a test: a research pass on `450b06c47` could not with six
 probes over in-memory lite-07 sessions, since there the covering route was a
@@ -55,10 +72,11 @@ over a lite-07 session (as `moq_relay::cluster::Cluster` forms between nodes),
 a request through it that the far side refuses by identity, and then the exact
 route's announcement.
 
-kixel no longer works around this: kixel-ai/kixel.ai#387 removed its pin of the
+kixel stops working around this: kixel-ai/kixel.ai#387 removes its pin of the
 dialer's route identity (which changed kixel's session-id wire format and let a
 forged dial stay pending), so kixel's renewal test fails under load until this
-lands and kixel bumps moq.
+lands, kixel bumps moq, and its acceptor re-requests (or follows) the path
+after the track's `Unroutable`.
 
 Decided 2026-11-29 (maintainer, kixel's `/quest-run`): ✅ fix this in moq and
 drop kixel's identity pin (rejected: keeping the pin in kixel; capping forged
@@ -68,7 +86,20 @@ that quest re-asks a refused `Following` after an identical handler swap, while
 this is a front's track request staying on a covering claim after a more
 specific route arrives; the same path-scoped wake may serve both.
 
-Public API: none expected. Wire: none expected.
+Public API: none expected; a stranded track now ends `Unroutable` where it hung.
+Wire: none expected.
+
+## Waiting
+
+- Maintainer: once another identity's exact route wins the path, what does a
+  track its front's claim refused `Unroutable` do?
+  - End it unroutable (Recommended) - its requester re-requests or follows the
+    path and lands on the winner's fresh front; keeps the 2026-10-08 rule that
+    a front never splices onto another identity, but kixel's acceptor must
+    re-request or follow
+  - Move the front onto the winner - transparent to the requester, but reverses
+    the 2026-10-08 decision for a front that spliced nothing, and changes the
+    identity its broadcast already resolved to
 
 ## Related
 
