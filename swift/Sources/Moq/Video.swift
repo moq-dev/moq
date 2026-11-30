@@ -69,7 +69,7 @@ public enum Video {
     /// A CPU pixel layout (I420 or RGBA).
     public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
     /// Which encoder implementation to use: automatic, hardware, software, or one named backend.
-    public typealias EncoderKind = MoqFFI.MoqVideoEncoderKind
+    public typealias EncoderBackend = MoqFFI.MoqVideoEncoderBackend
 
     /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
     /// H.265) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given

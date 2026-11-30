@@ -2402,7 +2402,7 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			kind: crate::video::MoqVideoEncoderKind::Software,
+			backend: crate::video::MoqVideoEncoderBackend::Software,
 		},
 		track,
 		bandwidth: None,
@@ -3066,7 +3066,7 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
 	let mut media = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 	);
 
 	media
@@ -3140,8 +3140,7 @@ async fn fetch_media_group_decodes_multiple_cmaf_samples() {
 	let muxer = moq_mux::container::fmp4::Muxer::video(&config).unwrap();
 	let init = muxer.init().unwrap().expect("VP8 init should be available");
 	let catalog_container = hang::catalog::Container::Cmaf { init: init.clone() };
-	let container =
-		moq_mux::catalog::hang::Container::new(&catalog_container, moq_mux::container::Kind::Video).unwrap();
+	let container = moq_mux::catalog::hang::Wire::new(&catalog_container, moq_mux::container::Kind::Video).unwrap();
 
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	// A CMAF track counts in its init's ticks. The group outlives its end, which a finished
@@ -4255,7 +4254,7 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			.unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		media
 			.write(moq_mux::container::Frame {
@@ -4783,7 +4782,7 @@ async fn video_raw_publish_consume() {
 				join: None,
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -4912,7 +4911,7 @@ async fn video_decode_frame_ownership() {
 				bitrate: None,
 				join: None,
 				// Software so the encode is deterministic everywhere.
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5066,7 +5065,7 @@ async fn video_decode_start() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5192,7 +5191,7 @@ async fn video_raw_publish_from_many_threads() {
 				// encoder opened at, which openh264 requires.
 				bitrate: Some(1_000_000),
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: None,
 			bandwidth: None,
@@ -5275,7 +5274,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
-		kind: MoqVideoEncoderKind::Software,
+		backend: MoqVideoEncoderBackend::Software,
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -8491,7 +8490,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -8552,7 +8551,7 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			kind: MoqVideoEncoderKind::Software,
+			backend: MoqVideoEncoderBackend::Software,
 		},
 	)
 }

@@ -46,6 +46,8 @@ use crate::catalog::Resolved;
 ///
 /// Also delivered once per rendition when the ladder resolves, with `encoding`
 /// false, so a caller has every handle before any encoding can be missed.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Update {
 	/// The rendition this is about.
 	pub rendition: Rendition,
