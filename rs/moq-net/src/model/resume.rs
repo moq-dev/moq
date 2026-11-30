@@ -14513,241 +14513,6 @@ mod test {
 		assert_eq!((asked.ranges[0].start, asked.placed.get(&0)), (placed, Some(&10)));
 	}
 
-	/// Failing over onto a Live Only copy keeps a reader on a live join with no `max`: the
-	/// copy is asked for the join placed where the reader got to, which it takes, rather than
-	/// a time start it refuses.
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_live_join_fails_over_onto_a_live_only_copy() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = copy();
-		for sequence in 0..=10 {
-			write(&a, sequence);
-		}
-		routes.serve(a.consume());
-		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::from_millis(2)),
-			max: None,
-		})]);
-		let mut sub = logical
-			.consume()
-			.subscribe(subscription)
-			.now_or_never()
-			.unwrap()
-			.unwrap();
-		assert_eq!(recv(&mut sub).start, 10);
-
-		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-			.unwrap();
-		let b = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		b.received();
-		routes.serve(b.consume());
-		for sequence in [10, 11] {
-			write(&b, sequence);
-		}
-		let mut got = Vec::new();
-		while let Poll::Ready(group) = sub.poll_recv_group(&kio::Waiter::noop()) {
-			match group {
-				Ok(Some(group)) => got.push(Ok(group.start)),
-				Ok(None) => break,
-				Err(err) => {
-					got.push(Err(err));
-					break;
-				}
-			}
-		}
-		// The new group, then the older ones the failed copy still holds, newest first.
-		assert!(matches!(got[..], [Ok(11), Ok(9), Ok(8)]), "{got:?}");
-	}
-
-	/// The newest group is fetched from a copy that can be, and read off the subscription once
-	/// the front switched to a Live Only copy, whose fetch is refused though the subscription's
-	/// info, the first copy's, says nothing of it.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_newest_group_follows_the_serving_copy() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = copy();
-		for sequence in 0..=10 {
-			write(&a, sequence);
-		}
-		routes.serve(a.consume());
-		let newest = |logical: &track::Producer| {
-			let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
-			let group = sub.newest_group().now_or_never().expect("cached");
-			(sub, group)
-		};
-		let (_sub, group) = newest(&logical);
-		assert_eq!(group.unwrap().unwrap().start, 10);
-
-		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-			.unwrap();
-		let b = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		b.received();
-		routes.serve(b.consume());
-		for sequence in [10, 11] {
-			write(&b, sequence);
-		}
-		let (sub, group) = newest(&logical);
-		assert!(!sub.info().legacy);
-		assert!(matches!(
-			logical.consume().fetch_group(11, None).now_or_never(),
-			Some(Err(Error::Unsupported))
-		));
-		assert_eq!(group.unwrap().unwrap().start, 11);
-	}
-
-	/// A request waiting for the newest group on a fetchable copy with none yet reads it off
-	/// the subscription once a Live Only copy, failed over to mid-wait, names it.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_newest_group_rechecks_the_serving_copy_after_waiting() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = copy();
-		routes.serve(a.consume());
-		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
-		let mut newest = Box::pin(sub.newest_group());
-		assert!(newest.as_mut().now_or_never().is_none(), "no group yet");
-
-		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-			.unwrap();
-		let b = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		b.received();
-		routes.serve(b.consume());
-		write(&b, 11);
-		let group = newest.as_mut().now_or_never().expect("named");
-		assert_eq!(group.unwrap().unwrap().start, 11);
-	}
-
-	/// A keyed update or edit is judged by the copy serving now: refused once the front fails
-	/// over to a Live Only copy, though its info is still the first copy's.
-	#[test]
-	fn a_keyed_update_follows_the_serving_copy() {
-		let routes = Producer::new();
-		let logical = logical(&routes);
-		let a = copy();
-		write(&a, 10);
-		routes.serve(a.consume());
-		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
-		let keyed = track::Range::from(track::Start::Time(10_000));
-		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
-
-		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-			.unwrap();
-		let b = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		b.received();
-		routes.serve(b.consume());
-		write(&b, 11);
-		assert!(!sub.info().legacy);
-		assert!(matches!(
-			sub.update(Subscription::default().with_ranges([keyed])),
-			Err(Error::Unsupported)
-		));
-		let edit = track::Edit {
-			placed: Default::default(),
-			retire: Vec::new(),
-			add: vec![(1, keyed)],
-		};
-		assert!(matches!(sub.edit(edit), Err(Error::Unsupported)));
-	}
-
-	/// A front first served by a Live Only copy takes a keyed update once a fetchable copy
-	/// serves it.
-	#[test]
-	fn a_keyed_update_is_taken_after_failing_over_off_a_live_only_copy() {
-		let routes = Producer::new();
-		let logical = track::Request::new(Arc::new(broadcast::Info::default()), "video")
-			.routes(routes.consume())
-			.accept(crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			});
-		let a = copy();
-		write(&a, 10);
-		routes.serve(a.consume());
-		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
-		assert!(sub.info().legacy);
-		let keyed = track::Range::from(track::Start::Time(10_000));
-		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
-	}
-
-	/// The newest group read off a Live Only copy is the highest one there, though an
-	/// ascending subscription delivers the older first.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_newest_group_off_a_live_only_copy_ignores_delivery_order() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		track.received();
-		for sequence in [10, 11] {
-			write(&track, sequence);
-		}
-		let ascending = Subscription::default().with_ranges([track::Range::ALL.with_order(track::Order::Ascending)]);
-		let mut sub = track.consume().subscribe(ascending).now_or_never().unwrap().unwrap();
-		let group = sub.newest_group().now_or_never().expect("cached");
-		assert_eq!(group.unwrap().unwrap().start, 11);
-	}
-
-	/// A Live Only copy that fails right after handing out a group still yields that group as
-	/// the newest, rather than the error.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_newest_group_off_a_live_only_copy_outlives_its_failure() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		track.received();
-		let mut sub = track.consume().subscribe(None).now_or_never().unwrap().unwrap();
-		write(&track, 10);
-		track
-			.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-			.unwrap();
-		let group = sub.newest_group().now_or_never().expect("held");
-		assert_eq!(group.unwrap().unwrap().start, 10);
-	}
-
 	/// A live join stays where it was placed while a time end settles, though a later copy,
 	/// asked before the reader read anything, resolves it at its own latest group.
 	#[test]
@@ -15443,7 +15208,7 @@ mod test {
 	}
 
 	/// A placed live join with no `max` is asked as the join it is, placed where it was, never
-	/// as a time start a Live Only copy refuses; one the copy's end leaves empty keeps none.
+	/// as a time start; one the copy's end leaves empty keeps none.
 	#[test]
 	fn a_placed_join_without_a_max_keeps_its_placed_time() {
 		let join = track::Range::from(track::Start::Live { min: None, max: None });
@@ -15601,14 +15366,10 @@ mod test {
 			let mut group = recv(&mut sub);
 			assert_eq!(read(&mut group), Some(b"held".to_vec()));
 
-			// A lite-05/06 route's copy, whose timestamps are never checked for a rewind.
 			let b = track::Producer::new(
 				Arc::new(broadcast::Info::default()),
 				"video",
-				crate::track::Info {
-					legacy: true,
-					..crate::track::Info::timed()
-				},
+				crate::track::Info::timed(),
 			);
 			b.received();
 			routes.serve(b.consume());
@@ -15648,8 +15409,7 @@ mod test {
 		}
 
 		/// Re-poll after the first change to the replacement, forgetting any wake it caused, so
-		/// from here on only the expiry index can wake the group. The legacy copy refuses the
-		/// recovery fetch at once, without parking on its track state.
+		/// from here on only the expiry index can wake the group.
 		fn settle(&mut self) {
 			assert!(!self.is_old());
 		}
@@ -15674,17 +15434,6 @@ mod test {
 			.write_frame(Frame::new(ts(3000), b"successor".as_ref()))
 			.unwrap();
 		assert!(held.woken(), "the successor's first timestamp wakes the held group");
-		assert!(held.is_old());
-	}
-
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_group_no_route_continues_wakes_when_its_successor_aborts() {
-		// A frameless successor bounds nothing, so it takes one that started near the edge.
-		let mut held = Held::new(&[(3, Some(4950)), (4, Some(4000)), (5, Some(5000))]);
-		// Group 4 succeeds it instead, a full second behind the edge.
-		held.groups.remove(&3).unwrap().abort(Error::Dropped).unwrap();
-		assert!(held.woken(), "the successor's abort wakes the held group");
 		assert!(held.is_old());
 	}
 

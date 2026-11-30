@@ -4826,12 +4826,15 @@ impl Stamp {
 		}
 	}
 
-	/// A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its
-	/// group's key, or its datagram's sequence, which goes out verbatim: nothing is stamped
-	/// with a clock.
+	/// A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no
+	/// time: on lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key
+	/// would overflow a zigzag delta and receivers drop it; a lite-07 datagram's goes out bare.
 	fn wire(self, timestamp: crate::Timestamp) -> Result<u64, Error> {
 		if timestamp.scale().is_none() {
-			return Ok(timestamp.value());
+			return Ok(match self.timescale {
+				Some(_) => 0,
+				None => timestamp.value(),
+			});
 		}
 		// A timed timestamp on a track declared scale-less: the model never writes one.
 		let timescale = self.timescale.ok_or(Error::TimestampMismatch)?;
@@ -8999,19 +9002,21 @@ mod serve_group_test {
 		}
 	}
 
-	/// A scale-less track's frames carry their group's key, never a clock, as milliseconds on
-	/// lite-05/06, which cannot encode a scale-less track, and nothing on lite-07, where each
-	/// frame takes its group's start. A timed track carries its own timestamps on every version
-	/// from lite-05, and nothing before lite-05 carries one.
+	/// A scale-less track's frames carry no time: 0 as milliseconds on lite-05/06, which cannot
+	/// encode a scale-less track, whatever their key (one at 2^61 would overflow a zigzag delta),
+	/// and nothing on lite-07, where each frame takes its group's start. A timed track carries
+	/// its own timestamps on every version from lite-05, and nothing before lite-05 carries one.
 	#[test]
-	fn a_scale_less_track_goes_out_with_its_keys() {
+	fn a_scale_less_track_goes_out_untimed() {
 		let stamped = Timestamp::from_millis(36_000_000).unwrap();
 		for version in [Version::Lite06, Version::Lite07] {
 			let stamp = Stamp::new(version, Some(crate::Timescale::MILLI)).unwrap();
 			assert_eq!(stamp.wire(stamped).unwrap(), stamped.value(), "{version}");
 		}
 		let stamp = Stamp::new(Version::Lite06, None).unwrap();
-		assert_eq!(stamp.wire(Timestamp::unscaled(7)).unwrap(), 7);
+		assert_eq!(stamp.wire(Timestamp::unscaled(1 << 61)).unwrap(), 0);
+		let mut clock = lite::Clock::new(Version::Lite06, 1 << 61, 0);
+		assert_eq!(clock.encode_delta(0).unwrap(), Some(0));
 		assert_eq!(stamp.timescale, Some(crate::Timescale::MILLI));
 		assert!(Stamp::new(Version::Lite07, None).is_none());
 		assert!(Stamp::new(Version::Lite04, Some(crate::Timescale::MILLI)).is_none());
@@ -9185,61 +9190,6 @@ mod serve_group_test {
 			assert!(bytes.ends_with(tail), "finished={finished}: {bytes:?}");
 			assert!(log.resets().is_empty(), "finished={finished}");
 		}
-	}
-
-	/// A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which
-	/// lite-07's unsigned deltas can't carry: that frame goes out at the highest timestamp before
-	/// it, whether its stream starts at frame 0 or past the frames it omits, and the copy keeps
-	/// its own. Mirrors the JS
-	/// `lite-07 raises a decreasing timestamp to the frame before`.
-	#[kio::test]
-	async fn lite07_raises_a_decreasing_timestamp_to_the_frame_before() {
-		let log = Log::default();
-		let subscription = lite07_subscription(SinkSession::new(log.clone()));
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info {
-				legacy: true,
-				..crate::track::Info::timed()
-			},
-		);
-		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		for at in [0, 40, 20] {
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), b"x".as_slice()))
-				.unwrap();
-		}
-		group.finish_at(50).unwrap();
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		let consumer = track.consume().peek_group(0).unwrap();
-		subscription.serve_group(0, 0, handle, consumer.clone()).await.unwrap();
-
-		let (bytes, fin) = first_stream(&log);
-		assert!(fin);
-		// Frame 0 with no delta, then 40 and a raised 0, then GROUP_END 10 past the highest.
-		let frames: &[u8] = &[2, b'x', 2, 40, b'x', 2, 0, b'x', 0, 10];
-		assert!(bytes.ends_with(frames), "{bytes:?}");
-		assert!(log.resets().is_empty());
-
-		let mut held = consumer.clone();
-		let mut stamps = Vec::new();
-		while let Some(Ok(Some(frame))) = held.read_frame().now_or_never() {
-			stamps.push(frame.timestamp.value());
-		}
-		assert_eq!(stamps, [0, 40, 20], "the copy keeps the times it received");
-
-		// A stream resumed at frame 2 sends it at 40 too: its one delta counts from the group's
-		// start, raised past the frames it omits, then GROUP_END 10 past it.
-		let log = Log::default();
-		let subscription = lite07_subscription(SinkSession::new(log.clone()));
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		let mut resumed = consumer;
-		resumed.skip_to(2);
-		subscription.serve_group(0, 2, handle, resumed).await.unwrap();
-		let (bytes, fin) = first_stream(&log);
-		assert!(fin);
-		assert!(bytes.ends_with(&[2, 40, b'x', 0, 10]), "{bytes:?}");
 	}
 
 	/// A metadata subscription's Group Stream carries each frame's header alone: its plain
@@ -9529,9 +9479,8 @@ mod serve_group_test {
 		hex: String,
 	}
 
-	/// Lite-05/06 stamp a scale-less frame with its group's start, so a frame carries the same
-	/// timestamp on every hop and fetch, never a clock: the Group Stream matches the shared
-	/// fixture byte for byte.
+	/// Lite-05/06 stamp a scale-less frame at 0, never a clock or its key: the Group Stream
+	/// matches the shared fixture byte for byte.
 	#[kio::test]
 	async fn a_scale_less_group_stream_matches_the_shared_fixture() {
 		let cases: Vec<StampCase> =
@@ -14897,9 +14846,11 @@ mod serve_group_test {
 				assert_eq!(live.recv_group().await.unwrap().unwrap().start, 20);
 				starts.push(kio::wait(|waiter| live.poll_start(waiter)).await);
 			}
-			// A Lite05/06 start names a sequence number, which keys no start in the copy.
-			let start = (!version.rekeys()).then_some(20);
-			assert_eq!(starts, [start, start], "{version}: cold and warm relay starts differ");
+			assert_eq!(
+				starts,
+				[Some(20), Some(20)],
+				"{version}: cold and warm relay starts differ"
+			);
 		}
 	}
 

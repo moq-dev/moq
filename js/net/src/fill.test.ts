@@ -84,19 +84,6 @@ function resumed(first: bigint, maxAge: Duration | null = null): { broadcast: Br
 
 const history: Subscription = withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" });
 
-// As in Rust: a fetch of a live-only copy is refused with NOT_SUPPORTED, cached or not.
-test("fill: a live-only copy refuses a fetch of a cached group", async () => {
-	const broadcast = new BroadcastProducer();
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null, liveOnly: true }));
-	track.createGroup({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) }).finish();
-	const err = await wireOf(broadcast)
-		.fetchGroup("video", 5n)
-		.catch((err: unknown) => err);
-	expect(err).toBeInstanceOf(StreamError);
-	expect((err as StreamError).code).toBe(StreamCode.NotSupported);
-	broadcast.close();
-});
-
 // As in Rust: a group is named by its frame 0's time, so a fill writer stamping frame 0 elsewhere
 // is refused at the write rather than by every lite-07 hop.
 test("fill: a timed frame 0 off its group's key is refused", async () => {
@@ -1322,7 +1309,10 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			const group = await peer.remote.track("video").fetchGroup(2n);
 			const frame = await group.readFrame();
 			expect(dec.decode(frame?.payload)).toBe("old 2");
-			expect(frame?.timestamp?.asMillis()).toBe(2);
+			// Lite-05/06 drop timestamps on receipt, so the frame carries its group's key.
+			expect(frame?.timestamp).toEqual(
+				alpn === Lite.ALPN_07_WIP ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n),
+			);
 			expect(await group.readFrame()).toBeUndefined();
 
 			const missing = await peer.remote

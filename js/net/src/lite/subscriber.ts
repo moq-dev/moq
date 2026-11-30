@@ -130,7 +130,6 @@ import {
 	hasGroupEnd,
 	hasIdentity,
 	hasLengthFirst,
-	hasMediaTime,
 	hasMeta,
 	hasOrder,
 	hasProbeRtt,
@@ -148,6 +147,7 @@ import {
 	updateSupported,
 	Version,
 	waitsForSubscriberFin,
+	wireTimescale,
 } from "./version.ts";
 
 // A peer's buffered TRACKS events decode without reaching a task boundary, and a flood of adds
@@ -1744,14 +1744,11 @@ export class Subscriber {
 			// The setup ended as TRACK_INFO landed: the request is already rejected, so don't
 			// accept it again.
 			state.cancel.signal.throwIfAborted();
-			// Lite-05/06 number groups by sequence, which the copy keys by frame 0: it answers live
-			// subscriptions alone, as one whose upstream said so does. Mirrors the Rust accept.
-			const legacy = this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06;
-			const model = this.#toModelInfo(answered.info, legacy);
+			const model = this.#toModelInfo(answered.info);
 			const producer = request.accept(model);
 			const framing = {
 				compress: answered.info.compress,
-				timescale: answered.info.timescale ?? 0,
+				timescale: wireTimescale(this.version, answered.info.timescale) ?? 0,
 				scale: model.timescale ?? undefined,
 			};
 			const entry = this.#register(id, msg, asked, producer, framing, state);
@@ -1989,8 +1986,7 @@ export class Subscriber {
 	}
 
 	// Map the wire TRACK_INFO onto the model track.Info a producer/consumer holds.
-	// `liveOnly` marks a copy that answers live subscriptions alone, received over lite-05/06.
-	#toModelInfo(info: TrackInfo, liveOnly = false): track.Info {
+	#toModelInfo(info: TrackInfo): track.Info {
 		return {
 			timescale: info.timescale ?? null,
 			// Publisher Max Age rides on the wire, so the local media-time budget
@@ -2002,9 +1998,6 @@ export class Subscriber {
 				interval: info.refreshInterval === undefined ? null : Duration.millis(info.refreshInterval),
 			},
 			compression: info.compress ? "deflate" : "none",
-			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check.
-			...(hasMediaTime(this.version) ? {} : { unchecked: true }),
-			...(liveOnly ? { liveOnly: true } : {}),
 		};
 	}
 
@@ -2214,7 +2207,7 @@ export class Subscriber {
 				meta: false,
 				staleCap: key + 1n,
 				compress: info.compress,
-				timescale: info.timescale ?? 0,
+				timescale: wireTimescale(this.version, info.timescale) ?? 0,
 				tail: new Tail({ grace: () => undefined, proven: true }),
 				requested: key,
 				floor: key,
@@ -2465,7 +2458,7 @@ export class Subscriber {
 			const end = await untilAbandoned(
 				group,
 				readFrames(stream.reader, group, {
-					scale: info.timescale ?? 0,
+					scale: wireTimescale(this.version, info.timescale) ?? 0,
 					compress: info.compress,
 					lengthFirst: hasLengthFirst(this.version),
 				}),
@@ -2485,9 +2478,7 @@ export class Subscriber {
 	// Serve the received copy's misses as its request handler, until the copy closes. A miss of more
 	// than one group is asked through a subscription (see `RangeFills`): on lite-07 the copy's own,
 	// and before it one of its own per run. Any other FETCHes its groups upstream one at a time,
-	// newest first for a descending reader, as the Rust `FillServeRun` does. A lite-05/06 copy, keyed
-	// by time while its publisher numbers groups by sequence, refuses every miss with NOT_SUPPORTED,
-	// as the Rust `take_fill` does.
+	// newest first for a descending reader, as the Rust `FillServeRun` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const producer = entry.track;
 		const requests = producer.requests();
@@ -2507,20 +2498,10 @@ export class Subscriber {
 			void job.then(() => jobs.delete(job));
 			return job;
 		};
-		const driving = this.#driveFills(entry, fills, fetch);
+		const driving = this.#driveFills(entry, fills);
 		try {
 			await framing;
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				// Lite-05/06 can't be asked by key.
-				if (this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06) {
-					fill.refuseGroups(
-						fill.start,
-						fill.end,
-						new StreamError(StreamCode.NotSupported, { message: "lite-05/06 cannot be asked by key" }),
-					);
-					fill.close();
-					continue;
-				}
 				// On lite-07, every fill goes through SUBSCRIBE (RangeFills).
 				if (hasRanges(this.version) || fill.end - fill.start > 1n) {
 					fills.push(fill);
@@ -2536,13 +2517,8 @@ export class Subscriber {
 	}
 
 	// Settle `fills` as their inputs change, until the copy closes, asking what they owe through
-	// `entry`'s subscription, and `fetch` what a stalled recovery handed back (a TEMPORARY MIGRATION,
-	// see `RecoveryHandle.walk`). Mirrors the Rust serve loop's `RangeFills::poll`.
-	async #driveFills(
-		entry: SubscribeEntry,
-		fills: RangeFills,
-		fetch: (fill: track.FillGroups) => Promise<void>,
-	): Promise<void> {
+	// `entry`'s subscription. Mirrors the Rust serve loop's `RangeFills::poll`.
+	async #driveFills(entry: SubscribeEntry, fills: RangeFills): Promise<void> {
 		const demand = entry.track.demand();
 		while (!fills.closed) {
 			// A stream still arriving on a recovery is kept only for someone reading it. A recovery
@@ -2550,12 +2526,6 @@ export class Subscriber {
 			const recovering = fills.recovering;
 			if (fills.poll(entry.tail, !isAbandoned(demand)) || fills.recovering !== recovering)
 				entry.fillsChanged.update((revision) => revision + 1);
-			// Once fetched it may be the last thing the subscription's end waits on, which this wakes.
-			const walked = () => {
-				fills.walked();
-				entry.fillsChanged.update((revision) => revision + 1);
-			};
-			for (const fill of fills.takeWalks()) void fetch(fill).then(walked, walked);
 			await fills.changed(entry.tail, demand);
 		}
 		entry.fillsChanged.update((revision) => revision + 1);
@@ -2658,12 +2628,12 @@ export class Subscriber {
 		let refused: Refused[] = [];
 		// Those the fills have yet to take: each refusal is handed over once.
 		let fresh: Refused[] = [];
-		// TEMPORARY MIGRATION, delete at the next version cut with the Rust `Recovery::walk`, once no
-		// relay of the previous release is left. That relay starts the recovery at its floor, sends the
-		// next group it holds, and never accounts for the keys between: it read a SUBSCRIBE asking no max
-		// delay as a 285,000-year grace, so it never asks its own upstream. Its FETCH answers them, so
-		// once the `Stall` grace passes with no progress they are left to FETCH, a key at a time.
-		let walk: Run[] = [];
+		// TEMPORARY MIGRATION, delete at the next version cut with `Stall`, once no relay of the
+		// previous release is left. That relay starts the recovery at its floor, sends the next group it
+		// holds, and never accounts for the keys between: it read a SUBSCRIBE asking no max delay as a
+		// 285,000-year grace, so it never asks its own upstream. Once the `Stall` grace passes with no
+		// progress, what is still owed is refused for now: asked a key at a time instead, a sparse span
+		// would cost a FETCH per key.
 		let stall: Stall | undefined;
 		const changed = new Signal(0);
 		// What the publisher gives up of the groups, accounted for in the tail. The latest verdict on a
@@ -2727,7 +2697,7 @@ export class Subscriber {
 					if (capped || !started || first === undefined || first < groups.start) return;
 					if (first + 1n < groups.end) groups.end = first + 1n;
 					cap();
-					// TEMPORARY MIGRATION, see `walk`.
+					// TEMPORARY MIGRATION, see `stall`.
 					if (!entry.tail.covers(groups.start, groups.end)) {
 						stall?.close();
 						stall = new Stall(entry.tail);
@@ -2763,13 +2733,10 @@ export class Subscriber {
 				try {
 					while (!oneShot && !ended && !left.signal.aborted) {
 						capAtFirst();
-						// TEMPORARY MIGRATION, see `walk`: what is still owed once the grace passed with no
-						// progress is left to FETCH.
+						// TEMPORARY MIGRATION, see `stall`: what is still owed once the grace passed with no
+						// progress is refused for now, as this route cannot account for it.
 						if (stall?.poll(entry.tail) && !covered()) {
-							let owed: Run[] = [{ ...groups }];
-							for (const run of [...entry.tail.accounted(groups.start, groups.end), ...refused])
-								owed = removeRun(owed, run.start, run.end);
-							walk = owed;
+							failed = new StreamError(StreamCode.Unroutable, { message: "recovery stalled" });
 							left.abort();
 							break;
 						}
@@ -2837,7 +2804,7 @@ export class Subscriber {
 			}
 			// What nothing accounted for is refused, as nothing more arrives on it.
 			let unanswered: Run[] = [{ ...groups }];
-			for (const run of [...entry.tail.accounted(groups.start, groups.end), ...refused, ...walk])
+			for (const run of [...entry.tail.accounted(groups.start, groups.end), ...refused])
 				unanswered = removeRun(unanswered, run.start, run.end);
 			for (const gap of unanswered) fresh.push({ ...gap, refusal: passing(failed) });
 			// Only what was not handed over while it was out.
@@ -2851,7 +2818,6 @@ export class Subscriber {
 		return {
 			groups: () => groups,
 			done,
-			walk: () => walk,
 			takeRefused,
 			changed,
 			readingChanged: entry.tail.changed,
@@ -3920,9 +3886,10 @@ export class Subscriber {
 		if (!entry) return dg.subscribe;
 		if (behindHeld && this.#isHeld(dg.subscribe)) return dg.subscribe;
 		// A scale-less datagram's timestamp is bare, which the track checks is its key.
+		// A lite-05/06 datagram's wire timestamp is dropped, so its sequence stands in.
 		const timestamp =
 			entry.timescale === undefined
-				? Time.Timestamp.unscaled(dg.timestamp)
+				? Time.Timestamp.unscaled(hasDatagramTracks(this.version) ? dg.timestamp : dg.sequence)
 				: new Time.Timestamp(toNumber(dg.timestamp), entry.timescale);
 		entry.producer.insert({ sequence: dg.sequence, timestamp, payload: dg.payload });
 		return undefined;

@@ -36,7 +36,7 @@ already found the first bad commit, so do not bisect `5d86f05321..420b8dcb0d` ag
 
 Public API: none expected. Wire: none expected.
 
-Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (the `lite-05/06` drop-floor workaround for 5,000 sparse timestamp-key drops) is closed as superseded by [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md) (dropping `lite-05/06` timestamps and `Rekey`), [lite07-finalize](/quest/m2/lite07-finalize.md) (making `lite-07` the default), and [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md). Re-verify the bursty Nightly rows once those land, including a run with `lite-06` forced and sparse wire IDs (since `lite-07` publishers still write their group keys into `lite-06` headers on egress).
+Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (the `lite-05/06` drop-floor workaround for 5,000 sparse timestamp-key drops) is closed as superseded by drop-lite06-rekey-and-timestamps (dropping `lite-05/06` timestamps and `Rekey`), [lite07-finalize](/quest/m2/lite07-finalize.md) (making `lite-07` the default), and [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md). Re-verify the bursty Nightly rows once those land, including a run with `lite-06` forced and sparse wire IDs (since `lite-07` publishers still write their group keys into `lite-06` headers on egress).
 
 Verified 2026-11-29 (`/quest-start` takeover): the Waiting item cleared. The scheduled
 Nightlies of 11-27 ([46038678705](https://github.com/moq-dev/moq/actions/runs/46038678705),
@@ -52,7 +52,7 @@ every budget-widening update makes a lite-05/06 publisher's drop scan give up ea
 cached groups again, about 5,000 drops per widening for a minute of 20 ms audio, and found that
 moq-dev/moq#9561's 100 ms groups only hide it (five times fewer runs).
 
-[drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md)
+drop-lite06-rekey-and-timestamps
 ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)) keys lite-05/06 copies by wire
 sequence, but a publisher's lite-06 egress still writes the group's key as the wire sequence
 (`lite::Group { key }` in `rs/moq-net/src/lite/publisher.rs`), and the harness's importers key
@@ -95,7 +95,3 @@ maintainer's note names, are not under Required because an m0 quest may not requ
 milestone. lite06-refuse-anchors, which lands after both, carries the rest of the re-check in
 its own Validation: 20 ms runs on the finalized lite-07 default, unforced and with the players
 forced to lite-06, each with the per-widening drop count.
-
-## Required
-
-- [Drop lite-05/06 timestamps and delete Rekey](/quest/m0/drop-lite06-rekey-and-timestamps.md) - keys lite-05/06 copies by wire sequence, the state the re-verification must measure

@@ -71,7 +71,8 @@ const datagramBytes = [...datagram.encode(version)];
 const untimed = version === Version.DRAFT_07;
 
 const trackInfo = await TrackInfo.decode(reader(input.trackInfo), version);
-assert.equal(trackInfo.timescale, version === Version.DRAFT_07 ? undefined : 1_000);
+// Lite-06 declares milliseconds, which a receiver drops along with the frame timestamps.
+assert.equal(trackInfo.timescale, undefined);
 const trackInfoBytes = await write((w) => trackInfo.encode(w, version));
 
 // A GROUP header, then frames until the stream ends.
@@ -84,11 +85,14 @@ for (;;) {
 	const frame = await g.decodeMaybe(decode);
 	if (!frame) break;
 	if ("end" in frame) throw new Error("a fixture frame decoded as GROUP_END");
-	if (!frame.timestamp) throw new Error("a lite-05+ frame decoded without its timestamp");
+	// Lite-06 receivers drop the timestamps; lite-07's are media time.
+	if (lengthFirst !== (frame.timestamp !== undefined))
+		throw new Error("a frame's timestamp is not what its version delivers");
 	// The fixture's frames fit one segment, so each payload decodes with its header.
 	if (!frame.payload) throw new Error("a fixture frame streamed past its header");
-	frames.push({ timestamp: BigInt(frame.timestamp.value), payload: frame.payload });
+	frames.push({ timestamp: BigInt(frame.timestamp?.value ?? 0), payload: frame.payload });
 }
+// Lite-06's dropped timestamps re-encode as zero deltas, which the caller expects.
 const groupBytes = await write(async (w) => {
 	await group.encode(w, version);
 	let prev = lengthFirst ? group.key : 0n;

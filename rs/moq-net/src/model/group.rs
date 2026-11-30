@@ -1621,9 +1621,7 @@ impl GroupState {
 	///
 	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 	/// moq-transport Object ID as their offset from the group's start: a frame below its
-	/// predecessor is [`Error::TimestampMismatch`]. A [legacy](track::Info::legacy) copy is exempt, since a
-	/// released lite-05/06 publisher may stamp decreasing presentation times: lite-07 and
-	/// moq-transport egress send such a frame at the highest time before it.
+	/// predecessor is [`Error::TimestampMismatch`].
 	///
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
 	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.
@@ -1631,15 +1629,8 @@ impl GroupState {
 	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
 	/// checked under an open local track is unchecked, including a relayed copy's first object
 	/// when it starts mid-group.
-	fn check_frame(
-		&self,
-		neighbors: Option<&track::Neighbors>,
-		unchecked: bool,
-		key: u64,
-		timestamp: Timestamp,
-	) -> Result<Origin> {
+	fn check_frame(&self, neighbors: Option<&track::Neighbors>, key: u64, timestamp: Timestamp) -> Result<Origin> {
 		if let Timeline::Timed { latest, .. } = self.timeline
-			&& !unchecked
 			&& timestamp.value() < latest.value()
 		{
 			return Err(Error::TimestampMismatch);
@@ -2270,7 +2261,7 @@ impl Producer {
 
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().and_then(|track| track.neighbors(self.handle.info.start));
+		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2281,12 +2272,7 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(
-			neighbors.as_ref(),
-			self.handle.track.legacy,
-			self.handle.info.start,
-			timestamp,
-		)?;
+		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let inflated = declared.unwrap_or(payload.len() as u64);
 		let payload = match &mut state.flate {
@@ -2373,7 +2359,7 @@ impl Producer {
 		for frame in frames.filled() {
 			let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
 			// The group checks the first against its own frames; the rest are checked here.
-			if !self.handle.track.legacy && prev.is_some_and(|prev| timestamp.value() < prev.value()) {
+			if prev.is_some_and(|prev| timestamp.value() < prev.value()) {
 				return Err(Error::TimestampMismatch);
 			}
 			prev = Some(timestamp);
@@ -2386,7 +2372,7 @@ impl Producer {
 		let bytes: u64 = frames.filled().iter().map(|frame| frame.payload.len() as u64).sum();
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().and_then(|track| track.neighbors(self.handle.info.start));
+		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2401,7 +2387,6 @@ impl Producer {
 		let origin = match first {
 			Some(timestamp) => state.check_frame(
 				neighbors.as_ref(),
-				self.handle.track.legacy,
 				self.handle.info.start,
 				self.handle
 					.track
@@ -2571,7 +2556,7 @@ impl Producer {
 
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().and_then(|track| track.neighbors(self.handle.info.start));
+		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2582,12 +2567,7 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(
-			neighbors.as_ref(),
-			self.handle.track.legacy,
-			self.handle.info.start,
-			timestamp,
-		)?;
+		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
@@ -8690,34 +8670,6 @@ mod test {
 		drop(state);
 		assert_eq!(copy.len.load(Ordering::Acquire), 4, "every slice inflated");
 		(group, copy, ends)
-	}
-
-	/// A stream resumed past frames the copy shed still raises a lower frame to the highest of
-	/// them, as one that started at frame 0 did.
-	#[test]
-	#[cfg(feature = "async")]
-	fn the_highest_below_counts_shed_frames() {
-		let cache = cache::Track::new(
-			cache::Pool::unbounded(),
-			Default::default(),
-			Default::default(),
-			kio::Weak::new(),
-		);
-		let legacy = track::Info {
-			legacy: true,
-			..track::Info::timed()
-		};
-		let mut group = Producer::new(Info::from(0u64), legacy, cache);
-		for at in [0, 40, 20] {
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), b"x".as_slice()))
-				.unwrap();
-		}
-		let consumer = group.consume();
-		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
-		group.handle.state.write().ok().unwrap().shed_frames(2, true);
-		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
-		assert_eq!(consumer.highest_below(3), Some(Timestamp::from_millis(40).unwrap()));
 	}
 
 	/// A taken-frame shed drops the inflated frames of the slices a reader took along with the
