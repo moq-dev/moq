@@ -6625,7 +6625,10 @@ mod tests {
 		let mut responses = Vec::new();
 		for response in [
 			lite::SubscribeResponse::Start(start_answer(version, None)),
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: sent, error: None }),
+			lite::SubscribeResponse::End(lite::SubscribeEnd {
+				group: sent,
+				error: None,
+			}),
 		] {
 			response
 				.encode(

@@ -52,7 +52,7 @@ every budget-widening update makes a lite-05/06 publisher's drop scan give up ea
 cached groups again, about 5,000 drops per widening for a minute of 20 ms audio, and found that
 moq-dev/moq#9561's 100 ms groups only hide it (five times fewer runs).
 
-[drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md)
+drop-lite06-rekey-and-timestamps
 ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)) keys lite-05/06 copies by wire
 sequence, but a publisher's lite-06 egress still writes the group's key as the wire sequence
 (`lite::Group { key }` in `rs/moq-net/src/lite/publisher.rs`), and the harness's importers key
@@ -92,7 +92,3 @@ maintainer's note names, are not under Required because an m0 quest may not requ
 milestone. lite06-refuse-anchors, which lands after both, carries the rest of the re-check in
 its own Validation: 20 ms runs on the finalized lite-07 default, unforced and with the players
 forced to lite-06, each with the per-widening drop count.
-
-## Required
-
-- [Drop lite-05/06 timestamps and delete Rekey](/quest/m0/drop-lite06-rekey-and-timestamps.md) - keys lite-05/06 copies by wire sequence, the state the re-verification must measure
