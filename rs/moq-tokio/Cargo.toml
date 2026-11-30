@@ -58,7 +58,7 @@ kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
 mdns-sd = { workspace = true }
-# The shared rustls provider, the process default else rind's, re-exported as `crypto`.
+# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
 # Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }

@@ -41,7 +41,7 @@ indexmap = { workspace = true }
 kio = { workspace = true }
 kongest = { workspace = true }
 lru-slab = "0.1.2"
-# The rustls provider the transport crates share: the process default, else rind's.
+# The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"] }
 qlog = { workspace = true }
 rand = { workspace = true }

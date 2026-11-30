@@ -58,7 +58,8 @@ pub struct Config {
 	pub reset_secret: Option<[u8; 32]>,
 
 	/// The provider the endpoint's reset and connection ID keys run on, or `None` for the
-	/// [`server`](Self::server) config's, else the process default, else rind's.
+	/// [`server`](Self::server) config's, else the process default, which rind becomes when
+	/// none is installed.
 	///
 	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
 	/// endpoint's dials use.

@@ -18,8 +18,8 @@ pub struct Config {
 	pub server: Option<server::Config>,
 
 	/// The rustls provider the endpoint's stateless reset and connection ID keys run on, or `None`
-	/// (the default) for the [`server`](Self::server) config's, else the process default, else
-	/// rind's
+	/// (the default) for the [`server`](Self::server) config's, else the process default, which
+	/// rind becomes when none is installed
 	///
 	/// Every connection's TLS config must be built on this same `Arc`, so a connection never splits
 	/// across two backends: [`Endpoint::connect`](crate::endpoint::Endpoint::connect) refuses a

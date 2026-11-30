@@ -146,7 +146,7 @@ impl Endpoint {
 
 	/// The rustls provider every dial's TLS config must be built on.
 	///
-	/// The server config's, else the process default, else rind's.
+	/// The server config's, else the process default.
 	/// [`connect`](Self::connect) refuses a config built on another `Arc`,
 	/// even one with the same algorithms, so a connection never splits across
 	/// two backends.

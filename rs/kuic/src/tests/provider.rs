@@ -173,3 +173,18 @@ fn client_needs_no_token_suite() {
 	let mut pair = Pair::new_from_endpoint(client, server);
 	pair.connect_with(client_on(provider));
 }
+
+/// A process provider without TLS 1.3 can't build a QUIC config, and the builders say so instead
+/// of panicking.
+#[test]
+fn builders_need_tls13() {
+	let mut provider = (*moq_crypto::provider::rind()).clone();
+	provider.cipher_suites.retain(|suite| suite.tls13().is_none());
+	provider.install_default().unwrap();
+
+	let key = PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into());
+	assert!(server::Config::with_single_cert(vec![CERTIFIED_KEY.cert.der().clone()], key).is_err());
+	let mut roots = RootCertStore::empty();
+	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+	assert!(client::Config::with_root_certificates(Arc::new(roots)).is_err());
+}

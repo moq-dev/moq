@@ -294,13 +294,12 @@ impl QuicClientConfig {
 	pub(crate) fn inner(
 		provider: Arc<rustls::crypto::CryptoProvider>,
 		verifier: Arc<dyn ServerCertVerifier>,
-	) -> rustls::ClientConfig {
-		rustls::ClientConfig::builder_with_provider(provider)
-			.with_protocol_versions(&[&rustls::version::TLS13])
-			.unwrap() // The default providers support TLS 1.3
+	) -> Result<rustls::ClientConfig, rustls::Error> {
+		Ok(rustls::ClientConfig::builder_with_provider(provider)
+			.with_protocol_versions(&[&rustls::version::TLS13])?
 			.dangerous()
 			.with_custom_certificate_verifier(verifier)
-			.with_no_client_auth()
+			.with_no_client_auth())
 	}
 }
 
@@ -343,14 +342,13 @@ impl QuicServerConfig {
 		Self { inner, initial }
 	}
 
-	/// A TLS 1.3 config on the process's provider, or rind's, that presents `cert_chain`.
+	/// A TLS 1.3 config on the process's provider that presents `cert_chain`.
 	pub(crate) fn inner(
 		cert_chain: Vec<CertificateDer<'static>>,
 		key: PrivateKeyDer<'static>,
 	) -> Result<rustls::ServerConfig, rustls::Error> {
 		rustls::ServerConfig::builder_with_provider(moq_crypto::provider::provider())
-			.with_protocol_versions(&[&rustls::version::TLS13])
-			.unwrap() // The default providers support TLS 1.3
+			.with_protocol_versions(&[&rustls::version::TLS13])?
 			.with_no_client_auth()
 			.with_single_cert(cert_chain, key)
 	}

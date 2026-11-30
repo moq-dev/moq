@@ -249,8 +249,9 @@ fn load_key_pair(
 pub(crate) struct Certified {
 	/// The chain and its rustls signer, in leaf-first order.
 	pub rustls: Arc<rustls::sign::CertifiedKey>,
-	/// The leaf's SHA-256 fingerprint, hex encoded, on the provider that loaded the key.
-	pub fingerprint: String,
+	/// The leaf's SHA-256 fingerprint, hex encoded, on the provider that loaded the key, or `None`
+	/// when that provider has no TLS 1.3 SHA-256 suite.
+	pub fingerprint: Option<String>,
 }
 
 impl Certified {
@@ -261,13 +262,18 @@ impl Certified {
 		key: PrivateKeyDer<'static>,
 	) -> Result<Self> {
 		let signer = provider.key_provider.load_private_key(key.clone_key())?;
-		Self::signed(provider, Arc::new(rustls::sign::CertifiedKey::new(chain, signer)))
+		Ok(Self::signed(
+			provider,
+			Arc::new(rustls::sign::CertifiedKey::new(chain, signer)),
+		))
 	}
 
 	/// Wrap a loaded signer, fingerprinting its leaf on `provider`.
-	fn signed(provider: &crypto::Provider, rustls: Arc<rustls::sign::CertifiedKey>) -> Result<Self> {
-		let fingerprint = hex::encode(crypto::sha(provider)?.hash(rustls.cert[0].as_ref()));
-		Ok(Self { rustls, fingerprint })
+	fn signed(provider: &crypto::Provider, rustls: Arc<rustls::sign::CertifiedKey>) -> Self {
+		let fingerprint = crypto::sha(provider)
+			.ok()
+			.map(|sha| hex::encode(sha.hash(rustls.cert[0].as_ref())));
+		Self { rustls, fingerprint }
 	}
 
 	/// The leaf certificate, which is what a fingerprint identifies.
@@ -305,6 +311,7 @@ impl fmt::Debug for Certified {
 #[derive(Clone)]
 pub struct Identity {
 	key: Arc<Certified>,
+	fingerprint: String,
 }
 
 impl Identity {
@@ -317,7 +324,9 @@ impl Identity {
 		let hostnames: Vec<String> = hostnames.into_iter().map(Into::into).collect();
 		let provider = crypto::provider();
 		let key = Arc::new(generate(&provider, &hostnames)?);
-		Ok(Self { key })
+		// An identity exists to be pinned, so it needs a fingerprint.
+		let fingerprint = key.fingerprint.clone().ok_or(Error::NoSha256)?;
+		Ok(Self { key, fingerprint })
 	}
 
 	/// The certificate's SHA-256 fingerprint, hex encoded.
@@ -325,7 +334,7 @@ impl Identity {
 	/// This is what peers pin in [`Connect::fingerprint`] to reach this process.
 	/// The same value [`Certificates::fingerprints`] reports for the served certificate.
 	pub fn fingerprint(&self) -> &str {
-		&self.key.fingerprint
+		&self.fingerprint
 	}
 
 	/// The certificate and key, in both the rustls and the DER form a backend may need.
@@ -338,7 +347,7 @@ impl fmt::Debug for Identity {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
 			.debug_struct("Identity")
-			.field("fingerprint", &self.key.fingerprint)
+			.field("fingerprint", &self.fingerprint)
 			.finish_non_exhaustive()
 	}
 }
@@ -1624,7 +1633,7 @@ impl Serve {
 
 	/// Build a TLS policy with these ALPNs and the shared identity and client verifier.
 	pub fn config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
-		// The provider that loaded the keys, which a later process default must not replace.
+		// The provider that loaded the keys.
 		let builder = rustls::ServerConfig::builder_with_provider(self.0.certs.provider.clone())
 			.with_safe_default_protocol_versions()?;
 		let verifier = self.0.verifier.as_ref();
@@ -1878,8 +1887,9 @@ impl Certificates {
 	/// The SHA-256 fingerprints of the certificates being served right now, hex
 	/// encoded, one per certificate and in configuration order.
 	///
-	/// Empty when the server has no TLS-bearing backend. Re-read this per use
-	/// rather than caching it: a cert rotation on disk changes the values.
+	/// Empty when the server has no TLS-bearing backend, or when its crypto provider has no TLS 1.3
+	/// SHA-256 suite. Re-read this per use rather than caching it: a cert rotation on disk changes
+	/// the values.
 	pub fn fingerprints(&self) -> Vec<String> {
 		// A panicking writer can't leave the cert list half-updated (it is
 		// replaced wholesale), so a poisoned lock is still safe to read.
@@ -2131,6 +2141,42 @@ mod tests {
 		assert!(matches!(Identity::generate(["localhost"]), Err(Error::NoSha256)));
 		let peer = PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]);
 		assert_eq!(peer.fingerprint(), None);
+	}
+
+	/// A listener on a provider with no SHA-256 suite still serves its certificate files, and just
+	/// reports no fingerprint.
+	#[test]
+	fn no_sha256_still_serves_files() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider.cipher_suites.retain(|suite| {
+			suite.tls13().is_some_and(|suite| {
+				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256
+			})
+		});
+		provider.install_default().unwrap();
+
+		let dir = tempfile::tempdir().unwrap();
+		let cert_path = dir.path().join("cert.pem");
+		let key_path = dir.path().join("key.pem");
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).unwrap();
+		std::fs::write(&cert_path, cert.pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
+		let serve = Listen {
+			cert: vec![cert_path],
+			key: vec![key_path],
+			..Default::default()
+		}
+		.load()
+		.unwrap();
+		assert!(serve.certificates().fingerprints().is_empty());
+		serve.config(Vec::new()).unwrap();
 	}
 
 	#[tokio::test]
@@ -3415,12 +3461,15 @@ impl ServeCerts {
 
 	// Load a certificate and corresponding key from a file, but don't add it to the certs
 	fn load(&self, chain_path: &Path, key_path: &Path) -> Result<Certified> {
-		Certified::signed(&self.provider, load_key_pair(&self.provider, chain_path, key_path)?)
+		Ok(Certified::signed(
+			&self.provider,
+			load_key_pair(&self.provider, chain_path, key_path)?,
+		))
 	}
 
 	// Replace the certificates
 	pub fn set_certs(&self, certs: Vec<Arc<Certified>>) {
-		let fingerprints = certs.iter().map(|ck| ck.fingerprint.clone()).collect();
+		let fingerprints = certs.iter().filter_map(|ck| ck.fingerprint.clone()).collect();
 
 		let mut info = self.info.write().expect("info write lock poisoned");
 		info.certs = certs;

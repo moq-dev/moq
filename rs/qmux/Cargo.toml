@@ -22,7 +22,7 @@ futures = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 # The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
 kuic = { workspace = true }
-# The rustls provider the transport crates share: the process default, else rind's.
+# The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true }
 rustls = { version = "0.23", default-features = false }
