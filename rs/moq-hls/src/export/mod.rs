@@ -1,10 +1,9 @@
 //! Export: serve a MoQ broadcast as HLS or DASH, fetching media on demand.
 //!
-//! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track,
-//! reading only each group's first frame timestamp, which the transport carries. Playlists and
-//! manifests are a pure function of those timestamps and the catalog's `sync.interval`,
-//! and media bytes move only when an HTTP client requests a segment, which fetches exactly the
-//! groups that segment holds from the relay cache and transmuxes them to CMAF. The media
+//! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track.
+//! The exporter uses transport timestamps on timed tracks and reads them from the media
+//! container on untimed tracks. Playlists and manifests use those timestamps and the catalog's
+//! `sync.interval`. A segment read transmuxes the groups listed for that segment to CMAF. The media
 //! subscriptions that index each group count toward no stats session, so a source whose origin
 //! is metered counts its catalog and the media clients fetch, not media nobody requested. A broadcast whose catalog declares no
 //! interval gets no playlists. A `moq-archive` recording served by its
@@ -2752,9 +2751,10 @@ mod tests {
 			.unwrap();
 		let video = broadcast
 			.broadcast()
-			.create_track("video0", moq_net::track::Info::default().with_max_age(None))
+			.create_track("video0", timed().with_timescale(moq_net::Timescale::SECOND))
 			.unwrap();
-		let broadcaster = Broadcaster::spawned(crate::resolved(&relay, "live").await, Config::default());
+		let source = crate::resolved(&relay, "live").await;
+		let broadcaster = Broadcaster::spawned(source.clone(), Config::default());
 		let Some(renditions::Event::Added(rendition)) = broadcaster.renditions().next().await.unwrap() else {
 			panic!("the catalog did not list the rendition");
 		};
@@ -2766,29 +2766,32 @@ mod tests {
 				_ = first.as_mut() => panic!("a segment before publishing media"),
 				_ = async { while !demand.wanted_changed().await.unwrap() {} } => {}
 			}
-			for (sequence, (pts, frames)) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)]
+			for (start, (pts, frames)) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)]
 				.into_iter()
 				.enumerate()
 			{
-				// The sequence names the group; only the hang container carries presentation time.
-				let mut frames = (0..frames).map(|index| {
+				// Whole-second transport timestamps keep the legacy group keys consecutive.
+				let timestamp = moq_net::Timestamp::from_secs(start as u64).unwrap();
+				let mut encoded = (0..frames).map(|index| {
 					let sample = vp8_frame((pts + index * 200) * 1000, index == 0);
-					let wire = hang::container::Frame {
+					let frame = hang::container::Frame {
 						timestamp: sample.timestamp,
 						payload: sample.payload,
 					};
-					let mut payload = bytes::BytesMut::new();
-					wire.encode(&mut payload).unwrap();
-					Frame::new(moq_net::Timestamp::unscaled(sequence as u64), payload.freeze())
+					let mut bytes = bytes::BytesMut::new();
+					frame.encode(&mut bytes).unwrap();
+					Frame::new(timestamp, bytes.freeze())
 				});
-				let mut group = video.append_group(frames.next().unwrap()).unwrap();
-				for frame in frames {
+				let mut group = video.append_group(encoded.next().unwrap()).unwrap();
+				for frame in encoded {
 					group.write_frame(frame).unwrap();
 				}
 				group.finish().unwrap();
 			}
 			assert_eq!(first.await.unwrap().unwrap().segment, 0);
 		}
+		let copy = source.broadcast().track("video0").unwrap().info().await.unwrap();
+		assert_eq!(copy.timescale, None, "{version} must deliver an untimed copy");
 		assert!(
 			preserved.init().await.unwrap().is_some(),
 			"init from an inline keyframe"

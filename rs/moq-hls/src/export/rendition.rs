@@ -2893,7 +2893,8 @@ impl GroupTrack {
 			};
 			(range, None)
 		} else {
-			// Untimed feeds can only replay retained history. Filter by sequence locally.
+			// A legacy upstream may replay extra retained groups through the shared feed.
+			// The local reader takes only the requested sequence span.
 			// A live budget here would expire a group while the indexer waits out a gap after it.
 			(moq_net::track::Range::ALL, Some(first..=last))
 		};
