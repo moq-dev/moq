@@ -17,10 +17,10 @@ const VERSION: &str = "moq-lite-07-wip";
 
 /// The subscriber's priority on `audio`, which the publisher waits to see before writing.
 const PRIORITY: i8 = 17;
-/// `audio`'s sequence, timestamp in microseconds, and payload. Past 2^53, so a lossy number
-/// conversion anywhere on the path shows.
-const AUDIO: [(u64, u64, &[u8]); 2] = [(1, 1_234_567, &[1, 2, 3]), ((1 << 53) + 1, 2_000_000, &[4, 5])];
-/// `events`' sequence and payload, untimed.
+/// `audio`'s timestamp in microseconds, and payload. The second is the largest a JavaScript number
+/// holds, so a lossy conversion anywhere on the path shows.
+const AUDIO: [(u64, &[u8]); 2] = [(1_234_567, &[1, 2, 3]), ((1 << 53) - 1, &[4, 5])];
+/// `events`' bare key and payload, untimed.
 const EVENTS: [(u64, &[u8]); 2] = [(0, b"hello"), (7, b"")];
 /// The stream track's one frame: its timestamp in milliseconds and payload.
 const FRAME: (u64, &[u8]) = (5, &[9]);
@@ -136,9 +136,8 @@ async fn run(relay: bool, js_publishes: bool) {
 		for _ in AUDIO {
 			got.push(audio.recv().await.unwrap().expect("audio ended early"));
 		}
-		got.sort_by_key(|datagram| datagram.sequence);
-		for ((sequence, micros, payload), got) in AUDIO.into_iter().zip(got) {
-			assert_eq!(got.sequence, sequence, "audio sequence");
+		got.sort_by_key(|datagram| datagram.timestamp.value());
+		for ((micros, payload), got) in AUDIO.into_iter().zip(got) {
 			assert_eq!(
 				got.timestamp.as_micros().unwrap(),
 				u128::from(micros),
@@ -150,13 +149,12 @@ async fn run(relay: bool, js_publishes: bool) {
 		for _ in EVENTS {
 			got.push(events.recv().await.unwrap().expect("events ended early"));
 		}
-		got.sort_by_key(|datagram| datagram.sequence);
-		for ((sequence, payload), got) in EVENTS.into_iter().zip(got) {
-			assert_eq!(got.sequence, sequence, "events sequence");
+		got.sort_by_key(|datagram| datagram.timestamp.value());
+		for ((key, payload), got) in EVENTS.into_iter().zip(got) {
 			assert_eq!(
 				got.timestamp,
-				Timestamp::unscaled(sequence),
-				"a scale-less datagram is stamped with its sequence"
+				Timestamp::unscaled(key),
+				"a scale-less datagram carries its bare key"
 			);
 			assert_eq!(got.payload, payload, "events payload");
 		}
@@ -212,22 +210,20 @@ async fn run(relay: bool, js_publishes: bool) {
 		let (mut child, mut lines) = spawn("subscribe");
 		expect_line(&mut lines, "subscribed").await;
 		while audio.priority_changed().await != Some(PRIORITY) {}
-		for (sequence, micros, payload) in AUDIO {
+		for (micros, payload) in AUDIO {
 			audio
-				.insert(datagram::Datagram {
-					sequence,
-					timestamp: Timestamp::from_micros(micros).unwrap(),
-					payload: Bytes::from_static(payload),
-				})
+				.write(datagram::Datagram::new(
+					Timestamp::from_micros(micros).unwrap(),
+					Bytes::from_static(payload),
+				))
 				.unwrap();
 		}
-		for (sequence, payload) in EVENTS {
+		for (key, payload) in EVENTS {
 			events
-				.insert(datagram::Datagram {
-					sequence,
-					timestamp: Timestamp::unscaled(sequence),
-					payload: Bytes::from_static(payload),
-				})
+				.write(datagram::Datagram::new(
+					Timestamp::unscaled(key),
+					Bytes::from_static(payload),
+				))
 				.unwrap();
 		}
 		track

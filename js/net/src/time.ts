@@ -105,7 +105,7 @@ export class Timestamp {
 	}
 
 	/**
-	 * A scale-less track's timestamp: `key` is its group's key (or a datagram's sequence), with no
+	 * A scale-less track's timestamp: `key` is its group's key (or a datagram's key), with no
 	 * time. Any u64 key is accepted, including one past `Number.MAX_SAFE_INTEGER`.
 	 */
 	static unscaled(key: bigint | number): Timestamp {
@@ -181,7 +181,7 @@ export class Timestamp {
 
 /**
  * A received frame's timestamp: the one its wire carried, or on a scale-less track, which
- * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's sequence).
+ * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key).
  * Mirrors Rust's `Timestamp::received`.
  *
  * @internal

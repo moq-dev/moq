@@ -146,19 +146,20 @@ for (const [name, protocol] of [
 			remote,
 			cred.consume(Epoch.of(remote) ?? generation.epoch),
 		).datagrams("audio");
-		// Once the request is answered the peer routes datagrams to it, so the first append cannot
+		// Once the request is answered the peer routes datagrams to it, so the first write cannot
 		// arrive before the track is registered.
 		await consumer.info();
 		while (audio.priority.peek() === undefined) await audio.priority.changed();
-		const sequence = await audio.append(ms(20), encoder.encode("opus"));
-		expect(sequence).toBe(0n);
+		await audio.write(ms(20), encoder.encode("opus"));
 		const event = await consumer.recv();
 		expect(event?.kind).toBe("datagram");
 		if (event?.kind !== "datagram") return;
-		expect(event.datagram.sequence).toBe(0n);
-		// Lite-05 drops its datagram timestamps on receipt, leaving the sequence.
-		if (name === "moq-lite-05") expect(event.datagram.timestamp?.scale).toBeUndefined();
-		else expect(event.datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(20);
+		// Lite-05 drops its datagram timestamps on receipt, so the sequence, which carries the
+		// sender's key, stands in as the timestamp.
+		if (name === "moq-lite-05") {
+			expect(event.datagram.timestamp?.scale).toBeUndefined();
+			expect(event.datagram.timestamp?.key).toBe(20n);
+		} else expect(event.datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(20);
 		expect(decoder.decode(event.datagram.plaintext)).toBe("opus");
 
 		consumer.close();

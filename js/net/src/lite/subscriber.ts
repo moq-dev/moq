@@ -3933,12 +3933,15 @@ export class Subscriber {
 		if (!entry) return dg.subscribe;
 		if (behindHeld && this.#isHeld(dg.subscribe)) return dg.subscribe;
 		// A scale-less datagram's timestamp is bare, which the track checks is its key.
-		// A lite-05/06 datagram's wire timestamp is dropped, so its sequence stands in.
+		// A lite-05/06 datagram's wire timestamp is dropped, so its sequence stands in as the key.
 		const timestamp =
 			entry.timescale === undefined
-				? Time.Timestamp.unscaled(hasDatagramTracks(this.version) ? dg.timestamp : dg.sequence)
+				? Time.Timestamp.unscaled(dg.sequence ?? dg.timestamp)
 				: new Time.Timestamp(toNumber(dg.timestamp), entry.timescale);
-		entry.producer.insert({ sequence: dg.sequence, timestamp, payload: dg.payload });
+		const datagram = { timestamp, payload: dg.payload };
+		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.
+		if (dg.sequence === undefined) entry.producer.write(datagram);
+		else hooks.writeDatagramWire(entry.producer, datagram, dg.sequence);
 		return undefined;
 	}
 
@@ -4156,6 +4159,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 		if (hasMeta(subscriber.version)) hooks.serveMeta(this);
 		const baseFetchGroup = wireOf(this).fetchGroup;
 		overrideBroadcastWire(this, {
+			// Only lite-07 keeps a name's stream and datagram tracks apart.
+			distinguishesKinds: hasDatagramTracks(subscriber.version),
 			resolveTrackInfo: async (name, hold) => {
 				hold?.throwIfAborted();
 				// A copy already accepted holds the identity's immutable info, so it answers without

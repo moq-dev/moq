@@ -57,7 +57,7 @@ async function forward(input: BroadcastConsumer, carriesDatagrams: boolean): Pro
 		void (async () => {
 			try {
 				for (let datagram = await reader.recv(); datagram; datagram = await reader.recv())
-					writer.insert(datagram);
+					writer.write(datagram);
 				writer.finish();
 			} catch (err) {
 				writer.abort(err instanceof Error ? err : new Error(String(err)));
@@ -135,13 +135,12 @@ for (const wire of WIRES) {
 		if (datagrams) {
 			const unreliable = remote.datagrams("video");
 			await unreliable.info();
-			datagrams.insert({
-				sequence: PAST_SAFE + 1n,
+			datagrams.write({
 				timestamp: Timestamp.unscaled(PAST_SAFE + 1n),
 				payload: enc.encode("datagram"),
 			});
 			const received = await unreliable.recv();
-			expect(received?.sequence).toBe(PAST_SAFE + 1n);
+			expect(received?.timestamp.key).toBe(PAST_SAFE + 1n);
 			expect(dec.decode(received?.payload)).toBe("datagram");
 			unreliable.close();
 			datagrams.finish();

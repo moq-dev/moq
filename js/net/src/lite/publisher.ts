@@ -58,6 +58,7 @@ import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounc
 import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
+import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
@@ -1385,6 +1386,8 @@ export class Publisher {
 		// A group is served whole from the frame asked: the reader fetches what its copy lacks.
 		hooks.wholeGroups(track, (key) => frameRange(bounds, key).start);
 		let legacy: datagram.Consumer | undefined;
+		// The sequences the carried datagrams went out under, which the end declares.
+		const sent = new DatagramEnd();
 		const legacyPriority = new Signal(msg.priority);
 		let controls: SubscriptionControls | undefined;
 		// Lite-05 and later name every key below the end that this subscription never
@@ -1464,7 +1467,7 @@ export class Publisher {
 				legacy = live && this.#adopt(live);
 				if (legacy) {
 					if (wireOf(front).localDatagrams) legacy.setPriority(msg.priority);
-					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority })
+					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority, sent })
 						.then(() => {})
 						.catch((err) => console.debug(`datagram send stopped: ${reason(err)}`));
 				}
@@ -1608,6 +1611,7 @@ export class Publisher {
 				initial: BigInt(asked.length),
 				requested,
 				maxAge: info.maxAge?.asMillis(),
+				carried: legacy && { consumer: legacy, sent },
 			});
 
 			console.debug(`publish done: broadcast=${msg.broadcast} track=${track.name}`);
@@ -1802,6 +1806,8 @@ export class Publisher {
 			// The track's Publisher Max Age in milliseconds, undefined for none: no subscriber
 			// budget reaches past it.
 			maxAge?: number;
+			// Lite-05/06: the name's datagram track riding this subscription, and the sequences sent.
+			carried?: { consumer: datagram.Consumer; sent: DatagramEnd };
 		},
 	): Promise<boolean> {
 		const { sub, broadcast, stamp, publisher, compress, meta, named, bounds, initial, requested } = serving;
@@ -2172,10 +2178,25 @@ export class Publisher {
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
+			// Lite-05/06 carry the name's datagrams on this subscription, keyed in the groups' space:
+			// the end covers the highest datagram sent, everything above the stream's own end is
+			// dropped, and no later datagram goes out. Keys below the stream's own end stay open,
+			// since its groups may be in flight.
+			let end = boundary();
+			const { carried } = serving;
+			if (carried) {
+				const settled = carried.sent.settle(end);
+				carried.consumer.close();
+				end = settled.end;
+				if (settled.span) {
+					const [from, to] = settled.span;
+					if (!(await drop(from, to, { error: new StreamError(StreamCode.NotFound) }))) return false;
+				}
+			}
 			const endError = hooks.subscriberEndError(track);
 			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
 			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(boundary(), code) }, this.version),
+				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
 			);
 		};
 
@@ -2945,6 +2966,7 @@ export class Publisher {
 	): Promise<void> {
 		const track = this.#adopt(front.datagrams(msg.track));
 		track.setPriority(msg.priority);
+		const sent = new DatagramEnd();
 		const updates = (async () => {
 			for (;;) {
 				const yielded = datagramBudget.poll();
@@ -2968,11 +2990,25 @@ export class Publisher {
 				{ start: new SubscribeStart({ id: 0n, start: 0n, largest: "unknown" }) },
 				this.version,
 			);
-			const end = await untilAborted(
-				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info) }),
+			await untilAborted(
+				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info), sent }),
 				signal,
 			);
-			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(end) }, this.version);
+			// No stream track holds groups below the end, so every key is dropped, and the subscriber
+			// settles without its tail grace.
+			const settled = sent.settle(0n);
+			if (settled.span) {
+				const [from, to] = settled.span;
+				const drop = SubscribeDrop.hole(
+					from,
+					to,
+					{ error: new StreamError(StreamCode.NotFound) },
+					undefined,
+					this.version,
+				);
+				await encodeSubscribeResponse(stream.writer, { drop }, this.version);
+			}
+			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(settled.end) }, this.version);
 			stream.writer.close();
 			await updates;
 		} finally {
@@ -2985,8 +3021,8 @@ export class Publisher {
 	// Shared by dedicated lite-07 requests and the old SUBSCRIBE carry-both mapping.
 	async #runDatagrams(
 		track: datagram.Consumer,
-		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number> },
-	): Promise<bigint> {
+		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number>; sent?: DatagramEnd },
+	): Promise<void> {
 		if (!this.#datagramWriter) throw new Error("transport does not support datagrams");
 		const info = await track.info();
 		const priority = options.priority ?? hooks.datagramPriority(track);
@@ -2996,18 +3032,23 @@ export class Publisher {
 		const left = hooks.datagramClosed(track);
 		const { writer } = sender;
 		const maxSize = Math.min(DatagramMessage.MAX_SIZE, DatagramStream.maxDatagramSize(this.#quic));
-		let end = 0n;
 		try {
 			for (;;) {
-				const datagram = await track.recv();
-				if (!datagram) return end;
-				end = max(end, datagram.sequence + 1n);
+				const next = await hooks.recvDatagramWire(track);
+				if (!next) return;
+				const { datagram, wire } = next;
+				// The key before any rescaling, so datagrams a microsecond apart keep distinct
+				// sequences on a version that carries one.
+				const sequence = wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value);
 				// An old subscription uses its stream track's timescale for both kinds. Without one
 				// the track is a scale-less lite-07 one, whose timestamp goes out bare.
 				const timestamp = wireTime(datagram.timestamp, options.stamp ?? {});
-				const body = new DatagramMessage(options.sub, datagram.sequence, timestamp, datagram.payload).encode(
-					this.version,
-				);
+				const body = new DatagramMessage(
+					options.sub,
+					hasDatagramTracks(this.version) ? undefined : sequence,
+					timestamp,
+					datagram.payload,
+				).encode(this.version);
 				if (body.byteLength > maxSize) {
 					console.debug(
 						`dropping oversize datagram: sub=${options.sub} size=${body.byteLength} max=${maxSize}`,
@@ -3022,8 +3063,10 @@ export class Publisher {
 				const reason = left.peek();
 				if (reason !== undefined) {
 					if (reason) throw reason;
-					return end;
+					return;
 				}
+				// Counted as it is handed over, since the end may settle while the write is pending.
+				if (!hasDatagramTracks(this.version)) options.sent?.record(sequence);
 				await writer.write(body);
 			}
 		} finally {

@@ -311,7 +311,6 @@ export namespace Datagram {
 	}
 	export interface Datagram {
 		payload: Uint8Array;
-		sequence: bigint;
 		timestamp: Time.Timestamp;
 	}
 	export interface Info {
@@ -322,14 +321,13 @@ export namespace Datagram {
 		constructor(name: string);
 		abort(error: Error): void;
 		accept(properties?: Partial<Datagram.Info>): this;
-		append(timestamp: Time.Timestamp, payload: Uint8Array): bigint;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Datagram.Consumer;
 		finish(): void;
 		info(): Promise<Datagram.Info>;
-		insert(datagram: Datagram.Datagram): void;
 		readonly name: string;
 		get priority(): Signals.Getter<number | undefined>;
+		write(datagram: Datagram.Datagram): void;
 	}
 }
 

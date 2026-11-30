@@ -1061,20 +1061,21 @@ impl Subscriber {
 		let Some((mut producer, timescale)) = self.datagram_target(dg.subscribe) else {
 			return Ok(Some(dg.subscribe));
 		};
-		// A scale-less datagram's timestamp is bare, which the track checks is its sequence.
-		// Lite-05/06 stamp every datagram, but their copy drops it as it does a frame's.
+		// A scale-less datagram's timestamp is bare, which the track checks is its key.
+		// Lite-05/06 stamp every datagram, but their copy drops it as it does a frame's, so the
+		// sequence stands in as the key.
 		let timestamp = match timescale {
 			Some(scale) => {
 				Timestamp::new(dg.timestamp, scale).map_err(|_| Error::BoundsExceeded(crate::coding::BoundsExceeded))?
 			}
-			None if self.version.has_datagram_tracks() => Timestamp::unscaled(dg.timestamp),
-			None => Timestamp::unscaled(dg.sequence),
+			None => Timestamp::unscaled(dg.sequence.unwrap_or(dg.timestamp)),
 		};
-		producer.insert(crate::datagram::Datagram {
-			sequence: dg.sequence,
-			timestamp,
-			payload: dg.payload,
-		})?;
+		let datagram = crate::datagram::Datagram::new(timestamp, dg.payload);
+		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.
+		match dg.sequence {
+			Some(sequence) => producer.write_wire(datagram, sequence)?,
+			None => producer.write(datagram)?,
+		}
 		Ok(None)
 	}
 
@@ -5211,7 +5212,7 @@ mod tests {
 		let send = |subscribe| {
 			let body = lite::Datagram {
 				subscribe,
-				sequence: 0,
+				sequence: None,
 				timestamp: 0,
 				payload: bytes::Bytes::from_static(b"x"),
 			};
@@ -5284,7 +5285,7 @@ mod tests {
 		for key in 0..QUEUED {
 			let body = lite::Datagram {
 				subscribe: 1,
-				sequence: key,
+				sequence: None,
 				timestamp: key,
 				payload: bytes::Bytes::from_static(b"x"),
 			};
@@ -8458,12 +8459,13 @@ mod tests {
 					timescale: Some(Timescale::MILLI),
 				},
 			);
+			let mut witness = received.clone();
 			let mut recv = || received.poll_recv(&kio::Waiter::noop());
 
 			let payload = |key, size| {
 				lite::Datagram {
 					subscribe: 1,
-					sequence: key,
+					sequence: (!version.has_datagram_tracks()).then_some(key),
 					timestamp: key,
 					payload: bytes::Bytes::from(vec![0; size]),
 				}
@@ -8474,8 +8476,12 @@ mod tests {
 			let Poll::Ready(Ok(Some(datagram))) = recv() else {
 				panic!("{version}: the datagram was not delivered");
 			};
-			assert_eq!(datagram.sequence, 1);
 			assert_eq!(datagram.timestamp, Timestamp::new(1, Timescale::MILLI).unwrap());
+			// Lite-05/06 name a sequence the datagram keeps for the next hop; lite-07 has none.
+			let Poll::Ready(Ok(Some((_, wire)))) = witness.poll_recv_wire(&kio::Waiter::noop()) else {
+				panic!("{version}: the datagram was not buffered");
+			};
+			assert_eq!(wire, (!version.has_datagram_tracks()).then_some(1), "{version}");
 
 			let max_payload = 1200 - payload(2, 0).len();
 			let oversized = payload(2, max_payload + 1);
@@ -8485,7 +8491,7 @@ mod tests {
 			let boundary = payload(3, max_payload);
 			assert_eq!(boundary.len(), 1200);
 			assert_eq!(subscriber.route_datagram(boundary).unwrap(), None);
-			assert!(matches!(recv(), Poll::Ready(Ok(Some(datagram))) if datagram.sequence == 3));
+			assert!(matches!(recv(), Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == 3));
 
 			// An unknown subscription's datagram goes nowhere, and names it.
 			let mut other = payload(4, 1).to_vec();
@@ -9340,7 +9346,7 @@ mod tests {
 			identity: None,
 			node: None,
 			dynamic: source.requests(),
-			source: crate::model::broadcast::SourceGuard::new(source),
+			source: crate::model::broadcast::SourceGuard::new(source, true),
 			route: route.consume(),
 		});
 		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
@@ -9386,7 +9392,7 @@ mod tests {
 				path: Path::from_static("room"),
 				identity: None,
 				node: None,
-				source: crate::model::broadcast::SourceGuard::new(broadcast),
+				source: crate::model::broadcast::SourceGuard::new(broadcast, true),
 				dynamic,
 				route: route.consume(),
 			},
@@ -13748,7 +13754,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			path,
 			identity: entry.route.identity.clone(),
 			node,
-			source: crate::model::broadcast::SourceGuard::new(source),
+			source: crate::model::broadcast::SourceGuard::new(source, subscriber.version.has_datagram_tracks()),
 			dynamic,
 			route: entry.live.consume(),
 		});

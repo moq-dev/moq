@@ -3786,6 +3786,21 @@ export class Front {
 		);
 	}
 
+	/** Whether the serving source's datagram metadata comes from an application. */
+	get localDatagrams(): boolean {
+		return this.#source?.wire.localDatagrams ?? false;
+	}
+
+	/** Whether the serving source keeps a name's stream track and datagram track apart. */
+	get distinguishesKinds(): boolean {
+		return this.#source?.wire.distinguishesKinds ?? false;
+	}
+
+	/** Whether the serving source already publishes a stream track of this name. */
+	publishesTrack(name: string): boolean {
+		return this.#source?.wire.publishesTrack(name) ?? false;
+	}
+
 	/** Join the serving source's live datagram track; it holds no cached route copies. */
 	datagrams(name: string): import("./datagram.ts").Consumer {
 		if (!this.#source) throw new NotFound(`datagram track ${name}`);
@@ -3996,6 +4011,7 @@ class FrontConsumer extends broadcast.Consumer {
 			...view,
 			datagrams: (name) => front.datagrams(name),
 			liveDatagrams: (name) => front.liveDatagrams(name),
+			publishesTrack: (name) => front.publishesTrack(name),
 			tracks: view.tracks,
 			lister: view.lister,
 			subscribe: (name, options) => front.subscribe(name, options),
@@ -4011,7 +4027,14 @@ class FrontConsumer extends broadcast.Consumer {
 			largest: (name) => front.largest(name, true),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
 		};
-		registerWire(this, { ...routed, meta: () => meta });
+		// Read from the serving source when asked, since the route may change and none serves yet.
+		const serving = (wire: BroadcastWire): BroadcastWire =>
+			Object.defineProperties(wire, {
+				localDatagrams: { get: () => front.localDatagrams, enumerable: true },
+				distinguishesKinds: { get: () => front.distinguishesKinds, enumerable: true },
+			});
+		serving(meta);
+		registerWire(this, serving({ ...routed, meta: () => meta }));
 	}
 
 	static {

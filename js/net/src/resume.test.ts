@@ -8273,6 +8273,25 @@ test("a routed reader reports its serving copy's whole group spans", async () =>
 	}
 });
 
+test("a front reports the kinds and datagram metadata of the source serving it", () => {
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const handle = source.consume();
+	try {
+		const view = wireOf(front.consumer);
+		const meta = wireOf(front.consumer).meta?.();
+		expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([false, false, false]);
+		// A local source keeps both kinds apart and takes its datagram metadata from the application,
+		// which a handle made before it served still reads.
+		front.serve(handle);
+		expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([true, true, true]);
+	} finally {
+		front.consumer.close();
+		handle.close();
+		source.close();
+	}
+});
+
 // A front reader on a sparse live track settles each handed-out group on its copy so `reported`
 // coalesces with declared skips into O(1) runs on both the copy and logical records.
 test("a sparse live track through a front keeps reported runs bounded", async () => {

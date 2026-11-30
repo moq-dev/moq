@@ -1179,7 +1179,8 @@ impl<B: Backend> Room<B> {
 			let sequence = self.next[broadcast];
 			let payload = self.payloads[sequence as usize % DATAGRAM_PAYLOADS].clone();
 			let track = &mut self.cluster.datagrams[broadcast];
-			assert_eq!(track.append(Timestamp::ZERO, payload).unwrap(), sequence);
+			let key = Timestamp::from_millis(sequence).expect("a bench key fits");
+			track.write(moq_net::datagram::Datagram::new(key, payload)).unwrap();
 			self.next[broadcast] = sequence + 1;
 		}
 	}
@@ -1217,7 +1218,7 @@ impl<B: Backend> Room<B> {
 				let mut attempts = 0;
 				loop {
 					match consumer.poll_recv(&waiter) {
-						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.sequence == last => break,
+						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == last => break,
 						std::task::Poll::Ready(Ok(Some(_))) => continue,
 						std::task::Poll::Ready(end) => panic!("the datagram track ended: {end:?}"),
 						std::task::Poll::Pending => {
@@ -1246,7 +1247,7 @@ impl<B: Backend> Room<B> {
 				let first = self.next[broadcast] - burst;
 				for sequence in first..first + burst {
 					let datagram = consumer.recv().await.unwrap().expect("track ended");
-					assert_eq!(datagram.sequence, sequence, "datagram lost or reordered");
+					assert_eq!(datagram.timestamp.value(), sequence, "datagram lost or reordered");
 					assert_eq!(
 						datagram.payload,
 						self.payloads[sequence as usize % DATAGRAM_PAYLOADS],
