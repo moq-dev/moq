@@ -17902,7 +17902,10 @@ mod stitch_tests {
 			panic!("missing history was not requested");
 		};
 		let mut fetching = run.track.consume().fetch_group(1, None);
-		assert!(futures::FutureExt::now_or_never(&mut fetching).is_none(), "joins the range");
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"joins the range"
+		);
 		let alone = fill.asked_alone(0..3);
 		assert_eq!(alone, [1]);
 
@@ -17921,7 +17924,10 @@ mod stitch_tests {
 		);
 		kio::wait(|waiter| fetch.poll(waiter)).await;
 		assert_eq!(fill.wanted(), Some(1), "only the group fetched alone is still owed");
-		assert!(futures::FutureExt::now_or_never(&mut fetching).is_none(), "the refusal does not answer it");
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"the refusal does not answer it"
+		);
 	}
 
 	/// A third-party publisher may answer a range even though ours refuses it. The subscriber

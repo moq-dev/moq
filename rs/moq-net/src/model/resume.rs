@@ -4420,8 +4420,10 @@ impl Recover {
 			|| copy_failed(&self.copy)
 			|| matches!(err, Error::Lagged)
 			|| (self.reader.is_none()
-				&& matches!(code, StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind))
-			|| (code == StreamError::Old && self.excuses(&self.copy))
+				&& matches!(
+					code,
+					StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind
+				)) || (code == StreamError::Old && self.excuses(&self.copy))
 	}
 
 	/// Whether a too-old verdict from `copy` is no verdict on the reader: the reader is wider than

@@ -478,7 +478,11 @@ impl Join {
 			return;
 		}
 		if self.alone && self.held.is_empty() {
-			fills.pending.get_mut(&self.id).expect("checked above").unalone(self.groups.start);
+			fills
+				.pending
+				.get_mut(&self.id)
+				.expect("checked above")
+				.unalone(self.groups.start);
 		}
 		for run in released {
 			fills.unwant(self.id, run);
