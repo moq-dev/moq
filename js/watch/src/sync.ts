@@ -546,10 +546,10 @@ type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "a
  */
 type Member = {
 	// PTS zero on the group's timeline, undefined without a clock or while the group refuses it.
-	zero: Getter<number | undefined>;
+	zero: Signal<number | undefined>;
 	// Refused, or playing media without a clock to place it. Before its catalog, it only waits.
-	apart: Getter<boolean>;
-	place: Getter<number | undefined>;
+	apart: Signal<boolean>;
+	place: Signal<number | undefined>;
 	target: Getter<Duration>;
 	video: Getter<boolean>;
 	verdict: Signal<Verdict>;
@@ -565,19 +565,22 @@ type Member = {
  * wins, which costs the least delay.
  */
 function playhead(spans: { lo: number; hi: number; joined: boolean }[]): number | undefined {
-	let best: { at: number; count: number; joined: number; first: number } | undefined;
+	let best: { at: number; rank: number[] } | undefined;
 	for (const { lo: at } of spans) {
-		const holding = spans.flatMap((span, index) => (span.lo <= at && at <= span.hi ? [index] : []));
-		const count = holding.length;
-		const joined = holding.filter((index) => spans[index].joined).length;
-		const first = holding[0] ?? spans.length;
-		const better =
-			!best ||
-			count > best.count ||
-			(count === best.count &&
-				(joined > best.joined ||
-					(joined === best.joined && (first < best.first || (first === best.first && at < best.at)))));
-		if (better) best = { at, count, joined, first };
+		let count = 0;
+		let joined = 0;
+		let first = spans.length;
+		for (const [index, span] of spans.entries()) {
+			if (at < span.lo || span.hi < at) continue;
+			count++;
+			if (span.joined) joined++;
+			first = Math.min(first, index);
+		}
+		// Higher ranks first, entry by entry: most holders, most in step, first linked, earliest.
+		const rank = [count, joined, -first, -at];
+		const previous = best?.rank;
+		const i = previous ? rank.findIndex((value, j) => value !== previous[j]) : -1;
+		if (!previous || (i >= 0 && rank[i] > previous[i])) best = { at, rank };
 	}
 	return best?.at;
 }
@@ -737,8 +740,12 @@ export class Sync {
 			group && !effect.get(group.#clock.closed)
 				? this.#refusal(
 						group,
-						[effect.get(this.in.delay), effect.get(this.in.lookahead)],
-						[effect.get(group.in.delay), effect.get(group.in.lookahead), effect.get(group.in.cap)],
+						{ delay: effect.get(this.in.delay), lookahead: effect.get(this.in.lookahead) },
+						{
+							delay: effect.get(group.in.delay),
+							lookahead: effect.get(group.in.lookahead),
+							cap: effect.get(group.in.cap),
+						},
 					)
 				: undefined;
 		if (reason === this.#reason) return;
@@ -764,9 +771,7 @@ export class Sync {
 			video: this.video,
 			verdict: new Signal<Verdict>({ kind: "waiting" }),
 		};
-		const zero = member.zero as Signal<number | undefined>;
-		const apart = member.apart as Signal<boolean>;
-		const place = member.place as Signal<number | undefined>;
+		const { zero, apart, place } = member;
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
 
@@ -810,23 +815,20 @@ export class Sync {
 	}
 
 	// Why `group` won't take this member, if it won't.
-	#refusal(group: Sync, own: [Delay, Duration], shared: [Delay, Duration, Duration]): string | undefined {
+	#refusal(
+		group: Sync,
+		own: { delay: Delay; lookahead: Duration },
+		shared: { delay: Delay; lookahead: Duration; cap: Duration },
+	): string | undefined {
 		if (group === this) return "Watch.Sync: a sync can't be its own group";
-		if (own[0] === "instant") return 'Watch.Sync: a grouped member can\'t use delay "instant"';
-		if (!own[1].isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
-		if (shared[0] === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';
-		if (!shared[1].isZero()) return "Watch.Sync: a group can't hold a lookahead";
-		if (shared[0] instanceof Duration && shared[0].gt(shared[2])) {
+		if (own.delay === "instant") return 'Watch.Sync: a grouped member can\'t use delay "instant"';
+		if (!own.lookahead.isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
+		if (shared.delay === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';
+		if (!shared.lookahead.isZero()) return "Watch.Sync: a group can't hold a lookahead";
+		if (shared.delay instanceof Duration && shared.delay.gt(shared.cap)) {
 			return "Watch.Sync: a group's delay can't exceed its cap";
 		}
 		return undefined;
-	}
-
-	// The delay a member needs held behind its earliest arrival: its own measured target in "auto",
-	// or the group's fixed delay, which replaces it as it would for a sync playing alone.
-	#memberTarget(effect: Effect, member: Member): number {
-		const mode = effect.get(this.in.delay);
-		return (mode instanceof Duration ? mode : effect.get(member.target)).asMillis();
 	}
 
 	// As a group: place the playhead where the most members can play in step, and in the same pass
@@ -834,11 +836,14 @@ export class Sync {
 	#runPlayhead(effect: Effect): void {
 		// An "instant" group refuses every member, which this pass then marks apart.
 		const cap = effect.get(this.in.cap).asMillis();
+		// The delay a member needs held behind its earliest arrival: its own measured target in "auto",
+		// or the group's fixed delay, which replaces it as it would for a sync playing alone.
+		const mode = effect.get(this.in.delay);
 		const members = effect.get(this.#members).map((member) => {
 			const apart = effect.get(member.apart);
 			const zero = effect.get(member.zero);
 			const place = effect.get(member.place);
-			const target = this.#memberTarget(effect, member);
+			const target = (mode instanceof Duration ? mode : effect.get(member.target)).asMillis();
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
