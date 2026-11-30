@@ -10736,7 +10736,9 @@ mod serve_group_test {
 	/// stream's end, so a client that took a datagram never sees an end at or below it.
 	#[kio::test]
 	async fn legacy_datagram_keys_outlive_their_track() {
-		let mut producer = datagram::Info::default().with_timescale(crate::Timescale::MILLI).produce("events");
+		let mut producer = datagram::Info::default()
+			.with_timescale(crate::Timescale::MILLI)
+			.produce("events");
 		let session = SinkSession::new(Log::default()).with_datagrams(1200);
 		let mut legacy = LegacyDatagrams {
 			demand: false,
@@ -10759,7 +10761,9 @@ mod serve_group_test {
 		assert!(legacy.consumer.is_none(), "the ended track's demand is released");
 		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
 		// The stream ends at 5 while key 20 went out: the end covers it.
-		assert_eq!(legacy.settle(5), (21, vec![5..20]));
+		let (end, spans) = legacy.settle(5);
+		assert_eq!(end, 21);
+		assert_eq!(spans, [5..20]);
 	}
 
 	/// SUBSCRIBE_END covers the highest datagram key without moving the stream track's own end,
