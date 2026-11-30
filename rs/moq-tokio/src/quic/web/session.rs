@@ -1716,7 +1716,12 @@ mod tests {
 			use futures::FutureExt;
 			let connect = web.connect_send.lock().unwrap();
 			let connect = connect.as_ref().expect("CONNECT stream");
-			for (what, stream) in [("CONNECT", connect), ("QPACK", &qpack), ("mid-header", &stalled)] {
+			for (what, stream) in [
+				("control", web.settings.control()),
+				("CONNECT", connect),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
 				assert!(
 					stream.closed().now_or_never().is_none(),
 					"the {what} stream was stopped"
