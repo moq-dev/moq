@@ -1,7 +1,8 @@
 /**
- * The `<moq-watch>` custom element: a broadcast player driven by HTML attributes.
+ * The `<moq-watch>` custom element: a broadcast player driven by HTML attributes, and
+ * `<moq-sync>`, which plays every `<moq-watch>` inside it in step.
  *
- * Side-effectful: importing this registers the element.
+ * Side-effectful: importing this registers both elements.
  *
  * @module
  */

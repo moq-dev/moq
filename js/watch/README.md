@@ -102,8 +102,8 @@ Only the distance mode suspends video while the tab is hidden; `always` keeps do
 Wrap several `<moq-watch>` in a `<moq-sync>` to show the same capture instant in each, aligned
 through every broadcast's catalog `sync.clock`. It takes `delay` (`auto` or a duration, default
 `auto`) and `cap` (a duration, default `10s`); a member that can't stay in step within the cap,
-or has no `sync.clock`, plays alone and carries an `out-of-sync` attribute. A member with
-`delay="instant"` or a `lookahead` plays alone and reports an `error` event. Page CSS on
+or plays media without a `sync.clock`, plays alone and carries an `out-of-sync` attribute. A member with
+`delay="instant"` or a `lookahead` plays alone and reports a browser `error` event, as invalid markup does. Page CSS on
 `<moq-sync>` overrides its default `display: contents`, as to make it the grid. A camera clock that is off stays in step while the group's
 playhead falls within that member's reach, from its own target to the cap: one ahead shows images
 that much older, one behind holds the whole group back; between two members that can't play

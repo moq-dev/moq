@@ -106,7 +106,8 @@ export type SyncOutput = {
 	reference: Getter<number | undefined>;
 
 	// The resolved delay from the live edge to the playhead: the configured number, or in "auto" the
-	// largest registered playout target, at most DELAY_MAX. Zero for "instant".
+	// largest registered playout target, at most DELAY_MAX. Zero for "instant". In step with a group,
+	// whatever puts the reference at the group's playhead, which moves with the reference.
 	delay: Getter<Duration>;
 
 	// The media timestamp of the most recently received frame.
