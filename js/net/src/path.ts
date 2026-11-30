@@ -80,8 +80,8 @@ const utf8 = new TextEncoder();
  * Build a path by joining components with "/", where an empty component is the root.
  *
  * Throws when a component has a leading, trailing, or doubled `/`, a `\` before anything
- * but `\` or `/`, or a lone surrogate, or when the path is longer than {@link MAX_BYTES} or
- * deeper than {@link MAX_PARTS}.
+ * but `\` or `/`, or a lone surrogate, or when the path is longer than 4096 bytes or
+ * deeper than 32 parts.
  */
 export function from(...paths: string[]): Valid {
 	for (const path of paths) {
@@ -103,7 +103,9 @@ function longer(path: string): string | undefined {
 // Why the resolved `path` breaks the bounds every path keeps, or undefined when it fits. A
 // `Relative`'s `..` steps can pass `MAX_PARTS` between two valid paths, so it is exempt.
 function bounds(path: string): string | undefined {
-	return longer(path) ?? (path !== "" && split(path).length > MAX_PARTS ? `path exceeds ${MAX_PARTS} parts` : undefined);
+	return (
+		longer(path) ?? (path !== "" && split(path).length > MAX_PARTS ? `path exceeds ${MAX_PARTS} parts` : undefined)
+	);
 }
 
 // `path`, already spelled validly, as a `Valid` once it fits the bounds.
@@ -269,8 +271,8 @@ export function stripPrefix(prefix: Valid, path: Valid): Valid | null {
 }
 
 /**
- * Join two path components together, throwing when the result is longer than {@link MAX_BYTES}
- * or deeper than {@link MAX_PARTS}.
+ * Join two path components together, throwing when the result is longer than 4096 bytes
+ * or deeper than 32 parts.
  *
  * @example
  * ```typescript
@@ -331,7 +333,7 @@ export function normalizeRelative(rel: string): Relative {
  * `.` segments are no-ops. Excess `..` once the base is empty is also a no-op
  * (subsequent named segments still append). An empty `rel` returns the base unchanged.
  *
- * Throws when the result is longer than {@link MAX_BYTES} or deeper than {@link MAX_PARTS}.
+ * Throws when the result is longer than 4096 bytes or deeper than 32 parts.
  *
  * Mirrors the Rust `Path::resolve`, used by hang catalogs to express
  * cross-broadcast track references (a rendition's `broadcast` field).

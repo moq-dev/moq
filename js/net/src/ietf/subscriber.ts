@@ -664,7 +664,8 @@ export class Subscriber {
 							if (released) break;
 
 							const path = Path.tryJoin(prefix, entry.suffix);
-							if (path === undefined) throw new ProtocolViolation("announced namespace exceeds the path limits");
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 							const params = entry.params ?? {};
 							const held = live.get(path);
 
@@ -693,7 +694,8 @@ export class Subscriber {
 							const entry = await SubscribeNamespaceEntryDone.decode(framed.reader, version);
 							if (released) break;
 							const path = Path.tryJoin(prefix, entry.suffix);
-							if (path === undefined) throw new ProtocolViolation("announced namespace exceeds the path limits");
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 
 							const held = live.get(path);
 							live.delete(path);

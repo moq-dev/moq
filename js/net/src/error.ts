@@ -35,25 +35,25 @@ export const SessionCode = Object.freeze({
 	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
 	app: (code: number): SessionCode => applicationCode(code) as SessionCode,
 	/** Ending the session normally, with no error. */
-		Cancel: 0x0 as SessionCode,
-		/** Something went wrong that isn't worth a dedicated code. */
-		Internal: 0x1 as SessionCode,
-		/** The credentials don't grant the requested path or operation. Retrying will fail again. */
-		Unauthorized: 0x2 as SessionCode,
-		/** The authorization token expired. Retrying with refreshed credentials may succeed. */
-		Expired: 0x18 as SessionCode,
-		/** A protocol rule was broken; the session is unusable. */
-		ProtocolViolation: 0x3 as SessionCode,
-		/** The peer went past what the session allows: a request ID past MAX_REQUEST_ID, or too many announcements. */
-		TooManyRequests: 0x7 as SessionCode,
-		/** The peer did not close within the GOAWAY drain deadline. */
-		GoawayTimeout: 0x10 as SessionCode,
-		/** A control message took too long. */
-		Timeout: 0x11 as SessionCode,
-		/** No version could be negotiated. */
-		Version: 0x15 as SessionCode,
-		/** The token could not be parsed. Retrying with the same token will fail again. */
-		MalformedAuthToken: 0x16 as SessionCode,
+	Cancel: 0x0 as SessionCode,
+	/** Something went wrong that isn't worth a dedicated code. */
+	Internal: 0x1 as SessionCode,
+	/** The credentials don't grant the requested path or operation. Retrying will fail again. */
+	Unauthorized: 0x2 as SessionCode,
+	/** The authorization token expired. Retrying with refreshed credentials may succeed. */
+	Expired: 0x18 as SessionCode,
+	/** A protocol rule was broken; the session is unusable. */
+	ProtocolViolation: 0x3 as SessionCode,
+	/** The peer went past what the session allows: a request ID past MAX_REQUEST_ID, or too many announcements. */
+	TooManyRequests: 0x7 as SessionCode,
+	/** The peer did not close within the GOAWAY drain deadline. */
+	GoawayTimeout: 0x10 as SessionCode,
+	/** A control message took too long. */
+	Timeout: 0x11 as SessionCode,
+	/** No version could be negotiated. */
+	Version: 0x15 as SessionCode,
+	/** The token could not be parsed. Retrying with the same token will fail again. */
+	MalformedAuthToken: 0x16 as SessionCode,
 	/** The peer cannot support the requested feature, token, or grant. */
 	Unsupported: 0x30 as SessionCode,
 } as const);
@@ -82,39 +82,39 @@ export const StreamCode = Object.freeze({
 	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
 	app: (code: number): StreamCode => applicationCode(code) as StreamCode,
 	/** Something went wrong that isn't worth a dedicated code. */
-		Internal: 0x0 as StreamCode,
-		/** The sender is done with this stream, not failing. A routine unsubscribe. */
-		Cancel: 0x1 as StreamCode,
-		/** The content missed its delivery deadline. */
-		DeliveryTimeout: 0x2 as StreamCode,
-		/** The session ended, taking this stream with it. */
-		SessionClosed: 0x3 as StreamCode,
-		/** The session is going away (a GOAWAY was received). */
-		GoingAway: 0x4 as StreamCode,
-		/** The reader fell too far behind and content was dropped to catch up. */
-		TooFarBehind: 0x5 as StreamCode,
-		/** The track's content could not be parsed. */
-		MalformedTrack: 0x12 as StreamCode,
-		/** The request asks what the publisher can't serve on this track, such as a time on a live-only one. */
-		NotSupported: 0x30 as StreamCode,
-		/** The peer took too long to answer a control request. */
-		ControlTimeout: 0x31 as StreamCode,
-		/** The requested broadcast or track does not exist at the peer. */
-		NotFound: 0x33 as StreamCode,
-		/** The group was superseded by a newer one and dropped. */
-		Old: 0x34 as StreamCode,
-		/** The group was dropped under memory pressure, so it can be re-fetched. */
-		Evicted: 0x35 as StreamCode,
-		/** A frame declared a payload larger than the receiver accepts. */
-		FrameTooLarge: 0x38 as StreamCode,
-		/** The broadcast is neither announced nor served, so there is no route to it. */
-		Unroutable: 0x36 as StreamCode,
-		/** The grant does not cover this request, or no longer does. The session stays up. */
-		Unauthorized: 0x3b as StreamCode,
-		/** A group grew past its cache budget and was aborted. */
-		GroupTooLarge: 0x32 as StreamCode,
-		/** A frame's timedness or timestamp doesn't match its track's timescale. */
-		TimestampMismatch: 0x39 as StreamCode,
+	Internal: 0x0 as StreamCode,
+	/** The sender is done with this stream, not failing. A routine unsubscribe. */
+	Cancel: 0x1 as StreamCode,
+	/** The content missed its delivery deadline. */
+	DeliveryTimeout: 0x2 as StreamCode,
+	/** The session ended, taking this stream with it. */
+	SessionClosed: 0x3 as StreamCode,
+	/** The session is going away (a GOAWAY was received). */
+	GoingAway: 0x4 as StreamCode,
+	/** The reader fell too far behind and content was dropped to catch up. */
+	TooFarBehind: 0x5 as StreamCode,
+	/** The track's content could not be parsed. */
+	MalformedTrack: 0x12 as StreamCode,
+	/** The request asks what the publisher can't serve on this track, such as a time on a live-only one. */
+	NotSupported: 0x30 as StreamCode,
+	/** The peer took too long to answer a control request. */
+	ControlTimeout: 0x31 as StreamCode,
+	/** The requested broadcast or track does not exist at the peer. */
+	NotFound: 0x33 as StreamCode,
+	/** The group was superseded by a newer one and dropped. */
+	Old: 0x34 as StreamCode,
+	/** The group was dropped under memory pressure, so it can be re-fetched. */
+	Evicted: 0x35 as StreamCode,
+	/** A frame declared a payload larger than the receiver accepts. */
+	FrameTooLarge: 0x38 as StreamCode,
+	/** The broadcast is neither announced nor served, so there is no route to it. */
+	Unroutable: 0x36 as StreamCode,
+	/** The grant does not cover this request, or no longer does. The session stays up. */
+	Unauthorized: 0x3b as StreamCode,
+	/** A group grew past its cache budget and was aborted. */
+	GroupTooLarge: 0x32 as StreamCode,
+	/** A frame's timedness or timestamp doesn't match its track's timescale. */
+	TimestampMismatch: 0x39 as StreamCode,
 	/** The group start will never be produced (declared skipped, or a discontinuity). */
 	Skip: 0x3a as StreamCode,
 } as const);

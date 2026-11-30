@@ -691,10 +691,7 @@ impl AuthServe {
 		}
 	}
 
-	fn write(
-		stream: &mut Stream<Transport, Version>,
-		reply: crate::auth::Reply,
-	) -> Result<bool, Error> {
+	fn write(stream: &mut Stream<Transport, Version>, reply: crate::auth::Reply) -> Result<bool, Error> {
 		let msg = match reply {
 			crate::auth::Reply::Grant(grant) => {
 				let now = kio::clock::wall();

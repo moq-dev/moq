@@ -39,7 +39,11 @@ interface Probing {
  * `transport` skips the race, and {@link start} checks that one; `webtransport.enabled: false`
  * dials only WebSocket.
  */
-export function check(props: { keepAlive?: KeepAlive; transport?: unknown; webtransport?: { enabled?: boolean } }): void {
+export function check(props: {
+	keepAlive?: KeepAlive;
+	transport?: unknown;
+	webtransport?: { enabled?: boolean };
+}): void {
 	if (props.keepAlive && !props.transport && webTransportDialed(props.webtransport)) {
 		throw new TypeError(
 			"keepAlive cannot run here: this browser would dial WebTransport, which has no ping to probe its peer; set webtransport.enabled to false",

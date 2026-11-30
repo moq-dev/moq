@@ -20,7 +20,7 @@ export const DEFAULT_TIMEOUT = Duration.millis(30_000);
  */
 export function connectTimeout(timeout: Duration | null | undefined): Duration | null {
 	if (timeout === undefined) return DEFAULT_TIMEOUT;
-	if (timeout !== null && timeout.isZero()) throw new RangeError("timeout must be positive or null");
+	if (timeout?.isZero()) throw new RangeError("timeout must be positive or null");
 	return timeout;
 }
 

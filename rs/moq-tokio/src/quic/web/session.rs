@@ -1027,7 +1027,10 @@ impl moq_net::transport::Metrics for Metrics {
 
 	/// The congestion controller's bandwidth estimate, in bits per second.
 	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
-		self.0.path.bandwidth_estimate.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
+		self.0
+			.path
+			.bandwidth_estimate
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 

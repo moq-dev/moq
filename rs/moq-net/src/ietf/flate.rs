@@ -55,7 +55,10 @@ mod tests {
 
 	#[test]
 	fn negotiation_requires_an_offer() {
-		for version in crate::Versions::default().iter().filter_map(|v| Version::try_from(*v).ok()) {
+		for version in crate::Versions::default()
+			.iter()
+			.filter_map(|v| Version::try_from(*v).ok())
+		{
 			let mut parameters = Parameters::default();
 			assert!(!from_setup(&parameters).unwrap());
 			into_setup(&mut parameters);

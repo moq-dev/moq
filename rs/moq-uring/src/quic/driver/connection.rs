@@ -692,7 +692,8 @@ impl moq_net::transport::Metrics for Stats {
 	/// allocator and PROBE. A missing sample is a state the model already
 	/// handles; an inflated one is a rate an encoder will chase.
 	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
-		self.bandwidth.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
+		self.bandwidth
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 

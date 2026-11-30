@@ -55,7 +55,6 @@ export const BucketFrameSchema: ZodMiniObject<{
 					drain: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
 			}, $strip>>;
-			routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 			sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -175,7 +174,6 @@ export const BucketFrameSchema: ZodMiniObject<{
 					drain: ZodMiniDefault<ZodMiniNumber<number>>;
 				}, $strip>>;
 			}, $strip>>;
-			routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 			sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 			sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -262,7 +260,6 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -382,7 +379,6 @@ export const BucketSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -770,7 +766,6 @@ export const PresenceFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPr
 			drain: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
-	routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 	sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -829,7 +824,6 @@ export const PresenceSchema: ZodMiniPrefault<ZodMiniObject<{
 			drain: ZodMiniDefault<ZodMiniNumber<number>>;
 		}, $strip>>;
 	}, $strip>>;
-	routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 	sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 	sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -976,7 +970,6 @@ export const TotalsFrameSchema: ZodMiniRecord<ZodMiniString<string>, ZodMiniPref
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{
@@ -1077,7 +1070,6 @@ export const TotalsSchema: ZodMiniPrefault<ZodMiniObject<{
 				drain: ZodMiniDefault<ZodMiniNumber<number>>;
 			}, $strip>>;
 		}, $strip>>;
-		routes_refused: ZodMiniDefault<ZodMiniNumber<number>>;
 		sent_bytes: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_ended: ZodMiniDefault<ZodMiniNumber<number>>;
 		sessions_failed: ZodMiniPrefault<ZodMiniObject<{

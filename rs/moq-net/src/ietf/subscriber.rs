@@ -12896,7 +12896,11 @@ mod tests {
 		crate::auth::Grant {
 			publish: crate::Prefixes::all(),
 			subscribe: crate::Prefixes::new(),
-			expires: secs.map(|s| kio::clock::wall().checked_add(std::time::Duration::from_secs(s)).unwrap()),
+			expires: secs.map(|s| {
+				kio::clock::wall()
+					.checked_add(std::time::Duration::from_secs(s))
+					.unwrap()
+			}),
 		}
 	}
 	/// An out-of-band request token, the only kind a session verifies.
