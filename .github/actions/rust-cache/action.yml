@@ -80,6 +80,12 @@ runs:
           # and a refused restore compiles again and re-uploads objects the
           # bucket already holds, each another version B2 keeps for a day.
           echo "MBX_GC_MAX_SIZE=20GiB"
+          # B2 throttles per account, and every Nightly job probes in the same
+          # second. mbx retries a 503 SlowDown 3 times over about 5 s by
+          # default, which "Check the cache" below spent inside one throttled
+          # window. Six retries wait up to about 50 s in total. A rejected key
+          # (a 403) is never retried, so it still fails at once.
+          echo "MBX_HTTP_RETRIES=6"
           if [ "$WRITE" = "true" ]; then
             echo "MBX_REMOTE_MODE=read-write"
             # mbx trusts only a push to a protected branch, which leaves out
