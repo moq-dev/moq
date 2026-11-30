@@ -24,7 +24,7 @@ Deletions and changes in Rust (`rs/moq-net`) and JS (`js/net`):
    - Refuse incoming `FETCH` streams (`0x3`) on `lite-05/06` with `NOT_SUPPORTED`, keep the `lite-05/06` fetch cells in `test/interop/compat.sh` so `--remeasure` still tracks them, pin only the measured failures as a planned break in `test/interop/compat/planned-breaks.json`, and record the migration note in PR `## Impact` for `MIGRATE.md`.
 2. **Delete `lite-05/06` anchor and single-span emulation:**
    - Delete the `lite-05/06` branches of `Anchors::Refused`, `starts_at_keys` (keeping only what `moq-transport` needs), `edge_from_groups`, `fills_from_start`, `set_live_from` in `rs/moq-net/src/model/track.rs`, `Bounds::legacy` and `Frames::floor` in `rs/moq-net/src/lite/publisher.rs`, the `resolves_start` / `has_largest` / `resolves_anchors` / `has_ranges` branches that exist only for `lite-05/06` emulation, and their JS mirrors.
-   - Keep `moq-transport` (IETF) full interop (`ietf/` `FETCH`, filters, `ID_TIMESCALE`, `TIMESTAMP_TIE`, datagrams) and keep the `lite-05/06` datagram bridge per [datagram-drop-sequence](/quest/m2/datagram-drop-sequence.md).
+   - Keep `moq-transport` (IETF) full interop (`ietf/` `FETCH`, filters, `ID_TIMESCALE`, `TIMESTAMP_TIE`, datagrams) and keep the `lite-05/06` datagram bridge per datagram-drop-sequence ([#9965](https://github.com/moq-dev/moq/pull/9965)).
 
 Validation:
 - Report lines removed in Rust and JS.
