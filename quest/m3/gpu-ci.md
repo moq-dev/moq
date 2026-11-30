@@ -70,7 +70,7 @@ skipping inside the Nix shell.
   or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
   need no GPU: they run on kodecs's hosted nightly against the kernel's
   `vivid` camera ([k4l](/quest/m2/kodecs/k4l.md)).
-- Moved 2026-11-30 ([nvenk](https://github.com/moq-dev/kodecs/pull/10)):
+- Moved 2026-11-30 ([nvenk](https://github.com/moq-dev/kodecs/pull/12)):
   moq-nvenc's three NVENC session tests left with it for kodecs as nvenk's
   `safe::session::tests::{start_session_refuses_held_frames,
   failed_submission_releases_the_session,

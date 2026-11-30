@@ -9,7 +9,7 @@ moq-dev/kodecs's `release.yml`.
 ## Plan
 
 nvenk moved to moq-dev/kodecs with its history in
-[moq-dev/kodecs#10](https://github.com/moq-dev/kodecs/pull/10), and moq-video
+[moq-dev/kodecs#12](https://github.com/moq-dev/kodecs/pull/12), and moq-video
 depends on it by version since [moq-dev/moq#10055](https://github.com/moq-dev/moq/pull/10055).
 What remains:
 
