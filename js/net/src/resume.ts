@@ -2719,6 +2719,14 @@ class Reader implements ResumeSource {
 		return serving ? hooks.joinStart(serving.sub, placed, budget) : placed;
 	}
 
+	// The first group the serving copy holds from `placed` up that `budget` milliseconds leave
+	// fresh. Mirrors the Rust `Subscriber::fresh_start` on a reader following route copies.
+	freshStart(placed: bigint, budget: number): bigint {
+		this.sync();
+		const serving = this.#serving();
+		return serving ? hooks.freshStart(serving.sub, placed, budget) : placed;
+	}
+
 	// The reader's ranges as its window resolved them, whichever copy serves.
 	resolved(): (Resolved | undefined)[] {
 		this.sync();

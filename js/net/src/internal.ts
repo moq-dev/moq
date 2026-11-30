@@ -779,6 +779,8 @@ export interface ResumeSource {
 	resolved(): (Resolved | undefined)[];
 	/** Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the serving copy. */
 	joinStart(placed: bigint, budget: number): bigint;
+	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
+	freshStart(placed: bigint, budget: number): bigint;
 	/** The runs of `[start, end)` the reader's ranges name, across every copy. */
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
@@ -1262,6 +1264,12 @@ export const hooks: {
 	 * it. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
 	 */
 	joinStart: (subscriber: Subscriber, placed: bigint, budget: number) => bigint;
+	/**
+	 * The first group a subscriber's copy holds from `placed` up that `budget` milliseconds leave
+	 * fresh, whatever keys it has not accounted for. Mirrors the Rust `Subscriber::fresh_start`;
+	 * assigned by `track.ts`.
+	 */
+	freshStart: (subscriber: Subscriber, placed: bigint, budget: number) => bigint;
 	/**
 	 * Edit a subscriber's preferences by key, costing the ranges the edit names rather than every
 	 * range: lite-07's SUBSCRIBE_UPDATE, by Range ID. Mirrors the Rust `Subscriber::edit`. Assigned
@@ -1838,6 +1846,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	joinStart: () => {
+		throw new Error("track.ts not loaded");
+	},
+	freshStart: () => {
 		throw new Error("track.ts not loaded");
 	},
 	editSubscriber: () => {

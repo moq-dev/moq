@@ -1840,8 +1840,30 @@ export class Publisher {
 		// replaces the runs it covers, as a skip may go out over a drop, so they stay sorted and
 		// disjoint. Where delivery resolved is lowered by an update that asks for groups below it.
 		let answer = startAnswer(this.version);
-		// Lower where delivery starts to `start`, once resolved.
+		// Before lite-07, with no start named: the drops the scan reached below where delivery starts,
+		// held unsent until a start lowered to them owes them, and those owed since, to go out. Mirrors
+		// the Rust `TrackRun::below` and `TrackRun::history`.
+		const below = new Runs<DropRun>(sameHole);
+		const released: DropRun[] = [];
+		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
+		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
+		// so the scan judges the whole history again, or after a change that landed before the
+		// SUBSCRIBE_START, everything the start left untold below it; a relay's front also learns of
+		// history below its copy's feed start from upstream. Those drops wait in `below` until a start
+		// lowered to them owes them, one per gap and stale group otherwise. Mirrors the Rust
+		// `TrackRun::drop_floor`.
+		const dropFloor = (): bigint | undefined =>
+			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
+				? answer.from
+				: undefined;
+		// Lower where delivery starts to `start`, once resolved, owing the drops held below the old
+		// start from there up. Mirrors the Rust `TrackRun::lower_from`.
 		const lowerFrom = (start: bigint) => {
+			if (answer.kind === "started" && start < answer.from) {
+				for (const run of below.overlapping(start, answer.from))
+					released.push({ ...run, start: max(run.start, start), end: min(run.end, answer.from) });
+				below.set(start, answer.from);
+			}
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
@@ -1991,8 +2013,15 @@ export class Publisher {
 					if (model.start < to) insertRun(send, model.start, to);
 				}
 			}
+			// A lite-06 join naming no start holds a final run until a start lowered to it owes it, as its
+			// scan does (see `dropFloor`): a group a wider budget re-offers below the start may yet lower
+			// it. A stale verdict is untold instead, so that group can be served.
+			const hold = dropFloor() !== undefined;
 			for (const range of skipped.all) {
-				for (const below of runGaps(send, range.start, range.end)) record?.untell(below.start, below.end);
+				for (const gap of runGaps(send, range.start, range.end)) {
+					if (hold && range.stale === undefined) below.set(gap.start, gap.end, { ...range, ...gap });
+					else record?.untell(gap.start, gap.end);
+				}
 				for (const part of send) {
 					const from = max(part.start, range.start);
 					const to = min(part.end, range.end);
@@ -2295,6 +2324,7 @@ export class Publisher {
 		});
 		try {
 			for (;;) {
+				for (const run of released.splice(0)) if (!(await sendHole(run.start, run.end, run))) return false;
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
@@ -2376,8 +2406,8 @@ export class Publisher {
 							// budget reaches, and below where delivery started, goes out as one stale drop: only
 							// what this copy vouches for, from where a join with no budget would start, since a
 							// relay's copy below where its own feed starts may still receive the groups a wider
-							// budget re-offers upstream, and the upstream's drops of the rest. Delivery then starts
-							// at that group, owing the gaps between the groups re-offered above it. Mirrors the Rust
+							// budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
+							// lowers the start as it is served, owing the gaps between them. Mirrors the Rust
 							// `TrackRun::name_history`.
 							if (
 								answer.kind === "started" &&
@@ -2386,13 +2416,21 @@ export class Publisher {
 								update.maxDelay !== maxDelay
 							) {
 								const budget = update.maxDelay ?? NO_MAX_DELAY;
-								const placed = min(hooks.joinStart(track, floor, budget), answer.from);
-								answer.from = placed;
+								const placed = min(hooks.freshStart(track, floor, budget), answer.from);
 								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY);
-								const hole = staleHole(budget);
-								for (const gap of vouched < placed ? (record?.untold(vouched, placed) ?? []) : []) {
-									record?.tell(gap.start, gap.end);
-									if (!(await sendHole(gap.start, gap.end, hole))) return false;
+								if (vouched < placed) {
+									// What the scan held below the start is named with the rest, so the drop is one run.
+									const history: Run[] = [];
+									for (const run of below.overlapping(vouched, placed))
+										insertRun(history, max(run.start, vouched), min(run.end, placed));
+									below.set(vouched, placed);
+									for (const gap of record?.untold(vouched, placed) ?? []) {
+										record?.tell(gap.start, gap.end);
+										insertRun(history, gap.start, gap.end);
+									}
+									const hole = staleHole(budget);
+									for (const run of history)
+										if (!(await sendHole(run.start, run.end, hole))) return false;
 								}
 							}
 							maxDelay = update.maxDelay;
@@ -2441,11 +2479,20 @@ export class Publisher {
 				switch (recv.kind) {
 					case "error":
 						throw recv.error;
-					case "drop":
+					case "drop": {
+						// Below where delivery starts it waits until a start lowered to it owes it.
+						const floor = dropFloor();
+						let start = recv.start;
+						if (floor !== undefined && start < floor) {
+							below.set(start, min(recv.end, floor), recv);
+							start = floor;
+						}
+						if (start >= recv.end) continue;
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
-							holdSkipped(answer.skipped, recv.start, recv.end, recv);
-						else if (answer.kind !== "legacy" && !(await forward(recv.start, recv.end, recv))) return false;
+							holdSkipped(answer.skipped, start, recv.end, recv);
+						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, recv))) return false;
 						continue;
+					}
 					case "idle":
 						// A lite-07 window whose bounded ranges all resolved empty owes nothing: say so at
 						// once, and the subscription ends as covered below. No group would ever answer it.
@@ -2636,6 +2683,8 @@ export class Publisher {
 					// leads the group's stream.
 					if ((await resolveServed(largest)) === false) return false;
 				}
+				// A group a wider budget re-offers below the start starts delivery there.
+				if (dropFloor() !== undefined) lowerFrom(group.start);
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 

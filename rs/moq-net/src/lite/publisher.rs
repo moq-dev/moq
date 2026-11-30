@@ -6284,7 +6284,8 @@ impl TrackRun {
 			history.insert(gap.clone());
 		}
 		let hole = Hole::stale(budget);
-		self.history.extend(history.into_iter().map(|range| (range, hole.clone())));
+		self.history
+			.extend(history.into_iter().map(|range| (range, hole.clone())));
 	}
 
 	/// Before lite-07, for a subscription naming no start: where delivery starts, below which no
@@ -14307,7 +14308,11 @@ mod serve_group_test {
 			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-			assert_eq!(run.answer.resolved(), None, "{version:?}: the start waits on the source");
+			assert_eq!(
+				run.answer.resolved(),
+				None,
+				"{version:?}: the start waits on the source"
+			);
 			run.replace(lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,

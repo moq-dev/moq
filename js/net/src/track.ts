@@ -4094,6 +4094,26 @@ export class Subscriber {
 		return from;
 	}
 
+	// The first group held from `placed` up that `budget` milliseconds leave fresh, past every one
+	// stale: where a join reading only what this copy holds now starts. Unlike `#joinStart`, a key
+	// this copy has not accounted for does not stop it, since a group arriving there later is not yet
+	// owed. Mirrors the Rust `TrackState::fresh_start`.
+	#freshStart(placed: bigint, budget: number): bigint {
+		if (this.#resume) return this.#resume.freshStart(placed, budget);
+		const whole = this.#drift(WHOLE);
+		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
+		let from = placed;
+		const timeline = this.#state.timeline;
+		for (let i = timelineIndex(timeline, from); i < timeline.length; i++) {
+			const group = timeline[i];
+			// An aborted group cannot start a join.
+			if (hooks.groupFailed(group)) continue;
+			if (!this.#staleAt(group.start, drift)) return group.start;
+			from = group.start + 1n;
+		}
+		return from;
+	}
+
 	// The cached group starting at `key`, failed or not.
 	#held(key: bigint): GroupConsumer | undefined {
 		const timeline = this.#state.timeline;
@@ -5914,6 +5934,7 @@ export class Subscriber {
 			return end === undefined ? undefined : min(end, cursor.end ?? end);
 		};
 		hooks.joinStart = (subscriber, placed, budget) => subscriber.#joinStart(placed, budget);
+		hooks.freshStart = (subscriber, placed, budget) => subscriber.#freshStart(placed, budget);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);
 			if (resumed) return resumed;
