@@ -7,7 +7,10 @@ published over `moq-lite-05`/`06` after [lite06-refuse-anchors](/quest/m2/lite06
 refuses time-addressed subscriptions and `FETCH` on those copies. It reads such
 a copy as the untimed track it is: groups by sequence, media time from the
 container, never a time-addressed read. A test proves a lite-06 publisher,
-relayed, yields the same segments it does over lite-07.
+relayed, is served and recorded as segments covering all its media.
+Byte-for-byte equality with the same broadcast over lite-07 belongs to
+[hls-group-end-timing](/quest/m2/hls-group-end-timing.md), since lite-07's
+declared group ends can time a final sample differently.
 
 Non-goals: keeping lite-05/06 frame timestamps or any time-addressed emulation
 on lite-05/06; changing lite-07 export.
@@ -36,8 +39,8 @@ after lite06-refuse-anchors.
 - Take segment timing from the container's own timestamps, which the export
   already parses for playlists.
 - Extend `export/archive_tests.rs` (or the relay-level export test) with a
-  lite-06 publisher behind a relay, checked against the same broadcast over
-  lite-07.
+  lite-06 publisher behind a relay, checking that every group is served and
+  recorded in some segment.
 
 ## Required
 

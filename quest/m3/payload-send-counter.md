@@ -23,6 +23,12 @@ counted. Stale skips, track switches, and subscribers leaving all reset streams.
 - A new optional field on `Presence` (`#[non_exhaustive]`, `#[serde(default)]`),
   so older readers ignore it and newer readers can tell an old peer by its
   absence. Document how it differs from `sent_bytes` in `stats.rs`'s field list.
+- Overhead is `wire_tx` minus the counter only where the counter covers every
+  session whose `wire_tx` is in the row or window; a merged row mixing older
+  peers (no counter) reports overhead as unavailable, not the partial
+  difference. Document that rule beside the field.
+- Decode it in `@moq/stats`'s `PresenceSchema` in the same change, keeping a
+  missing counter distinct from zero.
 - Non-breaking, so it ships in a patch after `0.22.0`; it belongs in m2 only if
   a lite-07 or API change forces it.
 - Test: a stream reset after its frames were sent but before their ACK leaves
