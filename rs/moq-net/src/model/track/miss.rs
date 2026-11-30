@@ -2158,10 +2158,11 @@ impl TrackState {
 		};
 		// Nothing more arrives after an abort, a seal, once the live edge reached a declared
 		// end with no tail owed, while no subscription feeds the copy, or on a local track with
-		// a fill handler attached: ask fills and settle refusals immediately. So does a fetch from
-		// a track's own publisher, as a FETCH would: a group it skipped below its newest one is
-		// not found.
-		if self.immediate_misses() || fetch && self.own_publisher() {
+		// a fill handler attached: ask fills and settle refusals immediately. A track's own
+		// publisher without one may still create a key it never produced, out of order, so a
+		// fetch waits on it as a subscription does, until the producer skips, drops, or
+		// finishes it.
+		if self.immediate_misses() {
 			fed(hole, &mut out);
 			return out;
 		}

@@ -6458,6 +6458,7 @@ impl TrackRun {
 							Poll::Pending if finished => resolved.start.max(from),
 							Poll::Pending => continue,
 						},
+						None if self.track.reads_own_publisher(waiter) => resolved.start,
 						None => resolved.start.max(from),
 					};
 					let started = resolved.end.is_none_or(|end| end > start);
@@ -7137,6 +7138,7 @@ impl TrackRun {
 				Some(resolved) => match asked.joins {
 					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
 					None if reaches && !resolved.floored => continue,
+					None if self.track.reads_own_publisher(&kio::Waiter::noop()) => (resolved.start, resolved.end),
 					None => (resolved.start.max(start), resolved.end),
 				},
 				// A time start still waiting at or below the floor, as an update before the start

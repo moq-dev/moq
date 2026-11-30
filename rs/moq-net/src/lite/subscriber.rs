@@ -18342,10 +18342,11 @@ impl kio::Task for SubFillRun {
 								&& let Some(req) = self.take_unaccepted()
 							{
 								let err = dropped.error(version);
-								if version.has_skip() && err == crate::StreamError::Skip {
-									req.skip();
-								} else {
-									req.reject(Error::from(err));
+								match version.has_skip() {
+									true if err == crate::StreamError::Skip => req.skip(),
+									// A stale verdict holds only under the max age it was judged by.
+									true if err == crate::StreamError::Old => req.reject(Error::from(err)),
+									_ => req.drop_groups(dropped.groups.clone(), err),
 								}
 							}
 						}

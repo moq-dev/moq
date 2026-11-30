@@ -1579,6 +1579,17 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the serving copy is its track's own publisher; see
+	/// [`track::Subscriber::reads_own_publisher`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn reads_own_publisher(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.reads_own_publisher(waiter),
+			_ => false,
+		}
+	}
+
 	pub(super) fn places_as_upstream(&mut self, waiter: &kio::Waiter) -> bool {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {

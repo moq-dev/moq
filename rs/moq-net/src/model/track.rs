@@ -4500,14 +4500,20 @@ impl TrackState {
 	/// The lowest group in `groups` and `window` a key-order reader still waits for:
 	/// one only a subscription owes, so a received copy's live feed may still land it. Not a
 	/// group accounted for by its arrivals (since evicted or aborted), dropped,
-	/// outside the feed, or in a gap its grace stopped waiting for. A local track owes none.
+	/// outside the feed, or in a gap its grace stopped waiting for. A track's own publisher owes
+	/// every key it has not produced, skipped, or dropped until it finishes, since it may create
+	/// groups out of order: a relayed reader waits on the same key, so a direct one does too.
 	fn owed(&self, groups: ops::Range<u64>, window: &Window) -> Option<u64> {
-		if !self.anchors.received() || self.outcome.is_released() || !self.readable() {
+		if self.outcome.is_released() || !self.readable() {
 			return None;
 		}
-		// A start still pending at no floor waits on SUBSCRIBE_START: groups arrive newest first,
-		// so the feed may start below the first to arrive.
-		let asked = self.start.key().is_some() || self.start == FeedStart::Pending(None);
+		let asked = match self.anchors.received() {
+			// A start still pending at no floor waits on SUBSCRIBE_START: groups arrive newest
+			// first, so the feed may start below the first to arrive.
+			true => self.start.key().is_some() || self.start == FeedStart::Pending(None),
+			false if self.own_publisher() && self.final_key().is_none() => true,
+			false => return None,
+		};
 		self.find_landable(groups, asked, self.arrival_grace(), |open, _| {
 			window.clip(open).map(|run| run.start)
 		})
@@ -14391,12 +14397,20 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.hand_out(key, ordered),
 			Inner::Resume(resume, logical) => {
-				let delivered = &mut logical.record.delivered;
+				let record = &mut logical.record;
 				if ordered {
-					delivered.forget_below(key);
+					// What a copy gave up below the group is the reader's gap, reported before the
+					// group: queued first, since passing the keys below counts them handed out,
+					// and a copy reports none it counts so.
+					while let Poll::Ready((range, hole)) =
+						resume.poll_drop(&record.delivered, false, &kio::Waiter::noop())
+					{
+						record.pending.insert(range, Pending::own(hole));
+					}
+					record.delivered.forget_below(key);
 				}
-				delivered.insert(key);
-				resume.forget_past_budget(delivered);
+				record.delivered.insert(key);
+				resume.forget_past_budget(&mut record.delivered);
 			}
 		}
 	}
@@ -14836,6 +14850,17 @@ impl Subscriber {
 				}
 			}
 			Inner::Resume(resume, _) => resume.knows_edge(waiter),
+		}
+	}
+
+	/// Whether this subscriber reads its track's own publisher, which holds the whole history
+	/// it answers for: a range added below where delivery started starts where it resolved, as it
+	/// would on a fresh subscription, since no upstream places it.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reads_own_publisher(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
+			Inner::Resume(resume, _) => resume.reads_own_publisher(waiter),
 		}
 	}
 
