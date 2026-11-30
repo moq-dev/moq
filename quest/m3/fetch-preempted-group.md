@@ -42,10 +42,14 @@ judged `Max Age` (replacing `stale_budget`), so re-requesting a preempted
 with immediate subscriber `FIN` rather than wire `FETCH`. Decided 2026-11-29
 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
 ✅ start the bounded `SUBSCRIBE` at the first missing frame
-(`[Position(G, first_missing), Position(G + 1, 0))`) instead of replaying from
-frame 0 when a prefix is already held, and use that as
-[takeover](/quest/m4/group-takeover.md)'s baseline (rejected: whole-group
-replay from frame 0). Model the change with the verify-resume skill first,
+(`[Position(G, first_missing), Position(G + 1, 0))`) for known uncompressed
+groups instead of replaying from frame 0 when a prefix is already held, and use
+that as [takeover](/quest/m4/group-takeover.md)'s baseline (rejected:
+whole-group replay from frame 0). For compressed (lite-07 DEFLATE) groups (or
+before compression is known), keep the frame-zero fill
+(`[Position(G, 0), Position(G + 1, 0))`) and skip already-delivered frames,
+since a fresh partial stream lacks the earlier frames' DEFLATE dictionary
+state. Model the change with the verify-resume skill first,
 since it changes which errors end a group.
 
 Tests: `rs/moq-net/tests/integration/stream_credit.rs`

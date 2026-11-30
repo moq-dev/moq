@@ -406,9 +406,18 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   itself, so a rule that never offered a copy passed. Port the warmth shapes
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
-- Port the rule the `verify-warm` model checks as `Rule = "order"`, move its
-  Coverage table from the simulator onto the port, and keep the model in
-  step with it. The query is enabled only once the model holds with it.
+- Port the rule the `verify-warm` model checks as `Rule = "order"`, keep
+  `verify-warm` in step while it exists, and replace `rs/moq-net/verify/warm/`
+  (`WarmSettle.tla`) and `.agents/skills/verify-warm/` with a pure `kio::model`
+  liveness proof (`PullsQuiet` / `EventuallyFed` over bounded topologies
+  including `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching
+  the rejected `Pick` and `Orderless` rules, moved here from
+  [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
+  after the 2026-11-29 decision on
+  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)). If the
+  maintainer drops this quest under Waiting, retire `rs/moq-net/verify/warm/`
+  and `.agents/skills/verify-warm/` in the dropping PR. The query is enabled
+  only once the model holds with it.
 - Close the model bound the spike left open: a reader change during an
   uplink flap, where a rank changes while readers move. On the three drones
   it passed 2M states in about an hour without finishing, so the spike
@@ -537,8 +546,9 @@ lite-07 freezes changes.
 ## Required
 
 - [The lite-07 cut](/quest/m2/lite07-finalize.md) - the port's wire goes in the first wip version after it
+- [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Track failover](/quest/m3/route-health/failover.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance
+- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

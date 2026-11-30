@@ -25,6 +25,11 @@ BENCH_ARTIFACTS=<scratch> just bench origin/release
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
 ```
 
+If [the swole bench-harness conversion](/quest/m5/bench-harness.md) ([moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)) has landed before this recheck, `swole` cannot directly pair-time `origin/release`'s Criterion targets and `just bench` moves to Rust benches while relay workloads move to `just bench-relay`. Keep every Rust regression case above comparable across the switch by:
+
+1. Running the relay workloads against `origin/release` with `BENCH_ARTIFACTS=<scratch> just bench-relay origin/release`.
+2. Bridging the Rust micro-benchmarks (`relay_session_*`, `annexb-export-frames`, `container-export*`, and the supplemental target) in two hops: pair `origin/release` against `#9854`'s pre-conversion parent under Criterion (before the harness switch), then pair `#9854`'s merge commit against the cut candidate under `swole`, confirming with instruction counts (`just rs instructions`) that the harness conversion itself introduced no code regression.
+
 Record `/proc/loadavg`, re-run every slower or larger case in alternating rounds with instruction counts (or heap profiles for RSS), fix accidental regressions, record accepted costs with the feature and PR each pays for in `.github/release-perf.md`, and confirm the Nightly paired regressions above are resolved or explained.
 
 Public API: none. Wire: none.

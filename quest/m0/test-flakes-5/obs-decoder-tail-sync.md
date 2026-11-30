@@ -24,7 +24,7 @@ decode thread can already have drained the reordered pictures, failing
 Fix the test synchronization so it waits deterministically on held frames
 (or blocks the decode drain until the boundary is injected) instead of racing
 after the first output frame. Reproduce before fixing and run repeated local
-iterations of the OBS test suite (`just test obs` / `cpp/obs` sanitizer suite)
+iterations of the OBS test suite (`just obs test` / `just obs ci`)
 to confirm the flake is gone.
 
 Public API: none. Wire: none.

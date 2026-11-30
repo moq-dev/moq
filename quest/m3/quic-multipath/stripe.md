@@ -7,9 +7,12 @@ once, on the lowest-RTT path that has congestion window room, so its rate
 approaches the sum of the paths' capacities. Data lost on one path is
 retransmitted on whichever path the scheduler picks next, so a dying link
 costs one loss-detection delay and no extra bytes. Media delivery latency
-(p50 and p99 by priority) is measured against the fastest single path alongside
-aggregate goodput on the bufferbloat cases. Backup paths stay idle while an
-available one lives.
+(p50 and p99 by priority) is compared against the fastest single path alongside
+aggregate goodput on the bufferbloat cases; any unequal-RTT latency regression
+for latency-critical priorities is recorded with the policy trade-off and
+routed to [redundancy](/quest/m4/quic-multipath-redundancy.md) or a follow-up
+priority-pinning policy rather than silently accepted. Backup paths stay idle
+while an available one lives.
 
 ## Plan
 

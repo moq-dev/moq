@@ -22,7 +22,11 @@ the track then goes quiet, rather than waiting for a later frame's
 timestamp to widen the gap. Decided 2026-11-29 (maintainer, /quest-run): only a frame the active reader
 still owes ages: one the active route gives up as stale while it keeps
 delivering newer groups on time clears its evidence. Test a stale drop
-followed by timely delivery that triggers no handover.
+followed by timely delivery that triggers no handover. Below `Front`, a shared
+per-Instance copy layer deduplicates upstream pulls when tracks or fronts pick
+different routes to the same Instance, so per-track failover and
+[ranked-reader routing](/quest/m3/cache-routing/select.md) do not pull one
+Instance twice.
 
 ## Plan
 
@@ -40,9 +44,10 @@ Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev
   warm-wire decision is made.
 - ✅ Keep standby frame comparison as the primary trigger, and evaluate a
   session's `Liveness::Stale` signal as an additional rapid trigger for silent
-  transport death in the failover spike (rejected: frame comparison as the only
-  early trigger), so the spike can distinguish dead transport from a stalled or
-  merely quiet track.
+  transport death in the silent-death measurement step below before deciding
+  whether to wire it (rejected: frame comparison as the only early trigger), so
+  the evaluation can distinguish dead transport from a stalled or merely quiet
+  track.
 
 - The opt-in is off by default and belongs to the node that holds the
   standby: a field in the relay's configuration and an option on the client,
@@ -66,7 +71,10 @@ Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev
   move. Use the `verify-failover` skill while it exists, then its
   [code-level replacement](/quest/m4/formal-invariants/moq-net-resume-failover.md).
 - Measure the interruption for a clean close, a silent death, and a payload
-  stall, against today's: about 0, the 10 s idle timeout, and never.
+  stall, against today's: about 0, the 10 s idle timeout, and never. During the
+  silent-death measurement, evaluate whether wiring a session's
+  `Liveness::Stale` signal as an additional rapid trigger improves silent-death
+  recovery without triggering on a stalled payload or merely quiet track.
 
 Public API: the opt-in, in the relay's configuration and on the client,
 beside the metadata subscription ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)). Wire:
