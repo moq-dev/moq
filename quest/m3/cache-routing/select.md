@@ -406,18 +406,26 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   itself, so a rule that never offered a copy passed. Port the warmth shapes
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
-- Port the rule the `verify-warm` model checks as `Rule = "order"`, keep
-  `verify-warm` in step while it exists, and replace `rs/moq-net/verify/warm/`
-  (`WarmSettle.tla`) and `.agents/skills/verify-warm/` with a pure `kio::model`
-  liveness proof (`PullsQuiet` / `EventuallyFed` over bounded topologies
-  including `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching
-  the rejected `Pick` and `Orderless` rules, moved here from
-  [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
+- Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
+  from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
-  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)). If the
-  maintainer drops this quest under Waiting, retire `rs/moq-net/verify/warm/`
-  and `.agents/skills/verify-warm/` in the dropping PR. The query is enabled
-  only once the model holds with it.
+  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
+  - If [kio-model-liveness](/quest/m4/formal-invariants/kio-model-liveness.md)
+    has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
+    `.agents/skills/verify-warm/` with a pure `kio::model` liveness proof
+    (`PullsQuiet` / `EventuallyFed` over bounded topologies including
+    `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching the
+    rejected `Pick` and `Orderless` rules).
+  - If `kio-model-liveness` has not landed yet when this port runs (since `m3`
+    cannot require an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in
+    step with the port and move its Coverage table from the simulator onto the
+    port; [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing
+    work then replaces `WarmSettle.tla` and retires `verify-warm` once
+    `kio-model-liveness` lands.
+  - If the maintainer drops this quest under Waiting, retire
+    `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
+    PR.
+  The query is enabled only once the active model holds with it.
 - Close the model bound the spike left open: a reader change during an
   uplink flap, where a rank changes while readers move. On the three drones
   it passed 2M states in about an hour without finishing, so the spike
