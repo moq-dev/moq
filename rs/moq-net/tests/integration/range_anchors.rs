@@ -9,6 +9,7 @@
 
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -83,8 +84,8 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 	broadcast.announce().unwrap();
 	for key in (0..5).map(|second| second * 1000) {
 		let group = match how.append {
-			true => track.append_group(millis(key), &b"x"[..]).unwrap(),
-			false => track.create_group(millis(key), &b"x"[..]).unwrap(),
+			true => track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
+			false => track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
 		};
 		group.finish().unwrap();
 	}
@@ -151,7 +152,7 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 	}
 	// A read that ended passed its range: a group the publisher creates there now is late.
 	if read.ended && !how.append {
-		let late = track.create_group(millis(1500), &b"x"[..]).unwrap();
+		let late = track.create_group(Frame::new(millis(1500), &b"x"[..])).unwrap();
 		late.finish().unwrap();
 		let next = match (&mut ordered, &mut arrival) {
 			(Some(ordered), _) => kio::clock::timeout(TIMEOUT, ordered.next_group()).await,
@@ -279,7 +280,7 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.unwrap();
 	broadcast.announce().unwrap();
 	for key in 0..10 {
-		let group = track.create_group(millis(key), &b"x"[..]).unwrap();
+		let group = track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
 		group.finish().unwrap();
 	}
 

@@ -12,6 +12,7 @@
 
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -215,7 +216,7 @@ async fn a_stream_track_and_a_datagram_track_share_a_name_independently() {
 	let mut consumer = chain.consume(&datagrams, 0).await;
 
 	datagrams.append(millis(1), &b"datagram"[..]).unwrap();
-	track.write_frame(millis(2), &b"frame"[..]).unwrap();
+	track.write_frame(Frame::new(millis(2), &b"frame"[..])).unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(datagram.sequence, 0);
 	assert_eq!(&datagram.payload[..], b"datagram");
@@ -234,7 +235,7 @@ async fn a_stream_track_and_a_datagram_track_share_a_name_independently() {
 		&group.read_frame().await.unwrap().expect("a frame").payload[..],
 		b"frame"
 	);
-	track.write_frame(millis(3), &b"after"[..]).unwrap();
+	track.write_frame(Frame::new(millis(3), &b"after"[..])).unwrap();
 	let group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
 		.await
 		.expect("group timeout")
@@ -358,7 +359,7 @@ async fn legacy_versions_carry_both_kinds_of_a_name() {
 		};
 		assert_eq!(timestamp.convert(Timescale::MILLI).unwrap(), expected, "{hops:?}");
 
-		track.write_frame(millis(2), &b"frame"[..]).unwrap();
+		track.write_frame(Frame::new(millis(2), &b"frame"[..])).unwrap();
 		let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
 			.await
 			.expect("group timeout")
@@ -590,7 +591,7 @@ async fn an_old_subscriber_keeps_a_stream_track_across_mixed_hops() {
 			.expect("subscribe timeout")
 			.unwrap_or_else(|err| panic!("{hops:?}: {err:?}"));
 		support::harness::subscribed(&track).await;
-		track.write_frame(millis(1), &b"frame"[..]).unwrap();
+		track.write_frame(Frame::new(millis(1), &b"frame"[..])).unwrap();
 		let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
 			.await
 			.expect("group timeout")

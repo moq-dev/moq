@@ -1,6 +1,6 @@
 # Breaking API Audit (`release` -> `0.22.0`)
 
-Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the unstarted `m2` audit quests (`net-and-clock.md`, `binding-zero-timeouts.md`), the follow-up relitigation quest (`frame-writes.md`), and `#9956`.
+Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the unstarted `m2` audit quests (`net-and-clock.md`, `binding-zero-timeouts.md`), the follow-up relitigation quest (`frame-writes.md`, now `#9967`), and `#9956`.
 
 Generated from a live `just api-diff` across all 72 tracked surfaces (31 Rust crates, 39 JS entrypoints, `moq.h`, `moq-ffi` UniFFI), manual inspection of non-diffed surfaces (CLI flags, NixOS options, GStreamer properties, hand-written wrappers, wire/catalog/archive formats), and a source audit of downstream consumers (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`).
 
@@ -14,7 +14,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 | PR / Quest | Change | Decision | Follow-up / Owner |
 | --- | --- | --- | --- |
-| `#9848` (merged) | `append_group(ts, data)` vs `append_group(frame)` in Rust | **Revise -> take `Frame`/`Datagram` across writes and rename `Frame::arrived()` + `group::Consumer::arrived()` to `created()`** | [quest/m2/api-audit/frame-writes.md](/quest/m2/api-audit/frame-writes.md) |
+| `#9848` (merged) | `append_group(ts, data)` vs `append_group(frame)` in Rust | **Revise -> take `Frame`/`Datagram` across writes and rename `Frame::arrived()` + `group::Consumer::arrived()` to `created()`** | [moq-dev/moq#9967](https://github.com/moq-dev/moq/pull/9967) (datagram writes in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md)) |
 | `#9931` (merged) | `websocket::Options::socket` (was `socket_stats`), `qmux::unix` (was `uds`), `tcp::Listener` private | **Keep** | Already landed; zero downstream callers hit. |
 | `#9931` (merged) | `kio`: `UncountedProducer` / `UncountedConsumer` (was `ProducerWeak` / `ConsumerWeak`) | **Revise -> `ProducerPassive` / `ConsumerPassive`** (`passive()`, `consume_passive()`) | Landed in `#9964`. |
 | `#9921` (merged) | `@moq/obs`: `bitrateBps` replacing `bitrate` | **Revise -> `bitrate` (in bps, >= 10,000 bps video / >= 6,000 bps audio floors)** | [moq-dev/moq#9956](https://github.com/moq-dev/moq/pull/9956) |
@@ -34,8 +34,8 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 #### 1.1 `moq-net` `Frame`/`Datagram` writes and `created()`
 
 - `moq_net::frame::Frame` (`rs/moq-net/src/model/frame.rs:48`) holds `pub timestamp: Timestamp`, `pub payload: Bytes`, and a private timestamp field previously named `arrived: Instant`.
-- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, and taking `Datagram` on `datagram::Producer::append` (and `datagram::Producer::write(Datagram)` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md)), gives a consistent single-argument write API across Rust, JS, and FFI.
-- Renaming both `Frame::arrived()` and `group::Consumer::arrived()` (plus their private `arrived` fields) to `created()` keeps `frame` and `group` consistent and preserves intra-doc links and `moq-mux` call sites.
+- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, together with `datagram::Producer::write(Datagram)` replacing `append`/`insert` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md), gives `moq-net` the single-argument write API JS and FFI already have; `moq-mux`'s `container::Writer::write_frame` keeps `(timestamp, data)`.
+- Renaming both `Frame::arrived()` and `group::Consumer::arrived()` (plus their private `arrived` fields) to `created()` keeps `frame` and `group` consistent and preserves intra-doc links and `moq-mux` call sites. `@moq/net` renames `Group.Frame.arrived`, `Frame.Consumer.arrived`, and `Group.Consumer.arrived` to `created` to match.
 
 #### 1.2 `kio` `ProducerPassive` / `ConsumerPassive`
 
@@ -145,7 +145,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 - **`moq-net` (`0.3.24` -> `0.22.0`, 29 semver-checks lints)**:
   - *Poll-first `async` opt-in (`#7607`)*: `async` feature is off by default; core model exposes `poll_*` + explicit-time `origin::Driver` / `Driver`. **Justification**: enables deterministic simulation (`kio::sim`), `io_uring`, and zero-overhead non-Tokio embedding.
-  - *Groups keyed by frame 0 (`#9848` + `frame-writes.md` + `datagram-drop-sequence.md`)*: `append_group(Frame)`, `create_group(Frame)`, `claim_group(Frame)`, `Finished::create_group(Frame)`, `write_frame(Frame)`, `datagram::Producer::write(Datagram)`, `Frame::created()` / `group::Consumer::created()`; `append_frame`/`create_frame` for streaming; `drop_groups` public; no empty groups. **Justification**: guarantees every group has a real timestamp anchor and gives full Rust/JS/FFI symmetry.
+  - *Groups keyed by frame 0 (`#9848` + `#9967` + `datagram-drop-sequence.md`)*: `append_group(Frame)`, `create_group(Frame)`, `claim_group(Frame)`, `Finished::create_group(Frame)`, `write_frame(Frame)`, `datagram::Producer::write(Datagram)`, `Frame::created()` / `group::Consumer::created()`; `append_frame`/`create_frame` for streaming; `drop_groups` public; no empty groups. **Justification**: guarantees every group has a real timestamp anchor and gives full Rust/JS/FFI symmetry.
   - *Subscriptions, ranges, delay, ordering (`#7597`, `#9130`, `#9196`, `#9529`, `#9719`)*: `Delay { min, max }`, per-range `Priority` and `Order` (default flipped to newest-first in `#9529`), `Ordered::next_group` yields groups and explicit gaps (`#9847`), `BroadcastConsumer::meta()`. **Justification**: unifies live, DVR, ABR, and HLS reads behind one subscription model without timers.
   - *Announcements & routing (`#7678`, `#7476`, `#9053`, `#9151`, `#9386`, `#9720`)*: `announce::Event::{Present, Absent}` (no `Start`/`Update`/`End`/`Restart`/`Takeover`), `origin.follow()` returns `Following`, `Route` handle owns publish/claim lifecycle, `Identity` replaces `Instance`, `origin::Config` owns forwarding, `Path` / `Prefix` / `Prefixes` live in `moq-net`. **Justification**: eliminates racy announce-driven reconnects and unifies static + dynamic publishing.
   - *Errors & cleanup (`#8931`, `#8955`, `#9029`, `#9362`)*: Socket endpoints moved to `kixel.ai`; unused exports pruned; returned event/item types `#[non_exhaustive]`; errors self-classify (`retry()`, `is_auth()`, `protocol()`). **Justification**: shrinks frozen public API and stops callers from matching on error variants.
@@ -261,9 +261,10 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `## <prev> -> <next>` section in each changed package's `MIGRATE.md` (58 files total), using each package's actual candidate version (`0.22` for shared-minor packages, `0.7` for `kio`, `0.8` for `qmux`, `0.4` for `@moq/qmux`, and the experimental version for `moq-archive` and `dart/moq`), from:
 
-1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `net-and-clock.md`, `binding-zero-timeouts.md`, `frame-writes.md`, and `#9956` settle.
+1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `net-and-clock.md`, `binding-zero-timeouts.md`, `#9967`, and `#9956` settle.
 2. **Known `MIGRATE.md` drift to clean up** (tracked in `quest/m3/release/migrate-audit.md` and `quest/m3/release/cut.md`):
    - Collapse overturned `## Unreleased` entries (`used` -> `wanted` in `rs/moq-json` and `js/net`; drop dead `moq_auth::mesh`/`moq_crypto::sign` in `rs/moq-auth`; drop `route_key`/`export_keying_material` in `rs/moq-net`; update `#5803` moq-transport timestamp check; drop rind 0.3 `UnsupportedCpu` entries across 7 crates).
    - Add unmarked breaks: `#9529` (default `recv_group`/`recvGroup` order flipped to newest-first), `#6522` (`moq-cli`/`moq-gst` renames), `#7343`/`#8924` (NixOS `cluster.rootUrl` -> `cluster.connect`), removed `moq-transport` drafts (`14`-`17`, `19`, `21`), `moq-gst` removed `encoder` pad property, `moq-relay` removed `moq_relay_stale_datagrams_total`, `moq-cli` `--connect-once` removal & `MOQ_LISTEN_TLS_*` -> `MOQ_HLS_TLS_*`, `moq-webrtc` title/dead `wire::Source`, `moq-archive` v2 format (`#8932`), `rs/libmoq` & `c/moq` stale `moq_origin_route_prefix` names.
+   - Rename `Frame::arrived()` to `Frame::created()` in `rs/moq-net`'s unreleased "Frames carry their arrival time" entry, and mention `group::Consumer::created()` and `@moq/net`'s `created` (`#9967`).
    - Document retired packages (`moq-flate`/`@moq/flate`, `moq-pattern`/`@moq/pattern`, `moq-binary`/`@moq/binary`) and `moq-e2ee` staying unpublished.
    - Compile-check all code blocks in the cut's `MIGRATE.md` sections.

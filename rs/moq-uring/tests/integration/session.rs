@@ -11,6 +11,7 @@
 #![cfg(feature = "quic")]
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 
@@ -64,10 +65,10 @@ fn lite_session_over_the_worker() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -196,10 +197,10 @@ fn two_lite_sessions_share_the_server_socket() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 

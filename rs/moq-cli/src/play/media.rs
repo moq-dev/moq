@@ -1660,6 +1660,7 @@ mod tests {
 	use bytes::Bytes;
 	use hang::catalog::{AudioCodec, AudioConfig};
 	use moq_mux::catalog::hang::Wire;
+	use moq_net::frame::Frame;
 
 	use super::*;
 
@@ -2119,7 +2120,7 @@ mod tests {
 				.encode(&mut buf)
 				.unwrap();
 				track
-					.create_group(packet.timestamp, buf.freeze())
+					.create_group(Frame::new(packet.timestamp, buf.freeze()))
 					.unwrap()
 					.finish()
 					.unwrap();

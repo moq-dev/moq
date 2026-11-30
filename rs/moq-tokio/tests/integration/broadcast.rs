@@ -8,6 +8,7 @@
 //! This covers raw QUIC (moqt://) and WebTransport (https://) transports,
 //! exercising every protocol version the library supports.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track with no publisher max age: the frames written here carry timestamps,
@@ -41,10 +42,10 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 
 	// Write a group containing a single frame.
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -160,15 +161,15 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 	// Three frames with growing gaps, so each timestamp delta differs.
 	let frames = [10_000u64, 20_000, 40_000];
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			Timestamp::new(frames[0], Timescale::MICRO).unwrap(),
 			format!("frame@{}", frames[0]).into_bytes(),
-		)
+		))
 		.expect("failed to append group");
 	for &us in &frames[1..] {
 		let payload = format!("frame@{us}").into_bytes();
 		group
-			.write_frame(Timestamp::new(us, Timescale::MICRO).unwrap(), payload)
+			.write_frame(Frame::new(Timestamp::new(us, Timescale::MICRO).unwrap(), payload))
 			.expect("failed to write frame");
 	}
 	group.finish().expect("failed to finish group");
@@ -271,16 +272,16 @@ async fn transport_fetch_roundtrip(version: &str) {
 		.expect("failed to create track");
 	for sequence in 0..3u64 {
 		let mut group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				bytes::Bytes::from(format!("{sequence}-0")),
-			)
+			))
 			.expect("failed to append group");
 		group
-			.write_frame(
+			.write_frame(Frame::new(
 				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				bytes::Bytes::from(format!("{sequence}-1")),
-			)
+			))
 			.expect("failed to write frame");
 		group.finish().expect("failed to finish group");
 	}
@@ -386,10 +387,10 @@ async fn broadcast_moq_lite_05_untimed_track() {
 	let track = broadcast.broadcast().create_track("video", None).expect("create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::unscaled(track.largest().map_or(0, |largest| largest.group + 1)),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -493,16 +494,16 @@ async fn broadcast_moq_transport_22_current_group_join() {
 	// The group is left open, so the subscriber joins part way through it: the two head
 	// frames are published before the SUBSCRIBE and the tail frame after.
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"head-0".as_ref(),
-		)
+		))
 		.expect("append group");
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_millis(group.start).unwrap(),
 			b"head-1".as_ref(),
-		)
+		))
 		.expect("write head");
 
 	let mut server_config = moq_tokio::listen::Config::default();
@@ -571,10 +572,10 @@ async fn broadcast_moq_transport_22_current_group_join() {
 	assert_eq!(read(&mut joined).await.as_deref(), Some(b"head-0".as_ref()));
 
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_millis(group.start).unwrap(),
 			b"tail-2".as_ref(),
-		)
+		))
 		.expect("write tail");
 	group.finish().expect("finish group");
 
@@ -777,10 +778,10 @@ async fn broadcast_route_migration() {
 		.expect("create track");
 	for sequence in 0..2u64 {
 		let group = track_a
-			.create_group(
+			.create_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("a{sequence}").into_bytes(),
-			)
+			))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -800,10 +801,10 @@ async fn broadcast_route_migration() {
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let group = track_b
-			.create_group(
+			.create_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("b{sequence}").into_bytes(),
-			)
+			))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -894,7 +895,7 @@ async fn broadcast_route_migration() {
 	// The new subscription is live: what B produces from here on flows through it.
 	{
 		let group = standby_track
-			.create_group(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref())
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -948,7 +949,9 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 	let ms = |ms: u64| Timestamp::from_millis(ms).unwrap();
 	// A group keyed by its frame's millisecond.
 	let write = |track: &moq_net::track::Producer, at: u64| {
-		let group = track.create_group(ms(at), b"frame".as_ref()).expect("create group");
+		let group = track
+			.create_group(Frame::new(ms(at), b"frame".as_ref()))
+			.expect("create group");
 		group.finish().expect("finish group");
 	};
 	// Where the fresh groups start, after the stale ones.
@@ -1089,10 +1092,10 @@ async fn rejoin_replays_a_current_warm_cache(version: &str, open: bool) {
 		.expect("create track");
 	let live = track.clone();
 	let group = live
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(live.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"v0".as_ref(),
-		)
+		))
 		.expect("append group");
 	let (mut group, _finished) = match open {
 		true => (Some(group), None),
@@ -1170,14 +1173,16 @@ async fn rejoin_replays_a_current_warm_cache(version: &str, open: bool) {
 			}
 			let group = group.as_mut().expect("open");
 			let at = moq_net::Timestamp::from_millis(group.start + round as u64).unwrap();
-			group.write_frame(at, update.as_bytes()).expect("write frame");
+			group
+				.write_frame(Frame::new(at, update.as_bytes()))
+				.expect("write frame");
 		} else {
 			assert_eq!(read(&mut reading, &ctx).await, format!("v{}", round - 1), "{ctx}");
 			let next = live
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(live.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 					update.as_bytes(),
-				)
+				))
 				.expect("append group");
 			next.finish().expect("finish group");
 			reading = recv(&mut sub, &ctx).await;
@@ -1218,7 +1223,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 		.expect("create track");
 	{
 		let group = track
-			.create_group(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref())
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1289,7 +1294,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let group = track
-			.create_group(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref())
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1581,10 +1586,10 @@ async fn broadcast_websocket() {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1701,10 +1706,10 @@ async fn broadcast_websocket_fallback() {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1831,10 +1836,10 @@ async fn broadcast_websocket_uses_newest_version() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1913,10 +1918,10 @@ async fn quic_driver_task_inherits_connection_span() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2040,10 +2045,10 @@ async fn resubscribe_keeps_flowing_moq_lite_03() {
 		.expect("create track");
 
 	let group0 = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"a".as_ref(),
-		)
+		))
 		.expect("append group 0");
 	group0.finish().expect("finish group 0");
 
@@ -2119,10 +2124,10 @@ async fn resubscribe_keeps_flowing_moq_lite_03() {
 
 	// A new group published after the resubscribe must reach the consumer.
 	let group1 = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"b".as_ref(),
-		)
+		))
 		.expect("append group 1");
 	group1.finish().expect("finish group 1");
 
@@ -2185,10 +2190,10 @@ async fn idle_subscription_releases_the_viewer_count() {
 		.expect("create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -2531,10 +2536,10 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2628,10 +2633,10 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 			.create_track("data", timed())
 			.expect("create track");
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				path.as_bytes(),
-			)
+			))
 			.expect("append group");
 		group.finish().expect("finish group");
 		broadcasts.push((broadcast, track));
@@ -2830,10 +2835,10 @@ async fn publish_only_client_to_subscribe_only_server() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2912,10 +2917,10 @@ async fn goaway_test(scheme: &str, version: &str, expect_wire_timeout: bool) {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"pre-goaway".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 

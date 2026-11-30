@@ -22,6 +22,7 @@
 //!
 //! Run with `cargo bench -p moq-net --features fuzz --bench ranges`.
 
+use moq_net::frame::Frame;
 use std::hint::black_box;
 use std::task::Poll;
 
@@ -47,7 +48,9 @@ fn millis(millis: u64) -> Timestamp {
 
 /// Write a one-frame group starting at `key` milliseconds.
 fn land(track: &track::Producer, key: u64) {
-	let group = track.create_group(millis(key), Bytes::from_static(b"x")).unwrap();
+	let group = track
+		.create_group(Frame::new(millis(key), Bytes::from_static(b"x")))
+		.unwrap();
 	group.finish().unwrap();
 }
 
@@ -133,7 +136,7 @@ impl TimeCap {
 	pub(crate) fn step(&mut self) {
 		let group = self
 			.track
-			.create_group(millis(self.next), Bytes::from_static(b"x"))
+			.create_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		let handed = drain(&mut self.reader);
@@ -272,7 +275,7 @@ impl TimeGaps {
 		// Each a millisecond after the last, from where the history ended.
 		let group = self
 			.track
-			.create_group(millis(self.next), Bytes::from_static(b"x"))
+			.create_group(Frame::new(millis(self.next), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		let handed = drain(&mut self.reader);

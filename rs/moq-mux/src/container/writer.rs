@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 /// Where a [`Container`](super::Container) writes a group's frames: the group, or the track whose
 /// next group the first frame creates, keyed by that frame's timestamp.
 pub struct Writer<'a> {
@@ -36,13 +37,13 @@ impl<'a> Writer<'a> {
 		data: B,
 	) -> moq_net::Result<()> {
 		match self.group {
-			Some(group) => group.write_frame(timestamp, data),
+			Some(group) => group.write_frame(Frame::new(timestamp, data)),
 			None => {
 				#[cfg(test)]
 				match self.open {
 					Open::Append => {}
 					Open::Create => {
-						*self.group = Some(self.track.create_group(timestamp, data)?);
+						*self.group = Some(self.track.create_group(Frame::new(timestamp, data))?);
 						return Ok(());
 					}
 					Open::Follow => {
@@ -51,11 +52,11 @@ impl<'a> Writer<'a> {
 						if from < key {
 							self.track.skip_groups(from..key);
 						}
-						*self.group = Some(self.track.create_group(timestamp, data)?);
+						*self.group = Some(self.track.create_group(Frame::new(timestamp, data))?);
 						return Ok(());
 					}
 				}
-				*self.group = Some(self.track.append_group(timestamp, data)?);
+				*self.group = Some(self.track.append_group(Frame::new(timestamp, data))?);
 				Ok(())
 			}
 		}

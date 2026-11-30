@@ -862,7 +862,7 @@ mod tests {
 		}
 		.encode(&mut buf)
 		.unwrap();
-		raw.create_group(next.timestamp, buf.freeze())
+		raw.create_group(moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -922,8 +922,8 @@ mod tests {
 			let mut buf = bytes::BytesMut::new();
 			first.encode(&mut buf).unwrap();
 			let mut group = match hole {
-				true => published.create_group(first.timestamp, buf.freeze()),
-				false => published.append_group(first.timestamp, buf.freeze()),
+				true => published.create_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze())),
+				false => published.append_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze())),
 			}
 			.unwrap();
 			for frame in frames {

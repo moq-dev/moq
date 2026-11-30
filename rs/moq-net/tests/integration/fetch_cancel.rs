@@ -8,6 +8,7 @@
 //! partway through the group. A group cut short is aborted, never cached as whole.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AtStart;
 
 use std::time::Duration;
@@ -83,7 +84,7 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 		Stage::MidResponse => {
 			let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"head"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"head")))
 				.unwrap();
 
 			let mut fetched = waiting.await.unwrap();
@@ -104,7 +105,7 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 
 			// No hop cached the head as the whole group: a fresh fetch reads it all.
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"tail"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"tail")))
 				.unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(Duration::from_secs(5), track.fetch_group(0, None))
@@ -120,10 +121,10 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 		Stage::Drained => {
 			let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"head"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"head")))
 				.unwrap();
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"tail"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"tail")))
 				.unwrap();
 
 			let mut fetched = waiting.await.unwrap();
@@ -199,7 +200,7 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 	};
 	let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 	group
-		.write_frame(group.at_start(), Bytes::from_static(b"segment"))
+		.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"segment")))
 		.unwrap();
 	let group = group.finish().unwrap();
 	let mut fetched = waiting.await.unwrap();

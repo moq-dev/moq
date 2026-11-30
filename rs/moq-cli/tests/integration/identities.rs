@@ -3,6 +3,7 @@
 //! Wait for route events over real sockets. The origin's controlled-time tests cover update holds;
 //! elapsed host time here also includes scheduling and cannot bound that behavior.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_mux::catalog::Stream;
@@ -49,10 +50,10 @@ fn client(version: &str) -> moq_tokio::Client {
 
 fn write(track: &track::Producer, tag: &str) {
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			tag.as_bytes().to_vec(),
-		)
+		))
 		.unwrap();
 	group.finish().unwrap();
 }

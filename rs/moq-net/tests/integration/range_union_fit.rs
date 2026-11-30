@@ -5,6 +5,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
