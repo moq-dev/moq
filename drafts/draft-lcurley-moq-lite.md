@@ -866,6 +866,7 @@ SUBSCRIBE_START Message {
 
 Unassigned or already-resolved `Range ID`, invalid `Largest Type`/`Largest Ended`, or `Largest Type = Unknown` on a live-following Range (`Start = Live` or `End = None`) -> `PROTOCOL_VIOLATION`.
 Retired `Range ID`s are ignored.
+A Range Start accounts for the prefix of that Range alone. Another Range can still deliver Groups in that prefix.
 Relays learn `Largest` only from upstream (never from cache); on a known-empty Track, `Start = None` answers `Empty` with `Range Start = 1` immediately, while other Starts wait for a Group.
 `Largest Ended = 1` indicates the largest Group finished or closed (not aborted).
 

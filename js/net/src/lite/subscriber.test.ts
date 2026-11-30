@@ -4023,6 +4023,49 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 	}
 });
 
+test("an empty fill START leaves the same keys owed to the demand range", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = {
+		live: LiveRanges;
+		fillIds: Set<bigint>;
+		tail: { covers(start: bigint, end: bigint): boolean };
+	};
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe({ ranges: [{}] });
+	try {
+		await answerTrackInfo(await opened(0), version, 1000);
+		const stream = await opened(1);
+		await stream.reading;
+		if (!entry) throw new Error("no subscription");
+		const { added } = entry.live.apply(
+			new SubscribeUpdate({ priority: 0, ranges: [{ start: { absolute: 0n }, end: { absolute: 1n } }] }),
+		);
+		const [[fill]] = added;
+		entry.fillIds.add(fill);
+		await respond(stream, version, [{ start: answer(version, 0n) }, { start: answer(version, undefined, fill) }]);
+		await drainReactions();
+		expect(entry.tail.covers(0n, 1n)).toBe(false);
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		expect(entry.tail.covers(0n, 1n)).toBe(true);
+	} finally {
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
 // Before lite-05 the publisher FINs the subscribe stream only once the track is over, so that FIN
 // finishes the track once the tail settles, rather than releasing it for another route.
 test.each(

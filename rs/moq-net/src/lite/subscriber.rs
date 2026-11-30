@@ -13778,8 +13778,7 @@ impl SubStream {
 	/// lite-07 range an update added owes nothing known until SUBSCRIBE_START says where it
 	/// starts. Without a SUBSCRIBE_START the publisher served no group at all. Each range is
 	/// owed from its reported start (see [`Self::range_start`]), which accounts for a skipped
-	/// prefix and resolves a relative or time start. The groups the SUBSCRIBE asked for below
-	/// its SUBSCRIBE_START are accounted for as unavailable when it arrives.
+	/// prefix and resolves a relative or time start. A prefix can still be owed by another range.
 	///
 	/// Before lite-07 nothing answers an update, and the publisher applies none once it has
 	/// sent its FIN, so a floor an update lowered may never have reached it: nothing below where
@@ -16780,9 +16779,7 @@ impl ServeLoop {
 		// A fill's range starting past where it asked skips groups it will not deliver.
 		if let Some(groups) = active.fill_range(id) {
 			let skipped = groups.start..start.start.unwrap_or(groups.end).clamp(groups.start, groups.end);
-			if let Ok(mut tail) = active.tail.write() {
-				tail.account(skipped.clone(), now);
-			}
+			// The tail uses each range's own START. Another range can still owe this prefix.
 			self.range_fills.skip(groups, skipped);
 		}
 		// The tail judges what is owed again.
@@ -16845,15 +16842,6 @@ impl ServeLoop {
 		active.fill_ids.retain(|id| live.get(*id).is_some());
 		active.probe_ids.retain(|id| live.get(*id).is_some());
 		active.declare(&mut self.serving);
-		// The groups the SUBSCRIBE asked for below where every demand range starts are not waited
-		// for, whatever the demand asks later. One that still arrives is delivered, so they are
-		// not dropped.
-		if let Some(requested) = active.requested
-			&& let Some((Some(served), false)) = active.feed_start()
-			&& let Ok(mut tail) = active.tail.write()
-		{
-			tail.account(requested..served, serve.subscriber.runtime.now());
-		}
 		Ok(())
 	}
 

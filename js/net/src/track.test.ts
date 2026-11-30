@@ -7023,6 +7023,7 @@ test("a lite-07 fill refusal below the old start waits for the widened feed", as
 		fill.refuseGroups(0n, 3n, new StreamError(StreamCode.NotFound));
 		fill.close();
 		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		hooks.startTrack(producer, { start: 0n, feed: [{ start: 0n, end: 5n }] });
 		arrive(2n);
 		read(2n);
 		arrive(0n);

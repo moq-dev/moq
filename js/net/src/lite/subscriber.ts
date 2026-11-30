@@ -259,9 +259,6 @@ interface SubscribeEntry {
 	// Where each live range's SUBSCRIBE_START says it starts on lite-07, by Range
 	// ID, undefined for one with nothing to deliver.
 	starts: Map<bigint, bigint | undefined>;
-	// The old delivery floor when an edit added a history range reaching below it. An
-	// upstream can reuse that floor in a nonempty START while re-offering older groups.
-	widenedFrom: Map<bigint, bigint>;
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
@@ -1868,7 +1865,6 @@ export class Subscriber {
 			askedPlaced: asked.placed,
 			live,
 			starts: new Map(),
-			widenedFrom: new Map(),
 			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
@@ -3159,7 +3155,7 @@ export class Subscriber {
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
 			if (asked) {
 				const skipped = max(asked.start, min(start ?? asked.end, asked.end));
-				entry.tail.account(asked.start, skipped);
+				// The tail uses each range's own START. Another range can still owe this prefix.
 				entry.fills?.skip(asked, asked.start, skipped);
 			}
 		}
@@ -3177,11 +3173,6 @@ export class Subscriber {
 		// The tail judges what is owed again.
 		entry.tail.touch();
 		this.#declare(entry);
-		// The groups the SUBSCRIBE asked for below where every demand range starts are not waited
-		// for, whatever the demand asks later. One that still arrives is delivered.
-		const served = entry.declared?.start;
-		if (entry.requested !== undefined && served !== undefined && served !== null)
-			entry.tail.account(entry.requested, served);
 	}
 
 	// The publisher never produced `[start, end)`, as a SUBSCRIBE_DROP(SKIP) says, so nothing is
@@ -3459,7 +3450,6 @@ export class Subscriber {
 					const max = (live ?? joined)?.max ?? null;
 					entry.joinBudgets.set(id, Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max)));
 				}
-				const firstAdded = entry.live.next();
 				const edited = entry.live.edit(
 					[...fitted.ranges, ...probed, ...fillRanges],
 					{ probes: probed.length, fills: fillRanges.length, kindOf },
@@ -3467,7 +3457,6 @@ export class Subscriber {
 				);
 				edit = edited;
 				for (const id of entry.starts.keys()) if (!entry.live.get(id)) entry.starts.delete(id);
-				for (const id of edited.remove) entry.widenedFrom.delete(id);
 				for (const id of entry.joinTicks.keys()) if (!entry.live.get(id)) entry.joinTicks.delete(id);
 				for (const id of entry.joinBudgets.keys()) if (!entry.live.get(id)) entry.joinBudgets.delete(id);
 				// Before the update reaches the wire, as the SUBSCRIBE did.
@@ -3477,15 +3466,6 @@ export class Subscriber {
 				for (const id of edited.fillIds) entry.fillIds.add(id);
 				for (const id of entry.probeIds) if (!entry.live.get(id)) entry.probeIds.delete(id);
 				for (const id of edited.probeIds) entry.probeIds.add(id);
-				const previous = entry.declared?.start;
-				if (typeof previous === "bigint") {
-					for (const [index, range] of edited.add.entries()) {
-						const id = firstAdded + BigInt(index);
-						if (entry.fillIds.has(id) || entry.probeIds.has(id)) continue;
-						const from = range.start === undefined ? 0n : range.start.absolute;
-						if (from !== undefined && from < previous) entry.widenedFrom.set(id, previous);
-					}
-				}
 				// The groups a fill newly asks for wait a fresh grace too.
 				for (const run of fitted.fills)
 					for (const gap of runGaps(entry.fillGroups, run.start, run.end))
@@ -3618,7 +3598,7 @@ export class Subscriber {
 			const at = entry.starts.get(id);
 			if (at === undefined && entry.starts.has(id)) continue;
 			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? 0n;
-			const from = at !== undefined && at !== entry.widenedFrom.get(id) ? at : asked;
+			const from = at ?? asked;
 			const end = range.end === undefined ? UNBOUNDED : (through(range.end) ?? -1n) + 1n;
 			if (from < end) runs.push({ start: from, end });
 		}
