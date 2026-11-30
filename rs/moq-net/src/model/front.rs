@@ -614,6 +614,8 @@ impl Front {
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
 		let strands = self.strands();
 		let claim_lost = self.claim_lost();
+		// A replacement already pending reroutes the finished track once it attaches.
+		let concludes = claim_lost && self.upstream.is_none();
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
@@ -638,8 +640,8 @@ impl Front {
 				Err(_) if closing => {}
 				// The route lost it: ask again once the table moves, as for an open track. A
 				// local or minted route's word is the verdict, as it is there, and a claim that
-				// lost the path has the last word.
-				Err(err) if err.unroutable() && strands && !claim_lost => track.stranded = Some(source),
+				// lost the path has the last word unless a replacement is on its way.
+				Err(err) if err.unroutable() && strands && !concludes => track.stranded = Some(source),
 				Err(_) => {
 					track.ended = Some(Ended::Concluded);
 					actions.push(Action::Conclude { track: name });
@@ -2154,6 +2156,17 @@ mod tests {
 				},
 			],
 		);
+		// The replacement's refusal leaves it eligible for another route of the identity.
+		assert_actions(
+			front.step(Event::TrackInfo {
+				track: name("video"),
+				source: 200,
+				closing: false,
+				result: Err(Error::Unroutable),
+				retry: None,
+			}),
+			&[],
+		);
 
 		// A finished track's refused reroute concludes it, rather than ask again.
 		let mut front = serving(claim(1), 100);
@@ -2165,16 +2178,26 @@ mod tests {
 			delivered: true,
 		});
 		front.step(selected(claim(1), true));
-		assert_actions(
-			front.step(Event::TrackInfo {
-				track: name("video"),
-				source: 100,
-				closing: false,
-				result: Err(Error::from(crate::StreamError::Unroutable)),
-				retry: None,
-			}),
-			&[Action::Conclude { track: name("video") }],
-		);
+		let refused = || Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::from(crate::StreamError::Unroutable)),
+			retry: None,
+		};
+		assert_actions(front.step(refused()), &[Action::Conclude { track: name("video") }]);
+
+		// Unless a replacement is already on its way, which reroutes it once it attaches.
+		let mut front = serving(claim(1), 100);
+		front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(()),
+			delivered: true,
+		});
+		front.step(selected(claim(2), true));
+		assert_actions(front.step(refused()), &[]);
 	}
 
 	/// A track still read from a draining copy reads on after the loss of the path, and ends
