@@ -2522,13 +2522,6 @@ class Reader implements ResumeSource {
 		return serving !== undefined && hooks.placesAsUpstream(serving.sub);
 	}
 
-	/** Whether the copy serving now is the track's own publisher's; see `hooks.readsSource`. */
-	readsSource(): boolean {
-		this.sync();
-		const serving = this.#serving();
-		return serving !== undefined && hooks.readsSource(serving.sub);
-	}
-
 	/** Whether the copy serving now knows where the live feed is; see `hooks.knowsEdge`. */
 	knowsEdge(): boolean {
 		this.sync();
