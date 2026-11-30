@@ -14,7 +14,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 | PR / Quest | Change | Decision | Follow-up / Owner |
 | --- | --- | --- | --- |
-| `#9848` (merged) | `append_group(ts, data)` vs `append_group(frame)` in Rust | **Revise -> take `Frame`/`Datagram` across writes and rename `Frame::arrived()` + `group::Consumer::arrived()` to `created()`** | [quest/m2/api-audit/frame-writes.md](/quest/m2/api-audit/frame-writes.md) |
+| `#9848` (merged) | `append_group(ts, data)` vs `append_group(frame)` in Rust | **Revise -> take `Frame`/`Datagram` across writes and rename `Frame::arrived()` + `group::Consumer::arrived()` to `created()`** | [moq-dev/moq#9967](https://github.com/moq-dev/moq/pull/9967) (datagram writes in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md)) |
 | `#9931` (merged) | `websocket::Options::socket` (was `socket_stats`), `qmux::unix` (was `uds`), `tcp::Listener` private | **Keep** | Already landed; zero downstream callers hit. |
 | `#9931` (merged) | `kio`: `UncountedProducer` / `UncountedConsumer` (was `ProducerWeak` / `ConsumerWeak`) | **Revise -> `ProducerPassive` / `ConsumerPassive`** (`passive()`, `consume_passive()`) | [quest/m2/api-audit/kio-passive-handles.md](/quest/m2/api-audit/kio-passive-handles.md) |
 | `#9921` (merged) | `@moq/obs`: `bitrateBps` replacing `bitrate` | **Revise -> `bitrate` (in bps, >= 10,000 bps video / >= 6,000 bps audio floors)** | [quest/m2/api-audit/js-obs-bitrate-and-signals-react.md](/quest/m2/api-audit/js-obs-bitrate-and-signals-react.md) |
@@ -34,7 +34,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 #### 1.1 `moq-net` `Frame`/`Datagram` writes and `created()`
 
 - `moq_net::frame::Frame` (`rs/moq-net/src/model/frame.rs:48`) holds `pub timestamp: Timestamp`, `pub payload: Bytes`, and a private timestamp field previously named `arrived: Instant`.
-- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, and taking `Datagram` on `datagram::Producer::append` (and `datagram::Producer::write(Datagram)` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md)), gives a consistent single-argument write API across Rust, JS, and FFI.
+- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, together with `datagram::Producer::write(Datagram)` replacing `append`/`insert` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md), gives a consistent single-argument write API across Rust, JS, and FFI.
 - Renaming both `Frame::arrived()` and `group::Consumer::arrived()` (plus their private `arrived` fields) to `created()` keeps `frame` and `group` consistent and preserves intra-doc links and `moq-mux` call sites.
 
 #### 1.2 `kio` `ProducerPassive` / `ConsumerPassive`

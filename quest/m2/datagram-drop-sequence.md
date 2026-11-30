@@ -24,7 +24,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs
 
 - **Rust (`moq-net`):**
   - `datagram::Datagram { timestamp: Timestamp, payload: Bytes }` (no `sequence`, with `Datagram::new(timestamp: Timestamp, payload: impl IntoBytes) -> Self`).
-  - `datagram::Producer::write(&mut self, datagram: Datagram) -> Result<()>` (replaces `append` and `insert`, mirroring `write_frame(Frame)` from [frame-writes](/quest/m2/api-audit/frame-writes.md)). Document the publisher identity contract: repeating a timestamp key requires the same payload, and new content requires a fresh timestamp key; do not add duplicate-key detection to the plain producer (still checking timescale match and `< 2^61` bounds).
+  - `datagram::Producer::write(&mut self, datagram: Datagram) -> Result<()>` (replaces `append` and `insert`, mirroring `group::Producer::write_frame(Frame)`). Document the publisher identity contract: repeating a timestamp key requires the same payload, and new content requires a fresh timestamp key; do not add duplicate-key detection to the plain producer (still checking timescale match and `< 2^61` bounds).
 - **JS (`@moq/net`):**
   - `Datagram { timestamp: Timestamp, payload: Uint8Array }` (no `sequence`).
   - `Datagram.Producer.write(datagram: Datagram): void` (replaces `append` and `insert`, mirroring `TrackProducer.writeFrame`, with the same publisher identity contract).
