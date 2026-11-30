@@ -1,7 +1,7 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
-use crate::connection::spaces::{NumberSpace, PacketSpace};
+use crate::connection::spaces::{PacketSpace, Spaces};
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
 use crate::path::Id as PathId;
@@ -63,7 +63,7 @@ pub(super) fn decrypt_packet_body(
 	packet: &mut Packet,
 	path: PathId,
 	spaces: &[PacketSpace; 3],
-	numbers: &[NumberSpace; 3],
+	numbers: &Spaces,
 	conn_key_phase: bool,
 	prev_crypto: Option<&PrevCrypto>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,

@@ -774,7 +774,8 @@ impl Connection {
 		}
 
 		// If we need to send a probe, make sure we have something to send.
-		for space in SpaceId::iter().filter(|_| loss_probes_due) {
+		let has_handshake = self.paths[path].spaces.has(SpaceId::Initial);
+		for space in SpaceId::iter().filter(|&space| loss_probes_due && (has_handshake || space == SpaceId::Data)) {
 			let p = &self.paths[path];
 			if p.spaces[space].loss_probes == 0 {
 				continue;
@@ -2204,7 +2205,8 @@ impl Connection {
 		path.data.reset(now, seed, &self.core.config);
 		bandwidth_probe::report_target(&mut *path.data.congestion, self.core.bandwidth_probe.target());
 		// The rebuilt controller never sees state the old one gave packets still in flight.
-		for space in SpaceId::iter() {
+		let has_handshake = path.spaces.has(SpaceId::Initial);
+		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
 			for info in path.spaces[space].sent_packets.values_mut() {
 				info.congestion = None;
 			}
@@ -2872,6 +2874,7 @@ impl Connection {
 
 	fn loss_time_and_space(p: &Path) -> Option<(Instant, SpaceId)> {
 		SpaceId::iter()
+			.filter(|&id| p.spaces.has(id))
 			.filter_map(|id| Some((p.spaces[id].loss_time?, id)))
 			.min_by_key(|&(time, _)| time)
 	}
@@ -2890,7 +2893,7 @@ impl Connection {
 		}
 
 		let mut result = None;
-		for space in SpaceId::iter() {
+		for space in SpaceId::iter().filter(|&space| p.spaces.has(space)) {
 			if !p.spaces[space].has_in_flight() {
 				continue;
 			}
@@ -5290,7 +5293,7 @@ impl Connection {
 		WindowState {
 			window: path.data.congestion.window(),
 			in_flight: path.data.in_flight.bytes,
-			probing: path.keep_alive_probe || SpaceId::iter().any(|space| path.spaces[space].loss_probes > 0),
+			probing: path.keep_alive_probe || path.spaces.iter().any(|space| space.loss_probes > 0),
 			probes: path.stats.sent_plpmtud_probes + path.stats.sent_bandwidth_probes,
 		}
 	}

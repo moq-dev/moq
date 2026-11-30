@@ -10,7 +10,7 @@ use tracing::trace;
 use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
-	spaces::{NumberSpace, PacketNumberFilter, SentPacket},
+	spaces::{NumberSpace, PacketNumberFilter, SentPacket, Spaces},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
@@ -244,7 +244,7 @@ pub(super) struct Path {
 	/// The 4-tuple before a migration and the CID it used, boxed since most paths never migrate
 	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
 	/// Its packet number spaces; only path 0 uses the Initial and Handshake ones
-	pub(super) spaces: [NumberSpace; 3],
+	pub(super) spaces: Spaces,
 	/// Where it stands; see [`Lifecycle`]
 	pub(super) lifecycle: Lifecycle,
 	/// The local end it leaves from, or `None` for the socket's default
@@ -303,7 +303,8 @@ impl Path {
 			id,
 			data,
 			prev: None,
-			spaces: [NumberSpace::new(now), NumberSpace::new(now), NumberSpace::new(now)],
+			// Only path 0 runs the handshake
+			spaces: Spaces::new(now, id == PathId::ZERO),
 			lifecycle: Lifecycle::Open,
 			local: None,
 			local_ip: None,

@@ -325,16 +325,56 @@ impl NumberSpace {
 	}
 }
 
-impl Index<SpaceId> for [NumberSpace; 3] {
-	type Output = NumberSpace;
-	fn index(&self, space: SpaceId) -> &NumberSpace {
-		&self.as_ref()[space as usize]
+/// A path's packet number spaces: its own 1-RTT one, and the handshake's, which only path 0 has
+pub(super) struct Spaces {
+	data: NumberSpace,
+	/// Initial and Handshake, boxed: every other path, and path 0 for as long as it lives after
+	/// the handshake, carry only the 1-RTT space
+	handshake: Option<Box<[NumberSpace; 2]>>,
+}
+
+impl Spaces {
+	/// The spaces of a path, the handshake's too on the path that runs it
+	pub(super) fn new(now: Instant, handshake: bool) -> Self {
+		Self {
+			data: NumberSpace::new(now),
+			handshake: handshake.then(|| Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
+		}
+	}
+
+	/// Whether the path has `space`: every path has the 1-RTT one
+	#[inline]
+	pub(super) fn has(&self, space: SpaceId) -> bool {
+		space == SpaceId::Data || self.handshake.is_some()
+	}
+
+	/// Each space the path has, the handshake's first
+	pub(super) fn iter(&self) -> impl Iterator<Item = &NumberSpace> {
+		self.handshake
+			.iter()
+			.flat_map(|spaces| spaces.iter())
+			.chain(std::iter::once(&self.data))
 	}
 }
 
-impl IndexMut<SpaceId> for [NumberSpace; 3] {
+impl Index<SpaceId> for Spaces {
+	type Output = NumberSpace;
+	#[inline]
+	fn index(&self, space: SpaceId) -> &NumberSpace {
+		match space {
+			SpaceId::Data => &self.data,
+			_ => &self.handshake.as_ref().expect("only path 0 runs the handshake")[space as usize],
+		}
+	}
+}
+
+impl IndexMut<SpaceId> for Spaces {
+	#[inline]
 	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
-		&mut self.as_mut()[space as usize]
+		match space {
+			SpaceId::Data => &mut self.data,
+			_ => &mut self.handshake.as_mut().expect("only path 0 runs the handshake")[space as usize],
+		}
 	}
 }
 
