@@ -16,6 +16,9 @@ use crate::{Error, Info, Result};
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
 pub(super) struct Live {
 	producer: track::Producer,
+	/// The track's fill handler, through which the feed writes: it starts past history the
+	/// fills still serve, so it creates its groups rather than append them.
+	requests: track::Requests,
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
@@ -66,10 +69,11 @@ impl Feed {
 }
 
 impl Live {
-	pub fn new(producer: track::Producer) -> Self {
+	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
 		Self {
 			producer,
+			requests,
 			timescale,
 			open: None,
 			reach: kio::Producer::new(Reach::default()),
@@ -116,10 +120,10 @@ impl Live {
 		if self.open.as_ref().is_some_and(|open| open.sequence != sequence) {
 			self.close()?;
 		}
-		let producer = &self.producer;
+		let requests = &self.requests;
 		let drop = |err: moq_net::Error| -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			producer.drop_groups(sequence..end, moq_net::StreamError::from(&err));
+			requests.drop_groups(sequence..end, moq_net::StreamError::from(&err));
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -165,7 +169,7 @@ impl Live {
 				}
 				Feed::Unopened => {
 					open.feed =
-						Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+						Feed::Open(requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
 				}
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
@@ -205,7 +209,7 @@ impl Live {
 				// the archive holds nothing for up to the end, and the end settles over it.
 				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
 				let from = self.reach.read().next.unwrap_or(0);
-				self.producer.skip_groups(from..fin);
+				self.requests.skip_groups(from..fin);
 			}
 			End::Error(code) => {
 				// After the newest stored sequence, keeping the history an abort would refuse.

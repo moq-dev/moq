@@ -14982,9 +14982,21 @@ impl Subscriber {
 	/// while a live join waits on its upstream's answer or a group starting to place it: a
 	/// start answered before then names none for it, for good.
 	pub(crate) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		self.poll_start_from(true, waiter)
+	}
+
+	/// [`Self::poll_start`] without the fill this cursor waits on: only where the source says
+	/// its feed starts, raised to the floor. A pre-lite-06 join at the latest group reaches
+	/// below its first group only for that, never for history a reader's fill asks.
+	pub(crate) fn poll_declared_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		self.poll_start_from(false, waiter)
+	}
+
+	/// [`Self::poll_start`], lowered to the fill this cursor waits on if `fills`.
+	pub(super) fn poll_start_from(&mut self, fills: bool, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let cursor = match &mut self.inner {
 			Inner::Plain(cursor) => cursor,
-			Inner::Resume(resume, _) => return resume.poll_start(waiter),
+			Inner::Resume(resume, _) => return resume.poll_start(fills, waiter),
 		};
 		let start = ready!(Consumer::poll_state_start(&cursor.state, waiter));
 		cursor.sync();
@@ -15012,7 +15024,9 @@ impl Subscriber {
 			}
 		}
 		let start = start.map(|start| start.max(cursor.floor()));
-		let filling = cursor.misses.as_ref().and_then(|misses| misses.lowest());
+		let filling = (cursor.misses.as_ref())
+			.filter(|_| fills)
+			.and_then(|misses| misses.lowest());
 		Poll::Ready(match (start, filling) {
 			(Some(start), Some(filling)) => Some(start.min(filling)),
 			(start, filling) => start.or(filling),

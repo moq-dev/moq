@@ -1664,9 +1664,10 @@ mod read_tests {
 	use moq_net::frame::Frame;
 	use std::time::Duration;
 
-	/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
+	/// A group created through `track`, whose first frame is `payload` at `at`, in the hang
+	/// `legacy` container.
 	fn legacy_group(
-		track: &moq_net::track::Producer,
+		track: &moq_net::track::Requests,
 		at: moq_net::Timestamp,
 		payload: &[u8],
 	) -> moq_net::group::Producer {
@@ -1745,9 +1746,10 @@ mod read_tests {
 	async fn raw_media_catalog_warmup_reaches_the_subscription() {
 		let (_broadcast, track, reader) = subscribe_warmup().await;
 		let mut media = reader.reads.take(|_| Ok(())).unwrap();
+		let requests = track.requests();
 		let write = |micros: u64| {
 			let at = moq_net::Timestamp::from_micros(micros).unwrap();
-			legacy_group(&track, at, b"media").finish().unwrap();
+			legacy_group(&requests, at, b"media").finish().unwrap();
 		};
 		// Newest first, all before the first read, each group starting at its frame. The group
 		// at 4.7s covers the min delay alone, so without the warmup the start would skip the one
@@ -1755,6 +1757,8 @@ mod read_tests {
 		write(5_000_000);
 		write(4_700_000);
 		write(4_400_000);
+		// Released, so the keys between the groups are skipped rather than awaited.
+		drop(requests);
 		let _track = track.finish().unwrap();
 		let mut micros = Vec::new();
 		while let Some(read) = media.read().await.unwrap() {
@@ -1801,14 +1805,16 @@ mod read_tests {
 			value,
 			scale: Some(1_000_000),
 		};
-		legacy_group(&track, timestamp(10_000), b"encoded").finish().unwrap();
+		// Created, so the keys between the groups stay owed: a break, not a skip.
+		let requests = track.requests();
+		legacy_group(&requests, timestamp(10_000), b"encoded").finish().unwrap();
 		let Some(MoqMediaRead::Frame { frame }) = reader.next().await.unwrap() else {
 			panic!("expected frame")
 		};
 		assert_eq!(frame.payload, b"encoded");
 		assert_eq!(frame.timestamp, micros(10_000));
 		assert!(frame.keyframe);
-		legacy_group(&track, timestamp(20_000), b"").finish().unwrap();
+		legacy_group(&requests, timestamp(20_000), b"").finish().unwrap();
 		assert!(
 			matches!(reader.next().await.unwrap(), Some(MoqMediaRead::Gap { timestamp, duration }) if timestamp == micros(10_000) && duration == Duration::from_millis(10))
 		);
@@ -1816,7 +1822,7 @@ mod read_tests {
 			reader.next().await.unwrap(),
 			Some(MoqMediaRead::End { end }) if end == micros(20_000)
 		));
-		legacy_group(&track, timestamp(20_001), b"resumed").finish().unwrap();
+		legacy_group(&requests, timestamp(20_001), b"resumed").finish().unwrap();
 		let Some(MoqMediaRead::Frame { frame }) = reader.next().await.unwrap() else {
 			panic!("end is not EOF")
 		};

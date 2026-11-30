@@ -6661,7 +6661,13 @@ impl TrackRun {
 			_ => None,
 		};
 		if let Some(holding) = unresolved {
-			let source = match self.track.poll_start(waiter) {
+			// A pre-06 join that named no group is at the latest group: only a start the source
+			// declared reaches below its first, not a fill of history this hop owes some reader.
+			let polled = match self.requested.start().is_none() && !self.ctx.version.resolves_start() {
+				true => self.track.poll_declared_start(waiter),
+				false => self.track.poll_start(waiter),
+			};
+			let source = match polled {
 				Poll::Ready(source) => Some(source),
 				// Delivery starts at the floor, at or below where any range still unplaced starts,
 				// so its answer later is never raised past its own start.

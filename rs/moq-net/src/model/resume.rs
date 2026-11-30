@@ -1586,14 +1586,14 @@ impl Subscriber {
 			.min()
 	}
 
-	/// Poll for where the serving copy's live feed starts; see
-	/// [`track::Subscriber::poll_start`].
+	/// Poll for where the serving copy's live feed starts, lowered to the fill it waits on if
+	/// `fills`; see [`track::Subscriber::poll_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+	pub(super) fn poll_start(&mut self, fills: bool, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let mut reader = self.reader();
 		let sub = ready!(reader.poll_serving(waiter));
 		match sub {
-			Some(sub) => sub.poll_start(waiter),
+			Some(sub) => sub.poll_start_from(fills, waiter),
 			None => Poll::Ready(None),
 		}
 	}

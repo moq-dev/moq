@@ -1,5 +1,5 @@
 use moq_net::frame::Frame;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use moq_mux::catalog::hang::Extra;
@@ -56,8 +56,8 @@ struct GroupRequest {
 enum Dynamic {
 	/// Track requests on a broadcast, remembered so media can be published onto them.
 	Broadcast(moq_net::broadcast::Requests, Id, Children),
-	/// Group requests (fetches of uncached groups) on a track.
-	Track(moq_net::track::Requests),
+	/// Group requests (fetches of uncached groups) on a track, shared with [`Publish::writers`].
+	Track(Arc<moq_net::track::Requests>),
 	Datagrams(moq_net::broadcast::DatagramRequests, Children),
 }
 
@@ -360,6 +360,11 @@ pub struct Publish {
 	/// Track and group request handlers. Close drops the handler, so pending requests
 	/// are rejected; the task delivers a final callback, then removes itself.
 	dynamic: NonZeroSlab<Task>,
+
+	/// The group request handlers above that write below a track's newest group, by handler id.
+	/// Weak, so the task alone keeps the handler, and a stale entry for an id reused by a handler
+	/// of another kind is removed as it spawns.
+	writers: HashMap<Id, std::sync::Weak<moq_net::track::Requests>>,
 
 	/// Track requests delivered to a handler, freed on accept, abort, or free.
 	track_request: NonZeroSlab<TrackRequest>,
@@ -965,7 +970,7 @@ impl Publish {
 	/// handle via `on_group`.
 	pub fn track_dynamic(&mut self, track: Id, on_group: OnStatus) -> Result<Id, Error> {
 		let dynamic = self.tracks.get(track).ok_or(Error::TrackNotFound)?.inner.requests();
-		self.spawn_dynamic(Dynamic::Track(dynamic), on_group, Default::default())
+		self.spawn_dynamic(Dynamic::Track(Arc::new(dynamic)), on_group, Default::default())
 	}
 
 	/// Serve fetches of uncached groups on a track that has not been accepted yet.
@@ -979,7 +984,7 @@ impl Publish {
 			.ok_or(Error::NotFound)?
 			.request
 			.requests();
-		self.spawn_dynamic(Dynamic::Track(dynamic), on_group, Default::default())
+		self.spawn_dynamic(Dynamic::Track(Arc::new(dynamic)), on_group, Default::default())
 	}
 
 	fn spawn_dynamic(
@@ -988,11 +993,28 @@ impl Publish {
 		callback: OnStatus,
 		driver: crate::ffi::Background,
 	) -> Result<Id, Error> {
-		self.dynamic.spawn(
+		let writer = match &dynamic {
+			Dynamic::Track(requests) => Some(Arc::downgrade(requests)),
+			_ => None,
+		};
+		let id = self.dynamic.spawn(
 			callback,
 			|state| &mut state.publish.dynamic,
 			|close| async move { driver.watch(Self::run_dynamic(callback, dynamic, close)).await },
-		)
+		)?;
+		match writer {
+			Some(writer) => self.writers.insert(id, writer),
+			None => self.writers.remove(&id),
+		};
+		Ok(id)
+	}
+
+	/// The live track request handler `dynamic`, for writing below the track's newest group.
+	pub(crate) fn writer(&self, dynamic: Id) -> Result<Arc<moq_net::track::Requests>, Error> {
+		self.writers
+			.get(&dynamic)
+			.and_then(std::sync::Weak::upgrade)
+			.ok_or(Error::NotFound)
 	}
 
 	async fn run_dynamic(
@@ -1076,6 +1098,7 @@ impl Publish {
 	/// Stop a track or group request handler. Pending requests are rejected, and the task
 	/// still delivers its terminal callback.
 	pub fn dynamic_close(&mut self, dynamic: Id) -> Result<(), Error> {
+		self.writers.remove(&dynamic);
 		self.dynamic.close(dynamic, Error::NotFound)
 	}
 
@@ -1244,25 +1267,32 @@ impl Publish {
 		self.insert_group(group)
 	}
 
-	/// Create a raw group whose first frame is `payload` at `timestamp`, where the group starts,
-	/// without declaring the starts below it skipped.
-	pub fn track_create_group(
+	/// Create a raw group through track request handler `dynamic`, whose first frame is `payload`
+	/// at `timestamp`, where the group starts, below the newest group or not.
+	pub fn requests_create_group(
 		&mut self,
-		track: Id,
+		dynamic: Id,
 		timestamp: moq_net::Timestamp,
 		payload: &[u8],
 	) -> Result<Id, Error> {
-		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let group = raw
-			.inner
-			.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
+		let writer = self.writer(dynamic)?;
+		let group = writer.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
+		drop(writer);
 		self.insert_group(group)
 	}
 
-	/// Declare that a raw track will never produce groups `start..end`.
-	pub fn track_skip(&mut self, track: Id, start: u64, end: u64) -> Result<(), Error> {
+	/// Declare through track request handler `dynamic` that its track will never produce groups
+	/// `start..end`, below the newest group or not.
+	pub fn requests_skip(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
+		self.writer(dynamic)?.skip_groups(start..end);
+		Ok(())
+	}
+
+	/// Declare that a raw track will never produce a group below `end` it has not already: a gap
+	/// at the head.
+	pub fn track_skip_to(&mut self, track: Id, end: u64) -> Result<(), Error> {
 		let raw = self.tracks.get(track).ok_or(Error::TrackNotFound)?;
-		raw.inner.skip_groups(start..end);
+		raw.inner.skip_to(end);
 		Ok(())
 	}
 

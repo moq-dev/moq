@@ -2910,14 +2910,14 @@ fn raw_track_supports_sparse_groups_and_known_end() {
 	let track = broadcast.publish_track("sparse".into(), None).unwrap();
 	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
 
-	let group = track.create_group(at(2)).unwrap();
+	let group = track.append_group(at(2)).unwrap();
 	assert_eq!(group.start(), 2);
 	group.finish().unwrap();
 
 	track.finish_at(5).unwrap();
-	let group = track.create_group(at(4)).unwrap();
+	let group = track.append_group(at(4)).unwrap();
 	group.finish().unwrap();
-	assert!(track.create_group(at(5)).is_err());
+	assert!(track.append_group(at(5)).is_err());
 	track.finish().unwrap();
 }
 
@@ -2927,13 +2927,16 @@ fn raw_track_skips_are_final() {
 	let track = broadcast.publish_track("skipped".into(), None).unwrap();
 	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
 
-	track.create_group(at(0)).unwrap().finish().unwrap();
-	track.skip_groups(0, 3).unwrap();
+	let requests = track.requests().unwrap();
+	requests.create_group(at(0)).unwrap().finish().unwrap();
+	requests.skip_groups(0, 3).unwrap();
 	// The written group keeps what it is; the rest of the range is final.
-	assert!(track.create_group(at(2)).is_err());
-	track.create_group(at(3)).unwrap().finish().unwrap();
+	assert!(requests.create_group(at(2)).is_err());
+	requests.create_group(at(3)).unwrap().finish().unwrap();
+	track.skip_to(5).unwrap();
+	assert!(track.append_group(at(4)).is_err());
 	track.abort(1).unwrap();
-	assert!(matches!(track.skip_groups(4, 5), Err(MoqError::Closed)));
+	assert!(matches!(track.skip_to(6), Err(MoqError::Closed)));
 }
 
 #[tokio::test]
@@ -6090,13 +6093,15 @@ fn raw_track_largest_follows_writes() {
 	let (_broadcast, track, _consumer) = raw_track();
 	assert_eq!(track.largest().unwrap(), None);
 
-	let group = track.create_group(frame(us(3), b"one")).unwrap();
+	// Created, as an append would skip the older keys.
+	let requests = track.requests().unwrap();
+	let group = requests.create_group(frame(us(3), b"one")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 0 }));
 	group.write_frame(frame(us(3), b"two")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 1 }));
 
 	// An older group never moves it back.
-	track.create_group(frame(us(1), b"old")).unwrap();
+	requests.create_group(frame(us(1), b"old")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 1 }));
 }
 
@@ -6489,7 +6494,7 @@ async fn server_client_run_end(version: &str) {
 		.publish_track("unfinished".into(), Some(timed_info()))
 		.unwrap();
 	let unfinished_consumer = bc.subscribe_track("unfinished".into(), None).await.unwrap();
-	let group = unfinished.create_group(group_frame(b"still live")).unwrap();
+	let group = unfinished.append_group(group_frame(b"still live")).unwrap();
 	group.finish().unwrap();
 	assert_eq!(
 		kio::clock::timeout(TIMEOUT, unfinished_consumer.read_frame())
@@ -10069,7 +10074,7 @@ async fn range_times_select_the_containing_groups() {
 	for timestamp_us in [0, 1_000, 2_000, 3_000] {
 		// Each group starts at its frame's time, in the track's microseconds.
 		let group = track
-			.create_group(MoqFrame {
+			.append_group(MoqFrame {
 				payload: b"x".to_vec(),
 				timestamp: us(timestamp_us),
 			})
@@ -10365,7 +10370,7 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	assert_eq!(taken.start(), 0);
 
 	let later = track
-		.create_group(Frame::new(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(1).unwrap(),
 			b"later".as_slice(),
 		))
@@ -10482,7 +10487,7 @@ async fn raw_track_concurrent_reads_take_every_group_once() {
 	ffi_caught_up().await;
 
 	for start in 0..GROUPS {
-		let group = track.create_group(frame(us(start), &start.to_be_bytes())).unwrap();
+		let group = track.append_group(frame(us(start), &start.to_be_bytes())).unwrap();
 		group.finish().unwrap();
 		if start % 8 == 0 {
 			tokio::task::yield_now().await;

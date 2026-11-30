@@ -24,9 +24,15 @@ fn track_group(track: u32, payload: &[u8], timestamp: moq_timestamp) -> i32 {
 	unsafe { moq_publish_track_group(track, payload.as_ptr(), payload.len(), &timestamp) }
 }
 
-/// Create a raw group whose first frame is empty, at `us` microseconds.
-fn create_group(track: u32, us: u64) -> i32 {
-	unsafe { moq_publish_track_create_group(track, std::ptr::null(), 0, &micros(us)) }
+/// Append a raw group whose first frame is empty, at `us` microseconds.
+fn append_group(track: u32, us: u64) -> i32 {
+	unsafe { moq_publish_track_group(track, std::ptr::null(), 0, &micros(us)) }
+}
+
+/// Create a group through track request handler `dynamic`, whose first frame is empty, at
+/// `us` microseconds.
+fn create_group(dynamic: u32, us: u64) -> i32 {
+	unsafe { moq_publish_requests_create_group(dynamic, std::ptr::null(), 0, &micros(us)) }
 }
 
 /// A range time at the group containing `value`, unscaled in the track's timescale.
@@ -2736,12 +2742,12 @@ fn raw_track_sparse_groups_and_known_end() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	let group = id(create_group(track, 2));
+	let group = id(append_group(track, 2));
 	assert_eq!(moq_publish_group_finish(group), 0);
 	assert_eq!(moq_publish_track_finish_at(track, 5), 0);
-	let group = id(create_group(track, 4));
+	let group = id(append_group(track, 4));
 	assert_eq!(moq_publish_group_finish(group), 0);
-	assert!(create_group(track, 5) < 0);
+	assert!(append_group(track, 5) < 0);
 	assert_eq!(moq_publish_track_finish(track), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
@@ -2754,11 +2760,11 @@ fn raw_group_finish_at_sets_end_and_rejects_below_start() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	let group = id(create_group(track, 10));
+	let group = id(append_group(track, 10));
 	assert_eq!(moq_publish_group_finish_at(group, 20), 0);
 	assert!(moq_publish_group_finish_at(group, 20) < 0);
 
-	let bad = id(create_group(track, 30));
+	let bad = id(append_group(track, 30));
 	assert!(moq_publish_group_finish_at(bad, 25) < 0);
 
 	assert_eq!(moq_publish_track_finish(track), 0);
@@ -2773,12 +2779,25 @@ fn raw_track_skips_are_final() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 
-	assert_eq!(moq_publish_track_skip(track, 1, 3), 0);
-	assert!(create_group(track, 2) < 0);
-	let group = id(create_group(track, 3));
+	// A request handler may create below the newest group, but never a skipped one.
+	let group_cb = Callback::new();
+	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), group_cb.ptr) });
+	let group = id(create_group(dynamic, 5));
 	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(moq_publish_requests_skip(dynamic, 1, 3), 0);
+	assert!(create_group(dynamic, 2) < 0);
+	let group = id(create_group(dynamic, 3));
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	// An in-order skip covers the head past the newest group.
+	assert_eq!(moq_publish_track_skip_to(track, 8), 0);
+	assert!(append_group(track, 7) < 0);
+	let group = id(append_group(track, 8));
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert!(create_group(dynamic, 9) < 0, "a cancelled handler creates nothing");
 	assert_eq!(moq_publish_track_finish(track), 0);
-	assert!(moq_publish_track_skip(track, 4, 5) < 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
 
@@ -5697,10 +5716,12 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	};
 	let mut reader = {
 		let mut state = State::lock();
+		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		let reader = producer.subscribe(ascending(7, None));
 		producer.start_at(10).unwrap();
-		let group = producer
+		// Created, so the handler still owes the history below it.
+		let group = writer
 			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
@@ -5763,10 +5784,12 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 		// Subscribed once the groups are held, which then place the time or ask for it.
 		let mut reader = {
 			let mut state = State::lock();
+			let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 			let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 			producer.start_at(held[0]).unwrap();
+			// Created, so the handler still owes the history below them.
 			for &key in held {
-				let group = producer
+				let group = writer
 					.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..]))
 					.unwrap();
 				group.finish().unwrap();
@@ -5869,9 +5892,11 @@ fn a_rejected_group_request_binds_only_its_readers() {
 	// The live feed ran from 10 and ended, so only a fill can serve group 6.
 	{
 		let mut state = State::lock();
+		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		producer.start_at(10).unwrap();
-		let group = producer
+		// Created, so the handler still owes the history below it.
+		let group = writer
 			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();

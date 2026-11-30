@@ -564,8 +564,6 @@ struct Snapshot<T> {
 	largest: Option<u64>,
 	/// The interval the newest group opened in, which the next group has to pass.
 	opened: Option<u64>,
-	/// The track's name is new, so nothing comes before its first group, and it says so.
-	fresh: bool,
 	deltas: bool,
 	/// The newest snapshot payload written, and what the last update wrote
 	/// (zero when nothing). Bench builds only.
@@ -584,22 +582,11 @@ impl<T: Serialize> Snapshot<T> {
 			group: None,
 			largest: None,
 			opened: None,
-			fresh: false,
 			#[cfg(feature = "bench")]
 			held: 0,
 			#[cfg(feature = "bench")]
 			wrote: 0,
 		}
-	}
-
-	/// Declare every start below the first group skipped, for a track whose name no earlier
-	/// run used: a reader then knows the first group it reads opens the track
-	/// ([`moq_net::track::Subscriber::is_skipped`]). A reader the skip hasn't reached, in
-	/// flight or forgotten by this relay's cache, reads the first group as a later one, so
-	/// a meter that bills a run from zero only on its first group never counts it twice.
-	fn fresh(mut self) -> Self {
-		self.fresh = true;
-		self
 	}
 
 	/// Write one frame, stamped by its drain. `Some(len)` is the payload written; `None`
@@ -658,16 +645,9 @@ impl<T: Serialize> Snapshot<T> {
 			if let Some(group) = self.group.take() {
 				group.finish_at(start)?;
 			}
-			// Appending the first group skips every start below it, which only a fresh name may
-			// claim; otherwise it is created, and later appends skip from it.
-			let group = match self.fresh || self.largest.is_some() {
-				true => self
-					.track
-					.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
-				false => self
-					.track
-					.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
-			};
+			let group = self
+				.track
+				.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
 			self.group = Some(group);
 			self.largest = Some(start);
 			self.opened = Some(stamp.group);
@@ -1113,7 +1093,7 @@ impl BucketTrack {
 			.ok_or(moq_net::Error::Duplicate)?;
 		Ok(Self {
 			name,
-			snapshot: Snapshot::new(track, config()).fresh(),
+			snapshot: Snapshot::new(track, config()),
 			body: BucketBody {
 				epoch,
 				tiers: Frame::default(),

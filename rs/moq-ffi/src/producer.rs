@@ -573,6 +573,34 @@ impl MoqTrackRequests {
 		Ok(Some(Arc::new(MoqFill::new(fill))))
 	}
 
+	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it,
+	/// below the newest group or not: for out-of-order or replayed tracks.
+	///
+	/// A group below it the track never produced stays owed while this handle (or another) lives,
+	/// so a reader waits on it; once the last handle is cancelled or released, those groups are
+	/// skipped. A group already skipped is refused.
+	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
+		let group = self
+			.reads
+			.peek(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))
+			.ok_or(MoqError::Cancelled)??;
+		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
+	}
+
+	/// Declare that groups `start` up to the exclusive `end` will never be produced, below the
+	/// newest group or not.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
+	/// final: creating a group there is then refused. A group already written keeps what it is.
+	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.skip_groups(start..end))
+			.ok_or(MoqError::Cancelled)
+	}
+
 	/// Cancel all current and future `requested_fill()` calls.
 	///
 	/// Terminal: the dynamic track is released here, not when the handle is, so any pending
@@ -961,32 +989,18 @@ impl MoqTrackProducer {
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
-	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it.
+	/// Declare that no group below `end` this track has not already produced ever will be: a
+	/// gap appended at the head, as [`append_group`](Self::append_group) at `end` would leave.
 	///
-	/// Use this for out-of-order or replayed tracks: unlike [`append_group`](Self::append_group),
-	/// it declares nothing below it skipped. There is no local grace timer, so empty gaps between
-	/// non-contiguous groups must be settled explicitly with
-	/// [`MoqGroupProducer::finish_at`] or [`skip_groups`](Self::skip_groups) (or use
-	/// [`append_group`](Self::append_group) for in-order sparse tracks).
-	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
-		let _guard = crate::ffi::enter();
-		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		let group = raw.create_group(Frame::new(timestamp, frame.payload))?;
-		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
-	}
-
-	/// Declare that groups `start` up to the exclusive `end` will never be produced.
-	///
-	/// Readers waiting on them move past without ending, and a relay forwards the skip. A
-	/// skip is final: creating a group there is then refused. A group already written keeps
-	/// what it is. [`append_group`](Self::append_group) skips the gap below it on its own.
-	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+	/// Readers waiting on those groups move past without ending, and a relay forwards the skip. A
+	/// skip is final: creating a group there is then refused. An `end` at or below an earlier
+	/// append or skip skips nothing. To skip groups below the newest one, use
+	/// [`MoqTrackRequests::skip_groups`].
+	pub fn skip_to(&self, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		raw.skip_groups(start..end);
+		raw.skip_to(end);
 		Ok(())
 	}
 
@@ -1310,7 +1324,7 @@ mod metadata_tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
 			.unwrap();
 		let consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
@@ -1318,7 +1332,7 @@ mod metadata_tests {
 		assert_eq!(consumer.end(), Some(20));
 
 		let bad = track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
 			.unwrap();
 		let binding = MoqGroupProducer::from_inner(bad);
 		assert!(binding.finish_at(25).is_err());
