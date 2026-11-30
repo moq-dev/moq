@@ -131,11 +131,11 @@ impl Client {
 
 		let qmux = crate::qmux_config(&quic.resolve());
 		#[cfg(not(feature = "test-support"))]
-		let quic = crate::quic::Client::new(&config, &quic);
+		let quic = crate::quic::Client::new(&config, &quic, tls.crypto_provider().clone());
 		#[cfg(feature = "test-support")]
 		let quic = match sim {
-			Some(host) => crate::quic::Client::simulated(&config, &quic, host),
-			None => crate::quic::Client::new(&config, &quic),
+			Some(host) => crate::quic::Client::simulated(&config, &quic, tls.crypto_provider().clone(), host),
+			None => crate::quic::Client::new(&config, &quic, tls.crypto_provider().clone()),
 		};
 		let quic = quic?;
 
@@ -746,6 +746,24 @@ mod tests {
 			config.init(Default::default()),
 			Err(Error::ZeroBound("connect.timeout"))
 		));
+	}
+
+	/// Every endpoint, a fresh port's included, runs on the provider the TLS config was built on,
+	/// even after the process installs another (as the `http://` bootstrap does).
+	#[tokio::test]
+	async fn endpoints_keep_the_tls_provider() {
+		let mut client = crate::connect::Config::default().init(Default::default()).unwrap();
+		let tls = client.tls.crypto_provider().clone();
+		assert!(std::sync::Arc::ptr_eq(&client.quic.quic.provider(), &tls));
+
+		// Installing wraps the provider in a new `Arc`, which a dial on the old one would be refused by.
+		(*tls).clone().install_default().unwrap();
+		assert!(!std::sync::Arc::ptr_eq(&crate::crypto::provider(), &tls));
+
+		let old = client.quic.quic.local_addr();
+		client.fresh_port().unwrap();
+		assert_ne!(client.quic.quic.local_addr(), old);
+		assert!(std::sync::Arc::ptr_eq(&client.quic.quic.provider(), &tls));
 	}
 
 	/// A client certificate refuses every scheme that can't present it, before dialing.

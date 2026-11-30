@@ -275,6 +275,9 @@ pub(crate) struct Client {
 	/// Weak handles let close reach all of them without retaining abandoned sockets.
 	endpoints: Arc<Mutex<Endpoints>>,
 	bind: Bind,
+	/// The client TLS config's provider, which every endpoint runs on: a dial on any other is refused,
+	/// and the process default may change after the config is built.
+	provider: crate::crypto::Provider,
 	pub transport: driver::transport::Config,
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
@@ -317,8 +320,9 @@ impl Bind {
 		not(feature = "test-support"),
 		allow(unused_mut, reason = "only a simulated socket seeds the endpoint")
 	)]
-	fn endpoint(&self) -> Result<(driver::endpoint::Endpoint, bool)> {
+	fn endpoint(&self, provider: &crate::crypto::Provider) -> Result<(driver::endpoint::Endpoint, bool)> {
 		let mut config = driver::endpoint::Config::default();
+		config.provider = Some(provider.clone());
 		let (socket, dual_stack): (driver::endpoint::Socket, _) = match self {
 			Self::Udp(addr) => {
 				let socket = crate::bind::udp(crate::bind::Udp::new(*addr)).map_err(Error::BindSocket)?;
@@ -357,19 +361,34 @@ impl Client {
 		}
 	}
 
-	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
-		Self::bound(config, quic, Bind::Udp(config.resolve().bind))
+	/// A client whose endpoints run on `provider`, the one its TLS config was built on.
+	pub fn new(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+	) -> Result<Self> {
+		Self::bound(config, quic, Bind::Udp(config.resolve().bind), provider)
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
 	#[cfg(feature = "test-support")]
-	pub fn simulated(config: &connect::Config, quic: &crate::quic::Config, host: driver::sim::Host) -> Result<Self> {
-		Self::bound(config, quic, Bind::Sim(host, config.resolve().bind.port()))
+	pub fn simulated(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		host: driver::sim::Host,
+	) -> Result<Self> {
+		Self::bound(config, quic, Bind::Sim(host, config.resolve().bind.port()), provider)
 	}
 
-	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
+	fn bound(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		bind: Bind,
+		provider: crate::crypto::Provider,
+	) -> Result<Self> {
 		let resolved = config.resolve();
-		let (endpoint, dual_stack) = bind.endpoint()?;
+		let (endpoint, dual_stack) = bind.endpoint(&provider)?;
 
 		let quic = quic.resolve();
 		let transport = transport(&quic, "client")?;
@@ -390,6 +409,7 @@ impl Client {
 			quic,
 			endpoints,
 			bind,
+			provider,
 			transport,
 			http_bootstrap: config.tls.allows_http_bootstrap(),
 			host_name: config.tls.host_name.clone(),
@@ -410,7 +430,7 @@ impl Client {
 			return Ok(());
 		}
 		// Bind before dropping the old endpoint so the kernel cannot reuse its port.
-		let (quic, dual_stack) = self.bind.endpoint()?;
+		let (quic, dual_stack) = self.bind.endpoint(&self.provider)?;
 		endpoints.all.retain(|endpoint| endpoint.upgrade().is_some());
 		endpoints.all.push(quic.downgrade());
 		tracing::info!(old = %self.quic.local_addr(), new = %quic.local_addr(), "redialing from a fresh UDP port");
@@ -1073,7 +1093,8 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &crate::quic::Config::default()).expect("client init");
+		let client =
+			Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let result = kio::clock::timeout(Duration::from_secs(5), client.connect(&tls, url.into(), &versions))
@@ -1138,7 +1159,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1217,7 +1238,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1338,7 +1359,7 @@ mod tests {
 		};
 
 		let tls = client_config.tls.build().expect("tls config");
-		let client = Client::new(&client_config, &quic).expect("client init");
+		let client = Client::new(&client_config, &quic, tls.crypto_provider().clone()).expect("client init");
 		// Dial the loopback IP directly so the system resolver is never involved.
 		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 
