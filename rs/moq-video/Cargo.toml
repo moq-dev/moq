@@ -40,13 +40,13 @@ capture = ["dep:moq-v4l", "dep:x11rb", "dep:zune-jpeg"]
 # building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
-# feature because they are one dependency stack (cudarc + moq-nvenc, plus a
+# feature because they are one dependency stack (cudarc + nvenk, plus a
 # libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
 # CUDA frame to encode in place, so splitting them saves no build and costs the
 # zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:moq-nvenc", "dep:libloading"]
+nvidia = ["dep:ash", "dep:cudarc", "dep:nvenk", "dep:libloading"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
@@ -187,8 +187,8 @@ ash = { workspace = true, optional = true }
 # portal futures resolve under any runtime, tokio included.
 ashpd = { version = "0.13", optional = true, default-features = false, features = ["async-io", "screencast", "camera"] }
 # The NVIDIA codecs, behind the default-on `nvidia` feature. Everything is
-# dlopen'd at runtime: cudarc loads CUDA, and moq-nvenc (an in-tree fork of
-# nvidia-video-codec-sdk, see rs/moq-nvenc) loads libnvidia-encode. So the binary
+# dlopen'd at runtime: cudarc loads CUDA, and nvenk (moq-dev/kodecs's fork of
+# nvidia-video-codec-sdk) loads libnvidia-encode. So the binary
 # links on a GPU-less builder and still starts on machines without the NVIDIA
 # driver, falling back to the next encoder (see backend::open). `cuda-12020` pins
 # the CUDA API version so the build needs no CUDA toolkit.
@@ -206,7 +206,6 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
-moq-nvenc = { workspace = true, optional = true }
 # Native V4L2 webcam capture and, behind the `v4l2` feature, the M2M hardware
 # codecs. An in-tree fork of `v4l` (see rs/moq-v4l) with the videodev2.h
 # bindings checked in, so the build needs no libclang or kernel headers. It
@@ -222,6 +221,7 @@ moq-v4l = { workspace = true, optional = true }
 # selection then falls back to the next candidate instead of failing at load,
 # matching the NVENC and NVDEC backends.
 moq-vaapi = { workspace = true, optional = true }
+nvenk = { workspace = true, optional = true }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.

@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`moq-nvenc` + cudarc).
+//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`nvenk` + cudarc).
 //!
 //! Linux only, always-on (cfg-gated). The NVENC API lives in the driver
 //! (`libnvidia-encode.so`) and cudarc loads CUDA dynamically, so this is not a
@@ -42,12 +42,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
-use moq_nvenc::sys::nvEncodeAPI::{
+use nvenk::sys::nvEncodeAPI::{
 	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
 	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO,
 	NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 };
-use moq_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
+use nvenk::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
 use super::super::encoder::{Applied, Codec, Config, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
@@ -350,7 +350,7 @@ impl Backend for Nvenc {
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC output bitstream: {e}")))?,
 		};
 
-		let params = moq_nvenc::EncodePictureParams {
+		let params = nvenk::EncodePictureParams {
 			input_timestamp: self.timestamp,
 			force_idr: cut,
 		};
@@ -443,7 +443,7 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// moq-nvenc hands back only the bytes, not the picture type it locked them with.
+			// nvenk hands back only the bytes, not the picture type it locked them with.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
@@ -489,7 +489,7 @@ impl Backend for Nvenc {
 /// for the next frame. The lock returning is also what guarantees NVENC
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
-fn drain_output<I>(submission: moq_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
+fn drain_output<I>(submission: nvenk::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
 	submission
 		.finish()
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))

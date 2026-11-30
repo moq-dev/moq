@@ -55,7 +55,7 @@ class FeaturesTest(unittest.TestCase):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
                         for feature, crates in {
-                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['moq-nvenc'],
+                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['nvenk'],
                             'render': ['wgpu'], 'vpx': ['libvpx-native-sys'], 'capture': ['cpal'],
                         }.items():
                             if feature in features:

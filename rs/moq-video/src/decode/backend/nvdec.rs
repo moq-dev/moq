@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`moq-nvenc`'s cuvid table).
+//! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`nvenk`'s cuvid table).
 //!
 //! Linux only, behind the default-on `nvidia` feature. Everything is dlopen'd at
 //! runtime (cudarc loads libcuda, the cuvid table loads libnvcuvid), so the
@@ -31,12 +31,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cudarc::driver::{CudaContext, CudaStream};
 use moq_net::Timestamp;
-use moq_nvenc::cuvid;
-use moq_nvenc::sys::cuviddec::{
+use nvenk::cuvid;
+use nvenk::sys::cuviddec::{
 	CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUvideodecoder, cudaVideoChromaFormat,
 	cudaVideoCodec, cudaVideoCreateFlags, cudaVideoDeinterlaceMode, cudaVideoSurfaceFormat,
 };
-use moq_nvenc::sys::nvcuvid::{
+use nvenk::sys::nvcuvid::{
 	CUVIDEOFORMAT, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser,
 };
 

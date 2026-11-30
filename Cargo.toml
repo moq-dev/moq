@@ -39,7 +39,6 @@ default-members = [
     "rs/moq-net",
     "rs/moq-net-tests",
     "rs/moq-mux",
-    "rs/moq-nvenc",
     "rs/moq-relay",
     "rs/moq-rtmp",
     "rs/moq-rtsp",
@@ -147,10 +146,6 @@ moq-loc = { version = "0.2.19", path = "rs/moq-loc" }
 moq-msf = { version = "0.5.1", path = "rs/moq-msf" }
 moq-mux = { version = "0.10.11", path = "rs/moq-mux" }
 moq-net = { version = "0.3.10", path = "rs/moq-net" }
-# NVENC bindings, forked from ViliamVadocz/nvidia-video-codec-sdk to dlopen the
-# driver at runtime. Compiles on any platform (macOS included) but only actually
-# used by moq-video on Linux.
-moq-nvenc = { version = "0.1.2", path = "rs/moq-nvenc" }
 moq-relay = { version = "0.17.2", path = "rs/moq-relay", default-features = false }
 moq-rtmp = { version = "0.3.11", path = "rs/moq-rtmp" }
 moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }
@@ -186,6 +181,9 @@ moq-webrtc = { version = "0.3.12", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
+# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
+# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
+nvenk = "0.1.0"
 objc2 = "0.6.4"
 objc2-av-foundation = "0.3.2"
 objc2-core-media = "0.3.2"

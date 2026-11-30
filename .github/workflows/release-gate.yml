@@ -67,7 +67,6 @@ jobs:
               - "rs/moq-tokio/**"
               - "rs/moq-mux/**"
               - "rs/moq-net/**"
-              - "rs/moq-nvenc/**"
               - "rs/moq-loc/**"
               - "rs/moq-msf/**"
               - "rs/moq-json/**"
