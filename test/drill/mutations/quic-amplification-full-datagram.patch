@@ -21,13 +21,13 @@ diff --git a/rs/kuic/src/connection/mod.rs b/rs/kuic/src/connection/mod.rs
  		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
  		let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
  
-@@ -913,7 +911,8 @@
- 				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
- 				let built = (segment_size * num_datagrams) as u64;
- 				let mut datagram = segment_size.max(packet_space + tag_len);
+@@ -923,7 +921,8 @@
+ 					space_idx += 1;
+ 					continue;
+ 				}
 -				if self.path.anti_amplification_blocked(built + datagram as u64) {
 +				// MUTATION: any budget left lets a whole datagram through.
 +				if self.path.anti_amplification_blocked(built + 1) {
- 					// A padded Initial needs more still, so a later space may fit where it cannot
- 					if padded {
- 						trace!("Initial blocked by anti-amplification");
+ 					// A budget too small for the worst-case packet may still fit a Handshake probe
+ 					// at this connection's actual sizes. Only a batch's first datagram, whose
+ 					// segment the budget caps, may be one: a later one takes the batch's segment
