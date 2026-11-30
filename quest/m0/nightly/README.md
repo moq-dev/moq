@@ -357,6 +357,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 New children:
 - [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
 - [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
+- [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -400,8 +401,8 @@ Bisected 2026-11-29 (agent, run unattended; recommendation for review): `moq-qui
 `wire_ack/packets_2048/ranges_16` and `ranges_128`, which came out slower three nights running.
 Counted user instructions across the timed `deliver` call on one pinned core at every commit in
 `4fba5df..3be969a376` that touched moq-quic, kio, the workspace-hack, or `Cargo.lock`, and user
-cycles at the four Nightly commits. Over the range, `ranges_16` rose 1,080,975 to 1,149,049
-instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Accepted, night by night:
+cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` rose 1,080,975 to
+1,149,049 instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Night by night:
 
 - 11-27 (`4fba5df` to `f7a41c3ea5`, +9.6% and +7.5%) is real, and cycles agree here (+8 to 10%).
   [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709) costs about 23 to 29 instructions
@@ -411,16 +412,14 @@ instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Accepted, 
   replacing `on_acked`'s linear scan with a bounded binary search cost 5 more instructions per
   packet. [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712) adds 0.8%. Both are
   correctness fixes worth the cost.
-- 11-28 (`f101d7908e`, +5% and +6.5%, screen only) is noise: instructions and cycles match the
-  night before, and moq-quic's only change was a test.
-- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) does not reproduce on x86_64.
-  Instructions moved +0.02% and +1.7% (the latter from
-  [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)), and cycles held flat. The paired
-  runner is `ubuntu-24.04-arm`, and that night's executable has 6.6 KB more `.text`, so read it as
-  aarch64 code layout, like the `stats/tick` case in
-  [Paired comparison](/bench/README.md#paired-comparison). No ARM Linux host was at hand to
-  confirm. The pairing is night to night, so a repeat would flag only new movement.
+- 11-28 (`f101d7908e`, +5% and +6.5%, unconfirmed screen): instructions and cycles here match
+  the night before exactly, though moq-quic changed in between
+  ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
+  [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
+- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
+  [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md): it does not reproduce on x86_64.
 
-The benches build with fat LTO and one codegen unit, so an unrelated commit moves these counts by
-up to 1.3% ([moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779) changed only a test and
-moved `ranges_16` +1.2%). A bisect step smaller than that is noise.
+The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
+this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only moq-quic
+change was a test, moved `ranges_16` +1.2%. Weigh a step that small against the diff before
+blaming it.
