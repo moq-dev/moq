@@ -2154,6 +2154,26 @@ fn instant_close_1() {
 	);
 }
 
+/// A server whose very first Initial carries the client's CONNECTION_CLOSE is no longer active
+/// the moment it accepts, so it tells its endpoint it is draining and arms its close timer. A
+/// shutdown waiting on every connection would otherwise wait on it with nothing left to end it.
+#[test]
+fn first_packet_close_drains() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(0), String::new());
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+
+	assert!(pair.server_conn_mut(server_ch).is_closed());
+	assert_eq!(
+		pair.server.lifecycle,
+		[(server_ch, Lifecycle::Draining), (server_ch, Lifecycle::Drained)],
+	);
+}
+
 #[test]
 fn instant_close_2() {
 	let _guard = subscribe();

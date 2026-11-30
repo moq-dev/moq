@@ -28,8 +28,8 @@ use tracing::{Instrument, Span};
 pub use super::incoming::Incoming;
 pub use crate::quic::driver::runtime::AsyncUdpSocket;
 use crate::quic::driver::{
-	ConnectionEvent, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
-	connection::Connecting,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
+	connection::{Connecting, Watch},
 	events,
 	forward::Forward,
 	runtime::{Slot, wrap_udp_socket},
@@ -37,6 +37,11 @@ use crate::quic::driver::{
 	work_limiter::WorkLimiter,
 };
 pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
+
+/// How long [`Endpoint::close`] waits on its connections before it logs which ones.
+///
+/// A closing period is three PTOs, so a close this slow is not a peer that is merely slow to answer.
+pub(super) const CLOSE_STALL: Duration = Duration::from_secs(5);
 
 /// The UDP socket an [`Endpoint`] runs on: a std [`UdpSocket`](std::net::UdpSocket), or an
 /// [`AsyncUdpSocket`] of your own
@@ -143,7 +148,7 @@ impl Endpoint {
 			runtime.clone(),
 			forward,
 		);
-		let driver = EndpointDriver(rc.clone());
+		let driver = EndpointDriver(rc.clone(), None);
 		runtime.spawn(
 			async {
 				if let Err(e) = driver.await {
@@ -311,6 +316,13 @@ impl Endpoint {
 			error_code,
 			reason: reason.to_string(),
 		};
+		// The driver times the stall from here, on its own runtime since this caller may have none.
+		// Woken before the connections, which a runtime favors the later wakes of, so their closes
+		// still go out first.
+		endpoint.close_begun = true;
+		if let Some(driver) = &endpoint.driver {
+			driver.wake_by_ref();
+		}
 		for sender in endpoint.recv_state.connections.senders.values() {
 			// Ignoring errors from dropped connections
 			let _ = sender.send(ConnectionEvent::Close {
@@ -404,13 +416,18 @@ impl Endpoint {
 /// an I/O error occurs.
 #[must_use = "endpoint drivers must be spawned for I/O to occur"]
 #[derive(Debug)]
-pub(crate) struct EndpointDriver(pub(crate) EndpointRef);
+pub(crate) struct EndpointDriver(
+	pub(crate) EndpointRef,
+	/// Times a close that has not finished, for its stall log
+	Option<Pin<Box<kio::clock::Sleep>>>,
+);
 
 impl Future for EndpointDriver {
 	type Output = Result<(), io::Error>;
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-		let mut endpoint = self.0.state.lock().unwrap();
+		let this = self.get_mut();
+		let mut endpoint = this.0.state.lock().unwrap();
 		match endpoint.driver.as_mut() {
 			Some(old_waker) => old_waker.clone_from(cx.waker()),
 			None => endpoint.driver = Some(cx.waker().clone()),
@@ -418,14 +435,26 @@ impl Future for EndpointDriver {
 
 		let now = Instant::now();
 		let mut keep_going = false;
-		keep_going |= endpoint.drive_recv(cx, &self.0.slot, now)?;
+		keep_going |= endpoint.drive_recv(cx, &this.0.slot, now)?;
 		keep_going |= endpoint.handle_events(cx);
+
+		if std::mem::take(&mut endpoint.close_begun) {
+			this.1 = Some(Box::pin(kio::clock::sleep(CLOSE_STALL)));
+		}
+		if let Some(stall) = &mut this.1
+			&& stall.as_mut().poll(cx).is_ready()
+		{
+			this.1 = None;
+			if !endpoint.all_draining() {
+				endpoint.report_stall();
+			}
+		}
 
 		if !endpoint.recv_state.incoming.is_empty() {
 			endpoint.incoming_waiters.wake();
 		}
 
-		if self.0.ref_count.load(Ordering::Relaxed) == 0 && endpoint.is_idle() {
+		if this.0.ref_count.load(Ordering::Relaxed) == 0 && endpoint.is_idle() {
 			Poll::Ready(Ok(()))
 		} else {
 			drop(endpoint);
@@ -453,6 +482,7 @@ impl Drop for EndpointDriver {
 		// Drop all outgoing channels, signaling the termination of the endpoint to the associated
 		// connections.
 		endpoint.recv_state.connections.senders.clear();
+		endpoint.recv_state.connections.watches.clear();
 		endpoint.recv_state.connections.draining.clear();
 		// `accept` yields nothing once the driver is lost, so queued attempts would hold off
 		// `wait_all_draining` forever.
@@ -574,6 +604,8 @@ pub(crate) struct State {
 	events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
 	/// Connections in the process of being accepted
 	pending_accepts: usize,
+	/// A close began that the driver has not yet seen, to arm its stall timer on its own clock
+	close_begun: bool,
 	/// QUIC-LB forwarding to and from the other servers behind this one's address
 	forward: Option<Forward>,
 }
@@ -638,6 +670,7 @@ impl State {
 			}
 			if event.is_drained() {
 				connections.senders.remove(&ch);
+				connections.watches.remove(&ch);
 				connections.draining.remove(&ch);
 				if self.is_idle() {
 					self.idle_waiters.wake();
@@ -664,6 +697,24 @@ impl State {
 
 	fn is_idle(&self) -> bool {
 		self.recv_state.connections.is_empty() && self.pending_accepts == 0
+	}
+
+	/// Log every connection a close that outlasted [`CLOSE_STALL`] still waits on and where each
+	/// stands. Only a log: the close itself is never cut short.
+	fn report_stall(&self) {
+		let connections = &self.recv_state.connections;
+		tracing::warn!(
+			senders = connections.senders.len(),
+			draining = connections.draining.len(),
+			pending_accepts = self.pending_accepts,
+			incoming = self.recv_state.incoming.len(),
+			"endpoint close is still waiting for connections to stop being active",
+		);
+		for (handle, watch) in &connections.watches {
+			if !connections.draining.contains(handle) {
+				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
+			}
+		}
 	}
 
 	/// Whether no connection is still active, nor any attempt left that could become one
@@ -736,6 +787,8 @@ fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 struct ConnectionSet {
 	/// Senders for communicating with the endpoint's connections
 	senders: FxHashMap<ConnectionHandle, events::Sender>,
+	/// The same connections, for a stall report
+	watches: FxHashMap<ConnectionHandle, Watch>,
 	/// The connections in `senders` that are no longer active: closed by the peer, or past
 	/// their closing period
 	draining: FxHashSet<ConnectionHandle>,
@@ -788,7 +841,11 @@ impl ConnectionSet {
 			// transmit a handshake after the endpoint driver has stopped.
 			Lifecycle::DriverLost => drop(send),
 		}
-		Connecting::new(handle, conn, self.sender.clone(), recv, slot, runtime)
+		let connecting = Connecting::new(handle, conn, self.sender.clone(), recv, slot, runtime);
+		if self.senders.contains_key(&handle) {
+			self.watches.insert(handle, connecting.watch());
+		}
+		connecting
 	}
 
 	fn is_empty(&self) -> bool {
@@ -841,6 +898,7 @@ impl EndpointRef {
 				driver: None,
 				recv_state,
 				pending_accepts: 0,
+				close_begun: false,
 				forward,
 			}),
 		}))
@@ -902,6 +960,7 @@ impl RecvState {
 		Self {
 			connections: ConnectionSet {
 				senders: FxHashMap::default(),
+				watches: FxHashMap::default(),
 				draining: FxHashSet::default(),
 				sender,
 				lifecycle: Lifecycle::Running,

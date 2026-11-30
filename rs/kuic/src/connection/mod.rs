@@ -194,8 +194,8 @@ pub struct Connection {
 	endpoint_events: VecDeque<EndpointEventInner>,
 	/// Whether `EndpointEventInner::Draining` was emitted, which happens once.
 	///
-	/// Not derived from `state`: a server's first Initial can carry a CONNECTION_CLOSE, which
-	/// reaches `Draining` without reporting it, since that packet skips `finish_packet`.
+	/// Not derived from `state`: `Draining` is reached by more than one route, and the
+	/// endpoint must hear of each connection once.
 	draining_reported: bool,
 	/// Whether the spin bit is in use for this connection
 	spin_enabled: bool,
@@ -3070,6 +3070,9 @@ impl Connection {
 		self.on_packet_authenticated(now, SpaceId::Initial, ecn, Some(packet_number), false);
 
 		self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+		// The first packet can already close the connection, as a client's close sent before
+		// its first flight reached us, which needs the bookkeeping of any other packet.
+		self.finish_packet(now, remote, Ok(()), false, false);
 		if let Some(data) = remaining {
 			self.handle_coalesced(now, remote, ecn, data);
 		}
@@ -5071,8 +5074,18 @@ impl Connection {
 
 impl fmt::Debug for Connection {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let state = match &self.state {
+			State::Handshake(_) => "handshake",
+			State::Established => "established",
+			State::Closed(_) => "closed",
+			State::Draining { .. } => "draining",
+			State::Drained => "drained",
+		};
 		f.debug_struct("Connection")
 			.field("handshake_cid", &self.handshake_cid)
+			.field("side", &self.side.side())
+			.field("state", &state)
+			.field("draining_reported", &self.draining_reported)
 			.finish()
 	}
 }

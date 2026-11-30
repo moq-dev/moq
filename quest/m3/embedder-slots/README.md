@@ -53,5 +53,4 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
 
 - [Keep cluster routes for sessions that stay on a draining relay](/quest/m4/relay-handoff-routes.md) - cross-generation internal peer link during overlap
 - [Keep WebRTC flows across a relay handoff](/quest/m5/relay-handoff-webrtc.md) - shared-port non-QUIC UDP forwarding across generations
-- [A relay exits promptly once its drain deadline force-closes sessions](/quest/m3/drain-exit.md) - terminal drain teardown
 - [A relay dials from its listening socket](/quest/m3/relay-one-socket.md) - socket sharing on the tokio runtime
