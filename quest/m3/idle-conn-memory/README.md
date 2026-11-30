@@ -41,5 +41,10 @@ whose churn holds no MoQ frames, which an idle run never has, and reports
 neither connection count nor bytes per connection. Add an `idle` workload
 that holds a fixed connection count with no traffic, take the
 `steady-end` snapshot after the last connect has settled, and report RSS and
-sampled heap per connection beside the existing retained totals. A child can
+sampled heap per connection beside the existing retained totals. Per
+connection means the difference from a pre-load baseline: sample RSS before
+dialing and at steady state, diff the existing before and `steady-end` heap
+dumps, and divide each by the verified live connection count, since the
+existing totals cover the whole process (peak RSS in `bench/summary.py`,
+retained heap in `bench/profile.py`) (found re-reviewing [moq-dev/moq#9788](https://github.com/moq-dev/moq/pull/9788)). A child can
 land before it, measured by hand as above.

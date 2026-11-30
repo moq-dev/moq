@@ -183,6 +183,10 @@ jobs:
           name: dart-assets
           path: artifacts
 
+      # The libraries link the vendored Opus (rs/moq-opus), whose BSD notice ships beside them.
+      - name: Add the Opus notice
+        run: cp rs/moq-opus/LICENSE artifacts/LICENSE-OPUS
+
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}

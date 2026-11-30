@@ -263,7 +263,7 @@ fn encode_key(key: &Key) -> Value {
 }
 
 fn check_key(key: &Key) {
-	let text = key.to_str().expect("a parsed key encodes");
+	let text = key.to_base64().expect("a parsed key encodes");
 	let again: Key = text
 		.parse()
 		.unwrap_or_else(|err| panic!("{text} does not parse: {err}"));

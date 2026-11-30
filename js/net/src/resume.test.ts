@@ -5651,6 +5651,9 @@ for (const [before, answer] of [
 			const tb = copy(b);
 			hooks.receiveTrack(ta.producer);
 			hooks.receiveTrack(tb.producer);
+			// Their wires name every start, so a lost group is waited for however long it takes.
+			hooks.proveTrack(ta.producer);
+			hooks.proveTrack(tb.producer);
 			// Its live feed starts at the resume point, until the backfill's demand asks it from below.
 			hooks.startTrack(tb.producer, { start: 3n, requested: 3n });
 			tb.write(3n);

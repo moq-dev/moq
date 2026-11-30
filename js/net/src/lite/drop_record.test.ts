@@ -394,8 +394,12 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		// A widened reader and a new one each find groups 1 and 2 still dropped, though the
 		// publisher holds them. The new one starts at the oldest group, not a time: a copy received
 		// over lite-06 answers live subscriptions alone, so a range naming a key is refused.
-		reader.update(withMax({ delay: { max: null } }));
-		const fresh = chained.remote.track("video").subscribe({ ...WIDE, ranges: [{}] });
+		// Wide but bounded: an unbounded budget still gives a gap up a grace after it is late on a
+		// wire that never names a start.
+		reader.update(withMax({ delay: { max: Duration.millis(60_000) } }));
+		const fresh = chained.remote
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, order: "ascending", ranges: [{}] }));
 		expect(groupsOf(await drain(clock, fresh))).toEqual([0n, 3n, 6n]);
 		expect(groupsOf(await drain(clock, reader))).toEqual([]);
 

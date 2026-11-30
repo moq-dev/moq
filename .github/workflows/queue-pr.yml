@@ -1,22 +1,17 @@
 name: Queue (pull request)
 
-# Reports the contexts main's ruleset requires on each pull request to main, as
-# skipped: GitHub admits a PR to the merge queue only once its required checks
-# pass on the PR itself, a skipped job satisfies them, and queue.yml builds the
-# merge group. Its own file, apart from queue.yml, keeps a skipped job out of the
-# merge group, where it would pass the group before its build.
-#
-# The ruleset moves from `Queue`, which queue-build.yml's report job posts, to
-# `Merge queue / CI`, the build job's own context, so the report job and its
-# `checks: write` can go. Both report here until then, so every open PR head
-# already carries the new context when the ruleset switches; the `Queue` job
-# goes with the report job.
+# Reports the context main's ruleset requires, `Merge queue / CI`, on each pull
+# request to main as skipped: GitHub admits a PR to the merge queue only once its
+# required checks pass on the PR itself, a skipped job satisfies them, and
+# queue.yml builds the merge group. Its own file, apart from queue.yml, keeps a
+# skipped job out of the merge group, where it would pass the group before its
+# build.
 on:
   pull_request:
     branches: [main]
     # `edited` covers a PR retargeted to main, which needs the context too.
     types: [opened, synchronize, reopened, edited]
-  # Reports the contexts on a PR's head without a pull_request event. A PR whose
+  # Reports the context on a PR's head without a pull_request event. A PR whose
   # test merge commit predates this workflow gets no pull_request run from it
   # (GitHub runs PR workflows from that commit, and a dispatch reads the
   # workflow from the ref it runs on), so
@@ -26,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: The PR head commit to report the skipped contexts on.
+        description: The PR head commit to report the skipped context on.
         required: true
 
 permissions:
@@ -36,34 +31,9 @@ permissions:
 # for the same head would, reports them cancelled and fails the requirement.
 
 jobs:
-  # Each job skips, and so reports its name, on a pull request, and runs only
-  # for a dispatch, posting the same skipped context on the PR head. Their steps
-  # differ only in CONTEXT.
-  queue:
-    name: Queue
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      checks: write
-      pull-requests: read
-    steps:
-      - name: Report the skipped context
-        env:
-          CONTEXT: Queue
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ inputs.sha }}
-        # Lists open PRs into main rather than `commits/$SHA/pulls`, which
-        # omits PRs from forks.
-        run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA" >&2; exit 1; }
-          prs=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number')
-          [[ -n "$prs" ]] || { echo "::error::$SHA is not the head of an open pull request into main" >&2; exit 1; }
-          gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
-            -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
-
-  # The context of queue-build.yml's CI job as queue.yml's Merge queue job calls it.
+  # Skips, and so reports its name, on a pull request, and runs only for a
+  # dispatch, posting the same skipped context on the PR head. The name is
+  # queue-build.yml's CI job as queue.yml's Merge queue job calls it.
   merge-queue:
     name: Merge queue / CI
     if: github.event_name == 'workflow_dispatch'

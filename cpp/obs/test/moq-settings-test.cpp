@@ -195,7 +195,7 @@ int main()
 		CHECK(config.quic.congestion_control);
 		CHECK(config.quic.congestion_control->eq(moq::CongestionControl::cubic()));
 		CHECK(config.quic.idle_timeout == std::chrono::milliseconds(9000));
-		CHECK(config.quic.ping_interval == std::chrono::nanoseconds::zero());
+		CHECK(!config.quic.ping_interval);
 		CHECK(config.quic.gso == false);
 		CHECK(config.quic.mtu_discovery == true);
 		CHECK(!config.quic.qlog);
@@ -205,6 +205,20 @@ int main()
 		CHECK(moq::Client::init(config).has_value());
 	}
 	printf("restored keys apply: ok\n");
+
+	// The UI's 0 turns a timeout off, which the library spells as a flag rather than zero.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.ints["connect_timeout_ms"] = 0;
+		settings.ints["quic_idle_timeout_ms"] = 0;
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.timeout && config.timeout_unlimited);
+		CHECK(!config.quic.idle_timeout && config.quic.idle_timeout_unlimited);
+		CHECK(moq::Client::init(config).has_value());
+	}
 
 	// An explicit interval remains available when a NAT needs more frequent pings.
 	{

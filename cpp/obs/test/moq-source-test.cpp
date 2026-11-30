@@ -622,6 +622,19 @@ public:
 		}
 	}
 
+	// Write one keyframe then `deltas` delta frames in a single group, so the decoder
+	// holds a known tail once they are all decoded.
+	void WriteGroup(int deltas)
+	{
+		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
+		for (int i = 0; i <= deltas; i++) {
+			timestamp_us += 20'000;
+			TestOk(video->write_frame(
+				       moq::Frame{i == 0 ? TestH264Keyframe() : delta, Micros(timestamp_us)}),
+			       "write video");
+		}
+	}
+
 	// Keep writing until `done`, since a subscriber only sees what arrives after it subscribes.
 	bool WriteUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = std::chrono::seconds(10))
 	{
@@ -806,8 +819,17 @@ int main()
 		g_reorder_delay = 2;
 		Publisher publisher(relay, "obs/test", true, false);
 		void *source = createSource();
-		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
 		auto *ctx = static_cast<moq_source *>(source);
+		// Write only once the source reads the track, so it sees the whole group.
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			const auto &conn = ctx->connection;
+			return conn && conn->pending_video && conn->pending_video->consumer;
+		}));
+		// One group of four packets leaves exactly two held behind two output pictures. With
+		// no further input or boundary, the decoder cannot drain them before the test does.
+		publisher.WriteGroup(3);
+		CHECK(WaitFor([] { return g_output_frames >= 2; }));
 		std::shared_ptr<Track> held;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -817,7 +839,7 @@ int main()
 			const int frames = g_output_frames;
 			const auto *state = static_cast<DecodeState *>(held->video_decoder->codec_ctx->opaque);
 			const auto pending = state->held.size();
-			CHECK(pending > 0);
+			CHECK(pending == 2);
 			// The end and tail sit on a 90 kHz grid, which packets carry floored to nanoseconds.
 			const uint64_t end = static_cast<uint64_t>(state->last_pts) * 9 / 100'000 + 90'000;
 			const auto ticks = [](uint64_t value) {

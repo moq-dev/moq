@@ -84,7 +84,12 @@ the hand-written model (`driver/lean/src/lower/path.rs`, which overrides
 `as_str`, `empty`, and `head` whatever `Path` holds) removed, run
 `just driver lean --census` on this branch's `rs/moq-net/Cargo.toml` from
 `Path::as_str`, `Path::empty`, and `Path::head`: all three translate, with no
-refusal from `Path`'s representation. `just driver lean-moq` alone shows
+refusal from `Path`'s representation. The model also stands in for `Path`'s
+hand-written `PartialEq`, `Ord`, and `Hash` (by `as_str`), which the router's
+`Path`-keyed ordered maps use (`route/relay.rs`), so also require those impls
+to translate, compare the router census with the model on and off at the same
+moq revision, and add the `Path`-keyed ordered-map operations to the
+Lean-versus-Rust differential check before retiring the model (found re-reviewing [moq-dev/moq#9841](https://github.com/moq-dev/moq/pull/9841)). `just driver lean-moq` alone shows
 nothing here, since it pins an older moq revision and keeps the model.
 
 ## Related

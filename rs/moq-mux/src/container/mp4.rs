@@ -1318,7 +1318,7 @@ mod tests {
 	/// A 20 ms Opus packet (TOC config 1, one frame).
 	const OPUS: &[u8] = &[0x08, 0xaa, 0xbb, 0xcc];
 
-	type Producer = crate::container::Producer<crate::catalog::hang::Container>;
+	type Producer = crate::container::Producer<crate::catalog::hang::Wire>;
 
 	/// A 48 kHz Opus rendition whose OpusHead declares `pre_skip`.
 	fn add_opus(live: &mut Live, pre_skip: u16) -> Producer {
