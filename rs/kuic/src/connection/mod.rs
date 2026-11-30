@@ -1753,24 +1753,14 @@ impl<R: Route> Conn<R> {
 
 	pub fn datagrams(&mut self) -> Datagrams<'_> {
 		Datagrams {
-			max_size: self.max_datagram_size(),
 			config: &self.config,
 			streams: &mut self.streams,
 			incoming: &mut self.datagrams,
+			path: &self.path,
+			rem_cids: &self.rem_cids,
+			data: &self.spaces[SpaceId::Data],
+			peer_params: &self.peer_params,
 		}
-	}
-
-	/// What [`Datagrams::max_size`] returns
-	fn max_datagram_size(&self) -> Option<usize> {
-		// Disabling datagrams locally disables both directions.
-		self.config.datagram.receive_buffer?;
-		// We use the conservative overhead bound for any packet number, reducing the budget by at
-		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
-		// datagrams to suffer avoidable packet loss.
-		let max_size =
-			frame::Datagram::max_payload((self.path.current_mtu() as usize - self.predict_1rtt_overhead(None)) as u64)?;
-		let limit = frame::Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
-		Some(limit.min(max_size) as usize)
 	}
 
 	pub fn stats(&self) -> Stats {
@@ -4852,22 +4842,7 @@ impl<R: Route> Conn<R> {
 	/// rare. If `pn` is specified, may additionally change unpredictably due to variations in
 	/// latency and packet loss.
 	fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
-		let pn_len = match pn {
-			Some(pn) => PacketNumber::new(pn, self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0)).len(),
-			// Upper bound
-			None => 4,
-		};
-
-		// 1 byte for flags
-		1 + self.rem_cids.active().len() + pn_len + self.tag_len_1rtt()
-	}
-
-	fn tag_len_1rtt(&self) -> usize {
-		// All supported cipher suites use 16-byte tags before negotiation chooses one.
-		self.spaces[SpaceId::Data]
-			.crypto
-			.as_ref()
-			.map_or(16, |keys| keys.packet.local.tag_len())
+		self.spaces[SpaceId::Data].overhead_1rtt(&self.rem_cids, pn)
 	}
 
 	/// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate

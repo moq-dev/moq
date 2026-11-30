@@ -3,11 +3,13 @@ use std::{collections::VecDeque, task::Poll};
 use bytes::{Buf, Bytes};
 use tracing::{debug, trace};
 
-use super::{Error, StreamsState, send};
+use super::{Error, StreamsState, paths::PathData, send, spaces::PacketSpace};
 use crate::{
 	TransportError,
+	cid_queue::CidQueue,
 	frame::{Datagram, FrameStruct, OutgoingDatagram},
 	transport,
+	transport_parameters::TransportParameters,
 };
 
 /// API to control datagram traffic
@@ -15,8 +17,11 @@ pub struct Datagrams<'a> {
 	pub(super) config: &'a transport::Config,
 	pub(super) streams: &'a mut StreamsState,
 	pub(super) incoming: &'a mut DatagramState,
-	/// What [`Self::max_size`] returns
-	pub(super) max_size: Option<usize>,
+	// What [`Self::max_size`] reads, only when asked
+	pub(super) path: &'a PathData,
+	pub(super) rem_cids: &'a CidQueue,
+	pub(super) data: &'a PacketSpace,
+	pub(super) peer_params: &'a TransportParameters,
 }
 
 impl Datagrams<'_> {
@@ -73,7 +78,15 @@ impl Datagrams<'_> {
 	///
 	/// Not necessarily the maximum size of received datagrams.
 	pub fn max_size(&self) -> Option<usize> {
-		self.max_size
+		// Disabling datagrams locally disables both directions.
+		self.config.datagram.receive_buffer?;
+		// We use the conservative overhead bound for any packet number, reducing the budget by at
+		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
+		// datagrams to suffer avoidable packet loss.
+		let overhead = self.data.overhead_1rtt(self.rem_cids, None);
+		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
+		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
+		Some(limit.min(max_size) as usize)
 	}
 
 	/// Receive an unreliable, unordered datagram
