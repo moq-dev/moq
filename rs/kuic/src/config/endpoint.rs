@@ -126,15 +126,17 @@ impl Config {
 
 		let (reset_key, cid_key, min_reset_interval): (Arc<dyn HmacKey>, _, _) = match &self.reset_secret {
 			Some(secret) => {
+				// The labels keep the crate's old name: a rename must not change the tokens and CIDs a
+				// restarted endpoint derives from the same secret.
 				let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
 					.extract(secret)
 					.expect("rind's HKDF never fails");
 				let reset_key = prk
-					.expand(&[b"kuic reset key"], &hmac::HMAC_SHA256)
+					.expand(&[b"moq-quic reset key"], &hmac::HMAC_SHA256)
 					.expect("rind's HKDF never fails");
 
 				let mut cid_key = [0; 8];
-				prk.fill(&[b"kuic cid key"], &mut cid_key)
+				prk.fill(&[b"moq-quic cid key"], &mut cid_key)
 					.expect("8 bytes fit HKDF-SHA256");
 				(
 					Arc::new(hmac::Key::from(reset_key)),
