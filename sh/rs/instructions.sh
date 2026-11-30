@@ -34,6 +34,12 @@ case "$command" in
         ;;
 esac
 
+# mbx can compile a rebuilt crate incrementally even with CARGO_INCREMENTAL=0.
+# Use plain, non-incremental Cargo for both sides of a comparison and on CI,
+# where the Rust cache action installs the shim.
+export MBX_DISABLE=1
+export CARGO_INCREMENTAL=0
+
 # Cargo's home differs by host, and its registry paths land in the binaries' panic locations,
 # which shifts their data and so the instructions they count. Remapped, the same code builds the
 # same binary on every host. Cargo ignores RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is set.
@@ -94,7 +100,9 @@ if ((${#benches[@]} == 0)); then
     exit 1
 fi
 
-cargo=(--locked)
+# Cargo can treat artifacts left by the shim as fresh after MBX_DISABLE.
+# Keep plain builds separate from prior instruction runs and ordinary benches.
+cargo=(--locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions")
 features_list=()
 for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")
