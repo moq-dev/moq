@@ -55,10 +55,11 @@ humantime = { workspace = true }
 humantime-serde = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
 kongest = { workspace = true }
-# The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
+# The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
 mdns-sd = { workspace = true }
-# rind's rustls provider, re-exported as `crypto`. Needs no moq-net.
+# The shared rustls provider, the process default else rind's, re-exported as `crypto`.
+# Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
 moq-sock = { workspace = true }
