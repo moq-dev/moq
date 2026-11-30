@@ -145,7 +145,7 @@ whose ceilings summed ask the peer to probe for more.
    FrameRate
    EncoderInput
    EncoderOutput
-   EncoderKind
+   EncoderBackend
    Surface
 ```
 

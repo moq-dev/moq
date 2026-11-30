@@ -28,6 +28,8 @@ a rendition that fails to subscribe or read is reported), and says whether gst-l
 hit the deadline. The relay already logs `moq_net::lite::publisher` at debug, which shows what it
 served the gst session. When the next failure lands, read those two logs for the gst session's
 `0.avc3` subscription, then reproduce that path in a failing test and fix it.
+If that failure lands before the `0.22.0` cut, first move this quest back to m0's open
+`test-flakes-N` epic: a flake that turns Interop red blocks the cut ([questline](/quest/README.md)).
 
 This is not the cause [moq-dev/moq#9079](https://github.com/moq-dev/moq/pull/9079) fixed
 (merged 2026-11-21, before both failures): moqsrc's 1 s default `max-delay` aging out the finished

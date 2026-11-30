@@ -123,7 +123,7 @@ impl Clip {
 
 fn config(size: Size) -> encode::Config {
 	let mut config = encode::Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
-	config.kind = encode::Kind::Software;
+	config.backend = encode::Backend::Software;
 	config
 }
 
@@ -137,7 +137,7 @@ fn picture(size: Size, index: u64) -> Frame {
 		}
 	}
 	let i420 = I420::new(size, data).unwrap();
-	Frame::new(Surface::I420(i420), Timestamp::from_micros(index * 33_333).unwrap())
+	Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), Surface::I420(i420))
 }
 
 /// Encode the clip from a fresh encoder, receiving after every picture.
@@ -182,7 +182,7 @@ fn encode(clip: &Clip, path: Path) -> u64 {
 /// Decode the clip from a fresh decoder, receiving after every access unit.
 fn decode(clip: &Clip, path: Path) -> u64 {
 	let mut config = decode::Config::new();
-	config.kind = decode::Kind::Software;
+	config.backend = decode::Backend::Software;
 	let mut received = 0;
 	match path {
 		Path::Inline => {

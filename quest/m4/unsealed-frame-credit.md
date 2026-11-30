@@ -36,9 +36,11 @@ the budget sheds nothing, so an eviction is the credit limit, not priority
 shedding. The fix raises `MANY` until a frame's worth of credit per stream no
 longer bounds it, or says what bounds it instead.
 
-Whatever lands updates the credit model (the [`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md)): early
-return changes when credit comes back, and its safety property (credit held
-together never exceeds the window) must still hold.
+Whatever lands updates the credit model. Use the
+[`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) while it exists,
+then the [Rust credit model](/quest/m4/formal-invariants/quic-and-congestion.md).
+Early return changes when credit comes back, and credit held together must
+still stay within the window.
 
 Public API: none expected. Wire: none.
 

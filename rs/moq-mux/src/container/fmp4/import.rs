@@ -156,9 +156,9 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 	/// One CMAF frame per fragment.
 	Passthrough(Box<Passthrough<E>>),
 	/// One Legacy frame per sample.
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
 	/// One Legacy frame per sample.
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 /// A track republishing its source fragments whole, writing groups by hand.
@@ -724,7 +724,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let track = self
 			.broadcast
 			.unique_track(suffix, self.catalog.track_info(kind.priority()));
-		let wire = crate::catalog::hang::Container::new(&Container::Legacy, wire_kind)?;
+		let wire = crate::catalog::hang::Wire::new(&Container::Legacy, wire_kind)?;
 		Ok(match kind {
 			Kind::Video => Output::Video(reserved.video(track, wire, self.init_video(trak, moov)?)?),
 			Kind::Audio => Output::Audio(reserved.audio(track, wire, self.init_audio(trak, moov)?)?),
@@ -752,7 +752,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		config.lang = Some(trak.mdia.mdhd.language.clone());
 		// The picker label is the HandlerBox name; `vlab` is an opaque source identifier.
 		config.label = (!trak.mdia.hdlr.name.is_empty()).then(|| trak.mdia.hdlr.name.clone());
-		let wire = crate::catalog::hang::Container::new(&config.container, crate::container::Kind::Data)?;
+		let wire = crate::catalog::hang::Wire::new(&config.container, crate::container::Kind::Data)?;
 		let track = self
 			.broadcast
 			.unique_track(".mp4-t", self.catalog.track_info(hang::catalog::PRIORITY.text));
@@ -1922,7 +1922,7 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 		};
 		// A decode-order container learns the delay from `decode`; the others need it told.
 		if sample.pts > sample.dts {
-			producer.reorder(Timestamp::new(sample.pts - sample.dts, timescale)?);
+			producer.reorder(Timestamp::new(sample.pts - sample.dts, timescale)?.try_into()?);
 		}
 		let timestamp = placement.offset.apply(sample.timestamp)?;
 		// Mapped only where read: an edit list can place the first decode time before the

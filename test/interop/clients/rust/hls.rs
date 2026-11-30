@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use moq_mux::catalog::Stream;
-use moq_mux::catalog::hang::Container;
+use moq_mux::catalog::hang::Wire;
 use moq_mux::container::{Frame, Kind};
 use tokio::io::AsyncBufReadExt;
 
@@ -38,9 +38,9 @@ fn audio() -> Schedule {
 }
 
 fn write<R: Clone + Send + 'static>(
-	mut producer: moq_mux::container::Producer<Container, R>,
+	mut producer: moq_mux::container::Producer<Wire, R>,
 	schedule: Schedule,
-) -> anyhow::Result<moq_mux::container::Finished<Container, R>> {
+) -> anyhow::Result<moq_mux::container::Finished<Wire, R>> {
 	for (index, part) in schedule.into_iter().enumerate() {
 		if index > 0 {
 			producer.discontinuity()?;
@@ -83,12 +83,12 @@ async fn main() -> anyhow::Result<()> {
 			.context("the track already exists")?;
 		let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 		// Each producer owns its catalog entry, so both stay alive until the reader is done.
-		let video_track = write(catalog.video(track, Container::legacy(Kind::Video), config)?, video())?;
+		let video_track = write(catalog.video(track, Wire::legacy(Kind::Video), config)?, video())?;
 		let track = broadcast
 			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
 			.context("the track already exists")?;
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-		let audio_track = write(catalog.audio(track, Container::legacy(Kind::Audio), config)?, audio())?;
+		let audio_track = write(catalog.audio(track, Wire::legacy(Kind::Audio), config)?, audio())?;
 		catalog.finish()?;
 
 		let session = client.clone().with_publisher(&origin).connect(url).await?;
@@ -130,12 +130,12 @@ async fn main() -> anyhow::Result<()> {
 		};
 		let interval = catalog.sync.interval.expect("checked above");
 		println!("hls interval={}", interval.as_millis());
-		let mut renditions: Vec<(&str, String, Container)> = Vec::new();
+		let mut renditions: Vec<(&str, String, Wire)> = Vec::new();
 		for (name, config) in &catalog.video.renditions {
-			renditions.push(("video", name.clone(), Container::try_from(config)?));
+			renditions.push(("video", name.clone(), Wire::try_from(config)?));
 		}
 		for (name, config) in &catalog.audio.renditions {
-			renditions.push(("audio", name.clone(), Container::try_from(config)?));
+			renditions.push(("audio", name.clone(), Wire::try_from(config)?));
 		}
 		for (kind, name, container) in renditions {
 			use moq_mux::container::Container as _;

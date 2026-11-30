@@ -1705,7 +1705,7 @@ impl Reader {
 				}
 			}
 		};
-		let container = match moq_mux::catalog::hang::Container::new(
+		let container = match moq_mux::catalog::hang::Wire::new(
 			&shape.container,
 			match kind {
 				TrackKind::Video => moq_mux::container::Kind::Video,
@@ -1741,7 +1741,7 @@ impl Reader {
 struct Play {
 	element: glib::WeakRef<super::MoqSrc>,
 	shape: Shape,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	identity: moq_net::broadcast::Consumer,
 	attached: Attached,
 	timeline: Arc<Timeline>,
@@ -1895,7 +1895,7 @@ impl Play {
 /// Whether `track` holds nothing but its end, polled until one parks without waking itself. Past
 /// one stop marker, any item still unread, or a failure, is not the end, so a publisher's input
 /// never keeps this going.
-fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>) -> bool {
+fn drained(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>) -> bool {
 	/// Records a wake of the poll that called it.
 	struct Woken(AtomicBool);
 
@@ -2770,7 +2770,7 @@ mod session_tests {
 									.unwrap();
 								moq_mux::container::Producer::new(
 									track,
-									moq_mux::catalog::hang::Container::new(container, kind).unwrap(),
+									moq_mux::catalog::hang::Wire::new(container, kind).unwrap(),
 								)
 							})
 							.collect();
@@ -3342,7 +3342,7 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
@@ -3488,7 +3488,7 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
@@ -3632,7 +3632,7 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		for i in 0..FRAMES {
 			producer
@@ -3691,7 +3691,7 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-		let container = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let keyframe = moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
 			decode: None,
@@ -3897,9 +3897,9 @@ mod session_tests {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		/// Taken by [`Self::finish_video`] or an abort.
-		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Container>>,
+		video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire>>,
 		/// The video track once [`Self::finish_video`] finished it.
-		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container>>,
+		finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 		/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
 		clock: gst::Clock,
 		/// The `clock` time of timestamp zero.
@@ -3950,7 +3950,7 @@ mod session_tests {
 			}
 			let video = moq_mux::container::Producer::new(
 				video,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			);
 			Self {
 				route: None,
@@ -4701,7 +4701,7 @@ mod session_tests {
 		let element = element();
 		for cancelled in [false, true] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
-			let legacy = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+			let legacy = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 			let producer = moq_mux::container::Producer::new(
 				broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
 				legacy(),
@@ -4804,7 +4804,7 @@ mod session_tests {
 				.broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		));
 		first.route.as_ref().unwrap().announce().unwrap();
 		assert_eq!(
@@ -4957,7 +4957,7 @@ mod session_tests {
 					.unwrap();
 				let mut track = moq_mux::container::Consumer::new(
 					subscriber,
-					moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 				);
 				while track.read().await.unwrap().is_some() {}
 			};
@@ -5254,7 +5254,7 @@ mod session_tests {
 			.unwrap();
 		let moved = moq_mux::container::Producer::new(
 			moved,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog

@@ -98,7 +98,7 @@ impl Exporter {
 	/// frame exported from `device`. One that reads this platform's GPU surface
 	/// takes [`Route::Gpu`], and only when it encodes `device`'s export; one that
 	/// reads frames on the CPU takes [`Route::Readback`]. So on a machine with two
-	/// GPUs, [`Kind::Auto`](crate::encode::Kind::Auto) passes over NVENC when
+	/// GPUs, [`Backend::Auto`](crate::encode::Backend::Auto) passes over NVENC when
 	/// `device` is not on the NVIDIA GPU and settles on an encoder that reads
 	/// frames back, rather than failing.
 	///
@@ -110,7 +110,7 @@ impl Exporter {
 	/// # Errors
 	///
 	/// Fails when no encoder `config` allows takes this export. One named in
-	/// [`Kind::Named`](crate::encode::Kind::Named) that reads GPU surfaces fails
+	/// [`Backend::Named`](crate::encode::Backend::Named) that reads GPU surfaces fails
 	/// when it cannot read `device`'s, naming what is missing: on Linux open the
 	/// device with [`request_device`](super::request_device), which enables the
 	/// extension that shares a semaphore, on the GPU the encoder runs on. Also
@@ -121,9 +121,9 @@ impl Exporter {
 		queue: &wgpu::Queue,
 		config: &crate::encode::Config,
 	) -> Result<(Self, crate::encode::Config, hang::catalog::VideoConfig), Error> {
-		let candidates = crate::encode::backend::candidates(config.codec, &config.kind);
+		let candidates = crate::encode::backend::candidates(config.codec, &config.backend);
 		if candidates.is_empty() {
-			return Err(crate::encode::backend::missing(config.codec, &config.kind));
+			return Err(crate::encode::backend::missing(config.codec, &config.backend));
 		}
 		let candidates = candidates.into_iter().map(|(name, hardware)| Candidate {
 			name,
@@ -150,12 +150,12 @@ impl Exporter {
 			)));
 		}
 
-		let auto = matches!(config.kind, crate::encode::Kind::Auto);
+		let auto = matches!(config.backend, crate::encode::Backend::Auto);
 		let mut refused = Vec::new();
 		for candidate in candidates {
 			let name = candidate.name;
 			let mut attempt = config.clone();
-			attempt.kind = crate::encode::Kind::Named(name.to_owned());
+			attempt.backend = crate::encode::Backend::Named(name.to_owned());
 			let route = match candidate.gpu {
 				true => Route::Gpu,
 				false => Route::Readback,
@@ -328,7 +328,7 @@ impl Pending {
 			#[cfg(target_os = "windows")]
 			Wait::Dx12(copy) => copy.wait(&self.device)?,
 		};
-		Ok(Frame::new(surface, self.timestamp))
+		Ok(Frame::new(self.timestamp, surface))
 	}
 
 	/// When the picture is shown.
@@ -570,7 +570,7 @@ pub(crate) mod tests {
 			"{} was handed the wrong route",
 			encoder.name()
 		);
-		assert_eq!(config.kind, crate::encode::Kind::Named(encoder.name().into()));
+		assert_eq!(config.backend, crate::encode::Backend::Named(encoder.name().into()));
 		#[cfg(target_os = "linux")]
 		assert_eq!(config.input, exporter.input());
 
@@ -614,7 +614,7 @@ pub(crate) mod tests {
 			.await
 			.unwrap();
 		assert_eq!(exporter.route(), Route::Readback);
-		assert_eq!(config.kind, crate::encode::Kind::Named("openh264".into()));
+		assert_eq!(config.backend, crate::encode::Backend::Named("openh264".into()));
 		assert_eq!(config.input, None);
 	}
 
@@ -626,7 +626,7 @@ pub(crate) mod tests {
 	async fn a_named_encoder_that_cannot_read_this_device_fails_at_setup() {
 		let (device, queue) = gpu().await.expect("a GPU adapter");
 		let mut config = crate::encode::Config::new(64, 64, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = crate::encode::Kind::Named(FOREIGN.name.into());
+		config.backend = crate::encode::Backend::Named(FOREIGN.name.into());
 		let Err(err) = Exporter::settle(&device, &queue, &config, [FOREIGN]).await else {
 			panic!("exported to an encoder that cannot read this device");
 		};

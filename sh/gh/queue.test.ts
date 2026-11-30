@@ -98,9 +98,7 @@ assert.equal(
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
 	"the runner group admits only main's queue-build.yml",
 );
-// TEMPORARY: main's queue-build.yml still holds its report job until this lands, and the
-// call must grant what that job asks. The next PR deletes the grant and this assertion.
-assert.deepEqual(queue.jobs.build.permissions, { contents: "read", checks: "write" });
+assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
 

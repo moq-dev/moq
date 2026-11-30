@@ -66,7 +66,7 @@ pub struct Capture {
 	/// Output codec. Defaults to [`Codec::H264`].
 	pub codec: Codec,
 	/// Encoder implementation preference.
-	pub kind: encoder::Kind,
+	pub backend: encoder::Backend,
 	/// The connection's bandwidth, as an allocator over
 	/// [`Session::send_bandwidth`](moq_net::Session::send_bandwidth) (or
 	/// `moq_tokio::Connection::send_bandwidth`, which survives reconnects).
@@ -185,7 +185,7 @@ impl Capture {
 		let mut config = encoder::Config::new(width, height, framerate);
 		config.bitrate = self.bitrate;
 		config.codec = self.codec;
-		config.kind = self.kind.clone();
+		config.backend = self.backend.clone();
 		config.device = self.device.clone();
 		config
 	}
@@ -586,7 +586,7 @@ fn capture_tracks<E: CatalogExt>(
 ) -> Result<Vec<moq_net::track::Producer>, Error> {
 	// Advertised only when every backend the encoder may open honors a cut, since the info
 	// is fixed before the capture learns which one it got.
-	let ratio = super::backend::always_cuts(options.codec, &options.kind).then_some(REFRESH);
+	let ratio = super::backend::always_cuts(options.codec, &options.backend).then_some(REFRESH);
 	let refresh = moq_net::track::Refresh::default().with_ratio(ratio);
 	let mut tracks: Vec<moq_net::track::Producer> = Vec::with_capacity(options.renditions.len() + 1);
 	// Each rung takes the priority one below the rendition under it, as `Options::lower` does,
@@ -1158,7 +1158,7 @@ mod tests {
 		bandwidth: moq_net::bandwidth::Allocator,
 	) -> Producer {
 		let mut probe = config.clone();
-		probe.kind = encoder::Kind::Software;
+		probe.backend = encoder::Backend::Software;
 		let rendition = probe.probe().await.unwrap();
 		Producer::with_track(track, catalog, config, rendition, bandwidth, None).unwrap()
 	}
@@ -1314,11 +1314,11 @@ mod tests {
 		impl Fixture {
 			/// Start the capture loop on a broadcast whose clock began `behind` ago, at `wall`.
 			async fn start(behind: Duration, wall: Wall) -> Self {
-				Self::start_on(behind, wall, encoder::Kind::Software).await
+				Self::start_on(behind, wall, encoder::Backend::Software).await
 			}
 
 			/// [`start`](Self::start), capturing through the encoder `kind`.
-			async fn start_on(behind: Duration, wall: Wall, kind: encoder::Kind) -> Self {
+			async fn start_on(behind: Duration, wall: Wall, kind: encoder::Backend) -> Self {
 				let time = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 				time.advance(behind).unwrap();
 				let epoch = kio::clock::now()
@@ -1339,7 +1339,7 @@ mod tests {
 					.unwrap();
 
 				let mut probe = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-				probe.kind = encoder::Kind::Software;
+				probe.backend = encoder::Backend::Software;
 				let mut producer =
 					super::producer(track, &catalog, probe, moq_net::bandwidth::Allocator::unlimited()).await;
 
@@ -1351,7 +1351,7 @@ mod tests {
 					let mut source = Opens(rx);
 					// Each subscription opens the camera, so a fixture can idle and restart it.
 					let options = Capture {
-						kind,
+						backend: kind,
 						on_demand: true,
 						..Capture::default()
 					};
@@ -1377,10 +1377,10 @@ mod tests {
 			}
 
 			/// Subscribe to the video track, which is what opens the camera.
-			async fn subscribe(&self) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Container> {
+			async fn subscribe(&self) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Wire> {
 				let snapshot = self.catalog.snapshot();
 				let (name, rendition) = snapshot.video.renditions.iter().next().expect("the probed rendition");
-				let container = moq_mux::catalog::hang::Container::try_from(rendition).unwrap();
+				let container = moq_mux::catalog::hang::Wire::try_from(rendition).unwrap();
 				let track = self
 					.consumer
 					.track(name)
@@ -1451,7 +1451,7 @@ mod tests {
 			Timestamp::from_micros(micros).unwrap()
 		}
 
-		async fn read(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>) -> u64 {
+		async fn read(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>) -> u64 {
 			loop {
 				let read = track.read().await.unwrap().expect("a published frame");
 				if let moq_mux::container::Read::Frame { frame, .. } = read {
@@ -1461,10 +1461,7 @@ mod tests {
 		}
 
 		/// Read the next frame not already in `seen`: a resubscription replays retained groups first.
-		async fn read_new(
-			track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
-			seen: &[u64],
-		) -> u64 {
+		async fn read_new(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>, seen: &[u64]) -> u64 {
 			loop {
 				let timestamp = read(track).await;
 				if !seen.contains(&timestamp) {
@@ -1668,7 +1665,7 @@ mod tests {
 		async fn a_drained_frame_that_moves_the_track_is_followed() {
 			tokio::task::LocalSet::new()
 				.run_until(async {
-					let kind = encoder::Kind::Named(crate::encode::backend::probe::PIPELINED.into());
+					let kind = encoder::Backend::Named(crate::encode::backend::probe::PIPELINED.into());
 					let fixture = Fixture::start_on(Duration::from_secs(1), kio::clock::wall(), kind).await;
 					let mut track = fixture.subscribe().await;
 					let camera = fixture.camera();
@@ -1890,7 +1887,7 @@ mod tests {
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let options = Capture {
-					kind: encoder::Kind::Software,
+					backend: encoder::Backend::Software,
 					// Room for noise, which rate control would otherwise skip frames of.
 					bitrate: Some(moq_net::bandwidth::Rate::from_mbps(4)),
 					..Capture::default()
@@ -1915,7 +1912,7 @@ mod tests {
 						break (
 							name.clone(),
 							consumer.track(name).unwrap().subscribe(None).await.unwrap(),
-							moq_mux::catalog::hang::Container::try_from(rendition).unwrap(),
+							moq_mux::catalog::hang::Wire::try_from(rendition).unwrap(),
 						);
 					}
 				};
@@ -2004,14 +2001,14 @@ mod tests {
 		#[test]
 		fn a_backend_that_may_refuse_cuts_advertises_no_refresh() {
 			for (kind, refresh) in [
-				(encoder::Kind::Software, Some(REFRESH)),
-				(encoder::Kind::Named(probe::NO_CUT.into()), None),
+				(encoder::Backend::Software, Some(REFRESH)),
+				(encoder::Backend::Named(probe::NO_CUT.into()), None),
 			] {
 				let mut broadcast = moq_net::broadcast::Info::new().produce();
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let options = Capture {
-					kind,
+					backend: kind,
 					..Capture::default()
 				};
 				let track = capture_tracks(broadcast.clone(), &catalog, &options)
@@ -2060,7 +2057,7 @@ mod tests {
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let mut options = Capture {
-					kind: encoder::Kind::Software,
+					backend: encoder::Backend::Software,
 					..Capture::default()
 				};
 				// Half a frame per second rounds the default two-second GOP down to one frame, so
@@ -2119,7 +2116,7 @@ mod tests {
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let options = Capture {
-					kind: encoder::Kind::Software,
+					backend: encoder::Backend::Software,
 					on_demand: true,
 					..Capture::default()
 				};
@@ -2220,7 +2217,7 @@ mod tests {
 			let (camera, stream) = camera();
 			let mut source = Streams::new([stream]);
 			let options = Capture {
-				kind: encoder::Kind::Named(probe::NAME.into()),
+				backend: encoder::Backend::Named(probe::NAME.into()),
 				bitrate: Some(ceiling),
 				bandwidth,
 				..Capture::default()
@@ -2310,7 +2307,7 @@ mod tests {
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let mut options = Capture {
-					kind: encoder::Kind::Software,
+					backend: encoder::Backend::Software,
 					renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 					..Capture::default()
 				};
@@ -2385,7 +2382,7 @@ mod tests {
 			let consumer = broadcast.consume();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let mut options = Capture {
-				kind: encoder::Kind::Named(probe::PIPELINED.into()),
+				backend: encoder::Backend::Named(probe::PIPELINED.into()),
 				on_demand,
 				renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 				..Capture::default()
@@ -2518,7 +2515,7 @@ mod tests {
 				let catalog =
 					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 				let mut options = Capture {
-					kind: encoder::Kind::Software,
+					backend: encoder::Backend::Software,
 					on_demand: true,
 					renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 					..Capture::default()
@@ -2576,7 +2573,7 @@ mod tests {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let options = Capture {
-				kind: encoder::Kind::Named(probe::NAME.into()),
+				backend: encoder::Backend::Named(probe::NAME.into()),
 				bandwidth: bandwidth.clone(),
 				renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 				..Capture::default()
@@ -2591,7 +2588,7 @@ mod tests {
 				let track = broadcast.create_track(name, catalog.track_info(priority)).unwrap();
 				viewers.push(track.subscribe(None));
 				let mut probe = config.clone();
-				probe.kind = encoder::Kind::Software;
+				probe.backend = encoder::Backend::Software;
 				let rendition = probe.probe().await.unwrap();
 				let lower = producers.last().map(Producer::rung);
 				producers
@@ -2661,7 +2658,7 @@ mod tests {
 			let (camera, stream) = camera();
 			let mut source = Streams::new([stream]);
 			let options = Capture {
-				kind: encoder::Kind::Named(probe::NO_CUT.into()),
+				backend: encoder::Backend::Named(probe::NO_CUT.into()),
 				..Capture::default()
 			};
 			let clock = catalog.clock();
@@ -2695,7 +2692,7 @@ mod tests {
 			let mut producer = producer(track, &catalog, rendition, moq_net::bandwidth::Allocator::unlimited()).await;
 			let snapshot = catalog.snapshot();
 			let container =
-				moq_mux::catalog::hang::Container::try_from(snapshot.video.renditions.get("video").unwrap()).unwrap();
+				moq_mux::catalog::hang::Wire::try_from(snapshot.video.renditions.get("video").unwrap()).unwrap();
 			let subscriber = broadcast
 				.consume()
 				.track("video")
@@ -2716,7 +2713,7 @@ mod tests {
 			let mut source = Streams::new([stream]);
 			let opens = source.opens.clone();
 			let options = Capture {
-				kind: encoder::Kind::Named(probe::PIPELINED.into()),
+				backend: encoder::Backend::Named(probe::PIPELINED.into()),
 				..Capture::default()
 			};
 			let clock = catalog.clock();

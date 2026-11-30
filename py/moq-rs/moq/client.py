@@ -79,7 +79,8 @@ class Client:
     ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
     through :meth:`tokens`.
 
-    ``timeout`` bounds one connect, dial and handshake together (zero waits forever).
+    ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
+    ``timeout_unlimited=True`` waits forever instead.
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
@@ -93,6 +94,7 @@ class Client:
         versions: Sequence[str] = (),
         tokens: Sequence[str] = (),
         timeout: timedelta | None = None,
+        timeout_unlimited: bool = False,
         race: timedelta | None = None,
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
@@ -111,6 +113,7 @@ class Client:
             versions=_strs(versions, "versions"),
             tokens=_strs(tokens, "tokens"),
             timeout=timeout,
+            timeout_unlimited=timeout_unlimited,
             race=race,
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
@@ -208,6 +211,7 @@ def connect(
     versions: Sequence[str] = (),
     tokens: Sequence[str] = (),
     timeout: timedelta | None = None,
+    timeout_unlimited: bool = False,
     race: timedelta | None = None,
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
@@ -231,6 +235,7 @@ def connect(
         versions=versions,
         tokens=tokens,
         timeout=timeout,
+        timeout_unlimited=timeout_unlimited,
         race=race,
         resolution_delay=resolution_delay,
         tls=tls,

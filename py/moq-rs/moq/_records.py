@@ -401,8 +401,10 @@ class QuicConfig:
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and ``ping_interval``
-    how often an idle one sends a PING (zero uses the default). ``gso`` and ``mtu_discovery`` leave the
+    raised. ``idle_timeout`` is how long an idle connection survives, and
+    ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
+    an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
+    PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
@@ -418,11 +420,13 @@ class QuicConfig:
     congestion_control: MoqCongestionControl | None = None
     qlog: str | None = None
     keylog: bool = False
+    idle_timeout_unlimited: bool = field(default=False, kw_only=True)
 
     def _ffi(self) -> MoqQuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
             idle_timeout=self.idle_timeout,
+            idle_timeout_unlimited=self.idle_timeout_unlimited,
             ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,

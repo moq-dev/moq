@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
 						.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]),
 				))
 				.await?;
-			let format = moq_mux::catalog::hang::Container::try_from(config)?;
+			let format = moq_mux::catalog::hang::Wire::try_from(config)?;
 			let mut media = moq_mux::container::Consumer::new(track, format);
 			let mut count = 0;
 			while let Some(item) = media.read().await? {

@@ -58,3 +58,7 @@ moq-audio's public API unchanged.
 
 Posting to a repository outside `kixelated`, `kixel-ai`, and `moq-dev`
 (such as opus-pure's) needs the maintainer's OK first.
+
+## Required
+
+- [kopus moves to kodecs](/quest/m2/kodecs/kopus.md) - this epic continues in moq-dev/kodecs's quest tree

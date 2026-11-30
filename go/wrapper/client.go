@@ -41,8 +41,11 @@ type ClientConfig struct {
 	// connection credential, unless the URL carries its own ?jwt=; each other
 	// one widens the session's grant. Replace them with Session.Tokens.
 	Tokens []string
-	// Timeout bounds one connect, dial and handshake together. Zero waits forever.
+	// Timeout bounds one connect, dial and handshake together. Nil uses 30s, and
+	// zero is refused.
 	Timeout *time.Duration
+	// TimeoutUnlimited waits forever for a connect instead. Refused with Timeout set.
+	TimeoutUnlimited bool
 	// Race is the Happy Eyeballs stagger: how long before the next resolved
 	// address is also dialed. Zero dials every address at once.
 	Race *time.Duration
@@ -98,8 +101,13 @@ type QUICConfig struct {
 	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
+	// Nil uses 10s, and zero is refused.
 	IdleTimeout *time.Duration
-	// PingInterval is how often an idle connection sends a PING. Zero uses the default.
+	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
+	// timeout still applies. Refused with IdleTimeout set.
+	IdleTimeoutUnlimited bool
+	// PingInterval is how often an idle connection sends a PING. Nil derives it
+	// from the idle timeout both ends settle on, and zero is refused.
 	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
@@ -125,11 +133,12 @@ func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
 	// The native side refuses zero streams and an empty qlog directory, and reads a null
 	// keylog as off, so Go's zero values map to null.
 	cfg := ffi.MoqQuicConfig{
-		IdleTimeout:       q.IdleTimeout,
-		PingInterval:      q.PingInterval,
-		Gso:               q.GSO,
-		MtuDiscovery:      q.MTUDiscovery,
-		CongestionControl: optional(q.CongestionControl),
+		IdleTimeout:          q.IdleTimeout,
+		IdleTimeoutUnlimited: q.IdleTimeoutUnlimited,
+		PingInterval:         q.PingInterval,
+		Gso:                  q.GSO,
+		MtuDiscovery:         q.MTUDiscovery,
+		CongestionControl:    optional(q.CongestionControl),
 	}
 	if q.MaxStreams != 0 {
 		cfg.MaxStreams = &q.MaxStreams
@@ -184,12 +193,13 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		return ffi.MoqClientConfig{}, err
 	}
 	cfg := ffi.MoqClientConfig{
-		Bind:            str(c.Bind),
-		Versions:        c.Versions,
-		Tokens:          c.Tokens,
-		Timeout:         c.Timeout,
-		Race:            c.Race,
-		ResolutionDelay: c.ResolutionDelay,
+		Bind:             str(c.Bind),
+		Versions:         c.Versions,
+		Tokens:           c.Tokens,
+		Timeout:          c.Timeout,
+		TimeoutUnlimited: c.TimeoutUnlimited,
+		Race:             c.Race,
+		ResolutionDelay:  c.ResolutionDelay,
 		Tls: ffi.MoqClientTls{
 			Insecure:     c.TLS.Insecure,
 			Roots:        c.TLS.Roots,

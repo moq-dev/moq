@@ -355,7 +355,6 @@ async def test_client_connection_knobs():
                 resolution_delay=timedelta(0),
                 quic=moq.QuicConfig(
                     idle_timeout=timedelta(seconds=5),
-                    ping_interval=timedelta(0),
                     gso=False,
                     mtu_discovery=True,
                     congestion_control=moq.CongestionControl.cubic(),

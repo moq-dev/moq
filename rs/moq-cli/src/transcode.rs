@@ -119,24 +119,24 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
-	config.encoder = match args.encoder.as_str() {
-		"auto" => moq_video::encode::Kind::Auto,
-		"hardware" => moq_video::encode::Kind::Hardware,
-		"software" => moq_video::encode::Kind::Software,
-		name => moq_video::encode::Kind::Named(name.to_string()),
+	config.encoder.backend = match args.encoder.as_str() {
+		"auto" => moq_video::encode::Backend::Auto,
+		"hardware" => moq_video::encode::Backend::Hardware,
+		"software" => moq_video::encode::Backend::Software,
+		name => moq_video::encode::Backend::Named(name.to_string()),
 	};
-	config.decoder = match args.decoder.as_str() {
-		"auto" => moq_video::decode::Kind::Auto,
-		"hardware" => moq_video::decode::Kind::Hardware,
-		"software" => moq_video::decode::Kind::Software,
-		name => moq_video::decode::Kind::Named(name.to_string()),
+	config.decoder.backend = match args.decoder.as_str() {
+		"auto" => moq_video::decode::Backend::Auto,
+		"hardware" => moq_video::decode::Backend::Hardware,
+		"software" => moq_video::decode::Backend::Software,
+		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
 	config.resize.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);
 	}
-	config.decoder_device = crate::device(&args.vaapi_device, &args.v4l2_decoder);
-	config.encoder_device = crate::device(&args.vaapi_device, &args.v4l2_encoder);
+	config.decoder.device = crate::device(&args.vaapi_device, &args.v4l2_decoder);
+	config.encoder.device = crate::device(&args.vaapi_device, &args.v4l2_encoder);
 
 	let source_path = moq_net::Path::try_from(
 		moq.broadcast

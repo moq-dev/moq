@@ -38,7 +38,6 @@ export 'package:moq_ffi/moq_ffi.dart'
         NotFoundMoqException,
         OutOfRangeMoqException,
         ProtocolMoqException,
-        RejectMoqException,
         TaskMoqException,
         TimeOverflowMoqException,
         TransportMoqException,

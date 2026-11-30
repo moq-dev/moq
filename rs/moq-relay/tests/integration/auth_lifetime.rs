@@ -128,14 +128,14 @@ impl Script {
 		script.seen.lock().unwrap().push(request.clone());
 		script.arrived.send_replace(());
 		let answer = match request.event {
-			Event::Connect | Event::Attach => script.connect.lock().unwrap().clone(),
-			Event::Revalidate if request.transport == moq_auth::Transport::Http => script
+			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { .. } if request.transport == moq_auth::Transport::Http => script
 				.revalidate_http
 				.lock()
 				.unwrap()
 				.clone()
 				.unwrap_or_else(|| script.revalidate.lock().unwrap().clone()),
-			Event::Revalidate => script.revalidate.lock().unwrap().clone(),
+			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => {
 				let gate = script.end_gate.lock().unwrap().clone();
 				if let Some(gate) = gate {
@@ -2081,7 +2081,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			.lock()
 			.unwrap()
 			.iter()
-			.find(|request| request.event == Event::Attach)
+			.find(|request| matches!(request.event, Event::Attach { .. }))
 			.cloned()
 			.expect("the token was never attached");
 		assert_eq!(attach.query.as_deref(), Some("jwt=token"), "{scheme}");
@@ -2198,7 +2198,7 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|request| request.event == Event::Attach)
+			.filter(|request| matches!(request.event, Event::Attach { .. }))
 			.cloned()
 			.collect::<Vec<_>>()
 	};
@@ -2215,14 +2215,14 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	})
 	.await
 	.unwrap();
-	assert!(script.ends().iter().all(|request| request.auth.is_none()));
+	assert!(script.ends().iter().all(|request| request.event.auth().is_none()));
 	drop(second);
 	script.ends_at_least(1, "the attach's end").await;
 	let ended = script.ends();
 	assert_eq!(ended.len(), 1);
 	assert_eq!(ended[0].id, attached[0].id);
-	assert_eq!(ended[0].auth, attached[0].auth);
-	assert!(ended[0].auth.is_some());
+	assert_eq!(ended[0].event.auth(), attached[0].event.auth());
+	assert!(ended[0].event.auth().is_some());
 	let _later = origin
 		.route("later", moq_net::origin::RouteOptions::default().with_auth(token))
 		.unwrap();
@@ -2232,7 +2232,7 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 		.unwrap();
 	let reopened = attaches();
 	assert_eq!(reopened.len(), 2);
-	assert_ne!(reopened[0].auth, reopened[1].auth);
+	assert_ne!(reopened[0].event.auth(), reopened[1].event.auth());
 	publisher.abort(moq_net::Error::Cancel);
 	subscriber.abort(moq_net::Error::Cancel);
 	relay.abort();

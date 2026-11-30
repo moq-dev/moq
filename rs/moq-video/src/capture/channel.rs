@@ -129,7 +129,7 @@ impl FrameChannel {
 	}
 
 	pub(super) fn push_at(&self, surface: Surface, captured: Instant) {
-		self.publish(Frame::new(surface, self.at(captured)));
+		self.publish(Frame::new(self.at(captured), surface));
 	}
 
 	/// Map a device-local timestamp into this stream's private timeline. The
@@ -185,7 +185,7 @@ impl FrameChannel {
 			mapped: timestamp,
 			..anchor
 		});
-		state.replace(Frame::new(surface, timestamp));
+		state.replace(Frame::new(timestamp, surface));
 		drop(state);
 		self.notify.notify_one();
 	}
@@ -297,8 +297,8 @@ impl FrameChannel {
 							*timestamp = past(self.at(now), *timestamp)?;
 							*at = now;
 							return Ok(Some(Frame::new(
-								surface.retain().expect("only a retained surface is held"),
 								*timestamp,
+								surface.retain().expect("only a retained surface is held"),
 							)));
 						}
 						Some(due)
@@ -669,7 +669,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn repeats_reach_an_active_subscriber() {
-		use crate::encode::{Config, Encoder, Kind, Publisher};
+		use crate::encode::{Backend, Config, Encoder, Publisher};
 
 		let chan = FrameChannel::repeating(std::time::Duration::from_millis(20));
 		chan.push(Surface::I420(I420 {
@@ -679,7 +679,7 @@ mod tests {
 			color: None,
 		}));
 		let mut config = Config::new(320, 240, crate::FrameRate::integer(50));
-		config.kind = Kind::Software;
+		config.backend = Backend::Software;
 		let mut encoder = Encoder::new(&config).unwrap();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -688,7 +688,7 @@ mod tests {
 			.unwrap();
 		let subscriber = track.subscribe(None);
 		let rendition = config.probe().await.unwrap();
-		let container = moq_mux::catalog::hang::Container::try_from(&rendition).unwrap();
+		let container = moq_mux::catalog::hang::Wire::try_from(&rendition).unwrap();
 		let mut subscriber = moq_mux::container::Consumer::new(subscriber, container);
 		let reserved = catalog.reserve().with_interval(config.effective_join());
 		let mut producer = Publisher::new(track, reserved, rendition).unwrap();
