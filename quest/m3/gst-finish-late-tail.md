@@ -109,4 +109,7 @@ Public API: none. Wire: none.
 - moq-dev/moq: the next `finish * -> gst` failure, in a scheduled Interop run or a local
   `just test interop --all`, with the moqsrc log this harness now prints; check with
   `gh run list --repo moq-dev/moq --workflow interop.yml --status failure` and search the failed
-  job's log for `finished frames before`.
+  job's log for `finished frames before`. The scheduled run of 2026-11-29
+  ([46285860190](https://github.com/moq-dev/moq/actions/runs/46285860190)) passed every `finish * -> gst`
+  cell, so it adds no evidence. Since [moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848) the
+  finish lane's auto pass pins lite-07 (lite-05/06 skip it), so a new failure is on that path.
