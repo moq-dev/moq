@@ -211,6 +211,8 @@ impl crypto::Session for TlsSession {
 		})
 	}
 
+	// The Retry tag stays on rind: rustls builds no AES-128 key from outside the crate, and its key
+	// and nonce are RFC 9001's published constants, so it guards against corruption, not secrecy.
 	fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
 		let Some(tag_start) = payload.len().checked_sub(16) else {
 			return false;
@@ -303,6 +305,10 @@ impl QuicClientConfig {
 }
 
 impl crypto::ClientConfig for QuicClientConfig {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		Some(self.inner.crypto_provider())
+	}
+
 	fn start_session(
 		self: Arc<Self>,
 		version: crate::Version,
@@ -337,7 +343,7 @@ impl QuicServerConfig {
 		Self { inner, initial }
 	}
 
-	/// A TLS 1.3 config on this crate's provider that presents `cert_chain`.
+	/// A TLS 1.3 config on the process's provider, or rind's, that presents `cert_chain`.
 	pub(crate) fn inner(
 		cert_chain: Vec<CertificateDer<'static>>,
 		key: PrivateKeyDer<'static>,
@@ -351,6 +357,10 @@ impl QuicServerConfig {
 }
 
 impl crypto::ServerConfig for QuicServerConfig {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		Some(self.inner.crypto_provider())
+	}
+
 	fn start_session(
 		self: Arc<Self>,
 		version: crate::Version,

@@ -4495,8 +4495,12 @@ impl Connection {
 				},
 				&mut self.rng,
 			);
+			// The connection only started on a config with a token key.
+			let Some(token_key) = server_config.token_key.as_deref() else {
+				break;
+			};
 			let new_token = NewToken {
-				token: token.encode(&*server_config.token_key).into(),
+				token: token.encode(token_key).into(),
 			};
 
 			if buf.len() + new_token.size() >= max_size {

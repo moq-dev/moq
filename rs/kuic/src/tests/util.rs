@@ -74,6 +74,7 @@ impl Pair {
 	}
 
 	pub(super) fn new(endpoint_config: endpoint::Config, server_config: server::Config) -> Self {
+		client_provider();
 		let server = Endpoint::new(
 			endpoint::Config {
 				server: Some(server_config),
@@ -747,6 +748,7 @@ pub(super) fn is_confirmed(conn: &mut Connection) -> bool {
 /// deterministic, so a failure replays with `RUST_LOG=trace` to read it. The per-step side spans
 /// are debug for the same reason: they only label the stack's own events.
 pub(super) fn subscribe() -> tracing::subscriber::DefaultGuard {
+	client_provider();
 	let filter = tracing_subscriber::EnvFilter::builder()
 		.with_default_directive(tracing::Level::INFO.into())
 		.from_env()
@@ -818,6 +820,7 @@ fn server_crypto_inner(
 	identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
 	alpn: Option<Vec<Vec<u8>>>,
 ) -> rustls::ServerConfig {
+	client_provider();
 	let (cert, key) = identity.unwrap_or_else(|| {
 		(
 			CERTIFIED_KEY.cert.der().clone(),
@@ -831,6 +834,21 @@ fn server_crypto_inner(
 	}
 
 	config
+}
+
+/// The provider every test runs on, installed as the process default so that endpoints, test
+/// clients, and test servers all share one handle, as a dial must run on its endpoint's
+///
+/// Packet-layout tests depend on a ClientHello that fits in one Initial.
+/// Integration tests exercise rind's default hybrid key share.
+pub(super) fn client_provider() -> Arc<rustls::crypto::CryptoProvider> {
+	static INSTALL: std::sync::Once = std::sync::Once::new();
+	INSTALL.call_once(|| {
+		let mut provider = rind_rustls::default_provider();
+		provider.kx_groups = vec![rind_rustls::kx_group::X25519];
+		let _ = provider.install_default();
+	});
+	moq_crypto::provider::provider()
 }
 
 pub(super) fn client_config() -> client::Config {
@@ -881,11 +899,7 @@ fn client_crypto_inner(
 		roots.add(cert).unwrap();
 	}
 
-	// Packet-layout tests depend on a ClientHello that fits in one Initial.
-	// Integration tests exercise rind's default hybrid key share.
-	let mut provider = rind_rustls::default_provider();
-	provider.kx_groups = vec![rind_rustls::kx_group::X25519];
-	let mut inner = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+	let mut inner = rustls::ClientConfig::builder_with_provider(client_provider())
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
 		.with_root_certificates(roots)

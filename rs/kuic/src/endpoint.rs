@@ -134,6 +134,13 @@ impl Endpoint {
 		})
 	}
 
+	/// The rustls provider every connection's TLS must be built on
+	///
+	/// Build dial configs from this handle: [`connect`](Self::connect) refuses one on another.
+	pub fn provider(&self) -> &Arc<rustls::crypto::CryptoProvider> {
+		&self.config.provider
+	}
+
 	/// Replace the server configuration, affecting new incoming connections only
 	///
 	/// Pending incoming connections retain the configuration active when they first arrived.
@@ -380,6 +387,13 @@ impl Endpoint {
 			server_name,
 		} = dial;
 		config.transport.validate()?;
+		if config
+			.crypto
+			.provider()
+			.is_some_and(|provider| !Arc::ptr_eq(provider, &self.config.provider))
+		{
+			return Err(ConnectError::ProviderMismatch);
+		}
 		if self.cids_exhausted() {
 			return Err(ConnectError::CidsExhausted);
 		}
@@ -516,6 +530,11 @@ impl Endpoint {
 			warn!("dropping initial: the server's TLS provider lacks TLS13_AES_128_GCM_SHA256");
 			return None;
 		};
+		if server_config.token_key.is_none() {
+			// Every attempt may need a Retry or a NEW_TOKEN, which the server could not seal.
+			warn!("dropping initial: the server's TLS provider lacks TLS13_AES_256_GCM_SHA384");
+			return None;
+		}
 
 		// The attempt is charged for this datagram's length, so it must not pin the receive batch.
 		event.detach();
@@ -890,7 +909,8 @@ impl Endpoint {
 			orig_dst_cid: incoming.packet.header.dst_cid,
 			issued: kio::clock::wall(),
 		};
-		let token = Token::new(payload, &mut self.rng).encode(&*server_config.token_key);
+		let token_key = (server_config.token_key.as_deref()).expect("an attempt only starts on a config with a token key");
+		let token = Token::new(payload, &mut self.rng).encode(token_key);
 
 		let header = Header::Retry {
 			src_cid: loc_cid,
@@ -1552,6 +1572,11 @@ pub enum ConnectError {
 	/// rustls refused the client config, such as one without TLS 1.3
 	#[error("TLS config: {0}")]
 	Tls(rustls::Error),
+	/// The client config's crypto provider is not the endpoint's
+	///
+	/// Compared by handle: build the config on [`Endpoint::provider`].
+	#[error("the client config's crypto provider is not the endpoint's")]
+	ProviderMismatch,
 }
 
 /// Error type for attempting to accept an [`Incoming`]

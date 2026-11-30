@@ -1,6 +1,7 @@
 //! What a connection's TLS handshake negotiated.
 //!
-//! The handshake runs on rustls with rind. The traits here are crate-private:
+//! The handshake runs on rustls, with the provider its config was built on. The traits here are
+//! crate-private:
 //! rustls is their one real implementation, and the plaintext one behind the `fuzz` feature
 //! serves the fuzz target and the benchmarks.
 
@@ -14,8 +15,8 @@ use crate::{
 	transport_parameters::TransportParameters,
 };
 
-/// Reset and token cryptography from rind.
-mod rind;
+/// Reset and token cryptography on a rustls provider.
+pub(crate) mod provider;
 /// TLS interface based on rustls
 pub(crate) mod rustls;
 
@@ -96,6 +97,11 @@ pub(crate) struct Keys {
 
 /// Client-side configuration for the crypto protocol
 pub(crate) trait ClientConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Start a client session with this configuration
 	fn start_session(
 		self: Arc<Self>,
@@ -107,6 +113,11 @@ pub(crate) trait ClientConfig: Send + Sync {
 
 /// Server-side configuration for the crypto protocol
 pub(crate) trait ServerConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Create the initial set of keys given the client's initial destination ConnectionId
 	///
 	/// `None` when the config cannot protect Initial packets, so no connection can start.
