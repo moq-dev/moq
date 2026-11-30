@@ -785,6 +785,8 @@ struct Suspect {
 	decode: Decode,
 	/// When its first frame behind the step decodes, in seconds.
 	since: f64,
+	/// When its latest frame behind the step decodes, in seconds.
+	latest: f64,
 	/// How far its latest frame lagged the one before the step, in seconds.
 	lag: f64,
 }
@@ -806,14 +808,14 @@ impl<K> Default for Steer<K> {
 }
 
 impl<K: Ord + Clone> Steer<K> {
-	/// Move the floors a track measured before a step it has lagged for half the
+	/// Move the floors a track measured before a step its own frames have lagged for half the
 	/// [`RATE_WINDOW`] down by it, so its fit runs on from the source's new phase, and stop
 	/// suspecting it; a track whose lag clears sooner keeps its floors. Once no track is
 	/// suspected, the floors' own series moves as their least did, and the startup gap with
 	/// it, so the step is not charged to the rate.
-	fn rebase(&mut self, now: f64) {
+	fn rebase(&mut self) {
 		let due: Vec<K> = (self.suspect.iter())
-			.filter(|(_, suspect)| now - suspect.since >= RATE_WINDOW / 2.0)
+			.filter(|(_, suspect)| suspect.latest - suspect.since >= RATE_WINDOW / 2.0)
 			.map(|(key, _)| key.clone())
 			.collect();
 		for key in due {
@@ -1008,12 +1010,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.as_ref()
 			.is_some_and(|acquire| acquire.tracks.contains_key(&key));
 		let provisional = self.provisional();
-		let mut jumps = (!held || provisional) && self.jumps(&key, &arrival);
+		let jumps = (!held || provisional) && self.jumps(&key, &arrival);
 		// A step, on a track it holds or another, ends an acquisition a late frame opened on
 		// what it holds, so no frame of the old timeline anchors the generation the step opens.
+		// The frame stepped from its track's last, whatever clock that settles on.
 		if jumps && provisional {
 			self.acquired();
-			jumps = self.jumps(&key, &arrival);
 		}
 		let held = self
 			.acquire
@@ -1557,6 +1559,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		match self.steer.suspect.get_mut(key) {
 			Some(suspect) => {
 				suspect.lag = lag(suspect.arrived, suspect.decode);
+				suspect.latest = now;
 				if suspect.lag <= step {
 					self.steer.suspect.remove(key);
 				}
@@ -1569,13 +1572,14 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 						arrived: track.arrived,
 						decode: track.decode,
 						since: now,
+						latest: now,
 						lag: lag(track.arrived, track.decode),
 					};
 					self.steer.suspect.insert(key.clone(), suspect);
 				}
 			}
 		}
-		self.steer.rebase(now);
+		self.steer.rebase();
 		!self.steer.suspect.is_empty()
 	}
 
@@ -3624,6 +3628,20 @@ mod tests {
 		/// The source's rate the buffer measured as each frame arrived, in ppm, with when it
 		/// arrived, in seconds.
 		rates: Vec<(f64, f64)>,
+		/// The frames that went out decoding before their track's last in its generation.
+		backward: usize,
+	}
+
+	/// Let go of every frame due by now into `run`, `last` holding each track's last out.
+	fn take(buffer: &mut Buffer<u16, &'static str>, run: &mut Lagged, last: &mut BTreeMap<u16, (u64, Decode)>) {
+		let waiter = kio::Waiter::noop();
+		while let Poll::Ready(ready) = buffer.poll_next(&waiter) {
+			let behind = (last.get(&ready.track))
+				.is_some_and(|&(generation, decode)| generation == ready.generation && ready.decode < decode);
+			run.backward += usize::from(behind);
+			last.insert(ready.track, (ready.generation, ready.decode));
+			run.out.push(ready.generation);
+		}
 	}
 
 	/// The buffer [`lagged`] runs: a 2 s delay, as `moq export ts --passthrough --delay 2s`.
@@ -3639,7 +3657,8 @@ mod tests {
 
 	/// [`lagged`], with each track's frames reaching us `lag(track, sent)` seconds after they
 	/// were sent and decoding `step(track, sent)` seconds past their slot, as a source that
-	/// steps its timeline with no marker. Frames are read in the order they arrive.
+	/// steps its timeline with no marker. A track's frames arrive in the order they were sent,
+	/// a frame behind a lag no earlier than the one before it, and are read as they arrive.
 	async fn stepped(ppm: f64, secs: f64, lag: impl Fn(u16, f64) -> f64, step: impl Fn(u16, f64) -> f64) -> Lagged {
 		let start = kio::clock::now();
 		let clock = kio::clock::Deadlines::new(start);
@@ -3653,25 +3672,28 @@ mod tests {
 			out: Vec::new(),
 			pushed: 0,
 			rates: Vec::new(),
+			backward: 0,
 		};
-		let mut frames: Vec<(Instant, u16, Decode)> = (0..(secs * 10.0) as u64)
-			.flat_map(|k| {
-				let decode = k as f64 / 10.0;
-				let sent = decode * (1.0 + ppm * 1e-6);
-				let jitter = ((k / 20) * 3) % 5;
-				[1, 2].map(|track| {
-					let at = sent + lag(track, sent) + jitter as f64 * 0.002;
-					let decode = Decode::from_nanos(((decode + step(track, sent)) * 1e9).round() as i128);
-					(start.saturating_add(Duration::from_secs_f64(at)), track, decode)
-				})
-			})
-			.collect();
+		let mut out = BTreeMap::new();
+		let mut frames: Vec<(Instant, u16, Decode)> = Vec::new();
+		let mut sent_last = [start; 2];
+		for k in 0..(secs * 10.0) as u64 {
+			let decode = k as f64 / 10.0;
+			let sent = decode * (1.0 + ppm * 1e-6);
+			let jitter = ((k / 20) * 3) % 5;
+			for (last, track) in sent_last.iter_mut().zip([1, 2]) {
+				let at = sent + lag(track, sent) + jitter as f64 * 0.002;
+				let arrived = start.saturating_add(Duration::from_secs_f64(at)).max(*last);
+				*last = arrived;
+				let decode = Decode::from_nanos(((decode + step(track, sent)) * 1e9).round() as i128);
+				frames.push((arrived, track, decode));
+			}
+		}
 		frames.sort_by_key(|(arrived, ..)| *arrived);
 		for (arrived, track, decode) in frames {
 			while let Some(due) = buffer.next_deadline().filter(|due| *due < arrived) {
 				clock.advance(due.max(clock.now()));
-				run.out
-					.extend(released(&mut buffer).into_iter().map(|(_, generation)| generation));
+				take(&mut buffer, &mut run, &mut out);
 			}
 			clock.advance(arrived.max(clock.now()));
 			let frame = Arrival {
@@ -3692,8 +3714,7 @@ mod tests {
 			if let Some(rate) = buffer.drift() {
 				run.rates.push((since(start, arrived) as f64 / 1e9, rate * 1e6));
 			}
-			run.out
-				.extend(released(&mut buffer).into_iter().map(|(_, generation)| generation));
+			take(&mut buffer, &mut run, &mut out);
 		}
 		run.dropped = buffer.dropped();
 		run.drift = buffer.drift();
@@ -3706,6 +3727,7 @@ mod tests {
 		assert!(run.err.is_none(), "{case}: {:?}", run.err);
 		assert_eq!(run.dropped, 0, "{case}");
 		assert!(run.out.is_sorted(), "{case}: a generation went out after the next");
+		assert_eq!(run.backward, 0, "{case}: frames went out of decode order");
 		assert_eq!(run.out.last(), Some(&last), "{case}");
 		let held = 2 * ((LAGGED.as_secs_f64() * 10.0).ceil() as usize + 1);
 		assert!(
@@ -3788,6 +3810,7 @@ mod tests {
 		assert!(run.err.is_none(), "{:?}", run.err);
 		assert!(run.dropped <= 30, "{} dropped", run.dropped);
 		assert!(run.out.is_sorted(), "a generation went out after the next");
+		assert_eq!(run.backward, 0, "frames went out of decode order");
 		assert_eq!(run.out.last(), Some(&1));
 		let held = 2 * ((LAGGED.as_secs_f64() * 10.0).ceil() as usize + 1);
 		assert!(
@@ -3813,6 +3836,7 @@ mod tests {
 		assert!(run.err.is_none(), "{:?}", run.err);
 		assert!(run.dropped <= 2, "{} dropped", run.dropped);
 		assert!(run.out.is_sorted(), "a generation went out after the next");
+		assert_eq!(run.backward, 0, "frames went out of decode order");
 		assert_eq!(run.out.last(), Some(&1));
 		let held = 2 * ((LAGGED.as_secs_f64() * 10.0).ceil() as usize + 1);
 		assert!(
@@ -3821,6 +3845,52 @@ mod tests {
 			run.out.len(),
 			run.pushed
 		);
+	}
+
+	/// A source that resumes past the delay and, once it has flowed long enough to read as
+	/// paused, steps one track back 1.7 s: the step settles the held frames on a new clock, where
+	/// the stepped frame would make its deadline, and still opens a generation of its own, so no
+	/// frame goes out behind one decoding later.
+	#[tokio::test(start_paused = true)]
+	async fn a_step_back_behind_a_held_lag_opens_a_generation() {
+		let run = stepped(
+			0.0,
+			60.0,
+			|_, sent| if sent >= 20.0 { 2.5 } else { 0.0 },
+			|track, sent| if track == 1 && sent >= 20.65 { -1.7 } else { 0.0 },
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}", run.err);
+		assert_eq!(run.backward, 0, "frames went out of decode order");
+		assert!(run.out.is_sorted(), "a generation went out after the next");
+		assert_eq!(run.dropped, 0);
+		assert_eq!(run.out.last(), Some(&2));
+	}
+
+	/// A lag on the steady track that clears just before its own frames have lagged half the
+	/// window, while the other track's, a second ahead of them in decode time, have passed it,
+	/// leaves its floors where they were: a suspicion's age is its own track's.
+	#[tokio::test(start_paused = true)]
+	async fn a_suspicion_ages_on_its_own_frames() {
+		let at = 20.0;
+		let clears = at + RATE_WINDOW / 2.0 - 0.5;
+		let run = stepped(
+			0.0,
+			clears + RATE_WINDOW,
+			|track, sent| match track {
+				1 if (at..clears).contains(&sent) => 1.0,
+				1 => 0.0,
+				_ => 0.2 * (1.0 + (sent * std::f64::consts::TAU / 97.0).sin()),
+			},
+			|_, _| 0.0,
+		)
+		.await;
+		assert_carried_on(&run, 0, "a lag clearing at the half window");
+		let worst = (run.rates.iter())
+			.filter(|(arrived, _)| *arrived >= clears + 5.0)
+			.map(|(_, rate)| rate.abs())
+			.fold(0.0, f64::max);
+		assert!(worst < 1.0, "measured {worst} ppm after the lag cleared");
 	}
 
 	/// A lag one track keeps, beside a spell of lag on the other that the delay absorbs and
