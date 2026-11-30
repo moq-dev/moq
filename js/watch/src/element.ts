@@ -822,9 +822,8 @@ function enclosingSync(element: Element): MoqSync | undefined {
 	}
 }
 
-// `<moq-sync>`'s default style: one sheet per document, adopted by each document or shadow root
-// holding one, since a document's styles don't reach into a shadow root. A constructed sheet needs
-// no inline-style permission, so a strict CSP keeps it.
+// `<moq-sync>`'s default style, one constructed sheet per document, which needs no inline-style
+// permission under a strict CSP.
 const syncStyles = new WeakMap<Document, CSSStyleSheet>();
 
 /**
@@ -847,20 +846,21 @@ export class MoqSync extends HTMLElement {
 	/** The shared clock every enclosed `<moq-watch>` joins. */
 	readonly sync: Sync = new Sync({ delay: this.controls.delay, cap: this.controls.cap });
 
-	/** Called by the browser when the element joins a document. */
-	connectedCallback() {
-		const root = this.getRootNode() as Document | ShadowRoot;
+	constructor() {
+		super();
+		// Its children render through a slot in its own shadow root, whose `:host` default any rule the
+		// page sets on `<moq-sync>` beats, whatever its specificity or cascade layer.
+		const shadow = this.attachShadow({ mode: "open" });
+		shadow.append(document.createElement("slot"));
 		const view = this.ownerDocument.defaultView as (Window & typeof globalThis) | null;
-		if (!root.adoptedStyleSheets || !view) return;
+		if (!view) return;
 		let sheet = syncStyles.get(this.ownerDocument);
 		if (!sheet) {
 			sheet = new view.CSSStyleSheet();
-			// A default with no specificity, so any rule the page sets on `<moq-sync>` wins.
-			sheet.replaceSync(":where(moq-sync) { display: contents; }");
+			sheet.replaceSync(":host { display: contents; }");
 			syncStyles.set(this.ownerDocument, sheet);
 		}
-		// Put back if the page dropped it, as by replacing the adopted sheets.
-		if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+		shadow.adoptedStyleSheets = [sheet];
 	}
 
 	/** Called by the browser when an observed attribute changes. */

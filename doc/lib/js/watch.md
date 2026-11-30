@@ -119,8 +119,8 @@ in its own shadow DOM joins the `<moq-sync>` holding that component.
 ```
 
 `<moq-sync>` lays out as its children alone (`display: contents`) by default,
-so it can wrap the cells of a grid, and any CSS the page sets on it wins, as the
-grid above does. Its `delay` replaces each member's: `"auto"` (the
+so it can wrap the cells of a grid, and any CSS the page sets on it wins, in any
+cascade layer (Tailwind's utilities included), as the grid above does. Its `delay` replaces each member's: `"auto"` (the
 default) holds each member's own measured playout target behind its fastest
 arrival, and a duration holds that much instead. The group then plays as late
 as its slowest member needs, so the faster ones wait for it.
@@ -342,5 +342,6 @@ A browser without `AudioDecoder` decodes through the libav polyfill, which
 loads its worker and WebAssembly from the same directory (they are among
 `assets/*`), so also allow `'wasm-unsafe-eval'` in `script-src`.
 
-`<moq-sync>` sets its default `display: contents` through a constructed
-stylesheet, which needs no `'unsafe-inline'` in `style-src`.
+`<moq-sync>` sets its default `display: contents` in its own shadow root
+through a constructed stylesheet, which needs no `'unsafe-inline'` in
+`style-src`.

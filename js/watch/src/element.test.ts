@@ -41,6 +41,13 @@ globalThis.HTMLElement = class {
 	get ownerDocument() {
 		return document;
 	}
+	// A shadow root holds what is appended to it and the sheets it adopts.
+	shadowRoot: { children: unknown[]; adoptedStyleSheets: unknown[] } | null = null;
+	attachShadow() {
+		const children: unknown[] = [];
+		this.shadowRoot = { children, adoptedStyleSheets: [], append: (node: unknown) => children.push(node) } as never;
+		return this.shadowRoot;
+	}
 	// The document, unless a test puts the element in a shadow root.
 	root: unknown;
 	getRootNode() {
@@ -63,8 +70,7 @@ class Sheet {
 	}
 }
 globalThis.document = {
-	createElement: () => ({ style: {} }),
-	adoptedStyleSheets: [],
+	createElement: (tag: string) => ({ tag, style: {} }),
 	defaultView: { CSSStyleSheet: Sheet },
 } as unknown as Document;
 globalThis.customElements = {
@@ -119,44 +125,26 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 	group.sync.close();
 });
 
-test("<moq-sync> lays out as its children by default, which the page's own CSS overrides", () => {
+test("<moq-sync> lays out as its children by default, which any page CSS overrides", () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
 		style: { display?: string };
-		root: unknown;
-		connectedCallback(): void;
+		shadowRoot: { children: { tag?: string }[]; adoptedStyleSheets: Sheet[] };
 		sync: { close(): void };
 	};
-	const rule = ":where(moq-sync) { display: contents; }";
-	const owner = document as unknown as { adoptedStyleSheets: Sheet[] };
-	const adopted = (root: { adoptedStyleSheets: Sheet[] }) => root.adoptedStyleSheets.map((sheet) => sheet.text);
+	// Its children render through a slot, under a `:host` default that any rule the page sets on
+	// `<moq-sync>` beats, in any cascade layer, so nothing is written to the page's own styles.
 	const grid = new MoqSync();
-	grid.style.display = "grid";
-	grid.connectedCallback();
-	expect(grid.style.display).toBe("grid");
 	const plain = new MoqSync();
-	plain.connectedCallback();
-	expect(plain.style.display).toBeUndefined();
-	// One default sheet per document, with no specificity for any page rule to beat.
-	expect(adopted(owner)).toEqual([rule]);
-
-	// The page drops it, as by replacing its adopted sheets: the next <moq-sync> puts it back.
-	owner.adoptedStyleSheets = [];
-	const again = new MoqSync();
-	again.connectedCallback();
-	expect(adopted(owner)).toEqual([rule]);
-
-	// A document's styles can't reach into a shadow root, so a <moq-sync> there adopts the sheet too.
-	const root = { host: {}, adoptedStyleSheets: [] as Sheet[] };
-	const inside = [new MoqSync(), new MoqSync()];
-	for (const group of inside) {
-		group.root = root;
-		group.connectedCallback();
+	for (const group of [grid, plain]) {
+		expect(group.shadowRoot.children.map((child) => child.tag)).toEqual(["slot"]);
+		expect(group.shadowRoot.adoptedStyleSheets.map((sheet) => sheet.text)).toEqual([":host { display: contents; }"]);
+		expect(group.style.display).toBeUndefined();
 	}
-	expect(adopted(root)).toEqual([rule]);
-	expect(root.adoptedStyleSheets[0]).toBe(owner.adoptedStyleSheets[0]);
+	// One sheet per document, shared by every `<moq-sync>` in it.
+	expect(grid.shadowRoot.adoptedStyleSheets[0]).toBe(plain.shadowRoot.adoptedStyleSheets[0]);
 
-	for (const group of [grid, plain, again, ...inside]) group.sync.close();
+	for (const group of [grid, plain]) group.sync.close();
 });
 
 test("a delay refused inside <moq-sync> plays alone, reported, until the element leaves it", async () => {
