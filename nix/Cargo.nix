@@ -16344,7 +16344,7 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/moq-dev/kodecs";
-          rev = "95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe";
+          rev = "4220138018f05ae0c7ebca73b69a0549a03e6860";
           sha256 = "0bsqglr0hv0mviva13pxwi42wcgradpxjd350p42dj8gpndbbw3s";
         };
         authors = [

@@ -3758,7 +3758,7 @@ dependencies = [
 [[package]]
 name = "ktmp"
 version = "0.1.0"
-source = "git+https://github.com/moq-dev/kodecs?rev=95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe#95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe"
+source = "git+https://github.com/moq-dev/kodecs?rev=4220138018f05ae0c7ebca73b69a0549a03e6860#4220138018f05ae0c7ebca73b69a0549a03e6860"
 dependencies = [
  "byteorder",
  "bytes",

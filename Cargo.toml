@@ -129,7 +129,7 @@ kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
 # TEMPORARY until moq-dev/kodecs publishes ktmp 0.1.0: then this becomes `ktmp = "0.1.0"`,
 # and deny.toml drops its moq-dev/kodecs git allowance.
-ktmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe" }
+ktmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "4220138018f05ae0c7ebca73b69a0549a03e6860" }
 
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
