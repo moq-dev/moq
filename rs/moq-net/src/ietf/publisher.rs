@@ -22666,8 +22666,8 @@ fn timed_end(group: &group::Consumer, frame: u64) -> Option<u64> {
 #[derive(Clone, Copy, Debug)]
 struct TimedIds {
 	start: u64,
-	/// The previous frame's ID and timestamp value.
-	prior: Option<(u64, u64)>,
+	/// The previous frame's Object ID.
+	prior: Option<u64>,
 }
 
 impl TimedIds {
@@ -22676,7 +22676,7 @@ impl TimedIds {
 	}
 
 	/// The IDs of `group` read from where its cursor sits, which follow the ID of the frame
-	/// before it, and its timestamps the highest before it, as [`Self::next`]:
+	/// before it, as [`Self::next`]:
 	/// [`Error::Unsupported`] when this copy no longer holds the frames that decide it.
 	fn at(group: &group::Consumer) -> Result<Self, Error> {
 		let prior = match group.index() {
@@ -22686,7 +22686,7 @@ impl TimedIds {
 				group.timed_frame(0).ok_or(Error::Unsupported)?;
 				None
 			}
-			index => Some(group.timed_entry(index - 1).ok_or(Error::Unsupported)?),
+			index => Some(group.timed_id(index - 1).ok_or(Error::Unsupported)?),
 		};
 		Ok(Self {
 			start: group.start,
@@ -22696,19 +22696,14 @@ impl TimedIds {
 
 	/// The lowest ID the next frame can take.
 	fn next_min(&self) -> u64 {
-		self.prior.map_or(0, |(prior, _)| prior.saturating_add(1))
+		self.prior.map_or(0, |prior| prior.saturating_add(1))
 	}
 
 	/// The next frame's ID and its `TIMESTAMP_TIE`, `None` when zero. Its `timestamp` is in
-	/// the track's timescale, which every frame a group holds is. A timestamp below the
-	/// previous one, which the draft forbids and only a lite-05/06 copy holds, goes out at the
-	/// previous one, as on lite-07 (see `lite::Clock::encode_delta`).
+	/// the track's timescale.
 	fn next(&mut self, timestamp: crate::Timestamp) -> (u64, Option<u64>) {
-		let dts = self
-			.prior
-			.map_or(timestamp.value(), |(_, prior)| prior.max(timestamp.value()));
-		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior.map(|(id, _)| id), dts);
-		self.prior = Some((id, dts));
+		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior, timestamp.value());
+		self.prior = Some(id);
 		(id, (tie > 0).then_some(tie))
 	}
 }

@@ -2716,8 +2716,6 @@ class TimedIds {
 	readonly #start: bigint;
 	readonly #timescale: Timescale;
 	#prior?: bigint;
-	// The previous frame's timestamp, in the timescale.
-	#priorDts?: bigint;
 	// The frame `next` reads, which follows the last.
 	#index = 0;
 
@@ -2733,21 +2731,17 @@ class TimedIds {
 
 	/**
 	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
-	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
-	 * one, which the draft forbids and only a lite-05/06 copy holds, goes out at the previous one, as
-	 * on lite-07.
+	 * holds the frames before it cannot prove its ID, so the read fails.
 	 */
 	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
 		if (read.index !== this.#index)
 			throw new StreamError(StreamCode.Internal, {
 				message: "the group's head is gone, so its Object IDs are unknown",
 			});
-		const raw = BigInt(floorAt(read.frame.timestamp, this.#timescale));
-		const dts = this.#priorDts !== undefined && raw < this.#priorDts ? this.#priorDts : raw;
+		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
 		this.#index++;
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
-		this.#priorDts = dts;
 		return { id, tie: tie > 0n ? tie : undefined };
 	}
 }
