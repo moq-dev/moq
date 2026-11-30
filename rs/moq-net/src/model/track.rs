@@ -11849,7 +11849,7 @@ impl Cursor {
 
 	/// Whether a bounded window has nothing left to deliver: every group in its ranges was
 	/// handed out, dropped, skipped as stale, or given up as unfillable (see [`Self::accounts`]).
-	fn is_exhausted(&mut self, ordered: bool, waiter: &kio::Waiter) -> bool {
+	fn is_exhausted(&mut self, waiter: &kio::Waiter) -> bool {
 		let window = &self.filter.window;
 		let Some(end) = window.end() else {
 			return false;
@@ -11862,7 +11862,7 @@ impl Cursor {
 				self.record.delivered.gaps(run)
 			})
 			.collect();
-		self.accounts(&gaps, ordered, waiter)
+		self.accounts(&gaps, waiter)
 	}
 
 	/// Whether this cursor accounts for every key of `gaps` it did not hand out itself: each
@@ -11871,27 +11871,24 @@ impl Cursor {
 	/// yet, and a key the local floor or cap keeps out stays owed, since a reader may lower or
 	/// raise them again, until the track proves it gone. One it cannot prove is asked of a fill
 	/// (see [`Self::ask_kept_out`]), parking `waiter` on the answer.
-	fn accounts(&mut self, gaps: &[ops::Range<u64>], ordered: bool, waiter: &kio::Waiter) -> bool {
-		match self.unproven(gaps, ordered) {
+	fn accounts(&mut self, gaps: &[ops::Range<u64>], waiter: &kio::Waiter) -> bool {
+		match self.unproven(gaps) {
 			Some(unproven) => self.ask_kept_out(unproven, waiter),
 			None => false,
 		}
 	}
 
 	/// The keys of `gaps` the local floor or cap keeps out that nothing accounts for, once
-	/// every other key of them is: `None` while one this cursor reads is not.
-	///
-	/// An `ordered` read of the track's own publisher also passes a key below a group that
-	/// publisher created (see [`Self::passes`]). A received copy never does: only what its
-	/// feed proved, such as a whole group's GROUP_END, accounts for a key there.
-	fn unproven(&self, gaps: &[ops::Range<u64>], ordered: bool) -> Option<RangeSet<u64>> {
+	/// every other key of them is: `None` while one this cursor reads is not. A key its
+	/// publisher has yet to produce, skip, or drop is not accounted for, on a copy or on the
+	/// track's own publisher alike, since that publisher may still create it.
+	fn unproven(&self, gaps: &[ops::Range<u64>]) -> Option<RangeSet<u64>> {
 		let window = &self.filter.window;
 		let end = window.end().filter(|_| !window.is_pending() && !self.awaits_fill())?;
 		let given_up = self.misses.as_ref().map(|misses| misses.given_up());
 		let coverage = self.coverage();
 		let state = self.state.read();
 		let budget = window.budget().clamped(state.max_age_bound());
-		let passes = ordered && !state.anchors.received();
 		let mut unproven = RangeSet::new();
 		let mut accounted = |gap: ops::Range<u64>| {
 			let mut left = RangeSet::new();
@@ -11919,7 +11916,6 @@ impl Cursor {
 			for open in left
 				.iter()
 				.flat_map(|open| state.outside_spans(open.clone()))
-				.filter(|open| !(passes && Self::passes(&state, open)))
 			{
 				let read = open.start.max(self.min_key)..open.end.min(self.end_key.unwrap_or(u64::MAX));
 				if !read.is_empty() {
@@ -12033,15 +12029,6 @@ impl Cursor {
 		// A group answered is held by the cache, where it stays owed, not by this reader.
 		misses.let_go_filled();
 		!misses.is_waiting() && owed.iter().all(|run| misses.given_up().gaps(run).next().is_none())
-	}
-
-	/// Whether an ordered read of its track's own publisher passes `gap` without a group: that
-	/// publisher created one at its last key or past it, which the read hands out (or would,
-	/// were it in range and still held) before any created later below it, and no group the
-	/// read may still hand out, or wait on a cap for, lies in it.
-	fn passes(state: &TrackState, gap: &ops::Range<u64>) -> bool {
-		state.max_key.is_some_and(|max| max >= gap.end - 1)
-			&& !state.lookup.range(gap.clone()).any(|(_, slot)| slot.visible)
 	}
 
 	/// Whether group `key`, at or above [`Self::floor`], is one this cursor reads now:
@@ -14112,7 +14099,7 @@ impl Subscriber {
 						Poll::Pending => {
 							// A read that only skipped since its last hand-out settles its write-offs too.
 							cursor.retire_written_off();
-							break match !self.parks && cursor.is_exhausted(ordered, parked) {
+							break match !self.parks && cursor.is_exhausted(parked) {
 								true => {
 									if ordered && let Some(end) = cursor.filter.window.end() {
 										cursor.pass_end(cursor.end_key.map_or(end, |cap| cap.min(end)));
@@ -14156,11 +14143,10 @@ impl Subscriber {
 		&mut self,
 		logical: &[&Delivered],
 		gaps: &[ops::Range<u64>],
-		ordered: bool,
 		waiter: &kio::Waiter,
 	) -> bool {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.accounts(gaps, ordered, waiter),
+			Inner::Plain(cursor) => cursor.accounts(gaps, waiter),
 			Inner::Resume(resume, own) => {
 				let mut taken = Vec::with_capacity(logical.len() + 1);
 				taken.push(&own.record.delivered);
@@ -14169,7 +14155,7 @@ impl Subscriber {
 					.iter()
 					.flat_map(|gap| own.record.delivered.gaps(gap.clone()))
 					.collect();
-				resume.accounts(&taken, &gaps, ordered, waiter)
+				resume.accounts(&taken, &gaps, waiter)
 			}
 		}
 	}

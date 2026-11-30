@@ -1205,7 +1205,7 @@ impl Copy {
 				let owes = !lacking.is_empty()
 					&& match self.poll_ready(reader.groups, &kio::Waiter::noop()) {
 						Poll::Pending => true,
-						Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, false, reader.waiter),
+						Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, reader.waiter),
 						Poll::Ready(Err(_)) => false,
 					};
 				if owes {
@@ -1408,11 +1408,10 @@ impl Subscriber {
 		&mut self,
 		taken: &[&Delivered],
 		gaps: &[std::ops::Range<u64>],
-		ordered: bool,
 		waiter: &kio::Waiter,
 	) -> bool {
 		let mut reader = self.reader();
-		!reader.let_go(taken[0], waiter) && reader.accounts(taken, gaps, ordered, waiter)
+		!reader.let_go(taken[0], waiter) && reader.accounts(taken, gaps, waiter)
 	}
 
 	/// Hand out the group a [`Self::poll_peek_group`] reserved.
@@ -3453,7 +3452,7 @@ impl Reader {
 		if self.resumed.is_some() && self.window().floor().is_some() {
 			return None;
 		}
-		if !parks && !waits && self.exhausted(&[delivered], ordered, waiter) {
+		if !parks && !waits && self.exhausted(&[delivered], waiter) {
 			return Some(Poll::Ready(Ok(None)));
 		}
 		match self.poll_end(waiter, |copy| copy.done.clone().map(|done| done.map(|_| ()))) {
@@ -3474,7 +3473,7 @@ impl Reader {
 	/// deliver a group under its bound: every group of the whole window is handed out (in any
 	/// of `taken`, the logical readers' records, the reader's own first) or accounted for, as
 	/// [`Self::accounts`] judges.
-	fn exhausted(&mut self, taken: &[&Delivered], ordered: bool, waiter: &kio::Waiter) -> bool {
+	fn exhausted(&mut self, taken: &[&Delivered], waiter: &kio::Waiter) -> bool {
 		let Some(end) = self.bounded_end() else {
 			return false;
 		};
@@ -3484,7 +3483,7 @@ impl Reader {
 			.take_while(|run| *run.start() < end)
 			.flat_map(|run| Delivered::gaps_in_all(taken, *run.start()..run.end().saturating_add(1).min(end)))
 			.collect();
-		self.accounts(taken, &gaps, ordered, waiter)
+		self.accounts(taken, &gaps, waiter)
 	}
 
 	/// Whether every key of `gaps`, which none of `taken` handed out, is accounted for.
@@ -3501,7 +3500,6 @@ impl Reader {
 		&mut self,
 		taken: &[&Delivered],
 		gaps: &[std::ops::Range<u64>],
-		ordered: bool,
 		waiter: &kio::Waiter,
 	) -> bool {
 		if self.resumed.is_some() {
@@ -3543,7 +3541,7 @@ impl Reader {
 		match self.copies.last_mut() {
 			Some(Copy {
 				sub: Sub::Ready(sub), ..
-			}) => sub.accounts_for(taken, &above, ordered, waiter),
+			}) => sub.accounts_for(taken, &above, waiter),
 			_ => false,
 		}
 	}
