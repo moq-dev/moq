@@ -4412,8 +4412,8 @@ impl Recover {
 	/// delivery, not whether the group exists, so none is a verdict on a fetch: one answered
 	/// from a group still arriving over a subscription asks the route again for the rest when
 	/// that delivery gives up on it, as when the publisher preempts the stream. Once per group:
-	/// the rest lands in the same copy, so its own request giving up is answered from there,
-	/// not asked of the route again.
+	/// the rest then comes from the fetch's own request, whose giving up stands (`judged`), or
+	/// lands in the same copy, which answers a second ask without the route.
 	/// Nor is too old one on a reader wider than the copy's upstream may have judged it under,
 	/// once per group (see [`Self::excuses`]).
 	fn undelivered(&self, err: &Error) -> bool {
@@ -4422,6 +4422,7 @@ impl Recover {
 			|| copy_failed(&self.copy)
 			|| matches!(err, Error::Lagged)
 			|| (self.reader.is_none()
+				&& !self.judged
 				&& matches!(
 					code,
 					StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind | StreamError::DeliveryTimeout
@@ -16563,6 +16564,61 @@ mod test {
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 		routes.serve(copy().consume());
 		assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	}
+
+	/// As [`a_fetched_group_outlives_its_delivery_giving_up`], mid-frame: the rest's request
+	/// giving up after only the frame's header arrived ends the fetch rather than asking the
+	/// route for the same frame again.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_fetched_frame_recovers_once_from_its_delivery_giving_up() {
+		let resets = [
+			StreamError::Old,
+			StreamError::Evicted,
+			StreamError::TooFarBehind,
+			StreamError::DeliveryTimeout,
+		];
+		for reset in resets {
+			let routes = Producer::new();
+			let a = copy();
+			let dynamic = a.requests();
+			routes.serve(a.consume());
+
+			let arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+			let info = crate::frame::Info {
+				size: 4,
+				timestamp: ts(0),
+			};
+			let mut frame = arriving.create_frame(info).unwrap();
+			frame.write(b"ab".as_ref()).unwrap();
+			let mut fetched = logical(&routes)
+				.consume()
+				.fetch_group(0, None)
+				.now_or_never()
+				.unwrap()
+				.unwrap();
+			let mut chunks = fetched.next_frame().now_or_never().unwrap().unwrap().unwrap();
+			assert_eq!(
+				&chunks.read_chunk().now_or_never().unwrap().unwrap().unwrap()[..],
+				b"ab"
+			);
+
+			frame.abort(Error::Stream(reset.clone())).unwrap();
+			assert!(chunks.read_chunk().now_or_never().is_none(), "{reset:?}");
+			let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+			assert_eq!((request.key(), request.frame_start()), (0, 0), "{reset:?}");
+			let rest = request.accept(None).unwrap().expect("a fresh group");
+			let header = rest.create_frame(info).unwrap();
+			assert!(chunks.read_chunk().now_or_never().is_none(), "{reset:?}");
+
+			header.abort(Error::Stream(reset.clone())).unwrap();
+			let res = chunks.read_chunk().now_or_never();
+			assert!(dynamic.requested_fill_group().now_or_never().is_none(), "{reset:?}");
+			assert!(
+				matches!(&res, Some(Err(Error::Stream(code))) if *code == reset),
+				"{reset:?}: {res:?}"
+			);
+		}
 	}
 
 	/// A fetch answered from a group still arriving over a subscription outlives that

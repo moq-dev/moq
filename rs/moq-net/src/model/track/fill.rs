@@ -1761,19 +1761,20 @@ impl Inner {
 	/// the refused groups are no longer routed here, asks afresh.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
-		let mut fills = self.fills.lock();
-		let Some(pending) = fills.pending.get(&self.id) else {
-			return false;
-		};
-		let alone: Vec<u64> = pending.alone.range(run.clone()).map(|(key, _)| *key).collect();
-		if alone.is_empty() {
-			drop(fills);
+		// A stale verdict under the publisher's max age binds a group asked alone too.
+		if matches!(err, Error::Old) && self.state.read().max_age_bound().is_some() {
 			self.reject(run, err);
 			return false;
 		}
+		let mut fills = self.fills.lock();
+		let alone: RangeSet<u64> = fills
+			.pending
+			.get(&self.id)
+			.map(|pending| pending.alone.range(run.clone()).map(|(key, _)| *key..key + 1).collect())
+			.unwrap_or_default();
 		let mut refused = self.unresolved(run);
-		for key in &alone {
-			refused.remove(*key..key + 1);
+		for key in alone.iter() {
+			refused.remove(key.clone());
 		}
 		if let Ok(mut outcome) = self.result.write() {
 			for groups in refused.iter() {
@@ -1785,7 +1786,7 @@ impl Inner {
 				fills.covers.remove(range);
 			}
 		}
-		true
+		!alone.is_empty()
 	}
 
 	/// The run of owed keys around `key`: read by a reader and unanswered.
