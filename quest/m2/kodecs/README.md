@@ -18,6 +18,14 @@ a MoQ format, and `msf` is taken on crates.io by an unrelated crate.
 
 ## Plan
 
+Decided 2026-11-30 (maintainer, /quest-run,
+[moq-dev/kodecs#9](https://github.com/moq-dev/kodecs/pull/9#issuecomment-7293235860)):
+✅ each crate move's kodecs PR (k4l, kopus, nvenk, k264, ktmp, kaapi) lands by
+admin merge with a merge commit, bypassing kodecs's squash merge queue, once
+`just ci` passes on the PR's head, so the moved history survives (rejected:
+switching the queue to merge commits for the move period; squashing, which
+loses the history).
+
 Decided 2026-11-29 (maintainer, /quest-plan):
 
 - ✅ Split into a separate repository, moq-dev/kodecs (rejected: generic
