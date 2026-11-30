@@ -7673,7 +7673,7 @@ pub(crate) struct Routed {
 	/// The route's copy, which its source writes.
 	pub copy: Producer,
 	/// Concludes the logical track once dropped.
-	_routes: super::resume::Producer,
+	routes: super::resume::Producer,
 }
 
 #[cfg(any(feature = "fuzz", all(test, feature = "async")))]
@@ -7690,8 +7690,14 @@ impl Routed {
 		Self {
 			logical,
 			copy,
-			_routes: routes,
+			routes,
 		}
+	}
+
+	/// Serve the logical track from `copy` from now on, as a front switching routes does.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn switch(&self, copy: &Producer) {
+		self.routes.serve(copy.consume());
 	}
 }
 
