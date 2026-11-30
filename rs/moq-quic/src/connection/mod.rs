@@ -894,6 +894,8 @@ impl Connection {
 			};
 
 			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
+			// The least room this packet needs past the buffer's end, excluding its tag
+			let mut packet_space = min_packet_space(space_id);
 			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
 				// We need to send 1 more datagram and extend the buffer for that.
 
@@ -909,11 +911,26 @@ impl Connection {
 				// (RFC 9000 §14.1); when the budget cannot carry that, a later space may still
 				// fit.
 				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
-				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
 				let built = (segment_size * num_datagrams) as u64;
+				let mut datagram = segment_size.max(packet_space + tag_len);
 				if self.path.anti_amplification_blocked(built + datagram as u64) {
-					trace!("blocked by anti-amplification");
-					break;
+					// A budget too small for the worst-case packet may still fit a Handshake probe
+					// at this connection's actual sizes. Without it, a server that lost the
+					// client's Finished and its ACK waits for a client probe that may never come.
+					let probe_space = (space_id == SpaceId::Handshake && self.spaces[space_id].loss_probes > 0)
+						.then(|| self.handshake_probe_space());
+					match probe_space {
+						Some(space)
+							if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) =>
+						{
+							packet_space = space;
+							datagram = segment_size.max(space + tag_len);
+						}
+						_ => {
+							trace!("blocked by anti-amplification");
+							break;
+						}
+					}
 				}
 				if padded
 					&& self
@@ -1131,7 +1148,7 @@ impl Connection {
 				}
 			}
 
-			debug_assert!(buf_capacity - buf.len() >= min_packet_space(space_id));
+			debug_assert!(buf_capacity - buf.len() >= packet_space);
 
 			//
 			// From here on, we've determined that a packet will definitely be sent.
@@ -2732,6 +2749,20 @@ impl Connection {
 			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
+	/// The least room a Handshake probe needs at this connection's actual sizes, excluding its
+	/// tag: the header and a PING padded for header protection sampling
+	fn handshake_probe_space(&self) -> usize {
+		let space = &self.spaces[SpaceId::Handshake];
+		let crypto = space.crypto.as_ref().unwrap();
+		let pn = PacketNumber::new(space.next_packet_number, space.largest_acked_packet.unwrap_or(0)).len();
+		// flags + version + dcid len + dcid + scid len + scid + length + pn
+		let header = 1 + 4 + 1 + self.rem_cids.active().len() + 1 + self.handshake_cid.len() + 2 + pn;
+		let frames = (crypto.header.local.sample_size() + 4)
+			.saturating_sub(pn + crypto.packet.local.tag_len())
+			.max(1);
+		header + frames
+	}
+
 	fn set_loss_detection_timer(&mut self, now: Instant) {
 		if self.state.is_closed() {
 			// No loss detection takes place on closed connections, and `close_common` already
@@ -4241,6 +4272,16 @@ impl Connection {
 			self.stats.frame_tx.handshake_done = self.stats.frame_tx.handshake_done.saturating_add(1);
 		}
 
+		// A probe whose anti-amplification budget cannot carry the queued CRYPTO pings instead, or
+		// it would go in flight eliciting nothing
+		if ack_eliciting
+			&& space_id != SpaceId::Data
+			&& !space.pending.crypto.is_empty()
+			&& max_size.saturating_sub(buf.len()) <= frame::Crypto::SIZE_BOUND
+		{
+			space.ping_pending = true;
+		}
+
 		// PING
 		if ack_eliciting && mem::replace(&mut space.ping_pending, false) {
 			trace!("PING");
@@ -4860,6 +4901,13 @@ impl Connection {
 	#[cfg(test)]
 	pub(crate) fn using_ecn(&self) -> bool {
 		self.path.sending_ecn
+	}
+
+	/// Leaves the current path's anti-amplification limit `budget` more bytes to send
+	#[cfg(test)]
+	pub(crate) fn set_anti_amplification_budget(&mut self, budget: u64) {
+		assert!(!self.path.validated, "a validated path has no anti-amplification limit");
+		self.path.total_sent = self.path.total_recvd * 3 - budget;
 	}
 
 	/// The number of received bytes in the current path

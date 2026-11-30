@@ -356,7 +356,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 
 New children:
 - [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
-- [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
+- the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995)
 - [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
 - [the moq-archive producer bench](/quest/m0/nightly/archive-producer-regression.md)
 
