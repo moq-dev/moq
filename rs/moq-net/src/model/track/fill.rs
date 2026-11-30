@@ -54,7 +54,7 @@ struct Pending {
 	flight: bool,
 	// How many joins still read each key: one a reader narrowed away is no longer owed.
 	wants: RangeMap<u64, u32>,
-	// How many of those asked for that key alone, as a fetch does.
+	// How many of those asked for that key alone, as a fetch or a lone missed group does.
 	alone: BTreeMap<u64, u32>,
 	// What it answered that no join has picked up yet, which holds back the next group: see
 	// [`FillGroups::poll_wanted_changed`].
@@ -1340,15 +1340,17 @@ impl FillGroups {
 		Some(self.run_from(key, owed))
 	}
 
-	/// The groups of `run` a reader asked for alone, as a fetch does, rather than as part of a
-	/// wider run, lowest first.
+	/// The first group of `run` in the fill's order that a reader asked for alone, as a fetch
+	/// or a lone missed group does, rather than as part of a wider run.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn asked_alone(&self, run: ops::Range<u64>) -> Vec<u64> {
+	pub(crate) fn first_alone(&self, run: ops::Range<u64>) -> Option<u64> {
 		let fills = self.inner.fills.read();
-		let Some(pending) = fills.pending.get(&self.inner.id) else {
-			return Vec::new();
+		let mut alone = fills.pending.get(&self.inner.id)?.alone.range(run);
+		let first = match self.order() {
+			Order::Ascending => alone.next(),
+			Order::Descending => alone.next_back(),
 		};
-		pending.alone.range(run).map(|(key, _)| *key).collect()
+		first.map(|(key, _)| *key)
 	}
 
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
@@ -1429,6 +1431,18 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_groups(&self, groups: ops::Range<u64>, err: Error) {
 		self.inner.reject(groups, err);
+	}
+
+	/// Refuse a request for `run` with the source's answer, as [`Self::reject_groups`] does,
+	/// except a group of a wider run some reader asked for alone: a publisher refusing the
+	/// run may still serve that group asked alone, so it stays owed. Returns whether any did.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reject_run(&self, run: ops::Range<u64>, err: Error) -> bool {
+		if run.end - run.start <= 1 {
+			self.inner.reject(run, err);
+			return false;
+		}
+		self.inner.reject_except_alone(run, err)
 	}
 
 	/// Declare the track's exclusive final key, as the source answering a request
@@ -1740,6 +1754,38 @@ impl Inner {
 				self.refuse(&unresolved, err);
 			}
 		}
+	}
+
+	/// [`Self::reject`] over a wider run, sparing the groups a reader asked for alone. Under
+	/// the fills lock, so a reader joining to ask for one alone either is spared or, once
+	/// the refused groups are no longer routed here, asks afresh.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
+		let mut fills = self.fills.lock();
+		let Some(pending) = fills.pending.get(&self.id) else {
+			return false;
+		};
+		let alone: Vec<u64> = pending.alone.range(run.clone()).map(|(key, _)| *key).collect();
+		if alone.is_empty() {
+			drop(fills);
+			self.reject(run, err);
+			return false;
+		}
+		let mut refused = self.unresolved(run);
+		for key in &alone {
+			refused.remove(*key..key + 1);
+		}
+		if let Ok(mut outcome) = self.result.write() {
+			for groups in refused.iter() {
+				outcome.refuse(groups.clone(), err.clone(), None);
+			}
+		}
+		for groups in refused.iter() {
+			for range in fills.routed(self.id, groups) {
+				fills.covers.remove(range);
+			}
+		}
+		true
 	}
 
 	/// The run of owed keys around `key`: read by a reader and unanswered.

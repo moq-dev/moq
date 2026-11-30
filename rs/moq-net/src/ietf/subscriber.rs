@@ -7313,15 +7313,10 @@ impl kio::Task for ServeFill {
 					};
 					// A group a reader asked for alone goes alone too: a publisher may refuse a run
 					// spanning groups whole, as ours do, which would fail a request it serves.
-					if run.end - run.start > 1 {
-						let alone = fill.asked_alone(run.clone());
-						let first = match fill.order() {
-							track::Order::Ascending => alone.first(),
-							track::Order::Descending => alone.last(),
-						};
-						if let Some(&key) = first {
-							run = first_piece(run, key, fill.order());
-						}
+					if run.end - run.start > 1
+						&& let Some(key) = fill.first_alone(run.clone())
+					{
+						run = first_piece(run, key, fill.order());
 					}
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)
@@ -7366,6 +7361,9 @@ impl kio::Task for ServeFill {
 				}
 				ServeStep::Fetch(fetch) => {
 					ready!(fetch.poll(waiter));
+					if fetch.spared {
+						self.last = None;
+					}
 					self.step = ServeStep::Next;
 				}
 			}
@@ -7398,6 +7396,9 @@ struct FetchRun {
 	/// Where FETCH_OK hands the run to its fetch stream.
 	slot: kio::Producer<GroupFetch>,
 	step: FetchRunStep,
+	/// A refusal of the run left a group a reader asked for alone owed, so the run may come
+	/// back once that reader leaves, without being a run left unanswered.
+	spared: bool,
 }
 
 /// The FETCH on its request stream, registered under its ID.
@@ -7460,6 +7461,7 @@ impl FetchRun {
 			timing,
 			slot: kio::Producer::new(GroupFetch::Pending),
 			step: FetchRunStep::Open(Default::default()),
+			spared: false,
 		}
 	}
 
@@ -7475,19 +7477,8 @@ impl FetchRun {
 	/// The publisher refused the run as asked. That says nothing of a group a reader asked for
 	/// alone, which a publisher refusing a wider run may still serve: it stays owed, and goes
 	/// out alone next.
-	fn refused(&self, req: FetchRequest, err: Error) -> FetchRunStep {
-		let mut start = self.run.start;
-		if self.run.end - start > 1 {
-			for key in self.fill.asked_alone(self.run.clone()) {
-				if start < key {
-					self.fill.reject_groups(start..key, err.clone());
-				}
-				start = key + 1;
-			}
-		}
-		if start < self.run.end {
-			self.fill.reject_groups(start..self.run.end, err);
-		}
+	fn refused(&mut self, req: FetchRequest, err: Error) -> FetchRunStep {
+		self.spared = self.fill.reject_run(self.run.clone(), err);
 		Self::close(req)
 	}
 
@@ -17906,8 +17897,7 @@ mod stitch_tests {
 			futures::FutureExt::now_or_never(&mut fetching).is_none(),
 			"joins the range"
 		);
-		let alone = fill.asked_alone(0..3);
-		assert_eq!(alone, [1]);
+		assert_eq!(fill.first_alone(0..3), Some(1));
 
 		let fill = std::sync::Arc::new(fill);
 		let timing = Later::Known(ObjectTiming {
@@ -17923,6 +17913,7 @@ mod stitch_tests {
 			timing,
 		);
 		kio::wait(|waiter| fetch.poll(waiter)).await;
+		assert!(fetch.spared, "the run may come back without being left unanswered");
 		assert_eq!(fill.wanted(), Some(1), "only the group fetched alone is still owed");
 		assert!(
 			futures::FutureExt::now_or_never(&mut fetching).is_none(),

@@ -4408,10 +4408,12 @@ impl Recover {
 	/// answer per route change.
 	///
 	/// A copy that never held the frame read next lags only itself: one asked from that frame
-	/// holds it. Too old, evicted, and too far behind judge a subscription's delivery, not
-	/// whether the group exists, so none is a verdict on a fetch: one answered from a group
-	/// still arriving over a subscription asks the route again for the rest when that delivery
-	/// gives up on it, as when the publisher preempts the stream.
+	/// holds it. Too old, evicted, too far behind, and a delivery timeout judge a subscription's
+	/// delivery, not whether the group exists, so none is a verdict on a fetch: one answered
+	/// from a group still arriving over a subscription asks the route again for the rest when
+	/// that delivery gives up on it, as when the publisher preempts the stream. Once per group:
+	/// the rest lands in the same copy, so its own request giving up is answered from there,
+	/// not asked of the route again.
 	/// Nor is too old one on a reader wider than the copy's upstream may have judged it under,
 	/// once per group (see [`Self::excuses`]).
 	fn undelivered(&self, err: &Error) -> bool {
@@ -4422,7 +4424,7 @@ impl Recover {
 			|| (self.reader.is_none()
 				&& matches!(
 					code,
-					StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind
+					StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind | StreamError::DeliveryTimeout
 				)) || (code == StreamError::Old && self.excuses(&self.copy))
 	}
 
@@ -16564,12 +16566,22 @@ mod test {
 	}
 
 	/// A fetch answered from a group still arriving over a subscription outlives that
-	/// delivery giving up on it, as too old or by preempting it as too far behind: the route is
-	/// asked for the rest instead.
+	/// delivery giving up on it, as too old, by preempting it as too far behind, or past its
+	/// delivery timeout: the route is asked for the rest instead, once. The rest's own request
+	/// giving up the same way stands, so a route preempting every answer costs one request.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_fetched_group_outlives_its_delivery_giving_up() {
-		for reset in [StreamError::Old, StreamError::TooFarBehind] {
+		let resets = [
+			StreamError::Old,
+			StreamError::Evicted,
+			StreamError::TooFarBehind,
+			StreamError::DeliveryTimeout,
+		];
+		for (reset, again) in resets
+			.into_iter()
+			.flat_map(|reset| [(reset.clone(), false), (reset, true)])
+		{
 			let routes = Producer::new();
 			let a = copy();
 			let dynamic = a.requests();
@@ -16593,8 +16605,17 @@ mod test {
 			assert_eq!((request.key(), request.frame_start()), (0, 1), "{reset:?}");
 			let mut rest = request.accept(None).unwrap().expect("a fresh group");
 			rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
-			rest.finish().unwrap();
 			assert_eq!(read(&mut fetched), Some(b"b".to_vec()), "{reset:?}");
+			if again {
+				// The rest's own request giving up the same way ends the fetch: the copy it
+				// landed in answers, and the route is not asked again.
+				rest.abort(Error::Stream(reset.clone())).unwrap();
+				let res = fetched.read_frame().now_or_never();
+				assert!(matches!(res, Some(Err(_))), "{reset:?}: {res:?}");
+				assert!(dynamic.requested_fill_group().now_or_never().is_none(), "{reset:?}");
+				continue;
+			}
+			rest.finish().unwrap();
 			assert_eq!(read(&mut fetched), None, "{reset:?}");
 		}
 	}
@@ -16745,8 +16766,8 @@ mod test {
 	}
 
 	/// A failure judging the group repeats on every copy from its route, so it ends a read or
-	/// fetched group once without asking that route again. Too far behind judges only the
-	/// subscription's delivery, so it is no verdict on a fetch (see
+	/// fetched group once without asking that route again. Too far behind judges only a
+	/// subscription's delivery, so it is no verdict on a fetch's first copy (see
 	/// `a_fetched_group_outlives_its_delivery_giving_up`).
 	#[test]
 	#[cfg(feature = "async")]
