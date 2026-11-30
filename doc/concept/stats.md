@@ -266,8 +266,8 @@ knows the name can subscribe while it is listed, and is refused otherwise.
 
 A bucket that returns after its linger is a new counter run under a new track:
 its frames carry a new `epoch`, which also names the track, and count from
-zero. No track name is ever reused, so each run numbers its groups from 0, and
-group 0 is where its counters start, for every reader and relay cache. Holding
+zero. No track name is ever reused, so a run's first group is where its
+counters start, for every reader and relay cache. Holding
 a bucket's track doesn't count as an entry, so a reader follows the listing to
 the next run. A frame too large to cache ends only that bucket's track.
 
@@ -293,12 +293,14 @@ bucket track is unlisted; the bucket may return later as a new track instance. A
 frame too large to cache (32 MB) ends its track with a `FRAME_TOO_LARGE` error,
 measured by its uncompressed size, since a reader inflates the whole group.
 
-Outside bucket tracks, which number their groups from 0, a group's number is
-its publish's scheduled time divided by the interval, so the interval is its
-timescale. Publishes are scheduled at least an interval
-apart, even after a late one, so each opens its groups in an interval of its
-own, and a track recreated later numbers its groups past every group its
-earlier identity wrote.
+Every stats track is time-keyed in milliseconds: a group's number is the
+wall-clock time, in milliseconds since the MoQ epoch, of the publish that opened
+it, and its first frame (frame 0) is the full snapshot. Publishes are scheduled
+at least an interval apart, even after a late one, so a track opens at most one
+group per interval. A presence or prefix track keeps its plain name across
+holds: a track held again opens its first group at the current wall-clock time,
+past every group an earlier hold wrote, so no hold reuses another's group, even
+once the producer forgot the earlier one.
 
 ### Totals
 
@@ -369,9 +371,9 @@ anyone holds the track. A track held again starts over.
 Wire bytes start at zero on every hold, including the first. Other presence
 fields seed from the root's current live-session counters; they do not recover
 closed roots from before the hold. Node totals keep the full run's
-history. Each recreated track starts a fresh snapshot group numbered by its
-publish interval, past any group of an earlier hold, so relay caches can
-distinguish the two.
+history. Each recreated track starts a fresh snapshot group keyed by the
+wall-clock time of its first publish, past any group of an earlier hold, so
+relay caches can distinguish the two.
 
 ### Prefix
 

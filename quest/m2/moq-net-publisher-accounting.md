@@ -17,8 +17,11 @@ Decided 2026-11-30 (maintainer, [moq-dev/moq#9961](https://github.com/moq-dev/mo
 
 - ✅ A key below a created group is owed only while the track holds a `Requests` handle that could still produce it. Without one, the keys below are skipped, and a later create of a skipped key fails with `Skipped` (rejected: allowing a late lower create).
 - ✅ `track::Producer` is append-only: `append_*`, `write_frame`, an in-order skip that appends a gap at the head, and `finish`. `create_group`, `create_frame`, `claim_group` and out-of-order `drop_groups` move to `Requests`. This is mirrored in Rust, JS, moq-ffi and libmoq as a breaking change (rejected: a runtime rule only; an opt-in `track::Random` handle; expiring gaps by max-age).
-- ✅ moq-stats gives each publisher a new track name and appends (rejected: appending and skipping below; holding `Requests` to answer NotFound).
+- ✅ moq-stats gives each publisher a new track name and appends (rejected: appending and skipping below; holding `Requests` to answer NotFound). Superseded for presence and prefix tracks by the decision below.
 - ✅ This quest owns `quest/m1/created-first-group-relay-parity.md`; its repro is a harness case. Draft [moq-dev/moq#9826](https://github.com/moq-dev/moq/pull/9826) was closed as superseded by the harness.
+
+- Decided 2026-11-30 (maintainer, /quest-run, [#issuecomment-7295050722](https://github.com/moq-dev/moq/pull/9961#issuecomment-7295050722)): ✅ moq-stats presence and prefix tracks keep their plain names (`<label>/presence.json`, `<path>/prefix.json`) and are time-keyed by wall-clock timestamps. Each new hold starts a new group keyed by the current wall-clock time, so it never reuses an identity an earlier hold used, even after the publisher dropped the track and forgot its state. Within each group, frames start at 0. Rust and JS are updated together, with their docs (rejected: epoch names listed like bucket tracks; holding each name for the broadcast's life; requester-chosen names).
+- Decided 2026-11-30 (maintainer, /quest-run, [#issuecomment-7295050722](https://github.com/moq-dev/moq/pull/9961#issuecomment-7295050722)): ✅ the review's Codex findings 2-5 are follow-ups in Remains: JS evicted-history not-found timing, a JS 0-hop reader missing fill-refusal gaps, skip-expiry re-creation, and archive hole verdicts (rejected: fixing the JS gaps in this PR; `/quest-advice`).
 
 Caused by:
 - [moq-dev/moq#9534](https://github.com/moq-dev/moq/pull/9534) - made only `append_group` skip below the first group while `create_group` left `0..K` unaccounted, causing local vs warmed-relay divergence.
@@ -36,7 +39,6 @@ Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961):
   - Differential harnesses in Rust (`rs/moq-net/tests/integration/publisher_accounting.rs`) and JS (`js/net/src/publisher_accounting.test.ts`, with a `known` list of JS divergences).
   - Every downstream crate moved onto the new API.
 - Remains:
-  - moq-stats per-publisher names (see Waiting). The interim code appends on the fixed on-demand presence and prefix names.
   - Time-start parity across hops, with two cases left out of the Rust harness:
     - A time start inside an evicted group: relays read `group 4000, end`, while a direct read also names `gap 2500..3001 not found`. This is `Holdings::containing` falling back to an older cached group.
     - A time start before every group: a warmed relay reads only `group 11` of `group 10, group 11`. This is `Window::found`/`TrackRun::history_start`.
@@ -47,6 +49,7 @@ Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961):
   - JS divergences the JS harness pins in `known`:
     - The 0-hop origin path loses not-found gaps.
     - A relay copy, warm or cold, names evicted groups not found only after the finish.
+  - Skip-expiry re-creation: once a skip the last handle's release recorded ages out of the cache, a new `Requests` handle can create a key that was skipped. A write boundary that outlives the skip record would refuse it.
   - Archive holes: a live replay skips the keys between archived entries, while a historical fill of the same hole reports it not found. The index stores entries only, so it cannot tell a skipped key from a lost one. Recording the source's skips in the index would let both paths answer the same.
   - Closing [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830), as decided.
 
@@ -55,13 +58,6 @@ Validation:
 - `just check`, `just test interop --all`, and the `verify-subscribe` and `verify-resume` models.
 
 Public API: breaking. `track::Producer` loses `create_group`, `create_frame`, `claim_group`, `skip_groups` and `drop_groups` to `track::Requests`, and gains `skip_to(end)`. The same move applies in JS, moq-ffi, libmoq, and the wrappers. Wire: none (`lite-07` already specifies that a publisher accounts for every start in an asked range).
-
-## Waiting
-
-- Maintainer: how do moq-stats presence and prefix tracks get a new name per publisher? They are served only while requested, under names consumers compute (`<label>/presence.json`, `<path>/prefix.json`). A track reclaimed when unread and later re-held under the same name reuses that name for new content, and a relay cache may still hold the old hold's groups. The node-level `totals.json` already gets a fresh identity per run through its route. Today the re-hold appends on the reused name.
-  - Epoch names listed like bucket tracks (Recommended) - each hold is `<label>/presence.<epoch>.json` or `<path>/prefix.<epoch>.json`, listed through the track listing as bucket tracks are; a request for the plain name stays the demand signal, and the consumer subscribes to the listed epoch name. This changes the Rust and JS stats contract.
-  - Hold a name for the broadcast's life - it is never re-created under the same identity, with no contract change, but any reader can grow the held set without bound, since labels and prefixes are requester-chosen.
-  - Requester-chosen names - a nonce per consumer needs no producer state, but each consumer gets its own track, so relays no longer share one.
 
 ## Related
 

@@ -27,12 +27,19 @@ export function totalsTrack(): string {
 	return "totals.json";
 }
 
-/** The presence track for a stats label: `<label>/presence.json`, served only while requested. */
+/**
+ * The presence track for a stats label: `<label>/presence.json`, served only while requested and
+ * keyed by wall-clock milliseconds, so each hold opens its first group past every group an earlier
+ * hold of the name wrote. Mirrors the Rust `presence_track`.
+ */
 export function presenceTrack(label: string): string {
 	return keyed(label, PRESENCE);
 }
 
-/** The prefix track for a broadcast prefix: `<path>/prefix.json`, served only while requested. */
+/**
+ * The prefix track for a broadcast prefix: `<path>/prefix.json`, served only while requested and
+ * keyed by wall-clock milliseconds like {@link presenceTrack}. Mirrors the Rust `prefix_track`.
+ */
 export function prefixTrack(path: string): string {
 	return keyed(path, PREFIX_TRACK);
 }
