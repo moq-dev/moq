@@ -48,7 +48,7 @@ gcs = ["object_store/gcp-base", "object_store/reqwest", "dep:rind-object-store"]
 azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-store"]
 # Device capture (camera + microphone) + encode/publish. Off by default because
 # it pulls in moq-video + moq-audio capture: on Linux the microphone needs
-# ALSA/libasound at build time through cpal (the camera needs nothing, moq-v4l
+# ALSA/libasound at build time through cpal (the camera needs nothing, k4l
 # checks its bindings in), plus binary size. macOS/Windows use OS frameworks, no
 # extra install. Encoding prefers the hardware codecs; add `openh264` for the
 # vendored software fallback (no system ffmpeg/libav either way). Enable with
@@ -80,7 +80,7 @@ openh264 = ["moq-video?/openh264", "moq-transcode?/openh264"]
 # `capture`, `transcode`, or `play` pulls in moq-video.
 vaapi = ["moq-video?/vaapi", "moq-transcode?/vaapi"]
 # The V4L2 M2M codecs of an ARM SoC (a Raspberry Pi's VideoCore and the like),
-# on by default like the moq-video feature it turns on: moq-v4l checks its
+# on by default like the moq-video feature it turns on: k4l checks its
 # bindings in, so nothing is needed on the build host. Only applies when
 # `capture`, `transcode`, or `play` pulls in moq-video.
 v4l2 = ["moq-video?/v4l2", "moq-transcode?/v4l2"]

@@ -61,7 +61,7 @@ each with repository `moq-dev/moq`, workflow `release-rs.yml`, and environment
 moq-archive, moq-audio, moq-auth, moq-boy, moq-cli, moq-ffi, moq-gst, moq-hls,
 moq-json, moq-loc, moq-msf, moq-mux, moq-native, moq-net, moq-nvenc,
 moq-pattern (deleted before 0.22, so it needs none), moq-relay, moq-rtmp, moq-sock, moq-srt, moq-stats,
-moq-tokio, moq-transcode, moq-uring, moq-v4l, moq-video, qmux. Not yet
+moq-tokio, moq-transcode, moq-uring, moq-v4l (since moved to moq-dev/kodecs as k4l), moq-video, qmux. Not yet
 published (6), so their first publish needs the token and they get a trusted
 publisher after it: moq-c, kongest, moq-crypto,
 kuic, moq-rtsp, moq-webrtc. moq-crypto became publishable in

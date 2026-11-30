@@ -9,9 +9,9 @@
 //! here, so the ioctl sequence, the buffer pool, and the plane arithmetic are
 //! written once.
 //!
-//! Built on the raw layer of the `moq_v4l` crate that the camera capture path
-//! already uses: `moq_v4l::sys` supplies the `videodev2.h` structs and
-//! `moq_v4l::v4l2::vidioc` the request codes, so nothing here hand-rolls a struct
+//! Built on the raw layer of the `k4l` crate that the camera capture path
+//! already uses: `k4l::sys` supplies the `videodev2.h` structs and
+//! `k4l::v4l2::vidioc` the request codes, so nothing here hand-rolls a struct
 //! offset.
 //!
 //! The driver, not the caller, decides the raw layout. `VIDIOC_S_FMT` is a
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Duration;
 
-use moq_v4l::sys::{
+use k4l::sys::{
 	V4L2_BUF_FLAG_ERROR, V4L2_BUF_FLAG_LAST, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_M2M,
 	V4L2_CAP_VIDEO_M2M_MPLANE, V4L2_CTRL_FLAG_DISABLED, V4L2_EVENT_SOURCE_CHANGE, V4L2_SEL_TGT_COMPOSE, timeval,
 	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer,
@@ -41,7 +41,7 @@ use moq_v4l::sys::{
 	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601, v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
 	v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
 };
-use moq_v4l::v4l2::vidioc;
+use k4l::v4l2::vidioc;
 
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::I420;
@@ -190,8 +190,8 @@ pub(crate) fn open(role: &Role, named: Option<&Path>) -> Result<Device, Error> {
 		return Ok(device);
 	}
 
-	let mut nodes = moq_v4l::context::enum_devices();
-	nodes.sort_by_key(moq_v4l::context::Node::index);
+	let mut nodes = k4l::context::enum_devices();
+	nodes.sort_by_key(k4l::context::Node::index);
 
 	let mut refused = Vec::new();
 	for node in nodes {
@@ -295,7 +295,7 @@ impl Device {
 	unsafe fn ioctl<T>(&self, request: vidioc::_IOC_TYPE, arg: &mut T) -> std::io::Result<()> {
 		// SAFETY: the caller guarantees `arg` matches `request`, and the pointer
 		// stays valid for the call, which is the only thing the kernel needs.
-		unsafe { moq_v4l::v4l2::ioctl(self.file.as_raw_fd(), request, (arg as *mut T).cast()) }
+		unsafe { k4l::v4l2::ioctl(self.file.as_raw_fd(), request, (arg as *mut T).cast()) }
 	}
 
 	/// Wrap an ioctl failure with the node and the operation that failed.
@@ -664,7 +664,7 @@ impl Drop for Mapping {
 	fn drop(&mut self) {
 		// SAFETY: the pointer and length are what `mmap` returned and this is the
 		// only owner, so nothing can still be reading the region.
-		let _ = unsafe { moq_v4l::v4l2::munmap(self.ptr.as_ptr().cast(), self.len) };
+		let _ = unsafe { k4l::v4l2::munmap(self.ptr.as_ptr().cast(), self.len) };
 	}
 }
 
@@ -710,7 +710,7 @@ impl Queue {
 				// this plane, on an mmap queue, so `m` holds `mem_offset`. The length
 				// is the one it reported alongside.
 				let ptr = unsafe {
-					moq_v4l::v4l2::mmap(
+					k4l::v4l2::mmap(
 						std::ptr::null_mut(),
 						len,
 						libc::PROT_READ | libc::PROT_WRITE,
