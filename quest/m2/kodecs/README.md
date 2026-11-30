@@ -71,14 +71,23 @@ Agent decisions:
   pointer patch keeps the last working code and API unchanged, since Cargo
   picks it for every released `moq-video` that depends on the old name; only
   the README and package description change.
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ kodecs's merge queue uses
+  `MERGE` only while the crate moves land, so each keeps the history it
+  carries (rejected: `MERGE` for good in dotfiles' `bin/repo-settings`;
+  landing the moves squashed). The `main` ruleset was switched through the
+  API, so `repo-settings --org moq-dev check` reports that drift until the
+  restore below.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
   tree (or that tree's next run), and this repository's vendor sync drops it.
 
 This README's own work, once every child has merged: confirm `rs/` vendors
 none of these crates' code (`rg -l 'cros-codecs|unsafe-libopus|rml_rtmp|libv4l-rs|nvidia-video-codec-sdk' rs`),
-and that [the vendor sync](/quest/m3/vendor-sync/README.md) lists kodecs's
-crates as out of scope.
+that [the vendor sync](/quest/m3/vendor-sync/README.md) lists kodecs's
+crates as out of scope, and that kodecs's `main` ruleset's merge queue is back
+to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
+'.rules[] | select(.type == "merge_queue") | .parameters.merge_method'`), with
+`repo-settings --org moq-dev check` reporting no kodecs drift.
 
 ## Related
 
