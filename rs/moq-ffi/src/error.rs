@@ -505,7 +505,6 @@ impl From<moq_net::Error> for MoqError {
 			| moq_net::Error::GoingAway
 			| moq_net::Error::Session(moq_net::SessionError::Cancel)
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
-			moq_net::Error::Stream(moq_net::StreamError::Cancel) => Self::Cancelled,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
 			moq_net::Error::Expired => Self::Expired,
 			moq_net::Error::Unsupported | moq_net::Error::Version => Self::Unsupported,
@@ -759,7 +758,7 @@ mod tests {
 	#[test]
 	fn received_known_codes_keep_their_registry() {
 		// A clean session close and SESSION_CLOSED read as `Closed` instead, and the stream
-		// codes with a variant of their own (cancelled, not found, unauthorized) as that.
+		// codes with a variant of their own (not found, unauthorized) as that.
 		for code in [1, 2, 3, 6, 0x10, 0x11, 0x15, 0x20, 468, u32::MAX] {
 			let MoqError::Protocol { details } =
 				MoqError::from(moq_net::Error::from(moq_net::SessionError::from_code(code)))
@@ -836,11 +835,18 @@ mod tests {
 	}
 
 	/// A stream code naming a condition the bindings have a variant for reads as that
-	/// variant, whether this side found it or a peer sent it.
+	/// variant, whether this side found it or a peer sent it. A stream's CANCELLED is a
+	/// peer's protocol code: `Cancelled` is a binding's own cancel and `Closed` a session's.
 	#[test]
 	fn named_stream_codes_read_as_their_variant() {
 		let read = |err: moq_net::StreamError| MoqError::from(moq_net::Error::Stream(err));
-		assert!(matches!(read(moq_net::StreamError::Cancel), MoqError::Cancelled));
+		match read(moq_net::StreamError::Cancel) {
+			MoqError::Protocol { details } => {
+				assert_eq!(details.scope, MoqErrorScope::Stream);
+				assert_eq!(details.code, moq_net::StreamError::Cancel.to_code());
+			}
+			other => panic!("expected Protocol, got {other}"),
+		}
 		assert!(matches!(read(moq_net::StreamError::NotFound), MoqError::NotFound));
 		assert!(matches!(
 			read(moq_net::StreamError::Unauthorized),

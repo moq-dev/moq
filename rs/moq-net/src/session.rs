@@ -383,7 +383,7 @@ impl Session {
 		kio::wait(|waiter| {
 			Poll::Ready(match ready!(poll_ended(&closed, waiter, Ended::clone)) {
 				Ok(ended) => ended.drain.unwrap_or(Err(ended.err)),
-				Err(kio::Closed) => Err(Error::Stream(crate::StreamError::Cancel)),
+				Err(kio::Closed) => Err(Error::Session(SessionError::Cancel)),
 			})
 		})
 		.await
@@ -398,7 +398,7 @@ impl Session {
 	/// The driver keeps draining group streams already delivered to the transport
 	/// after this resolves, so keep driving it until it completes.
 	///
-	/// A clean close is `Error::Stream(StreamError::Cancel)`, whichever side closed. A close code the peer
+	/// A clean close is `Error::Session(SessionError::Cancel)`, whichever side closed. A close code the peer
 	/// sent is otherwise decoded through the session registry (so an auth rejection arrives
 	/// as `Error::Session(SessionError::Unauthorized)`) and preserved as [`Error::Session`].
 	/// When the transport reports that this side closed it, this is this side's reason:
@@ -406,7 +406,7 @@ impl Session {
 	/// A close carrying no application code is otherwise [`Error::IdleTimeout`] for an
 	/// idle timeout and [`Error::Transport`] for anything else. See
 	/// [`Error::from_transport`]. If the runtime drops the driver instead of running it to
-	/// completion, this resolves with `Error::Stream(StreamError::Cancel)`. A panic while polling the driver is
+	/// completion, this resolves with `Error::Session(SessionError::Cancel)`. A panic while polling the driver is
 	/// a transport failure instead.
 	pub async fn closed(&self) -> Error {
 		kio::wait(|waiter| self.poll_closed(waiter)).await
@@ -418,7 +418,7 @@ impl Session {
 			match ready!(poll_ended(&self.closed, waiter, |ended| ended.err.clone())) {
 				Ok(err) => err,
 				// The driver was dropped before it could observe the close.
-				Err(kio::Closed) => Error::Stream(crate::StreamError::Cancel),
+				Err(kio::Closed) => Error::Session(SessionError::Cancel),
 			},
 		)
 	}
@@ -873,14 +873,19 @@ impl Supervisor {
 			Drain::Done(res) => Some(res),
 			_ => None,
 		};
-		// Anything the peer is told is "no error" ended the session cleanly, by
-		// either side: one spelling for the handles and the stats.
-		let err = match SessionError::from(&err) {
-			SessionError::Cancel => Error::Stream(crate::StreamError::Cancel),
-			_ => err,
+		// Anything the peer is told is "no error" ended the session cleanly, by either side: one
+		// spelling for each reader. The session handle reads it as the session's own cancel,
+		// which bindings report as a shutdown; the tracks and auth it fed read it as a cancel,
+		// which keeps them on their route.
+		let (fed, err) = match SessionError::from(&err) {
+			SessionError::Cancel => (
+				Error::Stream(crate::StreamError::Cancel),
+				Error::Session(SessionError::Cancel),
+			),
+			_ => (err.clone(), err),
 		};
-		self.auth.close(err.clone());
-		self.context.end(&err);
+		self.auth.close(fed.clone());
+		self.context.end(&fed);
 		if let Ok(mut closed) = self.closed.write() {
 			*closed = Some(Ended { err, drain });
 		}

@@ -236,7 +236,7 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 		);
 		match by_protocol {
 			true => assert!(
-				!matches!(err, Error::GoawayTimeout | Error::Stream(moq_net::StreamError::Cancel)),
+				!matches!(err, Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)),
 				"{err:?}"
 			),
 			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),
@@ -578,7 +578,7 @@ async fn ended(version: &str, close: impl FnOnce(&MockPair)) -> (Error, moq_net:
 	(err, presence.sessions_failed)
 }
 
-/// A clean close is `Error::Stream(StreamError::Cancel)` and no failure, whichever side closed. Anything else
+/// A clean close is `Error::Session(SessionError::Cancel)` and no failure, whichever side closed. Anything else
 /// counts by its kind, without the caller recording it.
 #[kio::test]
 async fn a_session_records_how_it_ended() {
@@ -589,7 +589,7 @@ async fn a_session_records_how_it_ended() {
 		})
 		.await;
 		assert!(
-			matches!(err, Error::Stream(moq_net::StreamError::Cancel)),
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
 			"{version}: {err:?}"
 		);
 		assert_eq!(failed, Failures::default(), "{version}");
@@ -597,7 +597,7 @@ async fn a_session_records_how_it_ended() {
 		// A drain that gave up is still this side ending the session on purpose.
 		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
 		assert!(
-			matches!(err, Error::Stream(moq_net::StreamError::Cancel)),
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
 			"{version}: {err:?}"
 		);
 		assert_eq!(failed, Failures::default(), "{version}");
