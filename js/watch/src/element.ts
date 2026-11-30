@@ -20,8 +20,8 @@ import { DELAY_MAX, type Delay, STRETCH, Sync } from "./sync";
 import type * as Text from "./text";
 import type * as Video from "./video";
 
-function invalidAttribute(name: string, value: unknown, expected: string): Error {
-	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
+function invalidAttribute(name: string, value: unknown, expected: string, element = "moq-watch"): Error {
+	return new Error(`${element}: invalid ${name}="${value}", expected ${expected}`);
 }
 
 function parseUrl(value: string | null): URL | undefined {
@@ -797,7 +797,7 @@ function parseGroupDelay(value: string | null): Delay {
 	if (trimmed === "auto") return trimmed;
 	const parsed = parseDuration(trimmed);
 	if (parsed !== undefined) return parsed;
-	throw new Error(`moq-sync: invalid delay="${value}", expected "auto" or a duration like "300ms"`);
+	throw invalidAttribute("delay", value, '"auto" or a duration like "300ms"', "moq-sync");
 }
 
 // Parse the `cap` attribute: a duration, or the default when absent.
@@ -805,7 +805,7 @@ function parseCap(value: string | null): Duration {
 	if (value === null) return DELAY_MAX;
 	const parsed = parseDuration(value);
 	if (parsed !== undefined) return parsed;
-	throw new Error(`moq-sync: invalid cap="${value}", expected a duration like "10s"`);
+	throw invalidAttribute("cap", value, 'a duration like "10s"', "moq-sync");
 }
 
 // The `<moq-sync>` holding `element`, looking past the shadow root of any component in between, as
@@ -881,7 +881,7 @@ export class MoqSync extends HTMLElement {
 
 	set delay(value: Delay) {
 		if (!(value instanceof Duration) && typeof value !== "string")
-			throw new Error(`moq-sync: invalid delay="${value}", expected "auto" or a Duration`);
+			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
 		this.controls.delay.set(parseGroupDelay(value instanceof Duration ? formatDuration(value) : value));
 	}
 
@@ -891,7 +891,7 @@ export class MoqSync extends HTMLElement {
 	}
 
 	set cap(value: Duration) {
-		if (!(value instanceof Duration)) throw new Error(`moq-sync: invalid cap="${value}", expected a Duration`);
+		if (!(value instanceof Duration)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
 		this.controls.cap.set(value);
 	}
 }
