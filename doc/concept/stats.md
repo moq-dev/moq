@@ -324,7 +324,7 @@ node stays announced. Billing reads this track.
   "tiers": {
     "": {
       "publisher": { ... }, "subscriber": { ... }, "sessions": { ... },
-      "paths": { "acme/live": { "publisher": { ... } } },
+      "paths": { "acme/live": { "subscriber": { ... }, "announced": { "subscriber": 1735689600000 } } },
       "labels": { "acme": { ... } }
     }
   }
@@ -347,6 +347,14 @@ can leave while the publisher still holds the path, and a returning viewer
 resumes the same counters. So a path missing from a frame had no counters, and
 one that returns starts from zero; the totals keep what it counted. A side that
 has never moved is left out and reads as zero.
+
+A path's `announced` gives, for each side holding it announced, when it began
+to, in Unix milliseconds: the moment the side's held announcements last rose
+from none. A publisher reconnecting before its old session closes keeps the
+start, while a path announced again after a gap starts over. A side holding
+none is left out, and so is `announced` when neither does or the relay predates
+it. An aggregating reader keeps the earliest start among the nodes holding the
+path.
 
 `labels` holds each stats label's [Presence](#presence), while a session or
 HTTP request holds its context and on the tick its last one ends. While a bucket

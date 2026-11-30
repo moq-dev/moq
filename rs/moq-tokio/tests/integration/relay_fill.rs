@@ -130,6 +130,10 @@ const ARRIVAL: Duration = Duration::from_secs(10);
 
 /// The groups `subscriber` hands out, with their first frame: until it has every group in
 /// `want`, then until it goes quiet, so a group past them still shows.
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the socket watchdog uses host time while the media clock stays frozen"
+)]
 async fn received(
 	subscriber: &mut moq_net::track::Subscriber,
 	want: &BTreeMap<u64, String>,
@@ -140,7 +144,7 @@ async fn received(
 			true => QUIET,
 			false => ARRIVAL,
 		};
-		let Ok(group) = kio::clock::timeout(wait, subscriber.recv_group()).await else {
+		let Ok(group) = tokio::time::timeout(wait, subscriber.recv_group()).await else {
 			return Ok(got);
 		};
 		let mut group = group?.ok_or_else(|| anyhow::anyhow!("the track ended"))?;
@@ -307,8 +311,15 @@ async fn relay() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the socket watchdog uses host time while the media clock stays frozen"
+)]
 async fn relay_fill_javascript() {
-	kio::clock::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
+	// The groups' timestamps determine the narrow join. Keep socket startup and task scheduling
+	// from spending its media budget, just as the JavaScript relay's manual clock does.
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	tokio::time::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
 }
 
 /// One reader of the range table, as `rs/moq-net/tests/range-table.json` states it.
@@ -435,6 +446,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 #[tokio::test]
 #[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
 async fn relay_fill_range_table() {
+	kio::clock::host_time();
 	let table: serde_json::Value =
 		serde_json::from_str(include_str!("../../../moq-net/tests/range-table.json")).expect("the range table parses");
 	let frames = table["frames"].as_u64().expect("frames per group");

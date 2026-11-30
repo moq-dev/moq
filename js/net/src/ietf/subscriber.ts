@@ -2432,16 +2432,13 @@ export class Subscriber {
 				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
-				`dropping a datagram whose sequence is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+				`dropping a datagram whose timestamp is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
 			);
 			return;
 		}
 		try {
-			binding.producer.insert({
-				sequence: datagram.groupId,
-				timestamp,
-				payload: datagram.body.payload,
-			});
+			// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+			hooks.writeDatagramWire(binding.producer, { timestamp, payload: datagram.body.payload }, datagram.groupId);
 		} catch (err) {
 			console.debug(`dropping a datagram the track refused: ${reason(err)}`);
 		}

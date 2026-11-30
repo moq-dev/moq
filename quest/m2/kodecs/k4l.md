@@ -36,7 +36,3 @@ Agent decisions (2026-11-29, /quest-plan):
 
 Public API: `moq-v4l` is replaced by `k4l`, with the same API under the new
 crate name. Wire: none.
-
-## Required
-
-- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish k4l from

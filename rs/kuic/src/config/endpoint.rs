@@ -17,6 +17,15 @@ pub struct Config {
 	/// Accept incoming connections with this configuration, or `None` (the default) only to dial
 	pub server: Option<server::Config>,
 
+	/// The rustls provider the endpoint's stateless reset and connection ID keys run on, or `None`
+	/// (the default) for the [`server`](Self::server) config's, else the process default, which
+	/// rind becomes when none is installed
+	///
+	/// Every connection's TLS config must be built on this same `Arc`, so a connection never splits
+	/// across two backends: [`Endpoint::connect`](crate::endpoint::Endpoint::connect) refuses a
+	/// dial on another one. Needs TLS13_AES_128_GCM_SHA256.
+	pub provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+
 	/// The random 32-byte secret the stateless reset key is derived from, or `None` (the
 	/// default) for a random key per endpoint
 	///
@@ -84,6 +93,7 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			server: None,
+			provider: None,
 			reset_secret: None,
 			cid_generator: None,
 			max_udp_payload_size: 1500 - 28, // Ethernet MTU minus IP + UDP headers
@@ -117,41 +127,51 @@ impl Config {
 	/// The settings an endpoint runs on, with every default filled in, and its connection ID
 	/// generator
 	pub(crate) fn resolve(&self) -> Result<(Resolved, Box<dyn ConnectionIdGenerator>), ConfigError> {
-		use rand::Rng;
-		use rind::{hkdf, hmac};
+		use moq_crypto::provider::Sha256;
 
 		use crate::cid_generator::HashedConnectionIdGenerator;
+		use crate::crypto::provider::HmacKey as Hmac;
 
 		self.validate()?;
+
+		let served = self.server.as_ref().and_then(|server| server.crypto.provider());
+		let provider = match (&self.provider, served) {
+			(Some(provider), Some(served)) if !Arc::ptr_eq(provider, served) => {
+				return Err(ConfigError::ProviderMismatch);
+			}
+			(Some(provider), _) | (None, Some(provider)) => provider.clone(),
+			(None, None) => moq_crypto::provider::provider(),
+		};
+		// Every connection's Initial packets need the suite with QUIC support, which also hashes the
+		// reset and CID keys.
+		crate::crypto::rustls::initial_suite(&provider)
+			.ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
+		let sha = Sha256::new(&provider).expect("TLS13_AES_128_GCM_SHA256 is a SHA-256 suite");
+		// A server seals address-validation tokens; a client only echoes them.
+		if self.server.as_ref().is_some_and(|server| server.token_key.is_none()) {
+			return Err(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
+		}
 
 		let (reset_key, cid_key, min_reset_interval): (Arc<dyn HmacKey>, _, _) = match &self.reset_secret {
 			Some(secret) => {
 				// The labels keep the crate's old name: a rename must not change the tokens and CIDs a
 				// restarted endpoint derives from the same secret.
-				let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-					.extract(secret)
-					.expect("rind's HKDF never fails");
-				let reset_key = prk
-					.expand(&[b"moq-quic reset key"], &hmac::HMAC_SHA256)
-					.expect("rind's HKDF never fails");
+				let prk = sha.extract(secret);
+				let reset_key = prk.expand_block(&[b"moq-quic reset key"]);
 
 				let mut cid_key = [0; 8];
-				prk.fill(&[b"moq-quic cid key"], &mut cid_key)
+				prk.expand_slice(&[b"moq-quic cid key"], &mut cid_key)
 					.expect("8 bytes fit HKDF-SHA256");
 				(
-					Arc::new(hmac::Key::from(reset_key)),
+					Arc::new(Hmac::new(sha, reset_key.as_ref())),
 					Some(u64::from_le_bytes(cid_key)),
 					Duration::from_millis(1),
 				)
 			}
 			None => {
 				let mut reset_key = [0; 64];
-				crate::entropy::rng().fill_bytes(&mut reset_key);
-				(
-					Arc::new(hmac::Key::new(&hmac::HMAC_SHA256, &reset_key)),
-					None,
-					Duration::from_millis(20),
-				)
+				crate::entropy::secret(&provider, &mut reset_key);
+				(Arc::new(Hmac::new(sha, &reset_key)), None, Duration::from_millis(20))
 			}
 		};
 
@@ -164,6 +184,7 @@ impl Config {
 		};
 
 		let resolved = Resolved {
+			provider,
 			reset_key,
 			max_udp_payload_size: self.max_udp_payload_size.into(),
 			grease_quic_bit: self.grease_quic_bit,
@@ -177,6 +198,7 @@ impl fmt::Debug for Config {
 	fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
 		fmt.debug_struct("Config")
 			.field("server", &self.server)
+			.field("provider", &self.provider)
 			// Never logged.
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
 			.field("cid_generator", &self.cid_generator.is_some())
@@ -190,6 +212,8 @@ impl fmt::Debug for Config {
 
 /// What an [`Endpoint`](crate::endpoint::Endpoint) runs on, resolved from a [`Config`]
 pub(crate) struct Resolved {
+	/// The provider every connection's TLS must be built on
+	pub(crate) provider: Arc<rustls::crypto::CryptoProvider>,
 	pub(crate) reset_key: Arc<dyn HmacKey>,
 	pub(crate) max_udp_payload_size: VarInt,
 	pub(crate) grease_quic_bit: bool,

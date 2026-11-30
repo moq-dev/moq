@@ -47,7 +47,6 @@ import { Priority, type Ranking, sendOrder } from "../priority.ts";
 import { concat, encodeVarint, type Reader, type Stream, type StreamVersion, Writer } from "../stream.ts";
 import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
-import type { Reported } from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
 import { GivenUp } from "../util/given_up.ts";
@@ -59,6 +58,7 @@ import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounc
 import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
+import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
@@ -107,7 +107,6 @@ import {
 	hasReliableReset,
 	hasRouteCost,
 	hasRoutes,
-	hasSkip,
 	hasTrackStream,
 	keepsSubscribeOpen,
 	resolvesStart,
@@ -152,24 +151,13 @@ export function frameHeader(
 	const parts: Uint8Array[] = [];
 	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
 	if (delta !== undefined) {
-		// Frame 0 away from its group's start is something lite-07 can't carry.
-		if (lengthFirst && implicit && delta !== 0n) throw new TimestampMismatch();
+		// Lite-07 carries unsigned deltas and places frame 0 at the group's start.
+		if (lengthFirst && (delta < 0n || (implicit && delta !== 0n))) throw new TimestampMismatch();
 		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
 	if (!lengthFirst) parts.push(encodeVarint(size, version));
 	return concat(parts);
-}
-
-/**
- * The wire time a frame at `ts` goes out at, after frames whose highest time is `floor`, those a
- * resumed stream omits included. Lite-07's deltas are unsigned, so a lower one, which only a
- * lite-05/06 copy holds (a B-frame), rides at `floor`, the same whatever its stream's start; that
- * copy's other viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its
- * group's start. Mirrors the Rust `Clock::encode_delta`.
- */
-function rideAbove(version: Version, ts: bigint, floor: bigint, implicit: boolean): bigint {
-	return hasGroupEnd(version) && !implicit && ts < floor ? floor : ts;
 }
 
 /**
@@ -196,7 +184,7 @@ interface Stamp {
  * How `version` stamps a track with `info`, or undefined when its frames carry no timestamps:
  * before lite-05, and on a scale-less lite-07 track, whose frame's time is its group's start (its
  * datagrams go out bare). Lite-05/06 declare milliseconds for a scale-less track, whose frames
- * carry their group's start.
+ * carry 0.
  */
 function stamping(version: Version, info: { timescale?: Timescale | null }): Stamp | undefined {
 	const wire = wireTimescale(version, info.timescale);
@@ -205,14 +193,14 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
 }
 
 /**
- * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its group's
- * start, or its datagram's sequence, which goes out verbatim on every version: nothing is stamped
- * with a clock, so a frame carries the same timestamp through every hop and fetch. Mirrors the
- * Rust `Stamp::wire`.
+ * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no time: on
+ * lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key would overflow a
+ * zigzag delta and receivers drop it; a lite-07 datagram's goes out bare. Mirrors the Rust
+ * `Stamp::wire`.
  */
 function wireTime(timestamp: Timestamp, stamp: Stamp): bigint {
 	const key = timestamp.key;
-	if (key !== undefined) return key;
+	if (key !== undefined) return stamp.timescale === undefined ? key : 0n;
 	// A timed timestamp on a track declared scale-less: the model never writes one.
 	if (stamp.timescale === undefined) throw new TimestampMismatch();
 	return BigInt(floorAt(timestamp, stamp.timescale));
@@ -1398,6 +1386,8 @@ export class Publisher {
 		// A group is served whole from the frame asked: the reader fetches what its copy lacks.
 		hooks.wholeGroups(track, (key) => frameRange(bounds, key).start);
 		let legacy: datagram.Consumer | undefined;
+		// The sequences the carried datagrams went out under, which the end declares.
+		const sent = new DatagramEnd();
 		const legacyPriority = new Signal(msg.priority);
 		let controls: SubscriptionControls | undefined;
 		// Lite-05 and later name every key below the end that this subscription never
@@ -1477,7 +1467,7 @@ export class Publisher {
 				legacy = live && this.#adopt(live);
 				if (legacy) {
 					if (wireOf(front).localDatagrams) legacy.setPriority(msg.priority);
-					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority })
+					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority, sent })
 						.then(() => {})
 						.catch((err) => console.debug(`datagram send stopped: ${reason(err)}`));
 				}
@@ -1621,6 +1611,7 @@ export class Publisher {
 				initial: BigInt(asked.length),
 				requested,
 				maxAge: info.maxAge?.asMillis(),
+				carried: legacy && { consumer: legacy, sent },
 			});
 
 			console.debug(`publish done: broadcast=${msg.broadcast} track=${track.name}`);
@@ -1815,6 +1806,8 @@ export class Publisher {
 			// The track's Publisher Max Age in milliseconds, undefined for none: no subscriber
 			// budget reaches past it.
 			maxAge?: number;
+			// Lite-05/06: the name's datagram track riding this subscription, and the sequences sent.
+			carried?: { consumer: datagram.Consumer; sent: DatagramEnd };
 		},
 	): Promise<boolean> {
 		const { sub, broadcast, stamp, publisher, compress, meta, named, bounds, initial, requested } = serving;
@@ -2132,13 +2125,6 @@ export class Publisher {
 			drop: SubscribeDrop.hole(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version),
 		});
 
-		// What the wire is told when `hole` goes out. Every report is final. Mirrors the Rust
-		// `TrackRun::report`.
-		const reportOf = (hole: Hole): Omit<Reported, "start" | "end"> => {
-			if (!hasSkip(this.version)) return { kind: "settled" };
-			return { kind: hole.skip ? "skip" : "dropped" };
-		};
-
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
 		// subscriber accounts for the starts inside it too: no other group starts there. The
 		// group is the highest one below `end`, starting at `end - 1n` or holding it in its span,
@@ -2153,7 +2139,6 @@ export class Publisher {
 		// served or given up yet.
 		const drop = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record) return true;
-			const report = reportOf(hole);
 			for (const gap of record.untold(start, end)) {
 				// The starts inside a whole group whose stream is still serving are its GROUP_END's to
 				// account for, which may still be on its way, or its drop's, which names its span. A
@@ -2161,7 +2146,7 @@ export class Publisher {
 				const around = hooks.wholeAround(track, gap.start);
 				const from = around && streaming.has(around.start) ? min(around.end, gap.end) : gap.start;
 				if (from >= gap.end) continue;
-				record.tell(from, gap.end, report);
+				record.tell(from, gap.end);
 				if (!(await sendHole(from, gap.end, hole))) return false;
 			}
 			return true;
@@ -2172,7 +2157,7 @@ export class Publisher {
 		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record || start >= end) return true;
 			if (!hole.skip) end = reach(end);
-			record.tell(start, end, reportOf(hole));
+			record.tell(start, end);
 			return sendHole(start, end, hole);
 		};
 
@@ -2193,10 +2178,25 @@ export class Publisher {
 		const sendEnd = async (): Promise<boolean> => {
 			endSent = true;
 			if (!emitRange) return true;
+			// Lite-05/06 carry the name's datagrams on this subscription, keyed in the groups' space:
+			// the end covers the highest datagram sent, everything above the stream's own end is
+			// dropped, and no later datagram goes out. Keys below the stream's own end stay open,
+			// since its groups may be in flight.
+			let end = boundary();
+			const { carried } = serving;
+			if (carried) {
+				const settled = carried.sent.settle(end);
+				carried.consumer.close();
+				end = settled.end;
+				if (settled.span) {
+					const [from, to] = settled.span;
+					if (!(await drop(from, to, { error: new StreamError(StreamCode.NotFound) }))) return false;
+				}
+			}
 			const endError = hooks.subscriberEndError(track);
 			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
 			return controls.response(
-				encodeSubscribeResponse(stream, { end: new SubscribeEnd(boundary(), code) }, this.version),
+				encodeSubscribeResponse(stream, { end: new SubscribeEnd(end, code) }, this.version),
 			);
 		};
 
@@ -2301,15 +2301,14 @@ export class Publisher {
 		try {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
-					record?.tell(start, end, { kind: "skip" });
+					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
 						return false;
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole } of pendingDrops.splice(0)) {
 						// The rest of the span is told with it; the served start keeps its record.
-						for (const gap of record?.untold(start, end) ?? [])
-							record?.tell(gap.start, gap.end, reportOf(hole));
+						for (const gap of record?.untold(start, end) ?? []) record?.tell(gap.start, gap.end);
 						if (!(await sendHole(start, end, hole))) return false;
 					}
 				}
@@ -2611,7 +2610,7 @@ export class Publisher {
 					// leads the group's stream.
 					if ((await resolveServed(largest)) === false) return false;
 				}
-				record?.tell(group.start, group.start + 1n, { kind: "settled" });
+				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 
 				const options: RunGroup = {
@@ -2630,7 +2629,7 @@ export class Publisher {
 					// The starts inside a group sent whole are accounted for by its GROUP_END, so the
 					// end-of-track scan never drops them.
 					ended: (end) => {
-						if (end > group.start + 1n) record?.tell(group.start + 1n, end, { kind: "settled" });
+						if (end > group.start + 1n) record?.tell(group.start + 1n, end);
 					},
 					cut: (start, end) => {
 						pendingCuts.push({ start, end });
@@ -2967,6 +2966,7 @@ export class Publisher {
 	): Promise<void> {
 		const track = this.#adopt(front.datagrams(msg.track));
 		track.setPriority(msg.priority);
+		const sent = new DatagramEnd();
 		const updates = (async () => {
 			for (;;) {
 				const yielded = datagramBudget.poll();
@@ -2990,11 +2990,25 @@ export class Publisher {
 				{ start: new SubscribeStart({ id: 0n, start: 0n, largest: "unknown" }) },
 				this.version,
 			);
-			const end = await untilAborted(
-				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info) }),
+			await untilAborted(
+				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info), sent }),
 				signal,
 			);
-			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(end) }, this.version);
+			// No stream track holds groups below the end, so every key is dropped, and the subscriber
+			// settles without its tail grace.
+			const settled = sent.settle(0n);
+			if (settled.span) {
+				const [from, to] = settled.span;
+				const drop = SubscribeDrop.hole(
+					from,
+					to,
+					{ error: new StreamError(StreamCode.NotFound) },
+					undefined,
+					this.version,
+				);
+				await encodeSubscribeResponse(stream.writer, { drop }, this.version);
+			}
+			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(settled.end) }, this.version);
 			stream.writer.close();
 			await updates;
 		} finally {
@@ -3007,8 +3021,8 @@ export class Publisher {
 	// Shared by dedicated lite-07 requests and the old SUBSCRIBE carry-both mapping.
 	async #runDatagrams(
 		track: datagram.Consumer,
-		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number> },
-	): Promise<bigint> {
+		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number>; sent?: DatagramEnd },
+	): Promise<void> {
 		if (!this.#datagramWriter) throw new Error("transport does not support datagrams");
 		const info = await track.info();
 		const priority = options.priority ?? hooks.datagramPriority(track);
@@ -3018,18 +3032,23 @@ export class Publisher {
 		const left = hooks.datagramClosed(track);
 		const { writer } = sender;
 		const maxSize = Math.min(DatagramMessage.MAX_SIZE, DatagramStream.maxDatagramSize(this.#quic));
-		let end = 0n;
 		try {
 			for (;;) {
-				const datagram = await track.recv();
-				if (!datagram) return end;
-				end = max(end, datagram.sequence + 1n);
+				const next = await hooks.recvDatagramWire(track);
+				if (!next) return;
+				const { datagram, wire } = next;
+				// The key before any rescaling, so datagrams a microsecond apart keep distinct
+				// sequences on a version that carries one.
+				const sequence = wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value);
 				// An old subscription uses its stream track's timescale for both kinds. Without one
 				// the track is a scale-less lite-07 one, whose timestamp goes out bare.
 				const timestamp = wireTime(datagram.timestamp, options.stamp ?? {});
-				const body = new DatagramMessage(options.sub, datagram.sequence, timestamp, datagram.payload).encode(
-					this.version,
-				);
+				const body = new DatagramMessage(
+					options.sub,
+					hasDatagramTracks(this.version) ? undefined : sequence,
+					timestamp,
+					datagram.payload,
+				).encode(this.version);
 				if (body.byteLength > maxSize) {
 					console.debug(
 						`dropping oversize datagram: sub=${options.sub} size=${body.byteLength} max=${maxSize}`,
@@ -3044,8 +3063,10 @@ export class Publisher {
 				const reason = left.peek();
 				if (reason !== undefined) {
 					if (reason) throw reason;
-					return end;
+					return;
 				}
+				// Counted as it is handed over, since the end may settle while the write is pending.
+				if (!hasDatagramTracks(this.version)) options.sent?.record(sequence);
 				await writer.write(body);
 			}
 		} finally {
@@ -3071,14 +3092,11 @@ export class Publisher {
 		if (hooks.groupIndex(group) > startFrame) throw new Error(`group lacks frame ${startFrame}`);
 		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
 		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-		// The highest timestamp so far, the frames skipped included, which `rideAbove` raises to.
-		let floor = prevTs;
 		while (hooks.groupIndex(group) < startFrame) {
 			const skipped = await race([hooks.readGroupFrame(group, compress), stream.closed]);
 			if (!skipped) {
 				throw new Error(`fetch group ended before the requested start ${startFrame}`);
 			}
-			if (stamp !== undefined) floor = max(floor, wireTime(skipped.frame.timestamp, stamp));
 		}
 
 		// Lite-07 omits frame 0's delta: the group starts at it.
@@ -3090,10 +3108,9 @@ export class Publisher {
 
 			let delta: bigint | undefined;
 			if (stamp !== undefined) {
-				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), floor, implicit);
+				const ts = wireTime(frame.timestamp, stamp);
 				delta = ts - prevTs;
 				prevTs = ts;
-				floor = max(floor, ts);
 			}
 
 			const header = frameHeader(
@@ -3214,9 +3231,6 @@ export class Publisher {
 			// Lite-07 omits frame 0's delta, since the group starts at it, counts a later stream's first
 			// delta from the group's start, and GROUP_END from the last timestamp sent.
 			let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-			// The highest timestamp so far, the frames below the start included, which `rideAbove`
-			// raises to.
-			let floor = prevTs;
 			let implicit = startFrame === 0;
 			// Whether the cursor ever reached the requested start, which decides how the
 			// end of the group is read below. A received tail may already begin there.
@@ -3285,7 +3299,6 @@ export class Publisher {
 				// numbers what it gets from `startFrame`.
 				if (read.index < startFrame) {
 					nextUnsent = Math.max(nextUnsent, read.index + 1);
-					if (stamp !== undefined) floor = max(floor, wireTime(read.frame.timestamp, stamp));
 					continue;
 				}
 				const stop = stops?.at.peek().get(group.start);
@@ -3297,10 +3310,9 @@ export class Publisher {
 				let delta: bigint | undefined;
 				if (stamp !== undefined) {
 					// Convert each frame to the track's wire timescale.
-					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), floor, implicit);
+					const ts = wireTime(read.frame.timestamp, stamp);
 					delta = ts - prevTs;
 					prevTs = ts;
-					floor = max(floor, ts);
 				}
 
 				const header = options.meta

@@ -39,6 +39,5 @@ new crate name. Wire: none.
 
 ## Required
 
-- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kaapi from
 - [k264](/quest/m2/kodecs/k264.md) - replaces kaapi's H.264 parser
 - [k265](/quest/m2/kodecs/k265.md) - replaces kaapi's H.265 parser

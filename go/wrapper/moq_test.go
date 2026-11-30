@@ -555,7 +555,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 	}
 }
 
-func TestInsertDatagramAndLargest(t *testing.T) {
+func TestWriteDatagramAndLargest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
@@ -571,18 +571,18 @@ func TestInsertDatagramAndLargest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := track.Insert(moq.Datagram{Sequence: 7, Timestamp: moq.Unscaled(7), Payload: []byte("seven")}); err != nil {
+	if err := track.Write(moq.Datagram{Timestamp: moq.Unscaled(7), Payload: []byte("seven")}); err != nil {
 		t.Fatal(err)
 	}
 	datagram, err := consumer.Recv(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if datagram == nil || datagram.Sequence != 7 || string(datagram.Payload) != "seven" {
+	if datagram == nil || datagram.Timestamp != moq.Unscaled(7) || string(datagram.Payload) != "seven" {
 		t.Fatalf("got datagram %+v", datagram)
 	}
-	if next, err := track.Append(moq.Unscaled(8), []byte("next")); err != nil || next != 8 {
-		t.Fatalf("appended at %d, err %v", next, err)
+	if err := track.Write(moq.Datagram{Timestamp: moq.Unscaled(8), Payload: []byte("next")}); err != nil {
+		t.Fatal(err)
 	}
 	if err := consumer.SetPriority(12); err != nil {
 		t.Fatal(err)

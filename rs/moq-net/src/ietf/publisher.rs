@@ -1756,7 +1756,12 @@ impl Serving {
 						.datagrams
 						.take()
 						.or_else(|| broadcast.datagrams_live(&request.msg.track_name));
-					if let Some(datagrams) = datagrams {
+					// A source that keeps the kinds apart carries a datagram beside a stream track
+					// of its name only as another track, which this draft keys the same way, so
+					// the stream track alone answers a name that has one.
+					if let Some(datagrams) = datagrams
+						&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
+					{
 						serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
 					}
 					if self.resuming {
@@ -7317,9 +7322,9 @@ impl TrackServe {
 					}
 				},
 			};
-			let datagram = match forward.consumer.poll_recv(waiter) {
+			let (datagram, wire) = match forward.consumer.poll_recv_wire(waiter) {
 				Poll::Pending => return,
-				Poll::Ready(Ok(Some(datagram))) => datagram,
+				Poll::Ready(Ok(Some(next))) => next,
 				Poll::Ready(Ok(None)) => {
 					self.datagrams = None;
 					if let Some(track) = &self.datagram_track {
@@ -7336,15 +7341,19 @@ impl TrackServe {
 					return;
 				}
 			};
+			// A datagram that crossed a legacy hop keeps its key; any other is keyed by its
+			// timestamp, as a group is by its start.
+			let key = wire.unwrap_or(datagram.timestamp.value());
 			let sent = emit_datagram(
 				&self.session,
 				self.version,
 				self.request_id.0,
 				SendOptions {
 					group: self.ranking.group.as_ref(),
-					priority: crate::priority::in_group(datagram.sequence, 0, self.ranking.order),
+					priority: crate::priority::in_group(key, 0, self.ranking.order),
 				},
 				publisher,
+				key,
 				&datagram,
 			);
 			if sent {
@@ -7362,11 +7371,12 @@ fn emit_datagram(
 	alias: u64,
 	options: SendOptions<'_, GroupOf<Transport>>,
 	publisher: i8,
+	key: u64,
 	datagram: &crate::datagram::Datagram,
 ) -> bool {
 	let body = ietf::ObjectDatagram {
 		track_alias: alias,
-		group_id: datagram.sequence,
+		group_id: key,
 		object_id: None,
 		publisher_priority: Some(super::priority::to_wire(publisher)),
 		end_of_group: true,
@@ -7374,16 +7384,13 @@ fn emit_datagram(
 		body: ietf::DatagramBody::Payload(datagram.payload.clone()),
 	};
 	let Ok(body) = body.encode_bytes(version) else {
-		tracing::debug!(
-			sequence = datagram.sequence,
-			"dropping a datagram this draft cannot encode"
-		);
+		tracing::debug!(key, "dropping a datagram this draft cannot encode");
 		return false;
 	};
 	let max = session.max_datagram_size();
 	if body.len() > max {
 		tracing::debug!(
-			sequence = datagram.sequence,
+			key,
 			size = body.len(),
 			max,
 			"dropping datagram larger than the transport limit"
@@ -11048,7 +11055,12 @@ mod serve_tests {
 			serving.track.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(None))
 		));
-		datagrams.append(crate::Timestamp::unscaled(0), &b"live"[..]).unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(
+				crate::Timestamp::unscaled(0),
+				&b"live"[..],
+			))
+			.unwrap();
 		assert!(serving.poll(&kio::Waiter::noop()).is_pending());
 		assert_eq!(session.log.datagrams.lock().unwrap().len(), 1);
 	}
@@ -11078,7 +11090,12 @@ mod serve_tests {
 				let mut serve = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, msg));
 				serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !h.log.trail().is_empty()).await;
 				if !start_paused {
-					datagrams.append(crate::Timestamp::unscaled(0), &b"before"[..]).unwrap();
+					datagrams
+						.write(crate::datagram::Datagram::new(
+							crate::Timestamp::unscaled(0),
+							&b"before"[..],
+						))
+						.unwrap();
 					serve_until(serve.as_mut(), "the datagram", || {
 						h.log.datagrams.lock().unwrap().len() == 1
 					})
@@ -11087,10 +11104,20 @@ mod serve_tests {
 				}
 				serve_until(serve.as_mut(), "demand released", || datagrams.priority().is_none()).await;
 				let sent = h.log.datagrams.lock().unwrap().len();
-				datagrams.append(crate::Timestamp::unscaled(1), &b"paused"[..]).unwrap();
+				datagrams
+					.write(crate::datagram::Datagram::new(
+						crate::Timestamp::unscaled(1),
+						&b"paused"[..],
+					))
+					.unwrap();
 				request.push(&forward_update(version, 4, true));
 				serve_until(serve.as_mut(), "resumed demand", || datagrams.priority().is_some()).await;
-				datagrams.append(crate::Timestamp::unscaled(2), &b"after"[..]).unwrap();
+				datagrams
+					.write(crate::datagram::Datagram::new(
+						crate::Timestamp::unscaled(2),
+						&b"after"[..],
+					))
+					.unwrap();
 				serve_until(serve.as_mut(), "the resumed datagram", || {
 					h.log.datagrams.lock().unwrap().len() == sent + 1
 				})
@@ -22666,8 +22693,8 @@ fn timed_end(group: &group::Consumer, frame: u64) -> Option<u64> {
 #[derive(Clone, Copy, Debug)]
 struct TimedIds {
 	start: u64,
-	/// The previous frame's ID and timestamp value.
-	prior: Option<(u64, u64)>,
+	/// The previous frame's Object ID.
+	prior: Option<u64>,
 }
 
 impl TimedIds {
@@ -22676,7 +22703,7 @@ impl TimedIds {
 	}
 
 	/// The IDs of `group` read from where its cursor sits, which follow the ID of the frame
-	/// before it, and its timestamps the highest before it, as [`Self::next`]:
+	/// before it, as [`Self::next`]:
 	/// [`Error::Unsupported`] when this copy no longer holds the frames that decide it.
 	fn at(group: &group::Consumer) -> Result<Self, Error> {
 		let prior = match group.index() {
@@ -22686,7 +22713,7 @@ impl TimedIds {
 				group.timed_frame(0).ok_or(Error::Unsupported)?;
 				None
 			}
-			index => Some(group.timed_entry(index - 1).ok_or(Error::Unsupported)?),
+			index => Some(group.timed_id(index - 1).ok_or(Error::Unsupported)?),
 		};
 		Ok(Self {
 			start: group.start,
@@ -22696,19 +22723,14 @@ impl TimedIds {
 
 	/// The lowest ID the next frame can take.
 	fn next_min(&self) -> u64 {
-		self.prior.map_or(0, |(prior, _)| prior.saturating_add(1))
+		self.prior.map_or(0, |prior| prior.saturating_add(1))
 	}
 
 	/// The next frame's ID and its `TIMESTAMP_TIE`, `None` when zero. Its `timestamp` is in
-	/// the track's timescale, which every frame a group holds is. A timestamp below the
-	/// previous one, which the draft forbids and only a lite-05/06 copy holds, goes out at the
-	/// previous one, as on lite-07 (see `lite::Clock::encode_delta`).
+	/// the track's timescale.
 	fn next(&mut self, timestamp: crate::Timestamp) -> (u64, Option<u64>) {
-		let dts = self
-			.prior
-			.map_or(timestamp.value(), |(_, prior)| prior.max(timestamp.value()));
-		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior.map(|(id, _)| id), dts);
-		self.prior = Some((id, dts));
+		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior, timestamp.value());
+		self.prior = Some(id);
 		(id, (tie > 0).then_some(tie))
 	}
 }
@@ -23886,44 +23908,6 @@ mod compression_tests {
 			assert_eq!(group_last_id_exact(&consumer, true), !headless, "headless={headless}");
 			assert!(group_last_id_exact(&consumer, false), "headless={headless}");
 		}
-	}
-
-	/// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry:
-	/// that frame goes out at the highest before it, the same whether a read starts at frame 0 or
-	/// resumes before or past it.
-	#[test]
-	fn timed_ids_raise_a_decreasing_timestamp() {
-		let ms = |ms| Timestamp::from_millis(ms).unwrap();
-		let track = track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"video",
-			track::Info {
-				legacy: true,
-				..track::Info::timed().with_timescale(Timescale::MILLI)
-			},
-		);
-		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		for at in [5, 40, 20] {
-			group.write_frame(Frame::new(ms(at), b"x".as_slice())).unwrap();
-		}
-		let mut consumer = group.consume();
-
-		// Frame 2, at 20, goes out tied at 40: ID 41 with a tie of 1.
-		let mut ids = TimedIds::new(0);
-		assert_eq!(ids.next(ms(5)), (5, None));
-		assert_eq!(ids.next(ms(40)), (40, None));
-		assert_eq!(ids.next(ms(20)), (41, Some(1)));
-
-		// A read resuming at frame 2 sends it the same.
-		consumer.skip_to(2);
-		let mut ids = TimedIds::at(&consumer).unwrap();
-		assert_eq!(ids.next(ms(20)), (41, Some(1)));
-
-		// So does one resuming past it.
-		group.write_frame(Frame::new(ms(40), b"x".as_slice())).unwrap();
-		consumer.skip_to(3);
-		let mut ids = TimedIds::at(&consumer).unwrap();
-		assert_eq!(ids.next(ms(40)), (42, Some(2)));
 	}
 
 	/// A draft-22 copy holding Objects 0 and 2 derives draft-23 timestamp IDs once a gap declares

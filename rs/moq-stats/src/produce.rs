@@ -397,6 +397,11 @@ fn since_epoch(at: Instant) -> Duration {
 	}
 }
 
+/// Unix milliseconds at `at`.
+fn unix_millis(at: kio::clock::Wall) -> u64 {
+	at.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_millis() as u64
+}
+
 impl Drain {
 	/// Announce the node's broadcast, which lives for the producer's life;
 	/// `None` if the origin refused it.
@@ -988,6 +993,7 @@ impl PrefixTrack {
 		let usage = Usage {
 			publisher: entry.publisher,
 			subscriber: entry.subscriber,
+			announced: crate::Announced::default(),
 		};
 		let add = |sum: &mut Usage| sum.add(usage);
 		let sums = tier_entry(&mut self.tiers, &entry.tier);
@@ -1080,6 +1086,8 @@ struct PathUsage {
 	publisher: Option<Traffic>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	subscriber: Option<Traffic>,
+	#[serde(skip_serializing_if = "crate::Announced::is_empty")]
+	announced: crate::Announced,
 }
 
 impl BucketTrack {
@@ -1144,6 +1152,10 @@ impl BucketTrack {
 				PathUsage {
 					publisher: publisher.then_some(entry.publisher),
 					subscriber: subscriber.then_some(entry.subscriber),
+					announced: crate::Announced {
+						publisher: entry.announced.publisher.map(unix_millis),
+						subscriber: entry.announced.subscriber.map(unix_millis),
+					},
 				},
 			));
 		}
@@ -2497,6 +2509,27 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn bucket_paths_carry_when_they_were_announced() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let before = unix_millis(kio::clock::wall());
+		let _f = feed(producer.registry(), Tier::default(), "foo/bar", false, 0, 0).await;
+		let after = unix_millis(kio::clock::wall());
+
+		let (_, broadcast) = announced(&origin).await;
+		let mut first = None;
+		for _ in 0..3 {
+			drive_tick().await;
+			let mut frame = read_bucket(&broadcast, "").await;
+			let usage = frame.tiers.remove("").unwrap_or_default().paths.remove("foo/bar");
+			let announced = usage.expect("foo/bar entry").announced;
+			let at = announced.publisher.expect("the egress announce is held");
+			assert!((before..=after).contains(&at), "{at} outside {before}..={after}");
+			assert_eq!(*first.get_or_insert(at), at, "the start holds across drains");
+			assert_eq!(announced.subscriber, None, "the local source is untagged");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn announced_decouples_from_broadcasts() {
 		// An announce with no subscription should bump announces_started but NOT broadcasts_started
 		// (which only counts sessions with an active sub).
@@ -3381,9 +3414,11 @@ mod tests {
 		tier.folded.publisher.bytes = 99;
 		tier.totals.publisher.bytes = 7;
 		tier.totals.sessions.sessions_started = 2;
+		usage.announced.subscriber = Some(1_735_689_600_000);
 		let side = PathUsage {
 			publisher: None,
 			subscriber: Some(usage.subscriber),
+			announced: usage.announced,
 		};
 		tier.paths.entries.push((Path::from_static("acme/live"), side));
 		tier.labels.entries.push((Path::from_static("acme"), presence));

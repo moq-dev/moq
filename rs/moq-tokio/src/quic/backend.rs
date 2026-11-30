@@ -692,6 +692,8 @@ impl Server {
 			tls.key_log = keylog;
 		}
 
+		// The endpoint, and so its forwards, run on the provider the served TLS was built on.
+		let provider = tls.crypto_provider().clone();
 		let mut server = driver::server::Config::new(Arc::new(tls));
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
@@ -758,6 +760,7 @@ impl Server {
 					config,
 					&server_id,
 					endpoint_config.max_udp_payload_size,
+					&provider,
 				)?);
 			}
 			endpoint_config.cid_generator = Some(Arc::new(move || {
@@ -948,8 +951,17 @@ struct Forwarding {
 }
 
 impl Forwarding {
-	fn start(config: &crate::quic::Forward, id: &ServerId, max_udp_payload_size: u16) -> Result<Self> {
+	fn start(
+		config: &crate::quic::Forward,
+		id: &ServerId,
+		max_udp_payload_size: u16,
+		provider: &crate::crypto::Provider,
+	) -> Result<Self> {
 		let key = crate::secret::Secret::read(&config.key).map_err(Error::ForwardKey)?;
+		let sha = crate::crypto::Sha256::new(provider).ok_or(Error::Config(driver::ConfigError::MissingSuite(
+			rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+		)))?;
+		let key = driver::forward::Key::new(sha, key.as_bytes());
 		let peers = driver::forward::Peers::default();
 		peers.set(read_peers(&config.peers, id, config.bind)?);
 
@@ -967,7 +979,7 @@ impl Forwarding {
 		.map_err(Error::WatchPeers)?;
 
 		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
-		let forward = driver::forward::Forward::new(socket, &id.0, peers, key.as_bytes(), max_udp_payload_size)
+		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
 		Ok(Self { forward, watcher })

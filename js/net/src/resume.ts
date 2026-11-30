@@ -161,9 +161,8 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
-// Every `track.Info` field but `unchecked` and `liveOnly`, so one added later fails to compile until
-// it is listed here. Those say how a copy arrived, not what it holds, so copies over different lite
-// versions still match. `ietf` is compared, like Rust's moq-transport `properties`.
+// Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
+// compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
 	compression: true,
 	timescale: true,
@@ -171,7 +170,7 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 	refresh: true,
 	ietf: true,
-} satisfies Record<Exclude<keyof track.Info, "unchecked" | "liveOnly">, true>) as (keyof track.Info)[];
+} satisfies Record<keyof track.Info, true>) as (keyof track.Info)[];
 
 /** Two copies claiming the same content must agree on all of it, like Rust's `Info` equality. */
 function compatible(a: track.Info, b: track.Info): boolean {
@@ -2414,6 +2413,7 @@ class Reader implements ResumeSource {
 	}
 
 	#handOut(copy: Copy, group: GroupConsumer): GroupConsumer {
+		hooks.settleIfDropping(copy.sub, group.start);
 		this.#newest = max(this.#newest ?? 0n, group.start);
 		// Another copy holding the group, now or once it lands there, is where a failure continues
 		// it, so it stays while the group is read; see #backs. Recorded even with one copy, since a
@@ -3786,6 +3786,21 @@ export class Front {
 		);
 	}
 
+	/** Whether the serving source's datagram metadata comes from an application. */
+	get localDatagrams(): boolean {
+		return this.#source?.wire.localDatagrams ?? false;
+	}
+
+	/** Whether the serving source keeps a name's stream track and datagram track apart. */
+	get distinguishesKinds(): boolean {
+		return this.#source?.wire.distinguishesKinds ?? false;
+	}
+
+	/** Whether the serving source already publishes a stream track of this name. */
+	publishesTrack(name: string): boolean {
+		return this.#source?.wire.publishesTrack(name) ?? false;
+	}
+
 	/** Join the serving source's live datagram track; it holds no cached route copies. */
 	datagrams(name: string): import("./datagram.ts").Consumer {
 		if (!this.#source) throw new NotFound(`datagram track ${name}`);
@@ -3996,6 +4011,7 @@ class FrontConsumer extends broadcast.Consumer {
 			...view,
 			datagrams: (name) => front.datagrams(name),
 			liveDatagrams: (name) => front.liveDatagrams(name),
+			publishesTrack: (name) => front.publishesTrack(name),
 			tracks: view.tracks,
 			lister: view.lister,
 			subscribe: (name, options) => front.subscribe(name, options),
@@ -4011,7 +4027,14 @@ class FrontConsumer extends broadcast.Consumer {
 			largest: (name) => front.largest(name, true),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
 		};
-		registerWire(this, { ...routed, meta: () => meta });
+		// Read from the serving source when asked, since the route may change and none serves yet.
+		const serving = (wire: BroadcastWire): BroadcastWire =>
+			Object.defineProperties(wire, {
+				localDatagrams: { get: () => front.localDatagrams, enumerable: true },
+				distinguishesKinds: { get: () => front.distinguishesKinds, enumerable: true },
+			});
+		serving(meta);
+		registerWire(this, serving({ ...routed, meta: () => meta }));
 	}
 
 	static {

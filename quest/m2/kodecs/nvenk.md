@@ -31,7 +31,3 @@ Agent decisions (2026-11-29, /quest-plan):
 
 Public API: `moq-nvenc` is replaced by `nvenk`, with the same API under the
 new crate name. Wire: none.
-
-## Required
-
-- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish nvenk from

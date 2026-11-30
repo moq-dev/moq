@@ -385,12 +385,6 @@ impl Range {
 		matches!((self.start, self.end), (Start::Time(start), Some(end)) if end < start)
 	}
 
-	/// Whether this range names a group by key, which a [legacy](crate::track::Info::legacy)
-	/// copy's upstream can't be asked by: a time start or an end.
-	pub(crate) fn names_key(&self) -> bool {
-		!self.is_empty() && (self.time().is_some() || self.end.is_some())
-	}
-
 	/// The time this range starts from, `None` when it doesn't name one.
 	pub(crate) fn time(&self) -> Option<u64> {
 		match self.start {
@@ -765,8 +759,7 @@ impl Range {
 	/// This range as a copy asked from `floor` through the exclusive `end` asks for it, and the
 	/// group it is [placed](Subscription::placed) at: as [`Self::clamped`] places it, except a
 	/// live join, which stays itself, placed at the group [`Self::clamped`] starts it at. As a
-	/// time start it would read as history, whose groups never go stale, and a Live Only copy
-	/// refuses it (see `track::Info::legacy`).
+	/// time start it would read as history, whose groups never go stale.
 	pub(super) fn asked(
 		&self,
 		floor: Option<u64>,
@@ -1181,10 +1174,9 @@ mod tests {
 			join(Some(max), Some(500)).asked(Some(10), None, at(8, Some(12))),
 			(join(Some(max), Some(11)), Some(10))
 		);
-		// With no max too, so a Live Only copy, which refuses a time start, takes it.
+		// With no max too.
 		let (asked, placed) = join(None, None).asked(Some(10), None, at(8, None));
 		assert_eq!((asked, placed), (join(None, None), Some(10)));
-		assert!(!asked.names_key());
 		assert_eq!(
 			groups(8, None).asked(Some(10), None, at(8, None)),
 			(groups(10, None), None)

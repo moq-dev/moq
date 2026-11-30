@@ -1,13 +1,13 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as clock from "@moq/clock";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { SessionCode } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
@@ -50,11 +50,17 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				while (datagrams.priority.peek() !== 17) await datagrams.priority.changed();
 				expect(info.priority).toBe(streams && alpn !== ALPN_07_WIP ? 0 : -7);
 				const stamp = Timestamp.fromMicros(1234567);
-				const key = (1n << 53n) + 1n;
-				datagrams.insert({ sequence: key, timestamp: stamp, payload: new Uint8Array([7, 8]) });
-				const received = await reader.recv();
-				expect(received?.sequence).toBe(key);
-				expect(received?.timestamp?.asMicros()).toBe(streams && alpn !== ALPN_07_WIP ? 1234000 : 1234567);
+				datagrams.write({ timestamp: stamp, payload: new Uint8Array([7, 8]) });
+				const next = await hooks.recvDatagramWire(reader);
+				const received = next?.datagram;
+				// A lite-05/06 body names its sequence, the unrescaled timestamp key; lite-07 has none.
+				expect(next?.wire).toBe(alpn === ALPN_07_WIP ? undefined : 1234567n);
+				// Lite-05/06 drop the wire timestamp, so the datagram carries its sequence as its key.
+				if (alpn === ALPN_07_WIP) expect(received?.timestamp?.asMicros()).toBe(1234567);
+				else {
+					expect(received?.timestamp?.scale).toBeUndefined();
+					expect(received?.timestamp?.key).toBe(1234567n);
+				}
 				expect(received?.payload).toEqual(new Uint8Array([7, 8]));
 				if (track) {
 					const grouped = remote.track("audio").subscribe();
@@ -140,10 +146,10 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		while (datagrams.priority.peek() !== 19) await datagrams.priority.changed();
 		// The publisher opens a track's queue after writing its DATAGRAMS_INFO, so the reader can
 		// see the info first: a datagram through each queue is what proves both are open.
-		datagrams.append(Timestamp.unscaled(0n), new Uint8Array([0]));
-		expect((await reader.recv())?.sequence).toBe(0n);
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([0]) });
+		expect((await reader.recv())?.timestamp.key).toBe(0n);
 		await second.info();
-		other.append(Timestamp.unscaled(0n), new Uint8Array([1]));
+		other.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([1]) });
 		await second.recv();
 		expect(pair.server.sendStreams.datagrams).toHaveLength(2);
 		const queue = pair.server.sendStreams.datagrams.find(
@@ -156,10 +162,10 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		expect(pair.server.sendStreams.datagrams.find((other) => other !== queue)?.sendOrder).toBe(
 			sendOrder({ priority: 31, publisher: 7 }),
 		);
-		// Type, Subscribe ID, Sequence, and the bare Timestamp each occupy one byte here.
-		datagrams.append(Timestamp.unscaled(1n), new Uint8Array(897));
-		datagrams.append(Timestamp.unscaled(2n), new Uint8Array(896));
-		expect((await reader.recv())?.sequence).toBe(2n);
+		// Type, Subscribe ID, and the bare Timestamp each occupy one byte here.
+		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: new Uint8Array(898) });
+		datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: new Uint8Array(897) });
+		expect((await reader.recv())?.timestamp.key).toBe(2n);
 	} finally {
 		second.close();
 		reader.close();
@@ -201,7 +207,7 @@ for (const alpn of [ALPN_05, ALPN_06])
 				reader.setPriority(37);
 				while (datagrams.priority.peek() !== 37) await datagrams.priority.changed();
 				grouped.close();
-				datagrams.append(Timestamp.unscaled(0n), new Uint8Array([2]));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([2]) });
 				expect((await reader.recv())?.payload).toEqual(new Uint8Array([2]));
 				datagrams.finish();
 				track.finish();
@@ -280,10 +286,10 @@ test("lite-06: a request cancelled behind the shared datagram writer sends nothi
 		await Promise.all([a.info(), b.info()]);
 		while (first.priority.peek() === undefined || second.priority.peek() === undefined)
 			await Promise.race([first.priority.changed(), second.priority.changed()]);
-		first.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+		first.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 		while (sent.length === 0) await settle();
 		// The second request now waits on the writer the first one holds.
-		second.append(Timestamp.unscaled(0n), Uint8Array.of(0xbb));
+		second.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xbb) });
 		await settle();
 		b.close();
 		while (second.priority.peek() !== undefined) await second.priority.changed();
@@ -369,10 +375,10 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 			reader.setPriority(5);
 			try {
 				while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				if (finish) datagrams.finish();
 				await reader.info();
-				if (!finish) datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+				if (!finish) datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 				expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
 				if (finish) {
 					// The end waits out the grace a late datagram gets.
@@ -386,6 +392,46 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				remote.close();
 				client.abort();
 				server.abort();
+				source.close();
+			}
+		});
+	}
+}
+
+// A lite-05/06 end covers the keys of the datagrams its subscription carried and drops everything
+// above the stream's own end, so a stream track ending below a datagram's key never waits out the
+// tail grace for a group that cannot come, whether or not anything reads the datagrams, or after
+// the datagram track finished.
+for (const alpn of [ALPN_05, ALPN_06]) {
+	for (const finishedFirst of [false, true]) {
+		test(`${alpn}, datagram track finished first ${finishedFirst}: a stream track's end covers the datagrams it carried`, async () => {
+			using clock = manual();
+			const source = new Origin();
+			const publication = source.route(path, { hidden: true });
+			const datagrams = defined(publication.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+			const track = defined(publication.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+			publication.announce();
+			const pair = createMockTransportPair(alpn);
+			const peers = await Promise.all([
+				connect({ url, transport: pair.client }),
+				accept({ url, transport: pair.server, publish: source.consume() }),
+			]);
+			const remote = wireOf(peers[0]).consume(path);
+			const grouped = remote.track("audio").subscribe();
+			try {
+				track.writeFrame({ timestamp: Timestamp.fromMillis(1), payload: new Uint8Array([9]) });
+				expect((await grouped.recvGroup())?.start).toBe(1n);
+				while (datagrams.priority.peek() !== 0) await datagrams.priority.changed();
+				// A key far above the stream's groups, which the end must cover.
+				datagrams.write({ timestamp: Timestamp.fromMillis(500), payload: new Uint8Array([1]) });
+				await clock.advance(Duration.millis(50));
+				if (finishedFirst) datagrams.finish();
+				track.finish();
+				expect(await settlesWithin(grouped.recvGroup(), clock, Duration.millis(500))).toBe(true);
+			} finally {
+				grouped.close();
+				remote.close();
+				for (const peer of peers) peer.abort();
 				source.close();
 			}
 		});
@@ -412,7 +458,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 		try {
 			await reader.info();
 			while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-			datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+			datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 			datagrams.finish();
 			expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
 			// The end waits out the grace a late datagram gets.
@@ -455,7 +501,8 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 		try {
 			await reader.info();
 			while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-			for (let i = 0; i < BURST; i++) datagrams.append(Timestamp.unscaled(i), Uint8Array.of(i));
+			for (let i = 0; i < BURST; i++)
+				datagrams.write({ timestamp: Timestamp.unscaled(i), payload: Uint8Array.of(i) });
 			datagrams.finish();
 			const counted = (async () => {
 				let count = 0;
@@ -677,10 +724,10 @@ test("lite-07: an unanswered track's datagrams don't delay another track's last"
 		const request = await requested;
 		if (!request) throw new Error("the request never reached the handler");
 		const a = request.accept({});
-		for (let i = 0; i < 40; i++) a.append(Timestamp.unscaled(i), Uint8Array.of(i));
+		for (let i = 0; i < 40; i++) a.write({ timestamp: Timestamp.unscaled(i), payload: Uint8Array.of(i) });
 		// "a"'s datagrams reach the subscriber ahead of "b"'s.
 		while (sends.peek() < 40) await sends.changed();
-		b.append(Timestamp.unscaled(0n), Uint8Array.of(9));
+		b.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(9) });
 		b.finish();
 		expect((await readerB.recv())?.payload).toEqual(Uint8Array.of(9));
 		expect(await readerB.recv()).toBeUndefined();

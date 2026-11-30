@@ -26,4 +26,12 @@ pub enum ConfigError {
 	/// The maximum UDP payload size is outside 1200 to 65527 bytes
 	#[error("max UDP payload size out of range")]
 	MaxUdpPayloadSize,
+	/// The crypto provider lacks a cipher suite the endpoint needs
+	#[error("the crypto provider lacks {0:?}")]
+	MissingSuite(rustls::CipherSuite),
+	/// The endpoint's crypto provider is not the one its server config's TLS runs on
+	///
+	/// Compared by handle: build both from the same `Arc`.
+	#[error("the server config's crypto provider is not the endpoint's")]
+	ProviderMismatch,
 }

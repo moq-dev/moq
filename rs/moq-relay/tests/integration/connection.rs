@@ -76,9 +76,10 @@ async fn largest_quic_sequence_reaches_the_subscriber() {
 			assert_eq!(got.start, key, "{alpn}");
 			let frame = got.read_frame().await.unwrap().unwrap();
 			assert_eq!(frame.payload, b"ladder".as_ref());
-			// Lite-02 carries no timestamps, so its frames arrive scale-less at their group key.
+			// Lite-02 carries no timestamps and lite-06 drops them, so their frames arrive scale-less at
+			// their group key.
 			let expected = match alpn {
-				"moq-lite-02" => moq_net::Timestamp::unscaled(key),
+				"moq-lite-02" | "moq-lite-06" => moq_net::Timestamp::unscaled(key),
 				_ => timestamp,
 			};
 			assert_eq!(frame.timestamp, expected, "{alpn}");

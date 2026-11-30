@@ -1504,7 +1504,10 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 		// Sent until one arrives: a datagram is best-effort.
 		let first = loop {
 			audio
-				.append(moq_net::Timestamp::from_millis(0).unwrap(), b"x".as_ref())
+				.write(moq_net::datagram::Datagram::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"x".as_ref(),
+				))
 				.unwrap();
 			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
 				break datagram;
