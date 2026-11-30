@@ -45,7 +45,7 @@ Decided 2026-11-29 (maintainer, /quest-plan):
   final crate names, and the cut never bumps `moq-vaapi`, `moq-nvenc`, or
   `moq-v4l` to `0.22.0` (none is exempt from the shared minor, so `just
   version` would). kopus moves now too, taking
-  [opus-safe](/quest/m3/opus-safe/README.md) with it.
+  [opus-safe](https://github.com/moq-dev/kodecs/tree/main/quest/m1/opus-safe) with it.
 
 Agent decisions:
 

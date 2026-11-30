@@ -138,7 +138,7 @@ if (androidEnabled) {
             }
         }
         sourceSets.getByName("main").jniLibs.directories.add("src/androidMain/jniLibs")
-        // sh/kt/package.sh stages the vendored Opus notice here for the AAR's classes.jar.
+        // sh/kt/package.sh stages the Opus (kopus) notice here for the AAR's classes.jar.
         sourceSets.getByName("main").resources.directories.add("src/androidMain/resources")
     }
 }

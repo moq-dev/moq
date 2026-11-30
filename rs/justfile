@@ -78,6 +78,12 @@ lint *args:
     run cargo hakari generate --diff & pids+=($!)
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
+    # Every artifact linking kopus ships LICENSE-OPUS, a copy of the resolved kopus's notice:
+    # pyproject.toml's license-files only takes a path in this tree.
+    (
+        dir=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "kopus") | .manifest_path | rtrimstr("/Cargo.toml")')
+        run cmp LICENSE-OPUS "$dir/LICENSE"
+    ) & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"

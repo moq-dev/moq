@@ -18,7 +18,6 @@ default-members = [
     "rs/kio",
     "rs/kio/macros",
     "rs/kongest",
-    "rs/kopus",
     "rs/kuic",
     "rs/hang",
     # "rs/libmoq",     # requires C toolchain
@@ -127,7 +126,7 @@ jsonwebtoken = "12"
 kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 kongest = { version = "0.1.0", path = "rs/kongest" }
-kopus = { version = "0.1.0", path = "rs/kopus" }
+kopus = "0.1.0"
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 libc = "0.2"
