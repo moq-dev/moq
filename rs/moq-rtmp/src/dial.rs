@@ -557,6 +557,11 @@ impl<S: Stream> Client<S> {
 					// data isn't forwarded.
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
+						if error || is_status_failure(&code) =>
+					{
+						return Err(anyhow::anyhow!("rtmp play ended by remote: {code}").into());
+					}
 					// The remote's clean end of the stream it plays out, after its final media.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>

@@ -1228,6 +1228,26 @@ fn publisher_can_send_video_data() {
 	}
 }
 
+/// A remote repeating its Publish.Start leaves the publish running.
+#[test]
+fn a_repeated_publish_start_is_ignored() {
+	let config = ClientSessionConfig::new();
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let (mut session, initial_results) = ClientSession::new(config.clone()).unwrap();
+	consume_results(&mut deserializer, initial_results);
+
+	perform_successful_connect("test".to_string(), &mut session, &mut serializer, &mut deserializer);
+	let stream_id = perform_successful_publish_request(&mut session, &mut serializer, &mut deserializer);
+
+	let repeat = get_publish_success_response(&mut serializer, stream_id);
+	let results = session.handle_input(&repeat.bytes[..]).unwrap();
+	assert!(results.is_empty(), "{results:?}");
+	session
+		.publish_video_data(Bytes::from_static(&[1]), RtmpTimestamp::new(0), false)
+		.unwrap();
+}
+
 #[test]
 fn publisher_can_send_audio_data() {
 	let config = ClientSessionConfig::new();

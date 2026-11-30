@@ -98,9 +98,10 @@ Two ways to serve `rtmps://`:
 `Publish::forward` tees an accepted publish: it publishes into the origin like
 `accept` and relays every message the client sends (audio, video, script data
 such as captions, enhanced-RTMP multitrack) to a remote server unchanged, with
-its timestamp. It takes the remote publish still being opened: the client hears
-it succeeded only once the remote agreed, is rejected when the remote refuses,
-and a client that leaves first drops the dial before the remote sees a publish:
+its timestamp. It takes the remote publish still being opened and starts it once
+the broadcast path is reserved: the client hears it succeeded only once the
+remote agreed, is rejected when the remote refuses, and a client that leaves
+first drops the dial unfinished:
 
 ```rust
 let dial = async {

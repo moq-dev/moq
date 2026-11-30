@@ -788,6 +788,8 @@ impl ClientSession {
 	fn handle_publish_start(&mut self) -> ClientResult {
 		match self.current_state {
 			ClientState::PublishRequested => (),
+			// A repeat changes nothing, so it must not end the publish.
+			ClientState::Publishing => return Ok(Vec::new()),
 			_ => {
 				return Err(ClientSessionError::SessionInInvalidState {
 					current_state: self.current_state.clone(),
