@@ -234,7 +234,7 @@ pub fn streams(data: &[u8]) -> bool {
 /// An ACK's ranges walk downward from its largest acknowledged packet without
 /// overlapping, which is what the decoder's block scan promises the iterator.
 pub fn frame(data: &[u8]) -> bool {
-	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data)) else {
+	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data), true) else {
 		return false;
 	};
 

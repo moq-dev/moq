@@ -107,7 +107,7 @@ pub(super) fn next_frame(bytes: &mut Bytes) -> Result<Option<Frame>, TransportEr
 			}
 		}
 		_ => {
-			let mut iter = frame::Iter::new(std::mem::take(bytes))?;
+			let mut iter = frame::Iter::new(std::mem::take(bytes), false)?;
 			let frame = iter
 				.next()
 				.expect("payload is not empty")

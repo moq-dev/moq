@@ -754,7 +754,9 @@ pub(crate) struct Iter {
 }
 
 impl Iter {
-	pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
+	/// The frames of `payload`, where RFC 10069's decode only if `multipath` was negotiated: to a
+	/// connection without it they are unknown frame types
+	pub(crate) fn new(payload: Bytes, multipath: bool) -> Result<Self, TransportError> {
 		if payload.is_empty() {
 			// "An endpoint MUST treat receipt of a packet containing no frames as a
 			// connection error of type PROTOCOL_VIOLATION."
@@ -765,15 +767,8 @@ impl Iter {
 		Ok(Self {
 			bytes: payload,
 			last_ty: None,
-			multipath: true,
+			multipath,
 		})
-	}
-
-	/// Decode RFC 10069's frames only when `negotiated`: to a connection that did not negotiate
-	/// multipath they are unknown frame types
-	pub(crate) fn multipath(mut self, negotiated: bool) -> Self {
-		self.multipath = negotiated;
-		self
 	}
 
 	/// The path ID, or path ID limit, that every multipath frame starts with
@@ -1411,7 +1406,7 @@ mod test {
 	use assert_matches::assert_matches;
 
 	fn frames(buf: Vec<u8>) -> Vec<Frame> {
-		Iter::new(Bytes::from(buf))
+		Iter::new(Bytes::from(buf), true)
 			.unwrap()
 			.collect::<Result<Vec<_>, _>>()
 			.unwrap()
@@ -1419,7 +1414,7 @@ mod test {
 
 	#[test]
 	fn padding_runs_decode_as_one_frame() {
-		let mut iter = Iter::new(Bytes::from_static(&[0, 0, 0, 0x01, 0, 0])).unwrap();
+		let mut iter = Iter::new(Bytes::from_static(&[0, 0, 0, 0x01, 0, 0]), false).unwrap();
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Padding), 3)));
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Ping), 1)));
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Padding), 2)));
@@ -1615,7 +1610,10 @@ mod test {
 			// Largest 10, no delay, one range of one packet
 			buf.extend_from_slice(&[10, 0, 0, 0]);
 			buf.extend_from_slice(field);
-			assert!(Iter::new(buf.into()).unwrap().next().unwrap().is_err(), "{field:?}");
+			assert!(
+				Iter::new(buf.into(), true).unwrap().next().unwrap().is_err(),
+				"{field:?}"
+			);
 		}
 	}
 
@@ -1806,7 +1804,7 @@ mod test {
 			encode(&mut buf);
 			Bytes::from(buf)
 		};
-		let decodes = |buf: &Bytes| Iter::new(buf.clone()).unwrap().multipath(false).all(|f| f.is_ok());
+		let decodes = |buf: &Bytes| Iter::new(buf.clone(), false).unwrap().all(|f| f.is_ok());
 
 		let plain = [
 			encoded(&|buf| Ack::encode(None, 0, &ranges, None, false, buf)),
@@ -1842,7 +1840,7 @@ mod test {
 		];
 		for buf in &multipath {
 			assert!(!decodes(buf), "{buf:x?}");
-			assert!(Iter::new(buf.clone()).unwrap().all(|f| f.is_ok()), "{buf:x?}");
+			assert!(Iter::new(buf.clone(), true).unwrap().all(|f| f.is_ok()), "{buf:x?}");
 		}
 	}
 
@@ -1880,7 +1878,7 @@ mod test {
 		let mut out = Vec::new();
 		datagram.encode(&mut out);
 		assert_eq!(out.len(), datagram.size());
-		let frame = Iter::new(Bytes::from(out)).unwrap().next().unwrap().unwrap();
+		let frame = Iter::new(Bytes::from(out), true).unwrap().next().unwrap().unwrap();
 		let Frame::Datagram(frame) = frame else {
 			panic!("{frame:?}")
 		};

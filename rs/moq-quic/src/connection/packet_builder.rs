@@ -2,7 +2,11 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Connection, SentFrames, spaces::SentPacket};
+use super::{
+	Core, SentFrames,
+	paths::{Others, Path},
+	spaces::SentPacket,
+};
 use crate::{
 	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
 	connection::ConnectionSide,
@@ -41,25 +45,26 @@ impl PacketBuilder {
 	)]
 	pub(super) fn new(
 		now: Instant,
-		path: PathId,
 		space_id: SpaceId,
 		dst_cid: ConnectionId,
 		buffer: &mut Vec<u8>,
 		buffer_capacity: usize,
 		datagram_start: usize,
 		ack_eliciting: bool,
-		conn: &mut Connection,
+		conn: &mut Core,
+		p: &mut Path,
+		others: &mut Others<'_, Path>,
 	) -> Option<Self> {
-		let version = conn.core.version.wire();
+		let version = conn.version.wire();
 		// Initiate key update if we're approaching the confidentiality limit
-		let sent_with_keys = conn.core.spaces[space_id].sent_with_keys;
+		let sent_with_keys = conn.spaces[space_id].sent_with_keys;
 		if space_id == SpaceId::Data {
-			if sent_with_keys >= conn.core.key_phase_size {
+			if sent_with_keys >= conn.key_phase_size {
 				debug!("routine key update due to phase exhaustion");
 				conn.force_key_update();
 			}
 		} else {
-			let confidentiality_limit = conn.core.spaces[space_id]
+			let confidentiality_limit = conn.spaces[space_id]
 				.crypto
 				.as_ref()
 				.unwrap()
@@ -70,6 +75,8 @@ impl PacketBuilder {
 				// We still have time to attempt a graceful close
 				conn.close_inner(
 					now,
+					p,
+					others,
 					Close::Connection(frame::ConnectionClose {
 						error_code: TransportErrorCode::AEAD_LIMIT_REACHED,
 						frame_type: None,
@@ -78,16 +85,20 @@ impl PacketBuilder {
 				)
 			} else if sent_with_keys > confidentiality_limit {
 				// Confidentiality limited violated and there's nothing we can do
-				conn.kill(TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into());
+				conn.kill(
+					p,
+					others,
+					TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
+				);
 				return None;
 			}
 		}
 
-		conn.core.spaces[space_id].sent_with_keys += 1;
-		let p = &mut conn.paths[path];
+		conn.spaces[space_id].sent_with_keys += 1;
+		let path = p.id;
 		let numbers = &mut p.spaces[space_id];
 		let exact_number = match space_id {
-			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.core.rng, numbers),
+			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.rng, numbers),
 			_ => numbers.get_tx_number(),
 		};
 
@@ -98,24 +109,20 @@ impl PacketBuilder {
 			SpaceId::Data => Header::Short {
 				dst_cid,
 				number,
-				spin: if conn.core.spin_enabled {
-					p.spin
-				} else {
-					conn.core.rng.random()
-				},
-				key_phase: conn.core.key_phase,
+				spin: if conn.spin_enabled { p.spin } else { conn.rng.random() },
+				key_phase: conn.key_phase,
 			},
 			SpaceId::Handshake => Header::Long {
 				ty: LongType::Handshake,
-				src_cid: conn.core.handshake_cid,
+				src_cid: conn.handshake_cid,
 				dst_cid,
 				number,
 				version,
 			},
 			SpaceId::Initial => Header::Initial(InitialHeader {
-				src_cid: conn.core.handshake_cid,
+				src_cid: conn.handshake_cid,
 				dst_cid,
-				token: match &conn.core.side {
+				token: match &conn.side {
 					ConnectionSide::Client { token, .. } => token.clone(),
 					ConnectionSide::Server { .. } => Bytes::new(),
 				},
@@ -124,11 +131,11 @@ impl PacketBuilder {
 			}),
 		};
 		let partial_encode = header.encode(buffer, buffer_capacity.saturating_sub(buffer.len()));
-		if conn.core.peer_params.grease_quic_bit && conn.core.rng.random() {
+		if conn.peer_params.grease_quic_bit && conn.rng.random() {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = conn.core.spaces[space_id].crypto.as_ref().unwrap();
+		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined
@@ -154,7 +161,11 @@ impl PacketBuilder {
 		{
 			buffer.truncate(partial_encode.start);
 			// Both Retry and cached address validation tokens originate from the peer.
-			conn.kill(TransportError::PROTOCOL_VIOLATION("Initial token leaves insufficient packet space").into());
+			conn.kill(
+				p,
+				others,
+				TransportError::PROTOCOL_VIOLATION("Initial token leaves insufficient packet space").into(),
+			);
 			return None;
 		}
 		debug_assert!(max_size >= min_size);
@@ -186,14 +197,16 @@ impl PacketBuilder {
 	pub(super) fn finish_and_track(
 		self,
 		now: Instant,
-		conn: &mut Connection,
+		conn: &mut Core,
+		p: &mut Path,
+		others: &Others<'_, Path>,
 		sent: Option<SentFrames>,
 		buffer: &mut Vec<u8>,
 	) {
+		debug_assert_eq!(self.path, p.id);
 		let ack_eliciting = self.ack_eliciting;
 		let exact_number = self.exact_number;
 		let space_id = self.space;
-		let path = self.path;
 		let (size, padded) = self.finish(conn, now, buffer);
 		let Some(sent) = sent else {
 			return;
@@ -206,14 +219,13 @@ impl PacketBuilder {
 
 		// Every packet counted in flight goes through the controller, which also paces it, and
 		// spends the send rate cap.
-		if let Some(cap) = conn.core.send_rate.as_mut().filter(|_| size != 0) {
+		if let Some(cap) = conn.send_rate.as_mut().filter(|_| size != 0) {
 			// Not every packet asked the cap first (a close or ACK-only one), so earn up to now
 			// before charging, or time it sat full would be credited after the charge
 			cap.refill(now);
 			cap.charge(size.into());
 		}
 		let keep_alive = conn.keep_alive_at(now);
-		let p = &mut conn.paths[path];
 		let congestion = (size != 0).then(|| {
 			p.data.congestion.on_sent(congestion::Sent {
 				now,
@@ -248,15 +260,15 @@ impl PacketBuilder {
 		}
 		if size != 0 {
 			if ack_eliciting {
-				if conn.core.permit_idle_reset {
-					conn.reset_idle_timeout(now, space_id);
+				if conn.permit_idle_reset {
+					conn.reset_idle_timeout(now, |conn| conn.max_pto(p, others, space_id));
 				}
-				conn.core.permit_idle_reset = false;
+				conn.permit_idle_reset = false;
 			}
-			conn.set_loss_detection_timer(now, path);
-			conn.core.bandwidth_probe.on_transmit(size);
+			conn.set_loss_detection_timer(now, p);
+			conn.bandwidth_probe.on_transmit(size);
 			if sent.bandwidth_probe {
-				let stats = &mut conn.paths[path].stats;
+				let stats = &mut p.stats;
 				stats.sent_bandwidth_probes += 1;
 				stats.sent_bandwidth_probe_bytes += u64::from(size);
 			}
@@ -264,14 +276,14 @@ impl PacketBuilder {
 	}
 
 	/// Encrypt packet, returning the length of the packet and whether padding was added
-	pub(super) fn finish(self, conn: &mut Connection, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
+	pub(super) fn finish(self, conn: &mut Core, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
 		let pad = buffer.len() < self.min_size;
 		if pad {
 			trace!("PADDING * {}", self.min_size - buffer.len());
 			buffer.resize(self.min_size, 0);
 		}
 
-		let space = &conn.core.spaces[self.space];
+		let space = &conn.spaces[self.space];
 		let crypto = space.crypto.as_ref().unwrap();
 		let (header_crypto, packet_crypto) = (&*crypto.header.local, &*crypto.packet.local);
 
@@ -287,9 +299,8 @@ impl PacketBuilder {
 		);
 
 		let len = buffer.len() - encode_start;
-		conn.core
-			.qlog
-			.emit_packet_sent(self.exact_number, len, self.space, now, conn.core.orig_rem_cid);
+		conn.qlog
+			.emit_packet_sent(self.exact_number, len, self.space, now, conn.orig_rem_cid);
 
 		(len, pad)
 	}

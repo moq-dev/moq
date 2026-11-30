@@ -151,7 +151,7 @@ impl Sender {
 		let mut datagram_bytes = 0;
 		let frames_in = match buf.is_empty() {
 			true => None,
-			false => Some(frame::Iter::new(Bytes::from(buf.clone())).unwrap()),
+			false => Some(frame::Iter::new(Bytes::from(buf.clone()), false).unwrap()),
 		};
 		for frame in frames_in.into_iter().flatten() {
 			match frame.unwrap() {

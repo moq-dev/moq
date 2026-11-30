@@ -2463,7 +2463,7 @@ fn migration() {
 		.captured_packets
 		.iter()
 		.filter(|payload| {
-			frame::Iter::new(Bytes::copy_from_slice(payload))
+			frame::Iter::new(Bytes::copy_from_slice(payload), true)
 				.unwrap()
 				.any(|frame| matches!(frame, Ok(Frame::PathChallenge(_))))
 		})
@@ -5438,7 +5438,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
-	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into())
+	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into(), true)
 		.unwrap()
 		.collect::<Result<Vec<_>, _>>()
 		.unwrap();

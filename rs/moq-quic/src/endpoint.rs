@@ -306,16 +306,18 @@ impl Endpoint {
 
 					None
 				}
+				// Each arm builds its whole event, so path 0's is written straight to the caller
+				RouteDatagramTo::Connection(ch, PathId::ZERO) => Some(DatagramEvent::ConnectionEvent(
+					ch,
+					ConnectionEvent(ConnectionEventInner::Datagram(event)),
+				)),
 				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
 					ch,
-					ConnectionEvent(match path {
-						PathId::ZERO => ConnectionEventInner::Datagram(event),
-						path => ConnectionEventInner::PathDatagram(Box::new(PathDatagram {
-							path,
-							local_ip,
-							datagram: event,
-						})),
-					}),
+					ConnectionEvent(ConnectionEventInner::PathDatagram(Box::new(PathDatagram {
+						path,
+						local_ip,
+						datagram: event,
+					}))),
 				)),
 			}
 		} else if event.first_decode.initial_header().is_some() {

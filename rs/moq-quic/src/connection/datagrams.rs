@@ -50,14 +50,6 @@ impl Datagrams<'_> {
 		Ok(())
 	}
 
-	/// Discard queued datagrams that no longer fit the active path.
-	pub(super) fn drop_oversized(&mut self) {
-		let Some(max_datagram_size) = self.max_size() else {
-			return;
-		};
-		self.conn.core.streams.drop_oversized_datagrams(max_datagram_size);
-	}
-
 	/// Compute the maximum size of datagrams that may be passed to [`send`](Self::send)
 	///
 	/// Returns `None` if datagrams are unsupported by the peer or disabled locally.
@@ -68,16 +60,8 @@ impl Datagrams<'_> {
 	///
 	/// Not necessarily the maximum size of received datagrams.
 	pub fn max_size(&self) -> Option<usize> {
-		// Disabling datagrams locally disables both directions.
-		self.conn.core.config.datagram.receive_buffer?;
-		// We use the conservative overhead bound for any packet number, reducing the budget by at
-		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
-		// datagrams to suffer avoidable packet loss.
-		let max_size = Datagram::max_payload(
-			(self.conn.current_mtu() as usize - self.conn.predict_1rtt_overhead(self.conn.core.data_path, None)) as u64,
-		)?;
-		let limit = Datagram::max_payload(self.conn.core.peer_params.max_datagram_frame_size?.into_inner())?;
-		Some(limit.min(max_size) as usize)
+		let conn = &*self.conn;
+		conn.core.max_datagram_size(&conn.paths[conn.core.data_path])
 	}
 
 	/// Receive an unreliable, unordered datagram
