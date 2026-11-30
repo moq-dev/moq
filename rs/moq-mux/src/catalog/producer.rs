@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
@@ -405,7 +406,7 @@ impl<E: CatalogExt> Outputs<E> {
 		let Some(msf) = msf.render(catalog, &self.msf_track.broadcast().path)? else {
 			return Ok(());
 		};
-		let group = self.msf_track.append_group(at, msf)?;
+		let group = self.msf_track.append_group(Frame::new(at, msf))?;
 		#[cfg(test)]
 		self.published[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		group.finish()?;

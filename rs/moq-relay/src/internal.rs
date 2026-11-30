@@ -1201,6 +1201,7 @@ impl EncodeMetric for Distribution {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// The traffic, listener, and io_uring series of one scrape.
 	fn render_metrics(
@@ -1939,20 +1940,23 @@ mod tests {
 		let mut egress_sub = bc.track("video").unwrap().subscribe(join).await.unwrap();
 		{
 			let mut group = pub_track
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
 					vec![0u8; 12],
-				)
+				))
 				.unwrap();
 			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 34])
+				.write_frame(Frame::new(
+					moq_net::Timestamp::from_millis(group.start).unwrap(),
+					vec![0u8; 34],
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
 		{
 			let group = pub_track
-				.append_group(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234])
+				.append_group(Frame::new(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1962,11 +1966,11 @@ mod tests {
 		// Write 56 ingress bytes into the regional-tier broadcast.
 		{
 			let group = sub_track
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(sub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
 					vec![0u8; 56],
-				)
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2029,10 +2033,10 @@ mod tests {
 			readers.push(bc.track("catalog.json").unwrap().subscribe(None).await.unwrap());
 		}
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				payload.clone(),
-			)
+			))
 			.unwrap();
 		group.finish().unwrap();
 		for reader in &mut readers {

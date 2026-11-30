@@ -36,7 +36,7 @@ export interface Info {
 export class Chunked implements Frame {
 	readonly size: number;
 	readonly timestamp: Timestamp;
-	arrived?: Instant;
+	created?: Instant;
 	// Bytes written so far, which a streaming reader waits on.
 	readonly written = new Signal(0);
 	// Settled once every byte is written (`null`), or with the failure that cut the frame short.
@@ -275,8 +275,8 @@ export class Consumer {
 	}
 
 	/** When the frame's last byte landed in this node's group; `undefined` until then. */
-	get arrived(): Instant | undefined {
-		return this.#frame.arrived;
+	get created(): Instant | undefined {
+		return this.#frame.created;
 	}
 
 	#poll(): Uint8Array | undefined | typeof WAIT {

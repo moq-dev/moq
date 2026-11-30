@@ -1,6 +1,7 @@
 // cargo run --example chat
 
 use anyhow::Context;
+use moq_net::frame::Frame;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -62,10 +63,10 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Each group is independent and the newest group(s) will be prioritized.
 	let hello = now()?;
 	// The group opens with its first frame.
-	let mut group = track.append_group(hello, bytes::Bytes::from_static(b"Hello"))?;
+	let mut group = track.append_group(Frame::new(hello, bytes::Bytes::from_static(b"Hello")))?;
 
 	// Each frame is dependent on the previous frame, so older frames are prioritized.
-	group.write_frame(hello, bytes::Bytes::from_static(b"World"))?;
+	group.write_frame(Frame::new(hello, bytes::Bytes::from_static(b"World")))?;
 	group.finish()?;
 
 	tracing::info!("wrote hello + world");
@@ -74,7 +75,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
 	// There's also a helper method to create a group with a single frame.
-	track.write_frame(now()?, bytes::Bytes::from_static(b"foobarbaz"))?;
+	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
 	tracing::info!("wrote foobarbaz");
 
 	// Sleep before exiting and closing the broadcast.

@@ -3126,6 +3126,7 @@ fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// Decode the code `local` would send on a moq-lite stream reset.
 	fn over_lite(local: &moq_net::Error) -> moq_net::Error {
@@ -3284,7 +3285,10 @@ mod tests {
 				};
 				let track = request.accept(moq_net::track::Info::default());
 				let group = track
-					.append_group(moq_net::Timestamp::unscaled(0), Bytes::from_static(b"retained"))
+					.append_group(Frame::new(
+						moq_net::Timestamp::unscaled(0),
+						Bytes::from_static(b"retained"),
+					))
 					.unwrap();
 				group.finish().unwrap();
 				self.broadcast.close();

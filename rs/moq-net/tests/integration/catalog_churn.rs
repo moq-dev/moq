@@ -10,6 +10,7 @@
 //! shrunk to the ops it needs, which the report names.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -322,19 +323,19 @@ async fn execute(version: Version, ops: &[Op]) -> Result<(), Failure> {
 			}
 			written.push(frame);
 		};
-	let mut group = track.append_group(tick(), b"snapshot".as_slice()).unwrap();
+	let mut group = track.append_group(Frame::new(tick(), b"snapshot".as_slice())).unwrap();
 	record(&group, &mut written, &mut readers, "snapshot");
 
 	for (step, op) in ops.iter().enumerate() {
 		match *op {
 			Op::Write => {
 				let payload = format!("d{step}");
-				group.write_frame(tick(), payload.as_bytes()).unwrap();
+				group.write_frame(Frame::new(tick(), payload.as_bytes())).unwrap();
 				record(&group, &mut written, &mut readers, &payload);
 			}
 			Op::NewGroup => {
 				group.finish().unwrap();
-				group = track.append_group(tick(), b"snapshot".as_slice()).unwrap();
+				group = track.append_group(Frame::new(tick(), b"snapshot".as_slice())).unwrap();
 				written.clear();
 				record(&group, &mut written, &mut readers, "snapshot");
 				// Let it reach `R`, so the newest group at the next join is unambiguous.

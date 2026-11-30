@@ -132,20 +132,20 @@ test("a frame read late keeps the instant it landed, plain, compressed, or resum
 		clock.jump(Duration.millis(1000));
 
 		const reader = plain.consume();
-		expect(reader.tryReadFrame()?.arrived).toEqual(first);
-		expect((await reader.readFrameIndex())?.arrived).toEqual(second);
+		expect(reader.tryReadFrame()?.created).toEqual(first);
+		expect((await reader.readFrameIndex())?.created).toEqual(second);
 		const stored = compressed.consume();
-		expect((await hooks.readGroupFrame(stored, true))?.frame.arrived).toEqual(first);
-		expect((await stored.readFrame())?.arrived).toEqual(second);
+		expect((await hooks.readGroupFrame(stored, true))?.frame.created).toEqual(first);
+		expect((await stored.readFrame())?.created).toEqual(second);
 
 		// A frame written in with a stamp of its own still gets this node's.
 		const forwarded = new Producer(0n);
 		forwarded.writeFrame({
 			payload: new Uint8Array([1]),
-			arrived: first,
+			created: first,
 			timestamp: Timestamp.unscaled(forwarded.start),
 		});
-		expect(forwarded.consume().tryReadFrame()?.arrived).toEqual(clock.now());
+		expect(forwarded.consume().tryReadFrame()?.created).toEqual(clock.now());
 
 		// A resumed read takes the stamp the replacement copy holds, not when it was adopted.
 		const failing = new Producer(0n);
@@ -168,7 +168,7 @@ test("a frame read late keeps the instant it landed, plain, compressed, or resum
 		await resumed.readFrame();
 		clock.jump(Duration.millis(1000));
 		failing.abort(new Error("copy failed"));
-		expect((await resumed.readFrame())?.arrived).toEqual(landed);
+		expect((await resumed.readFrame())?.created).toEqual(landed);
 
 		for (const producer of [plain, compressed, forwarded, replacement]) producer.finish();
 	} finally {
@@ -188,8 +188,8 @@ test("a group read late keeps the instant it joined, alone, on a track, or resum
 		live.writeFrame(textFrame("a"));
 		clock.jump(Duration.millis(1000));
 
-		expect(alone.consume().arrived).toEqual(created);
-		expect((await subscriber.recvGroup())?.arrived).toEqual(created);
+		expect(alone.consume().created).toEqual(created);
+		expect((await subscriber.recvGroup())?.created).toEqual(created);
 
 		// A resumed read keeps the original group's arrival, not the replacement copy's.
 		const original = clock.now();
@@ -213,7 +213,7 @@ test("a group read late keeps the instant it joined, alone, on a track, or resum
 		await resumed.readFrame();
 		failing.abort(new Error("copy failed"));
 		expect((await resumed.readFrame())?.payload).toEqual(textFrame("b").payload);
-		expect(resumed.arrived).toEqual(original);
+		expect(resumed.created).toEqual(original);
 
 		for (const producer of [alone, live, replacement]) producer.finish();
 		subscriber.close();
@@ -682,7 +682,7 @@ test("a frame many times the tail streams through a reader that keeps up", async
 	}
 	open.finish();
 	expect(await frame?.readChunk()).toBeUndefined();
-	expect(frame?.arrived).toBeDefined();
+	expect(frame?.created).toBeDefined();
 	// The head was shed, so nobody can read it whole any more.
 	await expect(producer.consume().readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 	producer.finish();

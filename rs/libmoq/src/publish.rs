@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -1240,7 +1241,7 @@ impl Publish {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		let group = raw
 			.inner
-			.append_group(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.append_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
@@ -1255,7 +1256,7 @@ impl Publish {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		let group = raw
 			.inner
-			.create_group(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
@@ -1271,7 +1272,7 @@ impl Publish {
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		raw.inner
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1545,7 +1546,7 @@ impl Publish {
 		group
 			.as_mut()
 			.ok_or(Error::GroupNotFound)?
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 

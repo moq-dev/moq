@@ -368,6 +368,7 @@ async fn decode_group(
 mod tests {
 	use super::*;
 	use crate::testing::*;
+	use moq_net::frame::Frame;
 
 	/// A feed of a 320x240 avc3 source track named `video`, decoded in software.
 	fn feed(source: &moq_net::broadcast::Producer) -> Feed {
@@ -526,7 +527,10 @@ mod tests {
 		let mut corrupt = media_group(&track, Open::Create, frames(0, 2));
 		// A truncated container timestamp: no hang frame at all.
 		corrupt
-			.write_frame(moq_net::Timestamp::from_micros(66_666).unwrap(), &[0xffu8][..])
+			.write_frame(Frame::new(
+				moq_net::Timestamp::from_micros(66_666).unwrap(),
+				&[0xffu8][..],
+			))
 			.unwrap();
 		extend(&mut corrupt, frames(3, 2));
 		corrupt.finish().unwrap();

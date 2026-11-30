@@ -2652,10 +2652,10 @@ mod tests {
 			.create_track("video", timed())
 			.expect("create track");
 		let group = track
-			.append_group(
+			.append_group(moq_net::frame::Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				b"hello".as_ref(),
-			)
+			))
 			.expect("append group");
 		group.finish().expect("finish group");
 

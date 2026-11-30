@@ -8,6 +8,7 @@
 #![cfg(feature = "quic")]
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 use std::task::Poll;
@@ -570,10 +571,10 @@ fn lite_session_over_webtransport() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 

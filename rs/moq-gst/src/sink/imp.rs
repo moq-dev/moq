@@ -1339,6 +1339,7 @@ fn observe_caps(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use std::sync::Arc;
 
 	use super::super::MediaContainer;
@@ -2493,7 +2494,7 @@ mod tests {
 		let consumer = broadcast.consume();
 		let track = broadcast.create_track("video", None).unwrap();
 		track
-			.append_group(moq_net::Timestamp::unscaled(0), bytes::Bytes::new())
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), bytes::Bytes::new()))
 			.unwrap()
 			.finish()
 			.unwrap();

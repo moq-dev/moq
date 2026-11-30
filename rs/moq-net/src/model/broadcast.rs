@@ -1597,6 +1597,7 @@ impl Consumer {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::frame::Frame;
 
 	#[test]
 	fn a_subscription_is_registered_before_its_request_is_visible() {
@@ -1761,7 +1762,7 @@ mod test {
 		let track = producer.create_track("a", crate::track::Info::default()).unwrap();
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
 			.unwrap();
 		let mut handle = consumer.track("a").unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1976,7 +1977,9 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		let mut subscriber = video.subscribe(None);
 		let mut writing = video.append_next().unwrap();
-		writing.write_frame(crate::Timestamp::ZERO, &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..]))
+			.unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
 		let mut group = subscriber.assert_group();
@@ -2181,7 +2184,7 @@ mod test {
 		let track = consumer.track("media").unwrap().subscribe(None);
 		let first = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut group = first.create_empty(crate::group::Info { start: 8 }).unwrap();
-		group.write_frame(at(1000), b"a".as_slice()).unwrap();
+		group.write_frame(Frame::new(at(1000), b"a".as_slice())).unwrap();
 		group.finish().unwrap();
 		let first = first.finish().unwrap();
 		drop((first, track));
@@ -2190,7 +2193,7 @@ mod test {
 		let second = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut group = second.append_next().unwrap();
 		assert_eq!(group.start, 0);
-		group.write_frame(at(500), b"b".as_slice()).unwrap();
+		group.write_frame(Frame::new(at(500), b"b".as_slice())).unwrap();
 		// Nobody reads it when it goes, so nothing asks for it again.
 		drop((track, group, second));
 
@@ -2511,7 +2514,9 @@ mod test {
 		assert!(futures::poll!(subscribing.as_mut()).is_pending());
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		kio::clock::sim::yield_now().await;
 		assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
 
@@ -2531,7 +2536,9 @@ mod test {
 		let subscribing = track.subscribe(None);
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		drop(staged);
 		assert!(matches!(subscribing.await, Err(Error::Dropped)));
 	}
@@ -2546,7 +2553,7 @@ mod test {
 		let staged = request.stage(crate::track::Info::timed());
 		let mut group = staged.append_next().unwrap();
 		drop(staged);
-		let write = group.write_frame(crate::Timestamp::ZERO, b"x".as_slice());
+		let write = group.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()));
 		assert!(matches!(write, Err(Error::Dropped)), "{write:?}");
 	}
 
@@ -2781,7 +2788,7 @@ mod test {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = fetch.await.unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2887,7 +2894,7 @@ mod test {
 		let track = dynamic.assert_request().accept(crate::track::Info::timed());
 		drop(first);
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 
 		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2967,7 +2974,7 @@ mod test {
 		let track = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut reader = reader.await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -3009,7 +3016,7 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -3030,8 +3037,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 		assert_eq!(
 			handle.resume_position(),
@@ -3052,8 +3059,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		dynamic.assert_request().reject(Error::Unroutable);
@@ -3117,13 +3124,13 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut again = next.create_empty(crate::group::Info { start: 0 }).unwrap();
-		again.write_frame(at(0), b"a".as_slice()).unwrap();
+		again.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
 		let stopped = Some(crate::track::Position { group: 0, frame: 2 });
 		assert_eq!(handle.resume_position(), stopped);
 		drop((next, again));

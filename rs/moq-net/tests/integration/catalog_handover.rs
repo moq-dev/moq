@@ -12,6 +12,7 @@
 //! no catalog.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -137,7 +138,7 @@ impl Topology {
 
 	fn write(&mut self, payload: &str) {
 		let at = Timestamp::from_millis(self.written.len() as u64 * 10).unwrap();
-		self.group.write_frame(at, payload.as_bytes()).unwrap();
+		self.group.write_frame(Frame::new(at, payload.as_bytes())).unwrap();
 		self.written.push(payload.to_string());
 	}
 

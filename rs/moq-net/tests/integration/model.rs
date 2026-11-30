@@ -1,5 +1,6 @@
 //! The explicit-time model works without async helpers or a runtime.
 
+use moq_net::frame::Frame;
 use moq_net::{Error, Timestamp, broadcast, frame, origin, track};
 use std::task::Poll;
 
@@ -27,7 +28,7 @@ fn origin_front_serves_media_with_only_explicit_polls() {
 		)
 		.unwrap();
 	let group = track
-		.create_group(Timestamp::from_millis(7).unwrap(), b"media")
+		.create_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"media"))
 		.unwrap();
 	group.finish().unwrap();
 	broadcast.announce().unwrap();

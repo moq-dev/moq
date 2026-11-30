@@ -211,6 +211,7 @@ async fn read_commands(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use std::time::Duration;
 
 	use super::*;
@@ -327,7 +328,10 @@ mod tests {
 
 		let group = broken
 			.track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"not json".to_vec())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				b"not json".to_vec(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let Command::Left { viewer } = recv(&mut rx).await else {

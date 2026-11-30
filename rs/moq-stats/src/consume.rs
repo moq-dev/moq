@@ -140,6 +140,7 @@ impl BucketConsumer {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -214,10 +215,10 @@ mod tests {
 		async fn write(&mut self, bytes: usize) {
 			let group = self
 				.track
-				.append_group(
+				.append_group(Frame::new(
 					Timestamp::from_millis(self.track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 					vec![0u8; bytes],
-				)
+				))
 				.unwrap();
 			group.finish().unwrap();
 			let mut group = self.sub.recv_group().await.unwrap().unwrap();

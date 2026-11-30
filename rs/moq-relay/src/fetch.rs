@@ -49,6 +49,7 @@ pub(crate) async fn fetch_group(track: &moq_net::track::Consumer, start: Option<
 mod test {
 	use super::*;
 	use futures::FutureExt;
+	use moq_net::frame::Frame;
 
 	/// A newest group whose first frame is still arriving is still the newest group, and keeps
 	/// arriving while it is read.
@@ -56,7 +57,9 @@ mod test {
 	fn the_newest_group_can_be_arriving() {
 		let broadcast = moq_net::broadcast::Info::default().produce();
 		let track = broadcast.create_track("t", moq_net::track::Info::default()).unwrap();
-		let first = track.append_group(moq_net::Timestamp::unscaled(0), &b"a"[..]).unwrap();
+		let first = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"a"[..]))
+			.unwrap();
 		first.finish().unwrap();
 		let _arriving = track
 			.append_frame(moq_net::frame::Info {
