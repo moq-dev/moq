@@ -6,7 +6,7 @@
 //! under where the feed starts, or accounted for by the arrival ledger without being cached
 //! (evicted, or a gap the feed skipped). A hole the ledger still waits for is deferred and
 //! judged again as the feed moves, or once its wait ends: the arrival grace, bounded by
-//! [`ledger::GRACE`] when nothing else bounds it, so every hole is asked in finite time.
+//! [`crate::ledger::GRACE`] when nothing else bounds it, so every hole is asked in finite time.
 //!
 //! Each key is judged once, except a group evicted after the reader judged it cached or a
 //! fill answered it, and before it took it: a miss again, asked again however often it is
@@ -36,7 +36,6 @@ use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
 use super::{Drift, Hole, Order, Position, TrackState};
-use crate::ledger;
 
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
@@ -1019,7 +1018,7 @@ impl Misses {
 		if unchanged && self.deferred.runs.is_empty() {
 			return asks;
 		}
-		let grace = state.miss_grace();
+		let grace = state.arrival_grace();
 		// A gap the feed stopped covering may lie above every arrival, where the arrival walk never
 		// reaches, so a change in what is awaited is judged whole.
 		if !reawait && self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
@@ -1839,7 +1838,7 @@ impl Misses {
 			for run in left.iter() {
 				self.refused.insert(run.clone());
 				self.deferred
-					.insert(run.clone(), state.arrivals.folds_at(run.start, state.miss_grace()));
+					.insert(run.clone(), state.arrivals.folds_at(run.start, state.arrival_grace()));
 			}
 		}
 		lost
@@ -2065,17 +2064,6 @@ impl Inboxes {
 }
 
 impl TrackState {
-	/// How long a hole the live feed may still deliver is waited for before it is a miss:
-	/// the arrival grace, or [`ledger::GRACE`] when nothing bounds that on a legacy copy, so
-	/// every hole is asked or given up in finite time. A local track or a copy whose wire names
-	/// every start uses no timer.
-	pub(super) fn miss_grace(&self) -> Duration {
-		match self.arrival_grace() {
-			Duration::MAX if !self.proven && self.anchors.received() => ledger::GRACE,
-			grace => grace,
-		}
-	}
-
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far
 	/// the feed got, and the groups below it a subscription still feeds above the newest
 	/// group, awaited instead. A copy's holes in the history it reached that no subscription
@@ -2147,7 +2135,7 @@ impl TrackState {
 	/// promise: a group below it may still arrive.
 	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::clock::Instant, fetch: bool) -> Unfed {
 		let mut out = Unfed::default();
-		let grace = self.miss_grace();
+		let grace = self.arrival_grace();
 		// Delivered, so no verdict on the feed: a reader that never took one asks for it again.
 		let fed = |arrived: ops::Range<u64>, out: &mut Unfed| {
 			out.never.insert(arrived.clone());
@@ -2165,9 +2153,17 @@ impl TrackState {
 			fed(hole, &mut out);
 			return out;
 		}
-		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
+		let judge = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
 			Some(at) if at <= now => out.never.insert(groups),
 			folds => out.awaited.push((groups, folds)),
+		};
+		// A gap across what a proven ledger forgot is given up only below it: the feed still owes the rest.
+		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.forgotten() {
+			Some(below) if groups.start < below && below < groups.end => {
+				judge(groups.start..below, out);
+				judge(below..groups.end, out);
+			}
+			_ => judge(groups, out),
 		};
 		let mut rest = RangeSet::new();
 		rest.insert(hole.clone());

@@ -1,6 +1,6 @@
-//! The endpoint: one socket, many moq-quic connections.
+//! The endpoint: one socket, many kuic connections.
 //!
-//! moq-quic's own [`moq_quic::endpoint::Endpoint`] is the routing table: it parses
+//! kuic's own [`kuic::endpoint::Endpoint`] is the routing table: it parses
 //! each datagram, hands it to the connection its destination id names, mints
 //! and retires ids as peers consume them, and answers an unsupported version
 //! itself. What is left for us is the socket, the accept backlog, and a driver
@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::task::Poll;
 
 use bytes::BytesMut;
-use moq_quic::{
+use kuic::{
 	Transmit,
 	endpoint::{ConnectionHandle, DatagramEvent, Dial, Incoming, Received},
 };
@@ -43,11 +43,11 @@ pub(crate) struct Inner {
 	socket: Rc<udp::Socket>,
 	local: SocketAddr,
 	/// The routing table, and the server configuration it accepts with.
-	endpoint: RefCell<moq_quic::endpoint::Endpoint>,
+	endpoint: RefCell<kuic::endpoint::Endpoint>,
 	accepting: RefCell<Option<Accepting>>,
 	/// Every live connection, looked up per received datagram.
 	///
-	/// FxHash rather than SipHash: moq-quic hands out the handle, and it
+	/// FxHash rather than SipHash: kuic hands out the handle, and it
 	/// owns connection-id routing (and its hasher choices) itself, so nothing
 	/// a peer picks reaches this map.
 	conns: RefCell<FxHashMap<ConnectionHandle, connection::Shared>>,
@@ -98,7 +98,7 @@ impl Endpoint {
 		let server = match &config.server {
 			Some(server) => {
 				let mut server = super::server_config(server)?;
-				// moq-quic buffers half-open handshakes itself, so it enforces
+				// kuic buffers half-open handshakes itself, so it enforces
 				// the same bound the accept queue does.
 				server.max_incoming = config.backlog;
 				Some(server)
@@ -109,7 +109,7 @@ impl Endpoint {
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
-		let endpoint = moq_quic::endpoint::Endpoint::new(
+		let endpoint = kuic::endpoint::Endpoint::new(
 			super::endpoint_config(socket.shard(), config.reset_secret, server),
 			true,
 		)?;
@@ -283,7 +283,7 @@ impl Inner {
 		// Every datagram in this receive opens under one DIT toggle rather than one per rind call.
 		let _dit = moq_crypto::cpu::Dit::hold();
 
-		// moq-quic takes each datagram as an owned `BytesMut`: copy the whole
+		// kuic takes each datagram as an owned `BytesMut`: copy the whole
 		// completion out of the receive pool once and split it per datagram.
 		// The last one is taken whole, since a split makes the allocation
 		// shared, which a lone datagram has no use for.
@@ -305,7 +305,7 @@ impl Inner {
 				false => std::mem::take(&mut payload),
 			};
 			buf.clear();
-			// The local address lets moq-quic answer from the one the peer
+			// The local address lets kuic answer from the one the peer
 			// reached, which a wildcard bind on a multihomed host needs.
 			let received = Received {
 				remote: from,
@@ -461,7 +461,7 @@ impl Inner {
 	}
 
 	/// Register `conn`, spawn its driver, and arrange its teardown.
-	fn launch(self: &Rc<Self>, key: ConnectionHandle, conn: moq_quic::connection::Connection) -> connection::Shared {
+	fn launch(self: &Rc<Self>, key: ConnectionHandle, conn: kuic::connection::Connection) -> connection::Shared {
 		let peer = conn.remote_address();
 		let (shared, driver) = connection::launch(&self.owner, self.socket.clone(), Rc::downgrade(self), key, conn);
 		self.conns.borrow_mut().insert(key, shared.clone());
@@ -480,8 +480,8 @@ impl Inner {
 	pub(crate) fn on_connection_event(
 		&self,
 		key: ConnectionHandle,
-		event: moq_quic::EndpointEvent,
-	) -> Option<moq_quic::ConnectionEvent> {
+		event: kuic::EndpointEvent,
+	) -> Option<kuic::ConnectionEvent> {
 		self.endpoint.borrow_mut().handle_event(key, event)
 	}
 
@@ -494,7 +494,7 @@ impl Inner {
 	}
 
 	/// A send to `addr` found no route: tell every connection to that peer,
-	/// and moq-quic decides which of them give up.
+	/// and kuic decides which of them give up.
 	fn unreachable(&self, addr: SocketAddr, err: &std::io::Error) {
 		tracing::debug!(%addr, %err, "no route to the peer");
 		let conns: Vec<connection::Shared> = {

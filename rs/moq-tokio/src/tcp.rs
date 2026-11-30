@@ -609,7 +609,7 @@ mod tests {
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)
 		});
-		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url).established())
+		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
 			.await
 			.expect("dial timed out");
 		if dialed.is_err() {
@@ -645,12 +645,12 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone())
 		};
-		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false).established()).await;
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
 		assert!(
 			matches!(untrusted, Ok(Err(_))),
 			"an untrusted certificate must be refused"
 		);
-		let session = kio::clock::timeout(Duration::from_secs(5), dial(true).established())
+		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
 			.await
 			.expect("trusted dial timed out")
 			.expect("trusted dial failed");

@@ -28,7 +28,7 @@ that Chromium acknowledged every such RESET_STREAM.
 
 A minimal repro is a WebTransport server that opens a unidirectional stream,
 writes a few bytes, and resets it with a code about a millisecond later, and a
-page that reads it: Chromium's read never settles. `moq-quic` can serve it.
+page that reads it: Chromium's read never settles. `kuic` can serve it.
 Search crbug.com for an existing report first and attach the patch there; if
 none exists, the patch description carries the repro.
 

@@ -3220,6 +3220,9 @@ export class Subscriber {
 				return;
 			}
 			if (entry.sent !== sent) continue;
+			// The copy's own tail settles with the subscription's, which its readers wait on, whatever
+			// fill is still out.
+			hooks.settleTail(entry.track);
 			// Fills still ask through this subscription, which a FIN would leave no way to update.
 			if (!entry.fills || entry.fills.isEmpty() || hooks.trackReleased(entry.track).peek() !== undefined) break;
 			await race([Signal.race(entry.fillsChanged), hooks.trackReleased(entry.track)]);

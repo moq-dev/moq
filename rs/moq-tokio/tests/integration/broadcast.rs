@@ -1436,11 +1436,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 	// a background redial would re-announce behind them.
 	let session = kio::clock::timeout(
 		TIMEOUT,
-		client
-			.with_subscriber(sub_origin)
-			.with_reconnect(false)
-			.connect(url)
-			.established(),
+		client.with_subscriber(sub_origin).with_reconnect(false).connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -2341,10 +2337,9 @@ async fn reconnect_stops_on_websocket_unauthorized() {
 	let client = client_config.init(Default::default()).expect("failed to init client");
 	let url: url::Url = format!("ws://{addr}").parse().unwrap();
 
-	let reconnect = client.connect(url);
-	let err = kio::clock::timeout(TIMEOUT, reconnect.closed())
+	let err = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
-		.expect("reconnect close timed out")
+		.expect("connect timed out")
 		.expect_err("reconnect unexpectedly succeeded");
 	assert_connect_error(&err, moq_tokio::ConnectError::Unauthorized);
 
@@ -2383,7 +2378,7 @@ async fn one_shot_goaway_ends_the_connection() {
 	});
 
 	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
 		.await
 		.expect("a one-shot GOAWAY must end the connection, not wait for the peer")
 		.expect("leaving on request is a clean close, not an error");
@@ -2431,7 +2426,7 @@ async fn one_shot_connect_surfaces_the_session_close() {
 		.expect("failed to init client")
 		.with_reconnect(false);
 
-	let connection = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");
@@ -2496,7 +2491,7 @@ async fn a_dead_session_unannounces_while_the_reconnect_retries() {
 	client_config.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 	let client = client_config.init(Default::default()).expect("failed to init client");
 
-	let connection = kio::clock::timeout(TIMEOUT, client.with_subscriber(sub_origin).connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.with_subscriber(sub_origin).connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");
@@ -3142,7 +3137,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 
@@ -3175,7 +3170,7 @@ async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
 	let client = client_config.init(Default::default()).expect("failed to init client");
 
 	let connection = client.connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
 		.await
 		.expect("the loop reset its give-up window instead of exhausting it")
 		.expect_err("a flapping peer must exhaust the retry window");
@@ -3235,12 +3230,13 @@ async fn reconnect_ends_on_a_first_session_rejection() {
 		});
 
 		let connection = test_client().connect(url);
-		kio::clock::timeout(TIMEOUT, connection.closed())
+		let monitor = connection.monitor();
+		kio::clock::timeout(TIMEOUT, connection)
 			.await
 			.unwrap_or_else(|_| panic!("{code:?} kept the loop redialing"))
 			.expect_err("a rejected first session must surface as an error");
 		assert_eq!(
-			connection.connects(),
+			monitor.state().connects,
 			0,
 			"{code:?} showed the refused session as connected"
 		);
@@ -3280,10 +3276,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 	config.tls.insecure = Some(true);
 	config.backoff.healthy = Some(HEALTHY.into());
 	let connection = config.init(Default::default()).unwrap().connect(url);
-	let connection = kio::clock::timeout(TIMEOUT, connection.established())
-		.await
-		.unwrap()
-		.unwrap();
+	let connection = kio::clock::timeout(TIMEOUT, connection).await.unwrap().unwrap();
 	kio::clock::timeout(TIMEOUT, accepts.recv()).await.unwrap().unwrap();
 	kio::clock::sleep(HEALTHY).await;
 	end_first.send(()).unwrap();
@@ -3312,7 +3305,7 @@ async fn one_shot_surfaces_a_session_level_rejection() {
 	});
 
 	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, connection)
 		.await
 		.expect("close timed out")
 		.expect_err("a rejected session must surface as an error");
@@ -3340,7 +3333,7 @@ async fn abort_carries_its_code_to_the_peer() {
 		Ok::<_, anyhow::Error>(())
 	});
 
-	let connection = kio::clock::timeout(TIMEOUT, test_client().connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, test_client().connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");

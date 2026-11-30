@@ -1,15 +1,15 @@
 # drill: tests::long_header_packets_fit_a_large_mtu
 # expect: RFC 9000 §8.1
-# package: moq-quic
+# package: kuic
 # target: --lib
 #
-# Restores the anti-amplification check moq-quic inherited from quinn: any budget
+# Restores the anti-amplification check kuic inherited from quinn: any budget
 # left lets a whole path-MTU datagram through. A server whose path MTU is past
 # what three times the client's Initial allows overshoots the limit while every
 # byte still arrives, so only the rule checker sees it.
-diff --git a/rs/moq-quic/src/connection/mod.rs b/rs/moq-quic/src/connection/mod.rs
---- a/rs/moq-quic/src/connection/mod.rs
-+++ b/rs/moq-quic/src/connection/mod.rs
+diff --git a/rs/kuic/src/connection/mod.rs b/rs/kuic/src/connection/mod.rs
+--- a/rs/kuic/src/connection/mod.rs
++++ b/rs/kuic/src/connection/mod.rs
 @@ -583,9 +583,7 @@
  		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
  		// smaller one still goes out, so a path MTU past the whole budget cannot stall the

@@ -181,7 +181,7 @@ async fn stopping_the_group_closes_its_sessions() {
 	quic.ping_interval = None;
 	let client = connect.init(quic).unwrap().with_reconnect(false);
 	let url: url::Url = format!("https://{addr}/").parse().unwrap();
-	let session = client.connect(url).established().await.expect("connect");
+	let session = client.connect(url).await.expect("connect");
 
 	group.shutdown().await;
 	kio::clock::timeout(std::time::Duration::from_secs(5), session.closed())
@@ -827,7 +827,6 @@ async fn rotated_identity_reaches_every_worker() {
 				let url: url::Url = format!("https://{addr}/").parse().unwrap();
 				let session = client
 					.connect(url)
-					.established()
 					.await
 					.expect("handshake must match the shared fingerprint");
 				let (worker, served) = recv.recv().await.unwrap();

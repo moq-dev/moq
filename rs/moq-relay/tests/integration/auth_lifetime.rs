@@ -317,8 +317,7 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		client()
 			.with_publisher(pub_origin.consume())
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timeout")
@@ -332,8 +331,7 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		client()
 			.with_subscriber(sub_origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("subscriber connect timeout")
@@ -383,8 +381,7 @@ async fn assert_refused_with(client: moq_tokio::Client, url: &url::Url) {
 		client
 			.with_subscriber(origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("connect timeout");
@@ -629,8 +626,7 @@ async fn a_configured_token_is_the_connection_credential() {
 			client
 				.with_reconnect(false)
 				.with_subscriber(moq_tokio::origin::spawn())
-				.connect(url)
-				.established(),
+				.connect(url),
 		)
 		.await
 		.expect("connect timeout")
@@ -741,8 +737,7 @@ async fn a_moved_tier_retags_the_live_session() {
 		client()
 			.with_publisher(pub_origin.consume())
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timeout")
@@ -756,8 +751,7 @@ async fn a_moved_tier_retags_the_live_session() {
 		client()
 			.with_subscriber(sub_origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("subscriber connect timeout")
@@ -880,8 +874,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			client()
 				.with_publisher(pub_origin.consume())
 				.with_reconnect(false)
-				.connect(url.clone())
-				.established(),
+				.connect(url.clone()),
 		)
 		.await
 		.expect("publisher connect timeout")
@@ -894,8 +887,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			client()
 				.with_subscriber(sub_origin)
 				.with_reconnect(false)
-				.connect(url.clone())
-				.established(),
+				.connect(url.clone()),
 		)
 		.await
 		.expect("subscriber connect timeout")
@@ -1081,8 +1073,7 @@ async fn http_routes_hold_a_lease() {
 		client()
 			.with_publisher(pub_origin.consume())
 			.with_reconnect(false)
-			.connect(room_url("ws", port))
-			.established(),
+			.connect(room_url("ws", port)),
 	)
 	.await
 	.expect("publisher connect timeout")
@@ -1097,8 +1088,7 @@ async fn http_routes_hold_a_lease() {
 		client()
 			.with_subscriber(sub_origin)
 			.with_reconnect(false)
-			.connect(room_url("ws", port))
-			.established(),
+			.connect(room_url("ws", port)),
 	)
 	.await
 	.expect("subscriber connect timeout")
@@ -1390,8 +1380,7 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 		mtls_client()
 			.with_publisher(origin.consume())
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("connect timeout")
@@ -1502,8 +1491,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 		TIMEOUT,
 		client(false)
 			.with_subscriber(moq_tokio::origin::spawn())
-			.connect(url(peers))
-			.established(),
+			.connect(url(peers)),
 	)
 	.await
 	.expect("connect timeout");
@@ -1521,10 +1509,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 			.expect("create");
 		let session = kio::clock::timeout(
 			TIMEOUT,
-			client(true)
-				.with_publisher(origin.consume())
-				.connect(url(addr))
-				.established(),
+			client(true).with_publisher(origin.consume()).connect(url(addr)),
 		)
 		.await
 		.expect("connect timeout")
@@ -1585,8 +1570,7 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<u64> {
 			.expect("client init")
 			.with_publisher(peer.consume())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -1906,7 +1890,7 @@ async fn connect_through_embedded_admission(
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let admissions = relay.admissions().expect("an empty [auth] hands over the admissions");
 	let url = room_url("tcp", port);
-	let connecting = tokio::spawn(async move { client().with_reconnect(false).connect(url).established().await });
+	let connecting = tokio::spawn(async move { client().with_reconnect(false).connect(url).await });
 	(relay, admissions, connecting)
 }
 
@@ -2063,8 +2047,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			TIMEOUT,
 			client()
 				.with_publisher(origin.consume())
-				.connect(room_url(scheme, port))
-				.established(),
+				.connect(room_url(scheme, port)),
 		)
 		.await
 		.unwrap()
@@ -2073,10 +2056,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		let read = received.consume();
 		let subscriber = kio::clock::timeout(
 			TIMEOUT,
-			client()
-				.with_subscriber(received)
-				.connect(room_url(scheme, port))
-				.established(),
+			client().with_subscriber(received).connect(room_url(scheme, port)),
 		)
 		.await
 		.unwrap()
@@ -2177,7 +2157,6 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 		.clone()
 		.with_publisher(origin.consume())
 		.connect(room_url("tcp", port))
-		.established()
 		.await
 		.unwrap();
 	let received = moq_tokio::origin::spawn();
@@ -2185,7 +2164,6 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	let subscriber = client
 		.with_subscriber(received)
 		.connect(room_url("tcp", port))
-		.established()
 		.await
 		.unwrap();
 	let token = publisher.auth().add("shared").unwrap();
@@ -2279,7 +2257,6 @@ async fn relay_request_limits_distinguish_clients_and_peers() {
 				.with_publisher(origin.consume())
 				.with_reconnect(false)
 				.connect(room_url(scheme, port))
-				.established()
 				.await
 				.unwrap();
 			let _first = origin.route("one", moq_net::origin::RouteOptions::default()).unwrap();
@@ -2366,8 +2343,7 @@ async fn websocket_publisher_role_is_refused_by_a_subscribe_only_grant() {
 		client()
 			.with_publisher(origin.consume())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("publisher handshake timed out");
@@ -2397,7 +2373,7 @@ async fn websocket_unauthorized_ends_a_first_session() {
 	script.on_connect(Answer::Status(401));
 	let (port, relay) = spawn_ws_relay(build_auth(script.spawn().await)).await;
 	let connection = client().with_reconnect(true).connect(room_url("ws", port));
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, connection)
 		.await
 		.expect("the refusal kept the loop redialing")
 		.expect_err("the refusal ended the loop cleanly");

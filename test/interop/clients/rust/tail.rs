@@ -139,12 +139,7 @@ async fn main() -> anyhow::Result<()> {
 					.create_datagrams("tail", moq_net::datagram::Info::default())
 					.context("the track already exists")?;
 				route.announce()?;
-				let session = client
-					.clone()
-					.with_publisher(&origin)
-					.connect(url)
-					.established()
-					.await?;
+				let session = client.clone().with_publisher(&origin).connect(url).await?;
 				while kio::wait(|waiter| track.poll_priority_changed(waiter)).await.is_none() {}
 				for sequence in 0..GROUPS {
 					ensure!(
@@ -184,12 +179,7 @@ async fn main() -> anyhow::Result<()> {
 				if late {
 					head = Some(append(&track, 0, frames(0, mode).into_iter().take(LATE_HEAD))?);
 				}
-				let session = client
-					.clone()
-					.with_publisher(&origin)
-					.connect(url)
-					.established()
-					.await?;
+				let session = client.clone().with_publisher(&origin).connect(url).await?;
 				// Held until the reader acknowledged the end, as the producer was.
 				let mut _finished = None;
 				if let Some(mut group) = head {
@@ -223,12 +213,7 @@ async fn main() -> anyhow::Result<()> {
 		}
 		"subscribe" => {
 			let consumer = origin.consume();
-			let session = client
-				.clone()
-				.with_subscriber(origin)
-				.connect(url)
-				.established()
-				.await?;
+			let session = client.clone().with_subscriber(origin).connect(url).await?;
 			let broadcast = consumer
 				.follow(&args[3], None)?
 				.available()

@@ -603,7 +603,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let admission = admissions.next().await.unwrap();
@@ -706,7 +705,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let mut admission = admissions.next().await.unwrap();
@@ -741,7 +739,6 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await
 		});
 		let admission = admissions.next().await.unwrap();

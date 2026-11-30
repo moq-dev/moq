@@ -77,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
 			route.announce().context("failed to announce broadcast")?;
 			let clock = Publisher::new(track);
 
-			let reconnect = client.with_publisher(&origin).connect(url);
+			let reconnect = client.with_publisher(&origin).connect(url).await?;
 
 			// Keep the result out of the `select!` arm (a `?` there would return
 			// before the close below runs), so the broadcast is always closed.
@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
 			result
 		}
 		Command::Subscribe => {
-			let reconnect = client.with_subscriber(origin.clone()).connect(url);
+			let reconnect = client.with_subscriber(origin.clone()).connect(url).await?;
 
 			// IETF MoQ + the current origin::Consumer API don't let us call
 			// `session.consume_broadcast(&path)` directly, so loop on announces

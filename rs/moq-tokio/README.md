@@ -12,7 +12,7 @@ Tokio-based connection helpers for native [Media over QUIC](https://moq.dev) app
 
 Establishes MoQ connections over a few different transports, all compiled in and picked at runtime by URL scheme or config:
 
-- **WebTransport** (HTTP/3) via [moq-quic](https://crates.io/crates/moq-quic)
+- **WebTransport** (HTTP/3) via [kuic](https://crates.io/crates/kuic)
 - **Raw QUIC** with ALPN negotiation
 - **WebSocket** as a fallback when QUIC isn't available
 - **TCP**, **TLS**, and **Unix sockets** (Unix only) via [qmux](https://crates.io/crates/qmux)

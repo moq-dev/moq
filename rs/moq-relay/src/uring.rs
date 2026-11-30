@@ -773,7 +773,7 @@ pub(crate) struct Request {
 	/// shared runtime, so a task on this worker applies them to the connection.
 	caps: kio::Producer<Option<auth::Caps>>,
 	/// What [`ok`](crate::incoming::Incoming::ok) applies before answering SETUP.
-	quic_limits: moq_quic::Limits,
+	quic_limits: kuic::Limits,
 }
 
 impl crate::incoming::Incoming for Request {
@@ -831,7 +831,7 @@ impl crate::incoming::Incoming for Request {
 		}))
 	}
 
-	fn with_quic_limits(mut self, limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(mut self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		limits.validate()?;
 		self.quic_limits = limits;
 		Ok(self)
@@ -1179,7 +1179,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -1247,7 +1247,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/deadline").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// The handshake deadline is an io_uring timer, which a paused tokio clock cannot

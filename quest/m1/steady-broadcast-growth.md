@@ -52,7 +52,7 @@ group.
   the track's drop set, which `expire_drops` forgets only below the live edge.
 - The track and session arrival ledgers (`ledger.rs`, `tail.rs`) open a gap
   per sparse key, closed after the max delay.
-- `moq-quic` keeps each send stream's end state until `release()`. A path
+- `kuic` keeps each send stream's end state until `release()`. A path
   that bypasses the handle that releases it on drop would keep one per
   stream.
 

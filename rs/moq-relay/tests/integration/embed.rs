@@ -64,11 +64,7 @@ async fn assert_owner_stopped(quic: SocketAddr, http: SocketAddr) {
 	// Without the Linux socket-inode proof, probe the listeners. A closed UDP
 	// port never answers, so this only ends at the timeout.
 	let url: url::Url = format!("https://{quic}/").parse().expect("parse url");
-	let after = kio::clock::timeout(
-		Duration::from_millis(500),
-		client().with_reconnect(false).connect(url).established(),
-	)
-	.await;
+	let after = kio::clock::timeout(Duration::from_millis(500), client().with_reconnect(false).connect(url)).await;
 	assert!(
 		matches!(after, Err(_) | Ok(Err(_))),
 		"QUIC still accepted after the owner stopped"
@@ -296,8 +292,7 @@ async fn embed_and_stop(mut config: Config) {
 		client()
 			.with_reconnect(false)
 			.with_subscriber(subscriber_origin)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")

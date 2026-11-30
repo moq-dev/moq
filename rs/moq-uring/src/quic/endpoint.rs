@@ -18,7 +18,7 @@
 //! adopted as a member of a steered `SO_REUSEPORT` group (one worker per core
 //! on one port; see [`udp::Bound`](crate::udp::Bound)) brings its slot along,
 //! and every id the endpoint issues then names that shard
-//! (`moq_quic::RandomConnectionIdGenerator::set_shard`), so the kernel keeps
+//! (`kuic::RandomConnectionIdGenerator::set_shard`), so the kernel keeps
 //! delivering a connection's packets to the worker that owns it. Dials
 //! through the endpoint carry it too, which is what steers a cluster peer's
 //! responses back to the dialing worker.

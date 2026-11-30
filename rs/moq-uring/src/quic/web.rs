@@ -681,7 +681,7 @@ impl Session {
 		Poll::Ready(self.map_err(err))
 	}
 	/// Return connection-level QUIC statistics.
-	pub fn stats(&self) -> moq_quic::connection::Stats {
+	pub fn stats(&self) -> kuic::connection::Stats {
 		self.conn.stats()
 	}
 	/// The QUIC connection carrying this session.

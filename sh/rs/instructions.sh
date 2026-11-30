@@ -59,11 +59,11 @@ targets=(
     "moq-net announce" "moq-net auth" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
     "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
-    "moq-quic endpoint" "moq-quic receive" "moq-quic sent_packets" "moq-quic streams"
+    "kuic endpoint" "kuic receive" "kuic sent_packets" "kuic streams"
     "moq-rtmp chunk_interleaving"
 )
 # The features a package's targets need.
-declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["moq-quic"]=fuzz)
+declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
 
 # The targets the `--benchmarks` file names, when given.
 named=()

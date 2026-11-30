@@ -189,7 +189,7 @@ name = "priority"
 harness = false
 required-features = ["async"]
 
-# Compiles moq-quic's send scheduler from source to compare it with the priority queue.
+# Compiles kuic's send scheduler from source to compare it with the priority queue.
 [[bench]]
 name = "schedule"
 harness = false

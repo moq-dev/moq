@@ -481,18 +481,15 @@ async fn relay_websocket_honors_server_version() {
 	let (port, web_handle) = spawn_versioned_relay(vec![allowed]).await;
 	let url: url::Url = format!("ws://127.0.0.1:{port}/smoke").parse().expect("parse url");
 
-	let excluded_result = kio::clock::timeout(
-		TIMEOUT,
-		client_version(Some(excluded)).connect(url.clone()).established(),
-	)
-	.await
-	.expect("excluded client connect timeout");
+	let excluded_result = kio::clock::timeout(TIMEOUT, client_version(Some(excluded)).connect(url.clone()))
+		.await
+		.expect("excluded client connect timeout");
 	assert!(
 		excluded_result.is_err(),
 		"WebSocket accepted excluded version {excluded} despite --server-version {allowed}"
 	);
 
-	let session = kio::clock::timeout(TIMEOUT, client_version(Some(allowed)).connect(url).established())
+	let session = kio::clock::timeout(TIMEOUT, client_version(Some(allowed)).connect(url))
 		.await
 		.expect("allowed client connect timeout")
 		.expect("allowed client connect failed");
@@ -1089,7 +1086,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 

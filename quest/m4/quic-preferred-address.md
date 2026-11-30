@@ -1,8 +1,8 @@
-# [M] moq-quic's client migrates to a server's preferred address
+# [M] kuic's client migrates to a server's preferred address
 
 ## Goal
 
-A moq-quic client that receives a `preferred_address` transport parameter
+A kuic client that receives a `preferred_address` transport parameter
 validates the address once the handshake is confirmed and moves the
 connection to it, as RFC 9000 section 9.6 recommends, so a relay that
 handshakes on an anycast address and advertises its unicast one
@@ -12,8 +12,8 @@ browsers.
 ## Plan
 
 Found by [the QUIC Interop Runner quest](https://github.com/moq-dev/moq/pull/8708):
-moq-quic stores the preferred address's connection ID and reset token
-(`set_peer_params` in `rs/moq-quic/src/connection/mod.rs`) and never uses
+kuic stores the preferred address's connection ID and reset token
+(`set_peer_params` in `rs/kuic/src/connection/mod.rs`) and never uses
 them, while the `listen.rs` docs claimed this crate migrates.
 
 - After handshake confirmation, if the peer sent a preferred address of the

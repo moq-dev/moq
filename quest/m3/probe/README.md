@@ -14,11 +14,11 @@ by default; an application can override or disable them.
 
 Moved to m3 2026-11-12 (maintainer, /quest-audit): nothing left in it breaks, its one child waits on Chrome, and its own shaped-uplink test needs the parked padding probes, so the cut does not wait on it.
 
-The estimators stop learning once a connection is app-limited. moq-quic's
+The estimators stop learning once a connection is app-limited. kuic's
 BBR3 only raises `max_bw` from an app-limited sample above its current value;
 while app-limited the estimate it reports ages every 3 s, so it falls to what
 the flow still delivers but never rises past it (`update_max_bw` in
-`rs/moq-congestion/src/bbr3/mod.rs`). Chromium's QUICHE gates its BBR2 filter
+`rs/kongest/src/bbr3/mod.rs`). Chromium's QUICHE gates its BBR2 filter
 the same way without the aging, and its Cubic estimate stops growing while the
 sender isn't cwnd-limited. So after a rendition stops, the estimate settles at
 or below the value that stopped it, and today nothing makes it rise: moq-net
@@ -43,7 +43,7 @@ publisher-local padding handle:
 - **Automatic, opt-out.** Our publishers (through their reservations) and
   players set targets by default, so probing works without an application
   knowing about it.
-- **Native retransmits, the browser pads.** Where moq-quic sends, it
+- **Native retransmits, the browser pads.** Where kuic sends, it
   resends in-flight data during BBR3's Startup and one ProbeBW_UP per probe
   wait ([moq-dev/moq#6635](https://github.com/moq-dev/moq/pull/6635)). A browser over WebTransport can't
   reach its controller, so a lowest-priority padding stream on an ALR probe
@@ -60,8 +60,8 @@ Decided with the maintainer on 2026-10-20:
   moved to m1, so Rust, FFI, and OBS publishers recover a stopped rendition in
   the next breaking release. Their rung disable needs the target and native
   probing, not padding.
-- Padding is browser-only (WebTransport in `js/net`). moq-quic with BBR3 is
-  the only native backend with a probing hook; moq-quic under CUBIC
+- Padding is browser-only (WebTransport in `js/net`). kuic with BBR3 is
+  the only native backend with a probing hook; kuic under CUBIC
   has no sender, keep `Report`, and never
   disable a rung. Padding left lite-07 on 2026-11-16 (lite-07 freezes with no
   Padding stream or datagram type); [padding](/quest/m5/probe-padding.md)

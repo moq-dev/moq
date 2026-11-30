@@ -1342,8 +1342,8 @@ pub struct QuicLimits(crate::quic::driver::connection::Connection);
 impl QuicLimits {
 	/// Update the connection's limits, as [`Request::with_quic_limits`] does before SETUP.
 	///
-	/// A `None` field keeps its current limit; lift a rate cap with `moq_quic::Rate::Unlimited`.
-	pub fn set(&self, limits: moq_quic::Limits) -> Result<(), moq_quic::LimitsError> {
+	/// A `None` field keeps its current limit; lift a rate cap with `kuic::Rate::Unlimited`.
+	pub fn set(&self, limits: kuic::Limits) -> Result<(), kuic::LimitsError> {
 		self.0.set_limits(limits)
 	}
 }
@@ -1381,7 +1381,7 @@ pub struct Request {
 	/// The connection [`Request::ok`] widens to [`Request::with_quic_limits`].
 	under: Under,
 	/// What [`Request::ok`] applies to the connection before answering SETUP.
-	quic_limits: moq_quic::Limits,
+	quic_limits: kuic::Limits,
 }
 
 impl Request {
@@ -1468,7 +1468,7 @@ impl Request {
 	}
 
 	/// A handle that changes this connection's QUIC limits while the session runs, such as
-	/// bitrate caps that change after acceptance. `None` on a transport moq-quic does not
+	/// bitrate caps that change after acceptance. `None` on a transport kuic does not
 	/// drive (qmux streams).
 	pub fn quic_limits(&self) -> Option<QuicLimits> {
 		match &self.under {
@@ -1485,7 +1485,7 @@ impl Request {
 	/// `[quic] receive_window` when it is unset, so a `receive_rate` set here paces the opened
 	/// window. A qmux session starts at the `[quic]` windows and takes the windows and stream
 	/// count set here; it never paces, so `ok` refuses a rate cap on one.
-	pub fn with_quic_limits(mut self, limits: moq_quic::Limits) -> Result<Self, moq_quic::LimitsError> {
+	pub fn with_quic_limits(mut self, limits: kuic::Limits) -> Result<Self, kuic::LimitsError> {
 		limits.validate()?;
 		self.quic_limits = limits;
 		Ok(self)
@@ -2690,7 +2690,7 @@ mod tests {
 			.init(Default::default())
 			.expect("client init")
 			.with_subscriber(subscriber);
-		let session = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+		let session = kio::clock::timeout(TIMEOUT, client.connect(url))
 			.await
 			.expect("connect timeout")
 			.expect("connect");
@@ -2850,7 +2850,7 @@ mod tests {
 				std::num::NonZeroU64::new(moq_net::transport::SETUP_RECEIVE_WINDOW)
 			);
 			if let Some(window) = named {
-				let mut limits = moq_quic::Limits::default();
+				let mut limits = kuic::Limits::default();
 				limits.receive_window = Some(window);
 				request = request.with_quic_limits(limits).expect("valid limits");
 			}
