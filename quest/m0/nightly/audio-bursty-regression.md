@@ -30,15 +30,9 @@ the Nightly runner (`ubuntu-24.04-arm`):
 - The aac row failed only once, `av_lag_ms_p50` 8.2 on 11-25, and passed after.
 
 Six local runs on an x86_64 developer host never showed the startup gap, before or after
-[moq-dev/moq#9561](https://github.com/moq-dev/moq/pull/9561). That PR cut the harness's opus
-publisher from 50 group streams a second to 10, which may remove the gap too. Read the first
-scheduled Nightly with both PRs first. If the gap remains, bisect `5d86f05321..420b8dcb0d` on
-the runner class with the bursty rows alone (`--profiles bursty --capture`), comparing each
-run's arrival gaps, since a single row's budgets are too noisy to bisect on. Candidates:
-[moq-dev/moq#9549](https://github.com/moq-dev/moq/pull/9549) (a hold keeps the stretch's
-pace), [moq-dev/moq#9572](https://github.com/moq-dev/moq/pull/9572) (retained audio replays
-only for a live subscription), [moq-dev/moq#9562](https://github.com/moq-dev/moq/pull/9562)
-and [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (Opus concealment).
+[moq-dev/moq#9561](https://github.com/moq-dev/moq/pull/9561). The read-and-bisect step this
+Plan used to name is done: the 11-29 Nightly is read below, and moq-dev/moq#9783's runner bisect
+already found the first bad commit, so do not bisect `5d86f05321..420b8dcb0d` again.
 
 Public API: none expected. Wire: none expected.
 
@@ -66,19 +60,38 @@ groups by media time (its arrivals show keys 100,000 apart, microseconds). So th
 lite-06 publishers keep putting sparse wire IDs on the relay after it lands, and the default run
 already covers the sparse case the maintainer asked for. Once it lands:
 
-1. Dispatch Nightly's `Audio quality` on a branch (as `kixel-bisect/*` branches do) three
-   times: as is; with the importers' 100 ms cut lowered to 20 ms
-   (`rs/moq-mux/src/import/track.rs`), keeping Nightly's preceding rows so the bursty rows follow
-   six 60 s rows on the same relay; and with the relay's `[listen] version` adding
-   `moq-lite-07-wip` (as `test/drain/relay.toml` does), the publishers on `--connect-version
-   moq-lite-07-wip`, and the players on lite-06, which needs no lite-07 default.
-2. Compare the native and chromium opus bursty rows against moq-dev/moq#9783's runner numbers: `3717c893a9`
-   (before moq-dev/moq#9530, 20 ms) gave target p95 232 to 252 ms and trimmed 0; `f031ffec29` gave 752 to
-   832 ms and 563 to 677 trimmed ms/min.
-3. If the 20 ms runs still stall, fix the cause in `moq-net`: a widening re-offers only the
-   groups the new budget covers instead of rescanning the whole cached history, in Rust and JS
-   (not moq-dev/moq#9783's drop-floor machinery, which the maintainer closed as superseded). Otherwise close the quest
-   with those runs as evidence.
+1. Measure the cause directly: port moq-dev/moq#9783's `a_join_names_no_gap_past_a_skipped_group`
+   (Rust and JS, from `refs/pull/9783/head`), which widens a lite-06 join's budget from 100 ms
+   to 200 ms over 20 ms groups. On main's code of 11-28 it named 82 runs, the whole history,
+   where only the 4 gaps between the 5 newly served groups are owed. Keep it as a regression test
+   once it names only those.
+2. Dispatch Nightly's `Audio quality` on a branch (as `kixel-bisect/*` branches do), keeping
+   Nightly's preceding rows so the bursty rows follow six 60 s rows on the same relay: as is;
+   with `Join::DEFAULT` (`rs/moq-mux/src/container/join.rs`, which both `import fmp4` and
+   `import ts` use) lowered to 20 ms, confirming in the capture that successive opus group keys
+   start 20,000 us apart; and with the relay's `[listen] version` adding `moq-lite-07-wip` (as
+   `test/drain/relay.toml` does), the publishers on `--connect-version moq-lite-07-wip`, and the
+   players on lite-06. In the 20 ms runs, count the SUBSCRIBE_DROPs the relay sends after each
+   budget-widening update with a temporary counter, as moq-dev/moq#9783's instrumented relay
+   did: 2,500 to 5,000 per widening at `f031ffec29`. A clean playback run alone does not show
+   the cause is gone, since the bad commit stalled in only about half the runs.
+3. Compare the opus bursty rows against moq-dev/moq#9783's runner numbers: `3717c893a9` (before
+   moq-dev/moq#9530, 20 ms) gave target p95 232 to 252 ms and trimmed 0; `f031ffec29` gave 752
+   to 832 ms and 563 to 677 trimmed ms/min.
+4. If step 1 still names the whole history, or the drop count per widening still scales with
+   the cached groups, fix the cause in `moq-net`: a widening re-offers only the groups the new
+   budget covers instead of rescanning the whole cached history, in Rust and JS (not
+   moq-dev/moq#9783's drop-floor machinery, which the maintainer closed as superseded).
+5. Close the quest when step 1 names only the owed gaps, the 20 ms runs send drops only for the
+   groups each widening covers, and the next scheduled Nightly on `main` after
+   drop-lite06-rekey-and-timestamps lands passes the bursty rows.
+
+[lite07-finalize](/quest/m2/lite07-finalize.md) and
+[lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md), the other two quests the
+maintainer's note names, are not under Required because an m0 quest may not require a later
+milestone. The lite-07-wip publisher run stands in for lite-07 becoming the default, and
+lite06-refuse-anchors, which lands after both, carries the forced lite-06 sparse-ID bursty run
+in its own Validation.
 
 ## Required
 

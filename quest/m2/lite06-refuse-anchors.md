@@ -30,6 +30,7 @@ Validation:
 - Report lines removed in Rust and JS.
 - Check `/verify-subscribe` and `/verify-resume` if start resolution or resume changes.
 - Run `just check`, `just test interop --all`, and `just test wire-compat` (verifying released `hang` / `js/hang` live playback over `lite-05/06` still works).
+- Re-verify Nightly's bursty audio rows with the players forced to `lite-06` while the publishers speak `lite-07`, so the relay serves sparse wire IDs on `lite-06` (the maintainer asked on closing [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) for this case to be re-checked after the cleanup): the opus rows' target p95 and trimmed ms/min stay at `main`'s level.
 
 Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05/06` fail with `NOT_SUPPORTED`. Wire (planned break on legacy `lite-05/06` interop): `lite-05/06` `FETCH` is refused with `NOT_SUPPORTED` (recorded in `MIGRATE.md` and `planned-breaks.json`).
 
