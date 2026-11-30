@@ -68,9 +68,9 @@ cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTAL
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --config Release --prefix "$PACKAGE_DIR"
 
-# The workspace's dual license, plus the BSD notice of the vendored Opus (rs/moq-opus) that the
+# The workspace's dual license, plus the BSD notice of the vendored Opus (rs/kopus) that the
 # moq-ffi staticlib links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/moq-opus/LICENSE:LICENSE-OPUS; do
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/kopus/LICENSE:LICENSE-OPUS; do
     cp "$SCRIPT_DIR/../../${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 

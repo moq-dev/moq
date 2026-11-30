@@ -137,8 +137,9 @@ impl Lifecycle {
 enum Link {
 	/// A dialed connection: a loop that redials, so it is offline between connections.
 	Dialed {
-		/// Boxed so the accepted variant does not carry its size.
-		connection: Box<moq_tokio::Connection>,
+		/// The first dial, whose handles the connection keeps across reconnects. Boxed so the
+		/// accepted variant does not carry its size.
+		connection: Box<moq_tokio::Connecting>,
 		/// Reads live connection stats, reporting `None` while reconnecting.
 		monitor: moq_tokio::connection::Monitor,
 	},
@@ -213,10 +214,10 @@ impl Session {
 
 		// Build the reconnect loop up front so we can grab a monitor for it
 		// before moving it into the spawned task.
-		let reconnect = client.connect(url);
-		let monitor = reconnect.monitor();
+		let connecting = client.connect(url);
+		let monitor = connecting.monitor();
 		let link = Link::Dialed {
-			connection: Box::new(reconnect.clone()),
+			connection: Box::new(connecting.clone()),
 			monitor: monitor.clone(),
 		};
 
@@ -236,9 +237,13 @@ impl Session {
 			// every layer's frame, overflowing the runtime thread's stack.
 			let res = ffi::run(publish_driver.watch(consume_driver.watch(Box::pin(async move {
 				tokio::select! {
-					// close() requested: drain what the session queued, then close it.
-					_ = closed => reconnect.clone().close().await.map_err(map_connect_error),
-					res = Self::report(callback, &reconnect, &monitor) => res,
+					// close() requested: drain what the session queued, then close it. Before a
+					// session is established there is nothing to drain: the dial just stops.
+					_ = closed => match connecting.poll_established(&kio::Waiter::noop()) {
+						std::task::Poll::Ready(Err(err)) => Err(map_connect_error(err)),
+						_ => connecting.close().await.map_err(map_connect_error),
+					},
+					res = Self::report(callback, &connecting, &monitor) => res,
 				}
 			}))))
 			.await;
@@ -441,7 +446,7 @@ impl Session {
 	/// between. No lock is held, so the C callback is free to re-enter libmoq.
 	async fn report(
 		callback: ffi::OnState,
-		connection: &moq_tokio::Connection,
+		connecting: &moq_tokio::Connecting,
 		monitor: &moq_tokio::connection::Monitor,
 	) -> Result<(), Error> {
 		// The loop may have moved before we got here; the untouched initial state says nothing.
@@ -460,6 +465,10 @@ impl Session {
 				callback.call(&Lifecycle::observed(state.clone()));
 			}
 		}
+		// Settled once the loop closed: the first dial's error, or the established connection's end.
+		let connection = kio::wait(|waiter| connecting.poll_established(waiter))
+			.await
+			.map_err(map_connect_error)?;
 		connection.closed().await.map_err(map_connect_error)
 	}
 

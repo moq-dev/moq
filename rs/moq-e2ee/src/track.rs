@@ -47,7 +47,7 @@ impl Producer {
 	/// or a net error.
 	pub fn append_group(&mut self, timestamp: Timestamp, plaintext: &[u8]) -> Result<group::Producer> {
 		self.open(timestamp, plaintext, |track, timestamp, payload| {
-			track.append_group(timestamp, payload)
+			track.append_group(moq_net::frame::Frame::new(timestamp, payload))
 		})
 	}
 
@@ -60,7 +60,7 @@ impl Producer {
 	/// As [`Self::append_group`].
 	pub fn create_group(&mut self, timestamp: Timestamp, plaintext: &[u8]) -> Result<group::Producer> {
 		self.open(timestamp, plaintext, |track, timestamp, payload| {
-			track.create_group(timestamp, payload)
+			track.create_group(moq_net::frame::Frame::new(timestamp, payload))
 		})
 	}
 

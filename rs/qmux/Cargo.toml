@@ -20,11 +20,11 @@ fuzz = ["kio/sim", "tokio/io-util"]
 bytes = { workspace = true }
 futures = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
+# The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
+kuic = { workspace = true }
 # rind's rustls provider, which the transport crates share.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true }
-# The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
-moq-quic = { workspace = true }
 rustls = { version = "0.23", default-features = false }
 # The OS trust store for `wss://` dials given no TLS config, as moq-tokio verifies.
 rustls-platform-verifier = "0.7"

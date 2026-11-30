@@ -287,7 +287,7 @@ mod tests {
 			.with_subscriber(sub_origin.clone())
 			.with_reconnect(false);
 		let url: url::Url = format!("tcp://{addr}/").parse().expect("url");
-		let connection = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+		let connection = kio::clock::timeout(TIMEOUT, client.connect(url))
 			.await
 			.expect("connect timed out")
 			.expect("connect");

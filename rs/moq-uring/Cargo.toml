@@ -20,8 +20,8 @@ doc = false
 
 [features]
 default = ["quic"]
-# QUIC and WebTransport on moq-quic, with TLS through rustls.
-quic = ["dep:moq-congestion", "dep:moq-crypto", "dep:moq-quic", "dep:rustls"]
+# QUIC and WebTransport on kuic, with TLS through rustls.
+quic = ["dep:kongest", "dep:moq-crypto", "dep:kuic", "dep:rustls"]
 # Workers created inside a tokio runtime with a `kio::clock::Manual` clock installed
 # run on that clock, so a test decides when their time passes. For test builds.
 _manual = ["kio/manual"]
@@ -38,12 +38,12 @@ http = "1"
 io-uring = { workspace = true }
 # The worker is a kio clock backend: its turn's instant is the ambient clock.
 kio = { workspace = true, features = ["async", "runtime"] }
+kongest = { workspace = true, optional = true }
+kuic = { workspace = true, features = ["_quiesce"], optional = true }
 libc = { workspace = true }
-moq-congestion = { workspace = true, optional = true }
 # rind's rustls provider, which the transport crates share.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
 moq-net = { workspace = true, features = ["async"] }
-moq-quic = { workspace = true, features = ["_quiesce"], optional = true }
 moq-sock = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }

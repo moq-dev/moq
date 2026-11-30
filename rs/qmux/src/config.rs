@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_quic::{Limits, VarInt, connection::mux};
+use kuic::{Limits, VarInt, connection::mux};
 
 use crate::Version;
 

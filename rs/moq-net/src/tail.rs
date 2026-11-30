@@ -425,9 +425,8 @@ mod tests {
 		assert_eq!(tail.read().active, 0);
 	}
 
-	/// A copy with no max age and a subscription with no max delay never ages a gap out, so a
-	/// publisher's alternating single-group drops bill the pool instead, and the oldest gaps
-	/// fold once it is short of room.
+	/// A publisher's alternating single-group drops, all within the grace, bill the pool, and
+	/// the oldest gaps fold once it is short of room.
 	#[kio::test]
 	async fn drops_are_billed_and_fold_under_pressure() {
 		const DROPS: u64 = 1000;
@@ -443,7 +442,11 @@ mod tests {
 
 		let mut tail = Tail::default();
 		tail.follow(&track, Duration::MAX);
-		assert_eq!(tail.ledger.grace(), Duration::MAX, "nothing ever ages a gap out");
+		assert_eq!(
+			tail.ledger.grace(),
+			crate::ledger::GRACE,
+			"an unbounded budget still ages a gap out"
+		);
 		let now = runtime.now();
 		for drop in 0..DROPS {
 			tail.account(2 * drop..2 * drop + 1, now);

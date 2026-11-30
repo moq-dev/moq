@@ -10,7 +10,7 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). `just js dead-code
 
 ### Excluded scope and kept baselines
 
-- Decided 2026-11-11 (maintainer, on [moq-dev/moq#8461](https://github.com/moq-dev/moq/pull/8461)): vendored forks keep upstream's surface (`moq-v4l`, `moq-vaapi`, `moq-nvenc` generated `sys`, `moq-quic::RetryError::into_incoming`, `moq-rtmp::rml`, and `moq-congestion::gcc`'s ported WebRTC helpers). `libmoq` keeps its C entry points mirroring `moq-ffi` for outside C callers.
+- Decided 2026-11-11 (maintainer, on [moq-dev/moq#8461](https://github.com/moq-dev/moq/pull/8461)): vendored forks keep upstream's surface (`moq-v4l`, `moq-vaapi`, `moq-nvenc` generated `sys`, `kuic::RetryError::into_incoming`, `moq-rtmp::rml`, and `kongest::gcc`'s ported WebRTC helpers). `libmoq` keeps its C entry points mirroring `moq-ffi` for outside C callers.
 - Kept on purpose: traits with several implementations or device-free test doubles; IETF `RequestWaker` and lite `FetchWake` apart from the queue-once waker; `js/net`'s hand-written subscriber grant checks; separate lite and IETF JS datagram loops; thin Dart, C++, and Swift wrappers; one-line `until_wanted` loops over `Demand::wanted_changed`; `js/net`'s lite version gates mirroring Rust's; hidden deprecated CLI spellings (`--client-*`, `--server-*`, legacy relay auth fields) that fail with migration guidance.
 
 ### Check first

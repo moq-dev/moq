@@ -78,7 +78,7 @@ async fn client_error(url: &str, websocket: bool) -> moq_tokio::Error {
 
 	let connection = client.with_reconnect(false).connect(url.parse::<url::Url>().unwrap());
 	kio::clock::timeout(Duration::from_secs(10), async {
-		match connection.established().await {
+		match connection.await {
 			Ok(connection) => connection.closed().await.expect_err("closed without an error"),
 			Err(err) => err,
 		}

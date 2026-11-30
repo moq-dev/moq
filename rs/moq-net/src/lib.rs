@@ -87,7 +87,7 @@
 //! Standalone caches expose [`cache::Pool::poll`]. Frame read/write methods
 //! clear their expiration timestamp for the next cleanup pass. Datagram tracks keep a
 //! short buffer and no cache; model read/write APIs take no time argument, though a frame write stamps
-//! its arrival from the ambient clock ([`frame::Frame::arrived`]).
+//! its arrival from the ambient clock ([`frame::Frame::created`]).
 //!
 //! Both drivers implement [`time::Driver`]. `moq-uring` drives thread-local
 //! transports on its own timer heap. Tests advance time by supplying a later

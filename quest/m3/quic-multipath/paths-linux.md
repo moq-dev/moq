@@ -68,4 +68,4 @@ Wire: none beyond the protocol quest's.
 
 ## Required
 
-- [moq-quic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes
+- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes

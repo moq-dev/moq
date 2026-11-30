@@ -456,10 +456,11 @@ impl Directions {
 /// hops it crossed, and our own Hop ID is one of them, so a broadcast we
 /// publish is never announced back to us.
 ///
-/// Every attachment is up once this returns, so the caller reports readiness then.
+/// Every attachment is set up once this returns, so the caller reports readiness then;
+/// a `--connect` dial may still be running.
 ///
-/// Returns the dialed [`Connection`](moq_tokio::Connection), if any, for a graceful
-/// close, and an allocator over the uplink's bandwidth estimate, for the sources that
+/// Returns the dial's [`Connecting`](moq_tokio::Connecting), if any, which may still be
+/// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
 /// their peak-hold bitrate so the encoder sees what is left. Only an outbound
 /// client has an estimate: a `--listen` publisher's sessions are inbound and
@@ -515,7 +516,7 @@ async fn spawn_moq(
 		// anything connects, and every session probes for its reservations.
 		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
-		tasks.spawn(async move { Ok(closed.closed().await?) });
+		tasks.spawn(async move { Ok(closed.await?.closed().await?) });
 		connection = Some(reconnect);
 	}
 
@@ -535,7 +536,7 @@ struct Attached {
 	/// The client that dialed `--connect`, to close its endpoint on exit.
 	client: Option<moq_tokio::Client>,
 	/// The relay connection, when `--connect` dialed one.
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	shutdown: Option<Shutdown>,
 }
 
@@ -638,7 +639,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 						// Before `run` declares a track, so the `stats` and `echo` sections ride the
 						// first catalog.
 						if report {
-							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connection::monitor))?;
+							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connecting::monitor))?;
 						}
 						if let Some(echo) = echo {
 							publish = publish.with_echo(echo)?;
@@ -650,7 +651,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 					if export.sink.is_stdout() {
 						claim("stdout", &mut stdout, &name)?;
 					}
-					let monitor = connection.as_ref().map(moq_tokio::Connection::monitor);
+					let monitor = connection.as_ref().map(moq_tokio::Connecting::monitor);
 					spawn_export(&origin, export, name, monitor, &mut tasks, &mut recordings)?;
 				}
 				other => unreachable!("`{}` is not a stage", other.name()),
@@ -693,12 +694,14 @@ async fn stop(
 /// first delivers what it queued, such as the finished tracks at stdin EOF, since
 /// the client's close discards it.
 async fn detach(
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	client: Option<moq_tokio::Client>,
 	cluster: &moq_relay::cluster::Cluster,
 ) {
-	if let Some(connection) = connection
-		&& let Err(err) = connection.close().await
+	// Stops a first dial still running, for every clone, so the endpoint's close never cuts
+	// off a session it establishes.
+	if let Some(connecting) = connection
+		&& let Err(err) = connecting.close().await
 	{
 		tracing::warn!(%err, "closed before delivering everything");
 	}
@@ -1275,6 +1278,7 @@ mod tests {
 	mod listen_admission {
 		use super::*;
 		use futures::FutureExt;
+		use moq_net::frame::Frame;
 		use std::time::Duration;
 
 		const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1282,7 +1286,7 @@ mod tests {
 		struct Listening {
 			tasks: JoinSet<anyhow::Result<()>>,
 			admissions: moq_relay::auth::Admissions,
-			connection: moq_tokio::Connection,
+			connection: moq_tokio::Connecting,
 			consumer: moq_net::origin::Consumer,
 			_shutdown: Shutdown,
 			_broadcast: moq_net::origin::Route,
@@ -1313,7 +1317,7 @@ mod tests {
 				let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 				let track = broadcast.broadcast().create_track("status", info).unwrap();
 				let group = track
-					.append_group(moq_net::Timestamp::ZERO, b"admitted".as_ref())
+					.append_group(Frame::new(moq_net::Timestamp::ZERO, b"admitted".as_ref()))
 					.unwrap();
 				group.finish().unwrap();
 				let (auth, admissions) = moq_relay::auth::Auth::embedded("test-cli");
@@ -1362,12 +1366,12 @@ mod tests {
 			tokio::time::pause();
 			tokio::time::advance(Duration::from_millis(500)).await;
 			assert!(
-				listening.connection.closed().now_or_never().is_none(),
+				listening.connection.clone().into_future().now_or_never().is_none(),
 				"admission ended before its deadline"
 			);
 			tokio::time::advance(Duration::from_secs(1)).await;
 			tokio::time::resume();
-			let error = kio::clock::timeout(TIMEOUT, listening.connection.closed())
+			let error = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 				.await
 				.unwrap()
 				.unwrap_err();
@@ -1390,7 +1394,7 @@ mod tests {
 				// Poll already-woken deadlines before making the decision ready.
 				tokio::task::yield_now().await;
 				assert!(
-					listening.connection.closed().now_or_never().is_none(),
+					listening.connection.clone().into_future().now_or_never().is_none(),
 					"{timeout}: decided before the grant"
 				);
 				admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
@@ -1398,7 +1402,7 @@ mod tests {
 					moq_auth::Prefixes::all(),
 				)));
 				tokio::time::resume();
-				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone().established())
+				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 					.await
 					.unwrap()
 					.unwrap();
@@ -1512,7 +1516,9 @@ mod tests {
 			.unwrap();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		let track = broadcast.broadcast().create_track("live", info).unwrap();
-		let group = track.append_group(moq_net::Timestamp::ZERO, b"live".as_ref()).unwrap();
+		let group = track
+			.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let reader = relay.consume();

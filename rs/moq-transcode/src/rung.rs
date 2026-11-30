@@ -23,6 +23,7 @@
 //! an output group fetches that key from the source, and a player switching
 //! renditions, the source's included, lands on the same content.
 
+use moq_net::frame::Frame;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
@@ -1136,7 +1137,7 @@ fn claim_drain(
 		}
 		let size = encoded.payload.len() as u64;
 		let start = key_time(output.1, producer.info().timescale)?;
-		match producer.claim_group(start, encode(encoded)?)? {
+		match producer.claim_group(Frame::new(start, encode(encoded)?))? {
 			Some(group) => {
 				output.0 = Some(group);
 				active.produced(1, size);
@@ -1164,7 +1165,7 @@ fn write(
 		// picture's presentation time, which a composition offset can put past the key.
 		None => {
 			let start = key_time(output.start, output.timescale())?;
-			output.write_frame(start, encode(encoded)?)?;
+			output.write_frame(Frame::new(start, encode(encoded)?))?;
 		}
 		Some(_) => hang::container::Frame {
 			timestamp: encoded.timestamp,
@@ -1365,6 +1366,7 @@ fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_vi
 mod tests {
 	use super::*;
 	use crate::testing::*;
+	use moq_net::frame::Frame;
 	use moq_video::Output;
 
 	/// A 160x120 software rung of an idle source, with the source and the
@@ -1442,7 +1444,7 @@ mod tests {
 		// A live group past it, so the reader asks for the history before it.
 		track.start_at(10).unwrap();
 		track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1502,7 +1504,7 @@ mod tests {
 		let mut reader = track.subscribe(ascending(7));
 		track.start_at(10).unwrap();
 		let live = track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1636,7 +1638,10 @@ mod tests {
 		// The source's handler leaves a group it has yet to produce unanswered, as a recording does.
 		let source_fills = video.requests();
 		video
-			.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_micros(0).unwrap(),
+				bytes::Bytes::new(),
+			))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1909,14 +1914,20 @@ mod tests {
 		let empty = held == Held::Empty;
 		if !empty {
 			let first = video
-				.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(0).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap();
 			match held {
 				Held::Paused => drop(first.finish_at(1_000_000).unwrap()),
 				_ => drop(first.finish().unwrap()),
 			}
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(HOUR).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -1964,7 +1975,10 @@ mod tests {
 			// As a media producer's first group does, saying nothing came before it.
 			video.skip_groups(0..HOUR + 1);
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR + 1).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(HOUR + 1).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2015,7 +2029,7 @@ mod tests {
 		);
 		track.start_at(10).unwrap();
 		let live = track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -2029,7 +2043,7 @@ mod tests {
 
 		// The live path delivers group 7, and the reader never reads again to pick it up.
 		let seven = track
-			.create_group(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..]))
 			.unwrap();
 		seven.finish().unwrap();
 

@@ -8,6 +8,7 @@
 //! identity's cached groups.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -104,7 +105,7 @@ async fn quiet(version: Version, announced: &mut origin::Routes) {
 fn write(track: &track::Producer, tag: &str) {
 	let key = track.largest().map_or(0, |largest| largest.group + 1);
 	let start = Timestamp::from_millis(key).unwrap();
-	let group = track.append_group(start, tag.as_bytes().to_vec()).unwrap();
+	let group = track.append_group(Frame::new(start, tag.as_bytes().to_vec())).unwrap();
 	group.finish().unwrap();
 }
 
