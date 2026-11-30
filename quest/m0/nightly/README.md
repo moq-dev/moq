@@ -355,7 +355,6 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 - RUSTSEC-2026-0620 (curve25519-dalek 5.1.0)
 
 New children:
-- [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
 - the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); 1 of 8 local runs still stalls, owned by [the later-PTO stall](/quest/m0/nightly/quinn-handshakeloss-stall.md)
 - [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md)
 

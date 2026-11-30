@@ -1619,6 +1619,29 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the copy serving the reader is the track's own publisher's; see
+	/// [`track::Subscriber::reads_source`].
+	pub(super) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.reads_source(waiter),
+			_ => false,
+		}
+	}
+
+	/// Where the source starts a range on the copy serving the reader; see
+	/// [`track::Subscriber::source_start`].
+	pub(super) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> track::SourceStart {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.source_start(start, end, waiter),
+			_ => track::SourceStart::At {
+				floor: start,
+				first: None,
+			},
+		}
+	}
+
 	/// The reader's ranges keyed in `keys` resolved; see [`track::Subscriber::resolved_keys`].
 	pub(super) fn resolved_keys(&self, keys: impl IntoIterator<Item = u64>) -> Vec<Option<Resolved>> {
 		let mut reader = self.reader();
