@@ -204,7 +204,7 @@ every fetch and fill (`NOT_SUPPORTED`, code 48) while three harnesses still aske
 
 [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954) (lite-05/06 keys by wire sequence)
 leaves these decisions as they are: it keeps FETCH refused on lite-05/06. No `finish * -> gst` cell
-failed ([the gst quest](/quest/m0/test-flakes-5/gst-finish-late-tail.md) has no new evidence), and
+failed ([the gst quest](/quest/m3/gst-finish-late-tail.md) has no new evidence), and
 [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) and
 [moq-dev/moq#9952](https://github.com/moq-dev/moq/pull/9952) own only the Nightly's failures, none of
 these steps. [moq-dev/moq#9552](https://github.com/moq-dev/moq/pull/9552) edits this file's
