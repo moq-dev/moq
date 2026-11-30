@@ -32,15 +32,17 @@ the exact line is unconfirmed. The downstream app's readers were a holder joinin
 
 Done in [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051), with no fix: the
 scenario's regression tests, and no reproduction. That PR landed:
-- `rs/moq-net/tests/integration/time_keyed_start.rs`: the reader moves past key 0 behind two
-  relays whose downstream copy a live join warmed, read in-process, through one client
-  session, or through two, with the group written before or after the holder subscribes. A
-  second case runs those under seeded `support/schedule.rs` poll holds. Both hang when the
-  upstream drops every update it decodes on a serving subscription.
+- `rs/moq-net/tests/integration/time_keyed_start.rs`: the reader reads the first group, at once
+  or past the `0..K` gap, behind two relays whose downstream copy a live join warmed, read
+  in-process, through one client session, or through two, with the group written before or
+  after the holder subscribes. A second case runs those under seeded `support/schedule.rs`
+  poll holds.
 - `rs/moq-relay/tests/integration/quic_sim.rs`: the same through two real `moq-relay`s over
-  simulated lossy QUIC on `moq-lite-07-wip`. The copy may judge `0..K` stale under the track's
-  max age alone, so this one passes even with updates dropped: it checks the real surface,
-  not the lost update.
+  simulated lossy QUIC on `moq-lite-07-wip`, on a track that keeps every group, so only the
+  upstream relay's answer says what lies below `K`.
+
+All three hang when the upstream relay drops every update it decodes on a serving
+subscription, naming the step that stalled.
 
 Not reproduced, at `HEAD` (`fcff8f5c96`) or at `1518f576f7`:
 - moq-net mock: about 4,000 runs over the three reader shapes, one-way latencies 0 to 100 ms
@@ -48,11 +50,13 @@ Not reproduced, at `HEAD` (`fcff8f5c96`) or at `1518f576f7`:
   holds up to 200 passes) under the `fifo`, `random`, and `pct` schedulers, a one-message
   stream buffer on the relay hop, and the upstream relay's driver gated while the downstream
   writes. `KIO_SIM_PROBE=1` found no lost wakeup at zero latency.
-- QUIC sim through real `moq-relay`, on `moq-lite-07-wip`: 900 seeds under the three schedulers
-  with 5% loss. Earlier runs on the default version (no SUBSCRIBE_UPDATE) are not evidence.
+- QUIC sim through real `moq-relay`, on `moq-lite-07-wip` with a track that keeps every
+  group: 900 seeds under the three schedulers with 5% loss, at `HEAD`. Runs on the default
+  version (no SUBSCRIBE_UPDATE), or under a 30 s max age (the copy can judge `0..K` stale
+  alone), are not evidence.
 - Real loopback QUIC, two in-process relays on an 8-worker tokio runtime pinned to one core
-  with `taskset`, on `moq-lite-07-wip`: 400 rounds at `HEAD`. The 500 rounds at each commit
-  before that ran the default version.
+  with `taskset`, on `moq-lite-07-wip` under a 30 s max age: 400 rounds at `HEAD`, all reading
+  group `K` first.
 
 What the sim can't reach: the poll holds reorder whole task polls, never two threads inside
 one poll, and the mock never drops bytes. The one setup that has shown it is the downstream

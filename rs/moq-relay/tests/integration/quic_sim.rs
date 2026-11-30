@@ -75,21 +75,21 @@ fn two_relays() {
 	});
 }
 
-/// A reader of every group, in key order, behind two relays moves past key 0 once a holder's
-/// live join warmed relay B's copy of a time-keyed track at its only group: it reads the group,
-/// or first the gap that says nothing sits below it. Every hop is lossy, under two seeds.
+/// A reader of every group, in key order, behind two relays reads the first group once a
+/// holder's live join warmed relay B's copy of a time-keyed track at it: at once, or past the
+/// gap that says nothing sits below it. The track keeps every group, so only relay A's answer
+/// to B's range update says what lies below. Every hop is lossy, under two seeds.
 #[test]
 fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
 	memory::run(|| async {
 		for seed in 0..2 {
-			let item = kio::clock::timeout(TIMEOUT, warmed(seed))
+			let stage = std::cell::Cell::new("starting");
+			let item = kio::clock::timeout(TIMEOUT, warmed(seed, &stage))
 				.await
-				.unwrap_or_else(|_| panic!("seed {seed}: the reader never moved past key 0"));
-			let key = WARMED_KEY;
-			assert!(
-				item == format!("group {key}") || item == format!("gap 0..{key} old"),
-				"seed {seed}: {item}"
-			);
+				.unwrap_or_else(|_| panic!("seed {seed}: stalled at {}", stage.get()));
+			let group = format!("group {WARMED_KEY}");
+			let past = item.starts_with(&format!("gap 0..{WARMED_KEY} ")) && item.ends_with(&format!(", then {group}"));
+			assert!(item == group || past, "seed {seed}: {item}");
 		}
 	});
 }
@@ -98,8 +98,9 @@ fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
 const WARMED_KEY: u64 = 1_795_510_341_688;
 
 /// A publisher on relay A, and on relay B a holder joining 30 s behind the live edge, then a
-/// reader of every group: what the reader reads first.
-async fn warmed(seed: u64) -> String {
+/// reader of every group: what the reader reads up to the first group. `stage` names the step
+/// it waits on.
+async fn warmed(seed: u64, stage: &std::cell::Cell<&'static str>) -> String {
 	use moq_net::track::{Item, Order, Range, Start, Subscription};
 
 	let network = Network::new(seed);
@@ -118,7 +119,7 @@ async fn warmed(seed: u64) -> String {
 		.expect("route");
 	let info = moq_net::track::Info::default()
 		.with_timescale(moq_net::Timescale::MILLI)
-		.with_max_age(Some(Duration::from_secs(30)));
+		.with_max_age(None);
 	let mut track = broadcast.broadcast().create_track("text", info).expect("track");
 	broadcast.announce().expect("announce");
 	let _publisher = client_on(&network, PUBLISHER, &a, lite07())
@@ -141,35 +142,40 @@ async fn warmed(seed: u64) -> String {
 		max: None,
 	});
 	let join = Subscription::default().with_ranges([join.with_order(Order::Ascending)]);
-	let mut holder = requested(&holder)
+	stage.set("the holder's broadcast resolving");
+	let mut holder = available(&holder)
 		.await
 		.track("text")
 		.unwrap()
 		.subscribe(join)
 		.await
 		.unwrap();
+	stage.set("the holder reading the group");
 	holder.recv_group().await.unwrap().expect("the holder reads the group");
 
 	let every = Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]);
-	let remote = requested(&reader).await;
+	stage.set("the reader's broadcast resolving");
+	let remote = available(&reader).await;
+	stage.set("the reader waiting at key 0");
 	let mut ordered = remote.track("text").unwrap().subscribe(every).await.unwrap().ordered();
-	match ordered.next_item().await.unwrap() {
+	let describe = |item: Option<Item>| match item {
 		Some(Item::Group(group)) => format!("group {}", group.start),
 		Some(Item::Gap { range, error, .. }) => format!("gap {range:?} {error}"),
 		Some(_) => "another item".to_string(),
 		None => "end".to_string(),
+	};
+	let item = describe(ordered.next_item().await.unwrap());
+	if !item.starts_with("gap ") {
+		return item;
 	}
+	stage.set("the reader waiting for the group past the gap");
+	format!("{item}, then {}", describe(ordered.next_item().await.unwrap()))
 }
 
 /// The broadcast `live` once `origin`'s session has learned of it.
-async fn requested(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Consumer {
-	loop {
-		match origin.consume().request("live", None).await {
-			Ok(remote) => break remote,
-			// Not announced across the relays yet.
-			Err(_) => kio::clock::sleep(Duration::from_millis(50)).await,
-		}
-	}
+async fn available(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Consumer {
+	let available = origin.consume().follow("live", None).unwrap().available().await;
+	available.unwrap().expect("the broadcast resolves")
 }
 
 /// The version [`warmed`] runs on: the one whose subscriptions carry ranges, which a copy
