@@ -228,8 +228,10 @@ pub(crate) struct Counters {
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
 	// The announce guards held now and when the count last rose from zero, under one
-	// lock so a guard opening as the last one closes never splits them. Only announce
-	// events and readouts take it, never the payload path.
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
 	held: Mutex<Held>,
 }
 
@@ -305,9 +307,12 @@ impl Counters {
 		}
 	}
 
-	/// When this side last began holding an announcement, while it still holds one.
-	fn announced(&self) -> Option<Instant> {
-		self.held.lock().unwrap_or_else(PoisonError::into_inner).since
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<Instant>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
 	}
 }
 
@@ -1338,16 +1343,16 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
 					announced: Announced {
-						publisher: counters.publisher.announced(),
-						subscriber: counters.subscriber.announced(),
+						publisher: publisher_since,
+						subscriber: subscriber_since,
 					},
 					closed,
 				});
@@ -2344,9 +2349,9 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
-			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			if held.count == 0 {
 				held.since = Some(Instant::now());
 			}
@@ -2404,7 +2409,6 @@ impl Drop for Announce {
 			if held.count == 0 {
 				held.since = None;
 			}
-			drop(held);
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -3736,6 +3740,8 @@ mod tests {
 				.find(|row| row.path.as_str() == "demo/bbb")
 				.expect("the held entry is reported");
 			assert_eq!(row.announced.publisher, None, "egress never announced");
+			let held = row.subscriber.announces_started > row.subscriber.announces_ended;
+			assert_eq!(row.announced.subscriber.is_some(), held, "a start exactly while held");
 			row.announced.subscriber
 		};
 
