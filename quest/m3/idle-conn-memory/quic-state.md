@@ -27,6 +27,10 @@ writes cannot reach one by construction. The audit runs the `fuzz` connection
 target over the state machine before the PR is ready, so a missed site shows
 as a crash there rather than in production.
 
+The connection is now `Conn<R: Route>` (`rs/kuic/src/connection/route.rs`),
+and `connection::route`'s test pins the one-path route's layout, so this
+change updates that test with the size it measures.
+
 The maintainer chose (2026-11-28) to do this as its own work after the 0.22.0
 cut, not in #9827 and not dropped.
 
@@ -48,5 +52,4 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 
 ## Related
 
-- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - `Connection` becomes `Conn<R: Route>` with the one-path route's sizes asserted in a test; neither quest requires the other, so whichever lands second updates that test or writes against the other's type
 - [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - puts per-path spaces behind the route, with the handshake pair boxed on path 0: the same `Spaces` seam, so whichever of the two lands second builds on the first's type

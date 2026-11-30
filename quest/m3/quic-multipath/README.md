@@ -131,7 +131,7 @@ and an outside review of both):
   that case to the 1% bound; a third route).
 - **Cargo feature.** ✅ none (rejected: a feature on by default; off by
   default).
-- **Landing.** ✅ [the route seam](/quest/m3/quic-multipath/routes.md) first,
+- **Landing.** ✅ [the route seam](https://github.com/moq-dev/moq/pull/10049) first,
   as its own PR, then PR 9897 merges `main` and adds the many-path route
   (rejected: everything in PR 9897; a new PR replacing it). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
@@ -222,7 +222,6 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   kuic's benches run on `fuzz::Plaintext`.
 
 The remaining children run in order:
-[the route seam](/quest/m3/quic-multipath/routes.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
