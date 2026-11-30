@@ -8,14 +8,15 @@ SymCrypt, or any other rustls `CryptoProvider`) by installing it as rustls'
 process default. The TLS handshake, QUIC packet and header protection,
 address-validation tokens, stateless reset tokens, certificate pinning, and
 moq-tokio's forwarding and mDNS proofs all run on that provider. When no
-default is installed, they use rind, as they do today. A downstream user
+default is installed, they use rind, as they do today. rind still runs the
+few operations a rustls provider can't express (see Plan). A downstream user
 asked for this because some of their consumers will only accept particular
 crypto implementations, and stock ring or aws-lc-rs doesn't always satisfy
 them either. That is why this goes through a provider instead of
 ring/aws-lc-rs feature flags.
 
 Non-goals: dropping rind from the dependency graph (it still compiles, just
-unused when another provider is installed); feature flags; a new config
+unused except for the Plan's documented exceptions); feature flags; a new config
 field; the QUIC Retry integrity tag, which stays on rind (see Plan);
 moq-auth, moq-e2ee, moq-webrtc, moq-rtmp, moq-hls, moq-ffi, and the
 moq-relay/moq-cli binaries, which stay on rind.
@@ -58,8 +59,15 @@ Implementation guidance (agent choices from review):
   derives its token key and everything else per connection from that same
   provider, so a connection never splits across two backends. moq-tokio,
   qmux, and moq-uring read the process default only where they build rustls
-  configs themselves. kuic's `EndpointConfig` has no TLS config, so it takes
-  the provider that moq-tokio or moq-uring resolved.
+  configs themselves. Stateless resets are endpoint-scoped (RFC 9000
+  §10.3: an endpoint sends them for connection IDs it doesn't know), so
+  kuic's `EndpointConfig` takes one provider for its reset and CID keys.
+  moq-tokio and moq-uring pass the provider they resolved. A one-shot
+  moq-uring endpoint created for a dial that supplies its own TLS config
+  uses that config's provider. A dial on a shared endpoint whose TLS
+  config's provider isn't the endpoint's (`Arc::ptr_eq`, which holds for
+  configs built from the installed default) fails with an error instead of
+  splitting a connection across two backends.
 - `moq_crypto::provider` grows a second accessor. `provider()` becomes "the
   process default, else rind" for the transports. A new `rind()` returns
   rind's provider, and moq-auth's reqwest TLS uses `rind()` so it stays on
@@ -76,13 +84,18 @@ Implementation guidance (agent choices from review):
     format, so mixed relay versions only cost an extra Retry.
   - HKDF and HMAC in kuic (`crypto/rind.rs`, `token.rs`,
     `config/endpoint.rs` for the reset and CID keys, `config/server/mod.rs`):
-    use the suite's `tls13::Hkdf` (`extract_from_secret`, `expander_for_okm`,
-    `hmac_sign` with `OkmBlock::new`).
+    use the TLS13_AES_128_GCM_SHA256 suite's `tls13::Hkdf`
+    (`extract_from_secret`, `expander_for_okm`, `hmac_sign` with
+    `OkmBlock::new`). Every existing derivation is HKDF-SHA256 or
+    HMAC-SHA256, so the reset tokens and CID keys derived from an unchanged
+    reset secret stay the same across a rolling restart. Use the AES-256
+    suite only for token sealing.
   - moq-tokio: `crypto::sha256` for certificate fingerprints (`tls.rs`'s
     `FingerprintVerifier`) through the suite's `hash_provider`, keeping the
     SHA-256 fingerprint format. The forwarding HMAC
     (`quic/driver/forward.rs`) and the mDNS proof HMAC (`mdns.rs`) go
-    through `hmac_sign`.
+    through the same SHA-256 `hmac_sign`. `OkmBlock` holds at most 64 bytes,
+    so hash a longer key first, as RFC 2104 does.
   - secret key material that kuic draws from `rand` (`config/endpoint.rs`,
     `config/server/mod.rs`): draw it from the provider's `secure_random`,
     routed through kuic's `entropy` module so seeded tests still replay.
@@ -93,12 +106,15 @@ Implementation guidance (agent choices from review):
   the generated key is loaded back through the provider's `key_provider`)
   and the `moq_crypto::cpu::Dit` guard, which does nothing for another
   provider's calls. Document all three in the `moq_tokio::crypto` rustdoc.
-- A provider missing a QUIC-capable TLS13_AES_128_GCM_SHA256 (Initial
-  packets) or TLS13_AES_256_GCM_SHA384 (tokens) suite keeps kuic's existing
-  contract: each connection fails with an error naming the missing suite
-  (`initial_suite`'s `None`), and kuic's constructors stay infallible.
-  moq-tokio and moq-uring check the resolved provider when they build their
-  configs, which are already fallible, and fail early there.
+- A provider missing a QUIC-capable TLS13_AES_128_GCM_SHA256 suite (Initial
+  packets and SHA-256) keeps kuic's existing contract: each connection fails
+  with an error naming the missing suite (`initial_suite`'s `None`), and
+  kuic's constructors stay infallible. Only a QUIC server seals or opens
+  address-validation tokens, so only it needs TLS13_AES_256_GCM_SHA384;
+  clients just echo tokens as opaque bytes. moq-tokio and moq-uring check
+  the suites each role needs when building a QUIC server or a QUIC client
+  config, which can already fail, and fail early there. A WebSocket-only
+  caller isn't checked for QUIC suites.
 - Verify it a second way with an integration-test binary. It installs a
   wrapping provider as the process default; the wrapper delegates to rind
   and counts calls per primitive. Drive a handshake, a stateless reset, an
