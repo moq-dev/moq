@@ -1092,6 +1092,8 @@ let apart: (producer: Producer, sink: TrackState, history: boolean) => void;
 // Where a session's live feed starts owing groups, if known: it owes none below.
 let feedFloor: (producer: Producer) => bigint | undefined;
 let owedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
+// A fill's refusal can still be answered by the feed below its declared start.
+let unsettledFeedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run>;
 // Whether a wire subscription feeds the producer, so it owes every group it has not accounted for.
 let wireFed: (producer: Producer) => boolean;
 let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint; folds?: Instant } | undefined;
@@ -2080,6 +2082,8 @@ export class Producer {
 				grace: producer.#grace(),
 			});
 		};
+		unsettledFeedRuns = (producer, start, end) =>
+			producer.#landing({ start, end, floor: true, grace: undefined }, true);
 		awaitedRuns = (producer, start, end) =>
 			producer.#wire
 				? owedRuns(producer, start, end)
@@ -2138,7 +2142,7 @@ export class Producer {
 		return runs;
 	}
 
-	*#landing(land: Land): Generator<Run & { folds?: Instant }> {
+	*#landing(land: Land, belowStart = false): Generator<Run & { folds?: Instant }> {
 		if (this.#state.closed.peek() !== undefined) return;
 		let start = land.start;
 		if (!land.floor) {
@@ -2148,7 +2152,7 @@ export class Producer {
 		}
 		// A START bounds the feed only while the demand keeps the floor it answered: a lowered floor
 		// asks the feed for the groups below it, which a fill must not duplicate.
-		const feed = this.#feedStart();
+		const feed = belowStart ? undefined : this.#feedStart();
 		if (typeof feed === "bigint") start = max(start, feed);
 		// Below what the arrivals forgot, a group may have arrived already: asked, never waited on.
 		start = max(start, this.#arrivals.forgotten ?? 0n);
@@ -3881,6 +3885,8 @@ export class Subscriber {
 		// The track's drops revision folded in: later changes fold in alone.
 		drops: number;
 		refused: readonly DropRun[];
+		refusalFeed?: Producer;
+		refusalEnd?: End;
 		start: bigint;
 		end?: bigint;
 		revision: number;
@@ -5622,20 +5628,22 @@ export class Subscriber {
 		// the reader still wants those groups, however the feed accounted for them.
 		const budget = this.#drift().budget;
 		const coverage = this.#coverage();
-		const { drops: all, refused } = this.#state;
+		const { drops: all } = this.#state;
+		const refusalFeed = this.#refusalFeed();
 		const unproven: Run[] = [];
 		const lacking = gaps
 			.flatMap((gap) => this.#window.runs(gap.start, min(gap.end, end)))
 			.flatMap((gap) => [...this.#delivered.gaps(gap.start, gap.end)]);
 		for (const gap of lacking) {
 			// Each run judged from where it meets the gap, as the reader would read it.
-			const overlapping = givenUp(all, refused.peek(), gap.start, gap.end, (run) =>
-				settles(run, budget, coverage),
-			).map((run) => ({
-				...run,
-				start: max(run.start, gap.start),
-				end: min(run.end, gap.end),
-			}));
+			const own = this.#confirmedRefusals(gap.start, gap.end, refusalFeed);
+			const overlapping = givenUp(all, own, gap.start, gap.end, (run) => settles(run, budget, coverage)).map(
+				(run) => ({
+					...run,
+					start: max(run.start, gap.start),
+					end: min(run.end, gap.end),
+				}),
+			);
 			const drops = overlapping.filter((run) => settles(run, budget, coverage));
 			const unknown = overlapping.filter((run) => !settles(run, budget, coverage));
 			// A miss this reader gave up on is never wanted again.
@@ -5644,6 +5652,7 @@ export class Subscriber {
 				.flatMap((run) => (producer ? outsideSpans(producer, run.start, run.end) : [run]));
 			for (const open of opens) {
 				if (unknown.some((run) => run.start < open.end && open.start < run.end)) return false;
+				if (this.#unconfirmedRefusal(open.start, open.end) !== undefined) return false;
 				// Cached under the local floor, which lowering offers again, unless a key-order read
 				// already passed it: an ordered take let go of it, so it is not held.
 				const under = { start: max(open.start, this.#nextKey), end: min(open.end, cursor.start) };
@@ -6117,7 +6126,8 @@ export class Subscriber {
 		hooks.givenUp = (subscriber, key) => {
 			const { drops, refused } = subscriber.#state;
 			const drop = drops.at(key);
-			const own = dropAt(refused.peek(), key);
+			const own =
+				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
 			const wins =
 				drop &&
@@ -6125,7 +6135,7 @@ export class Subscriber {
 					settles({ ...drop, start: key }, subscriber.#drift().budget, subscriber.#coverage()));
 			return {
 				error: wins ? drop.error : own,
-				changed: [drops.version, refused],
+				changed: [drops.version, refused, subscriber.#state.end, subscriber.#state.closed],
 			};
 		};
 		hooks.mayLand = (subscriber, land) => {
@@ -6808,13 +6818,18 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		const refusals = refused.peek();
+		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
+		const refusalEnd = refusalFeed && this.#state.end.peek();
 		const revision = this.#revision;
 		const { budget } = this.#drift();
 		const coverage = this.#coverage();
 		const seen = this.#dropsSeen;
 		const full =
 			!seen ||
-			seen.refused !== refused.peek() ||
+			seen.refused !== refusals ||
+			seen.refusalFeed !== refusalFeed ||
+			seen.refusalEnd !== refusalEnd ||
 			seen.start !== start ||
 			seen.end !== end ||
 			seen.revision !== revision ||
@@ -6824,7 +6839,9 @@ export class Subscriber {
 		if (full) this.#pending = this.#pending.filter((run) => !run.received);
 		this.#dropsSeen = {
 			drops: drops.revision,
-			refused: refused.peek(),
+			refused: refusals,
+			refusalFeed,
+			refusalEnd,
 			start,
 			end,
 			revision,
@@ -6839,7 +6856,8 @@ export class Subscriber {
 				this.#pending = this.#pending.flatMap((run) => (run.received ? removeRun([run], from, to) : [run]));
 			}
 			// The reader's own refusals too: clearing the span above took out those it covered.
-			const folded = givenUp(drops, refused.peek(), from, to, (run) => settles(run, budget, coverage));
+			const own = this.#confirmedRefusals(from, to, refusalFeed);
+			const folded = givenUp(drops, own, from, to, (run) => settles(run, budget, coverage));
 			const received: DropRun[] = [];
 			for (const dropped of folded) {
 				// Judged from where it meets this cursor's span, as Rust clips it.
@@ -6857,9 +6875,10 @@ export class Subscriber {
 			// only the part it still holds as it was folded in is owed.
 			if (run.received) {
 				const folded = run;
-				const held = givenUp(drops, refused.peek(), run.start, run.end, (run) =>
-					settles(run, budget, coverage),
-				).find((given) => sameVerdict(given, folded));
+				const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);
+				const held = givenUp(drops, own, run.start, run.end, (run) => settles(run, budget, coverage)).find(
+					(given) => sameVerdict(given, folded),
+				);
 				if (!held) continue;
 				if (held.end < run.end) this.#pending.unshift({ ...run, start: held.end });
 				run = { ...run, start: max(run.start, held.start), end: min(run.end, held.end) };
@@ -6868,6 +6887,39 @@ export class Subscriber {
 			if (!dropped) continue;
 			if (dropped.end < run.end) this.#pending.unshift({ ...run, start: dropped.end });
 			return dropped;
+		}
+		return undefined;
+	}
+
+	// A fill can answer before the live feed catches up with widened demand. A range START says
+	// where that range begins, so it cannot account for a group another range may still deliver.
+	// A proven copy waits for the feed's group, drop, or end, including below its previous start.
+	#refusalFeed(): Producer | undefined {
+		const state = this.#state;
+		const producer = state.producer;
+		if (!producer || !wireFed(producer) || !provenOf(producer)) return undefined;
+		if (state.closed.peek() !== undefined || state.end.peek()?.tail === "settled") return undefined;
+		return producer;
+	}
+
+	#confirmedRefusals(start: bigint, end: bigint, feed: Producer | undefined): readonly DropRun[] {
+		const runs = this.#state.refused.peek();
+		if (!feed || runs.length === 0) return runs;
+		return intersectDrops(runs, start, end).flatMap((run) =>
+			runGaps([...unsettledFeedRuns(feed, run.start, run.end)], run.start, run.end).map((part) => ({
+				...run,
+				...part,
+			})),
+		);
+	}
+
+	#unconfirmedRefusal(start: bigint, end: bigint): bigint | undefined {
+		const runs = this.#state.refused.peek();
+		if (runs.length === 0) return undefined;
+		const feed = this.#refusalFeed();
+		if (!feed) return undefined;
+		for (const run of intersect(runs, start, end)) {
+			for (const open of unsettledFeedRuns(feed, run.start, run.end)) return open.start;
 		}
 		return undefined;
 	}
@@ -7408,7 +7460,7 @@ export class Subscriber {
 				insertRun(runs, drop.start, drop.end);
 			}
 		}
-		for (const run of this.#state.refused.peek()) {
+		for (const run of this.#confirmedRefusals(start, end, this.#refusalFeed())) {
 			if (run.start < end && start < run.end) insertRun(runs, run.start, run.end);
 		}
 		for (const run of intersect(this.#givenUp, start, end)) insertRun(runs, run.start, run.end);
@@ -7493,6 +7545,8 @@ export class Subscriber {
 	#firstOwed(producer: Producer, start: bigint, end: bigint): { key: bigint; folds?: Instant } | undefined {
 		for (const run of this.#window.runs(start, end)) {
 			const owed = owedGroup(producer, run.start, run.end);
+			const unconfirmed = this.#unconfirmedRefusal(run.start, owed?.key ?? run.end);
+			if (unconfirmed !== undefined) return { key: unconfirmed };
 			if (owed) return owed;
 		}
 		return undefined;

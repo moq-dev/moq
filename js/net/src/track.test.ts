@@ -6992,6 +6992,52 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 	}
 });
 
+test("a lite-07 fill refusal below the old start waits for the widened feed", async () => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe({ ranges: [{ start: 3n }] });
+	const arrive = (key: bigint) => {
+		const group = hooks.receiveGroup(producer, { start: key, offset: 0 });
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+		group.finish();
+	};
+	const read = (key: bigint) => {
+		const next = hooks.tryRecvGroup(reader, true);
+		if (next.kind !== "group") throw new Error(`expected group ${key}, got ${next.kind}`);
+		expect(next.group.start).toBe(key);
+		next.group.close();
+	};
+	try {
+		arrive(3n);
+		read(3n);
+		reader.update({ ranges: [{}] });
+		hooks.startTrack(producer, { start: 3n, resolved: true });
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill below the start");
+		expect([fill.start, fill.end]).toEqual([0n, 3n]);
+
+		// The fill range answered empty. Its answer can overtake the widened feed's groups.
+		fill.refuseGroups(0n, 3n, new StreamError(StreamCode.NotFound));
+		fill.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		arrive(2n);
+		read(2n);
+		arrive(0n);
+		read(0n);
+		const missing = new StreamError(StreamCode.NotFound);
+		hooks.dropTrackGroups(producer, 1n, 2n, { error: missing });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, error: missing });
+		arrive(4n);
+		read(4n);
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
 // A fill asked for a kept-out key is withdrawn once the reader's range moves: what the new range
 // still owes is asked again only once that read would otherwise end. Mirrors the Rust
 // `a_kept_out_fill_is_withdrawn_when_the_range_moves`.
