@@ -34,12 +34,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::rml::amf0::Amf0Value;
-use crate::rml::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use crate::rml::sessions::{
-	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+use ktmp::amf0::Amf0Value;
+use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use ktmp::sessions::{
+	FourCcSupport, ServerSession, ServerSessionEvent, ServerSessionResult,
 };
-use crate::rml::time::RtmpTimestamp;
+use ktmp::time::RtmpTimestamp;
 use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::FuturesUnordered;
@@ -541,7 +541,7 @@ impl<S: Stream> Request<S> {
 pub struct Publish<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `rml_rtmp` request id for the pending publish, replied to on accept/reject.
+	/// The `ktmp` request id for the pending publish, replied to on accept/reject.
 	request_id: u32,
 	/// Session results produced alongside the publish command, processed once the
 	/// publish is accepted.
@@ -681,7 +681,7 @@ impl<S: Stream> Publish<S> {
 pub struct Play<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `rml_rtmp` request id for the pending play, replied to on accept/reject.
+	/// The `ktmp` request id for the pending play, replied to on accept/reject.
 	request_id: u32,
 	/// The RTMP message stream id to address outbound media at (from the `play`).
 	stream_id: u32,
@@ -1118,7 +1118,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 		.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
 
 	let (mut session, initial) =
-		ServerSession::new(ServerSessionConfig::new()).map_err(|e| anyhow::anyhow!("rtmp session init: {e:?}"))?;
+		ServerSession::new(crate::clock::server()).map_err(|e| anyhow::anyhow!("rtmp session init: {e:?}"))?;
 	let mut work: VecDeque<ServerSessionResult> = VecDeque::from(initial);
 
 	// Any RTMP bytes bundled with the final handshake packet.
@@ -1599,7 +1599,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn blocked_control_output_cannot_bypass_the_publish_idle_budget() {
 		let (mut stream, _peer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
 		let origin = moq_tokio::origin::spawn();
@@ -1624,11 +1624,11 @@ mod tests {
 	/// them, stalls on its own TCP window instead of growing the queue of owed replies.
 	#[tokio::test(start_paused = true)]
 	async fn a_flooding_viewer_cannot_grow_the_pre_play_queue() {
-		use crate::rml::chunk_io::ChunkSerializer;
-		use crate::rml::messages::RtmpMessage;
+		use ktmp::chunk_io::ChunkSerializer;
+		use ktmp::messages::RtmpMessage;
 
 		let (mut stream, mut viewer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
 		// A one-byte window makes every read owe an Acknowledgement, so megabytes of input
 		// owe more replies than the 1 KiB the viewer leaves unread holds.
 		let mut serializer = ChunkSerializer::new();
@@ -1660,7 +1660,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_stop_behind_an_unread_reply_ends_the_wait() {
 		let (mut stream, _viewer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([
 			ServerSessionResult::OutboundResponse(packet),
@@ -1709,7 +1709,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_timestamp_rewind_ends_the_publish() {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "rewind", Default::default()).unwrap();
 		let mut work = VecDeque::new();
@@ -1750,14 +1750,14 @@ mod tests {
 	#[tracing_test::traced_test]
 	async fn publish_metadata_drops_warn_once() {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(
 			ServerSessionEvent::StreamMetadataChanged {
 				app_name: "live".into(),
 				stream_key: "metadata".into(),
-				metadata: crate::rml::sessions::StreamMetadata::new(),
+				metadata: ktmp::sessions::StreamMetadata::new(),
 			},
 		)]);
 		// A custom script message goes through the session's own parser.
@@ -1797,8 +1797,8 @@ mod tests {
 		});
 	}
 
-	use crate::rml::sessions::{
-		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
+	use ktmp::sessions::{
+		ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType,
 	};
 
 	/// What the test client asks for once connected.
@@ -1816,7 +1816,7 @@ mod tests {
 		let remaining = client_handshake(&mut stream).await;
 		let mut buffer = [0u8; 4096];
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
@@ -1874,7 +1874,7 @@ mod tests {
 		vframe.extend_from_slice(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
 
 		let remaining = client_handshake(&mut stream).await;
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		work.extend(session.handle_input(&remaining).unwrap());
 		work.push_back(session.request_connection("live".to_string()).unwrap());
@@ -2136,7 +2136,7 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
@@ -2171,28 +2171,20 @@ mod tests {
 	}
 
 	async fn play_client_first_status<S: Stream>(mut stream: S, caps_ex: u32, fourccs: &[&[u8; 4]]) -> Option<String> {
-		fn raw_status(deserializer: &mut crate::rml::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
+		fn raw_status(deserializer: &mut ktmp::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
 			let mut input = bytes;
 			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
 				input = &[];
-				match payload.to_rtmp_message() {
-					Ok(crate::rml::messages::RtmpMessage::SetChunkSize { size }) => {
-						deserializer.set_max_chunk_size(size as usize).unwrap();
-					}
-					Ok(crate::rml::messages::RtmpMessage::Amf0Command {
-						command_name,
-						additional_arguments,
-						..
-					}) if command_name == "onStatus" || command_name == "_error" => {
-						let Some(Amf0Value::Object(properties)) = additional_arguments.first() else {
-							continue;
-						};
-						let Some(Amf0Value::Utf8String(code)) = properties.get("code") else {
-							continue;
-						};
-						return Some(code.clone());
-					}
-					_ => {}
+				if let Ok(ktmp::messages::RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
+					deserializer.set_max_chunk_size(size as usize).unwrap();
+				}
+				// AMF0 reads through the borrowed views, as the gateway's own sessions do.
+				if let Ok(Some(ktmp::messages::Amf0Message::Command { name, mut arguments, .. })) = payload.amf0()
+					&& (name == "onStatus" || name == "_error")
+					&& let Some(ktmp::amf0::Value::Object(properties)) = arguments.next()
+					&& let Some(ktmp::amf0::Value::Utf8String(code)) = properties.get("code")
+				{
+					return Some(code.to_owned());
 				}
 			}
 			None
@@ -2224,9 +2216,9 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
-		let mut deserializer = crate::rml::chunk_io::ChunkDeserializer::new();
+		let mut deserializer = ktmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {
 			return Some(code);
 		}
@@ -2979,11 +2971,12 @@ mod tests {
 	/// plus our `capsEx` (multitrack), so an enhanced encoder knows what it may
 	/// send. Drives a raw client through the handshake, sends `connect` (itself
 	/// advertising `capsEx`), and deserializes the server's `_result` to read the
-	/// command object (rml's ClientSession discards those properties).
+	/// command object (ktmp's ClientSession discards those properties).
 	#[tokio::test]
 	async fn connect_result_advertises_capabilities() {
-		use crate::rml::chunk_io::{ChunkDeserializer, ChunkSerializer};
-		use crate::rml::messages::RtmpMessage;
+		use ktmp::amf0::Value;
+		use ktmp::chunk_io::{ChunkDeserializer, ChunkSerializer};
+		use ktmp::messages::{Amf0Message, RtmpMessage};
 
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = server.local_addr().unwrap();
@@ -3039,22 +3032,19 @@ mod tests {
 
 		// Read inbound and pull out the `_result` command object. Track SetChunkSize
 		// so the multi-chunk _result reassembles correctly.
+		// The command object's AMF0 reads through the borrowed views, as the gateway's own
+		// sessions do, so keep the whole `_result` payload.
 		let mut deserializer = ChunkDeserializer::new();
 		let mut pending = remaining;
-		let command_object = 'outer: loop {
+		let result = 'outer: loop {
 			let mut input: &[u8] = &pending;
 			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
 				input = &[];
-				match payload.to_rtmp_message() {
-					Ok(RtmpMessage::SetChunkSize { size }) => {
-						deserializer.set_max_chunk_size(size as usize).unwrap();
-					}
-					Ok(RtmpMessage::Amf0Command {
-						command_name,
-						command_object,
-						..
-					}) if command_name == "_result" => break 'outer command_object,
-					_ => {}
+				if let Ok(RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
+					deserializer.set_max_chunk_size(size as usize).unwrap();
+				}
+				if let Ok(Some(Amf0Message::Command { name: "_result", .. })) = payload.amf0() {
+					break 'outer payload;
 				}
 			}
 			let n = kio::clock::timeout(Duration::from_secs(5), stream.read(&mut buffer))
@@ -3065,25 +3055,28 @@ mod tests {
 			pending = buffer[..n].to_vec();
 		};
 
-		let Amf0Value::Object(properties) = command_object else {
+		let Ok(Some(Amf0Message::Command { object, .. })) = result.amf0() else {
+			unreachable!("the loop broke on this command");
+		};
+		let Value::Object(properties) = object else {
 			panic!("connect _result command object was not an AMF0 object");
 		};
-		let Some(Amf0Value::Object(video)) = properties.get("videoFourCcInfoMap") else {
+		let Some(Value::Object(video)) = properties.get("videoFourCcInfoMap") else {
 			panic!("connect _result did not advertise videoFourCcInfoMap");
 		};
-		assert!(video.contains_key("hvc1"), "expected hvc1 in videoFourCcInfoMap");
-		assert!(video.contains_key("av01"), "expected av01 in videoFourCcInfoMap");
-		let Some(Amf0Value::Object(audio)) = properties.get("audioFourCcInfoMap") else {
+		assert!(video.get("hvc1").is_some(), "expected hvc1 in videoFourCcInfoMap");
+		assert!(video.get("av01").is_some(), "expected av01 in videoFourCcInfoMap");
+		let Some(Value::Object(audio)) = properties.get("audioFourCcInfoMap") else {
 			panic!("connect _result did not advertise audioFourCcInfoMap");
 		};
-		assert!(audio.contains_key("Opus"), "expected Opus in audioFourCcInfoMap");
+		assert!(audio.get("Opus").is_some(), "expected Opus in audioFourCcInfoMap");
 
 		// The server echoes its supported capsEx, including the multitrack bit.
-		let Some(Amf0Value::Number(caps_ex)) = properties.get("capsEx") else {
+		let Some(Value::Number(caps_ex)) = properties.get("capsEx") else {
 			panic!("connect _result did not advertise capsEx");
 		};
 		assert_eq!(
-			*caps_ex as u32 & CAPS_EX_MULTITRACK,
+			caps_ex as u32 & CAPS_EX_MULTITRACK,
 			CAPS_EX_MULTITRACK,
 			"connect _result should advertise the multitrack capsEx bit"
 		);

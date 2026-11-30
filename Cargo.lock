@@ -3756,6 +3756,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ktmp"
+version = "0.1.0"
+source = "git+https://github.com/moq-dev/kodecs?rev=95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe#95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "rand 0.10.4",
+ "rind",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kuic"
 version = "0.1.0"
 dependencies = [
@@ -4718,17 +4730,15 @@ name = "moq-rtmp"
 version = "0.3.11"
 dependencies = [
  "anyhow",
- "bench-harness",
- "byteorder",
  "bytes",
  "futures",
  "hang",
  "kio",
+ "ktmp",
  "moq-mux",
  "moq-net",
  "moq-tokio",
  "rand 0.10.4",
- "rind",
  "rind-rustls",
  "rustls",
  "socket2 0.6.5",
@@ -4739,14 +4749,6 @@ dependencies = [
  "tracing-test",
  "url",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-rtmp-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-rtmp",
 ]
 
 [[package]]
@@ -8494,7 +8496,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -10417,6 +10419,7 @@ dependencies = [
  "futures-sink",
  "futures-task",
  "futures-util",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "half",
  "hashbrown 0.17.2",

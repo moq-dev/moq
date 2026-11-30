@@ -8,7 +8,6 @@ members = [
     "rs/moq-auth/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
-    "rs/moq-rtmp/fuzz",
     "rs/moq-sock/fuzz",
     "rs/moq-uring/fuzz",
     "rs/qmux/fuzz",
@@ -128,6 +127,10 @@ kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
+# TEMPORARY until moq-dev/kodecs publishes ktmp 0.1.0: then this becomes `ktmp = "0.1.0"`,
+# and deny.toml drops its moq-dev/kodecs git allowance.
+ktmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe" }
+
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 libc = "0.2"

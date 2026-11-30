@@ -2,7 +2,7 @@
 //!
 //! The mirror of [`crate::server`]: where that runs a listener and accepts
 //! publishers/players, this *dials* a remote `rtmp://host[:1935]/<app>/<key>` and
-//! drives an [`rml_rtmp`] `ClientSession` in one of two directions:
+//! drives a [`ktmp`] `ClientSession` in one of two directions:
 //!
 //! - **[`Client::publish`] (push / restream)**: read a MoQ broadcast from an
 //!   origin, mux it to FLV with [`moq_mux`], split it back into tags, and publish
@@ -27,11 +27,11 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::rml::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use crate::rml::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
+use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use ktmp::sessions::{
+	ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType,
 };
-use crate::rml::time::RtmpTimestamp;
+use ktmp::time::RtmpTimestamp;
 use bytes::Bytes;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -260,7 +260,7 @@ impl<S: Stream> Client<S> {
 			.await
 			.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
 
-		let mut config = ClientSessionConfig::new();
+		let mut config = crate::clock::client();
 		config.tc_url = Some(tc_url);
 		let (mut session, initial) =
 			ClientSession::new(config).map_err(|e| anyhow::anyhow!("rtmp client init: {e:?}"))?;
@@ -848,7 +848,7 @@ mod tests {
 
 		for direction in [Direction::Publish, Direction::Play] {
 			let (stream, _peer) = tokio::io::duplex(1);
-			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let (session, _) = ClientSession::new(crate::clock::client()).unwrap();
 			let mut client = Client {
 				stream,
 				session,
@@ -879,7 +879,7 @@ mod tests {
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(crate::rml::sessions::ClientSessionConfig::new()).unwrap();
+		let (mut session, _) = ClientSession::new(crate::clock::client()).unwrap();
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
@@ -888,7 +888,7 @@ mod tests {
 		));
 		work.push_back(ClientSessionResult::RaisedEvent(
 			ClientSessionEvent::StreamMetadataReceived {
-				metadata: crate::rml::sessions::StreamMetadata::new(),
+				metadata: ktmp::sessions::StreamMetadata::new(),
 			},
 		));
 		let mut client = Client {

@@ -370,16 +370,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-rtmp-fuzz" = rec {
-      packageId = "moq-rtmp-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-rtmp-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-rtsp" = rec {
       packageId = "moq-rtsp";
       build = internal.buildRustCrateWithFeatures {
@@ -16347,6 +16337,45 @@ rec {
           "unsafe"
         ];
       };
+      "ktmp" = rec {
+        crateName = "ktmp";
+        version = "0.1.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/moq-dev/kodecs";
+          rev = "95f0d31a25ecef4a93d568aa9220fbb32cbbb7fe";
+          sha256 = "0bsqglr0hv0mviva13pxwi42wcgradpxjd350p42dj8gpndbbw3s";
+        };
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "rind";
+            packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+        };
+      };
       "kuic" = rec {
         crateName = "kuic";
         version = "0.1.0";
@@ -21008,10 +21037,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "byteorder";
-            packageId = "byteorder";
-          }
-          {
             name = "bytes";
             packageId = "bytes";
           }
@@ -21029,6 +21054,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "ktmp";
+            packageId = "ktmp";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21040,11 +21069,6 @@ rec {
           {
             name = "rand";
             packageId = "rand 0.10.4";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21087,11 +21111,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -21116,36 +21135,6 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-rtmp-fuzz" = rec {
-        crateName = "moq-rtmp-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "amf0";
-            path = "fuzz_targets/amf0.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-rtmp/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-rtmp";
-            packageId = "moq-rtmp";
-            features = [ "fuzz" ];
           }
         ];
 
@@ -48132,7 +48121,7 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
             optional = true;
             usesDefaultFeatures = false;
             target =
@@ -59130,7 +59119,40 @@ rec {
           }
           {
             name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
             packageId = "getrandom 0.4.3";
+            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
             features = [
               "std"
@@ -60613,7 +60635,40 @@ rec {
           }
           {
             name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
             packageId = "getrandom 0.4.3";
+            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
             features = [
               "std"
