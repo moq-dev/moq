@@ -123,13 +123,13 @@ indexmap = "2.14.2"
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
-kio = { version = "0.6.2", path = "rs/kio" }
+kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
 # TEMPORARY until moq-dev/kodecs publishes ktmp 0.1.0: then this becomes `ktmp = "0.1.0"`,
 # and deny.toml drops its moq-dev/kodecs git allowance.
-ktmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "4220138018f05ae0c7ebca73b69a0549a03e6860" }
+ktmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "80c4e586ad3c5988e824858fb7cf4cc16ae34199" }
 
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
@@ -254,6 +254,12 @@ wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
+
+# One kio, so the ambient clock ktmp's sessions read is the one the gateway and its
+# simulated tests drive. TEMPORARY form: ktmp pins kio by git until kio 0.7.0 is on
+# crates.io (moq-dev/moq#10064); then this becomes `[patch.crates-io] kio = { path = "rs/kio" }`.
+[patch."https://github.com/moq-dev/moq"]
+kio = { path = "rs/kio" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`

@@ -8668,7 +8668,7 @@ rec {
           }
           {
             name = "socket2";
-            packageId = "socket2 0.6.5";
+            packageId = "socket2 0.5.10";
             target = { target, features }: ((target."unix" or false) || (target."windows" or false));
           }
           {
@@ -10851,7 +10851,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 0.9.12+spec-1.1.0";
           }
         ];
         features = {
@@ -10991,7 +10991,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 0.9.12+spec-1.1.0";
           }
         ];
         features = {
@@ -15992,7 +15992,7 @@ rec {
       };
       "kio" = rec {
         crateName = "kio";
-        version = "0.6.2";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16344,7 +16344,7 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/moq-dev/kodecs";
-          rev = "4220138018f05ae0c7ebca73b69a0549a03e6860";
+          rev = "80c4e586ad3c5988e824858fb7cf4cc16ae34199";
           sha256 = "0bsqglr0hv0mviva13pxwi42wcgradpxjd350p42dj8gpndbbw3s";
         };
         authors = [
@@ -16360,6 +16360,10 @@ rec {
             packageId = "bytes";
           }
           {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.4";
           }
@@ -16371,6 +16375,13 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
           }
         ];
         features = {
@@ -40985,7 +40996,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 0.9.12+spec-1.1.0";
           }
         ];
         features = {
@@ -41110,7 +41121,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 1.2.2+spec-1.1.0";
+            packageId = "toml 0.9.12+spec-1.1.0";
           }
         ];
         features = {
@@ -48121,7 +48132,7 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.3.4";
+            packageId = "getrandom 0.4.3";
             optional = true;
             usesDefaultFeatures = false;
             target =
@@ -49578,6 +49589,8 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "default"
+          "display"
           "parse"
           "serde"
           "std"
@@ -59119,40 +59132,7 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
             packageId = "getrandom 0.4.3";
-            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
             features = [
               "std"
@@ -59921,7 +59901,13 @@ rec {
           }
           {
             name = "toml";
+            packageId = "toml 0.9.12+spec-1.1.0";
+            rename = "toml-274715c4dabd11b0";
+          }
+          {
+            name = "toml";
             packageId = "toml 1.2.2+spec-1.1.0";
+            rename = "toml-dff4ba8e3ae991db";
           }
           {
             name = "toml_datetime";
@@ -60224,6 +60210,11 @@ rec {
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];
+          }
+          {
+            name = "winnow";
+            packageId = "winnow 0.7.15";
+            rename = "winnow-ca01ad9e24f5d932";
           }
           {
             name = "winnow";
@@ -60635,40 +60626,7 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
-            packageId = "getrandom 0.3.4";
-            rename = "getrandom-468e82937335b1c9";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "getrandom";
             packageId = "getrandom 0.4.3";
-            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
             features = [
               "std"
@@ -61440,7 +61398,13 @@ rec {
           }
           {
             name = "toml";
+            packageId = "toml 0.9.12+spec-1.1.0";
+            rename = "toml-274715c4dabd11b0";
+          }
+          {
+            name = "toml";
             packageId = "toml 1.2.2+spec-1.1.0";
+            rename = "toml-dff4ba8e3ae991db";
           }
           {
             name = "toml_datetime";

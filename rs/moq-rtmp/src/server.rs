@@ -40,7 +40,7 @@ use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
 use ktmp::amf0::Amf0Value;
 use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{FourCcSupport, ServerSession, ServerSessionEvent, ServerSessionResult};
+use ktmp::sessions::{FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
 use ktmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
@@ -1116,7 +1116,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 		.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
 
 	let (mut session, initial) =
-		ServerSession::new(crate::clock::server()).map_err(|e| anyhow::anyhow!("rtmp session init: {e:?}"))?;
+		ServerSession::new(ServerSessionConfig::new()).map_err(|e| anyhow::anyhow!("rtmp session init: {e:?}"))?;
 	let mut work: VecDeque<ServerSessionResult> = VecDeque::from(initial);
 
 	// Any RTMP bytes bundled with the final handshake packet.
@@ -1597,7 +1597,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn blocked_control_output_cannot_bypass_the_publish_idle_budget() {
 		let (mut stream, _peer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
 		let origin = moq_tokio::origin::spawn();
@@ -1626,7 +1626,7 @@ mod tests {
 		use ktmp::messages::RtmpMessage;
 
 		let (mut stream, mut viewer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		// A one-byte window makes every read owe an Acknowledgement, so megabytes of input
 		// owe more replies than the 1 KiB the viewer leaves unread holds.
 		let mut serializer = ChunkSerializer::new();
@@ -1658,7 +1658,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_stop_behind_an_unread_reply_ends_the_wait() {
 		let (mut stream, _viewer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([
 			ServerSessionResult::OutboundResponse(packet),
@@ -1707,7 +1707,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_timestamp_rewind_ends_the_publish() {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "rewind", Default::default()).unwrap();
 		let mut work = VecDeque::new();
@@ -1748,7 +1748,7 @@ mod tests {
 	#[tracing_test::traced_test]
 	async fn publish_metadata_drops_warn_once() {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(crate::clock::server()).unwrap();
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(
@@ -1795,7 +1795,7 @@ mod tests {
 		});
 	}
 
-	use ktmp::sessions::{ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+	use ktmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
 
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
@@ -1812,7 +1812,7 @@ mod tests {
 		let remaining = client_handshake(&mut stream).await;
 		let mut buffer = [0u8; 4096];
 
-		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
+		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
@@ -1870,7 +1870,7 @@ mod tests {
 		vframe.extend_from_slice(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
 
 		let remaining = client_handshake(&mut stream).await;
-		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
+		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		work.extend(session.handle_input(&remaining).unwrap());
 		work.push_back(session.request_connection("live".to_string()).unwrap());
@@ -2132,7 +2132,7 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
+		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
@@ -2214,7 +2214,7 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(crate::clock::client()).unwrap();
+		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
 		let mut deserializer = ktmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {

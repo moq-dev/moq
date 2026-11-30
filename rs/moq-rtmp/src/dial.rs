@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+use ktmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
 use ktmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -258,7 +258,7 @@ impl<S: Stream> Client<S> {
 			.await
 			.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
 
-		let mut config = crate::clock::client();
+		let mut config = ClientSessionConfig::new();
 		config.tc_url = Some(tc_url);
 		let (mut session, initial) =
 			ClientSession::new(config).map_err(|e| anyhow::anyhow!("rtmp client init: {e:?}"))?;
@@ -846,7 +846,7 @@ mod tests {
 
 		for direction in [Direction::Publish, Direction::Play] {
 			let (stream, _peer) = tokio::io::duplex(1);
-			let (session, _) = ClientSession::new(crate::clock::client()).unwrap();
+			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 			let mut client = Client {
 				stream,
 				session,
@@ -877,7 +877,7 @@ mod tests {
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(crate::clock::client()).unwrap();
+		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());

@@ -59,7 +59,6 @@
 
 use std::time::Duration;
 
-mod clock;
 mod dial;
 mod error;
 mod flv;
@@ -72,3 +71,28 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};
+
+#[cfg(test)]
+mod tests {
+	use ktmp::sessions::{ClientSession, ClientSessionConfig, ServerSession, ServerSessionConfig};
+	use ktmp::time::RtmpTimestamp;
+
+	/// ktmp's sessions read the same kio as the gateway (the root `[patch]` keeps one), so the
+	/// simulated clock drives the timestamps they originate.
+	#[kio::test]
+	async fn sessions_stamp_kio_time() {
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		kio::clock::sleep(std::time::Duration::from_millis(12_345)).await;
+		let (_, stamp) = session.send_ping_request().unwrap();
+		assert_eq!(stamp, RtmpTimestamp::new(12_345));
+		// RTMP timestamps wrap every 2^32 milliseconds.
+		kio::clock::sleep(std::time::Duration::from_millis(1 << 32)).await;
+		let (_, stamp) = session.send_ping_request().unwrap();
+		assert_eq!(stamp, RtmpTimestamp::new(12_345));
+
+		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		kio::clock::sleep(std::time::Duration::from_millis(1_000)).await;
+		let (_, stamp) = session.send_ping_request().unwrap();
+		assert_eq!(stamp, RtmpTimestamp::new(1_000));
+	}
+}
