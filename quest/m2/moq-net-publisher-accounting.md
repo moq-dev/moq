@@ -45,8 +45,19 @@ Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (Rust):
   - `Holdings::containing`/`reached_end` eviction dependence.
   - `Window::found`/`TrackRun::history_start` parity.
   - Frame-slice `NotFound` scoping cases.
-  - Interop.
+  - Item 1's dropped last `Requests` handle: it should resolve unanswered keys as `NotFound`, but the keys stay owed. The unit test `a_local_ordered_reader_ends_its_wait_however_a_handler_answers` pins that current behavior, not the planned one.
+  - Four regressions no Waiting choice fixes, most likely from the `Cursor::passes` removal:
+    - moq-audio `a_gap_trims_the_warmup_the_history_leaves`
+    - moq-audio `warmup_trims_the_join_without_trimming_groups_or_declared_returns`
+    - moq-audio `the_join_trim_stops_at_the_warmup_ceiling`
+    - moq-transcode `a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it`
+  - OLD drops: an ordered front still passes a copy's OLD drops below a hand-out, because lite-06 sends skips as OLD. Decide whether lite-07, whose drops carry codes, should report them, and add an OLD case to the harness.
+  - A received copy with no budget tells an ordered reader `gap 1..2 (not found)` for a key the feed still owes, then hands it that group later (`next_group_waits_on_an_owed_group_within_the_budget`, read with `items()`). Not yet checked against `main`.
+  - `just test interop --all`, plus the `verify-subscribe` and `verify-resume` models.
   - Whatever the Waiting decision below requires.
+- Superseded or still to close:
+  - Draft [moq-dev/moq#9826](https://github.com/moq-dev/moq/pull/9826) is superseded by this quest's harness.
+  - Closing [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) is still pending.
 
 Validation:
 - Differential tests in Rust and JS comparing direct, cold-relay, and warmed-relay readers (both arrival and ordered, with and without a `Requests` handler, with out-of-order `create_group`, `append_group`, eviction, frame-slice `NotFound` scoping, and ranges before the first group) asserting identical delivered groups and gaps (coalescing adjacent identical gaps).
@@ -56,12 +67,10 @@ Public API: none (behavior fix making `handlers == 0` immediately report `NotFou
 
 ## Waiting
 
-- Maintainer: the open-track rule makes every in-order `create_group(timestamp, …)` producer leave owed gaps between its groups. How should producers account for them?
-  - Context: on base, a cold relay copy already waits on those gaps and then reports them `NotFound`, while local and warmed readers pass them silently (the harness's `in_order_creates_on_an_open_track`).
-  - Head makes every reader wait like the cold copy. Local ordered readers in moq-hls, moq-mux, moq-archive, moq-audio, moq-ffi, and moq-transcode now stall, and their tests fail (64 of the 68 workspace failures; the other 4 come from another hunk).
-  - Migrate in-order producers to `append_group` in this quest (Recommended) - the rule stays as decided, and every reader agrees. In-order production call sites switch to append (moq-mux `container/writer.rs`, libmoq and moq-ffi publish, moq-hls export, moq-audio decode, moq-cli play), judged site by site, since replays and copies (moq-e2ee, the archive consumer, mux `copy.create_group`) may truly be out of order. Behavior-breaking for outside `create_group` users, with an Impact note.
-  - Land the parity fixes first and gate the open-track rule on a producer migration quest - unblocks lite-07 sooner, but leaves local readers passing gaps that cold relays wait on until the migration lands.
-  - Have in-order `create_group` imply a skip of the keys below it - no migration, but it gives up out-of-order `create_group`, which the Plan kept.
+- Maintainer: the open-track rule leaves owed gaps between the groups of every in-order `create_group(timestamp, …)` producer. How should producers account for them? On base, local and warmed readers pass these gaps silently, and a cold relay passes some and reports others `NotFound`, depending on hops. Head makes every reader wait, so local ordered readers in moq-hls, moq-mux, moq-archive, moq-ffi, and moq-transcode stall (64 workspace test failures that turn green with the own-publisher arm of `owed()` off). No call site has been switched yet to test the recommendation.
+  - Migrate in-order producers to `append_group` in this quest (Recommended) - the rule stays as decided and every reader agrees. Switch in-order production call sites (moq-mux `container/writer.rs`, libmoq and moq-ffi publish, moq-hls export, moq-audio decode, moq-cli play) site by site, since replays and copies (moq-e2ee, the archive consumer, mux `copy.create_group`) may truly be out of order. Behavior-breaking for outside `create_group` users, with an Impact note.
+  - Land the parity fixes first, gating the open-track rule on a producer migration quest - unblocks lite-07 sooner, but local readers keep passing gaps that relays wait on until the migration lands.
+  - Make in-order `create_group` skip the keys below it - no migration, but out-of-order `create_group`, which the Plan kept, is lost.
 
 ## Related
 

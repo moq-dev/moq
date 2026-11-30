@@ -438,7 +438,14 @@ async fn in_order_creates_on_an_open_track() {
 		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
 		after: &[Step::Finish],
 		early: &["group 0"],
-		ordered: &["group 0", "gap 1..1000 not found", "group 1000", "gap 1001..2000 not found", "group 2000", "end"],
+		ordered: &[
+			"group 0",
+			"gap 1..1000 not found",
+			"group 1000",
+			"gap 1001..2000 not found",
+			"group 2000",
+			"end",
+		],
 	})
 	.await;
 }
