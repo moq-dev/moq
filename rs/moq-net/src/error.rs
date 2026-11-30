@@ -481,14 +481,15 @@ pub enum Error {
 	/// A session-scoped protocol error, with its registry and verbatim code.
 	///
 	/// Produced by [`from_transport`](Self::from_transport) for a session close, and by
-	/// converting a [`SessionError`]. Local conditions use the specific variants above.
+	/// converting a [`SessionError`].
 	#[error(transparent)]
 	Session(SessionError),
 
 	/// A stream-scoped protocol error, with its registry and verbatim code.
 	///
-	/// The stream counterpart to [`Self::Session`]. The two registries are disjoint, so
-	/// the same integer is a different failure in each.
+	/// The stream counterpart to [`Self::Session`], whether a peer sent it or this side found
+	/// it (a cancelled read, a missing track). The two registries are disjoint, so the same
+	/// integer is a different failure in each.
 	#[error(transparent)]
 	Stream(StreamError),
 
@@ -509,7 +510,7 @@ pub enum Error {
 }
 
 impl Error {
-	/// The session-scoped protocol error, if this was received as one.
+	/// The session-scoped protocol error, if this is one.
 	pub fn session(&self) -> Option<&SessionError> {
 		match self {
 			Self::Session(err) => Some(err),
@@ -517,7 +518,7 @@ impl Error {
 		}
 	}
 
-	/// The stream-scoped protocol error, if this was received as one.
+	/// The stream-scoped protocol error, if this is one, whichever side found it.
 	pub fn stream(&self) -> Option<&StreamError> {
 		match self {
 			Self::Stream(err) => Some(err),
@@ -653,8 +654,9 @@ impl From<std::convert::Infallible> for Error {
 /// Which session code to send for a local error.
 ///
 /// Lossy on purpose: [`Error`] describes what went wrong locally, while the registry is what
-/// the peer can act on. Anything stream-scoped reaching a session close is a bug on our side,
-/// so it degrades to [`SessionError::Internal`] rather than inventing a code.
+/// the peer can act on. A stream code reaching a session close keeps its meaning only for a
+/// cancel or a refused grant; anything else stream-scoped there is a bug on our side, so it
+/// degrades to [`SessionError::Internal`] rather than inventing a code.
 impl From<&Error> for SessionError {
 	fn from(err: &Error) -> Self {
 		match err {
