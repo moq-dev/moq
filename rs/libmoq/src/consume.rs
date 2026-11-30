@@ -696,14 +696,14 @@ impl Consume {
 		on_read: OnStatus,
 	) -> Result<Id, Error>
 	where
-		for<'a> moq_mux::catalog::hang::Container: TryFrom<&'a C, Error = moq_mux::Error>,
+		for<'a> moq_mux::catalog::hang::Wire: TryFrom<&'a C, Error = moq_mux::Error>,
 	{
 		let (consume, name, config) = self.select_enabled::<C>(catalog, index)?;
 		let name = hang::catalog::Reference::track(config, name).to_string();
 		// Consume with the container the catalog actually advertises (Legacy / Cmaf / Loc)
 		// instead of assuming Legacy, otherwise CMAF/fMP4 sources (e.g. ffmpeg moqenc,
 		// browser @moq/publish) are misread as raw frames.
-		let container = moq_mux::catalog::hang::Container::try_from(config)?;
+		let container = moq_mux::catalog::hang::Wire::try_from(config)?;
 		let playout = moq_mux::container::Playout::new(delay, config.warmup());
 		// The rendition may live in a sibling broadcast, so resolve its reference rather than
 		// assuming the catalog's own broadcast serves the track.
@@ -742,7 +742,7 @@ impl Consume {
 
 	async fn run_track(
 		callback: OnStatus,
-		mut track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+		mut track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
 		loop {
@@ -1732,7 +1732,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(

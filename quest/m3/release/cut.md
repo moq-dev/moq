@@ -323,7 +323,6 @@ candidate:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed

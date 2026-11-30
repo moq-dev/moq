@@ -88,7 +88,7 @@ pub enum Kind {
 	Audio,
 	/// A single video codec, imported by [`Track::video`](crate::import::Track::video).
 	Video,
-	/// A container that publishes its own tracks, imported by [`Container`](crate::import::Container).
+	/// A container that publishes its own tracks, imported by [`Demuxer`](crate::import::Demuxer).
 	Container,
 }
 

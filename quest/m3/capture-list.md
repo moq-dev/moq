@@ -8,8 +8,11 @@ show pictures instead of names, on macOS, Windows, and X11:
 - **Apps:** every listed window names its app by an identity that is the same
   after the app restarts, and apps are listed with that identity, a name, and
   their icon as pixels.
-- **Placement:** every listed window says which listed display it is on and
-  its rectangle there, in that display's pixels.
+- **Placement:** every listed window lists its intersection with every listed
+  display, in that display's local pixels, so a window spanning two displays
+  of mixed density has a rectangle on each and an off-screen window has none
+  (found re-reviewing
+  [moq-dev/moq#9678](https://github.com/moq-dev/moq/pull/9678)).
 - **Cameras:** each says what kind of device it is (built in, webcam, capture
   card, phone, virtual) where the system says, and says nothing where it does
   not.
@@ -87,6 +90,12 @@ What today's code gets wrong for this, found while planning:
   `Source::App`, which is `Unsupported` off macOS, and `moq devices` prints
   app ids for `--app`. An app listed where it cannot be captured must not
   hand out a source that fails at open or an id the CLI refuses.
+  On macOS too, `find_app` (`capture/screencapture.rs`) matches only bundle
+  ids, so unbundled apps share the id `""` and capture whichever comes first,
+  and a new identity for an unbundled app would fail lookup. `App::source()`
+  and the CLI's `--app` resolve the exact app from its identity (such as its
+  executable path); where they cannot, the app gets no capture source, and an
+  empty bundle id never selects an app.
 - **Wayland with XWayland.** `windows()` and `displays()` succeed there with
   XWayland's items only, which a picker would take for the whole desktop.
 
@@ -113,7 +122,11 @@ as given:
   opens the camera, so its light comes on and a device another capture holds
   may refuse; listing alone opens no device. Measure what one picture stream
   costs per item at its default rate on each desktop, and state it on the
-  API.
+  API. Windows lists minimized windows (`windows()` in `capture/wgc/native.rs`
+  has no `IsIconic` check) while WGC refuses to open one, so each window says
+  whether it is minimized, its picture is reported as temporarily
+  unavailable rather than blank or failed, and minimize and restore wake the
+  watch so the picker retries on restore.
 - **Placement.** A window moving or resizing is a change like a retitle, so
   the watch's list stays current; coalesce a drag so it does not wake the
   caller per frame. X11 has `ConfigureNotify`, Windows `EVENT_OBJECT_LOCATIONCHANGE`,
@@ -158,7 +171,9 @@ Tests, sized to what each runner has:
   result in the PR, since no hosted runner has a desktop session or can
   grant Screen Recording: grouping and icons for a bundled, an unbundled, and
   a packaged app, a picture of each kind of source, and every change in the
-  Goal.
+  Goal. Also a window spanning two displays of mixed scale, capture of an
+  unbundled macOS app by its identity, and, on Windows, opening the picker
+  with a window minimized and then restoring it.
 
 Public API: additive for `capture::{Camera, Display, Window, App}`, which are
 fenced, and breaking for the listing calls. Wire: none.

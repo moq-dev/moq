@@ -117,8 +117,8 @@ test("puts a MoQ destination in a new profile and reloads it for the layers", as
 	const configured = await client.configure({
 		...MOQ,
 		destination: { ...MOQ.destination, kind: "moq", token: "jwt" } as Config["destination"],
-		video: { size: { width: 1280, height: 720 }, fps: 60, bitrateBps: 3_000_000 },
-		audio: { bitrateBps: 128_000 },
+		video: { size: { width: 1280, height: 720 }, fps: 60, bitrate: 3_000_000 },
+		audio: { bitrate: 128_000 },
 	});
 
 	expect(configured).toEqual({ profile: "MoQ", encoder: "x264", ignored: [] });
@@ -188,8 +188,8 @@ test("runs concurrent configures one after another", async () => {
 	fake.profiles.set("A", new Map());
 	fake.profiles.set("B", new Map());
 	const client = await connect();
-	const a = client.configure({ ...MOQ, profile: "A", video: { bitrateBps: 1_000_000 } });
-	const b = client.configure({ ...MOQ, profile: "B", video: { bitrateBps: 2_000_000 } });
+	const a = client.configure({ ...MOQ, profile: "A", video: { bitrate: 1_000_000 } });
+	const b = client.configure({ ...MOQ, profile: "B", video: { bitrate: 2_000_000 } });
 	expect((await a).profile).toBe("A");
 	expect((await b).profile).toBe("B");
 	expect(fake.profiles.get("A")?.get("SimpleOutput.VBitrate")).toBe("1000");
@@ -376,11 +376,11 @@ test("rejects invalid settings before touching OBS", async () => {
 	// libobs holds 10 video encoders per output.
 	await expect(client.configure(renditions(11))).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { fps: 29.97 } })).rejects.toThrow(RangeError);
-	await expect(client.configure({ ...MOQ, audio: { bitrateBps: -1 } })).rejects.toThrow(RangeError);
-	await expect(client.configure({ ...MOQ, audio: { bitrateBps: 499 } })).rejects.toThrow(RangeError);
-	// The old kbps field would otherwise leave the profile's bitrate in place.
-	const legacy = { ...MOQ, video: { bitrate: 6000 } } as unknown as Config;
-	await expect(client.configure(legacy)).rejects.toThrow(TypeError);
+	await expect(client.configure({ ...MOQ, audio: { bitrate: -1 } })).rejects.toThrow(RangeError);
+	// Values below the floors are kbps, which would stream at a thousandth of the rate.
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 128 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 5_999 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, video: { bitrate: 6000 } })).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { size: { width: 8192, height: 4320 } } })).rejects.toThrow(
 		RangeError,
 	);

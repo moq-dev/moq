@@ -3301,7 +3301,7 @@ mod tests {
 		.expect("root a's view is published")
 		.unwrap()
 		.unwrap();
-		let stats = moq_stats::Consumer::new(broadcast, Default::default());
+		let stats = moq_stats::Consumer::new(broadcast);
 		let mut totals = stats.totals().expect("totals");
 		let frame = kio::wait(|waiter| totals.poll_next(waiter))
 			.await

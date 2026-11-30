@@ -63,23 +63,11 @@ export const Claims: {
 	authorize: (claims: Claims, path: string) => Permissions;
 };
 
-export type Claims = output<typeof ClaimsFieldsSchema>;
+export type Claims = output<typeof ClaimsSchema>;
 
-export const ClaimsFieldsSchema: ZodMiniObject<{
-	expires: ZodMiniOptional<ZodMiniInt>;
-	id: ZodMiniOptional<ZodMiniString<string>>;
-	issued: ZodMiniOptional<ZodMiniInt>;
-	notBefore: ZodMiniOptional<ZodMiniInt>;
-	publish: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniString<string>>, ZodMiniObject<{
-		path: ZodMiniArray<ZodMiniString<string>>;
-		rate: ZodMiniNumber<number>;
-	}, $strict>]>>;
-	root: ZodMiniDefault<ZodMiniString<string>>;
-	subscribe: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniString<string>>, ZodMiniObject<{
-		path: ZodMiniArray<ZodMiniString<string>>;
-		rate: ZodMiniNumber<number>;
-	}, $strict>]>>;
-}, $strict>;
+export type ClaimsInput = Omit<Claims, "root"> & {
+	root?: string;
+};
 
 export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	exp: ZodMiniOptional<ZodMiniInt>;
@@ -149,7 +137,7 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 
 export type Grant = infer<typeof GrantSchema>;
 
-export const GrantSchema: ZodMiniObject<{
+export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	expires: ZodMiniOptional<ZodMiniInt>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	link: ZodMiniOptional<ZodMiniEnum<{
@@ -181,7 +169,41 @@ export const GrantSchema: ZodMiniObject<{
 		rate: number;
 	}>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
-}, $strict>;
+}, $strict>, ZodMiniTransform<{
+	expires?: number | undefined;
+	label?: string | undefined;
+	link?: "peer" | "upstream" | undefined;
+	mounts?: Record<string, string> | undefined;
+	peer?: boolean | undefined;
+	publish?: string[] | {
+		path: string[];
+		rate: number;
+	} | undefined;
+	revalidate?: number | undefined;
+	root?: string | undefined;
+	subscribe?: string[] | {
+		path: string[];
+		rate: number;
+	} | undefined;
+	tier?: string | undefined;
+}, {
+	expires?: number | undefined;
+	label?: string | undefined;
+	link?: "peer" | "upstream" | undefined;
+	mounts?: Record<string, string> | undefined;
+	peer?: boolean | undefined;
+	publish?: string[] | {
+		path: string[];
+		rate: number;
+	} | undefined;
+	revalidate?: number | undefined;
+	root?: string | undefined;
+	subscribe?: string[] | {
+		path: string[];
+		rate: number;
+	} | undefined;
+	tier?: string | undefined;
+}>>;
 
 export { InvalidPrefix } from "@moq/net/prefix";
 
@@ -189,7 +211,7 @@ export const Key: {
 	generate: (algorithm: Algorithm, kid?: string) => Promise<Key>;
 	parse: (jwk: string) => Key;
 	public: (key: Key) => PublicKey;
-	sign: (key: Key, claims: Claims) => Promise<string>;
+	sign: (key: Key, claims: ClaimsInput) => Promise<string>;
 	verify: (key: PublicKey | SymmetricKey, token: string) => Promise<Claims>;
 };
 
@@ -433,7 +455,7 @@ export const KeySet: {
 	find: (set: KeySet, kid: string) => Key | undefined;
 	parse: (jwks: string) => KeySet;
 	public: (set: KeySet) => PublicKeySet;
-	sign: (set: KeySet, claims: Claims) => Promise<string>;
+	sign: (set: KeySet, claims: ClaimsInput) => Promise<string>;
 	verify: (set: KeySet, token: string) => Promise<Claims>;
 };
 
@@ -729,7 +751,6 @@ export type Request = infer<typeof RequestSchema>;
 
 export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	alpn: ZodMiniOptional<ZodMiniString<string>>;
-	auth: ZodMiniOptional<ZodMiniString<string>>;
 	event: ZodMiniLiteral<"connect">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
 	id: ZodMiniString<string>;
@@ -978,6 +999,4 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
-
-export function prefixes(texts: readonly string[] | undefined): Prefixes;
 ```

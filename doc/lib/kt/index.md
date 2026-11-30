@@ -99,7 +99,7 @@ Moq.connect("https://relay.example.com").use { moq ->
         CatalogProducer(broadcast),
         dev.moq.video.ProducerOptions(
             input = dev.moq.video.EncoderInput(format = dev.moq.video.PixelFormat.rgba(), width = 1280u, height = 720u, framerate = dev.moq.video.FrameRate(30000u, 1001u)),
-            output = dev.moq.video.EncoderOutput(codec = dev.moq.video.Codec.h264(), bitrate = null, join = null, kind = dev.moq.video.autoEncoder),
+            output = dev.moq.video.EncoderOutput(codec = dev.moq.video.Codec.h264(), bitrate = null, join = null, backend = dev.moq.video.autoEncoder),
             track = "camera",
         ),
     )

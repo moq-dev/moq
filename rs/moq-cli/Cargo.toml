@@ -133,6 +133,8 @@ pollster = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["rustls-no-provider", "json"] }
 rind-object-store = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+# Tells whether `auth generate` was pointed at one file under two names.
+same-file = "1.0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 terminal_size = "0.4.4"

@@ -381,7 +381,7 @@ impl MediaCodec {
 					let (left, top, width, height) = image_size(&image)?;
 					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height);
 					self.ready
-						.push_back(Frame::new(Surface::HardwareBuffer(buffer), timestamp));
+						.push_back(Frame::new(timestamp, Surface::HardwareBuffer(buffer)));
 				}
 				// The picture is on its way but not queued yet, so it comes out on the
 				// next round rather than being lost.
@@ -600,11 +600,11 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn decodes_what_the_encoder_produced() {
-		use crate::encode::{Config as EncodeConfig, Kind as EncodeKind};
+		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
 
 		let size = crate::Size::new(320, 240);
 		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = EncodeKind::Named(NAME.to_owned());
+		config.backend = EncodeBackend::Named(NAME.to_owned());
 		let mut encoder = crate::encode::Encoder::new(&config).expect("a MediaCodec encoder");
 
 		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
@@ -613,7 +613,7 @@ mod tests {
 		let mut frames = Vec::new();
 		for index in 0..30u64 {
 			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
-			let frame = Frame::new(Surface::I420(i420.clone()), timestamp);
+			let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 			encoder.cut().unwrap();
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
@@ -626,7 +626,7 @@ mod tests {
 
 		// A flush drains the previous stream and leaves the same decoder reusable.
 		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
-		let frame = Frame::new(Surface::I420(i420.clone()), timestamp);
+		let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
 		encoder.cut().unwrap();
 		for encoded in encoder.encode_all(&frame).unwrap() {
 			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());

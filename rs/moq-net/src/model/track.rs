@@ -1893,7 +1893,7 @@ impl TrackState {
 
 	/// [`Self::ask`] for a [`Subscriber::refresh`] caller, who waits for the request to be
 	/// sent and withdraws it by dropping the [`Refreshing`].
-	fn request(state: &kio::UncountedConsumer<TrackState>) -> Refreshing {
+	fn request(state: &kio::ConsumerPassive<TrackState>) -> Refreshing {
 		let Some((at, subscriptions)) = Self::admit(state.read(), Ask::Refresh) else {
 			return Refreshing::done();
 		};
@@ -7064,7 +7064,7 @@ impl Producer {
 	/// handle is weak, so holding one neither keeps the track alive nor pins its
 	/// cached groups.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Get a consumer handle for this in-process track.
@@ -7072,7 +7072,7 @@ impl Producer {
 	/// Unlike a wire subscription, the info is already known, so a subscription
 	/// opened from this handle resolves immediately.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Subscribing to this in-process track, resolving synchronously.
@@ -7352,7 +7352,7 @@ impl Requests {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 }
 
@@ -7811,7 +7811,7 @@ impl AbortHandle {
 #[derive(Clone)]
 pub(super) struct TrackWeak {
 	key: Key,
-	state: kio::UncountedProducer<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 }
 
 impl TrackWeak {
@@ -7819,7 +7819,7 @@ impl TrackWeak {
 		let meta = state.read().meta;
 		Self {
 			key: Key { name, meta },
-			state: state.uncounted(),
+			state: state.passive(),
 		}
 	}
 
@@ -7849,8 +7849,8 @@ impl TrackWeak {
 	}
 
 	/// Read the cached track without joining its demand.
-	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
-		self.state.consume_uncounted()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.consume_passive()
 	}
 
 	/// The broadcast lookup key (clone is a refcount bump, and the same name `Arc` is shared
@@ -7989,7 +7989,7 @@ impl super::WeakEntry for TrackWeak {
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	name: Arc<str>,
-	state: kio::UncountedProducer<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -8001,7 +8001,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(name: Arc<str>, state: kio::UncountedProducer<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ProducerPassive<TrackState>) -> Self {
 		Self {
 			name,
 			state,
@@ -8113,7 +8113,7 @@ impl Demand {
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		TrackState::settle(
 			self.state
-				.consume_uncounted()
+				.consume_passive()
 				.poll(waiter, |state| state.poll_outcome(waiter)),
 		)
 	}
@@ -8199,7 +8199,7 @@ pub(super) enum DemandState {
 /// A watch-only handle to a track's live arrivals.
 // Legacy fetch batches share one ledger read per poll.
 pub(crate) struct Arrivals {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -8326,12 +8326,12 @@ pub struct Consumer {
 #[derive(Clone)]
 enum Source {
 	/// One track instance, from its producer or request.
-	Track(kio::UncountedConsumer<TrackState>),
+	Track(kio::ConsumerPassive<TrackState>),
 	/// Whatever the broadcast serves under the name when a request is made, asking for
 	/// the track only then. Once the broadcast has ended, the track it served when the
 	/// handle was made, if any: a handle already handed out keeps reading it. Boxed so the
 	/// handle stays small.
-	Broadcast(Box<broadcast::Consumer>, Option<kio::UncountedConsumer<TrackState>>),
+	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerPassive<TrackState>>),
 }
 
 impl Consumer {
@@ -8353,7 +8353,7 @@ impl Consumer {
 		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
-	fn new(name: Arc<str>, state: kio::UncountedConsumer<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
 			(state.broadcast.clone(), state.meta)
@@ -8375,7 +8375,7 @@ impl Consumer {
 		key: Key,
 		info: Arc<broadcast::Info>,
 		broadcast: broadcast::Consumer,
-		current: Option<kio::UncountedConsumer<TrackState>>,
+		current: Option<kio::ConsumerPassive<TrackState>>,
 	) -> Self {
 		Self {
 			name: key.name,
@@ -8409,7 +8409,7 @@ impl Consumer {
 
 	/// Run `f` on the track instance this handle reads now, without joining its consumer
 	/// count: `None` when an open broadcast serves nothing under the name now.
-	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::UncountedConsumer<TrackState>>) -> R) -> R {
+	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerPassive<TrackState>>) -> R) -> R {
 		match &self.source {
 			Source::Track(state) => f(Some(state)),
 			Source::Broadcast(broadcast, current) => f(broadcast.peek_track(&self.key(), current.as_ref()).as_ref()),
@@ -9402,7 +9402,7 @@ impl Resolving {
 			name: self.name.clone(),
 			meta: self.state.read().meta,
 			broadcast: self.broadcast.clone(),
-			source: Source::Track(self.state.uncounted()),
+			source: Source::Track(self.state.passive()),
 			stats: self.stats.clone(),
 			largest: None,
 		}
@@ -9609,7 +9609,7 @@ impl Fetching {
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
 		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			state: state.uncounted(),
+			state: state.passive(),
 			cache,
 			reading: Reading::new(state.clone()),
 			key,
@@ -9963,7 +9963,7 @@ impl Drift {
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
 struct GroupExpiry {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// The track's cache account, whose wakes judge a group with nothing above it without
 	/// locking `state`.
 	cache: Arc<cache::Track>,
@@ -9987,7 +9987,7 @@ enum Successors {
 
 /// Keeps one fetched group tied to the publisher's max age.
 struct FetchExpiry {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// See [`GroupExpiry::cache`].
 	cache: Arc<cache::Track>,
 	reading: Reading,
@@ -10006,7 +10006,7 @@ impl Reading {
 	}
 
 	/// The same hold on the copy a reader moved to, unless the group already ended.
-	fn moved(&self, track: &kio::UncountedConsumer<TrackState>) -> Self {
+	fn moved(&self, track: &kio::ConsumerPassive<TrackState>) -> Self {
 		let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some();
 		Self(Mutex::new(held.then(|| track.consume())))
 	}
@@ -12780,7 +12780,7 @@ impl Cursor {
 	fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
-			state: self.state.uncounted(),
+			state: self.state.passive(),
 			cache: self.cache.clone(),
 			reading: Reading::new(self.state.clone()),
 			subscription: self.subscription.consume(),
@@ -13777,8 +13777,8 @@ pub struct Control {
 /// The track a reader's refresh asks: its own, or for a front's reader, the copy serving it.
 #[derive(Clone)]
 enum Target {
-	Plain(kio::UncountedConsumer<TrackState>),
-	Front(kio::UncountedConsumer<TrackState>),
+	Plain(kio::ConsumerPassive<TrackState>),
+	Front(kio::ConsumerPassive<TrackState>),
 }
 
 impl Target {
@@ -13793,8 +13793,8 @@ impl Target {
 /// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
 #[derive(Clone)]
 struct Republish {
-	state: kio::UncountedConsumer<TrackState>,
-	published: kio::UncountedProducer<Published>,
+	state: kio::ConsumerPassive<TrackState>,
+	published: kio::ProducerPassive<Published>,
 }
 
 impl Republish {
@@ -13901,8 +13901,8 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
 		let state = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.uncounted(),
-			Inner::Resume(_, logical) => logical.state.uncounted(),
+			Inner::Plain(cursor) => cursor.state.passive(),
+			Inner::Resume(_, logical) => logical.state.passive(),
 		};
 		Consumer::new(self.name.clone(), state)
 	}
@@ -13913,8 +13913,8 @@ impl Subscriber {
 			Inner::Plain(cursor) => Control {
 				subscription: cursor.subscription.clone(),
 				republish: Some(Republish {
-					state: cursor.state.uncounted(),
-					published: cursor.published.uncounted(),
+					state: cursor.state.passive(),
+					published: cursor.published.passive(),
 				}),
 				mirror: None,
 				target: self.target(),
@@ -13930,8 +13930,8 @@ impl Subscriber {
 
 	fn target(&self) -> Target {
 		match &self.inner {
-			Inner::Plain(cursor) => Target::Plain(cursor.state.uncounted()),
-			Inner::Resume(_, logical) => Target::Front(logical.state.uncounted()),
+			Inner::Plain(cursor) => Target::Plain(cursor.state.passive()),
+			Inner::Resume(_, logical) => Target::Front(logical.state.passive()),
 		}
 	}
 
@@ -15661,7 +15661,7 @@ pub struct Refreshing {
 /// logical track is open, it asks the copy serving next, so only the logical track closing
 /// rejects it.
 struct Failover {
-	logical: kio::UncountedConsumer<TrackState>,
+	logical: kio::ConsumerPassive<TrackState>,
 	routes: super::resume::Consumer,
 	/// The route generation of the copy last asked.
 	asked: u64,
@@ -15714,7 +15714,7 @@ impl Failover {
 
 /// A caller's claim on a pending request: [`Refreshing`] without the parked waiter.
 struct Ticket {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	subscriptions: SubscriptionsLock,
 	epoch: u64,
 }
@@ -15737,7 +15737,7 @@ impl Refreshing {
 	}
 
 	/// A request on the logical track `logical`, asking the copy its routes serve.
-	fn front(logical: &kio::UncountedConsumer<TrackState>) -> Self {
+	fn front(logical: &kio::ConsumerPassive<TrackState>) -> Self {
 		let Some(routes) = logical.read().routes.clone() else {
 			return Self::done();
 		};
@@ -16505,7 +16505,7 @@ impl Request {
 
 	/// A [`Consumer`] for the eventual track, usable before the request is accepted.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached
@@ -16517,7 +16517,7 @@ impl Request {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Join the eventual track's demand, for a request made through its broadcast.
@@ -16527,8 +16527,8 @@ impl Request {
 	}
 
 	/// Read the eventual track without joining its demand.
-	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
-		self.state.uncounted().consume_uncounted()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.passive().consume_passive()
 	}
 
 	/// Mark this request as taken by a dynamic handler, which alone decides its answer.
@@ -18512,7 +18512,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for (object, ok) in [(50, false), (100, true)] {
@@ -18580,7 +18580,7 @@ mod test {
 					first_id: 3,
 					extensions: true,
 					has_end: false,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -18616,7 +18616,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		// A group of `objects` objects 0.., then its END_OF_GROUP, offered each answer.
@@ -40782,7 +40782,7 @@ mod test {
 				first_id: first,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			}
 		}
@@ -41617,7 +41617,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();

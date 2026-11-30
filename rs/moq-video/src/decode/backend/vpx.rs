@@ -227,7 +227,7 @@ fn picture(codec: Codec, img: &vpx_image_t, timestamp: Timestamp) -> Result<Fram
 
 	let mut i420 = I420::new(size, data)?;
 	i420.color = color(codec, img);
-	Ok(Frame::new(Surface::I420(i420), timestamp))
+	Ok(Frame::new(timestamp, Surface::I420(i420)))
 }
 
 impl Backend for Vpx {
@@ -321,7 +321,7 @@ mod tests {
 	use hang::catalog::{VP9, VideoCodec, VideoConfig};
 
 	use super::*;
-	use crate::decode::{Decoder, Kind};
+	use crate::decode::{Backend as Choice, Decoder};
 
 	/// A committed stream and the pictures it has to decode to.
 	struct Vector {
@@ -611,7 +611,7 @@ mod tests {
 			}))
 		};
 		let config = crate::decode::Config {
-			kind: Kind::Named(NAME.to_owned()),
+			backend: Choice::Named(NAME.to_owned()),
 			..crate::decode::Config::new()
 		};
 
@@ -640,7 +640,7 @@ mod tests {
 			..VP9::default()
 		}));
 		let config = crate::decode::Config {
-			kind: Kind::Software,
+			backend: Choice::Software,
 			output: crate::Output::Cpu,
 			..crate::decode::Config::new()
 		};

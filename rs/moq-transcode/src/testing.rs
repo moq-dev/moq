@@ -10,7 +10,7 @@ pub(crate) const FRAME: u64 = 33_333;
 pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 	let mut encoder = moq_video::encode::Encoder::new(&{
 		let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		config
 	})
 	.unwrap();
@@ -28,7 +28,7 @@ pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 	for index in first..first + count {
 		let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
 		let timestamp = moq_net::Timestamp::from_micros(index * FRAME).unwrap();
-		encoder.encode(&moq_video::Frame::new(surface, timestamp)).unwrap();
+		encoder.encode(&moq_video::Frame::new(timestamp, surface)).unwrap();
 		drain(&mut encoder);
 	}
 	encoder.flush().unwrap();

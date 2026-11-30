@@ -114,8 +114,8 @@ impl Rung {
 		Pipeline::new(self, session).await
 	}
 
-	fn container(&self) -> Result<moq_mux::catalog::hang::Container, Error> {
-		Ok(moq_mux::catalog::hang::Container::try_from(&self.config)?)
+	fn container(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		Ok(moq_mux::catalog::hang::Wire::try_from(&self.config)?)
 	}
 
 	/// An encoder producing this rung's rendition, scaling what it is fed to the
@@ -1054,7 +1054,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 /// feed instead; see [`live`].)
 async fn transcode_group(
 	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	mut output: Writing,
 	active: &crate::active::Guard,
@@ -1076,7 +1076,7 @@ async fn transcode_group(
 
 async fn transcode_group_inner(
 	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	output: &mut moq_net::group::Producer,
 	active: &crate::active::Guard,
@@ -1406,8 +1406,14 @@ mod tests {
 			config,
 			scale: hang::container::TIMESCALE,
 			transcode: crate::Config {
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				..Default::default()
 			},
 			active,
@@ -1449,8 +1455,8 @@ mod tests {
 		let active = rung.active.attach(&rung.rendition);
 		let encoded = |ms| {
 			moq_video::encode::Encoded::new(
-				bytes::Bytes::from_static(b"x"),
 				moq_net::Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
 				false,
 			)
 		};
@@ -2195,8 +2201,8 @@ mod tests {
 		let frame = |color: Color, micros| {
 			let i420 = moq_video::I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
 			moq_video::Frame::new(
-				moq_video::Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(micros).unwrap(),
+				moq_video::Surface::I420(i420.with_color(color)),
 			)
 		};
 		let pq = Color {
@@ -2240,8 +2246,8 @@ mod tests {
 		let hd = moq_video::Size::new(1280, 720);
 		let i420 = moq_video::I420::new(hd, vec![128; hd.pixels() as usize * 3 / 2]).unwrap();
 		let frame = moq_video::Frame::new(
-			moq_video::Surface::I420(i420),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			moq_video::Surface::I420(i420),
 		);
 
 		let mut encoder = Encoder::default();
@@ -2316,13 +2322,13 @@ mod tests {
 		// The second frame cannot be expressed in the container's timescale, so it
 		// fails to write while the first is already on the group.
 		let good = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"hello"),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			Bytes::from_static(b"hello"),
 			true,
 		);
 		let bad = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"world"),
 			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+			Bytes::from_static(b"world"),
 			false,
 		);
 

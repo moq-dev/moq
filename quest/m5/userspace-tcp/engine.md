@@ -26,7 +26,10 @@ Recommendations, by the agent:
 - Loss recovery: SACK, timestamps, window scaling, and RACK-TLP, reusing
   `moq-quic`'s loss-detection and RTT code where the shape fits. A
   retransmission resends the exact committed range, whatever the source now
-  holds.
+  holds. Show that the stateless handshake recovers every option it
+  negotiated, including the peer's window scale and MSS. Run the
+  differential test with timestamps disabled as well, since the final ACK
+  does not repeat the SYN's window scale or advertise SACK support.
 - Receive side: in-order reassembly with SACK generation, a receive window that
   applies the consumer's backpressure, and delayed ACKs in line with RFC 9293.
 - Test on `moq-quic`'s sim with mocked time, and differentially against Linux

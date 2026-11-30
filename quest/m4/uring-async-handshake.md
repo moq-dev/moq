@@ -16,7 +16,7 @@ Problem found in the audit (`rs/moq-uring/src/quic/driver/endpoint.rs:395`):
 
 Guidance:
 
-- Move `Accepting::accept()` onto a small dedicated handshake worker pool (bounded by `backlog`, returning completions to the owning shard via its existing wake mechanism) while keeping `start_accept` and `finish_accept` on the shard thread.
+- Move `Accepting::accept()` onto a small dedicated handshake worker pool (bounded by `backlog`, returning completions to the owning shard via its existing wake mechanism) while keeping `start_accept` and `finish_accept` on the shard thread. `Accepting::accept` processes only the first Initial; a ClientHello split across datagrams (common with post-quantum key shares) completes in `finish_accept` or the uring demux, back on the shard. So the worker owns the connection until ClientHello is complete and the first flight is generated, fed buffered and newly arriving Initials, with backlog accounting kept; test and benchmark a split ClientHello (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707)).
 - Measure tail latency of live media streams on a `moq-uring` shard while bombarding it with new TLS handshakes before and after.
 
 Public API: none. Wire: none.

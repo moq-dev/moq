@@ -68,7 +68,7 @@ pub(crate) fn decode_state(state: u64, frame_start: u64) -> Result<Option<group:
 		first_id: frame_start,
 		extensions: state & EXTENSIONS != 0,
 		has_end: state & END_OF_GROUP != 0,
-		fetchable: true,
+		hole: None,
 		last: None,
 	}))
 }
@@ -397,14 +397,14 @@ mod tests {
 			first_id: 9,
 			extensions: true,
 			has_end: true,
-			fetchable: false,
+			hole: Some(0),
 			last: Some(12),
 		};
 		let state = encode_state(Some(&wire), true, false);
 		let decoded = decode_state(state, 2).unwrap().unwrap();
 		assert!(decoded.first_object && decoded.extensions && decoded.has_end);
 		assert_eq!(decoded.first_id, 2);
-		assert!(decoded.fetchable && !decoded.sparse);
+		assert!(decoded.fetchable() && !decoded.sparse);
 
 		let partial = decode_state(encode_state(Some(&wire), false, true), 0)
 			.unwrap()
@@ -874,7 +874,7 @@ mod hop_tests {
 					first_id: 6,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -944,7 +944,7 @@ mod hop_tests {
 				true => {
 					assert_eq!(fields(&frame), Some((second.id, second.properties.clone())));
 					assert_eq!(received.end_object().map(|end| end.id), Some(10));
-					assert!(received.wire().unwrap().fetchable, "every jump was marked");
+					assert!(received.wire().unwrap().fetchable(), "every jump was marked");
 					assert_eq!(info.properties, track_properties);
 				}
 				false => {
