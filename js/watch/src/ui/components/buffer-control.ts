@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import type { Effect } from "@moq/signals";
+import type { Effect, Getter } from "@moq/signals";
 import type { BufferedRanges } from "../..";
 import type MoqWatch from "../../element";
 
@@ -8,6 +8,16 @@ const MIN_RANGE = 0;
 const RANGE_STEP = 10;
 const DEFAULT_MAX = 4000;
 const LABEL_WIDTH = 48;
+
+/**
+ * Whether the member plays in step with a `<moq-sync>`, whose delay then applies: the latency controls
+ * show it but don't set it. Out of step or refused, the member plays alone at its own, which they set again.
+ * Subscribes through `effect` when given, else peeks.
+ */
+export function grouped(watch: MoqWatch, effect?: Effect): boolean {
+	const get = <T>(signal: Getter<T>) => (effect ? effect.get(signal) : signal.peek());
+	return get(watch.sync.in.sync) !== undefined && !get(watch.sync.out.outOfSync);
+}
 
 function drawRanges(
 	canvas: HTMLCanvasElement,
@@ -129,11 +139,8 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	let dragging = false;
 	let hasInteracted = false;
 
-	// In step with a `<moq-sync>`, the group's delay applies, so the control shows the delay but
-	// doesn't set it. Out of step or refused, the member plays alone at its own, which it sets again.
-	const grouped = () => watch.sync.in.sync.peek() !== undefined && !watch.sync.out.outOfSync.peek();
 	parent.run((effect) => {
-		const disabled = effect.get(watch.sync.in.sync) !== undefined && !effect.get(watch.sync.out.outOfSync);
+		const disabled = grouped(watch, effect);
 		viz.setAttribute("aria-disabled", disabled.toString());
 		viz.tabIndex = disabled ? -1 : 0;
 		help.style.display = disabled || hasInteracted ? "none" : "";
@@ -164,7 +171,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	};
 
 	parent.event(viz, "mousedown", (e) => {
-		if (grouped()) return;
+		if (grouped(watch)) return;
 		dragging = true;
 		viz.classList.add("buffer-visualization--dragging");
 		interact();
@@ -182,7 +189,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(viz, "keydown", (e) => {
-		if (grouped()) return;
+		if (grouped(watch)) return;
 		let delta = 0;
 		if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 			delta = RANGE_STEP;

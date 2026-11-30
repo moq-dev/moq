@@ -1,9 +1,9 @@
 import { Duration } from "@moq/clock";
-import type { Effect, Getter } from "@moq/signals";
+import type { Effect } from "@moq/signals";
 import { formatMillis } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element";
-import { bufferControl } from "./buffer-control";
+import { bufferControl, grouped } from "./buffer-control";
 
 type Preset = { label: string; value: "auto" | number };
 
@@ -20,15 +20,12 @@ const PRESETS: Preset[] = [
 export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body latency" });
 
-	// Preset chips. In step with a `<moq-sync>`, the group's delay applies, so, as the timeline below,
-	// they set nothing and none shows active; out of step or refused, they set the member's own again.
-	const grouped = (get: <T>(signal: Getter<T>) => T) =>
-		get(watch.sync.in.sync) !== undefined && !get(watch.sync.out.outOfSync);
+	// Preset chips. Grouped, as the timeline below, they set nothing and none shows active.
 	const chips = DOM.create("div", { className: "latency-presets" });
 	const buttons = PRESETS.map((preset) => {
 		const chip = DOM.create("button", { className: "chip", type: "button" }, preset.label);
 		parent.event(chip, "click", () => {
-			if (grouped((signal) => signal.peek())) return;
+			if (grouped(watch)) return;
 			watch.delay = preset.value === "auto" ? "auto" : Duration.millis(preset.value);
 		});
 		chips.appendChild(chip);
@@ -37,7 +34,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const held = grouped((signal) => effect.get(signal));
+		const held = grouped(watch, effect);
 		for (const { preset, chip } of buttons) {
 			const active =
 				preset.value === "auto"
@@ -60,7 +57,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const held = grouped((signal) => effect.get(signal));
+		const held = grouped(watch, effect);
 		const delay = effect.get(watch.sync.out.delay);
 		const suffix = held ? " (group)" : mode === "auto" ? " (auto)" : "";
 		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;
