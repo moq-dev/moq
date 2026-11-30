@@ -1051,7 +1051,16 @@ impl MoqSession {
 		// with publication so an existing waiter cannot miss the drain's result.
 		let shutdown = match &*self.ending.lock().unwrap() {
 			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
-			Ending::Cancelled { err, drain: true } => return Err(err.clone()),
+			// A driver panic still outranks the cancel, as it would a drain's result.
+			Ending::Cancelled { err, drain: true } => {
+				return self
+					.publisher
+					.inner()
+					.driver
+					.check()
+					.and(self.consumer.driver.check())
+					.and(Err(err.clone()));
+			}
 			Ending::Draining(shutdown) => shutdown.clone(),
 		};
 		shutdown.finished().await
