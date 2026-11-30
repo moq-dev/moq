@@ -129,7 +129,7 @@ impl Connected {
 	// The session ID is the stream ID of the CONNECT request.
 	pub fn session_id(&self) -> VarInt {
 		// Convert from the QUIC VarInt to the WebTransport VarInt, since web-transport-proto
-		// doesn't depend on moq-quic.
+		// doesn't depend on kuic.
 		let stream_id = crate::quic::driver::VarInt::from(self.send.id());
 		VarInt::try_from(stream_id.into_inner()).unwrap()
 	}

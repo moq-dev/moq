@@ -24,7 +24,7 @@ Recommended:
   a live event costs most.
 - Report what the null cipher hides beside the results: per-packet AEAD and
   header-protection cost, and per-handshake TLS cost times the join burst's
-  rate, measured separately. The `moq-quic` benches run plaintext today, so
+  rate, measured separately. The `kuic` benches run plaintext today, so
   this needs the real-crypto benches planned in
   [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md)
   (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).

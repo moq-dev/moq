@@ -2,11 +2,11 @@
 
 ## Goal
 
-One moq-quic connection runs over several network paths at once, as
+One kuic connection runs over several network paths at once, as
 [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069) specifies, so a
 multi-homed publisher (Wi-Fi plus cellular, or several modems) bonds its
 links: the session survives any one link dying with no redial, and its rate
-can exceed one link's. Two moq-quic endpoints negotiate it in the handshake
+can exceed one link's. Two kuic endpoints negotiate it in the handshake
 when both opted in, and a connection that did not negotiate it is unchanged
 on the wire. Linux opens extra paths first; every platform accepts them.
 
@@ -56,7 +56,7 @@ Recommended, open to review:
 
 - Port noq-proto's multipath by hand (moq-dev/noq, the same quinn lineage
   and license) rather than write it fresh, crediting it in
-  `rs/moq-quic/README.md`. Implement RFC 10069's final codepoints only, no
+  `rs/kuic/README.md`. Implement RFC 10069's final codepoints only, no
   draft versions.
 - The fork's quinn syncs get harder wherever multipath reshapes packet
   spaces and loss recovery. Record that under "Carried changes", so a sync
@@ -65,7 +65,7 @@ Recommended, open to review:
   does, uncoupled. Bonded links rarely share a bottleneck; revisit only if a
   shared-bottleneck measurement shows the connection taking more than its
   share.
-- `Path` in moq-net is a broadcast's name. Inside moq-quic, `path` keeps
+- `Path` in moq-net is a broadcast's name. Inside kuic, `path` keeps
   QUIC's meaning; moq-tokio's public API namespaces the network path so the
   two cannot be confused.
 - With [keep-alive](https://github.com/moq-dev/moq/pull/9698), liveness is per path: a path
@@ -109,4 +109,4 @@ and how to read per-path stats.
 - [QUIC address discovery](/quest/m3/quic-address-discovery.md) - reports an observed address per path
 - [A relay dials from its listening socket](/quest/m3/relay-one-socket.md) - extra paths leave from the one socket too
 - [A path that's back is used within an RTT](/quest/m3/quic-path-return.md) - the single-path half of surviving an outage
-- [moq-quic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one
+- [kuic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one

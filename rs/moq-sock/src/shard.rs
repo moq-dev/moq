@@ -38,7 +38,7 @@
 //! bits of `0x18` set, a pattern no valid SRT data header carries, so a short
 //! header from another protocol on the port is balanced by its source address
 //! and port instead, one flow to one member.
-//! `moq_quic::RandomConnectionIdGenerator::set_shard` issues exactly those.
+//! `kuic::RandomConnectionIdGenerator::set_shard` issues exactly those.
 //! The kernel selects `socks[A % count]` for a returned accumulator `A`, so
 //! feeding it that byte lands on the owner.
 //!

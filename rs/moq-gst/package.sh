@@ -145,6 +145,7 @@ mkdir -p "$OUTPUT_DIR"
 
 echo ">> Running nfpm ($PACKAGER)..."
 export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR
+export LICENSE_OPUS="$WORKSPACE_DIR/rs/kopus/LICENSE"
 "$WORKSPACE_DIR/sh/rs/package-nfpm.sh" \
     "$WORKSPACE_DIR/packaging/moq-gst/nfpm.yaml" "$PACKAGER" "$OUTPUT_DIR/"
 

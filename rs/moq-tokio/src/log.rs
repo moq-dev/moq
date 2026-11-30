@@ -134,7 +134,7 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_
 /// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
 const CAPS: [(&str, LevelFilter); 9] = [
 	("h2", LevelFilter::WARN),
-	("moq_quic", LevelFilter::INFO),
+	("kuic", LevelFilter::INFO),
 	("moq_tokio::quic::driver", LevelFilter::INFO),
 	("tungstenite", LevelFilter::INFO),
 	("rustls", LevelFilter::INFO),
@@ -213,7 +213,7 @@ mod tests {
 		let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
 		assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
 		assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
-		assert!(!filter.would_enable("moq_quic", &tracing::Level::DEBUG));
+		assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
 	}
 
 	#[test]

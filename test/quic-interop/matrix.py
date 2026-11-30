@@ -4,7 +4,7 @@
     matrix.py peers
     matrix.py check RESULTS.json...
 
-`prepare` points the runner at moq-quic's image and the pinned peers and
+`prepare` points the runner at kuic's image and the pinned peers and
 simulator, and `peers` lists the peers. `check` fails on every cell whose
 result differs from what cases.toml expects, and deletes the runner's logs of
 every other cell.
@@ -20,7 +20,7 @@ from pathlib import Path
 import tomllib
 
 CONFIG = Path(__file__).with_name("cases.toml")
-SELF = "moq-quic"
+SELF = "kuic"
 
 
 def load(path=CONFIG):

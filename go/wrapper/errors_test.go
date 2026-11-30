@@ -89,7 +89,6 @@ func TestErrorSentinels(t *testing.T) {
 		{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
 		{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
 		{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
-		{"Reject", ffi.NewMoqErrorReject(""), moq.ErrReject},
 		{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
 		{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
 		{"Unauthorized", ffi.NewMoqErrorUnauthorized(), moq.ErrUnauthorized},

@@ -1171,7 +1171,7 @@ fn uring_workers_bound_stalled_handshakes() {
 			let mut tls = tls.clone();
 			tls.alpn_protocols = vec![alpn.to_vec()];
 			let mut transport = driver::transport::Config::default();
-			transport.congestion = std::sync::Arc::new(moq_congestion::Unlimited);
+			transport.congestion = std::sync::Arc::new(kongest::Unlimited);
 			let mut config = driver::client::Config::new(std::sync::Arc::new(tls));
 			config.transport = transport;
 			config

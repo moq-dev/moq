@@ -1646,10 +1646,10 @@ impl Cluster {
 	/// The QUIC limits an admitted session runs under once it is answered: a `peer`
 	/// grant's wider ones, and the lease's bitrate caps. A receive window left unset opens
 	/// to the configured one.
-	pub(crate) fn quic_limits(&self, lease: &auth::Lease) -> moq_quic::Limits {
+	pub(crate) fn quic_limits(&self, lease: &auth::Lease) -> kuic::Limits {
 		let mut limits = match lease.granted().link.is_some() {
 			true => self.shared.peer_quic.limits(),
-			false => moq_quic::Limits::default(),
+			false => kuic::Limits::default(),
 		};
 		let caps = lease.caps().limits();
 		limits.receive_rate = caps.receive_rate;

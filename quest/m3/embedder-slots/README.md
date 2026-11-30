@@ -8,7 +8,7 @@ external `SO_REUSEPORT` router or supervisor on either the tokio runtime or
 listeners accept externally bound sockets (QUIC, cluster QUIC, web HTTPS/HTTP,
 TCP, Unix, and internal HTTP) through the relay's existing per-`Role` socket
 source, single-socket and multi-worker listeners (including `--cluster-listen`)
-accept a clean, composable `CidGenerator` trait re-exported from `moq-quic`
+accept a clean, composable `CidGenerator` trait re-exported from `kuic`
 across `moq-tokio`, `moq-uring`, and `moq-relay`, and
 `moq_net::server::Admission` plus `moq_relay::shutdown::Trigger` support
 reversible `pause` / `resume` draining (with a pause-exempt `Observer` view for
@@ -32,7 +32,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   staying out of `m1`/`m2` so it does not block the `0.22.0` cut and sorts by
   kind (additive vs API break) after the cut per
   [the questline rules](/quest/README.md).
-- ✅ Improve `moq_quic::ConnectionIdGenerator` directly (`CidGenerator` trait
+- ✅ Improve `kuic::ConnectionIdGenerator` directly (`CidGenerator` trait
   with `generate_cid(&self)`, `validate -> bool`, deleting the factory-closure
   alias and empty `InvalidCid`, while keeping
   `RandomConnectionIdGenerator::set_shard` as the single shard encoder) and

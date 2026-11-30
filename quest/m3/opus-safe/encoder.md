@@ -2,7 +2,7 @@
 
 ## Goal
 
-`rs/moq-opus`'s encode path (float encode with bitrate, DTX, signal, and
+`rs/kopus`'s encode path (float encode with bitrate, DTX, signal, and
 application settings) runs on the picked path and passes the harness, and
 the whole crate compiles under a crate-level `#![forbid(unsafe_code)]`, its
 remaining c2rust code deleted. moq-audio encodes through that safe API.

@@ -90,7 +90,7 @@ impl Relay {
 		Ok(count.parse()?)
 	}
 
-	/// FETCH group `sequence` from behind a downstream session of its own, returning its first
+	/// FETCH the group keyed `sequence` from behind a downstream session of its own, returning its first
 	/// frame.
 	async fn fetch(&mut self, sequence: u64) -> anyhow::Result<String> {
 		self.command("dial", "dialed").await?;
@@ -156,8 +156,11 @@ async fn received(
 	}
 }
 
+/// Groups `range`, keyed by their start in the track's milliseconds: one per second.
 fn groups(range: std::ops::Range<u64>) -> BTreeMap<u64, String> {
-	range.map(|sequence| (sequence, format!("group {sequence}"))).collect()
+	range
+		.map(|sequence| (sequence * 1000, format!("group {sequence}")))
+		.collect()
 }
 
 /// A listener's task, aborted once dropped, so a failed or timed-out run frees its sockets.
@@ -231,7 +234,12 @@ impl Running {
 	}
 }
 
-async fn relay(version: Version) -> anyhow::Result<()> {
+/// The wire the relay's copy fills over. A moq-lite-05/06 copy serves live media alone and refuses
+/// every fill and FETCH, so there is nothing below its start to test.
+const VERSION: &str = "moq-lite-07-wip";
+
+async fn relay() -> anyhow::Result<()> {
+	let version: Version = VERSION.parse().map_err(anyhow::Error::msg)?;
 	let publisher = moq_tokio::origin::spawn();
 	let broadcast = publisher.route("history", moq_net::origin::RouteOptions::hidden())?;
 	let track = broadcast
@@ -258,69 +266,37 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 		anyhow::Ok(())
 	};
 
-	// The relay's copy starts where the publisher's budget put it: the live edge before lite-06.
-	// A join reaching back past every group takes each still within the budget, as a wire before
-	// lite-07 asks with its one max age.
+	// The relay's copy starts where the publisher's budget put it. A join reaching back past every
+	// group takes each still within the budget, as a wire before lite-07 asks with its one max age.
 	let narrow = Subscription::default().with_ranges([Range::from(Start::Live {
 		min: Some(REACH),
 		max: Some(NARROW),
 	})]);
 	let mut first = relay.subscribe(narrow).await?;
-	let start = match version.alpn() {
-		"moq-lite-05" => GROUPS - 1,
-		_ => 3,
-	};
-	expect(&mut first, groups(start..GROUPS), "narrow").await?;
+	expect(&mut first, groups(3..GROUPS), "narrow").await?;
 
-	// Below the copy's start, a reader with no budget fills what it reaches. Before lite-06 it
-	// names the floor it reaches for; lite-06 has the publisher re-offer it instead.
-	let wide = Subscription::default().with_ranges([match version.alpn() {
-		"moq-lite-05" => Range::from(Start::Time(0)),
-		_ => Range::ALL,
-	}]);
+	// Below the copy's start, a reader with no budget fills what it reaches.
+	let wide = Subscription::default().with_ranges([Range::ALL]);
 	let mut below = relay.subscribe(wide.clone()).await?;
 	expect(&mut below, groups(0..GROUPS), "below the start").await?;
 
 	// Inside the copy: the relay ages out every group but the live edge. The same subscription
-	// changes nothing upstream, so only a FETCH brings back what the copy lost. Lite-06 FETCH
-	// carries no budget, so its copy fills nothing below the start and relies on a re-offer an
-	// unchanged demand never asks for.
+	// changes nothing upstream, so only a fill brings back what the copy lost.
 	relay.command("evict", "evicted").await?;
 	let mut inside = relay.subscribe(wide).await?;
-	let refilled = match version.alpn() {
-		"moq-lite-06" => groups(start..GROUPS),
-		_ => groups(0..GROUPS),
-	};
-	expect(&mut inside, refilled, "evicted by the copy").await?;
-	// From lite-06 the relay starts each reader at the lowest group its copy fills, so the
-	// history arrives over the subscription, not through a FETCH the relay forwards past its
-	// copy. Before lite-06 the relay starts at the live edge, below which the reader's own copy
-	// FETCHes.
-	// From lite-06 none was forwarded. A FETCH of its own shows the count sees them at all.
-	let forwarded = relay.fetches().await?;
-	if version.alpn() != "moq-lite-05" {
-		anyhow::ensure!(
-			forwarded == 0,
-			"{version}: the relay forwarded {forwarded} FETCHes past its copy"
-		);
-	}
+	expect(&mut inside, groups(0..GROUPS), "evicted by the copy").await?;
+
+	// lite-07 serves a FETCH as a bounded SUBSCRIBE, so the relay forwards no legacy FETCH, neither
+	// for the fills above nor for this one.
 	anyhow::ensure!(
-		relay.fetch(2).await? == "group 2",
+		relay.fetch(2000).await? == "group 2",
 		"{version}: the FETCH read the wrong group"
 	);
-	let counted = relay.fetches().await?;
-	if version.alpn() == "moq-lite-07-wip" {
-		anyhow::ensure!(
-			counted == 0,
-			"{version}: lite-07 must serve fetch via bounded SUBSCRIBE, not {counted} legacy FETCHes"
-		);
-	} else {
-		anyhow::ensure!(
-			counted == forwarded + 1,
-			"{version}: the relay counted {counted} forwarded FETCHes, not {}",
-			forwarded + 1
-		);
-	}
+	let forwarded = relay.fetches().await?;
+	anyhow::ensure!(
+		forwarded == 0,
+		"{version}: lite-07 must serve fetch via bounded SUBSCRIBE, not {forwarded} legacy FETCHes"
+	);
 
 	drop((first, below, inside));
 	running.stop().await.with_context(|| version.to_string())?;
@@ -331,12 +307,7 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
 async fn relay_fill_javascript() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
-		kio::clock::timeout(TIMEOUT, relay(version.parse().unwrap()))
-			.await
-			.unwrap()
-			.unwrap();
-	}
+	kio::clock::timeout(TIMEOUT, relay()).await.unwrap().unwrap();
 }
 
 /// One reader of the range table, as `rs/moq-net/tests/range-table.json` states it.
@@ -428,7 +399,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 		}
 	}
 	broadcast.announce()?;
-	let version = "moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?;
+	let version = VERSION.parse().map_err(anyhow::Error::msg)?;
 	let mut running = Running::start(version, publisher).await?;
 
 	let mut readers = Vec::new();

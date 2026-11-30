@@ -115,7 +115,10 @@ impl Settings {
 		connect.tls.insecure = Some(self.connect_tls_insecure);
 		connect.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 		let mut quic = moq_tokio::quic::Config::default();
-		// The properties spell "off" and "derive" as zero, which moq-tokio refuses.
+		// GStreamer properties always hold a value and its elements spell "disabled" as 0
+		// (`udpsrc timeout`, `queue max-size-time`), so these keep 0 for "off" and "derive"
+		// rather than add a boolean whose conflicting setting a property setter cannot refuse.
+		// moq-tokio refuses zero, so map it to `none` and unset here.
 		quic.idle_timeout = self
 			.quic_idle_timeout
 			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());

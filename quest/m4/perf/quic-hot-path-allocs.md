@@ -1,12 +1,12 @@
-# [M] Eliminate per-packet and per-ACK hot-path allocations and copies in moq-quic
+# [M] Eliminate per-packet and per-ACK hot-path allocations and copies in kuic
 
 ## Goal
 
-Measured instruction counts and heap allocations per packet/frame drop across `moq-quic`'s TX, ACK, receive-lease, crypto, and QMux hot paths, keeping only changes that show a measured win on `moq-quic`'s benches and `just bench-runtime`.
+Measured instruction counts and heap allocations per packet/frame drop across `kuic`'s TX, ACK, receive-lease, crypto, and QMux hot paths, keeping only changes that show a measured win on `kuic`'s benches and `just bench-runtime`.
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` of the `moq-quic` audit): ✅ plan all verified audit bugs, latency, CPU, and coverage work (rejected: bugs and real-time latency only; drop). This sits in the [performance epic](/quest/m4/perf/README.md). Every change is internal and should be gated by before/after instruction and allocation measurements.
+Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit): ✅ plan all verified audit bugs, latency, CPU, and coverage work (rejected: bugs and real-time latency only; drop). This sits in the [performance epic](/quest/m4/perf/README.md). Every change is internal and should be gated by before/after instruction and allocation measurements.
 
 Audit sites to measure and fix:
 
@@ -17,7 +17,7 @@ Audit sites to measure and fix:
 - **ACK & loss hot-path allocations (`connection/mod.rs:1950, 1983-2025, 2091, 2325, 2398`, `frame.rs:476-477`)**: Drain ACK ranges directly from `Slots` chunks instead of inserting descending PNs into `ArrayRangeSet` one by one; reuse scratch `Vec`s on `Connection` for loss, spurious-loss, and `ReceiveTimestamps` encode/decode; use stack `[u8; 32]` in `ResetToken::new` (`token.rs:361`).
 - **Control-frame drain & smaller hot-path wins**: Replace `FxHashSet::iter().next()` + `remove()` (`O(C * N)` bucket rescans in `streams/state.rs:799-803, 883-887`) with `IndexSet::pop()`; avoid dropping `pending` `Retransmits` capacities on every send (`spaces.rs:177`); hash only `&self.bytes[..len]` in `ConnectionId` (`shared.rs:80-86`); iterate set bits of `chunk.mask` in `Slots::values_mut` / `into_values` (`slots.rs:139-150`); stop overcharging `allocation >= 16 KiB` per small QMux STREAM frame (`mux/mod.rs:684`) so QMux stops defragmenting every 3 frames.
 
-Measure before and after with instruction counts on `rs/moq-quic/benches/` and `just bench-runtime`. Drop any sub-item that shows no measurable win.
+Measure before and after with instruction counts on `rs/kuic/benches/` and `just bench-runtime`. Drop any sub-item that shows no measurable win.
 
 Public API: none. Wire: none.
 

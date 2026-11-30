@@ -75,10 +75,18 @@ mkdir -p "$OUTPUT_DIR"
 
 # Clean staging dirs.
 rm -rf "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
+rm -rf "$KT_DIR/moq-ffi/src/androidMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
+
+# The native libs link the vendored Opus (rs/kopus), whose BSD notice binary
+# redistributions must carry: ship it in the JAR's and the AAR's META-INF.
+for dir in jvmMain androidMain; do
+    mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
+    cp "$KT_DIR/../rs/kopus/LICENSE" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/LICENSE-OPUS"
+done
 
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2
 # (default on macOS), which has no associative arrays.

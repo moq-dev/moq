@@ -1,8 +1,8 @@
-# [S] A moq-quic server under the amplification limit stops probing after its Handshake PTOs
+# [S] A kuic server under the amplification limit stops probing after its Handshake PTOs
 
 ## Goal
 
-quic-interop's quinn client against the moq-quic server passes `handshakeloss` on every scheduled Nightly on `main`, and a failed quic-interop cell keeps a moq-quic log detailed enough to say why the server stopped sending.
+quic-interop's quinn client against the kuic server passes `handshakeloss` on every scheduled Nightly on `main`, and a failed quic-interop cell keeps a kuic log detailed enough to say why the server stopped sending.
 
 ## Plan
 
@@ -14,5 +14,5 @@ Found while validating [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/99
 
 The unit tests from #9995 (`amplification_limited_server_probes_handshake*`) stop after the first narrow-budget probe. A local extension of them, not committed, reset the budget to 48 bytes after each send. The server then probed at every PTO (2 s, 4 s, 8 s, 16 s) until the handshake timed out. So this pattern differs in a way the pcap does not show, possibly in what happens across later PTOs. The endpoint logs only INFO (`rs/moq-tokio/examples/quic-interop.rs`), so the failed cell held no transmit or timer trace.
 
-- First, keep a `moq_quic::connection=trace` log in failed cells only. The runner keeps `/logs` only for a failed cell, but measurements must not pay for tracing. Then rerun the cell until it fails and fix the root cause, with a unit test.
+- First, keep a `kuic::connection=trace` log in failed cells only. The runner keeps `/logs` only for a failed cell, but measurements must not pay for tracing. Then rerun the cell until it fails and fix the root cause, with a unit test.
 - Six local runs with that trace filter all passed, so expect to need many runs. A loop of `--cases handshakeloss` runs takes about 3 minutes each with tracing.

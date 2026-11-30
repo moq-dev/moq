@@ -116,7 +116,7 @@ class FeaturesTest(unittest.TestCase):
         passed, expected = self.run_features(nested=True)
         self.assertEqual(passed.returncode, 0, passed.stderr)
         failures = []
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             failures.append(
                 next(call for call in expected if call[0] == "cargo" and call[1] != "tree" and package in call)
             )
@@ -124,7 +124,7 @@ class FeaturesTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(calls, expected)
         summary = "\n".join(line for line in failed.stderr.splitlines() if line.startswith("checks: failed: "))
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             self.assertIn(package, summary)
         self.assertIn("checks: just rs coroutines", failed.stdout)
 
@@ -329,8 +329,8 @@ class NightlyTest(unittest.TestCase):
         self.assertIn("--bench chunk_interleaving", shared[0])
         self.assertIn("--bench worker_turns", shared[0])
         self.assertIn("--bench containers", shared[0])
-        self.assertIn("-p moq-quic", shared[0])
-        self.assertIn("moq-quic/fuzz", shared[0])
+        self.assertIn("-p kuic", shared[0])
+        self.assertIn("kuic/fuzz", shared[0])
         self.assertIn("--bench wire", shared[0])
 
     def test_every_cargo_bench_target_runs_nightly(self):
