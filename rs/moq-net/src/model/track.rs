@@ -748,6 +748,23 @@ impl Anchors {
 	}
 }
 
+/// Where the track's own publisher starts a range it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceStart {
+	/// Somewhere in the range.
+	At {
+		/// Where the range's groups may start: its own start, raised to the end of a whole
+		/// group's span reaching into it, where no other group starts.
+		floor: u64,
+		/// The first group to serve: `floor` when a fill handler restores what the copy misses,
+		/// else the first group it holds from `floor`. `None` while it holds none there, since
+		/// one may still be produced.
+		first: Option<u64>,
+	},
+	/// Nowhere: the range lies inside the span of a group it holds whole.
+	Empty,
+}
+
 /// How a received lite-07 copy's publisher answered the newest range asking one live join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JoinAnswer {
@@ -1861,6 +1878,31 @@ impl TrackState {
 		self.routes.is_none() && self.minted() && !self.anchors.received()
 	}
 
+	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
+	/// own publisher's. The span of a group held whole below it holds no other group's start
+	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
+	/// past it starts no earlier than its end.
+	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
+		if let (Some(end), Some(whole)) = (end, spanned)
+			&& whole >= end
+		{
+			return SourceStart::Empty;
+		}
+		let floor = spanned.map_or(start, |whole| whole.max(start));
+		let first = match self.fills_fetches() {
+			true => Some(floor),
+			false => {
+				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+				self.lookup
+					.range(keys)
+					.find(|(_, slot)| slot.is_read())
+					.map(|(key, _)| *key)
+			}
+		};
+		SourceStart::At { floor, first }
+	}
+
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
 	/// its upstream reported, and that group too once it is held whole. The newest group may
 	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
@@ -2134,6 +2176,28 @@ impl TrackState {
 		};
 		gone.find(|(gone, _)| servable.contains(**gone))
 			.map(|(&gone, record)| (gone, record))
+	}
+
+	/// `keys` cut below each live group `servable` holds that the cache let go of inside it: a
+	/// group that landed late bounds the keys below it by its own arrival, so each piece shares
+	/// one successor and is judged by its newest key. One piece when none lies inside.
+	fn split_at_departed<'a>(
+		&'a self,
+		keys: ops::Range<u64>,
+		servable: &'a Servable,
+	) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		let from = keys.start.saturating_add(1);
+		let inside = (from < keys.end).then(|| self.departed.range(from..keys.end));
+		let mut start = keys.start;
+		(inside.into_iter().flatten())
+			.map(|(&gone, _)| gone)
+			.filter(|&gone| servable.contains(gone))
+			.chain(std::iter::once(keys.end))
+			.map(move |end| {
+				let piece = start..end;
+				start = end;
+				piece
+			})
 	}
 
 	/// [`Self::uncache`] a group that another copy displaces rather than one that ends, so a
@@ -14914,6 +14978,26 @@ impl Subscriber {
 				}
 			}
 			Inner::Resume(resume, _) => resume.knows_edge(waiter),
+		}
+	}
+
+	/// Whether this subscriber reads the track's own publisher's copy, which holds every group
+	/// it produced and still keeps, so a range resolved here is what the source answers.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
+			Inner::Resume(resume, _) => resume.reads_source(waiter),
+		}
+	}
+
+	/// Where the source starts a range from `start`, below `end` when bounded, read on the
+	/// track's own publisher's copy (see [`Self::reads_source`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
+			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
 		}
 	}
 
@@ -34098,6 +34182,52 @@ mod test {
 		}
 	}
 
+	/// A group the cache let go of that landed late keeps the stretch below it owed, whichever
+	/// way a fill's stale give-up reaches the stretch: judged when the fill is asked, or when
+	/// the one out for it ages. The stretch above it is judged by its own, older successor.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_departed_late_group_keeps_its_stretch_of_a_stalled_fill() {
+		for asked_first in [false, true] {
+			let mut producer = track_producer("test", Info::timed());
+			let dynamic = producer.requests();
+			let mut subscriber = producer.subscribe(within(Duration::from_secs(30), None));
+			producer.start_at(10).unwrap();
+			write_group(&producer, 10);
+			write_group(&producer, 8);
+			let waiter = kio::Waiter::noop();
+			let mut fill = None;
+			if asked_first {
+				let _ = subscriber.poll_next_group(&waiter);
+				let Poll::Ready(Ok(taken)) = dynamic.poll_requested_fill(&waiter) else {
+					panic!("below the start is a miss");
+				};
+				fill = Some(taken);
+			}
+			elapse(&producer, Duration::from_secs(20));
+			write_group(&producer, 5);
+			evict(&producer, 5);
+			elapse(&producer, Duration::from_secs(11));
+			let _ = subscriber.poll_next_group(&waiter);
+			let fill = match fill {
+				Some(fill) => fill,
+				None => {
+					let Poll::Ready(Ok(taken)) = dynamic.poll_requested_fill(&waiter) else {
+						panic!("below the start is a miss");
+					};
+					taken
+				}
+			};
+			// 5 arrived 11s ago, 8 and 10 a full 31s ago.
+			for key in 0..5 {
+				assert!(fill.is_wanted(key), "{asked_first}: {key} is fresh by group 5");
+			}
+			for key in 5..8 {
+				assert!(!fill.is_wanted(key), "{asked_first}: {key} is stale by group 8");
+			}
+		}
+	}
+
 	/// A fetched group aborted once its readers left is a hole, not an arrival: the fill asked
 	/// to replace it keeps it wanted.
 	#[test]
@@ -37909,6 +38039,117 @@ mod test {
 						&& !seen.contains(&key)
 					{
 						assert!(stale(&subscriber, key), "the fold wrote off fresh key {key}: {log:#?}");
+					}
+				}
+			}
+		}
+	}
+
+	/// A cached group a fill's stretch ends at judges only itself: a finished one whose own end is
+	/// past the budget does not stand for the keys above it, whose successor keeps them fresh.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let mut subscriber = producer.subscribe(within(Duration::from_millis(30), None));
+		producer.start_at(100).unwrap();
+		write_group(&producer, 100);
+		let waiter = kio::Waiter::noop();
+		assert!(subscriber.poll_next_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the start is a miss");
+		};
+		// Both land before the reader polls again; 5 ends at 6, 94 ms behind the edge.
+		let mut ended = producer.create_empty(group::Info { start: 5 }).unwrap();
+		ended
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
+			.unwrap();
+		ended.finish_at(6).unwrap();
+		write_group(&producer, 90);
+		elapse(&producer, Duration::from_millis(1));
+		let _ = subscriber.poll_next_group(&waiter);
+		for key in [6, 7, 50, 89] {
+			assert!(fill.is_wanted(key), "{key} is fresh by group 90");
+		}
+		for key in [0, 1, 4] {
+			assert!(!fill.is_wanted(key), "{key} is stale by group 5");
+		}
+	}
+
+	/// What a reader gives up of a stalled fill, over random groups landing in any order, the
+	/// clock moving, budgets moving, and the cache expiring groups, is only keys stale by their own
+	/// successor then: a key a fill still owes is never given up fresh.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_stalled_fill_is_given_up_only_for_keys_stale_by_their_own_successor() {
+		use rand::{RngExt, SeedableRng};
+		const KEYS: u64 = 60;
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x66696c6c);
+		for _ in 0..300 {
+			let expiry = Duration::from_millis([150, 400][rng.random_range(0..2)]);
+			let mut producer = Producer::new(
+				Arc::new(broadcast::Info {
+					pool: cache::Pool::new(cache::Config::default().with_expiry(expiry)),
+					..Default::default()
+				}),
+				"test",
+				Info::timed(),
+			);
+			let dynamic = producer.requests();
+			let budgets = [20, 50, 100, 250].map(Duration::from_millis);
+			let mut subscriber = producer.subscribe(Subscription::default().with_max(budgets[1]));
+			producer.start_at(KEYS).unwrap();
+			write_group(&producer, KEYS);
+			let waiter = kio::Waiter::noop();
+			let stale = |subscriber: &Subscriber, key: u64| {
+				let Inner::Plain(cursor) = &subscriber.inner else {
+					unreachable!("a plain reader");
+				};
+				let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
+					return false;
+				};
+				let (state, budget) = (cursor.state.read(), drift.budget.at(key));
+				key < state.cache_floor(budget) || state.drifted(key, &drift.edge, budget)
+			};
+			// The handlers take every fill and never answer one.
+			let mut fills = Vec::new();
+			let mut landed = BTreeSet::new();
+			let mut log: Vec<String> = Vec::new();
+			for _ in 0..60 {
+				let owed = |fills: &[FillGroups]| -> Vec<u64> {
+					(0..KEYS)
+						.filter(|key| fills.iter().any(|fill| fill.is_wanted(*key)))
+						.collect()
+				};
+				let before = owed(&fills);
+				match rng.random_range(0..10) {
+					0..5 => {
+						let key = rng.random_range(0..KEYS);
+						if landed.insert(key) {
+							log.push(format!("land {key}"));
+							write_group(&producer, key);
+						}
+					}
+					5..9 => {
+						let ms = rng.random_range(1..120);
+						log.push(format!("elapse {ms}"));
+						elapse(&producer, Duration::from_millis(ms));
+					}
+					_ => {
+						let budget = budgets[rng.random_range(0..budgets.len())];
+						log.push(format!("budget {budget:?}"));
+						subscriber.update(Subscription::default().with_max(budget)).unwrap();
+					}
+				}
+				drain_groups(&mut subscriber);
+				while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+					fills.push(fill);
+				}
+				let after = owed(&fills);
+				for key in before {
+					if !after.contains(&key) && !landed.contains(&key) {
+						assert!(stale(&subscriber, key), "gave up fresh key {key}: {log:#?}");
 					}
 				}
 			}
