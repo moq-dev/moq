@@ -1480,12 +1480,14 @@ impl Subscriber {
 	}
 
 	/// Take back group `key` from every copy, so whichever holds it hands it out again; see
-	/// [`track::Subscriber::give_back`].
+	/// [`track::Subscriber::give_back`]. A copy that settled it on hand-out forgets that too, so
+	/// it can still report the group.
 	#[cfg(feature = "async")]
 	pub(super) fn give_back(&mut self, key: u64) {
 		for copy in &mut self.reader().copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.give_back(key);
+				sub.untell(key..key + 1);
 			}
 		}
 		self.disarm();
@@ -18492,6 +18494,53 @@ mod test {
 		for i in 1000..1064 {
 			read(i, 16 * 1024);
 		}
+	}
+
+	/// A group a front's reader handed out and then gave back unread, as a publisher's group
+	/// that gave way for credit is, is reported again once it goes stale: the copy that settled
+	/// it on hand-out takes that back too.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_group_given_back_and_gone_stale_is_reported() {
+		let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let routes = Producer::new();
+		let logical = track::Request::new(broadcast.clone(), "audio")
+			.routes(routes.consume())
+			.accept(crate::track::Info::timed());
+		let source = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
+		source.received();
+		routes.serve(source.consume());
+		let waiter = kio::Waiter::noop();
+		let mut sub = match logical
+			.consume()
+			.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
+			.poll_ok(&waiter)
+		{
+			Poll::Ready(Ok(sub)) => sub,
+			_ => panic!("logical subscription should resolve"),
+		};
+		// A publisher polls drops before it serves, so the copy tracks them.
+		assert!(sub.poll_drop(&waiter).is_pending());
+		let _first = source.create_group(Frame::new(ts(0), &b"x"[..])).unwrap();
+		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 0));
+		sub.give_back(0);
+
+		// A group landing well past the budget convicts group 0.
+		let _second = source.create_group(Frame::new(ts(5_000), &b"x"[..])).unwrap();
+		pool.step(Duration::from_secs(5));
+		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 5_000));
+		let mut dropped = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&waiter) {
+			dropped.push((run, hole.stale_budget().is_some()));
+		}
+		assert!(
+			dropped.iter().any(|(run, stale)| *stale && run.contains(&0)),
+			"group 0 is reported stale: {dropped:?}"
+		);
 	}
 
 	/// A front reader on a sparse live track settles each handed-out group on its copy so
