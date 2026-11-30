@@ -690,6 +690,10 @@ impl<S: Stream> Publish<S> {
 			// Error::Dropped.
 			Err(err) => {
 				publisher.abort(moq_net::Error::Transport(err.to_string()));
+				// Best effort: hand the remote what it was already sent before closing it.
+				if let Some(mut forward) = forward {
+					let _ = kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.flush()).await;
+				}
 				return Err(err.into());
 			}
 		}
