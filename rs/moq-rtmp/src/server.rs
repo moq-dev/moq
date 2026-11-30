@@ -664,7 +664,15 @@ impl<S: Stream> Publish<S> {
 			// and unpublish at the remote as the encoder did here.
 			Ok(End::Unpublished) => {
 				drop(self.stream);
-				let linger = publisher.finish(ingest.linger)?;
+				let linger = match publisher.finish(ingest.linger) {
+					Ok(linger) => linger,
+					Err(err) => {
+						if let Some(forward) = forward {
+							unpublish(forward, peer).await;
+						}
+						return Err(err);
+					}
+				};
 				tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
 				// The local broadcast finishes first, so a slow remote cannot delay its end.
 				let remote = async {
@@ -1339,6 +1347,12 @@ async fn pump<S: Stream, R: Stream>(
 					.await
 					.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
 			}
+		}
+		// One flush per batch, so a TLS forward coalesces the batch's messages.
+		if let Some(forward) = forward.as_deref_mut() {
+			kio::clock::timeout_at(media_deadline, forward.flush())
+				.await
+				.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
 		}
 		if finished {
 			tracing::debug!(%peer, "rtmp publish unpublished");

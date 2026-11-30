@@ -754,9 +754,10 @@ impl ClientSession {
 
 		let error = matches!(properties.get("level"), Some(Value::Utf8String("error")));
 
+		// An error level wins over any code, a start code included.
 		match code.as_ref() {
-			"NetStream.Play.Start" => self.handle_play_start(),
-			"NetStream.Publish.Start" => self.handle_publish_start(),
+			"NetStream.Play.Start" if !error => self.handle_play_start(),
+			"NetStream.Publish.Start" if !error => self.handle_publish_start(),
 
 			x => {
 				let event = ClientSessionEvent::UnhandleableOnStatusCode {

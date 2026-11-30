@@ -413,6 +413,7 @@ impl<S: Stream> Client<S> {
 			.request_publishing(stream_key.to_string(), PublishRequestType::Live)
 			.map_err(|e| anyhow::anyhow!("rtmp request publish: {e:?}"))?;
 		self.work.push_back(request);
+		let deadline = kio::clock::Instant::now().saturating_add(crate::server::REQUEST_TIMEOUT);
 		self.await_event(Direction::Publish).await?;
 		// The stream key is the remote's ingest credential, so only the app is logged.
 		tracing::debug!(app = %self.app, "rtmp forward accepted by remote");
@@ -424,8 +425,8 @@ impl<S: Stream> Client<S> {
 			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
 		};
 		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
-		// status that already ended the publish.
-		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, forward.flush())
+		// status that already ended the publish, within the same request budget.
+		kio::clock::timeout_at(deadline, forward.flush())
 			.await
 			.map_err(|_| anyhow::anyhow!("RTMP forward request timed out"))??;
 		Ok(forward)
@@ -666,8 +667,6 @@ impl<S: Stream> Forward<S> {
 		.map_err(|e| anyhow::anyhow!("rtmp forward {kind:?}: {e:?}"))?;
 		if let ClientSessionResult::OutboundResponse(packet) = result {
 			self.stream.write_all(&packet.bytes).await?;
-			// A TLS stream can hold the tail of a record until flushed.
-			self.stream.flush().await?;
 		}
 		Ok(())
 	}
@@ -687,7 +686,8 @@ impl<S: Stream> Forward<S> {
 	}
 
 	/// Write the replies [`Self::read`] queued (acknowledgements, pings), failing on a
-	/// status that ends the publish.
+	/// status that ends the publish, then flush everything written so far, since a TLS
+	/// stream can hold the tail of a record until flushed.
 	pub(crate) async fn flush(&mut self) -> anyhow::Result<()> {
 		while let Some(result) = self.work.pop_front() {
 			match result {
