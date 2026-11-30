@@ -25,6 +25,10 @@ today (`pending > 0` and the checks after it failed in 1 of 3 local runs): it wa
 first output frame, then expects the decoder to still hold reordered ones, which the decode
 thread may already have drained. Its replacement waits on held frames instead.
 
+## Hosts
+
+- macos - the native VideoToolbox presentation probe needs OBS and a GPU on macOS
+
 ## Related
 
 - [VP8/VP9 in OBS](/quest/m3/obs-moq-video/vpx-obs.md) - restores deferred codec coverage once this lands

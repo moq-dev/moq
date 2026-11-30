@@ -18,7 +18,9 @@ records the numbers in this epic's Plan.
 
 - Bufferbloat, not random loss: a netns veth with a deep `tbf` queue, stepped
   like moq-shaper's `cellular-step`, which only shapes UDP. Build the TCP
-  harness here, in `bench/` beside `just bench`, and run its kernel arm too:
+  harness here, in `bench/` beside `just bench`, and run its kernel arm too.
+  Place the bottleneck on a forwarding hop so AF_XDP and kernel TCP both
+  traverse it. Verify that each arm reaches the configured queue and rate:
   [moq-dev/moq#9242](https://github.com/moq-dev/moq/pull/9242) measured the baseline with a scratch harness only
   (its `## Validation` has the setup and numbers).
 - Media like a relay viewer's: groups with keyframes, and expiry that resets

@@ -13,9 +13,8 @@ publishers stop changing, the pulls settle. A later step lets an edge query
 its other upstreams when it gains demand, once the conditions below hold. A
 relay that sends no rank or warm signal is treated as cold and behaves as it
 does today, and a relay it pulls through takes its route. Relays export how many
-upstream copies they hold and what each choice was for. The wire lands on
-lite-07-wip if the port has landed and passed the mesh replay when the cut
-is made, and otherwise in the first wip version after the cut.
+upstream copies they hold and what each choice was for. The wire targets the
+first wip version after lite-07, subject to the decision under Waiting.
 
 ## Plan
 
@@ -360,10 +359,13 @@ outright.
 - **It heads for the cheapest option** whenever its options or its rank
   change: at a join, on an advert, answer, or rank update, and on a route
   change. Equal options fall to a warm copy before the route, then the
-  rendezvous hash, as `route_order` in `rs/moq-net/src/model/origin.rs`
-  already ranks equal routes. A live pull moves make before break: the old
-  pull stays until the new one is answered live. There is no hysteresis and
-  no timer.
+  rendezvous hash. The existing `route_order` in
+  `rs/moq-net/src/model/origin.rs` hashes the requested path and publisher
+  identity for lite-07 claims. That score is identical for two warm neighbours
+  offering the same Instance. Make the next-hop tie explicit and test equal
+  offers arriving in different orders. A live pull moves make before break.
+  The old pull stays until the new one is answered live. There is no
+  hysteresis and no timer.
 - **When its parent answers none, or its pull's path names it**, it
   replaces the pull outright with a fresh choice. A pending pull whose
   target is no longer the best is replaced: two relays that each turned to
@@ -484,7 +486,7 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   rank change, route change, parent lost its upstream, and query answer once
   it lands), moves, and adverts and rank updates sent and held, through the
   relay's existing metrics.
-- `rs/moq-net/AGENTS.md` says a relay behaves the same warm or cold. That
+- The root `AGENTS.md` says a cache only makes things faster. That
   covers answers to requests; this changes which neighbour a request goes
   to. Bring a rewording to the maintainer if the two contradict.
 
@@ -494,7 +496,7 @@ here, rather than as a separate quest):
 - Verified: fronts that pick different routes to the same Instance pull it
   twice. `OriginState::fronts` is keyed by path, horizon, and Instance, and
   `ServeState.served` shares a pull only between fronts that pick the same
-  route entry (`rs/moq-net/src/model/origin.rs`, about line 1649). A scratch
+  route entry (`rs/moq-net/src/model/origin.rs`). A scratch
   test had a local viewer pull through the cheaper route-layer route while a
   request naming this relay as claimant (`NodeFilter::Own`) pulled the same
   Instance through a lite-06 route, which is common while lite-06 and
@@ -515,8 +517,8 @@ here, rather than as a separate quest):
     that claimant, which may keep it off a warm copy.
 
 Public API: report any relay configuration added, such as a warm cost per
-link. Wire, on lite-07-wip or the first wip version after the cut as
-decided 2026-11-19, and all additive: an advert on the announce stream carrying an Instance's offer,
+link. Wire, in the first wip version after lite-07 as decided 2026-11-20:
+an advert on the announce stream carrying an Instance's offer,
 path, mark, and rank, and its withdrawal, in order with the route messages
 there; a rank on the SUBSCRIBE and a message updating it; the same offer,
 path, mark, and rank on the subscribe answer and its updates; and, with the
@@ -534,5 +536,5 @@ lite-07 freezes changes.
 
 ## Related
 
-- `test/mesh-replay/` - the port runs through it (`just test mesh-replay --new <its relay>`) before its wire may join lite-07
-- [Route health](/quest/m3/route-health/README.md) - its metadata-only subscription answers the same way
+- `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
+- [Track failover](/quest/m3/route-health/failover.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance

@@ -49,11 +49,16 @@ named, and opt in.
 - Two relays deciding at once must not swap onto each other: the standby is
   never a route whose path names the relay, and a relay drops its standby
   when the standby is all it serves the track to.
-- Model the move with the `verify-failover` skill before building it,
-  since it adds an ordering between two subscriptions.
+- Model the ordering between the two subscriptions before building the
+  move. Use the `verify-failover` skill while it exists, then its
+  [code-level replacement](/quest/m4/formal-invariants/moq-net-resume-failover.md).
 - Measure the interruption for a clean close, a silent death, and a payload
   stall, against today's: about 0, the 10 s idle timeout, and never.
 
 Public API: the opt-in, in the relay's configuration and on the client,
 beside the metadata subscription ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)). Wire:
 none beyond it.
+
+## Related
+
+- [Ranked-reader route selection](/quest/m3/cache-routing/select.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance
