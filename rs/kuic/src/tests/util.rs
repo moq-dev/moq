@@ -793,6 +793,16 @@ pub(super) fn server_config() -> server::Config {
 	config
 }
 
+/// A server config on the clients' provider, for an endpoint that also dials with [`client_config`].
+pub(super) fn dialing_server_config() -> server::Config {
+	let key = PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into());
+	let crypto = QuicServerConfig::inner(vec![CERTIFIED_KEY.cert.der().clone()], key).unwrap();
+	assert!(Arc::ptr_eq(crypto.crypto_provider(), &client_provider()));
+	let mut config = server::Config::new(Arc::new(crypto));
+	config.transport = transport::Config::default();
+	config
+}
+
 pub(super) fn server_config_with_cert(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> server::Config {
 	let mut config = server::Config::new(Arc::new(server_crypto_with_cert(cert, key)));
 	config.transport = transport::Config::default();
@@ -828,7 +838,14 @@ fn server_crypto_inner(
 		)
 	});
 
-	let mut config = QuicServerConfig::inner(vec![cert], key).unwrap();
+	// Servers keep rind's full provider, so they negotiate its hybrid key share with a client that
+	// offers it.
+	let mut config = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::rind())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(vec![cert], key)
+		.unwrap();
 	if let Some(alpn) = alpn {
 		config.alpn_protocols = alpn;
 	}
@@ -836,11 +853,11 @@ fn server_crypto_inner(
 	config
 }
 
-/// The provider every test runs on, installed as the process default so that endpoints, test
-/// clients, and test servers all share one handle, as a dial must run on its endpoint's
+/// The provider test clients run on, installed as the process default so that client endpoints
+/// share its handle, as a dial must run on its endpoint's provider.
 ///
-/// Packet-layout tests depend on a ClientHello that fits in one Initial.
-/// Integration tests exercise rind's default hybrid key share.
+/// Packet-layout tests depend on a ClientHello that fits in one Initial, so it offers only X25519.
+/// Test servers stay on rind's full provider, and integration tests exercise its hybrid key share.
 pub(super) fn client_provider() -> Arc<rustls::crypto::CryptoProvider> {
 	static INSTALL: std::sync::Once = std::sync::Once::new();
 	INSTALL.call_once(|| {

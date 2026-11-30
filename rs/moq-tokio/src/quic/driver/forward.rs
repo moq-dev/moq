@@ -290,7 +290,7 @@ impl Forward {
 /// `key` on the process's provider.
 #[cfg(test)]
 pub(crate) fn test_key(key: &[u8; 32]) -> Key {
-	Key::new(crate::crypto::sha(&crate::crypto::provider()), key)
+	Key::new(crate::crypto::sha(&crate::crypto::provider()).unwrap(), key)
 }
 
 /// The key that authenticates forwards between servers, on the crypto provider's HMAC-SHA256.

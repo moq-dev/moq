@@ -71,7 +71,8 @@ pub struct Client {
 	tls_host_name: Option<String>,
 	/// Only the TLS-based dials read this; the plaintext qmux transports have none.
 	tls: rustls::ClientConfig,
-	quic: crate::quic::Client,
+	/// `None` when the TLS config's provider can't run QUIC, so only the stream transports dial.
+	quic: Option<crate::quic::Client>,
 	/// The settings each qmux dial starts from: the `[quic]` windows and stream count, so a
 	/// qmux session takes the same per-session numbers as a QUIC one.
 	qmux: qmux::Config,
@@ -130,14 +131,18 @@ impl Client {
 		let tls = config.tls.build()?;
 
 		let qmux = crate::qmux_config(&quic.resolve());
-		#[cfg(not(feature = "test-support"))]
-		let quic = crate::quic::Client::new(&config, &quic, tls.crypto_provider().clone());
-		#[cfg(feature = "test-support")]
-		let quic = match sim {
-			Some(host) => crate::quic::Client::simulated(&config, &quic, tls.crypto_provider().clone(), host),
-			None => crate::quic::Client::new(&config, &quic, tls.crypto_provider().clone()),
+		// A provider that can't run QUIC still dials the stream transports.
+		let provider = tls.crypto_provider().clone();
+		let quic = match crate::crypto::runs_quic(&provider) {
+			#[cfg(not(feature = "test-support"))]
+			true => Some(crate::quic::Client::new(&config, &quic, provider)?),
+			#[cfg(feature = "test-support")]
+			true => Some(match sim {
+				Some(host) => crate::quic::Client::simulated(&config, &quic, provider, host)?,
+				None => crate::quic::Client::new(&config, &quic, provider)?,
+			}),
+			false => None,
 		};
-		let quic = quic?;
 
 		let versions = config.versions();
 		// Read before the struct literal below moves fields out of `config`.
@@ -325,7 +330,7 @@ impl Client {
 			return false;
 		}
 		// An explicitly closed QUIC endpoint cannot open another socket.
-		let quic = !self.quic.is_closed();
+		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
 		#[cfg(feature = "test-support")]
 		if self.simulated() {
 			return quic && simulated_scheme(scheme);
@@ -344,11 +349,21 @@ impl Client {
 	/// Whether QUIC binds on a simulated host, where no other transport can dial.
 	#[cfg(feature = "test-support")]
 	fn simulated(&self) -> bool {
-		self.quic.is_simulated()
+		self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated)
+	}
+
+	/// The QUIC endpoint, or why there is none.
+	fn quic(&self) -> crate::Result<&crate::quic::Client> {
+		let missing = crate::quic::driver::ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+		self.quic
+			.as_ref()
+			.ok_or_else(|| crate::quic::Error::Config(missing).into())
 	}
 
 	pub(crate) fn fresh_port(&mut self) -> crate::Result<()> {
-		self.quic.fresh_port()?;
+		if let Some(quic) = &mut self.quic {
+			quic.fresh_port()?;
+		}
 		Ok(())
 	}
 
@@ -366,7 +381,9 @@ impl Client {
 	/// Only the QUIC endpoint is closed. WebSocket, TCP, and UDS sessions end when their
 	/// [`Connection`](crate::Connection) is dropped (the kernel closes the socket on exit).
 	pub async fn close(self) {
-		self.quic.close().await;
+		if let Some(quic) = self.quic {
+			quic.close().await;
+		}
 	}
 
 	/// Connect to the configured [`connect.url`](crate::connect::Config::url) URL, publishing
@@ -471,7 +488,7 @@ impl Client {
 				Ok(Dialed::new(connect_session(&moq, session).await?, transport))
 			}));
 		}
-		let session = self.quic.connect(&client.tls, addr, &client.versions).await?;
+		let session = self.quic()?.connect(&client.tls, addr, &client.versions).await?;
 		Ok(Box::pin(async move {
 			Ok(Dialed::new(connect_session(&moq, session).await?, transport))
 		}))
@@ -531,14 +548,14 @@ impl Client {
 
 		let quic_addr = addr.clone();
 		let quic_handle = async {
-			self.quic
+			self.quic()?
 				.connect(&self.tls, quic_addr, &self.versions)
 				.await
 				.map_err(Error::from)
 		};
 
 		// A simulated host has no TCP for the fallback to race.
-		if !self.quic.is_simulated() {
+		if !self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
 			return self.race_moq_connect(&moq, addr, quic_handle).await;
 		}
 
@@ -754,16 +771,16 @@ mod tests {
 	async fn endpoints_keep_the_tls_provider() {
 		let mut client = crate::connect::Config::default().init(Default::default()).unwrap();
 		let tls = client.tls.crypto_provider().clone();
-		assert!(std::sync::Arc::ptr_eq(&client.quic.quic.provider(), &tls));
+		assert!(std::sync::Arc::ptr_eq(&client.quic().unwrap().quic.provider(), &tls));
 
 		// Installing wraps the provider in a new `Arc`, which a dial on the old one would be refused by.
 		(*tls).clone().install_default().unwrap();
 		assert!(!std::sync::Arc::ptr_eq(&crate::crypto::provider(), &tls));
 
-		let old = client.quic.quic.local_addr();
+		let old = client.quic().unwrap().quic.local_addr();
 		client.fresh_port().unwrap();
-		assert_ne!(client.quic.quic.local_addr(), old);
-		assert!(std::sync::Arc::ptr_eq(&client.quic.quic.provider(), &tls));
+		assert_ne!(client.quic().unwrap().quic.local_addr(), old);
+		assert!(std::sync::Arc::ptr_eq(&client.quic().unwrap().quic.provider(), &tls));
 	}
 
 	/// A client certificate refuses every scheme that can't present it, before dialing.
@@ -1206,7 +1223,7 @@ mod tests {
 
 		// The same race `connect_inner` runs, except the fallback dials its own port,
 		// as plain ws:// so the listener above can answer without TLS.
-		let quic = client.quic.clone();
+		let quic = client.quic().unwrap().clone();
 		let (tls, versions) = (client.tls.clone(), client.versions.clone());
 		let quic_addr: crate::connect::Addr = Url::parse(&format!("https://localhost:{quic_port}")).unwrap().into();
 		let ws_addr: crate::connect::Addr = Url::parse(&format!("http://localhost:{ws_port}")).unwrap().into();
@@ -1303,7 +1320,7 @@ mod tests {
 		let client = client.with_subscriber(sub_origin);
 		let dialer = client.clone();
 		let quic = Box::pin(async move {
-			let quic = &dialer.quic;
+			let quic = dialer.quic().unwrap();
 			let session = quic.connect(&dialer.tls, quic_addr, &dialer.versions).await?;
 			connected.send(()).expect("fallback listener alive");
 			Ok::<_, crate::Error>(session)

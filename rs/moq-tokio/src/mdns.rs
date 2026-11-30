@@ -87,6 +87,9 @@ enum ErrorKind {
 
 	#[error("no network interface could announce on the LAN")]
 	Interface(#[source] mdns_sd::Error),
+
+	#[error("a secret signs its proofs with SHA-256, which the crypto provider lacks")]
+	NoSha256,
 }
 
 impl From<mdns_sd::Error> for Error {
@@ -186,9 +189,22 @@ struct Identity<'a> {
 	node: Option<&'a str>,
 }
 
-/// An HMAC-SHA256 proof of knowing `secret`, bound to one listener's
+/// A group's secret and the provider's HMAC-SHA256 its proofs are signed with.
+struct Signer {
+	secret: Secret,
+	sha: crate::crypto::Sha256,
+}
+
+impl Signer {
+	fn new(secret: Secret) -> Result<Self> {
+		let sha = crate::crypto::sha(&crate::crypto::provider()).map_err(|_| Error(ErrorKind::NoSha256))?;
+		Ok(Self { secret, sha })
+	}
+}
+
+/// An HMAC-SHA256 proof of knowing the `signer`'s secret, bound to one listener's
 /// [`Identity`], plus a `context` separating the advertise and dial roles.
-fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
+fn proof(signer: &Signer, context: &str, id: &Identity<'_>) -> String {
 	let port = id.port.to_string();
 	let mut message = Vec::new();
 	for field in [
@@ -203,8 +219,7 @@ fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
 		message.extend_from_slice(field.as_bytes());
 		message.push(0);
 	}
-	let sha = crate::crypto::sha(&crate::crypto::provider());
-	hex::encode(sha.hmac(secret.as_bytes(), &[&message]))
+	hex::encode(signer.sha.hmac(signer.secret.as_bytes(), &[&message]))
 }
 
 /// Constant-time equality, for comparing a credential against the expected one
@@ -233,7 +248,7 @@ struct Advert<'a> {
 /// while we require one, its proof doesn't verify, or it advertised one while we
 /// run without a secret. Those cases are mutually invisible on purpose, so two
 /// groups can share a network without half-connecting.
-fn verify(secret: Option<&Secret>, app: &App, advert: Advert<'_>) -> std::result::Result<String, ()> {
+fn verify(secret: Option<&Signer>, app: &App, advert: Advert<'_>) -> std::result::Result<String, ()> {
 	let Some(secret) = secret else {
 		return match advert.proof {
 			Some(_) => Err(()),
@@ -422,7 +437,7 @@ pub struct Discovery {
 	/// Our identity for the [`should_dial`] tiebreaker: the node URL, or `instance`.
 	id: String,
 	/// The shared secret, when membership is restricted.
-	secret: Option<Secret>,
+	secret: Option<Signer>,
 	/// The per-advertisement credential an inbound peer must present.
 	credential: String,
 	/// Service instance -> peer id, so a `Lost` event can name what a `Found` did.
@@ -457,6 +472,7 @@ impl Discovery {
 		if config.secret.is_some() && config.fingerprint.is_none() && config.node.is_none() {
 			return Err(Error(ErrorKind::UnboundSecret));
 		}
+		let secret = config.secret.map(Signer::new).transpose()?;
 
 		let instance = format!("{:016x}", rand::random::<u64>());
 		let id = match &config.node {
@@ -478,7 +494,7 @@ impl Discovery {
 		// carries the matching proof so peers outside the group never report it.
 		let nonce = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
 		txt.insert(TXT_NONCE.to_string(), nonce.clone());
-		let credential = match config.secret.as_ref() {
+		let credential = match secret.as_ref() {
 			Some(secret) => {
 				let node = config.node.as_ref().map(Url::to_string);
 				let id = Identity {
@@ -526,7 +542,7 @@ impl Discovery {
 			app: config.app,
 			instance,
 			id,
-			secret: config.secret,
+			secret,
 			credential,
 			peers: HashMap::new(),
 			pending: std::collections::VecDeque::new(),
@@ -827,9 +843,9 @@ mod tests {
 	fn proof_matches_rind() {
 		use rind::hmac;
 
-		let secret = Secret::from(KEY_A);
+		let secret = Signer::new(Secret::from(KEY_A)).unwrap();
 		let id = identity("inst", 443, Some("fp1"), Some("moqt://node-a"));
-		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, secret.as_bytes()));
+		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, secret.secret.as_bytes()));
 		for field in [
 			CONTEXT_DIAL,
 			id.app,
@@ -849,8 +865,8 @@ mod tests {
 	/// the listener, so one captured anywhere stands in nowhere else.
 	#[test]
 	fn proofs_are_bound_to_one_listener() {
-		let a = Secret::from(KEY_A);
-		let b = Secret::from(KEY_B);
+		let a = Signer::new(Secret::from(KEY_A)).unwrap();
+		let b = Signer::new(Secret::from(KEY_B)).unwrap();
 		let base = proof(
 			&a,
 			CONTEXT_DIAL,
@@ -997,7 +1013,7 @@ mod tests {
 
 	impl Advertised {
 		/// What an honest holder of `secret` publishes about itself.
-		fn new(secret: &Secret, instance: &str, fingerprint: Option<&str>, node: Option<&str>) -> Self {
+		fn new(secret: &Signer, instance: &str, fingerprint: Option<&str>, node: Option<&str>) -> Self {
 			let (nonce, port) = ("nonce".to_string(), 443);
 			let id = Identity {
 				app: App::DEFAULT,
@@ -1035,10 +1051,24 @@ mod tests {
 	/// advertise any address and fingerprint it likes, but without the secret it
 	/// cannot produce a proof over them, so it is never reported as a peer and
 	/// never receives a credential.
+	/// A secret on a provider with no SHA-256 suite refuses to advertise instead of panicking.
+	#[tokio::test]
+	async fn a_secret_needs_sha256() {
+		let mut provider = (*crate::crypto::provider()).clone();
+		provider.cipher_suites.retain(|suite| {
+			suite.tls13().is_some_and(|suite| {
+				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256
+			})
+		});
+		provider.install_default().unwrap();
+		assert!(Signer::new(Secret::from(KEY_A)).is_err());
+		assert!(discovery(App::default(), Some(KEY_A), "fp").await.is_err());
+	}
+
 	#[test]
 	fn verify_admits_only_the_secret_holder() {
-		let ours = Secret::from(KEY_A);
-		let theirs = Secret::from(KEY_B);
+		let ours = Signer::new(Secret::from(KEY_A)).unwrap();
+		let theirs = Signer::new(Secret::from(KEY_B)).unwrap();
 
 		// The holder is admitted, and gets the proof that peer will check.
 		let app = App::default();
@@ -1090,7 +1120,7 @@ mod tests {
 	/// service instance and port are what make the proof non-transferable.
 	#[test]
 	fn a_stolen_proof_does_not_transfer() {
-		let ours = Secret::from(KEY_A);
+		let ours = Signer::new(Secret::from(KEY_A)).unwrap();
 		let app = App::default();
 		let other: App = "other".parse().expect("valid app");
 

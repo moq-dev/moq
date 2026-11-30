@@ -100,6 +100,35 @@ fn endpoint_needs_the_initial_suite() {
 	)
 	.err();
 	assert_eq!(err, Some(ConfigError::MissingSuite(suite)));
+
+	// The suite without QUIC support can't protect Initial packets, so it counts as missing.
+	let mut provider = (*client_provider()).clone();
+	for candidate in &mut provider.cipher_suites {
+		if let rustls::SupportedCipherSuite::Tls13(tls13) = candidate
+			&& tls13.common.suite == suite
+		{
+			let common = rustls::crypto::CipherSuiteCommon {
+				suite,
+				hash_provider: tls13.common.hash_provider,
+				confidentiality_limit: tls13.common.confidentiality_limit,
+			};
+			*candidate = rustls::SupportedCipherSuite::Tls13(Box::leak(Box::new(rustls::Tls13CipherSuite {
+				common,
+				hkdf_provider: tls13.hkdf_provider,
+				aead_alg: tls13.aead_alg,
+				quic: None,
+			})));
+		}
+	}
+	let err = Endpoint::new(
+		endpoint::Config {
+			provider: Some(Arc::new(provider)),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.err();
+	assert_eq!(err, Some(ConfigError::MissingSuite(suite)));
 }
 
 /// A server whose provider cannot seal address-validation tokens is refused when its endpoint is

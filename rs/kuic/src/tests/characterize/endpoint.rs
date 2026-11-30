@@ -363,7 +363,8 @@ fn exhausted_by(generator: fn() -> Box<dyn ConnectionIdGenerator>) -> Pair {
 		cid_generator: Some(Arc::new(generator)),
 		..crate::endpoint::Config::default()
 	};
-	let mut server_config = server_config();
+	// The server dials, so it runs on the clients' provider.
+	let mut server_config = dialing_server_config();
 	server_config.transport = transport();
 	let server = Endpoint::new(
 		crate::endpoint::Config {

@@ -12,12 +12,16 @@ integration, so transport crates can use it without a dependency cycle.
 
 ## Provider
 
-MoQ runs all of its cryptography on rind, which requires only the CPU features its target
-enables at compile time, so it runs on every CPU the target does:
+MoQ's native transports run on rustls' process-default `CryptoProvider`, and on rind when none
+is installed. rind requires only the CPU features its target enables at compile time, so it runs
+on every CPU the target does:
 
-- `provider::provider()` returns rind's rustls `CryptoProvider`. It ignores the process
-  default, so TLS works whether or not one was installed.
+- `provider::provider()` returns the process default, or rind's provider when none is installed.
+  Install another (ring, aws-lc-rs, ...) before building any config to run the transports on it.
+- `provider::rind()` returns rind's provider whatever the process installed.
 - `provider::install_default()` installs rind as rustls' process default for libraries such as
   reqwest that read it, leaving a provider the process already installed in place.
+- `provider::Sha256` takes SHA-256, HMAC-SHA256, and HKDF-SHA256 from a provider's TLS 1.3
+  suites, for the transports' keys, fingerprints, and proofs.
 
 `moq_tokio::crypto` re-exports this module's API.

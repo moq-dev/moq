@@ -17,20 +17,29 @@
 //!   loaded through the provider;
 //! - the data-independent timing guard, which covers only rind's own calls.
 //!
-//! The provider needs TLS13_AES_128_GCM_SHA256, and a QUIC server also TLS13_AES_256_GCM_SHA384,
-//! both with QUIC support.
+//! Certificate fingerprints and the mDNS proofs need a TLS 1.3 SHA-256 suite. QUIC needs
+//! TLS13_AES_128_GCM_SHA256 with QUIC support, and a QUIC server also TLS13_AES_256_GCM_SHA384;
+//! a client that dials no QUIC needs neither.
 
-pub use moq_crypto::provider::{Provider, Sha256, install_default, provider};
+pub(crate) use moq_crypto::provider::Sha256;
+pub use moq_crypto::provider::{Provider, install_default, provider};
 
-/// The SHA-256 digest of `data` on the process's provider, as certificate fingerprints use.
-///
-/// Panics on a provider without TLS13_AES_128_GCM_SHA256, which TLS 1.3 requires of every
-/// implementation and which no endpoint can be built without.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-	sha(&provider()).hash(data)
+/// The provider's SHA-256 primitives, which certificate fingerprints and the mDNS proofs use.
+pub(crate) fn sha(provider: &rustls::crypto::CryptoProvider) -> Result<Sha256, crate::tls::Error> {
+	Sha256::new(provider).ok_or(crate::tls::Error::NoSha256)
 }
 
-/// The provider's SHA-256 primitives, under the same requirement as [`sha256`].
-pub(crate) fn sha(provider: &rustls::crypto::CryptoProvider) -> Sha256 {
-	Sha256::new(provider).expect("the crypto provider lacks TLS13_AES_128_GCM_SHA256, which TLS 1.3 requires")
+/// Whether `provider` can run QUIC: its Initial packets need TLS13_AES_128_GCM_SHA256 with QUIC
+/// support.
+pub(crate) fn runs_quic(provider: &rustls::crypto::CryptoProvider) -> bool {
+	provider.cipher_suites.iter().any(|suite| {
+		suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+			&& suite.tls13().is_some_and(|suite| suite.quic.is_some())
+	})
+}
+
+/// The SHA-256 digest of `data` on the process's provider.
+#[cfg(test)]
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+	sha(&provider()).unwrap().hash(data)
 }

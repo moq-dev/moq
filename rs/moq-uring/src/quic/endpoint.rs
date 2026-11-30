@@ -58,9 +58,11 @@ pub struct Config {
 	pub reset_secret: Option<[u8; 32]>,
 
 	/// The provider the endpoint's reset and connection ID keys run on, or `None` for the
-	/// [`server`](Self::server) config's, else the process default, else rind's. Set only by a
-	/// one-shot dial, to its TLS config's provider.
-	pub(crate) provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+	/// [`server`](Self::server) config's, else the process default, else rind's.
+	///
+	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
+	/// endpoint's dials use.
+	pub provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -72,6 +74,7 @@ impl std::fmt::Debug for Config {
 			.field("backlog", &self.backlog)
 			.field("handshake", &self.handshake)
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
+			.field("provider", &self.provider)
 			.finish()
 	}
 }

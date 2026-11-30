@@ -2,13 +2,10 @@
 
 use std::sync::{Arc, LazyLock};
 
-use rustls::{
-	CipherSuite,
-	crypto::{
-		CryptoProvider,
-		hash::Hash,
-		tls13::{Hkdf, HkdfExpander, OkmBlock},
-	},
+use rustls::crypto::{
+	CryptoProvider,
+	hash::{Hash, HashAlgorithm},
+	tls13::{Hkdf, HkdfExpander, OkmBlock},
 };
 
 /// A shared rustls crypto provider.
@@ -38,10 +35,10 @@ pub fn install_default() {
 	let _ = Arc::unwrap_or_clone(rind()).install_default();
 }
 
-/// SHA-256, HMAC-SHA256, and HKDF-SHA256 from a provider's TLS13_AES_128_GCM_SHA256 suite.
+/// SHA-256, HMAC-SHA256, and HKDF-SHA256 from one of a provider's TLS 1.3 SHA-256 suites.
 ///
-/// QUIC needs that suite for its Initial packets, so every provider a QUIC endpoint can run on
-/// has it.
+/// QUIC needs TLS13_AES_128_GCM_SHA256 for its Initial packets, so every provider a QUIC endpoint
+/// can run on has one.
 #[derive(Clone, Copy)]
 pub struct Sha256 {
 	hash: &'static dyn Hash,
@@ -49,13 +46,13 @@ pub struct Sha256 {
 }
 
 impl Sha256 {
-	/// The suite's primitives, or `None` when `provider` lacks TLS13_AES_128_GCM_SHA256.
+	/// The primitives, or `None` when `provider` has no TLS 1.3 SHA-256 suite.
 	pub fn new(provider: &CryptoProvider) -> Option<Self> {
 		let suite = provider
 			.cipher_suites
 			.iter()
-			.find(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)?
-			.tls13()?;
+			.filter_map(|suite| suite.tls13())
+			.find(|suite| suite.common.hash_provider.algorithm() == HashAlgorithm::SHA256)?;
 		Some(Self {
 			hash: suite.common.hash_provider,
 			hkdf: suite.hkdf_provider,
@@ -73,16 +70,34 @@ impl Sha256 {
 	///
 	/// A key longer than SHA-256's 64-byte block is hashed first, as RFC 2104 specifies.
 	pub fn hmac(&self, key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+		let hashed;
 		let key = match key.len() {
-			0..=64 => OkmBlock::new(key),
-			_ => OkmBlock::new(&self.hash(key)),
-		};
-		let tag = match parts {
-			[one] => self.hkdf.hmac_sign(&key, one),
-			parts => self.hkdf.hmac_sign(&key, &parts.concat()),
+			0..=64 => key,
+			_ => {
+				hashed = self.hash(key);
+				&hashed[..]
+			}
 		};
 		let mut out = [0; 32];
-		out.copy_from_slice(tag.as_ref());
+		match parts {
+			[one] => out.copy_from_slice(self.hkdf.hmac_sign(&OkmBlock::new(key), one).as_ref()),
+			// rustls signs one message, so stream several through the hash instead of copying them
+			// together: H((K ^ opad) || H((K ^ ipad) || parts)).
+			parts => {
+				let pad = |byte: u8| {
+					let mut block = [byte; 64];
+					block.iter_mut().zip(key).for_each(|(pad, key)| *pad ^= key);
+					block
+				};
+				let mut inner = self.hash.start();
+				inner.update(&pad(0x36));
+				parts.iter().for_each(|part| inner.update(part));
+				let mut outer = self.hash.start();
+				outer.update(&pad(0x5c));
+				outer.update(inner.finish().as_ref());
+				out.copy_from_slice(outer.finish().as_ref());
+			}
+		}
 		out
 	}
 
@@ -101,6 +116,7 @@ impl std::fmt::Debug for Sha256 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use rustls::CipherSuite;
 
 	#[test]
 	fn rind_is_shared() {
@@ -138,11 +154,16 @@ mod tests {
 	}
 
 	#[test]
-	fn sha256_needs_the_initial_suite() {
+	fn sha256_needs_a_sha256_suite() {
 		let mut provider = (*rind()).clone();
 		provider
 			.cipher_suites
 			.retain(|suite| suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256);
+		// Any other SHA-256 suite serves.
+		assert!(Sha256::new(&provider).is_some());
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
 		assert!(Sha256::new(&provider).is_none());
 	}
 }

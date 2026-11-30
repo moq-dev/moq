@@ -142,8 +142,11 @@ impl Config {
 			(Some(provider), _) | (None, Some(provider)) => provider.clone(),
 			(None, None) => moq_crypto::provider::provider(),
 		};
-		let sha =
-			Sha256::new(&provider).ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
+		// Every connection's Initial packets need the suite with QUIC support, which also hashes the
+		// reset and CID keys.
+		crate::crypto::rustls::initial_suite(&provider)
+			.ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
+		let sha = Sha256::new(&provider).expect("TLS13_AES_128_GCM_SHA256 is a SHA-256 suite");
 		// A server seals address-validation tokens; a client only echoes them.
 		if self.server.as_ref().is_some_and(|server| server.token_key.is_none()) {
 			return Err(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
