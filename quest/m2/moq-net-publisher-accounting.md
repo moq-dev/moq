@@ -47,6 +47,7 @@ Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961):
   - JS divergences the JS harness pins in `known`:
     - The 0-hop origin path loses not-found gaps.
     - A relay copy, warm or cold, names evicted groups not found only after the finish.
+  - Archive holes: a live replay skips the keys between archived entries, while a historical fill of the same hole reports it not found. The index stores entries only, so it cannot tell a skipped key from a lost one. Recording the source's skips in the index would let both paths answer the same.
   - Closing [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830), as decided.
 
 Validation:
