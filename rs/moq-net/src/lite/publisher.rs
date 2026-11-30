@@ -53,7 +53,7 @@ pub(super) struct PublisherConfig {
 	/// What the default acceptor grants the peer's connection credential.
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
-	pub estimate: kio::UncountedProducer<crate::session::Estimate>,
+	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// Whether we dialed: only then does a publication outside our grant abort.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
@@ -92,7 +92,7 @@ struct Shared {
 	lister: crate::broadcast::Owner,
 	// The clock the session's timers and auth replies read.
 	runtime: crate::time::Deadlines,
-	estimate: kio::UncountedProducer<crate::session::Estimate>,
+	estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// The peer's latest PROBE target, which the session's sender probes up to.
 	peer_target: kio::Producer<crate::bandwidth::Rate>,
 	/// Each open PROBE stream's latest target, which `peer_target` follows.
@@ -6770,6 +6770,12 @@ impl TrackRun {
 							false => Poll::Pending,
 						};
 					}
+					// A verdict the read reached on its way to the end, such as a skip a copy it let
+					// go of declared, goes out first: it is already answered, so no upstream wait
+					// holds it back, and the drops below name not found only what is left.
+					if self.poll_forward_drop(false, writer, waiter)? {
+						return Poll::Ready(Ok(ControlFlow::Continue(())));
+					}
 					// A relay's copy places a range only as its upstream would, so one its upstream
 					// has yet to answer may start below every group held: nothing it owes is final
 					// until then.
@@ -11373,6 +11379,53 @@ mod serve_group_test {
 		);
 	}
 
+	/// A relay's front that switched routes forwards the skips the replaced copy's publisher
+	/// declared, never naming them not found once the track ends: every copy of the identity
+	/// holds one content, so no route will produce those groups.
+	#[kio::test]
+	async fn lite07_a_front_forwards_a_replaced_copys_skips() {
+		let mut routed = track::Routed::new("test", crate::track::Info::timed());
+		routed.copy.received();
+		routed.copy.anchored();
+		write_group(&mut routed.copy, 0, 0);
+		routed.copy.skip_groups(1..3);
+		write_group(&mut routed.copy, 3, 3);
+		let bounds = Bounds::new(&[lite::Range::span(None, 0, None, None)], None);
+		let subscriber = routed
+			.logical
+			.consume()
+			.subscribe(
+				track::Subscription::default()
+					.with_ranges(bounds.ranges.iter().copied())
+					.with_max(Duration::from_secs(3600)),
+			)
+			.now_or_never()
+			.expect("an accepted logical track answers at once")
+			.unwrap();
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+		asked(&mut run, &bounds.ranges);
+
+		// Switched before the run reports anything, so only the replaced copy knew the skip.
+		let mut b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		b.received();
+		b.anchored();
+		write_group(&mut b, 3, 3);
+		write_group(&mut b, 4, 4);
+		routed.switch(&b);
+		b.finish_at(track::Position::group(5)).unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let holes = holes(&mut writer, &log).await;
+		assert!(holes.contains(&("skip", 1..3)), "{holes:?}");
+		assert!(
+			!(holes.iter()).any(|(kind, run)| *kind == "drop" && run.start < 3 && run.end > 1),
+			"{holes:?}"
+		);
+	}
+
 	/// A relay's fresh copy is readable before its upstream answers, but says nothing of the live
 	/// edge until then: a range from the oldest group is answered Empty only once the upstream
 	/// says the track holds nothing, never from the empty cache alone.
@@ -14282,7 +14335,7 @@ mod serve_group_test {
 				first_id: 0,
 				extensions: false,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -15400,7 +15453,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let serving = kio::wait(|waiter| publisher.shared.poll_serving_origin(waiter)).await;
@@ -15607,7 +15660,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		// Held open and empty, so each accepted stream waits on its type.
 		let mut opened = Vec::new();
@@ -15644,7 +15697,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: estimate.uncounted(),
+			estimate: estimate.passive(),
 		});
 		ProbeServe::new(publisher.shared.clone(), publisher.runtime.clone(), stream)
 	}
@@ -15979,7 +16032,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let mut script = Vec::new();
@@ -16118,7 +16171,7 @@ mod tests {
 			peer_setup.set(crate::lite::Setup::default()).unwrap();
 			let (_, goaway) = crate::goaway::Handle::new(true);
 			let publisher = Publisher::new(PublisherConfig {
-				estimate: kio::Producer::default().uncounted(),
+				estimate: kio::Producer::default().passive(),
 				runtime: crate::time::sim(),
 				session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 				origin: scoped,
@@ -16185,7 +16238,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
@@ -16237,7 +16290,7 @@ mod tests {
 		let sink = SinkSession::new(crate::lite::test_transport::Log::default()).with_datagrams(1200);
 		let log = sink.log.datagrams.clone();
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(sink),
 			origin: origin.consume(),
@@ -16465,7 +16518,7 @@ mod tests {
 					peer_setup.set(crate::lite::Setup::default()).unwrap();
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let publisher = Publisher::new(PublisherConfig {
-						estimate: kio::Producer::default().uncounted(),
+						estimate: kio::Producer::default().passive(),
 						runtime: crate::time::sim(),
 						session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 						origin: origin.consume(),
@@ -16625,7 +16678,7 @@ mod tests {
 						peer_grant: Default::default(),
 						client: false,
 						subscriptions: Default::default(),
-						estimate: kio::Producer::default().uncounted(),
+						estimate: kio::Producer::default().passive(),
 					});
 					let msg = lite::Subscribe {
 						order: crate::track::Order::Ascending,
@@ -16758,7 +16811,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let mut script = Vec::new();
@@ -16911,7 +16964,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
@@ -17168,7 +17221,7 @@ mod tests {
 		let version = Version::Lite07;
 		let groups = ScriptedSession::new(Vec::new()).with_groups();
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(groups.clone()),
 			origin: origin.consume(),
@@ -17285,7 +17338,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let run = FetchServe::start(
 			&publisher.shared,
@@ -17355,7 +17408,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let mut script = Vec::new();
 		lite::Fetch {
@@ -17441,7 +17494,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let mut script = Vec::new();
 		lite::Fetch {
@@ -17905,7 +17958,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		(publisher, log)
 	}

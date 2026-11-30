@@ -22,7 +22,7 @@ use std::time::Duration;
 use moq_uring::{Config, Error, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-mtu";
-/// The UDP payload every QUIC path must carry, and moq-quic's floor.
+/// The UDP payload every QUIC path must carry, and kuic's floor.
 const FLOOR: usize = 1200;
 /// The UDP payload an IPv6 path must carry: the 1280-byte minimum link MTU
 /// less the IPv6 and UDP headers. Above the floor, below a 1350-byte pin.

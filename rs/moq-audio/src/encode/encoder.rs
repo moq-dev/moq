@@ -201,7 +201,6 @@ impl Config {
 	/// Codec rules live here rather than in a backend, so every backend of a
 	/// codec refuses the same config.
 	fn frame_size(&self) -> Result<usize, Error> {
-		self.layout.validate()?;
 		let (rate, channels) = (self.sample_rate, self.layout.channels());
 
 		match self.codec {
@@ -701,7 +700,7 @@ mod tests {
 			assert_eq!(enc.frame_size(), samples);
 
 			let packet = crate::single(enc.encode_all(&vec![0.0f32; samples]).unwrap());
-			let coded = moq_opus::packet::samples_per_frame(&packet.payload, 48_000);
+			let coded = kopus::packet::samples_per_frame(&packet.payload, 48_000);
 			assert_eq!(coded, Some(samples), "{millis} ms packet");
 		}
 	}
@@ -863,7 +862,11 @@ mod tests {
 			assert!(matches!(err, Err(Error::Unsupported(_))), "{layout:?}");
 		}
 
-		for layout in [Layout::TwoPointOne, Layout::Quad, Layout::Discrete(3)] {
+		for layout in [
+			Layout::TwoPointOne,
+			Layout::Quad,
+			Layout::Discrete(3.try_into().unwrap()),
+		] {
 			let mut enc = Encoder::new(&Config {
 				codec: Codec::Pcm,
 				..Config::new(48_000, layout)
@@ -921,7 +924,7 @@ mod tests {
 		let err = Encoder::new(&Config {
 			codec: Codec::Pcm,
 			frame_duration: Duration::from_secs(1),
-			..Config::new(u32::MAX, Layout::Discrete(u32::MAX))
+			..Config::new(u32::MAX, Layout::Discrete(std::num::NonZeroU32::MAX))
 		});
 		assert!(matches!(err, Err(Error::Unsupported(_))));
 	}
@@ -932,7 +935,7 @@ mod tests {
 	fn pcm_passes_discrete_multichannel_samples_through() {
 		let config = Config {
 			codec: Codec::Pcm,
-			..Config::new(48_000, Layout::Discrete(3))
+			..Config::new(48_000, Layout::Discrete(3.try_into().unwrap()))
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 		let catalog = encoder.catalog();
@@ -950,7 +953,7 @@ mod tests {
 
 	#[test]
 	fn opus_refuses_discrete_layout() {
-		let config = Config::new(48_000, Layout::Discrete(2));
+		let config = Config::new(48_000, Layout::Discrete(2.try_into().unwrap()));
 		assert!(matches!(Encoder::new(&config), Err(Error::Unsupported(_))));
 	}
 
@@ -1011,7 +1014,7 @@ mod tests {
 			Layout::TwoPointOne,
 			Layout::Quad,
 			Layout::SixPointOne,
-			Layout::Discrete(2),
+			Layout::Discrete(2.try_into().unwrap()),
 		] {
 			let result = stub(&aac(layout));
 			let detail = result.as_ref().err().map(ToString::to_string);

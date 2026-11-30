@@ -591,7 +591,7 @@ pub unsafe extern "C" fn moq_encode_audio_frame(producer: u32, frame: *const moq
 		let frame = unsafe { frame.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let data = unsafe { ffi::parse_slice(frame.data, frame.data_size)? };
 
-		let owned = moq_audio::Frame::new(Bytes::copy_from_slice(data), frame.timestamp.try_into()?);
+		let owned = moq_audio::Frame::new(frame.timestamp.try_into()?, Bytes::copy_from_slice(data));
 
 		let producer = State::lock().audio.producer(producer)?;
 		producer

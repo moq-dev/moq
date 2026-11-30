@@ -59,7 +59,7 @@ window.subscribe = async (plan) => {
 	const started = performance.now();
 	reading = (async () => {
 		const tracks = await Promise.all(
-			plan.tracks.map((track, i) => read(track, consumers[i], subscribers[i], started)),
+			plan.tracks.map((track, i) => read(plan, track, consumers[i], subscribers[i], started)),
 		);
 		const closed = connection.closed;
 		await connection.close();
@@ -77,9 +77,11 @@ window.pending = () => progress.filter((received) => received.at === undefined);
 // Read every group the subscription hands out until it ends. Frames are read concurrently with
 // the next group, since a group waiting on its frames must not hold back the groups after it. A
 // group that ends early for any reason but going stale is fetched, as a reader that still wants
-// it would: the relay reset its stream to make room. A lite-06 fetch rides a stream the page opens,
-// while a lite-07 one is a one-shot subscription whose group competes for the same cap.
+// it would: the relay reset its stream to make room. A fetch is a one-shot subscription whose group
+// competes for the same cap. A moq-lite-05/06 copy serves live media alone, so the page leaves such
+// a group lost.
 async function read(
+	plan: Plan,
 	track: Track,
 	consumer: Moq.Track.Consumer,
 	subscriber: Moq.Track.Subscriber,
@@ -106,7 +108,8 @@ async function read(
 					} catch (err) {
 						entry.error = String(err);
 						if (err instanceof Moq.Error.Stream && err.code === Moq.StreamCode.Old) return;
-						entry.fetched = await fetch(consumer, group.start);
+						entry.stopped = true;
+						if (plan.fetch) entry.fetched = await fetch(consumer, group.start);
 					}
 				})(),
 			);
@@ -119,7 +122,7 @@ async function read(
 	return received;
 }
 
-// Every frame of group `sequence`, fetched whole, or why the fetch failed. A lite-07 fetch's group
+// Every frame of group `sequence`, fetched whole, or why the fetch failed. A fetch's group
 // competes for the same cap, so the relay may reset its stream to make room too (TOO_FAR_BEHIND); a
 // reader that still wants the rest of a preempted group asks again, as the draft says.
 async function fetch(consumer: Moq.Track.Consumer, sequence: bigint): Promise<string[] | string> {

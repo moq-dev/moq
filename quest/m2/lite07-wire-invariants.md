@@ -4,7 +4,7 @@
 
 The four wire-affecting implicit invariant families in `rs/moq-net` for `moq-lite-07` listed below (cache and proven-gap soundness; non-overlapping `[Group Start, End)` spans and nondecreasing reconstructed timestamps below `2^61`; per-range subscription, drop, and reset accounting; and peer-reachable wire bounds) are each either proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
 
-Boundaries and non-goals: completion is defined by those four bounded families rather than an open-ended audit; covers only strict wire-affecting invariants whose counterexample could require a `lite-07` wire change before freeze; no new standalone TLA+ models; Rust proofs only (relying on `AGENTS.md` Cross-Package Sync and `just test interop --all` for any `lite-07` wire fix synced to `js/net` until `rust2` ships `@moq/net`); non-wire `moq-net` lifecycles, `moq-quic`, `kio`, `moq-uring`, `moq-tokio`, `moq-relay`, and `moq-auth` wait in [formal invariants](/quest/m4/formal-invariants/README.md).
+Boundaries and non-goals: completion is defined by those four bounded families rather than an open-ended audit; covers only strict wire-affecting invariants whose counterexample could require a `lite-07` wire change before freeze; no new standalone TLA+ models; Rust proofs only (relying on `AGENTS.md` Cross-Package Sync and `just test interop --all` for any `lite-07` wire fix synced to `js/net` until `rust2` ships `@moq/net`); non-wire `moq-net` lifecycles, `kuic`, `kio`, `moq-uring`, `moq-tokio`, `moq-relay`, and `moq-auth` wait in [formal invariants](/quest/m4/formal-invariants/README.md).
 
 ## Plan
 
@@ -15,7 +15,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - JS handling: ✅ Rust proofs only; skip formalizing hand-written `js/net` since [rs2ts-js](/quest/m5/rs2ts-js.md) will replace it, keeping normal Cross-Package Sync and interop tests for any wire fix (rejected: TS BFS checker; replaying generated conformance vectors on hand-written `js/net`).
 - Counterexamples: ✅ Fix small non-breaking root causes inline and file reproducible fix quests (in `m2` if wire-breaking, `m3` if non-breaking) for larger counterexamples (rejected: fix every counterexample inline; file quests only).
 
-Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): ✅ gate this quest (and therefore [lite07-finalize](/quest/m2/lite07-finalize.md)) on the three core `moq-net` correctness quests ([moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md), [moq-net-proven-tail-and-idle](/quest/m2/moq-net-proven-tail-and-idle.md), and [moq-net-logical-track-skips](/quest/m2/moq-net-logical-track-skips.md)) so formal verification checks the fixed state machine and catches any wire flaw before `lite-07` freezes (rejected: running them in parallel inside `m2`).
+Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): ✅ gate this quest (and therefore [lite07-finalize](/quest/m2/lite07-finalize.md)) on the three core `moq-net` correctness quests ([moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md), moq-net-proven-tail-and-idle (landed in [moq-dev/moq#9958](https://github.com/moq-dev/moq/pull/9958)), and `moq-net-logical-track-skips`) so formal verification checks the fixed state machine and catches any wire flaw before `lite-07` freezes (rejected: running them in parallel inside `m2`).
 
 Scope of wire-affecting implicit invariants to extract and check in `rs/moq-net`:
 1. **Cache and proven-gap soundness** (`src/ledger.rs`, `src/model/track/{hole,miss,fill,held}.rs`, `src/model/cache.rs`): what a subscription delivers never depends on what a copy happens to hold, and proven gap ledgers never forge missing-group proof or suppress valid fills.
@@ -33,8 +33,6 @@ Public API: none expected. Wire: none unless a counterexample requires a `lite-0
 ## Required
 
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - fixes `handlers == 0` auto-`NotFound` and local/relay cache parity before invariant checking
-- [Enforce proven lite-07 accounting, unified non-07 wait timer, and sound idle and live-join completion](/quest/m2/moq-net-proven-tail-and-idle.md) - fixes proven `arrivals`, `joins_answered`, and idle teardown before invariant checking
-- [Retain identity-scoped skips on the logical track across route switches](/quest/m2/moq-net-logical-track-skips.md) - fixes bounded logical-track skip retention before invariant checking
 
 ## Related
 

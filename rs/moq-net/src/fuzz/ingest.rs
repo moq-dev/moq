@@ -250,7 +250,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 					first_id: 0,
 					extensions: header.flags.has_extensions,
 					has_end: header.flags.has_end,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.ok()?;

@@ -67,11 +67,11 @@ pub(crate) enum Read<F> {
 }
 
 impl<F> Read<F> {
-	pub(crate) fn gap(timestamp: moq_net::Timestamp, duration: moq_net::Timestamp) -> Result<Self, Error> {
+	pub(crate) fn gap(timestamp: moq_net::Timestamp, duration: std::time::Duration) -> Result<Self, Error> {
 		Ok(Self::Gap(moq_decode_gap {
 			timestamp: timestamp.into(),
 			duration_us: duration
-				.as_micros()?
+				.as_micros()
 				.try_into()
 				.map_err(|_| Error::TimestampOverflow(moq_net::TimeOverflow))?,
 		}))

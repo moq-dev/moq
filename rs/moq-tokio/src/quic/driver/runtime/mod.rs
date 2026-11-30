@@ -30,7 +30,7 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
 	/// [`WouldBlock`](io::ErrorKind::WouldBlock)
 	///
 	/// An error matching [`moq_sock::udp::is_unreachable_err`] reaches
-	/// [`moq_quic::connection::Connection::handle_unreachable`]; any other is logged and the
+	/// [`kuic::connection::Connection::handle_unreachable`]; any other is logged and the
 	/// datagram counted as lost.
 	fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()>;
 

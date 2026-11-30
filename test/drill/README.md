@@ -155,7 +155,7 @@ instead use a fixed delay and finite rate-limit queue, with no random loss,
 jitter, or reordering: the forced overflow drops datagrams. Their overflow,
 credit, and per-group completion assertions establish that congestion acted
 without requiring a random impairment to be drawn. The [QUIC flow-control
-tests](../../rs/moq-quic/src/tests/mod.rs) separately drop the first
+tests](../../rs/kuic/src/tests/mod.rs) separately drop the first
 `MAX_STREAMS`, `MAX_STREAM_DATA`, and `MAX_DATA` grants, prove the sender stays
 blocked, and require retransmitted grants to restore progress.
 
@@ -202,13 +202,13 @@ mutation uses `impaired`, where that fault is armed.
 | `reconnect-stops-after-session-loss` | redialing after an established session is lost | `relay_killed_mid_group_aborts_then_resumes::loopback` |
 | `relay-withdraws-lost-publisher` | withdrawing a publisher's announcements when its session is lost | `interrupted_publisher_republishes_new_content::loopback` |
 | `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
-| `fetch-never-sent` | sending a FETCH for an uncached group, at the subscriber and at the edge relay | `bursts_cross_a_cluster::loopback` |
+| `fills-never-asked` | asking upstream for a group a fill owes, which on lite-07 joins the subscription's ranges | `bursts_cross_a_cluster::loopback` |
 | `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::loopback` |
 
-The `quic-` mutations break one of QUIC's rules in moq-quic while data still
-arrives, and require moq-quic's rule checker (`moq_quic::sim::Rules` and the
+The `quic-` mutations break one of QUIC's rules in kuic while data still
+arrives, and require kuic's rule checker (`kuic::sim::Rules` and the
 congestion window check in its test `Pair`) to fail the test that shows it.
-Their `# package:` and `# target:` headers point the script at moq-quic's unit
+Their `# package:` and `# target:` headers point the script at kuic's unit
 tests instead of the relay drills.
 
 | Mutation | Breaks | Test that must fail |

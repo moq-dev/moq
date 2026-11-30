@@ -18,8 +18,8 @@ Groups that still hold frame 0 keep full 32 MiB mid-group join unchanged
 never pin memory past 32 MiB or stall the writer. No wire or public API
 changes.
 
-Verified by Rust and JS unit tests covering `held == 0` preservation,
-`held > 0` shrinking for 1 reader, diverging readers up to 32 MiB, unwatched
+Verified by Rust and JS unit tests covering an unshed front preserved
+(including a copy that starts past frame 0), a shed front shrinking for 1 reader, diverging readers up to 32 MiB, unwatched
 1 MiB floor, and flight handover, plus a two-relay bulk transfer measurement
 showing steady-state memory drops from ~32 MiB per copy to ~1 to 2 MiB past
 the initial 32 MiB.
@@ -69,6 +69,31 @@ Guidance:
   over a flight.
 - Mirror the dynamic tail and reader-tracking behavior in
   `js/net/src/group.ts` (`TAIL_BYTES`).
+- Corrections found re-reviewing
+  [moq-dev/moq#9820](https://github.com/moq-dev/moq/pull/9820), which take
+  precedence over the `held > 0` wording above:
+  - The trigger is the front actually shed, `held() > offset`, not
+    `held > 0`: `held()` starts at the copy's requested offset, and a flight
+    is created at the rider's frame before the rider attaches
+    (`rs/moq-net/src/model/track.rs`), so `held > 0` with no readers would
+    shed the very frame the rider asked for. Until a pending rider attaches,
+    keep frames from the copy's start up to the 32 MiB cap.
+  - Shrink below 32 MiB only when the track can refly frames (it has request
+    handlers and is not compressed). A fetch can start at a named frame inside
+    a group, and `check_read` returns `Evicted` when no handler can refly it,
+    so on a track with no refill a late indexed fetch 4 MiB behind the live
+    edge succeeds today and would fail at 1 MiB. Test late indexed fetches
+    with and without a refill handler.
+  - A compressed group keeps a separate inflated copy whose `Plain::trim`
+    holds up to `MAX_CACHE_BYTES` on its own, and plain readers read below
+    `held()` from it. Apply the same retention to it, keyed on the inflated
+    copy's own front, never shedding frames a pinned inflate job holds, and
+    test a group whose stored and inflated fronts differ.
+  - The JS consumer advances its frame index when it hands out a chunk reader
+    and tracks the frame only in `#streamed` (`js/net/src/group.ts`), so the
+    soft trim boundary in both languages is the minimum of each reader's
+    frame cursor and any frame it is still streaming, with the 32 MiB hard
+    cap still able to evict it.
 
 Public API: none. Wire: none.
 

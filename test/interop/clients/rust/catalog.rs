@@ -51,12 +51,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut group = local.recv_group().await?.context("no catalog group")?;
 	let bytes = group.read_frame().await?.context("no catalog snapshot")?.payload.len();
 
-	let session = client
-		.clone()
-		.with_publisher(&origin)
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_publisher(&origin).connect(url).await?;
 	println!("catalog bytes={bytes}");
 
 	// Keep the broadcast up until every reader has checked the catalog.

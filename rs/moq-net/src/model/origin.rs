@@ -4978,6 +4978,18 @@ impl FrontServe {
 				pending.epoch = entry.epoch;
 			}
 		}
+		// Whether another identity than the front's wins the path, with no node named: a request
+		// naming the claim's node still resolves the winner on its own front. A pinned front
+		// serves the identity its requests named, so another winning supersedes it too.
+		let everyone = Horizon {
+			node: NodeFilter::Any,
+			..self.horizon
+		};
+		let superseded = (self.resolved.as_ref().or(self.pin.as_ref())).is_some_and(|identity| {
+			table
+				.best_route(&self.path, everyone, &HashSet::new(), |_| true)
+				.is_some_and(|winner| winner.identity != *identity)
+		});
 		// Only a received route carries a hop chain or a claiming node: a local one needs
 		// no discovery.
 		let received = best.is_some_and(|entry| !entry.hops.is_empty() || entry.node.is_some());
@@ -5008,7 +5020,11 @@ impl FrontServe {
 			let mut table = self.shared.lock();
 			self.discovered = Some(Interest::new(&mut table, &self.shared, self.path.clone()));
 		}
-		Event::Selected { best, serving_closing }
+		Event::Selected {
+			best,
+			serving_closing,
+			superseded,
+		}
 	}
 
 	/// Whether a route's refusal is the answer: only the current winner speaks for the

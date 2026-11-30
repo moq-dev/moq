@@ -144,12 +144,7 @@ async fn replacement(version: &str) {
 	let first_origin = moq_tokio::origin::spawn();
 	let mut first = publish(&first_origin, &a, "A");
 	let first_client = client(LITE_07).with_publisher(&first_origin);
-	let _first_connection = first_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _first_connection = first_client.clone().connect(relay.url.clone()).await.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
 	let viewer = viewer_origin.consume();
 	let watch = |path| {
@@ -159,12 +154,7 @@ async fn replacement(version: &str) {
 	let mut catalog_follow = watch("live/catalog.hang");
 	let mut media_follow = watch("live/media");
 	let viewer_client = client(version).with_subscriber(viewer_origin);
-	let _viewer_connection = viewer_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _viewer_connection = viewer_client.clone().connect(relay.url.clone()).await.unwrap();
 	assert!(matches!(
 		catalog_follow.next().await,
 		Some(origin::RouteEvent {
@@ -202,12 +192,7 @@ async fn replacement(version: &str) {
 	// B claims both paths while A's session, catalog, and media producer remain open.
 	let second_origin = moq_tokio::origin::spawn();
 	let second_client = client(LITE_07).with_publisher(&second_origin);
-	let second_connection = second_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let second_connection = second_client.clone().connect(relay.url.clone()).await.unwrap();
 	let second = publish(&second_origin, &b, "B");
 	write(&second.media, "B:1");
 	write(&second.media, "B:2");
@@ -417,7 +402,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _worker_connection = client(LITE_07)
 		.with_publisher(&worker_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
@@ -426,7 +410,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _viewer_connection = client(LITE_07)
 		.with_subscriber(viewer_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	assert!(matches!(

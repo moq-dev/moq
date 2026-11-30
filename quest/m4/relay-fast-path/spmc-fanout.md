@@ -4,7 +4,7 @@
 
 Steady-state live relay subscribers receive groups and frames through a lock-free SPMC append-only log and per-worker dense subscriber slab with zero `TrackState` mutex acquisitions, zero cross-core futex wakes, and zero `Cursor::probe`, `Misses::judge`, `resume::Reader`, or `Record` overhead on the live edge. Viewers that seek, hold non-live ranges, fall behind into backfill, or encounter a route switch cleanly deopt to `resume::Subscriber` and re-promote once caught up, preserving all lite-07 drop, skip, and failover invariants.
 
-Non-goals: changing wire protocols or public API; eliminating session/transport framing overhead (owned by [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) and [Slab-pooled moq-quic](/quest/m4/relay-fast-path/quic-engine.md)).
+Non-goals: changing wire protocols or public API; eliminating session/transport framing overhead (owned by [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) and [Slab-pooled kuic](/quest/m4/relay-fast-path/quic-engine.md)).
 
 ## Plan
 
@@ -17,11 +17,11 @@ Core design:
 - **Exact deopt and promotion boundary**:
   - Any viewer that joins with backfill, adds non-live ranges, falls behind its max-age budget, encounters a group skip/drop, or hits a route switch transitions atomically to the general `resume::Subscriber` / `TrackRun` state machine with exact delivery accounting (no duplicate delivery, no lost `SUBSCRIBE_DROP`).
   - Once a deopted viewer's cursor reaches the live edge on one healthy route with no pending fills/drops, it can re-promote to the fast-path slab.
-  - Extend the TLA+ models (`verify-subscribe` and `verify-resume`) to model fast-path delivery, deopt, re-promotion, and the append-then-notify vs clear-then-recheck-before-park wakeup interleaving, proving no invariant violation or lost wake (no duplicate group, missing drop/skip, stranded final frame, or lost track end).
+  - Check fast-path delivery, deopt, re-promotion, and the append-then-notify vs clear-then-recheck-before-park interleaving with `kio::model`. Prove no duplicate group, missing drop/skip, stranded final frame, lost track end, or lost wake. Run the existing `verify-subscribe` and `verify-resume` checks while they remain in the tree.
 
 Acceptance:
 
-- Before/after `just bench-profile instructions`, `just bench-profile lock`, `just bench-profile heap`, and `just bench-fanout` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers, plus `just test interop --all` and TLA+ model checks (`verify-subscribe`, `verify-resume`).
+- Before/after `just bench-profile instructions`, `just bench-profile lock`, `just bench-profile heap`, and `just bench-fanout` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers, plus `just test interop --all` and the model checks above.
 - Target: origin + futex cost drops from ~88k to 102k instructions/frame to ~0.5k to 2k on `chat`/`fanout`, lock wait drops to near zero at 16 workers, per-viewer origin heap drops by ~8 to 10 KiB, and `video-heavy` does not regress.
 
 Public API: none. Wire: none.

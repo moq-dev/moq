@@ -21,8 +21,10 @@ wall-clock drift (stamps map through `kio::clock::origin()` plus monotonic
 elapsed), and the same-tick reclaim and re-adopt collision.
 
 1. **Waiting stall** (`rs/moq-stats/src/aggregate.rs`, the
-   `Reader::Subscribing` error arm around `:1158`): a subscribe error while
-   the listing is alive sets `Reader::Waiting`, which resumes only when a
+   `Reader::Subscribing` error arm around `:1158`, and the `Reader::Active`
+   read-error arm around `:1194`, which the `fail_traffic` fixture already
+   reaches): a subscribe or read error while the listing is alive sets
+   `Reader::Waiting`, which resumes only when a
    later `TracksEvent::Added` sets `node.offered`. If the track stays listed,
    the node is never read again and its contribution freezes. Reproduce it
    in a test first. Recommended: resume on a MoQ signal, such as departing
@@ -36,8 +38,20 @@ Reproduction attempt: a node whose track was aborted before the aggregator polle
 did not stall (the aborted track is not left listed), so the repro needs a
 subscribe that fails while the listing still offers the track. Recommended fix:
 `Node` remembers the track name it subscribed to and clears it on the listing's
-`Removed`/`Finished`; a subscribe error with that name still listed and no newer
-offer departs and re-resolves once (the `rearmed` guard), otherwise it keeps
-waiting as today.
+`Removed`/`Finished`; a subscribe or read error with that name still listed and
+no newer offer departs and re-resolves once, otherwise it keeps waiting as today.
+The existing `rearmed` flag is local to one `advance()` call, while a subscribe
+error arrives on a later poll, so it cannot bound the retry: keep the spent
+retry on `Node`, cleared by a fresh listing `Added` or a route event. A second
+failure while the track stays listed leaves the node waiting until the listing or
+route changes: a track that fails twice in a row without being re-announced is
+broken at its publisher, and retrying it would need a timer loop this crate
+avoids. Decided 2026-11-29 (maintainer, /quest-run): the spent retry also clears when the aggregate
+accepts a newer valid snapshot from that node, so only consecutive failures with
+no progress between them are limited to one retry. Test that a valid snapshot after `fail_traffic` on the same track
+advances the aggregate, and that a second failure waits until the track is
+listed again and then advances, and that a failure after a retry recovered and
+a newer snapshot was accepted retries again
+(found re-reviewing [moq-dev/moq#9723](https://github.com/moq-dev/moq/pull/9723)).
 
 Public API: none beyond the loud refusal of zero values. Wire: none.

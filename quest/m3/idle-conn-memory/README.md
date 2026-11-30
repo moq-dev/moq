@@ -26,8 +26,8 @@ allocation is filed under the leaf-most frame naming a layer:
 | Layer | KiB/conn | Largest sites | Owner |
 |---|---|---|---|
 | moq session tasks and state | 34.6 | `moq_relay::connection::Connection::start` future 7 KiB + task 3 KiB, `lite::session::Driver` 7 KiB, `lite::publisher::Shared` 1 KiB, bandwidth `Registry` 1.8 KiB | [session-futures](/quest/m3/idle-conn-memory/session-futures.md) |
-| QUIC driver (`moq-tokio`) | 25.6 | `ConnectionInner` 10 KiB (holds moq-quic's `Connection`), the connection's event channel 12.6 KiB | [quic-state](/quest/m3/idle-conn-memory/quic-state.md) |
-| QUIC connection (`moq-quic`, `moq-congestion`) | 14.3 | sent-packet slot chunk 4.2 KiB, BBRv3 1.5 KiB, datagram schedule 1.4 KiB | [quic-state](/quest/m3/idle-conn-memory/quic-state.md) |
+| QUIC driver (`moq-tokio`) | 25.6 | `ConnectionInner` 10 KiB (holds kuic's `Connection`), the connection's event channel 12.6 KiB | [quic-state](/quest/m3/idle-conn-memory/quic-state.md) |
+| QUIC connection (`kuic`, `kongest`) | 14.3 | sent-packet slot chunk 4.2 KiB, BBRv3 1.5 KiB, datagram schedule 1.4 KiB | [quic-state](/quest/m3/idle-conn-memory/quic-state.md) |
 | TLS (rustls) | 13.5 | packet keys 5 KiB, handshake buffer 2.6 KiB, `TlsSession` 1.4 KiB | [quic-state](/quest/m3/idle-conn-memory/quic-state.md) |
 | Auth (`moq-net`, `moq-relay`, `moq-auth`) | 9.9 | one-entry `BTreeMap` leaves: `auth::State::links` 3.5 KiB, `Refresh::credentials` 3.1 KiB | Shrunk by boxing; re-measure with the idle workload |
 | WebTransport session (`moq-tokio`) | 6.6 | `web::Session` state and task 5.4 KiB | [session-futures](/quest/m3/idle-conn-memory/session-futures.md) |
@@ -41,5 +41,10 @@ whose churn holds no MoQ frames, which an idle run never has, and reports
 neither connection count nor bytes per connection. Add an `idle` workload
 that holds a fixed connection count with no traffic, take the
 `steady-end` snapshot after the last connect has settled, and report RSS and
-sampled heap per connection beside the existing retained totals. A child can
+sampled heap per connection beside the existing retained totals. Per
+connection means the difference from a pre-load baseline: sample RSS before
+dialing and at steady state, diff the existing before and `steady-end` heap
+dumps, and divide each by the verified live connection count, since the
+existing totals cover the whole process (peak RSS in `bench/summary.py`,
+retained heap in `bench/profile.py`) (found re-reviewing [moq-dev/moq#9788](https://github.com/moq-dev/moq/pull/9788)). A child can
 land before it, measured by hand as above.

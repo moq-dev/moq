@@ -7,13 +7,13 @@ use std::{
 	time::Duration,
 };
 
-use moq_tokio::{Client, Connection};
+use moq_tokio::{Client, Connecting, Connection};
 use tokio::{net::UdpSocket, sync::mpsc};
 
 const DIAL: Duration = Duration::from_secs(1);
 
 /// Resume only around real I/O; failed dials expire on the paused clock.
-async fn socket_step<T>(future: impl std::future::Future<Output = T>) -> T {
+async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
 	tokio::time::resume();
 	let result = kio::clock::timeout(Duration::from_secs(10), future)
 		.await
@@ -103,7 +103,7 @@ fn client(bind: SocketAddr) -> Client {
 	config.init(Default::default()).unwrap()
 }
 
-fn connect(client: &Client, addr: SocketAddr) -> Connection {
+fn connect(client: &Client, addr: SocketAddr) -> Connecting {
 	client.connect(format!("moqt://{addr}/").parse::<url::Url>().unwrap())
 }
 
@@ -119,6 +119,15 @@ async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_net::Session,
 	let revision = monitor.state().revision;
 	drop(session);
 	socket_step(monitor.state_changed(revision)).await.unwrap();
+}
+
+/// Wait until `connection` serves on a session again.
+async fn reconnected(connection: &Connection) {
+	let monitor = connection.monitor();
+	let mut state = monitor.state();
+	while !matches!(state.phase, moq_tokio::connection::Phase::Connected { .. }) {
+		state = monitor.state_changed(state.revision).await.unwrap();
+	}
 }
 
 /// Advance one failed dial and wait until the reconnect loop observes it.
@@ -138,10 +147,10 @@ async fn fail(connection: &Connection) {
 async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 	let (peer, mut sessions) = peer().await;
 	let client = client("127.0.0.1:0".parse().unwrap());
-	let healthy = socket_step(connect(&client, peer).established()).await.unwrap();
+	let healthy = socket_step(connect(&client, peer)).await.unwrap();
 	let (healthy_addr, healthy_session) = socket_step(sessions.recv()).await.unwrap();
 	let mut proxy = proxy(peer).await;
-	let reconnect = socket_step(connect(&client, proxy.addr).established()).await.unwrap();
+	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
 	let first = socket_step(proxy.sources.recv()).await.unwrap();
 	assert_eq!(first, healthy_addr);
 	let (_, session) = socket_step(sessions.recv()).await.unwrap();
@@ -152,7 +161,7 @@ async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 	fail(&reconnect).await;
 	let second = socket_step(proxy.sources.recv()).await.unwrap();
 	assert_ne!(first.port(), second.port());
-	let reconnect = socket_step(reconnect.established()).await.unwrap();
+	socket_step(reconnected(&reconnect)).await;
 	let (_, recovered_session) = socket_step(sessions.recv()).await.unwrap();
 	assert_eq!(healthy.connects(), 1);
 	assert_eq!(reconnect.connects(), 2);
@@ -179,7 +188,7 @@ async fn a_successful_dial_resets_the_failure_count() {
 	let (peer, mut sessions) = peer().await;
 	let client = client("127.0.0.1:0".parse().unwrap());
 	let mut proxy = proxy(peer).await;
-	let mut reconnect = socket_step(connect(&client, proxy.addr).established()).await.unwrap();
+	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
 	let first = socket_step(proxy.sources.recv()).await.unwrap();
 	let (_, mut session) = socket_step(sessions.recv()).await.unwrap();
 
@@ -189,7 +198,7 @@ async fn a_successful_dial_resets_the_failure_count() {
 		drop_flow(&proxy, first, session, &reconnect).await;
 		fail(&reconnect).await;
 		proxy.blocked.lock().unwrap().remove(&first);
-		reconnect = socket_step(reconnect.established()).await.unwrap();
+		socket_step(reconnected(&reconnect)).await;
 		(_, session) = socket_step(sessions.recv()).await.unwrap();
 	}
 	assert!(
@@ -234,7 +243,7 @@ fn a_failed_socket_allocation_keeps_the_old_port_available_for_redial() {
 			let (peer, mut sessions) = peer().await;
 			let client = client("127.0.0.1:0".parse().unwrap());
 			let mut proxy = proxy(peer).await;
-			let reconnect = socket_step(connect(&client, proxy.addr).established()).await.unwrap();
+			let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
 			let first = socket_step(proxy.sources.recv()).await.unwrap();
 			let (_, session) = socket_step(sessions.recv()).await.unwrap();
 			drop_flow(&proxy, first, session, &reconnect).await;
@@ -254,7 +263,7 @@ fn a_failed_socket_allocation_keeps_the_old_port_available_for_redial() {
 			assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
 
 			proxy.blocked.lock().unwrap().remove(&first);
-			let reconnect = socket_step(reconnect.established()).await.unwrap();
+			socket_step(reconnected(&reconnect)).await;
 			let (_, _session) = socket_step(sessions.recv()).await.unwrap();
 			assert!(proxy.sources.try_recv().is_err(), "the old socket was replaced");
 			assert_eq!(reconnect.connects(), 2);
@@ -270,7 +279,7 @@ async fn a_fixed_bind_port_survives_consecutive_failed_dials() {
 	drop(reserved);
 	let client = client(bind);
 	let mut proxy = proxy(peer).await;
-	let reconnect = socket_step(connect(&client, proxy.addr).established()).await.unwrap();
+	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
 	assert_eq!(socket_step(proxy.sources.recv()).await.unwrap(), bind);
 	let (_, session) = socket_step(sessions.recv()).await.unwrap();
 	drop_flow(&proxy, bind, session, &reconnect).await;

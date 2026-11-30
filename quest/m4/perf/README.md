@@ -20,8 +20,8 @@ Planning quests can settle their contracts independently. Facts from the 2026-09
 hot-path survey, so quests don't re-litigate them:
 
 - Decided in the 2026-10-05 audit: perf quests that edit moq-uring's QUIC
-  driver measure their before and after on `moq-quic`.
-- `moq-uring`'s only backend is `moq-quic`. Every profile names its backend.
+  driver measure their before and after on `kuic`.
+- `moq-uring`'s only backend is `kuic`. Every profile names its backend.
 - Cross-thread wakeups are already cheap: one futex word per worker, at most
   one `futex(FUTEX_WAKE)` per park cycle, wake bursts coalesce through the
   `kio::Tasks` bitset. No eventfd, no MSG_RING, by design (`SINGLE_ISSUER`).
@@ -42,7 +42,7 @@ The relay's `/metrics` endpoint already carries the ring-level counters
 row per io_uring worker.
 
 Decided in the 2026-09-30 audit: io_uring is off by default and ships in no
-package, and none of the uring micro-opts is measured on `moq-quic`. The unmeasured
+package, and none of the uring micro-opts is measured on `kuic`. The unmeasured
 ones moved out (3200 to m2; 3129 with the open contract, 3201, 3202, and 3204
 to m3), and NAPI busy polling (3203), registered wait arguments (3205), and
 the priority `set_track` wakes were dropped. Egress requeue folded into Run to

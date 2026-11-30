@@ -22,7 +22,7 @@
 //! a subscriber can discover a track nothing has encoded yet. That's what lets an
 //! on-demand capture wait for its first viewer at all.
 //!
-//! [`Options`] / `Capture` (with `capture`) / [`Kind`] / [`Config`] configure
+//! [`Options`] / `Capture` (with `capture`) / [`Backend`] / [`Config`] configure
 //! them. [`Config::preset`] picks a [`Preset`], how the encoder trades latency
 //! for compression at the configured bitrate. The decode/consume counterpart
 //! (mirror of `moq-audio`'s consumer) lives in the sibling
@@ -52,7 +52,7 @@ pub use backend::NAMES;
 #[cfg(feature = "capture")]
 pub use capture::{Capture, Driver, Publication, Rendition, State, Status, publish_capture};
 pub use encoded::Encoded;
-pub use encoder::{Applied, Codec, Config, Encoder, Kind, Preset};
+pub use encoder::{Applied, Backend, Codec, Config, Encoder, Preset};
 pub use producer::{Options, Producer, Rung};
 pub use publisher::{Finished, Publisher};
 pub use sink::Sink;

@@ -1,8 +1,8 @@
-# [XL] moq-quic carries one connection over several paths
+# [XL] kuic carries one connection over several paths
 
 ## Goal
 
-Two moq-quic endpoints that each set a maximum path count negotiate
+Two kuic endpoints that each set a maximum path count negotiate
 [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069), and the client opens,
 validates, and abandons paths on a live connection. Each path has its own
 packet numbers, acknowledgments, loss recovery, congestion controller, MTU
@@ -37,22 +37,36 @@ Recommended:
   not assume either.
 - Moving off a path: the first probe timeout on the sending path also sends
   on another live path, and the scheduler prefers a path that is answering.
-  A path is abandoned after its own idle timeout. No timer beyond the ones
-  loss detection already runs.
+  A path is abandoned after its own idle timeout. A live backup path with
+  nothing in flight has no loss-detection deadline, so its NAT mapping or
+  idle deadline would lapse before the primary fails: give each backup a
+  bounded keep-alive (a `PING` under half of min(idle timeout, NAT
+  timeout)) to keep its NAT mapping, and no other timer. As a per-path policy
+  for abandoning an unanswered backup, only a packet received on the path
+  resets its idle deadline,
+  so a backup whose PINGs go unanswered is still abandoned (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
 - Bound what a peer can make this end hold by the local maximum path count:
   paths, connection IDs per path, and per-path recovery state all scale with
   it and with nothing the peer sends.
 - A peer without the extension ignores the transport parameter, and the
   connection runs single-path.
 - Connection IDs for every path come from the endpoint's one generator, so
-  each carries the worker steering byte and QUIC-LB server ID that route a
+  each carries the worker steering byte or QUIC-LB server ID that routes a
   packet from a new address to the connection's owner.
+- Path-aware packet protection comes first: packet numbers repeat across
+  paths under one key, so the nonce must include the path ID. The default
+  `rind` rustls provider implements only the single-path methods, whose
+  `*_for_path` defaults return errors. Implement
+  `encrypt_in_place_for_path` / `decrypt_in_place_for_path` in `rind`,
+  route `kuic`'s `PacketKey` (`crypto/rustls.rs`) through them with the
+  path ID, and test them against the RFC vectors (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
 
 Verify it two ways:
 
 - On the seeded sim with mocked time and bufferbloat-shaped links: a second
   path opens and validates; a silent cut of the sending path moves the
-  transfer within a few probe timeouts; a backup path stays idle while an
+  transfer within a few probe timeouts, including after the backup sat idle
+  past the NAT timeout; a backup path stays idle while an
   available one lives; an abandoned path's state is freed; a peer that
   exceeds the path limit is refused. A property test over random schedules
   of opens, abandons, cuts, and reordering checks every stream arrives once
@@ -66,7 +80,7 @@ Measure the single-path cost before and after with `benches/streams`,
 `receive`, and `sent_packets`: with multipath off, and negotiated with one
 path. Report both; a regression with it off is a bug.
 
-Public API: additive in moq-quic. Wire: a QUIC transport extension,
+Public API: additive in kuic. Wire: a QUIC transport extension,
 negotiated by transport parameter and absent unless both ends opt in; no
 moq-lite change.
 

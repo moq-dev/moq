@@ -14,11 +14,11 @@ strict priority across the session, as today.
 ## Plan
 
 Needs a fresh `/quest-plan` before starting: there is no settled design. Parked in m5: Decided 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests). No tenant identity exists to key the share on, and the scheduler trait change stays cheap after the cut.
-Every transport already shares moq-quic's scheduler since qmux moved onto it
+Every transport already shares kuic's scheduler since qmux moved onto it
 ([moq-dev/moq#6231](https://github.com/moq-dev/moq/pull/6231)); revisit once the
 auth line carries a tenant identity.
 
-Today every session schedules strictly: one `PriorityQueue` or one moq-quic
+Today every session schedules strictly: one `PriorityQueue` or one kuic
 send group per subscription, ranked by the subscriber's priority, then the
 publisher's track priority, then subscription id
 (`rs/moq-net/src/priority.rs`). A relay forwards the max of its downstream
@@ -34,7 +34,7 @@ Direction carried over from 2026-09-19, not re-confirmed:
   behind a relay setting (`cluster.fair`), off by default.
 - A tenant-keyed domain (one bucket per customer, however many broadcasts they
   run) needs the tenant identity from the auth line and refines the same tier.
-- moq-quic had the fair tier: send domains sharing bytes by deficit round
+- kuic had the fair tier: send domains sharing bytes by deficit round
   robin, with groups inside them. [the API trim](https://github.com/moq-dev/moq/pull/6809)
   deletes it while nothing uses it (maintainer, 2026-10-23); restore it from
   that PR's history with this quest's consumer.
@@ -75,7 +75,7 @@ Dropped 2026-10-20 from
 only signed priorities and the publisher-priority tiebreak. Its first
 revision prototyped a send domain per broadcast in the lite publisher
 (`session::Schedule { Strict, Broadcast }`, `poll::Session::send_domain`,
-public moq-quic domains, `cluster.fair`), falling back to strict on a
+public kuic domains, `cluster.fair`), falling back to strict on a
 transport without domains. The maintainer: "IDK I feel like we don't have a
 good plan here". Open questions it left:
 

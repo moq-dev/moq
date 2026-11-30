@@ -39,9 +39,15 @@ of:
   segfaults Bun after a frame, which `subscribe.ts` already notes).
 
 The reader now prints `session closed` once `connection.closed` settles, so the next occurrence
-names its side. With that line, the hang is in teardown: capture a native stack of a hung reader
-(`eu-stack -p`) and take it to [moq-dev/web-transport](https://github.com/moq-dev/web-transport)
-or Node. Without it, the close never completed: find what the transport's `closed` waits on.
+names its side. With that line, the hang is in teardown: take a native stack of the hung reader to
+[moq-dev/web-transport](https://github.com/moq-dev/web-transport) or Node. Without it, the close
+never completed: find what the transport's `closed` waits on.
+
+A stack cannot be taken by hand after the fact: the harness runs Node under `timeout -k 3` and
+reports `exited 124` only once Node is dead (`test/interop/interop.sh`). Add an opt-in diagnostic
+to the harness first: for a js-native-node finish reader, run `eu-stack -p` on the Node PID just
+before the deadline signal and append it to the reader's log, so the next `exited 124` already
+carries the stack (found re-reviewing [moq-dev/moq#9812](https://github.com/moq-dev/moq/pull/9812)).
 
 Public API: none. Wire: none.
 

@@ -82,7 +82,6 @@ async fn round(drop_session: bool) -> (usize, Option<moq_net::Error>) {
 			.with_subscriber(sub_origin)
 			.with_reconnect(false)
 			.connect(url)
-			.established()
 			.await
 			.expect("client connect");
 

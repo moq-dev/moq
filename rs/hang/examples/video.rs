@@ -33,7 +33,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	// with_publisher() registers an OriginProducer. moq-net reads from its
 	// consumer view internally. Pair with with_subscriber() if you also want
 	// to subscribe to remote announcements.
-	let reconnect = client.with_publisher(&origin).connect(url);
+	let reconnect = client.with_publisher(&origin).connect(url).await?;
 
 	// Wait until the reconnect loop stops (e.g. timeout exceeded).
 	Ok(reconnect.closed().await?)
@@ -94,7 +94,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 
 	// Not real frames of course. The first frame is a keyframe and starts the first group.

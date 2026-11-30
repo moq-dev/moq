@@ -319,7 +319,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 
 			// Junk first: it must not be fatal, and whatever answer it draws
 			// must be smaller than it was, so the socket is never an
-			// amplifier. moq-quic answers a packet naming no connection with a
+			// amplifier. kuic answers a packet naming no connection with a
 			// stateless reset, which is what tells a
 			// peer holding stale state to give up.
 			let junk = [0u8; 64];
@@ -334,7 +334,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 			sock.set_read_timeout(Some(Duration::from_secs(5)))?;
 
 			// The long-header type bits are version-specific. These bits mean
-			// 0-RTT in v1, which moq-quic drops unanswered, so a reply proves we
+			// 0-RTT in v1, which kuic drops unanswered, so a reply proves we
 			// negotiate the version before interpreting them.
 			let mut packet = Vec::new();
 			packet.push(0xD0); // long header, fixed bit, unknown-version type

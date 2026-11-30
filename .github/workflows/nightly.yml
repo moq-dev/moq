@@ -32,10 +32,6 @@ name: Nightly
 # cell. It reports what each fault cost rather than gating on it, so it belongs where
 # a number moving overnight is read, not where a merge waits.
 #
-# `mutants` edits the route and resume code one change at a time and fails on an
-# edit no test notices; each edit rebuilds moq-net's tests, about 27 runner-hours
-# for the full set, so it rotates (see sh/rs/mutants.sh).
-#
 # `route-proof` type-checks the route rule's convergence proof with Agda, about
 # two minutes. The Rust side of its binding, the generated `Vectors.agda` and
 # `ClaimVectors.agda`, is checked current by every PR's tests; the proof itself only changes when the
@@ -45,8 +41,8 @@ name: Nightly
 # minute. The proof only fails on a change to the log's ordering, which review
 # checks (see rs/kio/AGENTS.md).
 #
-# `quic-interop` runs moq-quic against other QUIC stacks through the QUIC
-# Interop Runner, an hour of simulated links per peer, which only a moq-quic
+# `quic-interop` runs kuic against other QUIC stacks through the QUIC
+# Interop Runner, an hour of simulated links per peer, which only a kuic
 # change or a bumped pin moves.
 #
 # `tla` model-checks every TLA+ config: TLC explores every ordering a model
@@ -97,13 +93,6 @@ jobs:
 
   runner-vm:
     uses: ./.github/workflows/runner-vm.yml
-
-  mutants:
-    uses: ./.github/workflows/mutants.yml
-    secrets: inherit
-    permissions:
-      contents: read
-      actions: read
 
   # The path-filtered gates main PRs skip; release PRs still run them.
   x11:
@@ -432,7 +421,7 @@ jobs:
 
   tests:
     name: Tests (${{ matrix.recipe }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
@@ -444,7 +433,7 @@ jobs:
         # `test drain` stands up two relays and drains one under a live JS
         # viewer: diff-independent, since a break can arrive through the relay,
         # js/net, or the wire between them.
-        # `rs quic-sim` sweeps moq-quic's simulated workloads from a fresh seed; PRs run a fixed 64.
+        # `rs quic-sim` sweeps kuic's simulated workloads from a fresh seed; PRs run a fixed 64.
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
@@ -476,8 +465,11 @@ jobs:
           - recipe: rs miri-seeds
             nightly: true
             components: miri, rust-src
-          # kio's library suite under ThreadSanitizer, at near-native speed.
+          # kio's library suite under ThreadSanitizer, at near-native speed. On x86: the
+          # test binary segfaults at startup on the ARM runner (11-28, 11-29), before any
+          # test runs, which points at TSan's shadow layout against its address space.
           - recipe: rs tsan
+            runner: ubuntu-24.04
             nightly: true
             components: rust-src
     steps:

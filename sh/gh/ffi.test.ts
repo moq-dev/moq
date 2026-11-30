@@ -100,7 +100,7 @@ test("wrapper gates preserve trusted tag inputs and inspect only their publisher
 });
 
 // The tag patterns the `release tags` ruleset protects (infra/README.md).
-const PROTECTED = /^moq-(relay|cli|boy|c|gst|ffi|dart)-v$/;
+const PROTECTED = /^(moq-(relay|cli|gst|ffi|dart)|libmoq|c|cpp)-v$/;
 
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
 	for (const [file, job] of [

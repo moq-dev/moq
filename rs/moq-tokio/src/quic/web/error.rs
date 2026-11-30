@@ -342,7 +342,7 @@ mod tests {
 		use moq_net::transport::Error as _;
 		let closed = |code: u64| {
 			Error::Connection(crate::quic::driver::connection::Error::ApplicationClosed(
-				moq_quic::ApplicationClose {
+				kuic::ApplicationClose {
 					error_code: crate::quic::driver::VarInt::from_u64(code).unwrap(),
 					reason: "bye".into(),
 				},
