@@ -37658,6 +37658,38 @@ mod test {
 		}
 	}
 
+	/// A cached group a fill's stretch ends at judges only itself: a finished one whose own end is
+	/// past the budget does not stand for the keys above it, whose successor keeps them fresh.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let mut subscriber = producer.subscribe(within(Duration::from_millis(30), None));
+		producer.start_at(100).unwrap();
+		write_group(&producer, 100);
+		let waiter = kio::Waiter::noop();
+		assert!(subscriber.poll_next_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the start is a miss");
+		};
+		// Both land before the reader polls again; 5 ends at 6, 94 ms behind the edge.
+		let mut ended = producer.create_empty(group::Info { start: 5 }).unwrap();
+		ended
+			.write_frame(Timestamp::from_millis(5).unwrap(), &b"x"[..])
+			.unwrap();
+		ended.finish_at(6).unwrap();
+		write_group(&producer, 90);
+		elapse(&producer, Duration::from_millis(1));
+		let _ = subscriber.poll_next_group(&waiter);
+		for key in [6, 7, 50, 89] {
+			assert!(fill.is_wanted(key), "{key} is fresh by group 90");
+		}
+		for key in [0, 1, 4] {
+			assert!(!fill.is_wanted(key), "{key} is stale by group 5");
+		}
+	}
+
 	/// What a reader gives up of a stalled fill, over random groups landing in any order, the
 	/// clock moving, budgets moving, and the cache expiring groups, is only keys stale by their own
 	/// successor then: a key a fill still owes is never given up fresh.

@@ -1608,7 +1608,15 @@ impl Misses {
 						stale.insert(at..group);
 					}
 					arrived.insert(group..group + 1);
-					(at, within) = (group.checked_add(1)?, false);
+					// The keys above it have a successor of their own, so a verdict reached from
+					// the stretch below, or from this group alone, does not carry over: the caller
+					// judges them afresh from the first one still wanted.
+					let above = group.checked_add(1)?;
+					return self
+						.wanted
+						.overlapping(&(above..u64::MAX))
+						.next()
+						.map(|run| run.start.max(above));
 				}
 				None if drifted => {
 					stale.insert(at..run.end);
