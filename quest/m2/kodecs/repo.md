@@ -20,7 +20,16 @@ Dependabot exempts the kodecs crate names from its 7-day cooldown, so its
 weekly cargo PR picks up each publish with no person; a change spanning both
 repositories bumps the version in its own moq PR.
 
-Remaining, once kodecs#3 lands:
+Decided 2026-11-29 (maintainer, /quest-run): kodecs's `publish` Environment
+holds `APP_CLIENT_ID` and `APP_PRIVATE_KEY` (a new moq-bot key; moq-bot is
+installed on every moq-dev repository) and `CARGO_REGISTRY_TOKEN`, and
+kodecs#3 is merged. Its Release run on main
+(https://github.com/moq-dev/kodecs/actions/runs/46335470561) minted the
+moq-bot token and entered the dev shell, then failed only because release-plz
+finds no packages in the empty workspace. Each landing fails it the same
+way until the first crate moves in.
+
+Remaining:
 
 - The merge queue, copied from moq's and rind's: kodecs's `queue.yml`
   (`merge_group`) calling `queue-build.yml` at main on moq-dev's `public`
@@ -47,10 +56,6 @@ be configured once the crate exists, as
 [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) found for
 moq. Each crate's move quest adds its trusted publisher after its first
 publish.
-
-## Waiting
-
-- Maintainer (action): add `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (the moq-bot GitHub App, installed with access to moq-dev/kodecs), and `CARGO_REGISTRY_TOKEN` (a crates.io token that may publish new crates) as secrets of moq-dev/kodecs's `publish` Environment, which kodecs's release workflow reads on each landing. An agent cannot: the moq-bot key is in no store it reads, and its GitHub token lacks `admin:org` to change the App's repository access; Bitwarden's `cargo-ci-credential` may be the crates.io token. Done when `gh api repos/moq-dev/kodecs/environments/publish/secrets -q '.secrets[].name'` lists all three.
 
 ## Related
 
