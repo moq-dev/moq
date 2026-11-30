@@ -314,6 +314,44 @@ fn abandoned_path_is_freed() {
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
+/// A datagram the endpoint routed to path 0 before it heard that the connection freed the path,
+/// as a driver delivers one already in hand, is dropped
+#[test]
+fn late_datagram_on_freed_path_zero_is_dropped() {
+	use crate::{
+		packet::{FixedLengthConnectionIdParser, PartialDecode},
+		shared::{ConnectionEventInner, DatagramConnectionEvent},
+	};
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let now = pair.time;
+	// A PING
+	let late = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &[0x01]);
+	pair.client_conn_mut(client_ch).abandon_path(now, PathId::ZERO).unwrap();
+	pair.drive();
+	assert_eq!(pair.server_conn_mut(server_ch).paths().collect::<Vec<_>>(), [id]);
+
+	let (first_decode, remaining) = PartialDecode::new(
+		late.as_slice().into(),
+		&FixedLengthConnectionIdParser::new(RandomConnectionIdGenerator::default().cid_len()),
+		true,
+	)
+	.unwrap();
+	let event = ConnectionEvent(ConnectionEventInner::Datagram(DatagramConnectionEvent {
+		now: pair.time,
+		arrival: None,
+		remote: pair.client.addr,
+		ecn: None,
+		first_decode,
+		remaining,
+	}));
+	let server = pair.server_conn_mut(server_ch);
+	server.handle_event(event);
+	assert!(!server.is_closed());
+	assert_eq!(server.paths().collect::<Vec<_>>(), [id]);
+}
+
 /// A peer naming a path past the limit this end set is refused
 #[test]
 fn refuses_a_path_past_the_limit() {
@@ -338,7 +376,6 @@ fn refuses_a_path_past_the_limit() {
 	);
 }
 
-/// A multipath frame is an unknown frame type to a connection that did not negotiate multipath
 /// The client issues its second path's CIDs, with their reset tokens, before that path opens:
 /// once it does, the server expects a stateless reset on it from the client's second address,
 /// not the first path's
@@ -355,6 +392,7 @@ fn reset_token_follows_its_path() {
 	assert!(!pair.server.endpoint.is_stateless_reset(pair.client.addr, &reset));
 }
 
+/// A multipath frame is an unknown frame type to a connection that did not negotiate multipath
 #[test]
 fn refuses_multipath_frames_without_multipath() {
 	let _guard = subscribe();

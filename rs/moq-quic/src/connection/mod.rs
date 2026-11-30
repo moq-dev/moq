@@ -1707,20 +1707,14 @@ impl Connection {
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
 		use ConnectionEventInner::*;
 		match event.0 {
-			Datagram(datagram) => self.handle_datagram(PathId::ZERO, datagram),
+			Datagram(datagram) => self.handle_datagram(PathId::ZERO, None, datagram),
 			PathDatagram(datagram) => {
 				let crate::shared::PathDatagram {
 					path,
 					local_ip,
 					datagram,
 				} = *datagram;
-				// A packet on a path this end holds nothing for opens it, when the peer may open one
-				// (RFC 10069 section 3.1)
-				if !self.paths.contains(path) && !self.accept_path(datagram.now, path, datagram.remote, local_ip) {
-					trace!("discarding packet on {path}, which is not open");
-					return;
-				}
-				self.handle_datagram(path, datagram);
+				self.handle_datagram(path, local_ip, datagram);
 			}
 			NewIdentifiers(path, ids, now) => {
 				// The path may be gone since it asked
@@ -1739,11 +1733,12 @@ impl Connection {
 		}
 	}
 
-	/// Handle a datagram whose first packet named a connection ID of `path`, which is open
+	/// Handle a datagram whose first packet named a connection ID of `path`, received at
+	/// `local_ip`
 	// Inlined into each arm of `handle_event`, so path 0's event is read where it lies rather than
 	// moved first
 	#[inline(always)]
-	fn handle_datagram(&mut self, path: PathId, datagram: DatagramConnectionEvent) {
+	fn handle_datagram(&mut self, path: PathId, local_ip: Option<IpAddr>, datagram: DatagramConnectionEvent) {
 		let DatagramConnectionEvent {
 			now,
 			arrival,
@@ -1757,6 +1752,13 @@ impl Connection {
 		// and its ACKs would fold the stop into the RTT and so into 3 * PTO.
 		if self.core.timers.is_expired(Timer::Idle, now) || self.core.timers.is_expired(Timer::Silent, now) {
 			self.handle_timeout(now);
+			return;
+		}
+		// A packet on a path this end holds nothing for opens it, when the peer may open one (RFC
+		// 10069 section 3.1). One the endpoint routed before it heard that the path was freed,
+		// path 0 included, is dropped.
+		if !self.paths.contains(path) && !self.accept_path(now, path, remote, local_ip) {
+			trace!("discarding packet on {path}, which is not open");
 			return;
 		}
 		// If this packet could initiate a migration and we're a client or a server that forbids
