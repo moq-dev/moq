@@ -49,7 +49,9 @@ version" read as lite-08:
   of more tracks than the stream cap: how often a group is preempted, and
   what a drop plus bounded SUBSCRIBE costs against a continuation. Use
   the reader behavior in [fetch-preempted-group](/quest/m3/fetch-preempted-group.md)
-  as the lite-07 baseline.
+  (starting at the first missing frame via `Position`, decided 2026-11-29 on
+  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)) as the lite-07
+  baseline.
   The 2026-11-13 decision below asked this of takeover's round trip; it now
   covers both halves. If the drop plus bounded SUBSCRIBE is close, delete
   this quest.

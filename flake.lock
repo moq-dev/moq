@@ -94,11 +94,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1795963983,
-        "narHash": "sha256-khkYRYnLIJ4rISntCJst6Rtmr6Zs2xwTbDgsHYmGklM=",
+        "lastModified": 1795853080,
+        "narHash": "sha256-BtOr3Wv2/Ku86UeV4iUgtcKLELPUERtVoX/CoYvs5cE=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "ef75749e2f522450b06edf3ddc5f55a1bec95bb4",
+        "rev": "55f254d49d4873a89472b4750e5a1bed9baac53c",
         "type": "github"
       },
       "original": {

@@ -31,6 +31,19 @@ as evidence, one standby per demanded track, the doubling exploration, no
 return to a demoted route, per track, only for an Instance the publisher
 named, and opt in.
 
+Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
+
+- ✅ Failover owns the shared per-Instance copy layer below `Front` (rejected:
+  a separate prerequisite quest). Tracks picking different routes to one
+  Instance share a pull here, which
+  [ranked-reader routing](/quest/m3/cache-routing/select.md) reuses once its
+  warm-wire decision is made.
+- ✅ Keep standby frame comparison as the primary trigger, and evaluate a
+  session's `Liveness::Stale` signal as an additional rapid trigger for silent
+  transport death in the failover spike (rejected: frame comparison as the only
+  early trigger), so the spike can distinguish dead transport from a stalled or
+  merely quiet track.
+
 - The opt-in is off by default and belongs to the node that holds the
   standby: a field in the relay's configuration and an option on the client,
   named alike in Rust, JS, and the bindings. With it off, nothing here costs

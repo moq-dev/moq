@@ -10,9 +10,12 @@ that still reach the viewer, frame latency p50/p95/p99, and the session's
 up. It also includes a fan-out benchmark that sweeps connections against
 bitrate, reporting CPU per delivered byte and memory per connection.
 
-The relay wiring starts only if the stack wins on stale bytes or on estimate
-quality without losing on latency. A no-win deletes the epic's remaining quests and
-records the numbers in this epic's Plan.
+The relay wiring starts only if the stack wins on both stale bytes and estimate
+quality without losing on latency (matching the
+[epic Goal](/quest/m5/userspace-tcp/README.md); decided 2026-11-29 on
+[moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992), rejecting
+accepting either improvement alone). A no-win deletes the epic's remaining
+quests and records the numbers in this epic's Plan.
 
 ## Plan
 

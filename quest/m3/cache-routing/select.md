@@ -502,7 +502,11 @@ here, rather than as a separate quest):
   Instance through a lite-06 route, which is common while lite-06 and
   lite-07 relays mix. This port assumes one pull per Instance, so it needs a
   shared per-Instance copy layer below the fronts, with the horizon only
-  filtering which copies a reader may take.
+  filtering which copies a reader may take. Decided 2026-11-29 (maintainer, on
+  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)): ✅
+  [track failover](/quest/m3/route-health/failover.md) owns that shared
+  per-Instance copy layer (rejected: a separate prerequisite quest); reuse it
+  here rather than building a second one.
 - Not verified (raised by Gemini): answer each before building.
   - Warmth is per broadcast, while subscriptions are per track. A relay
     whose only reader takes audio could steer a neighbour's video pull onto

@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and warm-pull routing selection (`rs/moq-net/src/route/`) are checked directly via `kio::model` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect, route state machines around `route-algebra`, and warm pulls is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/{reconnect,warm}/` (`Handover.tla`, `WarmSettle.tla`) plus `.agents/skills/verify-{reconnect,warm}/` are deleted.
+`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and existing routing state machines (`rs/moq-net/src/route/`) are checked directly via `kio::model` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect and route state machines around `route-algebra` is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/reconnect/` (`Handover.tla`) plus `.agents/skills/verify-reconnect/` are deleted. `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and `.agents/skills/verify-warm/` are retired only once an equivalent `kio::model` proof covers the warm-pull rule (without blocking this quest on the unported ranked-reader warm policy).
 
 Boundaries and non-goals: keep the Agda unbounded convergence proof in `rs/moq-net/verify/route-algebra/` intact; Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); coordinate with [connect-policy-state](/quest/m4/connect-policy-state.md) and [cache-routing/select](/quest/m3/cache-routing/select.md).
 
@@ -13,11 +13,14 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - ✅ Keep `rs/moq-net/verify/route-algebra/` (Agda) for unbounded network convergence proofs.
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
+Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
+- ✅ Proceed with the reconnect and existing routing checks without gating this quest on the unported ranked-reader warm policy, and retire `WarmSettle.tla` and `.agents/skills/verify-warm/` only once an equivalent `kio::model` proof covers the warm-pull rule (rejected: gating the combined quest on [cache-routing/select](/quest/m3/cache-routing/select.md)).
+
 Scope:
 1. **Reconnect and GOAWAY handover (`Handover.tla` replacement):** Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kio::model`, covering per-dial tokens (`Dials`), predecessor drain/retirement, fallback probes, redirect redials, and restart handoffs. Preserve negative witness tests for any open findings until fixed.
 2. **Warm-pull settling (`WarmSettle.tla` replacement):** Check the ranked-reader warm-pull selection rule with `kio::model` liveness (`PullsQuiet` / `EventuallyFed` over bounded topologies including the `Drones`, `Flap`, and `Mesh503` graphs), plus negative witnesses matching the rejected `Pick` and `Orderless` rules so the liveness check has teeth.
 3. **Implicit routing/reconnect invariants outside `route-algebra`:** Extract and prove implicit invariants in `route::node` / `route::relay` state machines around the Agda-proved rank/extend/refuse core (claim lifecycle, loop freedom during transitions, stale-session demotion, two sessions to one neighbour, saturated claim costs).
-4. Delete `rs/moq-net/verify/{reconnect,warm}/` and `.agents/skills/verify-{reconnect,warm}/` once `kio::model` matches or exceeds their coverage.
+4. Delete `rs/moq-net/verify/reconnect/` and `.agents/skills/verify-reconnect/` once `kio::model` matches or exceeds their coverage, and delete `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` only once an equivalent `kio::model` proof covers the warm-pull rule.
 
 Public API: none. Wire: none.
 

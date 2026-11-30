@@ -1,6 +1,6 @@
 ---
 name: quest-start
-description: Use when claiming and implementing a single ready quest in its own PR. Not for planning new quests or iterating on an already-claimed PR.
+description: Start work on a quest.
 ---
 
 Run `quest skill start` and follow its output.

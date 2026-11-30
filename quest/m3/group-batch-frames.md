@@ -1,4 +1,4 @@
-# [S] Expose batch frame read/write on moq-net's group API
+# [M] Expose batch frame read/write on moq-net's group API
 
 ## Goal
 
@@ -16,6 +16,7 @@ Settled 2026-11-29 in `moq-dev/moq` (maintainer, `/quest-plan`):
 - ✅ Expose `read_batch` and `write_batch` on `moq-net` using `Frame::created()` after [frame-writes](/quest/m2/api-audit/frame-writes.md), rather than `arrived` (rejected: Drop).
 - ✅ Rust `moq-net` only: skip mirroring `readBatch`/`writeBatch` into `js/net` and skip UniFFI `moq-ffi` (rejected: mirror in `js/net`). Hand-written `js/net` has no FFI boundary or per-frame mutex and moves to `rust2-wasm` ([rs2ts-js](/quest/m5/rs2ts-js.md)); UniFFI `moq-ffi` is replaced by [ffi-exporter](/quest/m3/ffi-exporter.md).
 - ✅ Expose `pub fn poll_read_batch(&mut self, waiter: &kio::Waiter, out: &mut Vec<Frame>, max: usize) -> Poll<Result<()>>` beside `#[cfg(feature = "async")] pub async fn read_batch` (rejected: expose async `read_batch` only). Matches `poll_read_frame`/`read_frame` and works with `default-features = false`.
+- ✅ Sized `M` (decided 2026-11-29 on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992); rejected: keeping `S`) to budget for atomic batch validation, deferred error retention across route switches, and both async and sans-IO coverage.
 - Publisher check: `rs/moq-net/src/lite/publisher.rs` and `rs/moq-net/src/ietf/publisher.rs` already batch-read via `group::Consumer::poll_read_objects`, which preserves relay metadata (`object::Fields`, `inflated`, and segmented `Payload`) that `Frame` does not carry; leave them on `poll_read_objects`.
 
 Semantics to implement in `rs/moq-net/src/model/group.rs`:
