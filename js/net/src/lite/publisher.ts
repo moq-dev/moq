@@ -2081,8 +2081,11 @@ export class Publisher {
 					// subscriber reads its answer as the join's start, so its groups from there are owed,
 					// and delivery now starts there too. So does a range naming a group on a copy that
 					// places it as its upstream answered. One reaching back there starts where the copy's
-					// feed does, once the copy knows. Any other range starts no earlier than delivery.
+					// feed does, once the copy knows. So does any range on the track's own publisher, whose
+					// groups are the source's answer: a relay's fill reaching back past the live join is owed
+					// the history it still keeps. Any other range starts no earlier than delivery.
 					if (ask?.joins !== undefined) start = hooks.joinStart(track, range.start, ask.joins);
+					else if (hooks.readsSource(track)) start = range.start;
 					else if (per && range.floored) start = range.start;
 					else if (per) {
 						const source = hooks.sourceStart(track);

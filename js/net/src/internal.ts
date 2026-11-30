@@ -760,6 +760,8 @@ export interface ResumeSource {
 	start(): bigint | "pending" | undefined;
 	/** Whether the serving copy places ranges as its publisher would; see `hooks.placesAsUpstream`. */
 	placesAsUpstream(): boolean;
+	/** Whether the serving copy is the track's own publisher's; see `hooks.readsSource`. */
+	readsSource(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
 	knowsEdge(): boolean;
 	/** The logical track's declared exclusive end, as the first copy to know it declared it. */
@@ -1158,6 +1160,12 @@ export const hooks: {
 	 * `track::Subscriber::places_as_upstream`; assigned by `track.ts`.
 	 */
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
+	/**
+	 * Whether the subscriber reads the track's own publisher's copy, which holds every group it
+	 * produced and still keeps, so a range resolved there is what the source answers. Mirrors the
+	 * Rust `track::Subscriber::reads_source`; assigned by `track.ts`.
+	 */
+	readsSource: (subscriber: Subscriber) => boolean;
 	/**
 	 * Whether this hop knows where the live feed is: always on a track's own publisher, and on a
 	 * received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
@@ -1891,6 +1899,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	placesAsUpstream: () => {
+		throw new Error("track.ts not loaded");
+	},
+	readsSource: () => {
 		throw new Error("track.ts not loaded");
 	},
 	knowsEdge: () => {

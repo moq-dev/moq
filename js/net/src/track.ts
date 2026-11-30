@@ -1061,6 +1061,8 @@ let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsum
 let cachedHolds: (producer: Producer, key: bigint, whole?: boolean) => boolean;
 // Whether the producer is a copy a session receives, whose handler fetches by group alone.
 let receivedCopy: (producer: Producer) => boolean;
+// Whether the producer is the track's own publisher's, which no wire subscription ever fed.
+let ownPublisher: (producer: Producer) => boolean;
 // The keys in `[start, end)` the producer caches, unsorted, costing the smaller of the span
 // and the cache; assigned in its static block.
 let cachedIn: (producer: Producer, start: bigint, end: bigint) => bigint[];
@@ -2017,6 +2019,7 @@ export class Producer {
 			return !whole || !hooks.groupHeadless(entry.group);
 		};
 		receivedCopy = (producer) => producer.#wire !== undefined;
+		ownPublisher = (producer) => !producer.#copy;
 		cachedIn = (producer, start, end) => {
 			if (end - start <= BigInt(producer.#cached.size)) {
 				const found: bigint[] = [];
@@ -5834,6 +5837,11 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.placesAsUpstream();
 			const producer = subscriber.#state.producer;
 			return producer !== undefined && receivedCopy(producer) && !subscriber.#state.dropsAnchors.peek();
+		};
+		hooks.readsSource = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.readsSource();
+			const producer = subscriber.#state.producer;
+			return producer !== undefined && ownPublisher(producer);
 		};
 		hooks.tryRecvGroup = (subscriber, dispositions) => subscriber.#tryRecvGroup(dispositions);
 		hooks.parked = (subscriber) => {

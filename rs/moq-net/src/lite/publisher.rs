@@ -6449,9 +6449,12 @@ impl TrackRun {
 					// start, so its groups from there are owed, and delivery now starts there too.
 					// So does a range naming a group on a copy that places it as its upstream
 					// answered. One reaching back there starts where the copy's feed does, once the
-					// copy knows. Any other range starts no earlier than delivery.
+					// copy knows. So does any range on the track's own publisher, whose groups are the
+					// source's answer: a relay's fill reaching back past the live join is owed the
+					// history it still keeps. Any other range starts no earlier than delivery.
 					let start = match asked.joins {
 						Some(budget) => self.track.join_start(resolved.start, budget),
+						None if self.track.reads_source(waiter) => resolved.start,
 						None if per_range && resolved.floored => resolved.start,
 						None if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => resolved.start.max(source.unwrap_or(from)),
@@ -11107,6 +11110,51 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let served: Vec<u64> = group_headers(&session, Version::Lite07);
 		assert!(served.contains(&4000), "served {served:?}");
+	}
+
+	/// On the track's own publisher, a range an update adds below where delivery started
+	/// starts at the oldest group it names, and serves them: a relay's fill reaching back past
+	/// its live join asks for history only the source may still hold, so answering it with no
+	/// start would have the relay give up groups the publisher has.
+	#[kio::test]
+	async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		for key in 0..4 {
+			write_group(&mut track, key * 1000, key * 1000);
+		}
+		let live = lite::Range::span(Some(3000), 0, None, None);
+		let subscriber = track.subscribe(
+			track::Subscription::default()
+				.with_max(Duration::from_secs(3600))
+				.with_range(3000..),
+		);
+		let session = Log::default();
+		let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+		let bounds = Bounds::new(&[live], None);
+		// A lite-07 cursor's floor is 0: SUBSCRIBE_START says where delivery starts.
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, run.steer_tx);
+		while run.answer.resolved().is_none() {
+			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
+		}
+
+		// The groups below the live join, as a relay's fill asks for them.
+		let fill = lite::Range {
+			start: Some(lite::Anchor::Absolute(track::Position::group(0))),
+			end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
+			..lite::Range::OPEN
+		};
+		run.update(lite07_add(&run, &[(0, live)], 1, &[fill]));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let started: Vec<_> = starts(&responses(&mut writer, &log).await)
+			.into_iter()
+			.filter(|(id, _)| *id == 1)
+			.collect();
+		assert_eq!(started, [(1, Some(0))]);
+		assert_eq!(group_headers(&session, Version::Lite07), [0, 1000, 2000, 3000]);
 	}
 
 	/// An update the model refuses, here a time start whose lookup the track's history

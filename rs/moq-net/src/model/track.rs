@@ -14847,6 +14847,16 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether this subscriber reads the track's own publisher's copy, which holds every group
+	/// it produced and still keeps, so a range resolved here is what the source answers.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
+			Inner::Resume(resume, _) => resume.reads_source(waiter),
+		}
+	}
+
 	/// Whether the copy this subscriber reads places a range only where its publisher would,
 	/// from that publisher's answer for it or groups proving it, so [`Self::resolved_keys`]
 	/// needs no other range answered first. `false` while a front's reader has no copy serving.
