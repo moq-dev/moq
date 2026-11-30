@@ -71,7 +71,7 @@ skipping inside the Nix shell.
   Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
   or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
   need no GPU: they run on kodecs's hosted nightly against the kernel's
-  `vivid` camera ([k4l](/quest/m2/kodecs/k4l.md)).
+  `vivid` camera (moq-dev/kodecs's `.github/workflows/nightly.yml`, which sets `CI_STRICT=1`).
 
 Public API: none. Wire: none.
 
