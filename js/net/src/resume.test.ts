@@ -5252,10 +5252,8 @@ test("a lowered start owes no route failure", async () => {
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	ta.write(0n);
 	expect(recvDisposition(sub)).toBe(0n);
-	const failed = new StreamError(0x3 as StreamCode);
-	expect(routeFailed(failed)).toBe(true);
-	hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
-	hooks.dropTrackGroups(ta.producer, 2n, 3n, { error: failed });
+	hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
+	hooks.loseTrackGroups(ta.producer, 2n, 3n);
 	const settled = settledDrops(sub, 1n, 3n).map(({ start, end }) => [start, end]);
 	expect(settled).toEqual([[1n, 2n]]);
 
@@ -8396,7 +8394,7 @@ test("a lowered start owes a let-go copy's skips", async () => {
 		await settle();
 		expect(drain(sub)).toEqual([3n]);
 		const skipped = settledDrops(sub, 0n, 3n)
-			.filter((run) => run.skip)
+			.filter((run) => run.reason === "skip")
 			.map(({ start, end }) => [start, end]);
 		expect(skipped).toEqual([[0n, 3n]]);
 	} finally {
@@ -8424,9 +8422,9 @@ test("a lowered start owes a kept skip inside a route failure", async () => {
 		tb.write(5n);
 		await settle();
 		expect(drain(sub)).toEqual([5n]);
-		hooks.dropTrackGroups(tb.producer, 1n, 5n, { error: new StreamError(0x3 as StreamCode) });
+		hooks.loseTrackGroups(tb.producer, 1n, 5n);
 		const skipped = settledDrops(sub, 0n, 5n)
-			.filter((run) => run.skip)
+			.filter((run) => run.reason === "skip")
 			.map(({ start, end }) => [start, end]);
 		expect(skipped).toEqual([[2n, 3n]]);
 	} finally {
@@ -8454,8 +8452,8 @@ test("a lowered start owes a kept skip whole across route failures", async () =>
 		tb.write(10n);
 		await settle();
 		expect(drain(sub)).toEqual([10n]);
-		hooks.dropTrackGroups(tb.producer, 2n, 3n, { error: new StreamError(0x3 as StreamCode) });
-		hooks.dropTrackGroups(tb.producer, 5n, 6n, { error: new StreamError(0x3 as StreamCode) });
+		hooks.loseTrackGroups(tb.producer, 2n, 3n);
+		hooks.loseTrackGroups(tb.producer, 5n, 6n);
 		const settled = settledDrops(sub, 0n, 10n).map(({ start, end }) => [start, end]);
 		expect(settled).toEqual([[0n, 10n]]);
 	} finally {
@@ -8504,7 +8502,7 @@ test("a lowered start waits on a route yet to serve", async () => {
 		await settle();
 		expect(hooks.nextSettledDrop(sub, 1n, 2n)).toBe("pending");
 		front.serve(a.consume());
-		hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
+		hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
 		await settle();
 		const settled = settledDrops(sub, 1n, 2n).map(({ start, end }) => [start, end]);
 		expect(settled).toEqual([[1n, 2n]]);

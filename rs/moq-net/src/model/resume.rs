@@ -9334,10 +9334,8 @@ mod test {
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let failed = StreamError::from_code(0x3);
-		assert!(Error::Stream(failed.clone()).retryable());
-		a.drop_groups(1..2, StreamError::NotFound);
-		a.drop_groups(2..3, failed);
+		a.drop_groups(1..2);
+		a.drop_received(2..3);
 		let settled: Vec<_> = (settled_drops(&sub, 1..3).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();
@@ -9383,7 +9381,7 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 5);
 		assert_eq!(drain(&mut sub, false), [5]);
-		b.drop_groups(1..5, StreamError::from_code(0x3));
+		b.drop_received(1..5);
 		let skipped: Vec<_> = (settled_drops(&sub, 0..5).into_iter())
 			.filter(|(_, hole)| matches!(hole, track::Hole::Skip))
 			.map(|(run, _)| run)
@@ -9407,8 +9405,8 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 10);
 		assert_eq!(drain(&mut sub, false), [10]);
-		b.drop_groups(2..3, StreamError::from_code(0x3));
-		b.drop_groups(5..6, StreamError::from_code(0x3));
+		b.drop_received(2..3);
+		b.drop_received(5..6);
 		let settled: Vec<_> = (settled_drops(&sub, 0..10).into_iter()).map(|(run, _)| run).collect();
 		assert_eq!(settled, [0..10]);
 	}
@@ -9425,9 +9423,9 @@ mod test {
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		a.drop_groups(1..2, StreamError::NotFound);
+		a.drop_groups(1..2);
 		let b = copy();
-		b.drop_groups(1..2, StreamError::NotFound);
+		b.drop_groups(1..2);
 		routes.serve(b.consume());
 		let settled: Vec<_> = (settled_drops(&sub, 1..2).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
@@ -9447,7 +9445,7 @@ mod test {
 		let sub = subscribe(&logical, HOUR);
 		assert!(sub.next_settled_drop(1..2, &kio::Waiter::noop()).is_pending());
 		let b = request.accept(crate::track::Info::timed());
-		b.drop_groups(1..2, StreamError::NotFound);
+		b.drop_groups(1..2);
 		let settled: Vec<_> = (settled_drops(&sub, 1..2).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();

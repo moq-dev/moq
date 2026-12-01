@@ -6456,7 +6456,7 @@ impl TrackRun {
 			(None, _) => owed.end.max(from),
 			(Some(gap), None) => gap.end,
 			(_, Some((range, Hole::Skip))) => range.end,
-			(_, Some((range, Hole::Drop { .. }))) => self.track.span_end(range.end),
+			(_, Some((range, Hole::Drop | Hole::Old { .. }))) => self.track.span_end(range.end),
 		};
 		let start = if resumed { scanned.start } else { owed.start };
 		let rejoined = start <= scanned.start && scanned.start <= walked;
@@ -14542,7 +14542,7 @@ mod serve_group_test {
 		for key in (0..1000).step_by(20) {
 			write_group(&mut track, key, key);
 			if key != 860 && key != 820 {
-				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+				track.drop_groups(key + 1..key + 20);
 			}
 		}
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
@@ -14559,14 +14559,14 @@ mod serve_group_test {
 		});
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let named = drops(&mut writer, &log, version).await.len();
-		track.drop_groups(821..840, crate::StreamError::NotFound);
+		track.drop_groups(821..840);
 		match stale {
 			true => {
 				track.give_up(861..880, Hole::stale(Duration::from_millis(100)));
 			}
-			false => track.drop_groups(861..880, crate::StreamError::NotFound),
+			false => track.drop_groups(861..880),
 		}
-		track.drop_groups(1001..1020, crate::StreamError::NotFound);
+		track.drop_groups(1001..1020);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let late = drops(&mut writer, &log, version).await.split_off(named);
 		let expected: &[(u64, u64)] = match stale {
@@ -14903,7 +14903,7 @@ mod serve_group_test {
 			track.request_start(Some(0)).unwrap();
 			for key in (0..1000).step_by(20) {
 				write_group(&mut track, key, key);
-				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+				track.drop_groups(key + 1..key + 20);
 			}
 			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);

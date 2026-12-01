@@ -4276,7 +4276,7 @@ for (const routed of [false, true, "nested"] as const) {
 				// An update keeping the start names none of the older gaps either: the next drop is a new one.
 				await new SubscribeUpdate({ priority: 1, maxDelay: 100 }).encode(sub.client.writer, Version.DRAFT_06);
 				while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-				hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+				hooks.dropTrackGroups(sub.track, 1001n, 1020n, { reason: "drop" });
 				expect(await drop()).toEqual([1001n, 1020n]);
 
 				// A wider budget serves the cached groups it newly covers below the start, and names the
@@ -4294,7 +4294,7 @@ for (const routed of [false, true, "nested"] as const) {
 						expect(covered).toContain(next);
 						named.add(next);
 					}
-					hooks.dropTrackGroups(sub.track, 1021n, 1040n, { error: new StreamError(StreamCode.NotFound) });
+					hooks.dropTrackGroups(sub.track, 1021n, 1040n, { reason: "drop" });
 					expect(await drop()).toEqual([1021n, 1040n]);
 				}
 
@@ -4309,7 +4309,7 @@ for (const routed of [false, true, "nested"] as const) {
 				while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
 				// Nothing more: the next drop is a new one.
 				while (topPolicy(sub.track.subscription.peek())?.priority !== 3) await sub.track.subscription.changed();
-				hooks.dropTrackGroups(sub.track, 1041n, 1060n, { error: new StreamError(StreamCode.NotFound) });
+				hooks.dropTrackGroups(sub.track, 1041n, 1060n, { reason: "drop" });
 				expect(await drop()).toEqual([1041n, 1060n]);
 			} finally {
 				await sub.close();
@@ -4343,14 +4343,9 @@ for (const stale of [false, true]) {
 				return [response.drop.start, response.drop.end];
 			};
 			for (let key = 880n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
-			hooks.dropTrackGroups(sub.track, 821n, 840n, { error: new StreamError(StreamCode.NotFound) });
-			hooks.dropTrackGroups(
-				sub.track,
-				861n,
-				880n,
-				stale ? staleHole(100) : { error: new StreamError(StreamCode.NotFound) },
-			);
-			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+			hooks.dropTrackGroups(sub.track, 821n, 840n, { reason: "drop" });
+			hooks.dropTrackGroups(sub.track, 861n, 880n, stale ? staleHole(100) : { reason: "drop" });
+			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { reason: "drop" });
 			if (!stale) expect(await drop()).toEqual([861n, 880n]);
 			expect(await drop()).toEqual([1001n, 1020n]);
 		} finally {
@@ -4390,7 +4385,7 @@ for (const routed of [false, true] as const) {
 				Version.DRAFT_06,
 			);
 			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-			hooks.dropTrackGroups(sub.track, 81n, 100n, { error: new StreamError(StreamCode.NotFound) });
+			hooks.dropTrackGroups(sub.track, 81n, 100n, { reason: "drop" });
 			const named: bigint[][] = [];
 			for (;;) {
 				const next = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);

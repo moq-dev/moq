@@ -1901,7 +1901,13 @@ export class Publisher {
 			// on it rather than passing the gap by.
 			if (run === "pending") return undefined;
 			// Nothing untold is left, so no step goes here until the window moves.
-			const walked = !gap ? max(window.end, from) : !run ? gap.end : run.skip ? run.end : reach(run.end);
+			const walked = !gap
+				? max(window.end, from)
+				: !run
+					? gap.end
+					: run.reason === "skip"
+						? run.end
+						: reach(run.end);
 			const start = resumed ? scanned.start : window.start;
 			const rejoined = start <= scanned.start && scanned.start <= walked;
 			scanned = { start, end: rejoined ? max(walked, scanned.end) : walked };
@@ -2570,7 +2576,7 @@ export class Publisher {
 						// `TrackRun::poll_forward_drop`.
 						const floor = dropFloor();
 						let start = recv.start;
-						if (floor !== undefined && start < floor && (recv.end < floor || recv.stale !== undefined)) {
+						if (floor !== undefined && start < floor && (recv.end < floor || recv.maxAge !== undefined)) {
 							record?.untell(start, min(recv.end, floor));
 							start = min(floor, recv.end);
 						}

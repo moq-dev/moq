@@ -1908,13 +1908,14 @@ class Reader implements ResumeSource {
 			} else return undefined;
 			let open: Run | undefined;
 			// Within the reader's window, as trySkip clips it.
-			if (held.skip) {
+			if (held.reason === "skip") {
 				for (const clipped of window.runs(held.start, held.end)) {
 					open = delivered.gaps(clipped.start, clipped.end).next().value;
 					if (open) break;
 				}
-			} else if (!routeFailed(held.error)) {
-				// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
+			} else if (!(held.reason === "drop" && copyFailed(serving))) {
+				// A drop from a copy whose route failed is no verdict, as #queueDrop judges it: another
+				// route may deliver. Mirrors the Rust `route_failed` filter.
 				for (const gap of delivered.gaps(held.start, held.end)) {
 					open = runGaps(feeding, gap.start, gap.end)[0];
 					if (open) break;
