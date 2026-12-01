@@ -3704,7 +3704,7 @@ dependencies = [
 [[package]]
 name = "kodecs-rtmp"
 version = "0.1.0"
-source = "git+https://github.com/moq-dev/kodecs?rev=7dc6fcfbff6f083c1c7d553e86bee83ee012e126#7dc6fcfbff6f083c1c7d553e86bee83ee012e126"
+source = "git+https://github.com/moq-dev/kodecs?rev=655ab671fdc7f09809eb49be79f1e38d721d5f2e#655ab671fdc7f09809eb49be79f1e38d721d5f2e"
 dependencies = [
  "byteorder",
  "bytes",

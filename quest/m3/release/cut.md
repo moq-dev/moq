@@ -26,9 +26,10 @@ web-transport's `^0.3` never resolves to the new API.
 `kio` 0.6.4, published from the release line while `main` stayed at 0.6.2, and
 `kio-macros` 0.1.0, published from kixel-ai/kio before kio moved back
 ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio 0.7.0, main's
-breaking kio with its ambient clock, publishes ahead of the cut from `release`
+breaking kio with its ambient clock, published ahead of the cut from `release`
 ([moq-dev/moq#10064](https://github.com/moq-dev/moq/pull/10064), maintainer
-2026-11-30, so kodecs's `kodecs-rtmp` can depend on it), and main's `rs/kio` is 0.7.0. At
+2026-11-30; on crates.io since 2026-12-01, so kodecs's `kodecs-rtmp` can depend
+on it), and main's `rs/kio` is 0.7.0. At
 the cut, check kio against crates.io like the rest: bump it past 0.7.0 if it
 changed since, set `kio-macros` above 0.1.0 if it changed, and keep the workspace
 `kio` and `kio-macros` requirements matching. Carry release's `rs/kio/MIGRATE.md` and
