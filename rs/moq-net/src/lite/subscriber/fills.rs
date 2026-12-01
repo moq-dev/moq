@@ -157,9 +157,9 @@ impl RangeFills {
 		self.held.push(fill);
 	}
 
-	/// The subscription will not deliver `groups`: a fill owing one is refused with `err`,
+	/// The subscription will not deliver `groups`: a fill owing one is answered with `refusal`,
 	/// or recovered once when it was dropped as stale.
-	pub fn refuse(&mut self, groups: Range<u64>, err: StreamError) {
+	pub fn refuse(&mut self, groups: Range<u64>, refusal: Refusal) {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped
 		// before it.
 		let asked: Vec<_> = self
@@ -169,7 +169,7 @@ impl RangeFills {
 			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect();
 		for groups in asked {
-			if err == StreamError::Old {
+			if refusal.err == StreamError::Old {
 				for fresh in self.recovered.gaps(&groups).collect::<Vec<_>>() {
 					self.recover.insert(fresh);
 				}
@@ -178,12 +178,12 @@ impl RangeFills {
 				for again in self.recovered.overlapping(&groups).cloned().collect::<Vec<_>>() {
 					let again = again.start.max(groups.start)..again.end.min(groups.end);
 					for stands in self.recovering.gaps(&again).collect::<Vec<_>>() {
-						self.refused.insert(stands, Refusal::dropped(err.clone()));
+						self.refused.insert(stands, refusal.clone());
 					}
 				}
 				continue;
 			}
-			self.refused.insert(groups, Refusal::dropped(err.clone()));
+			self.refused.insert(groups, refusal.clone());
 		}
 	}
 
@@ -589,13 +589,13 @@ pub(super) struct Refusal {
 impl Refusal {
 	/// The publisher gave the groups up with `err` (a SUBSCRIBE_DROP, or an end before them):
 	/// lost only when it never had them.
-	fn dropped(err: StreamError) -> Self {
+	pub(super) fn dropped(err: StreamError) -> Self {
 		let lost = err == StreamError::NotFound;
 		Self { err, lost, skip: false }
 	}
 
 	/// Not delivered on this subscription, which says nothing of the source.
-	fn passing(err: StreamError) -> Self {
+	pub(super) fn passing(err: StreamError) -> Self {
 		Self {
 			err,
 			lost: false,
@@ -604,7 +604,7 @@ impl Refusal {
 	}
 
 	/// Never produced, as the publisher declared.
-	fn skipped() -> Self {
+	pub(super) fn skipped() -> Self {
 		Self {
 			err: StreamError::NotFound,
 			lost: false,
@@ -959,19 +959,26 @@ impl Recovery {
 								cap(&self.groups, active)?;
 							}
 						}
+						// Before lite-07 a drop only ever named staleness. A lite-07 drop is this
+						// subscription's alone, so it answers the fills owing the groups now.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							let error = dropped.error(version);
-							if version.has_skip() && error == StreamError::Skip {
-								// Never produced, such as the keys between two sparse group starts: the copy
-								// records the skip, as the subscription itself does, and a fill owing one
-								// is answered rather than asked again.
-								if !dropped.groups.is_empty() {
-									self.serving.skip_received(dropped.groups.clone());
-									given_up(dropped.groups, Refusal::skipped());
-								}
-							} else {
-								given_up(dropped.groups.clone(), Refusal::dropped(error));
+							let refusal = match version.has_skip() {
+								true => Refusal::passing(StreamError::NotFound),
+								false => Refusal::dropped(StreamError::Old),
+							};
+							given_up(dropped.groups, refusal);
+						}
+						// Never produced, such as the keys between two sparse group starts: the copy
+						// records the skip, as the subscription itself does, and a fill owing one is
+						// answered rather than asked again.
+						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {
+							if !skipped.groups.is_empty() {
+								self.serving.skip_received(skipped.groups.clone());
+								given_up(skipped.groups, Refusal::skipped());
 							}
+						}
+						Recv::Message(lite::SubscribeResponse::Old(old)) => {
+							given_up(old.groups, Refusal::dropped(StreamError::Old));
 						}
 						// Nothing at or past the track's end will be produced.
 						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
@@ -1114,34 +1121,34 @@ mod tests {
 	fn a_stale_drop_is_recovered_once() {
 		let mut fills = RangeFills::default();
 		fills.ask.groups.insert(2..6);
-		fills.refuse(3..5, StreamError::Old);
+		fills.refuse(3..5, Refusal::dropped(StreamError::Old));
 		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [3..5]);
 		assert!(fills.refused.is_empty(), "recovered, not refused");
 
 		// Once recovered, the same groups dropped stale again stay dropped.
 		fills.recovered.insert(3..5);
 		fills.recover = Default::default();
-		fills.refuse(2..5, StreamError::Old);
+		fills.refuse(2..5, Refusal::dropped(StreamError::Old));
 		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [2..3]);
 		assert_eq!(fills.refused.get(&3), Some(&Refusal::dropped(StreamError::Old)));
 		assert!(!fills.refused.get(&3).unwrap().lost, "a stale drop is never a loss");
 
 		// A stale drop repeated while a recovery still asks for the groups waits on it.
 		fills.recovering.insert(3..5);
-		fills.refuse(3..5, StreamError::Old);
+		fills.refuse(3..5, Refusal::dropped(StreamError::Old));
 		assert_eq!(
 			fills.refused.get(&3),
 			Some(&Refusal::dropped(StreamError::Old)),
 			"kept from before"
 		);
 		fills.refused = Default::default();
-		fills.refuse(3..5, StreamError::Old);
+		fills.refuse(3..5, Refusal::dropped(StreamError::Old));
 		assert_eq!(fills.refused.get(&3), None, "a recovery still asks for it");
 		fills.recovering = Default::default();
 
-		fills.refuse(7..9, StreamError::NotFound);
+		fills.refuse(7..9, Refusal::dropped(StreamError::NotFound));
 		assert_eq!(fills.refused.get(&7), None, "no fill asked for it");
-		fills.refuse(5..6, StreamError::NotFound);
+		fills.refuse(5..6, Refusal::dropped(StreamError::NotFound));
 		assert_eq!(fills.refused.get(&5), Some(&Refusal::dropped(StreamError::NotFound)));
 		assert!(fills.refused.get(&5).unwrap().lost, "the publisher never had it");
 	}
@@ -1309,7 +1316,7 @@ mod tests {
 		assert_eq!(fills.refusal(8), None, "the new range says where it starts");
 
 		// A drop stands whatever is asked.
-		fills.refuse(4..5, StreamError::NotFound);
+		fills.refuse(4..5, Refusal::dropped(StreamError::NotFound));
 		fills.retire_skipped(&RangeSet::new());
 		assert_eq!(fills.refusal(3), None);
 		assert_eq!(fills.refusal(4), Some((4..5, Refusal::dropped(StreamError::NotFound))));

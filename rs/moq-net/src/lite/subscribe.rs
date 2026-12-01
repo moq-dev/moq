@@ -1360,57 +1360,46 @@ impl LiveRanges {
 	}
 }
 
-/// Names groups that will not be delivered: aborted or reset, evicted or expired with no copy
-/// left, stale, or (on lite-07 with [`StreamError::Skip`]) starts the publisher declared it will
-/// never produce. Every drop is final on its subscription, a stale (OLD) one included: a
-/// subscriber that still wants a group asks for it on a request of its own.
+/// Names groups this subscription will not deliver.
+///
+/// On lite-07 it is the subscription's alone: aborted or reset, evicted or expired with no copy
+/// left, or stale under no finite `Max Age`. It says nothing of whether the groups exist, so a
+/// subscriber still wanting one asks for it on a request of its own. Before lite-07 it carries
+/// an application error code, which says nothing of why, so every such drop reads as stale.
+/// [`SubscribeSkip`] and [`SubscribeOld`] name the other verdicts on lite-07.
 ///
 /// Lite03+; publishers send it on Lite05 and later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscribeDrop {
 	/// The dropped group keys.
 	pub groups: std::ops::Range<u64>,
+}
 
-	/// Why the groups were given up: a stream error code on lite-07 and later, or an
-	/// application-specific code before, where 0 means simply unavailable.
-	pub error: u64,
+/// Lite-07: names starts the original publisher declared will never hold a group: final, and
+/// it ends no reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscribeSkip {
+	/// The skipped group keys.
+	pub groups: std::ops::Range<u64>,
+}
 
-	/// Lite-07 with `OLD`: the `Max Age` the groups were judged stale under, or `None` for the
-	/// publisher's own, which settles every reader. Ignored for any other drop.
-	pub max_age: Option<std::time::Duration>,
+/// Lite-07: names groups judged stale under a finite `Max Age`: a reader no wider settles on
+/// them, and a wider one asks for them on a request of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscribeOld {
+	/// The stale group keys.
+	pub groups: std::ops::Range<u64>,
+	/// The budget the groups were judged stale under, in whole milliseconds on the wire.
+	pub max_age: std::time::Duration,
 }
 
 #[cfg(feature = "async")]
-impl SubscribeDrop {
-	/// Name `groups` given up with `err`, as `version` carries it.
-	///
-	/// An `OLD` drop named here depends on no reader's `Max Age`, so it settles every reader as
-	/// the publisher's own does. [`Self::stale`] names the one a staleness verdict was judged
-	/// under.
-	pub fn new(groups: std::ops::Range<u64>, err: &StreamError, version: Version) -> Self {
-		Self {
-			groups,
-			// Before lite-07 the code is the application's, so it says nothing of why.
-			error: match version.has_drop_code() {
-				true => version.encode_stream_code(err).into(),
-				false => 0,
-			},
-			max_age: None,
-		}
-	}
-
-	/// Name `groups` judged stale under `max_age`, `None` for the publisher's own.
-	pub fn stale(groups: std::ops::Range<u64>, max_age: Option<std::time::Duration>, version: Version) -> Self {
-		Self {
-			max_age,
-			..Self::new(groups, &StreamError::Old, version)
-		}
-	}
-
-	/// Name `groups` given up as `hole`: lite-07 skips what was never produced with `SKIP`,
-	/// and earlier versions drop it as not found. A stale verdict names the budget it was
-	/// judged under, no limit being the publisher's own max age; an `OLD` drop with no verdict
-	/// of its own, such as one whose upstream stream was reset as old, names `unjudged`.
+impl SubscribeResponse {
+	/// The message naming `groups` given up as `hole`. Lite-07 skips what was never produced,
+	/// names a stale verdict under the finite budget it was judged under, and an `OLD` with no
+	/// verdict of its own, such as one whose upstream stream was reset as old, under
+	/// `unjudged`; any other, including one stale under no finite budget, is the subscription's
+	/// own drop. Earlier versions name every one in a drop.
 	pub(crate) fn given_up(
 		groups: std::ops::Range<u64>,
 		hole: &crate::track::Hole,
@@ -1418,28 +1407,20 @@ impl SubscribeDrop {
 		version: Version,
 	) -> Self {
 		use crate::track::Hole;
-		match hole {
-			Hole::Skip if version.has_skip() => Self::new(groups, &StreamError::Skip, version),
-			hole => match hole.stale_budget() {
-				Some(budget) => Self::stale(groups, crate::track::max_of(budget), version),
-				// The max age goes out only with an OLD code.
-				None => Self {
-					max_age: unjudged,
-					..Self::new(groups, &hole.error(), version)
-				},
-			},
+		if !version.has_skip() {
+			return Self::Drop(SubscribeDrop { groups });
 		}
-	}
-
-	/// The error the dropped groups' readers end with, as `version` reads the code.
-	///
-	/// Before lite-07 the code is the application's, so every drop reads as
-	/// [`StreamError::Old`]: the publisher gave the groups up, and a reader moves on to a
-	/// newer one as it would past a superseded group.
-	pub fn error(&self, version: Version) -> StreamError {
-		match version.has_drop_code() {
-			true => u32::try_from(self.error).map_or(StreamError::Internal, |code| version.decode_stream_code(code)),
-			false => StreamError::Old,
+		let max_age = match hole {
+			Hole::Skip => return Self::Skip(SubscribeSkip { groups }),
+			Hole::Drop => None,
+			Hole::Old { .. } => match hole.stale_budget() {
+				Some(budget) => crate::track::max_of(budget),
+				None => unjudged,
+			},
+		};
+		match max_age {
+			Some(max_age) => Self::Old(SubscribeOld { groups, max_age }),
+			None => Self::Drop(SubscribeDrop { groups }),
 		}
 	}
 }
@@ -1481,12 +1462,11 @@ impl<'a> Message<'a> for SubscribeDrop {
 		}
 
 		let groups = decode_groups(r, version)?;
-		let error = r.varint()?;
-		let max_age = match is_stale_code(version, error) {
-			true => r.varint_opt()?.map(std::time::Duration::from_millis),
-			false => None,
-		};
-		Ok(Self { groups, error, max_age })
+		// Before lite-07 an application error code follows, which says nothing of why.
+		if !version.has_skip() {
+			r.varint()?;
+		}
+		Ok(Self { groups })
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
@@ -1498,19 +1478,51 @@ impl<'a> Message<'a> for SubscribeDrop {
 		}
 
 		encode_groups(w, &self.groups, version)?;
-		w.varint(self.error)?;
-		if is_stale_code(version, self.error) {
-			w.varint(wire_millis(self.max_age))?;
+		if !version.has_skip() {
+			w.varint(0)?;
 		}
-
 		Ok(())
 	}
 }
 
-/// Whether a SUBSCRIBE_DROP with Error Code `error` carries the `Max Age` it was judged
-/// under: an `OLD` drop on lite-07 and later.
-fn is_stale_code(version: Version, error: u64) -> bool {
-	version.has_judged_drop() && error == u64::from(StreamError::Old.to_code())
+impl<'a> Message<'a> for SubscribeSkip {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Subscribe);
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		if !version.has_skip() {
+			return Err(DecodeError::Version);
+		}
+		Ok(Self {
+			groups: decode_groups(r, version)?,
+		})
+	}
+
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		if !version.has_skip() {
+			return Err(EncodeError::Version);
+		}
+		encode_groups(w, &self.groups, version)
+	}
+}
+
+impl<'a> Message<'a> for SubscribeOld {
+	const CONTROL: Option<crate::stats::Message> = Some(crate::stats::Message::Subscribe);
+	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		if !version.has_skip() {
+			return Err(DecodeError::Version);
+		}
+		let groups = decode_groups(r, version)?;
+		let max_age = std::time::Duration::from_millis(r.varint()?);
+		Ok(Self { groups, max_age })
+	}
+
+	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		if !version.has_skip() {
+			return Err(EncodeError::Version);
+		}
+		encode_groups(w, &self.groups, version)?;
+		// Rounded down, so a reader settles on it only when no wider than the verdict's budget.
+		w.varint(u64::try_from(self.max_age.as_millis()).unwrap_or(u64::MAX))
+	}
 }
 
 /// A response message on the subscribe stream, prefixed with a type discriminator
@@ -1520,14 +1532,16 @@ fn is_stale_code(version: Version, error: u64) -> bool {
 /// - Lite03/04: `0x0` SUBSCRIBE_OK, `0x1` SUBSCRIBE_DROP.
 /// - Lite05/06: `0x0` SUBSCRIBE_START, `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP
 ///   (SUBSCRIBE_OK was removed; acceptance is implicit).
-/// - Lite07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (carrying `SKIP` for declared skips),
-///   and `0x4` SUBSCRIBE_START, one per range.
+/// - Lite07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
+///   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD.
 #[derive(Clone, Debug)]
 pub enum SubscribeResponse {
 	Ok(SubscribeOk),
 	Start(SubscribeStart),
 	End(SubscribeEnd),
 	Drop(SubscribeDrop),
+	Skip(SubscribeSkip),
+	Old(SubscribeOld),
 }
 
 /// Write a `type` varint followed by the size-prefixed message body.
@@ -1560,7 +1574,9 @@ impl Encode<Version> for SubscribeResponse {
 				Self::Start(start) => encode_typed(w, 0, start, version)?,
 				Self::End(end) => encode_typed(w, 1, end, version)?,
 				Self::Drop(drop) => encode_typed(w, 2, drop, version)?,
-				Self::Ok(_) => return Err(EncodeError::Version),
+				Self::Skip(skip) if version.has_skip() => encode_typed(w, 3, skip, version)?,
+				Self::Old(old) if version.has_skip() => encode_typed(w, 5, old, version)?,
+				Self::Ok(_) | Self::Skip(_) | Self::Old(_) => return Err(EncodeError::Version),
 			},
 		}
 
@@ -1586,7 +1602,9 @@ impl<'a> Decode<'a, Version> for SubscribeResponse {
 					0 if !version.has_ranges() => Ok(Self::Start(SubscribeStart::decode(buf, version)?)),
 					1 => Ok(Self::End(SubscribeEnd::decode(buf, version)?)),
 					2 => Ok(Self::Drop(SubscribeDrop::decode(buf, version)?)),
+					3 if version.has_skip() => Ok(Self::Skip(SubscribeSkip::decode(buf, version)?)),
 					4 if version.has_ranges() => Ok(Self::Start(SubscribeStart::decode(buf, version)?)),
+					5 if version.has_skip() => Ok(Self::Old(SubscribeOld::decode(buf, version)?)),
 					_ => Err(DecodeError::InvalidMessage(typ)),
 				}
 			}
@@ -1598,7 +1616,8 @@ impl<'a> Decode<'a, Version> for SubscribeResponse {
 mod test {
 	use super::*;
 
-	/// Before lite-07 a range is an inclusive Group Start and Group End, refused reversed.
+	/// Before lite-07 a range is an inclusive Group Start and Group End, refused reversed, and an
+	/// application error code follows, which is read and dropped.
 	#[test]
 	fn drop_ranges_before_lite07_are_inclusive() {
 		for version in [Version::Lite05, Version::Lite06] {
@@ -1607,16 +1626,12 @@ mod test {
 				SubscribeDrop::decode_slice(&[3, 3, 1, 0], version),
 				Err(DecodeError::InvalidValue)
 			));
-			// Group Start 3, Group End 2: empty.
-			let (decoded, _) = SubscribeDrop::decode_slice(&[3, 3, 2, 0], version).unwrap();
+			// Group Start 3, Group End 2: empty, with code 7.
+			let (decoded, _) = SubscribeDrop::decode_slice(&[3, 3, 2, 7], version).unwrap();
 			assert_eq!(decoded.groups, 3..3);
 			let max = (1 << 62) - 1;
 			for groups in [2..2, 1..4, max..max + 1] {
-				let msg = SubscribeDrop {
-					groups: groups.clone(),
-					error: 0,
-					max_age: None,
-				};
+				let msg = SubscribeDrop { groups: groups.clone() };
 				let data = msg.encode_bytes(version).unwrap();
 				assert_eq!(SubscribeDrop::decode_slice(&data, version).unwrap().0.groups, groups);
 			}
@@ -1628,41 +1643,65 @@ mod test {
 	/// Start is malformed, and so is encoding an empty span.
 	#[test]
 	fn spans_on_lite07_name_at_least_one_key() {
-		let skip = u64::from(StreamError::Skip.to_code());
 		for groups in [3..4, 0..u64::MAX, u64::MAX - 1..u64::MAX] {
-			let msg = SubscribeDrop {
-				groups: groups.clone(),
-				error: skip,
-				max_age: None,
-			};
+			let msg = SubscribeDrop { groups: groups.clone() };
 			let data = msg.encode_bytes(Version::Lite07).unwrap();
-			let decoded = SubscribeDrop::decode_slice(&data, Version::Lite07).unwrap().0;
-			assert_eq!(decoded.groups, groups);
-			assert_eq!(decoded.error, skip);
+			assert_eq!(SubscribeDrop::decode_slice(&data, Version::Lite07).unwrap().0.groups, groups);
 		}
 		// Group Start 3, Group End 3 and 2: empty and reversed.
 		for end in [3, 2] {
 			assert!(matches!(
-				SubscribeDrop::decode_slice(&[3, 3, end, 0], Version::Lite07),
+				SubscribeDrop::decode_slice(&[2, 3, end], Version::Lite07),
 				Err(DecodeError::InvalidValue)
 			));
 		}
-		assert!(
-			SubscribeDrop {
-				groups: 3..3,
-				error: skip,
-				max_age: None,
-			}
-			.encode_bytes(Version::Lite07)
-			.is_err()
-		);
+		assert!(SubscribeDrop { groups: 3..3 }.encode_bytes(Version::Lite07).is_err());
 		for version in [Version::Lite06, Version::Lite07] {
 			let reversed = SubscribeDrop {
 				groups: std::ops::Range { start: 3, end: 1 },
-				error: 0,
-				max_age: None,
 			};
 			assert!(reversed.encode_bytes(version).is_err());
+		}
+	}
+
+	/// Lite-07 names a drop, a skip, and a stale verdict each under a type of its own, with no
+	/// error code; the stale one carries its `Max Age` in plain milliseconds.
+	#[test]
+	fn lite07_drop_skip_and_old_have_types_of_their_own() {
+		let version = Version::Lite07;
+		let encode = |resp: SubscribeResponse| {
+			let mut buf = Vec::new();
+			resp.encode(&mut Encoder::new(&mut buf, version.into()), version).unwrap();
+			buf
+		};
+		assert_eq!(encode(SubscribeResponse::Drop(SubscribeDrop { groups: 3..5 })), [2, 2, 3, 5]);
+		assert_eq!(encode(SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })), [3, 2, 3, 5]);
+		let old = SubscribeOld {
+			groups: 3..5,
+			max_age: std::time::Duration::from_millis(7),
+		};
+		assert_eq!(encode(SubscribeResponse::Old(old.clone())), [5, 3, 3, 5, 7]);
+		match SubscribeResponse::decode_slice(&[5, 3, 3, 5, 0], version).unwrap().0 {
+			SubscribeResponse::Old(decoded) => assert_eq!(decoded.max_age, std::time::Duration::ZERO),
+			other => panic!("{other:?}"),
+		}
+		match SubscribeResponse::decode_slice(&[3, 2, 3, 5], version).unwrap().0 {
+			SubscribeResponse::Skip(decoded) => assert_eq!(decoded.groups, 3..5),
+			other => panic!("{other:?}"),
+		}
+		// A partial millisecond rounds down, so no wider reader settles on it.
+		let rounded = SubscribeOld {
+			max_age: std::time::Duration::from_micros(7_900),
+			..old
+		};
+		assert_eq!(encode(SubscribeResponse::Old(rounded)), [5, 3, 3, 5, 7]);
+		// Earlier versions have neither.
+		for version in [Version::Lite05, Version::Lite06] {
+			assert!(SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })
+				.encode_bytes(version)
+				.is_err());
+			assert!(SubscribeResponse::decode_slice(&[3, 2, 3, 5], version).is_err());
+			assert!(SubscribeResponse::decode_slice(&[5, 3, 3, 5, 7], version).is_err());
 		}
 	}
 
@@ -1786,89 +1825,8 @@ mod test {
 	}
 
 	#[test]
-	fn subscribe_drop_is_restored_on_lite07() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop {
-			groups: 1..4,
-			error: 7,
-			max_age: None,
-		});
-		let mut buf = Vec::new();
-		resp.encode(&mut Encoder::new(&mut buf, Version::Lite07.into()), Version::Lite07)
-			.unwrap();
-		// Groups 1 to 3 as a start and an exclusive end.
-		assert_eq!(buf, [2, 3, 1, 4, 7]);
-		match crate::coding::decode_buf(&mut buf.as_slice(), Version::Lite07, |r, v| {
-			SubscribeResponse::decode(r, v)
-		})
-		.unwrap()
-		{
-			SubscribeResponse::Drop(drop) => assert_eq!((drop.groups, drop.error), (1..4, 7)),
-			other => panic!("expected Drop, got {other:?}"),
-		}
-	}
-
-	/// A lite-07 OLD drop carries the max age it was judged under, in milliseconds plus one, so
-	/// zero names the publisher's own. No other drop, and no earlier version, carries one.
-	#[cfg(feature = "async")]
-	#[test]
-	fn a_lite07_old_drop_carries_its_judged_max_age() {
-		let old = u64::from(StreamError::Old.to_code());
-		for (max_age, wire) in [
-			(None, 0u8),
-			(Some(std::time::Duration::ZERO), 1),
-			(Some(std::time::Duration::from_millis(9)), 10),
-		] {
-			let msg = SubscribeDrop::stale(1..4, max_age, Version::Lite07);
-			let buf = msg.encode_bytes(Version::Lite07).unwrap();
-			assert_eq!(buf.as_ref(), [4, 1, 4, old as u8, wire]);
-			let decoded = SubscribeDrop::decode_slice(&buf, Version::Lite07).unwrap().0;
-			assert_eq!(decoded, msg);
-		}
-		// A drop depending on no budget settles every reader.
-		assert_eq!(
-			SubscribeDrop::new(1..4, &StreamError::Old, Version::Lite07).max_age,
-			None
-		);
-		let skip = SubscribeDrop::new(1..4, &StreamError::Skip, Version::Lite07);
-		assert_eq!(skip.encode_bytes(Version::Lite07).unwrap().as_ref(), [3, 1, 4, 0x3a]);
-		let lite06 = SubscribeDrop::stale(1..4, Some(std::time::Duration::from_millis(9)), Version::Lite06);
-		let buf = lite06.encode_bytes(Version::Lite06).unwrap();
-		assert_eq!(buf.as_ref(), [3, 1, 3, 0]);
-	}
-
-	/// Lite-07 carries skips in SUBSCRIBE_DROP with error code SKIP (0x3a); type 3 is unknown.
-	#[test]
-	fn subscribe_drop_skip_and_type_3_unknown() {
-		let skip = u64::from(StreamError::Skip.to_code());
-		let resp = SubscribeResponse::Drop(SubscribeDrop {
-			groups: 1..4,
-			error: skip,
-			max_age: None,
-		});
-		let buf = resp.encode_bytes(Version::Lite07).unwrap();
-		assert_eq!(buf.as_ref(), [2, 3, 1, 4, 0x3a]);
-		match SubscribeResponse::decode_slice(&buf, Version::Lite07).unwrap().0 {
-			SubscribeResponse::Drop(drop) => {
-				assert_eq!(drop.groups, 1..4);
-				assert_eq!(drop.error, skip);
-			}
-			other => panic!("expected Drop, got {other:?}"),
-		}
-		for version in [Version::Lite06, Version::Lite07] {
-			assert!(matches!(
-				SubscribeResponse::decode_slice(&[3, 2, 1, 4], version),
-				Err(DecodeError::InvalidMessage(3))
-			));
-		}
-	}
-
-	#[test]
 	fn subscribe_drop_is_type_2_on_lite05() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop {
-			groups: 1..4,
-			error: 0,
-			max_age: None,
-		});
+		let resp = SubscribeResponse::Drop(SubscribeDrop { groups: 1..4 });
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
 			.unwrap();
@@ -1884,11 +1842,7 @@ mod test {
 
 	#[test]
 	fn subscribe_drop_is_type_1_on_lite04() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop {
-			groups: 1..4,
-			error: 0,
-			max_age: None,
-		});
+		let resp = SubscribeResponse::Drop(SubscribeDrop { groups: 1..4 });
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
 			.unwrap();
