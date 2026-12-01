@@ -25,7 +25,8 @@ Recommended 2026-11-12 (/quest-audit): 0.4.0, so a consumer of
 web-transport's `^0.3` never resolves to the new API.
 The Rust crate has the same collision: crates.io's newest `qmux` is 0.7.0, published from
 web-transport on 2026-11-23, and `rs/qmux` is also 0.7.0 with an API break against it (`just
-api-diff`, checked 2026-12-01), so `rs/qmux` must publish above 0.7.0.
+api-diff`, checked 2026-12-01), so `rs/qmux` publishes at 0.8.0 or higher, a minor bump like `@moq/qmux`'s,
+so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API.
 `kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check.
 `release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
 0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
@@ -39,12 +40,12 @@ c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at
 `0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
-trusted publish would fail. Then recreate the npm trusted publishers of `@moq/clock`,
-`@moq/libav`, `@moq/obs`, `@moq/stats`, and `@moq/video` (the others were claimed as `0.0.0`
-placeholders on 2026-11-24). npm expires a trusted publisher that no OIDC
+trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
+of `@moq/clock`, `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
+placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
-package's Settings page shows it as Expired. Revoke each (`npm trust list`,
-`npm trust revoke --id`) and run `npm trust github @moq/<name> --file
+package's Settings page shows it as Expired. Revoke each existing one (`npm trust list`,
+`npm trust revoke --id`; `@moq/obs` has none yet) and, for all five, run `npm trust github @moq/<name> --file
 release-js.yml --repository moq-dev/moq --environment npm --allow-publish
 --allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer
@@ -325,14 +326,18 @@ candidate:
   (last published relay to candidate and back), and check it keeps receiving the same frames
   after the roll and after a withdrawal and return.
 - The 2026-12-01 readiness rehearsal (main `fdfa3c95ea` merged with release `9f19149795`: 344
-  conflicted paths, 209 release-only non-merge commits) found no release-only shipped behavior that
-  main lacks, so behavior conflicts take main's side, and all 28 deleted-on-main paths stay deleted.
+  conflicted paths, 209 release-only non-merge commits) found one release-only shipped behavior that
+  main lacks: release's MSF catalog size limit (`98aa7a5763`, 32 MiB), which
+  [msf-catalog-limit](/quest/m2/msf-catalog-limit.md) forward-ports before the cut. Check that the
+  merge keeps that port. Otherwise behavior conflicts take main's side, and all 28 deleted-on-main
+  paths stay deleted.
   The merge must still keep release's published versions and CHANGELOG entries (such as moq-net
   0.3.24, moq-relay 0.17.18, `@moq/net` 0.4.8, Kotlin 0.5.3, and kio 0.7.0). It must also delete what
   merges cleanly but breaks main: release-only tests on main's deleted `mod support`
   (`rs/moq-net/tests/{announce_allocs,control_stats,fetch_from_feed,idle_cancel_refetch,idle_session,late_lower_group,relay_restart,restart_lingering,stream_credit}.rs`,
-  `rs/moq-net/tests/support/production.rs`, and `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`,
-  each covered under `tests/integration/` on main), and API reports for packages main deleted
+  `rs/moq-net/tests/support/production.rs`, and `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`).
+  Most have no same-named test under main's `tests/integration/`, so before deleting one, name the main
+  test covering its behavior or port it there. Also delete the API reports for packages main deleted
   (such as `js/flate/api/` and `js/binary/api/`).
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's

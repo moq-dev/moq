@@ -1037,6 +1037,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 
 - \#9919 is listed as open in BRIEF.md but is merged on HEAD (db606a503e); its moq-auth, @moq/auth, and moq-stats changes are covered above.
 - moq-sock: a quest plans the rename to kuic-sock before the cut; it is not merged, so the guide still says moq-sock. If it lands, the moq-sock section moves with it.
+- Since this audit, `release` published kio 0.7.0 (2026-11-30) with its own `0.6 -> 0.7` `MIGRATE.md` section, and npm got `@moq/qmux` 0.3.6 from web-transport (2026-11-22). Recheck the `rs/kio` section against what 0.7.0 shipped, recording only what changed since, and the `js/qmux` section against 0.3.6 (or the last version web-transport publishes before its freeze).
 - kio-macros 0.1.0 is published and its source is identical to HEAD's `rs/kio/macros`, so it needs no section. The local crates.io index is from mid-November: confirm no kio after 0.6.4 was published from kixel-ai/kio before treating 0.6.4 as the base.
 - Candidate versions follow BREAKING.md section 4 (`0.22` shared-minor, `0.7` kio, `0.8` qmux, `0.4` @moq/qmux). moq-sock (0.2.0), moq-auth (0.2.4), @moq/auth (0.2.3), and moq-stats (0.2.26) are assumed to join `0.22`; check at the cut.
 - [#9996](https://github.com/moq-dev/moq/pull/9996): any surviving entry that says `moq-quic`/`moq_quic` or `moq-congestion` must say `kuic` or `kongest`. The corrections above already do.
