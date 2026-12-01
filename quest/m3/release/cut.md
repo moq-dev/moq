@@ -345,6 +345,24 @@ candidate:
   Most of the moq-net ones have no same-named test under main's `tests/integration/`, so before deleting
   one, name the main test covering its behavior or port it there. Also delete the API reports for packages main deleted
   (such as `js/flate/api/` and `js/binary/api/`).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ the cut keeps main's cluster drain. Release's
+  `Restart::Wait` for cluster dials ([f1e8cb6fc9](https://github.com/moq-dev/moq/commit/f1e8cb6fc9),
+  from [moq-dev/moq#6423](https://github.com/moq-dev/moq/pull/6423)) holds a peer on a draining relay
+  until it closes. Main replaced it with `Restart::Handoff`
+  ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), whose Decisions record the
+  maintainer's choice) and then deleted `Wait`
+  ([moq-dev/moq#8954](https://github.com/moq-dev/moq/pull/8954)). Under `Handoff`, a peer redials only
+  from a session that is already healthy (up past `backoff.healthy`, 1 s by default) when the
+  GOAWAY arrives; a redial drained before it is healthy waits for the close instead. Session age
+  limits how often a peer redials rather than capping the count: if a redial's GOAWAY arrives
+  after the threshold (such as behind authorization slower than 1 s, while no replacement listens),
+  the peer redials again, at most once per `backoff.healthy`, until the drain deadline. Cluster
+  peers authorize locally in milliseconds, so in practice the GOAWAY arrives promptly, which is the
+  case `tests/integration/cluster_drain.rs` covers with one redial per peer. The merge takes main's `rs/moq-relay/src/cluster.rs`,
+  `rs/moq-tokio/src/connection.rs`, and `doc/bin/relay/cluster.md`, and drops release's
+  `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
+  notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
+  0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's
   PR). Read both results on the cut PR rather than repeating them by hand.
