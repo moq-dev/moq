@@ -1,12 +1,8 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-	ConfigError, Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, cid_generator::ConnectionIdGenerator, crypto::HmacKey,
-	server,
+	ConfigError, Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, cid_generator::CidGenerator, crypto::HmacKey, server,
 };
-
-/// Builds the connection ID generator an [`Endpoint`](crate::endpoint::Endpoint) issues IDs from
-pub type CidGenerator = Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>;
 
 /// Global configuration for the endpoint, affecting all connections
 ///
@@ -39,13 +35,13 @@ pub struct Config {
 	/// connection IDs it can't validate instead of resetting them.
 	pub reset_secret: Option<[u8; 32]>,
 
-	/// Builds the generator for the connection IDs this endpoint issues, or `None` (the default)
-	/// for an authenticated one keyed by [`reset_secret`](Self::reset_secret)
+	/// The generator for the connection IDs this endpoint issues, or `None` (the default) for an
+	/// authenticated one keyed by [`reset_secret`](Self::reset_secret)
 	///
-	/// Called once per endpoint. A custom generator lets an application embed information in its
-	/// connection IDs, e.g. to support stateless packet-level load balancers. With a reset secret,
-	/// it must accept a predecessor's IDs for the reset to reach them.
-	pub cid_generator: Option<CidGenerator>,
+	/// A custom generator lets an application embed information in its connection IDs, e.g. to
+	/// support stateless packet-level load balancers. With a reset secret, it must accept a
+	/// predecessor's IDs for the reset to reach them.
+	pub cid_generator: Option<Arc<dyn CidGenerator>>,
 
 	/// Maximum UDP payload size accepted from peers, excluding UDP and IP overhead
 	///
@@ -75,8 +71,8 @@ pub struct Config {
 	///
 	/// Limits the impact of attacks which flood an endpoint with garbage packets, e.g.
 	/// [ISAKMP/IKE amplification]. Larger values provide a stronger defense, but may delay
-	/// detection of some error conditions by clients. Using a [`ConnectionIdGenerator`] with a low
-	/// rate of false positives in [`validate`](ConnectionIdGenerator::validate) reduces the risk
+	/// detection of some error conditions by clients. Using a [`CidGenerator`] with a low
+	/// rate of false positives in [`validate`](CidGenerator::validate) reduces the risk
 	/// incurred by a small minimum reset interval.
 	///
 	/// [ISAKMP/IKE amplification]: https://bughunters.google.com/blog/5960150648750080/preventing-cross-service-udp-loops-in-quic#isakmp-ike-amplification-vs-quic
@@ -126,7 +122,7 @@ impl Config {
 
 	/// The settings an endpoint runs on, with every default filled in, and its connection ID
 	/// generator
-	pub(crate) fn resolve(&self) -> Result<(Resolved, Box<dyn ConnectionIdGenerator>), ConfigError> {
+	pub(crate) fn resolve(&self) -> Result<(Resolved, Arc<dyn CidGenerator>), ConfigError> {
 		use moq_crypto::provider::Sha256;
 
 		use crate::cid_generator::HashedConnectionIdGenerator;
@@ -175,11 +171,11 @@ impl Config {
 			}
 		};
 
-		let cid_generator = match &self.cid_generator {
-			Some(generator) => generator(),
+		let cid_generator: Arc<dyn CidGenerator> = match &self.cid_generator {
+			Some(generator) => generator.clone(),
 			None => match cid_key {
-				Some(key) => Box::new(HashedConnectionIdGenerator::from_key(key)),
-				None => Box::<HashedConnectionIdGenerator>::default(),
+				Some(key) => Arc::new(HashedConnectionIdGenerator::from_key(key)),
+				None => Arc::<HashedConnectionIdGenerator>::default(),
 			},
 		};
 

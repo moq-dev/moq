@@ -882,3 +882,87 @@ async fn a_group_missing_a_member_is_refused() {
 		Workers::from_group(server, group, false).expect_err("served a group missing a member");
 	}
 }
+
+/// Each worker builds its generator from the embedder's `listen.cids` with its own index and
+/// the group's shard, one generation or two, and every ID it issues names that shard, so the
+/// steering filter delivers each session's short headers to the worker that owns it.
+#[tokio::test]
+async fn each_worker_builds_its_ids_from_the_embedders_generator() {
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = certificate(dir.path());
+
+	for handoff in [false, true] {
+		let generations = if handoff { 2 } else { 1 };
+		let mut group = kuic_sock::shard::Config::new("127.0.0.1:0".parse().unwrap(), WORKERS);
+		group.handoff = handoff;
+		let group = group.bind().unwrap();
+
+		let recorder = crate::cids::Recorder::default();
+		let mut server = moq_tokio::server::Config::default();
+		server.listen = listen_config(&cert, &key, 0);
+		server.listen.cids = Some(recorder.cids());
+		let workers = Workers::from_group(server, group, false).unwrap();
+		let addr = workers.local_addr();
+		let fingerprints = workers.certificates().fingerprints();
+		let mut group = workers.split();
+		for member in group.members() {
+			member.serve(|server| async move {
+				let mut listener = server.listen().await.unwrap();
+				while let Ok(request) = listener.accept().await {
+					tokio::spawn(async move {
+						let _session = request.ok().await.unwrap();
+						std::future::pending::<()>().await;
+					});
+				}
+			});
+		}
+
+		let mut built = recorder.built();
+		built.sort_by_key(|built| built.worker);
+		assert_eq!(built.len(), usize::from(WORKERS), "one generator per worker");
+		for (worker, built) in (0..WORKERS).zip(&built) {
+			let shard = built.shard.expect("a relay-bound member names its shard");
+			assert_eq!(built.worker, worker);
+			assert_eq!(shard.index(), worker, "the first generation serves the first slots");
+			assert_eq!(shard.count(), WORKERS * generations);
+			assert_eq!(shard.generations(), generations);
+		}
+
+		// Each dial's session runs on short headers once the handshake is done, so one steered
+		// to a worker that never issued its ID would stall or be reset.
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.fingerprint = fingerprints;
+		connect.websocket.enabled = Some(false);
+		let mut sessions = Vec::new();
+		for _ in 0..8 {
+			let client = connect.clone().init(Default::default()).unwrap().with_reconnect(false);
+			let url: url::Url = format!("https://{addr}/").parse().unwrap();
+			let session = kio::clock::timeout(std::time::Duration::from_secs(10), client.connect(url))
+				.await
+				.expect("connect timeout")
+				.expect("connect");
+			sessions.push(session);
+		}
+
+		let mut issued = 0;
+		for built in &built {
+			let shard = built.shard.unwrap();
+			for cid in built.issued() {
+				assert_eq!(
+					u16::from(cid[0]) % shard.count(),
+					shard.index(),
+					"worker {} issued an ID naming another shard",
+					built.worker
+				);
+				issued += 1;
+			}
+		}
+		assert!(
+			issued >= sessions.len(),
+			"only {issued} IDs issued for {} sessions",
+			sessions.len()
+		);
+		group.shutdown().await;
+	}
+}

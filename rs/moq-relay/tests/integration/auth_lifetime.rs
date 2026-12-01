@@ -1418,6 +1418,7 @@ async fn an_mtls_client_ingests_here() {
 /// `--cluster-listen` admits a certificate peer and refuses a client without one at
 /// the handshake, even where the auth server would admit it. The public listener
 /// asks nobody for a certificate, so the same peer dialing it arrives anonymous.
+/// Each listener issues its connection IDs from the embedder's own generator.
 #[tokio::test]
 async fn the_cluster_listener_requires_a_certificate() {
 	let _ = rind_rustls::default_provider().install_default();
@@ -1461,6 +1462,10 @@ async fn the_cluster_listener_requires_a_certificate() {
 	config.cluster.listen.root = vec![root];
 	config.auth.url = Some(auth_url);
 	config.drain_timeout = Some(Duration::ZERO.into());
+	let (public_cids, public_issued) = crate::counting_cids();
+	let (cluster_cids, cluster_issued) = crate::counting_cids();
+	config.listen.cids = Some(public_cids);
+	config.cluster.listen.cids = Some(cluster_cids);
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let public = relay.quic_addr().expect("public listener");
 	let peers = relay.cluster_addr().expect("cluster listener");
@@ -1530,6 +1535,16 @@ async fn the_cluster_listener_requires_a_certificate() {
 	// The cluster listener verifies it: a peer, whose announce entered elsewhere.
 	let (source, _peer) = publish(peers, "peer").await;
 	assert!(source.is_some(), "the peer's route counted as entering here");
+
+	for (listener, issued) in [("--listen", &public_issued), ("--cluster-listen", &cluster_issued)] {
+		let issued = issued.lock().unwrap();
+		assert_eq!(issued.len(), 1, "{listener}: one endpoint, one generator: {issued:?}");
+		assert_eq!(issued[0].0, (0, None), "{listener}: a single socket names no shard");
+		assert!(
+			issued[0].1 > 0,
+			"{listener} issued no connection ID from the embedder's generator"
+		);
+	}
 
 	trigger.start();
 	running.await.expect("relay task").expect("relay run");

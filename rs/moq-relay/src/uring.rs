@@ -112,6 +112,8 @@ pub struct Workers {
 	moq: moq_net::Server,
 	timeout: Option<std::time::Duration>,
 	reset_secret: Option<[u8; 32]>,
+	/// The embedder's connection ID generators, built per member in place of the shard's own.
+	cids: Option<moq_tokio::quic::Cids>,
 
 	threads: Vec<(u16, std::thread::JoinHandle<()>)>,
 	stops: Vec<Arc<Stop>>,
@@ -157,6 +159,7 @@ impl Workers {
 					// Needs an id, refused below.
 					forward: _,
 				},
+			cids,
 			reset_secret,
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
@@ -278,6 +281,7 @@ impl Workers {
 			moq,
 			timeout,
 			reset_secret,
+			cids,
 			threads: Vec::new(),
 			stops: Vec::new(),
 			starts: Vec::new(),
@@ -349,8 +353,10 @@ impl Workers {
 			let stop = Arc::new(Stop::default());
 			let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 			let (start_tx, start_rx) = std::sync::mpsc::channel();
+			let cid_generator = self.cids.as_ref().map(|cids| cids.build(index, Some(member.shard())));
 
 			let spawn = Spawn {
+				cid_generator,
 				member,
 				core,
 				metrics: self.metrics[index as usize].clone(),
@@ -517,6 +523,8 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
 	member: kuic_sock::shard::Socket,
+	/// The embedder's generator for this member's connection IDs, if it supplied one.
+	cid_generator: Option<Arc<dyn moq_uring::quic::CidGenerator>>,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
 	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
@@ -569,6 +577,7 @@ fn run_worker(spawn: Spawn) {
 fn serve_worker(spawn: Spawn) -> bool {
 	let Spawn {
 		member,
+		cid_generator,
 		core,
 		metrics,
 		server,
@@ -606,6 +615,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 		endpoint_config.admission = serve.shutdown.admission.clone();
 		endpoint_config.handshake.timeout = serve.timeout;
 		endpoint_config.reset_secret = serve.reset_secret;
+		endpoint_config.cid_generator = cid_generator;
 		let endpoint =
 			moq_uring::quic::Endpoint::new(endpoint_config, socket).context("failed to build the QUIC endpoint")?;
 		Ok((worker, endpoint))

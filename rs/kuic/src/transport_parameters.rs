@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::{
 	LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, RESET_TOKEN_SIZE, ResetToken, Side, TIMER_GRANULARITY,
 	TransportError, VarInt,
-	cid_generator::ConnectionIdGenerator,
+	cid_generator::CidGenerator,
 	cid_queue::CidQueue,
 	coding::{BufExt, BufMutExt, UnexpectedEnd},
 	config::endpoint::Resolved,
@@ -158,7 +158,7 @@ impl TransportParameters {
 	pub(crate) fn new(
 		config: &transport::Config,
 		endpoint_config: &Resolved,
-		cid_gen: &dyn ConnectionIdGenerator,
+		cid_gen: &dyn CidGenerator,
 		initial_src_cid: ConnectionId,
 		server_config: Option<&server::Config>,
 		rng: &mut impl Rng,

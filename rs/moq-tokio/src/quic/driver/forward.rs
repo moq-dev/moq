@@ -49,8 +49,8 @@ impl ServerIdGenerator {
 	}
 }
 
-impl kuic::ConnectionIdGenerator for ServerIdGenerator {
-	fn generate_cid(&mut self) -> kuic::ConnectionId {
+impl kuic::CidGenerator for ServerIdGenerator {
+	fn generate_cid(&self) -> kuic::ConnectionId {
 		use rand::RngExt;
 		let cid_len = self.cid_len();
 		let mut cid = Vec::with_capacity(cid_len);

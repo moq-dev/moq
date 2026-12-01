@@ -608,10 +608,10 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	)
 	.unwrap();
 	// Empty client CIDs, so a hardcoded Version Negotiation packet reaches the connection.
-	let cid_generator: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
+	let cids: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let client = Endpoint::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(cid_generator)),
+			cid_generator: Some(cids),
 			..Default::default()
 		},
 		true,

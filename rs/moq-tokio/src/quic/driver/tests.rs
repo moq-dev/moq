@@ -1436,7 +1436,7 @@ async fn forwarded_packets_reach_their_owner() {
 		.zip(sockets)
 		.map(|(id, socket)| {
 			let mut config = factory.endpoint_config.clone();
-			config.cid_generator = Some(Arc::new(move || Box::new(ServerIdGenerator::new(&[id], 4))));
+			config.cid_generator = Some(Arc::new(ServerIdGenerator::new(&[id], 4)));
 			let forward = Forward::new(
 				socket,
 				&[id],
@@ -1659,7 +1659,7 @@ async fn two_datagram_readers() {
 async fn multiple_conns_with_zero_length_cids() {
 	let _guard = subscribe();
 	let mut factory = EndpointFactory::new();
-	factory.endpoint_config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0))));
+	factory.endpoint_config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(0)));
 	let server = {
 		let _guard = error_span!("server").entered();
 		factory.endpoint()

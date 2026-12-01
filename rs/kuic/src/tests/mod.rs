@@ -27,7 +27,7 @@ use tracing::info;
 use super::*;
 use crate::{
 	Duration, Instant,
-	cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
+	cid_generator::{CidGenerator, RandomConnectionIdGenerator},
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
@@ -190,11 +190,10 @@ fn version_negotiate_client() {
 	let server_addr = "[::2]:7890".parse().unwrap();
 	// Configure client to use empty CIDs so we can easily hardcode a server version negotiation
 	// packet
-	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
-		|| Box::new(RandomConnectionIdGenerator::new(0));
+	let cids: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let mut client = Endpoint::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(cid_generator_factory)),
+			cid_generator: Some(cids),
 			..Default::default()
 		},
 		true,
@@ -525,7 +524,7 @@ fn server_stateless_reset() {
 	rand::rng().fill_bytes(&mut secret);
 	let endpoint_config = endpoint::Config {
 		reset_secret: Some(secret),
-		cid_generator: Some(Arc::new(move || Box::new(HashedConnectionIdGenerator::from_key(0)))),
+		cid_generator: Some(Arc::new(HashedConnectionIdGenerator::from_key(0))),
 		..endpoint::Config::default()
 	};
 
@@ -563,7 +562,7 @@ fn client_stateless_reset() {
 	rand::rng().fill_bytes(&mut secret);
 	let endpoint_config = endpoint::Config {
 		reset_secret: Some(secret),
-		cid_generator: Some(Arc::new(move || Box::new(HashedConnectionIdGenerator::from_key(0)))),
+		cid_generator: Some(Arc::new(HashedConnectionIdGenerator::from_key(0))),
 		..endpoint::Config::default()
 	};
 
@@ -640,7 +639,7 @@ fn reset_secret_resets_connections_each_millisecond() {
 		reset_secret: Some([1; 32]),
 		..endpoint::Config::default()
 	};
-	let (_, mut cids) = config.resolve().unwrap();
+	let (_, cids) = config.resolve().unwrap();
 	let mut endpoint = Endpoint::new(
 		endpoint::Config {
 			server: Some(server_config()),
@@ -828,7 +827,7 @@ fn stateless_reset_limit() {
 	let _guard = subscribe();
 	let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42);
 	let endpoint_config = endpoint::Config {
-		cid_generator: Some(Arc::new(move || Box::new(RandomConnectionIdGenerator::new(8)))),
+		cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(8))),
 		..endpoint::Config::default()
 	};
 	let mut endpoint = Endpoint::new(
@@ -1323,7 +1322,7 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 	let server = Endpoint::new(
 		endpoint::Config {
 			server: Some(server_config()),
-			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 			..Default::default()
 		},
 		true,
@@ -1358,7 +1357,7 @@ fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let server = Endpoint::new(
 		endpoint::Config {
 			server: Some(server_config),
-			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 			..Default::default()
 		},
 		true,
@@ -2741,11 +2740,10 @@ fn implicit_open() {
 #[test]
 fn zero_length_cid() {
 	let _guard = subscribe();
-	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
-		|| Box::new(RandomConnectionIdGenerator::new(0));
+	let cids: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let mut pair = Pair::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(cid_generator_factory)),
+			cid_generator: Some(cids),
 			..endpoint::Config::default()
 		},
 		server_config(),
@@ -2920,15 +2918,14 @@ fn cid_rotation() {
 	let _guard = subscribe();
 	const CID_TIMEOUT: Duration = Duration::from_secs(2);
 
-	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
-		|| Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(CID_TIMEOUT));
+	let cids: Arc<dyn CidGenerator> = Arc::new(*RandomConnectionIdGenerator::new(8).set_lifetime(CID_TIMEOUT));
 
 	// Only test cid rotation on server side to have a clear output trace
 	let server = Endpoint::new(
 		endpoint::Config {
 			server: Some(server_config()),
 			..endpoint::Config {
-				cid_generator: Some(Arc::new(cid_generator_factory)),
+				cid_generator: Some(cids),
 				..endpoint::Config::default()
 			}
 		},
@@ -4505,10 +4502,10 @@ fn a_close_drops_a_pending_path_challenge() {
 fn an_unprotected_packet_does_not_bring_the_probe_forward() {
 	let _guard = subscribe();
 	// Without connection IDs, a forged packet reaches the connection by its address alone.
-	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
+	let cids: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
+			cid_generator: Some(cids),
 			..endpoint::Config::default()
 		},
 		server_config(),

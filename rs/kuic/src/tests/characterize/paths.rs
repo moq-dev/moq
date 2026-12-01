@@ -435,10 +435,10 @@ fn resend_after_falling_back(hops: u8) {
 	let _guard = subscribe();
 	// Nothing ack-eliciting follows the fall back to show the data lost: no MTU probe, and no
 	// spare connection ID to retire, as a client with zero-length ones has none
-	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
+	let cids: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let client = Endpoint::new(
 		crate::endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
+			cid_generator: Some(cids),
 			..Default::default()
 		},
 		true,

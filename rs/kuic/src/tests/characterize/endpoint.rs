@@ -8,7 +8,7 @@ const REMOTE: &str = "[::2]:7890";
 /// An endpoint config whose CIDs come from a hashed generator with a known key
 fn endpoint_config() -> crate::endpoint::Config {
 	crate::endpoint::Config {
-		cid_generator: Some(Arc::new(|| Box::new(HashedConnectionIdGenerator::from_key(CID_KEY)))),
+		cid_generator: Some(Arc::new(HashedConnectionIdGenerator::from_key(CID_KEY))),
 		..crate::endpoint::Config::default()
 	}
 }
@@ -230,7 +230,7 @@ fn invalid_cid_is_dropped() {
 fn zero_length_cid_short_packet_is_dropped() {
 	let _guard = subscribe();
 	let config = crate::endpoint::Config {
-		cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+		cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 		..crate::endpoint::Config::default()
 	};
 	let mut server = Endpoint::new(config.with_server(server_config()), true).unwrap();
@@ -355,12 +355,12 @@ fn client_endpoint_sends_stateless_reset() {
 
 /// A server whose one-byte CID space is three-quarters used
 fn exhausted() -> Pair {
-	exhausted_by(|| Box::new(RandomConnectionIdGenerator::new(1)))
+	exhausted_by(Arc::new(RandomConnectionIdGenerator::new(1)))
 }
 
-fn exhausted_by(generator: fn() -> Box<dyn ConnectionIdGenerator>) -> Pair {
+fn exhausted_by(generator: Arc<dyn CidGenerator>) -> Pair {
 	let config = crate::endpoint::Config {
-		cid_generator: Some(Arc::new(generator)),
+		cid_generator: Some(generator),
 		..crate::endpoint::Config::default()
 	};
 	// The server dials, so it runs on the clients' provider.
@@ -414,8 +414,8 @@ fn cids_exhausted_refuses_connect() {
 #[test]
 fn cids_exhausted_counts_random_bits_not_bytes() {
 	struct Mostly(RandomConnectionIdGenerator);
-	impl ConnectionIdGenerator for Mostly {
-		fn generate_cid(&mut self) -> ConnectionId {
+	impl CidGenerator for Mostly {
+		fn generate_cid(&self) -> ConnectionId {
 			let mut bytes = [0u8; 8];
 			bytes[0] = self.0.generate_cid()[0];
 			ConnectionId::new(&bytes)
@@ -432,7 +432,7 @@ fn cids_exhausted_counts_random_bits_not_bytes() {
 	}
 
 	let _guard = subscribe();
-	let mut pair = exhausted_by(|| Box::new(Mostly(RandomConnectionIdGenerator::new(1))));
+	let mut pair = exhausted_by(Arc::new(Mostly(RandomConnectionIdGenerator::new(1))));
 	assert_eq!(exhaust(&mut pair), 193);
 }
 

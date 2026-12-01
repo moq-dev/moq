@@ -89,29 +89,32 @@ impl From<kuic::connection::Error> for Error {
 /// serve.
 pub(crate) fn endpoint_config(
 	shard: Option<kuic_sock::shard::Shard>,
-	reset_secret: Option<[u8; 32]>,
+	config: &super::endpoint::Config,
 	server: Option<kuic::server::Config>,
-	provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 ) -> kuic::endpoint::Config {
-	let mut config = kuic::endpoint::Config::default();
-	config.server = server;
-	config.provider = provider;
+	let mut endpoint = kuic::endpoint::Config::default();
+	endpoint.server = server;
+	endpoint.provider = config.provider.clone();
 	// The random ids below validate a predecessor's too, so the reset reaches them.
-	config.reset_secret = reset_secret;
-	// The steering filter recognizes short headers by their fixed bit.
-	config.grease_quic_bit = shard.is_none();
+	endpoint.reset_secret = config.reset_secret;
+	// The steering filter recognizes short headers by their fixed bit, and so does whatever
+	// steers for a caller's generator.
+	endpoint.grease_quic_bit = shard.is_none() && config.cid_generator.is_none();
 	// kuic asks its generator for every id it issues, dials and rotations
 	// alike, so naming the shard here steers all of them. Random rather than
 	// hashed ids, so neither path gives up nonce bytes to a signature.
-	config.cid_generator = Some(Arc::new(move || {
-		let mut cids = kuic::RandomConnectionIdGenerator::default();
-		if let Some(shard) = shard {
-			cids.set_shard(shard.index(), shard.count())
-				.set_generations(shard.generations());
+	endpoint.cid_generator = Some(match &config.cid_generator {
+		Some(generator) => generator.clone(),
+		None => {
+			let mut cids = kuic::RandomConnectionIdGenerator::default();
+			if let Some(shard) = shard {
+				cids.set_shard(shard.index(), shard.count())
+					.set_generations(shard.generations());
+			}
+			Arc::new(cids)
 		}
-		Box::new(cids)
-	}));
-	config
+	});
+	endpoint
 }
 
 /// Dial as `config` says.
@@ -227,5 +230,22 @@ mod tests {
 		over.limits.stream_receive_window = NonZeroU64::new(u64::MAX);
 		let err = transport_config(&over).expect_err("past a varint");
 		assert!(err.to_string().contains("stream_receive_window"), "{err}");
+	}
+
+	/// A caller's generator issues every id, and the fixed bit stays ungreased for whatever
+	/// steers by it, with or without a shard; only an unsteered default endpoint greases.
+	#[test]
+	fn a_custom_generator_keeps_the_fixed_bit() {
+		use std::sync::Arc;
+
+		let generator: Arc<dyn kuic::CidGenerator> = Arc::new(kuic::RandomConnectionIdGenerator::new(12));
+		let mut config = crate::quic::endpoint::Config::default();
+		config.cid_generator = Some(generator.clone());
+		let endpoint = super::endpoint_config(None, &config, None);
+		assert!(!endpoint.grease_quic_bit);
+		assert!(Arc::ptr_eq(endpoint.cid_generator.as_ref().unwrap(), &generator));
+
+		let default = super::endpoint_config(None, &crate::quic::endpoint::Config::default(), None);
+		assert!(default.grease_quic_bit);
 	}
 }

@@ -35,11 +35,13 @@ mod driver;
 
 pub use driver::{Connection, recv, send};
 pub use endpoint::Endpoint;
+pub use kuic::{CidGenerator, ConnectionId, RandomConnectionIdGenerator};
 /// The flow-control limits and bitrate caps a live connection can change; see
 /// [`Connection::set_limits`].
 pub use kuic::{KeepAlive, KeepAliveError, Limits, LimitsError, Rate};
 /// Stream identity, and the varint every QUIC code is.
 pub use kuic::{VarInt, stream};
+pub use kuic_sock::shard::Shard;
 
 /// Why a connection could not be set up or has ended.
 ///

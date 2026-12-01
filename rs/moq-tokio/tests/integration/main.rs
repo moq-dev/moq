@@ -5,6 +5,7 @@
 
 mod backend;
 mod broadcast;
+mod cids;
 mod close_code;
 mod datagram_delivery;
 mod datagram_tracks;

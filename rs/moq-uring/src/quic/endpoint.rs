@@ -64,6 +64,14 @@ pub struct Config {
 	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
 	/// endpoint's dials use.
 	pub provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+
+	/// The generator for every connection ID the endpoint issues, in place of random ones naming
+	/// the socket's shard, if any.
+	///
+	/// A socket in a steered group still needs IDs naming its shard (wrap a
+	/// [`RandomConnectionIdGenerator`](super::RandomConnectionIdGenerator) configured from it).
+	/// Either way the endpoint never greases the QUIC fixed bit, which steering reads.
+	pub cid_generator: Option<std::sync::Arc<dyn super::CidGenerator>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -76,6 +84,7 @@ impl std::fmt::Debug for Config {
 			.field("handshake", &self.handshake)
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
 			.field("provider", &self.provider)
+			.field("cid_generator", &self.cid_generator.is_some())
 			.finish()
 	}
 }
@@ -89,6 +98,7 @@ impl Default for Config {
 			handshake: Default::default(),
 			reset_secret: None,
 			provider: None,
+			cid_generator: None,
 		}
 	}
 }

@@ -109,10 +109,7 @@ impl Endpoint {
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
-		let endpoint = kuic::endpoint::Endpoint::new(
-			super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider),
-			true,
-		)?;
+		let endpoint = kuic::endpoint::Endpoint::new(super::endpoint_config(socket.shard(), &config, server), true)?;
 
 		let inner = Rc::new(Inner {
 			admission: config.admission,

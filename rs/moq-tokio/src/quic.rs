@@ -10,6 +10,7 @@
 //! Not every backend honors every knob, see the field docs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::Duration as CliDuration;
@@ -38,6 +39,46 @@ pub mod web;
 	reason = "parts serve only the tests the `test-support` feature publishes it for"
 )]
 pub(crate) mod web;
+
+pub use kuic::{CidGenerator, ConnectionId, RandomConnectionIdGenerator};
+pub use kuic_sock::shard::Shard;
+
+/// Builds the connection ID generator each QUIC endpoint of a listener issues its IDs from
+/// (`listen::Config::cids`).
+///
+/// Called once per endpoint with its worker index (0 for a single-socket listener) and, for a
+/// member of a reuseport group this process bound or adopted, the [`Shard`] its IDs must name for
+/// the group's steering filter to deliver their packets back to it. To observe every issued ID
+/// without encoding the shard twice, wrap a [`RandomConnectionIdGenerator`] configured with
+/// [`set_shard`](RandomConnectionIdGenerator::set_shard) and
+/// [`set_generations`](RandomConnectionIdGenerator::set_generations) from that shard.
+#[derive(Clone)]
+pub struct Cids(Arc<dyn Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync>);
+
+impl Cids {
+	/// Call `build` for each endpoint's generator.
+	pub fn new(build: impl Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync + 'static) -> Self {
+		Self(Arc::new(build))
+	}
+
+	/// The generator for worker `worker`, a member of `shard` when the group is steered by shard.
+	pub fn build(&self, worker: u16, shard: Option<Shard>) -> Arc<dyn CidGenerator> {
+		(self.0)(worker, shard)
+	}
+}
+
+/// Every endpoint shares the one generator.
+impl From<Arc<dyn CidGenerator>> for Cids {
+	fn from(generator: Arc<dyn CidGenerator>) -> Self {
+		Self::new(move |_, _| generator.clone())
+	}
+}
+
+impl std::fmt::Debug for Cids {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Cids")
+	}
+}
 
 /// The routable server ID a QUIC-LB load balancer encodes into connection IDs.
 ///

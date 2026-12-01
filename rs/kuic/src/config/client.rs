@@ -6,8 +6,8 @@ use rustls::client::WebPkiServerVerifier;
 
 use crate::crypto::rustls::QuicClientConfig;
 use crate::{
-	MAX_CID_SIZE, RandomConnectionIdGenerator, TokenMemoryCache, TokenStore, Version,
-	cid_generator::ConnectionIdGenerator, crypto, shared::ConnectionId, transport,
+	MAX_CID_SIZE, RandomConnectionIdGenerator, TokenMemoryCache, TokenStore, Version, cid_generator::CidGenerator,
+	crypto, shared::ConnectionId, transport,
 };
 
 /// Configuration for outgoing connections

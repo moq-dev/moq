@@ -154,6 +154,33 @@ fn reconnect() {
 	});
 }
 
+/// A single-socket listener issues every connection ID from the embedder's generator, built
+/// once for worker 0 with no shard, since nothing steers its socket by one.
+#[test]
+fn a_listener_issues_its_ids_from_the_embedders_generator() {
+	kio::clock::sim::run(async {
+		let network = Network::new(0);
+		let addr = server_addr(1);
+		let recorder = crate::cids::Recorder::default();
+		let mut server = Server::with_cids(&network, addr, identity(), Some(recorder.cids())).await;
+		let (connection, _publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let _connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("the dial failed");
+		let _session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
+			.await
+			.expect("never connected")
+			.expect("the server stopped");
+
+		let built = recorder.built();
+		assert_eq!(built.len(), 1, "one endpoint, one generator: {built:?}");
+		assert_eq!((built[0].worker, built[0].shard), (0, None));
+		// The handshake's ID and the spares issued with NEW_CONNECTION_ID.
+		assert!(built[0].issued().len() >= 2, "issued {:?}", built[0].issued());
+	});
+}
+
 /// A server accepting on a simulated host, collecting what its sessions publish
 struct Server {
 	addr: SocketAddr,
@@ -179,8 +206,19 @@ impl Server {
 	}
 
 	async fn with_identity(network: &Network, addr: SocketAddr, tls: moq_tokio::tls::Serve) -> Self {
+		Self::with_cids(network, addr, tls, None).await
+	}
+
+	/// A server issuing its connection IDs from `cids`, else the default generator
+	async fn with_cids(
+		network: &Network,
+		addr: SocketAddr,
+		tls: moq_tokio::tls::Serve,
+		cids: Option<moq_tokio::quic::Cids>,
+	) -> Self {
 		let mut config = moq_tokio::server::Config::default();
 		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
+		config.listen.cids = cids;
 		config.tls = Some(tls);
 		config.sim = Some(network.host(addr.ip()));
 		let mut listener = config.init().expect("init server").listen().await.expect("listen");

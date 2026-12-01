@@ -113,6 +113,11 @@ relay.with_web(web).run().await?;
   picks the source address, which the peer may not accept. It is `None` once
   taken, and unless the tokio runtime serves QUIC: on a stream-only relay, and
   with `runtime.io_uring`, whose workers do not split the port yet.
+- To steer the relay's QUIC packets yourself, such as across processes sharing a port, set
+  `config.listen.cids` and `config.cluster.listen.cids` to a `moq_relay::Cids`: it builds each
+  endpoint's `CidGenerator` from the worker's index and, on a relay-bound worker group, the
+  `Shard` its IDs must name. Wrap a `RandomConnectionIdGenerator` configured with `set_shard`
+  to keep that steering while reading every ID issued. Neither combines with `listen.lb.id`.
 - To serve RTMP on the web ports, take `relay.rtmp()` (`None` once taken) and
   pass each accepted stream to `moq_rtmp::Request::handshake`. The HTTP and HTTPS
   listeners hand it plaintext RTMP, and RTMPS (TLS with no ALPN) already

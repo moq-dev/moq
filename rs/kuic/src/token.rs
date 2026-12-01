@@ -438,7 +438,7 @@ mod test {
 	fn retry_token_sanity() {
 		use crate::Duration;
 		use crate::MAX_CID_SIZE;
-		use crate::cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator};
+		use crate::cid_generator::{CidGenerator, RandomConnectionIdGenerator};
 
 		use std::net::Ipv6Addr;
 

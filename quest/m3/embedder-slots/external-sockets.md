@@ -14,9 +14,9 @@ listeners (`--listen-tcp-bind`, `--listen-unix-bind`), and the internal HTTP
 listener (`--internal-listen`), without requiring `runtime.workers` or
 `handoff.supervise` and without breaking `runtime::Config::workers`,
 `Relay::load(config)`, or `moq_tokio::worker::Workers::sockets()`. Multi-worker
-socket vectors use the single per-worker `CidGenerator` callback seam from
-`cid-generator.md` (receiving `(worker_index, None)`, never optional per-socket
-metadata), fail loud if no generator is supplied, and turn `grease_quic_bit`
+socket vectors use the single per-worker `CidGenerator` callback seam,
+`listen.cids` (`moq_tokio::quic::Cids`, receiving `(worker_index, None)`, never
+optional per-socket metadata), fail loud if no generator is supplied, and turn `grease_quic_bit`
 off on `io_uring`. Combining externally bound sockets with `handoff.socket`,
 passing an empty worker vector or a mismatched explicit `Workers::Count`,
 passing a single QUIC socket when worker mode is enabled, or supplying a socket
@@ -45,8 +45,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     (for example `ExternalWorkers` / `ExternalGroup` on Linux) sharing the
     internal `Worker` / `Member` / `Spawner` serving machinery to accept
     caller-supplied `Vec<std::net::UdpSocket>` paired with the per-worker
-    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback from
-    `cid-generator.md` (invoked with `(worker_index, None)`; fail loud if the
+    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback in
+    `listen.cids` (`moq_tokio::quic::Cids`, invoked with `(worker_index, None)`; fail loud if the
     vector is empty, if sockets do not share one local address, or if no
     generator is supplied) in place of calling `kuic_sock::shard::bind`.
 - **`moq-uring` and `rs/moq-relay/src/uring.rs`**:
@@ -122,8 +122,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 - **Release timing**: although this quest's own public API additions are
   additive (`Relay::load(config)`, `runtime::Config::workers: Workers`, and
   `Workers::sockets()` / `Group::sockets()` stay unchanged), it requires
-  `cid-generator.md`, which breaks `kuic::ConnectionIdGenerator`. Schedule
-  both quests in the post-cut API-break phase (`m2` after the `0.22.0` cut) so
+  the `CidGenerator` seam, which broke `kuic::ConnectionIdGenerator`. Schedule
+  it in the post-cut API-break phase (`m2` after the `0.22.0` cut) so
   the re-sort never places this quest in `m1` with an `m2` prerequisite (per
   `/quest/README.md`).
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
@@ -138,7 +138,3 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   per-worker `CidGenerator`, and a socket supplied for a disabled listener
   (single QUIC socket on a stream-only relay without QUIC workers, and unset
   `cluster.listen.bind`).
-
-## Required
-
-- [Composable CidGenerator](/quest/m3/embedder-slots/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets

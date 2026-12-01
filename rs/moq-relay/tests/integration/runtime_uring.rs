@@ -147,10 +147,12 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
-	let relay = Relay::load(uring_config(&cert, &key))
-		.await
-		.expect("load relay")
-		.with_signals(false);
+	let mut config = uring_config(&cert, &key);
+	// Each worker's IDs come from the embedder's generator, which must name the worker's shard
+	// for the steered group to deliver its packets back.
+	let (cids, issued) = crate::counting_cids();
+	config.listen.cids = Some(cids);
+	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 
 	// The stock loop serves everything: the uring workers own QUIC, the shared
@@ -224,6 +226,16 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 	}
 
 	assert!(!running.is_finished(), "the relay stopped while serving");
+
+	let mut built = issued.lock().unwrap().clone();
+	built.sort_by_key(|((worker, _), _)| *worker);
+	assert_eq!(built.len(), usize::from(WORKERS), "one generator per worker: {built:?}");
+	for (worker, ((built_for, shard), _)) in (0..WORKERS).zip(&built) {
+		let shard = shard.expect("a relay-bound worker names its shard");
+		assert_eq!((*built_for, shard.index(), shard.count()), (worker, worker, WORKERS));
+	}
+	let total: usize = built.iter().map(|(_, issued)| issued).sum();
+	assert!(total >= 5, "five sessions, but the workers issued {total} IDs");
 
 	drop(track);
 	drop(broadcast);

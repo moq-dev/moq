@@ -65,6 +65,12 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+
+	/// Builds the generator for the connection IDs the cluster listener issues, as
+	/// `listen.cids` does for `--listen`. Set by the embedding binary, not configured.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub cids: Option<moq_tokio::quic::Cids>,
 }
 
 impl Config {
@@ -76,6 +82,7 @@ impl Config {
 				self.cert.is_empty() && self.key.is_empty() && self.root.is_empty(),
 				"--cluster-listen-cert, --cluster-listen-key, and --cluster-listen-root need --cluster-listen"
 			);
+			anyhow::ensure!(self.cids.is_none(), "cluster.listen.cids needs --cluster-listen");
 			return Ok(());
 		}
 		anyhow::ensure!(
@@ -91,7 +98,8 @@ impl Config {
 
 	/// The cluster listener's accept side, or `None` when unset: `public`'s
 	/// versions, timeout, and reset secret, with this address and identity and
-	/// none of its stream listeners, preferred addresses, or QUIC-LB encoding.
+	/// none of its stream listeners, preferred addresses, QUIC-LB encoding, or connection ID
+	/// generators (it takes its own).
 	pub(crate) fn server(&self, public: &moq_tokio::listen::Config) -> Option<moq_tokio::listen::Config> {
 		let bind = self.bind.clone()?;
 		let mut listen = public.clone();
@@ -104,6 +112,7 @@ impl Config {
 		listen.preferred_v4 = None;
 		listen.preferred_v6 = None;
 		listen.lb = Default::default();
+		listen.cids = self.cids.clone();
 		let mut tls = moq_tokio::tls::Listen::default();
 		tls.cert = self.cert.clone();
 		tls.key = self.key.clone();
@@ -124,6 +133,7 @@ mod tests {
 			cert: vec!["cluster.crt".into()],
 			key: vec!["cluster.key".into()],
 			root: vec!["ca.pem".into()],
+			cids: None,
 		}
 	}
 

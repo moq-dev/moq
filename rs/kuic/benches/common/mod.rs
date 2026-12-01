@@ -25,7 +25,7 @@ use criterion::{
 use kio::clock::Instant;
 use kongest::{Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent};
 use kuic::{
-	ConnectionId, ConnectionIdGenerator, RandomConnectionIdGenerator, VarInt, client,
+	CidGenerator, ConnectionId, RandomConnectionIdGenerator, VarInt, client,
 	connection::Connection,
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received as Inbound},
 	fuzz::Plaintext,
@@ -461,11 +461,9 @@ impl Pair {
 		// on both sides of a comparison.
 		let mut server_endpoint = endpoint::Config::default();
 		server_endpoint.rng_seed = Some([0xff; 32]);
-		server_endpoint.cid_generator = Some(Arc::new(move || {
-			Box::new(Recording {
-				inner: RandomConnectionIdGenerator::new(8),
-				log: log.clone(),
-			})
+		server_endpoint.cid_generator = Some(Arc::new(Recording {
+			inner: RandomConnectionIdGenerator::new(8),
+			log,
 		}));
 		server_endpoint.server = Some(server_config(setup.server_receive_window));
 		let server = Endpoint::new(server_endpoint, false).unwrap();
@@ -488,7 +486,7 @@ impl Pair {
 			let mut seed = [0; 32];
 			seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
 			config.rng_seed = Some(seed);
-			config.cid_generator = Some(Arc::new(move || Box::new(RandomConnectionIdGenerator::new(cid_len))));
+			config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(cid_len)));
 			let mut endpoint = Endpoint::new(config, false).unwrap();
 			let port = 10_000 + u16::try_from(index).expect("too many clients");
 			let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port);
@@ -800,8 +798,8 @@ struct Recording {
 	log: Arc<Mutex<Vec<ConnectionId>>>,
 }
 
-impl ConnectionIdGenerator for Recording {
-	fn generate_cid(&mut self) -> ConnectionId {
+impl CidGenerator for Recording {
+	fn generate_cid(&self) -> ConnectionId {
 		let cid = self.inner.generate_cid();
 		self.log.lock().unwrap().push(cid);
 		cid

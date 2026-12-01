@@ -68,7 +68,7 @@ pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportE
 use kongest as congestion;
 
 mod cid_generator;
-pub use crate::cid_generator::{ConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator};
+pub use crate::cid_generator::{CidGenerator, RandomConnectionIdGenerator};
 
 mod token;
 use token::ResetToken;
