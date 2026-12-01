@@ -16,7 +16,8 @@ When an `@moq/net` session's `keepAlive` reports its peer `stale`, that session'
   - Existing routes and routes announced while stale rank as draining.
   - On recovery, clear only the local stale mark, keeping any GOAWAY or upstream drain.
 - Make the tracked drain state the one value both new routes and the run read, so a flip between passes cannot strand a route draining. Rust's fixes in #9838 for `lite/subscriber.rs` `Announced` and `ietf/subscriber.rs` `drain_route` show the two races to avoid.
-- Test on lite-06, lite-07 and moq-transport: stale demotes, heard again restores, and a GOAWAY outlasts recovery.
+- Expose a public reader for a route that starts or stops draining while it stays present. Today `origin.routes()` delivers drain transitions, but it is `@internal`, and the public `announced()` listing drops `update` events (`js/net/src/announced.ts`). So a JS caller sees `RouteInfo.draining` only as it stood when the path first appeared. Rust's `OriginConsumer::routes()` is public, so mirror it, with a public event type that carries `RouteInfo` instead of the internal `WireRoute`. Deferred here from [#9838](https://github.com/moq-dev/moq/pull/9838) by the maintainer, 2026-12-01.
+- Test on lite-06, lite-07 and moq-transport: stale demotes, heard again restores, and a GOAWAY outlasts recovery. Observe both drain transitions through the public reader.
 
 ## Related
 
