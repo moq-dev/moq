@@ -1,11 +1,12 @@
-# [M] A stats tick costs what moved, not the whole snapshot
+# [M] Encode a stats bucket's changed rows, not the whole snapshot
 
 ## Goal
 
-A relay's stats tick costs in proportion to the paths whose counters moved, not to every path it
-holds, while the bucket track's JSON stays byte-for-byte what readers get today.
-`rs/moq-stats/benches/producer_tick.rs` shows it: the `10pct` cases cost well under their snapshot
-size, and an idle tick costs close to nothing.
+A stats tick's bucket encoding (serializing the bucket body and diffing it into a merge patch)
+costs in proportion to the rows that changed on this tick, not to every row the bucket holds,
+while the bucket track's JSON stays byte-for-byte what readers get today. The rest of the tick
+(`Registry::report` reading every held `(path, tier)`, rebuilding the bucket's rows) still scales
+with held entries and is out of scope.
 
 ## Plan
 
@@ -22,7 +23,11 @@ never skips a path. Candidates, to measure against each other:
 
 - memoize per row: let moq-json's memo settle unchanged entries below the root, or encode the
   bucket's rows where the memo already reaches;
-- build the merge patch straight from the rows the producer knows moved
-  (`NodePublisher::collect`'s `observe`), and serialize the full body only when a group opens.
+- build the merge patch straight from the rows whose readout changed on this tick, and serialize
+  the full body only when a group opens. `SlotState::observe` cannot pick them: it stays true once
+  a side ever moved, so it would include rows unchanged this tick.
+
+First split the tick's cost so the bench reports bucket encoding apart from the registry readout
+and row rebuild, then judge each candidate against the encoding share alone.
 
 The JSON shape is public (`js/stats` and moq-stats' readers parse it), so neither may change it.

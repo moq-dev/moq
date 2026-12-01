@@ -489,7 +489,7 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
   bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole snapshot, so a tick costs
   in proportion to its bytes. Leaving the field empty with the rest of #10013 in place counts
   120.29M, so its locked readout costs nothing measurable. The whole-snapshot rescan predates
-  #10013 and is now [a follow-up](/quest/m3/stats-tick-rescan.md).
+  #10013 and is now [a follow-up](/quest/m4/stats-tick-rescan.md).
 - `annexb-export-bytes/1tracks-64frames/4096` and `annexb-export-queued-groups/64/1`: an export of
   64 one-frame groups went from 3.747M to 4.164M (+11.1%) in two steps, both costs per group a
   reader reads (a one-group export moved 0.7%):
@@ -502,7 +502,8 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
     that bounds a reader's records on sparse keys, spread over record `BTreeMap` work and
     `window::Budget` clones with no single spot to trim.
 
-  [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), merged since, adds 179k more (4.162M
-  to 4.341M, +4.3%), under the 10% screen.
+  [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds
+  179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. Each count above is
+  of the named commit's own build, so the same code reads a few thousand apart between builds.
 
 Nightly's next base carries these costs, so it will not flag them again.
