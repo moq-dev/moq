@@ -19,9 +19,14 @@ What remains:
   release-plz then proposes `0.1.3` and publishes it through moq-nvenc's
   existing trusted publisher for `release-rs.yml`. Check: `cargo info
   moq-nvenc` shows `0.1.3` and names kodecs-nvenc.
-- The maintainer adds kodecs-nvenc's trusted publisher (crates.io settings need a
-  login): repository moq-dev/kodecs, workflow `release.yml`, environment
-  `publish`. Check: https://crates.io/crates/kodecs-nvenc/settings lists it.
 
 Public API: `moq-nvenc` is replaced by `kodecs-nvenc`, with the same API under the
 new crate name. Wire: none.
+
+## Waiting
+
+- Maintainer (action): add kodecs-nvenc's crates.io trusted publisher
+  (repository moq-dev/kodecs, workflow `release.yml`, environment `publish`).
+  kodecs-nvenc 0.1.0 is on crates.io, published with a token, so its next
+  release needs this; crates.io settings need the owner's login, so no agent
+  can do it. Check: https://crates.io/crates/kodecs-nvenc/settings lists it.
