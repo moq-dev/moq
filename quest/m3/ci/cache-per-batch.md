@@ -23,7 +23,7 @@ Every run re-signs and re-uploads roots and refreshes the age of the whole closu
 
 Guidance:
 
-- Trigger Cache from [the batch](/quest/m3/ci/batch-schedule.md) as its first stage, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
+- Trigger Cache from [the batch](/quest/m0/nightly-batch.md) as its first stage, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
 - In a batch, pass the commit the Cache job published to Smoke as an input, since a lookup of completed runs would find an older batch or an idle tick while this one is still running. `cache-rev`, which filters `--event push` today, stays for a standalone Smoke dispatch: it finds the newest successful Cache publication, whether it ran in a batch or by dispatch, and keeps failing loudly when there is none.
 - With one run per batch, the `Runtime` concurrency group cancels nothing. Keep a group so a manual dispatch cannot overlap a batch.
 - B2's lifecycle expires objects 14 days after their last refresh (`infra/nix/lifecycle.json`). Four batches a day refresh well inside that.
@@ -33,7 +33,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Heavy suites run in 6-hour batches](/quest/m3/ci/batch-schedule.md) - the batch trigger Cache moves to
+- [Adopt the shared nightly batch](/quest/m0/nightly-batch.md) - the batch trigger Cache moves to
 
 ## Related
 
