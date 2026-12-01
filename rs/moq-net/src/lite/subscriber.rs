@@ -15664,6 +15664,16 @@ fn withdrawn(serve: &TrackServe, waiter: &kio::Waiter) -> bool {
 		.is_some_and(|route| route.poll_closed(waiter).is_ready())
 }
 
+/// Whether `group` is open and has readers, registering `waiter` for when either changes.
+fn still_read(group: &mut group::Demand, waiter: &kio::Waiter) -> bool {
+	while let Poll::Ready(wanted) = group.poll_wanted_changed(waiter) {
+		if !wanted.unwrap_or(false) {
+			return false;
+		}
+	}
+	true
+}
+
 /// An answered TRACK stream, kept open as interest in the track: the publisher holds the
 /// track for us until we FIN it, which dropping this does. Held until the SUBSCRIBE that
 /// follows has its first response, or until nobody wants this copy, so demand never
@@ -15715,9 +15725,10 @@ struct ServeLoop {
 	/// A demand or fill change that arrived while an update was still flushing, applied once
 	/// that one is on the wire.
 	deferred: bool,
-	/// History groups the subscription is still delivering to a reader when nothing asks
-	/// for it any more: its cancel waits for them, since it would cut them mid-stream.
-	draining: Vec<group::Consumer>,
+	/// History groups the subscription is still delivering to their own readers when
+	/// nothing asks for it any more: its cancel waits until they close or those readers
+	/// leave, since it would cut them mid-stream.
+	draining: Vec<group::Demand>,
 }
 
 #[expect(
@@ -16101,10 +16112,11 @@ impl ServeLoop {
 		pref.is_none() && self.range_fills.ask.is_empty()
 	}
 
-	/// Whether the active subscription is still delivering a history group someone reads,
-	/// within the history the copy reached, which cancelling it would cut: such
-	/// a read leaves the demand once the copy reached it, but waits on the stream already
-	/// arriving. Keeps those groups in `draining` until they close. Costs the groups the
+	/// Whether the active subscription is still delivering a history group that has readers,
+	/// within the history the copy reached, which cancelling it would cut: such a read
+	/// leaves the demand once the copy reached it, but waits on the stream already
+	/// arriving. Only the group's own readers count, so a reader elsewhere in the track never
+	/// holds the subscription for it. Keeps those groups in `draining`. Costs the groups the
 	/// cache holds in what the subscription feeds.
 	fn drains(&mut self) -> bool {
 		self.draining.clear();
@@ -16114,22 +16126,13 @@ impl ServeLoop {
 		let Some(reached) = self.serving.reached_end() else {
 			return false;
 		};
-		if !self.demand.wanted() {
-			return false;
-		}
 		let fed = match active.fed() {
 			track::Fed::All => std::iter::once(0..reached).collect(),
 			track::Fed::Groups(fed) => fed,
 		};
-		let waiter = kio::Waiter::noop();
 		for run in fed.overlapping(&(0..reached)) {
-			for key in self.edge.cached_groups(run.start..run.end.min(reached)) {
-				if let Some(group) = self.edge.peek_group(key)
-					&& group.poll_closed(&waiter).is_pending()
-				{
-					self.draining.push(group);
-				}
-			}
+			let groups = self.serving.group_demands(run.start..run.end.min(reached));
+			self.draining.extend(groups.into_iter().filter(group::Demand::wanted));
 		}
 		!self.draining.is_empty()
 	}
@@ -16762,12 +16765,10 @@ impl ServeLoop {
 						}
 					}
 
-					// A cancel waiting on the history groups still arriving goes once they close, or
-					// once nobody reads the track.
+					// A cancel waiting on the history groups still arriving goes once each closes or
+					// its readers leave.
 					if !self.draining.is_empty() {
-						let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
-						self.draining
-							.retain(|group| read && group.poll_closed(waiter).is_pending());
+						self.draining.retain_mut(|group| still_read(group, waiter));
 						if self.draining.is_empty() {
 							let pref = self.serving.subscription();
 							if let Err(err) = self.begin(serve, pref) {

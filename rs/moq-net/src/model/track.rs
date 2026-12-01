@@ -7031,6 +7031,16 @@ impl Producer {
 		self.state.read().reached_end()
 	}
 
+	/// Reader demand on each group the cache holds and still serves in `span`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn group_demands(&self, span: ops::Range<u64>) -> Vec<group::Demand> {
+		let state = self.state.read();
+		(state.lookup.range(span))
+			.filter(|(_, slot)| slot.serves_end())
+			.map(|(_, slot)| slot.serving().demand())
+			.collect()
+	}
+
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
