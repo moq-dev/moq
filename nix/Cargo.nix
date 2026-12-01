@@ -340,16 +340,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-nvenc" = rec {
-      packageId = "moq-nvenc";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-nvenc";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-relay" = rec {
       packageId = "moq-relay";
       build = internal.buildRustCrateWithFeatures {
@@ -16186,6 +16176,34 @@ rec {
         ];
 
       };
+      "kodecs-nvenc" = rec {
+        crateName = "kodecs-nvenc";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0vvshm8sq2wkwvkk7ryh3fy7rr150dz44ylpdpc1fzmgbm52cavg";
+        libName = "kodecs_nvenc";
+        dependencies = [
+          {
+            name = "cudarc";
+            packageId = "cudarc";
+            usesDefaultFeatures = false;
+            features = [
+              "driver"
+              "fallback-dynamic-loading"
+              "cuda-12020"
+            ];
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -20535,43 +20553,6 @@ rec {
         ];
 
       };
-      "moq-nvenc" = rec {
-        crateName = "moq-nvenc";
-        version = "0.1.2";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-nvenc;
-        };
-        libName = "moq_nvenc";
-        dependencies = [
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            features = [
-              "driver"
-              "fallback-dynamic-loading"
-              "cuda-12020"
-            ];
-          }
-          {
-            name = "libloading";
-            packageId = "libloading 0.9.1";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-relay" = rec {
         crateName = "moq-relay";
         version = "0.17.2";
@@ -22640,6 +22621,12 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-nvenc";
+            packageId = "kodecs-nvenc";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22669,12 +22656,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-nvenc";
-            packageId = "moq-nvenc";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "moq-v4l";
@@ -22912,7 +22893,7 @@ rec {
           "nvidia" = [
             "dep:ash"
             "dep:cudarc"
-            "dep:moq-nvenc"
+            "dep:kodecs-nvenc"
             "dep:libloading"
           ];
           "openh264" = [

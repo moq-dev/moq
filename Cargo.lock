@@ -3702,6 +3702,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-nvenc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f2b264a5daf7e17d86d977a427e0325e47cbc1bd0e733e7e6930bac51857a6f"
+dependencies = [
+ "cudarc",
+ "libloading 0.9.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.0"
 dependencies = [
@@ -4643,16 +4654,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-nvenc"
-version = "0.1.2"
-dependencies = [
- "cudarc",
- "libloading 0.9.1",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-relay"
 version = "0.17.2"
 dependencies = [
@@ -5030,13 +5031,13 @@ dependencies = [
  "h264-reader",
  "hang",
  "kio",
+ "kodecs-nvenc",
  "libc",
  "libloading 0.9.1",
  "libvpx-native-sys",
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
- "moq-nvenc",
  "moq-v4l",
  "moq-vaapi",
  "ndk",
