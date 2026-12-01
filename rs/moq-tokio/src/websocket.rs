@@ -230,7 +230,7 @@ fn heartbeat(session: &qmux::Config, alpn: &str) -> qmux::ws::Ping {
 		.iter()
 		.find(|version| alpn == version.alpn() || alpn.starts_with(version.prefix()))
 		.is_some_and(|version| version.uses_records());
-	if let Some(idle) = session.idle_timeout.filter(|idle| probes && *idle > heartbeat.timeout) {
+	if let Some(idle) = session.idle_timeout.filter(|idle| probes && *idle >= heartbeat.timeout) {
 		heartbeat.timeout = idle + heartbeat.interval;
 	}
 	heartbeat
@@ -1052,7 +1052,8 @@ mod tests {
 
 	/// A `[quic]` keep-alive raises an accepted session's QMux idle timeout to its hard limit,
 	/// rounded up to whole milliseconds. The heartbeat then waits a ping interval past it on a
-	/// version that probes, and keeps its default deadline on qmux-00, which cannot.
+	/// version that probes, even at the default, and keeps its default deadline on qmux-00,
+	/// which cannot.
 	#[test]
 	fn accepted_timers_follow_the_keep_alive() {
 		let secs = |secs: u64| std::time::Duration::from_secs(secs);
@@ -1074,8 +1075,14 @@ mod tests {
 		}
 		assert_eq!(heartbeat(&session, "qmux-00.moq-lite-05").timeout, default.timeout);
 
+		// Without a keep-alive the QMux idle timeout equals the default deadline, and still gets
+		// the margin, so the two never race.
 		let unprobed = crate::qmux_config(&crate::quic::Resolved::default());
-		assert_eq!(heartbeat(&unprobed, "qmux-02.moq-lite-05").timeout, default.timeout);
+		assert_eq!(unprobed.idle_timeout, Some(default.timeout));
+		assert_eq!(
+			heartbeat(&unprobed, "qmux-02.moq-lite-05").timeout,
+			default.timeout + default.interval
+		);
 	}
 
 	#[test]

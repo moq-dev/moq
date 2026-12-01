@@ -2983,7 +2983,9 @@ impl Subscriber {
 		}
 		let mut route = entry.route.clone();
 		route.draining = self.draining.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route)?);
+		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		// Stored as forwarded, so `drain_route` compares against what readers see.
+		entry.route = route;
 		entry.generation += 1;
 		tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace authorized again");
 		Ok(Some(entry.generation))
@@ -3304,8 +3306,10 @@ impl RunRoute {
 		let mut last = self.demoted.unwrap_or_else(|| !this.draining.is_set());
 		while let Poll::Ready(draining) = this.draining.poll_changed(waiter, last) {
 			last = draining;
-			this.drain_route(path, draining);
 		}
+		// Every pass, not only on an observed change: a namespace attached since the last one
+		// sampled the signal itself, possibly mid-flip.
+		this.drain_route(path, last);
 		self.demoted = Some(last);
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
@@ -11367,6 +11371,56 @@ mod tests {
 		assert!(
 			!state.broadcasts[&a].route.draining,
 			"the older advert kept a cleared drain"
+		);
+	}
+
+	/// A namespace advertised while the peer was stale, which is heard again before the
+	/// route's run next looks, is undrained by that pass though the run saw no change.
+	#[kio::test]
+	async fn an_advert_attached_mid_flip_follows_the_signal() {
+		use crate::transport::Liveness;
+
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let liveness = kio::Producer::new(Liveness::Live);
+		subscriber.draining = crate::goaway::Draining::new(Default::default(), Some(liveness.consume()));
+		let set = |now: Liveness| *liveness.write().ok().expect("a consumer") = now;
+
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		let generation = subscriber.state.lock().broadcasts[&a].generation;
+		let mut run = RunRoute::new(subscriber.clone(), a.clone(), generation);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		set(Liveness::Stale);
+		subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		assert!(subscriber.state.lock().broadcasts[&a].route.draining);
+		set(Liveness::Live);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		assert!(
+			!subscriber.state.lock().broadcasts[&a].route.draining,
+			"the advert kept the drain it sampled"
 		);
 	}
 
