@@ -1193,6 +1193,81 @@ mod tests {
 		connecting.abort();
 	}
 
+	/// On io_uring workers, a transport admitted before a pause holds the pause drain through
+	/// a stalled auth decision and the session it then serves, and one whose decision is
+	/// still pending at the pause deadline is abandoned there, all without ending the relay.
+	#[tokio::test]
+	async fn a_pause_waits_for_pending_admissions_until_its_deadline() {
+		use futures::FutureExt;
+		moq_tokio::crypto::install_default();
+		if let Err(moq_uring::Error::Unsupported(reason)) = moq_uring::Worker::new(Default::default())
+			&& std::env::var_os("CI_STRICT").is_none()
+		{
+			eprintln!("skipping io_uring relay test: {reason}");
+			return;
+		}
+
+		let mut config = crate::Config::default();
+		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.tls.generate = vec!["localhost".into()];
+		config.runtime.workers = crate::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
+		config.runtime.pin = false;
+		config.runtime.io_uring = true;
+		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let port = relay.quic_addr().unwrap().port();
+		let mut admissions = relay.admissions().unwrap();
+		let trigger = relay.shutdown_trigger().clone();
+		let shutdown = relay.shutdown().clone();
+		let ready = relay.ready();
+		let running = tokio::spawn(relay.run());
+		ready.wait().await.expect("relay ready");
+
+		let mut client = moq_tokio::connect::Config::default();
+		client.tls.insecure = Some(true);
+		client.bind = Some("127.0.0.1:0".parse().unwrap());
+		let client = client.init(Default::default()).unwrap().with_reconnect(false);
+		let url: url::Url = format!("moql://127.0.0.1:{port}/pause").parse().unwrap();
+		let served = tokio::spawn(client.clone().connect(url.clone()));
+		let first = admissions.next().await.unwrap();
+		let stalled = tokio::spawn(client.connect(url));
+		let mut second = admissions.next().await.unwrap();
+
+		let window = std::time::Duration::from_secs(1);
+		assert!(trigger.pause(window));
+		let drained = {
+			let shutdown = shutdown.clone();
+			tokio::spawn(async move { shutdown.paused_drained().await })
+		};
+		assert!(!drained.is_finished(), "a pause ignored a pending admission");
+
+		// Granted after the pause: served, sent the pause's GOAWAY, and gone.
+		let all = moq_auth::Prefix::all;
+		let (_lease, consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
+		first.grant(consumer);
+		let connection = served.await.unwrap().expect("a decision granted after the pause");
+		connection.closed().await.expect("left on the pause's GOAWAY");
+		assert!(!drained.is_finished(), "a pause ignored a stalled admission");
+
+		// Only timers decide what follows.
+		tokio::time::pause();
+		kio::clock::timeout(window + std::time::Duration::from_secs(1), second.abandoned())
+			.await
+			.expect("the admission outlived the pause deadline");
+		kio::clock::timeout(std::time::Duration::from_secs(1), drained)
+			.await
+			.expect("the pause drain outlived its last admission")
+			.unwrap();
+		assert!(
+			shutdown.clone().started().now_or_never().is_none(),
+			"a pause started the shutdown"
+		);
+		assert!(!running.is_finished(), "a pause ended the relay");
+
+		trigger.start();
+		running.await.unwrap().unwrap();
+		stalled.abort();
+	}
+
 	/// `listen.timeout` bounds admission on the io_uring listener too: a decision
 	/// that never comes is abandoned at the handshake deadline.
 	#[tokio::test]

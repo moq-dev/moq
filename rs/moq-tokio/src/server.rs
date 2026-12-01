@@ -12,7 +12,7 @@ use crate::{Error, Transport};
 use moq_net::Session;
 use url::Url;
 
-pub use kuic_sock::admission::{Admission, Admitted};
+pub use kuic_sock::admission::{Admission, Admitted, Pause, Window};
 
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
 // the stream listeners hand back an already-built `Request`.

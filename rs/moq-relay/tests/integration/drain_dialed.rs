@@ -387,3 +387,56 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 	c.stop().await;
 	a.stop().await;
 }
+
+/// Resolve once `node` has `sessions` open, accepted and dialed.
+async fn sessions(node: &Node, sessions: u64) {
+	kio::clock::timeout(TIMEOUT, async {
+		while node.active() != sessions {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("timed out waiting for {sessions} sessions, at {}", node.active()));
+}
+
+/// A paused relay refuses new sessions and drains the link it dialed by the pause deadline
+/// without exiting, and a resume admits sessions again and dials its peer afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_relay_redials_its_peers_once_resumed() {
+	kio::clock::host_time(); // real relays on real sockets
+	moq_tokio::crypto::install_default();
+	let a = Node::start("a", &[], Duration::ZERO).await;
+	let l = Node::start("l", &[a.port], Duration::ZERO).await;
+	// A counts the session it accepted; L counts its link's presence, which spans redials.
+	sessions(&a, 1).await;
+
+	assert!(l.trigger.pause(Duration::from_millis(500)));
+	kio::clock::timeout(TIMEOUT, l.shutdown.paused_drained())
+		.await
+		.expect("the pause outlived its deadline");
+	sessions(&a, 0).await;
+	assert!(!l.running.is_finished(), "a pause ended the relay");
+
+	let mut config = moq_tokio::connect::Config::default();
+	config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.tls.insecure = Some(true);
+	config.websocket.enabled = Some(false);
+	config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	let client = config.init(Default::default()).unwrap().with_reconnect(false);
+	let url: url::Url = format!("https://127.0.0.1:{}/", l.port).parse().unwrap();
+	let refused = kio::clock::timeout(TIMEOUT, client.clone().connect(url.clone()))
+		.await
+		.expect("a paused relay left a dial hanging");
+	assert!(refused.is_err(), "a paused relay admitted a session");
+
+	assert!(l.trigger.resume());
+	sessions(&a, 1).await;
+	let admitted = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("a resumed relay left a dial hanging")
+		.expect("a resumed relay refused a session");
+	drop(admitted);
+
+	l.stop().await;
+	a.stop().await;
+}

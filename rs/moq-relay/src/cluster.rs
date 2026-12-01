@@ -1449,7 +1449,9 @@ impl Leg {
 	}
 
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
-	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
+	/// `serving` keeps it counted by the relay's drain until it leaves.
+	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration, serving: Option<crate::shutdown::Serving>) {
+		let _serving = serving;
 		let (id, monitor) = (self.id, self.monitor.clone());
 		if let Some(connection) = self.established()
 			&& let Err(err) = connection.drain(timeout).await
@@ -2491,6 +2493,16 @@ impl Cluster {
 			if shutdown.deadline().is_some() {
 				return Ok(());
 			}
+			// Nor does a paused one, until it resumes.
+			let mut pause = shutdown.paused();
+			while pause.is_some() {
+				let pauses = shutdown.clone();
+				tokio::select! {
+					biased;
+					() = shutdown.started() => return Ok(()),
+					changed = pauses.pause_changed(pause) => pause = changed,
+				}
+			}
 			let mut connected = false;
 			let result = match moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")
 			{
@@ -2598,7 +2610,7 @@ impl Cluster {
 		let client = client.with_peer_node(random_node());
 		// Counted by the relay's drain before the first dial, so a drain that starts
 		// while the session connects still waits for it.
-		let serving = self.shared.shutdown.serve_link();
+		let mut serving = self.shared.shutdown.serve_link();
 		// The GOAWAY lifecycle lives in the reconnect loop: on an upstream GOAWAY it
 		// dials the replacement while the old session keeps serving, so the old
 		// routes stay attached and the origin hands live tracks over at a group
@@ -2632,12 +2644,41 @@ impl Cluster {
 		let mut retry = Redial::default();
 		let mut retiring = futures::stream::FuturesUnordered::new();
 		let mut shutdown = self.shared.shutdown.clone();
+		let pauses = self.shared.shutdown.clone();
 		loop {
 			dial.observe(live.id, &live.observation);
 			*connected |= live.observation.connects > 0;
 			tokio::select! {
 				biased;
 				() = shutdown.started() => break,
+				// A pause sends the link a GOAWAY and holds it until its deadline, then
+				// a resume dials a fresh one: a GOAWAY'd link keeps its routes demoted at
+				// the peer, so it never serves again.
+				pause = pauses.pause_changed(None) => {
+					drop(std::mem::replace(&mut renewal, Renewal::Settled));
+					let now = kio::clock::Instant::now();
+					let timeout = pause
+						.and_then(|pause| pause.deadline)
+						.map_or(self.shared.shutdown.drain_timeout, |deadline| deadline.saturating_duration_since(now));
+					tracing::info!(?timeout, "relay paused; draining the link");
+					retiring.push(live.retire(dial, timeout, Some(serving)));
+					let mut pause = pause;
+					while pause.is_some() {
+						tokio::select! {
+							biased;
+							() = shutdown.started() => {
+								while retiring.next().await.is_some() {}
+								return Ok(());
+							}
+							changed = pauses.pause_changed(pause) => pause = changed,
+							() = async { retiring.next().await; }, if !retiring.is_empty() => {}
+						}
+					}
+					tracing::info!("relay resumed; dialing a fresh link");
+					serving = self.shared.shutdown.serve_link();
+					live = connect(self.next_connection_id(), presented.clone());
+					retry = Redial::default();
+				}
 				changed = live.changed() => {
 					if let Err(err) = changed {
 						// The live session gave up: a replacement already dialed carries on.
@@ -2657,7 +2698,7 @@ impl Cluster {
 							};
 							let old = std::mem::replace(&mut live, *next);
 							tracing::info!("a session presenting the new token connected; draining the old one");
-							retiring.push(old.retire(dial, self.shared.shutdown.drain_timeout));
+							retiring.push(old.retire(dial, self.shared.shutdown.drain_timeout, None));
 							retry = Redial::default();
 						}
 						Ok(()) => dial.observe(next.id, &next.observation),

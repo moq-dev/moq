@@ -27,4 +27,4 @@ reversible-drain, Drop), because it is a narrow rollout window, not a
 
 ## Related
 
-- [Reversible drain](/quest/m3/embedder-slots/reversible-drain.md) - reworks relay drain and pause more broadly
+- [Embedder slots](/quest/m3/embedder-slots/README.md) - the relay drain's reversible pause

@@ -99,6 +99,15 @@ relay.with_web(web).run().await?;
 - To serve MoQ from your own `moq_tokio::server::Config`, set its `admission`
   from `relay.shutdown().admission()` and pass `relay.shutdown().clone()` to
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
+- To take a relay out of service without stopping it, call
+  `shutdown_trigger().pause(timeout)`: it refuses new sessions, sends every
+  session and dialed cluster link a GOAWAY, holds redials, and closes what is
+  left at `timeout`, while `run` keeps going. `relay.shutdown().paused_drained()`
+  resolves once they have left. `resume()` admits sessions again and dials fresh
+  cluster links; a later `start()` still drains as usual. A listener of your own
+  that must stay reachable while paused, such as one for your own peers, takes
+  `relay.shutdown().exempt_from_pause()` and its `admission()` in place of the
+  above.
 - To serve a session from any other moq-net transport, such as the in-memory
   one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
   `Accepted::new(handshake, transport)` to `Connection::accepted`. The client must

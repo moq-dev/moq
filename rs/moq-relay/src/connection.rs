@@ -225,11 +225,12 @@ impl<R: Incoming> Serving<R> {
 		// caps the window then opens under. Other transports keep their own limits.
 		let request = request.with_quic_limits(lifecycle.cluster.quic_limits(&lease))?;
 		let serving = lifecycle.shutdown.serve();
-		// Bounded too: a peer that stalls the SETUP reply must not outlive the relay.
-		// Abandoning the reply refuses the session with the timeout code, which its stats count.
+		// Bounded too: a peer that stalls the SETUP reply must not outlive the relay, or a
+		// pause's deadline. Abandoning the reply refuses the session with the timeout code,
+		// which its stats count.
 		let expired = {
 			let shutdown = lifecycle.shutdown.clone();
-			lifecycle.on(shared.as_ref(), async move { shutdown.expired().await })
+			lifecycle.on(shared.as_ref(), async move { shutdown.cutoff().await })
 		};
 		let (session, driver) = tokio::select! {
 			biased;
@@ -514,6 +515,14 @@ pub fn supervise(
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
 					serving.drain(&session).await;
+					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
+					break Ok(());
+				}
+				// A pause sends a GOAWAY and closes the session only at its own deadline;
+				// a resume first leaves it draining at the peer's pace.
+				() = serving.paused(&session) => {
+					tracing::info!("peer did not leave before the pause deadline; closing");
+					session.abort(moq_net::Error::GoawayTimeout);
 					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
 					break Ok(());
 				}

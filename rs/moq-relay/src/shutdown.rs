@@ -11,17 +11,25 @@
 //! or until the shared deadline. The deadline cuts what is still pending and
 //! closes every established session left, then waits for those to finish their
 //! cleanup: the lease's `end`, reported to the decider.
+//!
+//! A pause ([`Trigger::pause`]) is the reversible counterpart: it refuses new public
+//! sessions, sends every accepted session and dialed cluster link an untimed GOAWAY,
+//! holds redials, and cuts what is left at its own deadline, all without ending
+//! [`Relay::run`](crate::Relay::run). [`Trigger::resume`] reopens admission and dials
+//! fresh cluster links; sessions already sent a GOAWAY keep draining at their own pace.
+//! An [exempt](Observer::exempt_from_pause) observer's sessions ignore pauses.
 
 use std::time::Duration;
 
 use kio::clock::Instant;
 use tokio::sync::watch;
 
+pub use moq_tokio::server::Pause;
+
 /// Fires the relay-wide shutdown broadcast. Held by `Relay::run` for the OS
 /// signal path; an embedder clones one to stop the relay from its own task.
 #[derive(Clone)]
 pub struct Trigger {
-	tx: watch::Sender<Option<Window>>,
 	drain_timeout: Duration,
 	admission: moq_tokio::server::Admission,
 }
@@ -29,23 +37,31 @@ pub struct Trigger {
 impl Trigger {
 	/// Start the drain: every [`Observer`] handle's [`started`](Observer::started)
 	/// resolves and sessions begin sending GOAWAY, including any accepted later.
-	/// Calling it again keeps the first deadline.
+	/// Calling it again keeps the first deadline. It supersedes a pause, keeping
+	/// late arrivals refused.
 	pub fn start(&self) {
 		let now = Instant::now();
 		let deadline = now.saturating_add(self.drain_timeout);
-		let first = self.tx.send_if_modified(|started| {
-			let first = started.is_none();
-			if first {
-				*started = Some(Window { started: now, deadline });
-			}
-			first
-		});
-		if !first {
-			return;
-		}
-
 		// Admission records its own completion, even if nobody polls `drained`.
-		self.admission.drain();
+		self.admission.start(moq_tokio::server::Window::new(now, deadline));
+	}
+
+	/// Pause: refuse new sessions on every listener sharing this admission, send each
+	/// accepted session and dialed cluster link an untimed GOAWAY, hold redials, and close
+	/// what is still open `timeout` from now, without ending `Relay::run`.
+	///
+	/// True while paused, keeping the first pause's deadline if already paused. False once
+	/// shut down or drained.
+	pub fn pause(&self, timeout: Duration) -> bool {
+		self.admission.pause(Some(timeout))
+	}
+
+	/// Reopen a paused relay: admit new sessions again and dial fresh cluster links in place
+	/// of the ones the pause sent a GOAWAY, which keep draining without the pause's deadline.
+	///
+	/// True once open; false once shut down or drained.
+	pub fn resume(&self) -> bool {
+		self.admission.resume()
 	}
 }
 
@@ -150,14 +166,10 @@ struct State {
 	ending: usize,
 	/// Dialed cluster links in `tally.open`, so the rest are accepted sessions.
 	links: usize,
+	/// Sessions in `tally` served by an exempt observer, which a pause never waits on.
+	exempt: usize,
 	/// The most recent counted session finished reporting.
 	last_left: Option<Instant>,
-}
-
-#[derive(Clone, Copy)]
-struct Window {
-	started: Instant,
-	deadline: Instant,
 }
 
 /// A per-connection handle observing the relay-wide shutdown broadcast.
@@ -167,7 +179,8 @@ struct Window {
 #[derive(Clone)]
 pub struct Observer {
 	pub(crate) admission: moq_tokio::server::Admission,
-	rx: watch::Receiver<Option<Window>>,
+	/// Ignores pauses, from [`exempt_from_pause`](Self::exempt_from_pause).
+	exempt: bool,
 	state: watch::Sender<State>,
 	changes: watch::Receiver<State>,
 	seen: Tally,
@@ -178,10 +191,8 @@ pub struct Observer {
 impl Observer {
 	/// Create the trigger and its observer half.
 	pub fn new(drain_timeout: Duration) -> (Trigger, Self) {
-		let (tx, rx) = watch::channel(None);
-		let observer = Self::from(rx, drain_timeout);
+		let observer = Self::from(drain_timeout);
 		let trigger = Trigger {
-			tx,
 			drain_timeout,
 			admission: observer.admission.clone(),
 		};
@@ -191,17 +202,14 @@ impl Observer {
 	/// A handle that never fires, for callers without shutdown coordination
 	/// (tests, embedders that manage their own lifecycle).
 	pub fn disabled() -> Self {
-		let (tx, rx) = watch::channel(None);
-		// Leak-free: dropping the sender doesn't resolve `started` (it waits for
-		// a deadline, not for channel closure).
-		drop(tx);
-		Self::from(rx, crate::DEFAULT_DRAIN_TIMEOUT)
+		// Nobody holds a trigger for its admission, so nothing ever starts or pauses it.
+		Self::from(crate::DEFAULT_DRAIN_TIMEOUT)
 	}
 
-	fn from(rx: watch::Receiver<Option<Window>>, drain_timeout: Duration) -> Self {
+	fn from(drain_timeout: Duration) -> Self {
 		let (state, changes) = watch::channel(State::default());
 		Self {
-			rx,
+			exempt: false,
 			state,
 			changes,
 			seen: Tally::default(),
@@ -212,20 +220,92 @@ impl Observer {
 
 	/// Resolve once the shutdown broadcast fires, at once if it already has.
 	/// Never resolves for [`disabled`](Self::disabled) handles.
+	///
+	/// Terminal only: a pause never wakes it.
 	pub async fn started(&mut self) {
-		// wait_for returns Err once the sender is dropped without firing; park
-		// forever in that case (a dropped trigger means no shutdown, not shutdown).
-		if self.rx.wait_for(Option::is_some).await.is_err() {
-			std::future::pending::<()>().await;
+		self.admission.started().await;
+	}
+
+	/// A handle on the same drain whose sessions ignore pauses: admitted while paused, never
+	/// sent a pause's GOAWAY or closed at its deadline, and never waited on by
+	/// [`paused_drained`](Self::paused_drained). Terminal shutdown still drains them.
+	///
+	/// Give it, and its [`admission`](Self::admission), to a listener that must stay
+	/// reachable while paused, such as one for an embedder's own internal peers.
+	pub fn exempt_from_pause(&self) -> Self {
+		Self {
+			admission: self.admission.exempt_from_pause(),
+			exempt: true,
+			..self.clone()
 		}
 	}
 
-	/// Run `work` until the drain deadline, or `None` if the deadline passes first.
-	/// The deadline wins a tie: work that finishes late, polled late, is still late.
+	/// The active pause, from [`Trigger::pause`] until [`Trigger::resume`] or shutdown, or
+	/// always `None` for an [exempt](Self::exempt_from_pause) handle.
+	pub fn paused(&self) -> Option<Pause> {
+		match self.exempt {
+			true => None,
+			false => self.admission.paused(),
+		}
+	}
+
+	/// Resolve with the active pause once it differs from `last`. Never resolves for an
+	/// [exempt](Self::exempt_from_pause) handle.
+	pub async fn pause_changed(&self, last: Option<Pause>) -> Option<Pause> {
+		match self.exempt {
+			true => std::future::pending().await,
+			false => self.admission.pause_changed(last).await,
+		}
+	}
+
+	/// Resolve once every session a pause waits on has left: no public transport is still
+	/// admitted (pending a handshake, a decision, or SETUP, or serving), and every counted
+	/// session and dialed link, other than [exempt](Self::exempt_from_pause) ones, has
+	/// closed and reported its end. Resolves at once when none is open, paused or not.
+	pub async fn paused_drained(&self) {
+		self.admission.paused_idle().await;
+		let mut state = self.state.subscribe();
+		// The sender lives in `self`, so this cannot close.
+		let _ = state
+			.wait_for(|state| state.tally.open + state.tally.ending == state.exempt)
+			.await;
+		// Admission may have refilled meanwhile only with exempt arrivals, which a pause admits.
+		self.admission.paused_idle().await;
+	}
+
+	/// Resolve at the active pause's deadline, for as long as that pause stays active, and
+	/// again at each later one. Never resolves for an exempt handle or a pause without one.
+	async fn pause_expired(&self) {
+		let mut pause = self.paused();
+		loop {
+			let deadline = pause.and_then(|pause| pause.deadline);
+			let changed = self.pause_changed(pause);
+			pause = match deadline {
+				Some(deadline) => tokio::select! {
+					biased;
+					() = kio::clock::sleep_until(deadline) => return,
+					pause = changed => pause,
+				},
+				None => changed.await,
+			};
+		}
+	}
+
+	/// Resolve at the drain deadline, or at the active pause's deadline for a handle that
+	/// does not ignore pauses: what is still pending by then is cut.
+	pub(crate) async fn cutoff(&self) {
+		tokio::select! {
+			() = self.expired() => {}
+			() = self.pause_expired() => {}
+		}
+	}
+
+	/// Run `work` until the drain deadline (or the active pause's), or `None` if the deadline
+	/// passes first. The deadline wins a tie: work that finishes late, polled late, is still late.
 	pub async fn until_deadline<T>(&self, work: impl Future<Output = T>) -> Option<T> {
 		tokio::select! {
 			biased;
-			() = self.expired() => None,
+			() = self.cutoff() => None,
 			res = work => Some(res),
 		}
 	}
@@ -244,15 +324,8 @@ impl Observer {
 	/// Resolve at the drain deadline, once the drain has started. Never resolves
 	/// for [`disabled`](Self::disabled) handles.
 	pub(crate) async fn expired(&self) {
-		let mut rx = self.rx.clone();
-		let deadline = match rx.wait_for(Option::is_some).await {
-			Ok(window) => window.map(|window| window.deadline),
-			Err(_) => None,
-		};
-		match deadline {
-			Some(deadline) => kio::clock::sleep_until(deadline).await,
-			None => std::future::pending().await,
-		}
+		let window = self.admission.started().await;
+		kio::clock::sleep_until(window.deadline).await;
 	}
 
 	/// The admission tracker the drain waits on; give it to your own listener's `Config::admission`.
@@ -262,7 +335,7 @@ impl Observer {
 
 	/// When the drain window ends, if [`Trigger::start`] has fired.
 	pub(crate) fn deadline(&self) -> Option<Instant> {
-		self.rx.borrow().map(|window| window.deadline)
+		self.admission.shutdown().map(|window| window.deadline)
 	}
 
 	/// Count a session until the returned guard drops, so the drain waits for it to
@@ -293,9 +366,12 @@ impl Observer {
 			self.state.send_modify(|state| {
 				state.tally.open += 1;
 				state.links += usize::from(link);
+				state.exempt += usize::from(self.exempt);
 			});
 		}
 		Serving {
+			// A pause refuses this for a public session, whose transport's own admission
+			// still holds it, from acceptance until the connection ends.
 			_active: self.admission.enter(),
 			count: match counted {
 				true => Count::Open,
@@ -342,8 +418,7 @@ impl Observer {
 	/// for, so they never hold this past it. Waits for [`Trigger::start`] first, and
 	/// never resolves for a [`disabled`](Self::disabled) handle.
 	pub async fn drained(&self) -> Drained {
-		self.clone().started().await;
-		let window = self.rx.borrow().expect("started");
+		let window = self.admission.started().await;
 		let wait_ended = tokio::select! {
 			biased;
 			closed = self.admission.close() => closed.min(window.deadline),
@@ -413,10 +488,13 @@ impl Observer {
 		let _draining = counted.then(|| self.draining(deadline));
 
 		// "Reconnect to me": the relay is restarting, not moving. An empty URI is
-		// legal from either side and this runs once per session, so neither error
-		// is reachable; the deadline closes the session regardless.
-		if let Err(err) = session.goaway(moq_net::goaway::Goaway::new().with_timeout(Some(remaining))) {
-			tracing::warn!(%err, "failed to drain session");
+		// legal from either side, so no error is reachable; the deadline closes the
+		// session regardless. A pause may have sent one already, which the peer keeps
+		// acting on.
+		match session.try_goaway(moq_net::goaway::Goaway::new().with_timeout(Some(remaining))) {
+			Ok(true) => {}
+			Ok(false) => tracing::debug!("session already sent its GOAWAY; enforcing the drain deadline"),
+			Err(err) => tracing::warn!(%err, "failed to drain session"),
 		}
 
 		tokio::select! {
@@ -486,6 +564,37 @@ impl Serving {
 		self.shutdown.drain(session, counted).await;
 	}
 
+	/// Resolve once a pause's deadline must close `session`: each pause sends it one untimed
+	/// GOAWAY, and its deadline closes the session only while that pause stays active. A
+	/// resume leaves the session draining at its own pace. Never resolves for an exempt
+	/// handle, or once shut down, which [`drain`](Self::drain) takes over.
+	pub(crate) async fn paused(&self, session: &moq_net::Session) {
+		let shutdown = &self.shutdown;
+		let mut pause = shutdown.paused();
+		loop {
+			let Some(active) = pause else {
+				pause = shutdown.pause_changed(pause).await;
+				continue;
+			};
+			// Untimed, so a resume leaves no timer behind to close the session; the deadline
+			// below is this side's own.
+			match session.try_goaway(moq_net::goaway::Goaway::new()) {
+				Ok(true) => tracing::info!("relay paused; draining session"),
+				Ok(false) => tracing::debug!("session already sent its GOAWAY"),
+				Err(err) => tracing::warn!(%err, "failed to drain session"),
+			}
+			let changed = shutdown.pause_changed(pause);
+			pause = match active.deadline {
+				Some(deadline) => tokio::select! {
+					biased;
+					() = kio::clock::sleep_until(deadline) => return,
+					pause = changed => pause,
+				},
+				None => changed.await,
+			};
+		}
+	}
+
 	/// Drain a cluster link this relay dialed; see [`Observer::drain_link`].
 	pub(crate) async fn drain_link(&self, link: moq_tokio::Connection) {
 		let counted = !matches!(self.count, Count::Uncounted);
@@ -514,6 +623,7 @@ impl Drop for Serving {
 			Count::Open => None,
 			Count::Ending(closed) => Some(closed),
 		};
+		let exempt = self.shutdown.exempt;
 		let now = Instant::now();
 		let ending = closed
 			.zip(self.shutdown.deadline())
@@ -527,6 +637,7 @@ impl Drop for Serving {
 				}
 			}
 			state.ending += usize::from(ending);
+			state.exempt -= usize::from(exempt);
 			state.last_left = Some(state.last_left.map_or(now, |last| last.max(now)));
 		});
 	}
@@ -649,6 +760,81 @@ mod tests {
 			.await
 			.expect("a withheld SETUP outlived the drain deadline");
 		running.await.unwrap().unwrap();
+	}
+
+	/// Every trigger clone and the observer's own admission drive the one pause state.
+	#[tokio::test(start_paused = true)]
+	async fn every_handle_drives_one_pause() {
+		let (trigger, observer) = Observer::new(Duration::from_secs(10));
+		let other = trigger.clone();
+		assert!(observer.admission().pause(Some(Duration::from_secs(1))));
+		let pause = observer.paused().expect("paused through the admission");
+		assert!(trigger.pause(Duration::from_secs(5)));
+		assert_eq!(observer.paused(), Some(pause), "a second pause replaced the first");
+		assert!(observer.admission().enter().is_none());
+		assert!(other.resume());
+		assert_eq!(observer.admission().paused(), None);
+		assert!(observer.admission().enter().is_some());
+		assert!(observer.admission().pause(None));
+		let next = observer.paused().expect("paused again");
+		assert_ne!(
+			next.generation, pause.generation,
+			"a new pause reused the last one's generation"
+		);
+	}
+
+	/// An admission-only close neither starts the shutdown nor ends the relay, keeps a pause
+	/// in force, and leaves the trigger free to shut down later.
+	#[tokio::test(start_paused = true)]
+	async fn an_admission_only_close_leaves_the_shutdown_to_the_trigger() {
+		use futures::FutureExt;
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let _admissions = relay.admissions().unwrap();
+		let trigger = relay.shutdown_trigger().clone();
+		let shutdown = relay.shutdown().clone();
+		let running = tokio::spawn(relay.run());
+
+		assert!(trigger.pause(Duration::from_secs(1)));
+		let pause = shutdown.paused();
+		shutdown.admission().close().await;
+		assert_eq!(shutdown.paused(), pause, "closing admission dropped the pause");
+		assert!(!trigger.resume(), "resumed a closed admission");
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert!(
+			shutdown.clone().started().now_or_never().is_none(),
+			"closing admission started the shutdown"
+		);
+		assert!(!running.is_finished(), "closing admission ended the relay");
+
+		trigger.start();
+		assert_eq!(shutdown.paused(), None, "the shutdown kept the pause");
+		running.await.unwrap().unwrap();
+	}
+
+	/// Shutdown supersedes a pause for good: from a pause it keeps refusing arrivals, exempt
+	/// ones too, where from open it admits late arrivals to drain them.
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_supersedes_a_pause() {
+		for paused in [false, true] {
+			let (trigger, observer) = Observer::new(Duration::from_secs(10));
+			let exempt = observer.exempt_from_pause();
+			// Holds the drain open, which closes admission once empty.
+			let _held = observer.admission().enter().unwrap();
+			if paused {
+				assert!(trigger.pause(Duration::from_secs(1)));
+			}
+			trigger.start();
+			assert!(!trigger.resume(), "paused={paused}: resumed after shutdown");
+			assert!(
+				!trigger.pause(Duration::from_secs(1)),
+				"paused={paused}: paused after shutdown"
+			);
+			assert_eq!(observer.paused(), None, "paused={paused}");
+			assert_eq!(observer.admission().enter().is_some(), !paused, "paused={paused}");
+			assert_eq!(exempt.admission().enter().is_some(), !paused, "paused={paused}: exempt");
+		}
 	}
 
 	/// An embedder's own listener shares the relay's admission tracking through
