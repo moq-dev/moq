@@ -26,7 +26,6 @@ import type * as group from "../group.ts";
 import { Cost, type Hop, routesEqual, type WireRoute } from "../hop.ts";
 import type * as Identity from "../identity.ts";
 import {
-	cutRun,
 	type DropRun,
 	datagramTrackInfo,
 	finalKey,
@@ -35,7 +34,6 @@ import {
 	hooks,
 	insertRun,
 	NO_MAX_DELAY,
-	Owed,
 	presented,
 	type Run,
 	runGaps,
@@ -121,6 +119,8 @@ const PROBE_MAX_AGE = 10_000; // ms
 const PROBE_MAX_DELTA = 0.25;
 const PROBE_RTT_DELTA = 0.25;
 const datagramBudget = new Budget();
+// Shared by every subscription's walk of what a lowered start owes before lite-07.
+const replayBudget = new Budget();
 
 /** Map a signed delta to an unsigned zigzag varint value (mirrors Rust `varint::zigzag`). */
 function zigzag(delta: bigint): bigint {
@@ -1842,8 +1842,12 @@ export class Publisher {
 		// replaces the runs it covers, as a skip may go out over a drop, so they stay sorted and
 		// disjoint. Where delivery resolved is lowered by an update that asks for groups below it.
 		let answer = startAnswer(this.version);
-		// Before lite-07: the keys a lowered start owes the drops of.
-		const owed = new Owed(bounds.endGroup);
+		// Before lite-07: where delivery first started, once a lowered start owes the drops below it.
+		// Mirrors the Rust `TrackRun::first_start`.
+		let firstStart: bigint | undefined;
+		// Before lite-07: the keys `nameOwed` has walked, untold or not, contiguous. Mirrors the Rust
+		// `TrackRun::scanned`.
+		let scanned: Run = { start: 0n, end: 0n };
 		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
 		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
 		// so the scan judges the whole history again, or after a change that landed before the
@@ -1855,32 +1859,44 @@ export class Publisher {
 			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
 				? answer.from
 				: undefined;
-		// Lower where delivery starts to `start` when given, once resolved, owing the drops the track
-		// holds below the old start from there up that settle the reader, within the last group `last`
-		// the ranges name (`undefined` for none), which the scan left untold. Only the keys are kept:
-		// `nameOwed` looks the drops up as they go out. Mirrors the Rust `TrackRun::lower_from`.
-		const lowerFrom = (start: bigint, last: bigint | undefined) => {
-			if (record && answer.kind === "started") owed.lower(answer.from, start, last);
+		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
+		// the old start from there up that settle the reader, within the ranges, which the scan left
+		// untold (see `owed`). Mirrors the Rust `TrackRun::lower_from`.
+		const lowerFrom = (start: bigint) => {
+			if (answer.kind === "started" && start < answer.from) firstStart ??= answer.from;
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
-		// The next drop a lowered start owes, within the ranges' end now, told already: its untold
-		// runs, or none when nothing settled what was left; undefined once nothing is owed. Mirrors the
+		// Before lite-07: the keys a lowered start owes the drops of now, which nothing stores: below
+		// where delivery first started, from where it starts now, within the ranges' start and end.
+		// Mirrors the Rust `TrackRun::owed`.
+		const owed = (): Run => {
+			if (!record || firstStart === undefined || answer.kind !== "started") return { start: 0n, end: 0n };
+			const end = bounds.endGroup === undefined ? firstStart : min(firstStart, bounds.endGroup + 1n);
+			return { start: max(answer.from, floor), end };
+		};
+		// The next drop a lowered start owes, told already: its untold runs, or none when the step found
+		// nothing to name; undefined once nothing is owed. Walks `owed` from where it left off, seeking
+		// past what the wire was told through the record, so history told already costs nothing. A walk
+		// below where the last one began starts over there, rejoining it once it reaches it. Mirrors the
 		// Rust `TrackRun::name_owed`.
 		const nameOwed = (): DropRun[] | undefined => {
-			const first = owed.runs[0];
-			if (!first) return undefined;
-			const end = bounds.endGroup === undefined ? first.end : min(first.end, bounds.endGroup + 1n);
-			const run = first.start < end ? hooks.nextSettledDrop(track, first.start, end) : undefined;
-			if (!run) {
-				owed.runs.shift();
-				return [];
-			}
-			const until = run.skip ? run.end : reach(run.end);
-			cutRun(owed.runs, first.start, until);
-			const gaps = record?.untold(run.start, until) ?? [];
-			for (const gap of gaps) record?.tell(gap.start, gap.end);
-			return gaps.map((gap) => ({ ...run, ...gap }));
+			const window = owed();
+			if (!record || window.start >= window.end) return undefined;
+			const resumed = scanned.start <= window.start && window.start <= scanned.end;
+			const from = resumed ? scanned.end : window.start;
+			const gap = from < window.end ? record.firstUntold(from, window.end) : undefined;
+			const run = gap && hooks.nextSettledDrop(track, gap.start, gap.end);
+			// Nothing untold is left, so no step goes here until the window moves.
+			const walked = !gap ? max(window.end, from) : !run ? gap.end : run.skip ? run.end : reach(run.end);
+			const start = resumed ? scanned.start : window.start;
+			const rejoined = start <= scanned.start && scanned.start <= walked;
+			scanned = { start, end: rejoined ? max(walked, scanned.end) : walked };
+			if (!gap) return undefined;
+			if (!run) return [];
+			const gaps = record.untold(run.start, walked);
+			for (const told of gaps) record.tell(told.start, told.end);
+			return gaps.map((told) => ({ ...run, ...told }));
 		};
 		// What this hop knows of the largest position, `position` the newest it saw: nothing on a
 		// relay's copy its upstream has yet to answer, whatever its cache holds. Mirrors the Rust
@@ -1979,7 +1995,7 @@ export class Publisher {
 					budget !== undefined ? hooks.joinStart(track, range.start, budget) : max(range.start, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
-				if (at !== undefined) lowerFrom(at, bounds.endGroup);
+				if (at !== undefined) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2132,7 +2148,7 @@ export class Publisher {
 						start = max(range.start, source === "pending" ? from : (source ?? from));
 					} else start = max(range.start, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
-					else lowerFrom(start, bounds.endGroup);
+					else lowerFrom(start);
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
@@ -2334,8 +2350,12 @@ export class Publisher {
 		});
 		try {
 			for (;;) {
-				for (let runs = nameOwed(); runs; runs = nameOwed())
+				for (let runs = nameOwed(); runs; runs = nameOwed()) {
 					for (const run of runs) if (!(await sendHole(run.start, run.end, run))) return false;
+					// A long walk over history with nothing to name lets the host's other work run.
+					const yielded = replayBudget.poll();
+					if (yielded !== undefined) await yielded;
+				}
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
@@ -2408,9 +2428,12 @@ export class Publisher {
 								// covers them. A raised one sends no early drop: the subscriber already
 								// stops owing below its floor, and a later update may lower it again to
 								// ask for the groups the wire was told nothing of.
-								lowerFrom(start, update.endGroup);
+								lowerFrom(start);
 							}
-							if (record && answer.kind === "started") owed.update(answer.from, update.endGroup);
+							// An update starts the walk of what is owed over: moving the cursor may leave keys
+							// the walk passed untold again. The walk seeks past what is told, so going over it
+							// again costs nothing there.
+							scanned = { start: 0n, end: 0n };
 							// Before lite-07, an update that names no start and changes the budget places delivery
 							// afresh, which judges the history again. A rescan would name it gap by gap and group by
 							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp
@@ -2697,7 +2720,7 @@ export class Publisher {
 					if ((await resolveServed(largest)) === false) return false;
 				}
 				// A group a wider budget re-offers below the start starts delivery there.
-				if (dropFloor() !== undefined) lowerFrom(group.start, bounds.endGroup);
+				if (dropFloor() !== undefined) lowerFrom(group.start);
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 

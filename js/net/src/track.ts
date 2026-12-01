@@ -3712,6 +3712,8 @@ export interface WireRecord {
 	told(key: bigint): boolean;
 	/** The parts of `[start, end)` the wire was told nothing of. */
 	untold(start: bigint, end: bigint): Run[];
+	/** The first run of `[start, end)` the wire was told nothing of, found by a seek. */
+	firstUntold(start: bigint, end: bigint): Run | undefined;
 	/** Record that the wire was told of `[start, end)`. */
 	tell(start: bigint, end: bigint): void;
 	/** Forget what was recorded of `[start, end)` without going out on the wire. */
@@ -4575,6 +4577,14 @@ export class Subscriber {
 		return {
 			told: (key) => reported.at(key) !== undefined,
 			untold: (start, end) => (start < end ? runGaps(reported.overlapping(start, end), start, end) : []),
+			firstUntold: (start, end) => {
+				let next = start;
+				for (const run of reported.walk(start, end)) {
+					if (run.start > next) return { start: next, end: min(run.start, end) };
+					next = max(next, run.end);
+				}
+				return next < end ? { start: next, end } : undefined;
+			},
 			tell: (start, end) => {
 				if (start < end) reported.set(start, end, { start, end });
 			},

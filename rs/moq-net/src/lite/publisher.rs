@@ -5915,12 +5915,11 @@ struct TrackRun {
 	/// Before lite-07: the history an update named, told already, to go out as drops one per
 	/// step; see [`Self::name_history`].
 	history: VecDeque<(Range<u64>, Hole)>,
-	/// Before lite-07: the keys a lowered start owes the drops of, looked up one per step; see
-	/// [`Self::lower_from`].
-	owed: rangemap::RangeSet<u64>,
-	/// Before lite-07: where delivery started before its start was first lowered, below which a
-	/// lowered start owes drops; see [`Self::reopen`].
-	unlowered: Option<u64>,
+	/// Before lite-07: where delivery first started, once a lowered start owes the drops below
+	/// it; see [`Self::owed`].
+	first_start: Option<u64>,
+	/// Before lite-07: the keys [`Self::name_owed`] has walked, untold or not, contiguous.
+	scanned: Range<u64>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6085,8 +6084,8 @@ impl TrackRun {
 			groups,
 			answer,
 			history: VecDeque::new(),
-			owed: rangemap::RangeSet::new(),
-			unlowered: None,
+			first_start: None,
+			scanned: 0..0,
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6153,7 +6152,6 @@ impl TrackRun {
 		}
 		// Read first: the edit moves them.
 		let requested = self.requested.start();
-		let ended = self.requested.end();
 		let widest = (!self.ctx.version.has_ranges()).then(|| self.track.subscription().widest());
 		let edited = match upd.ranges {
 			lite::Applied::Edit {
@@ -6218,7 +6216,10 @@ impl TrackRun {
 		if let Some(start) = lowered {
 			self.lower_from(start);
 		}
-		self.reopen(ended);
+		// An update starts the walk of what is owed over: moving the cursor may leave keys the walk
+		// passed untold again (a run given up below where the ranges start, see `name_skipped`).
+		// The walk seeks past what is told, so going over it again costs nothing there.
+		self.scanned = 0..0;
 		if let Some(widest) = widest {
 			self.name_history(widest);
 		}
@@ -6319,70 +6320,61 @@ impl TrackRun {
 
 	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
 	/// below the old start from there up that settle the reader, within the ranges, which the
-	/// scan left untold. Only the keys are kept: [`Self::name_owed`] looks the drops up as they
-	/// go out, so a start lowered over a long history holds none of it.
+	/// scan left untold (see [`Self::owed`]).
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
 		};
-		if group >= *from {
-			return;
-		}
-		let owed = group..(*from).min(self.requested.end().unwrap_or(u64::MAX));
-		self.unlowered.get_or_insert(*from);
-		*from = group;
-		if !owed.is_empty() {
-			self.owed.insert(owed);
+		if group < *from {
+			self.first_start.get_or_insert(*from);
+			*from = group;
 		}
 	}
 
-	/// Before lite-07, after an update that moved the ranges' end from `ended`: keep owed only what
-	/// the ranges still name, so updates that keep lowering the start below a lower end leave one
-	/// stretch owed rather than one per update, and owe again what a raised end uncovers below
-	/// where delivery first started, which a narrower end cut out. Keys told since go out no
-	/// twice: [`Self::name_owed`] names only what is untold.
-	fn reopen(&mut self, ended: Option<u64>) {
-		let end = self.requested.end();
-		if let Some(end) = end {
-			self.owed.remove(end..u64::MAX);
-		}
-		let (Some(unlowered), Some(ended), Answer::Single(Single::Started(from))) =
-			(self.unlowered, ended, &self.answer)
-		else {
-			return;
+	/// Before lite-07: the keys a lowered start owes the drops of now, which nothing stores: below
+	/// where delivery first started, from where it starts now, within the ranges' start and end.
+	/// An update moving either bound moves what is owed with it.
+	fn owed(&self) -> Range<u64> {
+		let (Some(first), Answer::Single(Single::Started(from))) = (self.first_start, &self.answer) else {
+			return 0..0;
 		};
-		let reopened = ended.max(*from)..end.unwrap_or(u64::MAX).min(unlowered);
-		if !reopened.is_empty() {
-			self.owed.insert(reopened);
-		}
+		(*from).max(self.floor)..first.min(self.requested.end().unwrap_or(u64::MAX))
 	}
 
-	/// Before lite-07: send the next drop a lowered start owes, within the ranges' end now,
-	/// returning whether any keys were owed.
+	/// Before lite-07: send the next drop a lowered start owes, returning whether a step went to it.
+	/// Walks [`Self::owed`] from where it left off, seeking past what the wire was told through the
+	/// subscription's record, so history told already costs nothing. A walk below where the last
+	/// one began starts over there, rejoining it once it reaches it.
 	fn name_owed(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) -> Result<bool, Error> {
-		let Some(owed) = self.owed.iter().next().cloned() else {
+		let owed = self.owed();
+		if owed.is_empty() {
 			return Ok(false);
-		};
-		let end = owed.end.min(self.requested.end().unwrap_or(u64::MAX));
-		let Some((range, hole)) = (owed.start < end)
-			.then(|| self.track.next_settled_drop(owed.start..end))
-			.flatten()
-		else {
-			self.owed.remove(owed);
-			return Ok(true);
-		};
-		let range = match hole {
-			Hole::Skip => range,
-			Hole::Drop { .. } => range.start..self.track.span_end(range.end),
-		};
-		self.owed.remove(owed.start..range.end);
-		let record = self.track.record_mut();
-		let untold: Vec<_> = record.untold(range).iter().cloned().collect();
-		for gap in untold {
-			self.track.record_mut().tell(gap.clone(), Report::Final);
-			self.buffer_hole(gap, hole.clone(), writer)?;
 		}
-		Ok(true)
+		let scanned = self.scanned.clone();
+		let resumed = (scanned.start..=scanned.end).contains(&owed.start);
+		let from = if resumed { scanned.end } else { owed.start };
+		let gap = self.track.record().first_untold(from..owed.end);
+		let named = gap.clone().and_then(|gap| self.track.next_settled_drop(gap));
+		let walked = match (&gap, &named) {
+			// Nothing untold is left, so no step goes here until the window moves.
+			(None, _) => owed.end.max(from),
+			(Some(gap), None) => gap.end,
+			(_, Some((range, Hole::Skip))) => range.end,
+			(_, Some((range, Hole::Drop { .. }))) => self.track.span_end(range.end),
+		};
+		let start = if resumed { scanned.start } else { owed.start };
+		let rejoined = start <= scanned.start && scanned.start <= walked;
+		self.scanned = start..if rejoined { walked.max(scanned.end) } else { walked };
+		if let Some((range, hole)) = named {
+			let range = range.start..walked;
+			let record = self.track.record_mut();
+			let untold: Vec<_> = record.untold(range).iter().cloned().collect();
+			for gap in untold {
+				self.track.record_mut().tell(gap.clone(), Report::Final);
+				self.buffer_hole(gap, hole.clone(), writer)?;
+			}
+		}
+		Ok(gap.is_some())
 	}
 
 	/// Lite-07: retire the ranges with Range IDs `retired`, add `added`, and give each range in
@@ -14388,36 +14380,115 @@ mod serve_group_test {
 
 	/// A group a wider budget re-offers lowers the start, owing the gaps above it. An update ending
 	/// the subscription at that group cuts them out, and one restoring the end owes them again,
-	/// though it moves no start: a front's skip poll reports a kept skip once, so the scan may
-	/// never name what was cut out.
+	/// though it moves no start: what is owed follows the ranges, as nothing stores it.
 	#[kio::test]
 	async fn a_restored_end_owes_what_a_narrower_one_cut_out() {
 		let mut join = GappedJoin::new(Version::Lite06, false).await;
 		let start = join.start;
 		join.restate(None, None, 200);
-		while join.run.owed.is_empty() {
+		while join.run.owed().is_empty() {
 			assert!(
 				join.run.poll_step(&mut join.writer, &kio::Waiter::noop()).is_ready(),
 				"a re-offered group"
 			);
 		}
-		let served = join.run.owed.iter().next().expect("owed").start;
-		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..start)]);
+		let served = join.run.owed().start;
+		assert_eq!(join.run.owed(), served..start);
 		join.restate(None, Some(served), 200);
-		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..served + 1)]);
+		assert_eq!(join.run.owed(), served..served + 1);
 		join.restate(None, None, 200);
-		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..start)]);
+		assert_eq!(join.run.owed(), served..start);
 	}
 
-	/// Updates that keep lowering the start, each ending the subscription below the last start,
-	/// keep one stretch owed while the subscriber withholds credit, not one per update.
+	/// A start raised past what the walk of a lowered start's debts went over, then lowered back
+	/// while delivery's start stays put, owes again what the raise left untold below it: the walk
+	/// starts over rather than resuming past it.
 	#[kio::test]
-	async fn lowering_updates_owe_one_stretch() {
-		let mut join = GappedJoin::new(Version::Lite06, false).await;
-		for step in 1..=10 {
-			let start = join.start - 20 * step;
-			join.restate(Some(start), Some(start), 100);
-			assert_eq!(join.run.owed.iter().count(), 1, "start {start}: {:?}", join.run.owed);
+	async fn a_start_raised_and_lowered_again_owes_what_the_raise_left_untold() {
+		for routed in [false, true] {
+			let mut join = GappedJoin::new(Version::Lite06, routed).await;
+			let start = join.start;
+			join.update(Some(1), 100);
+			join.update(Some(start / 2), 100);
+			join.update(Some(1), 100);
+			let record = join.run.track.record();
+			for key in (1..start).filter(|key| key % 20 != 0) {
+				assert!(record.told(key), "routed {routed}: start {start}: key {key}");
+			}
+		}
+	}
+
+	/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start and
+	/// end, served a random number of steps between them, name exactly what a brute-force model
+	/// owes: every drop goes out within the ranges asked for when it does, and once served, every
+	/// key the ranges ask for between where delivery starts and where it first started is told.
+	#[kio::test]
+	async fn what_a_lowered_start_owes_matches_a_model() {
+		use rand::{RngExt, SeedableRng};
+		// Within the ranges asked for. A group served before they moved off it goes out as a drop
+		// once its stream is cut, which is no verdict on history.
+		let within = |low: u64, high: u64, start: Option<u64>, end: Option<u64>| {
+			(low == high && low.is_multiple_of(20)) || (start.unwrap_or(0) <= low && end.is_none_or(|end| high <= end))
+		};
+		for routed in [false, true] {
+			let mut rng = rand::rngs::StdRng::seed_from_u64(0x6f776564);
+			for round in 0..40 {
+				let mut join = GappedJoin::new(Version::Lite06, routed).await;
+				let first = join.start;
+				let mut seen = join.drops().await.len();
+				let (mut start, mut end): (Option<u64>, Option<u64>) = (None, None);
+				let mut trace = Vec::new();
+				for _ in 0..8 {
+					let floor = start.unwrap_or(0);
+					match rng.random_range(0..4) {
+						0 => start = Some(rng.random_range(0..floor.max(1))),
+						1 => start = Some(rng.random_range(floor..first)),
+						2 => end = Some(rng.random_range(start.unwrap_or(0)..first)),
+						_ => end = None,
+					}
+					if end.is_some_and(|end| end < start.unwrap_or(0)) {
+						end = start;
+					}
+					trace.push((start, end));
+					join.restate(start, end, 100);
+					let steps = rng.random_range(0..40);
+					for _ in 0..steps {
+						// Each step its own poll, as the session's would be.
+						kio::clock::sim::yield_now().await;
+						let ready = join.run.poll_step(&mut join.writer, &kio::Waiter::noop()).is_ready();
+						let named = join.drops().await;
+						for &(low, high) in &named[seen..] {
+							assert!(
+								within(low, high, start, end),
+								"routed {routed} round {round}: ({low}, {high}) outside {trace:?}"
+							);
+						}
+						seen = named.len();
+						if !ready {
+							break;
+						}
+					}
+				}
+				while join.run.poll_step(&mut join.writer, &kio::Waiter::noop()).is_ready() {
+					kio::clock::sim::yield_now().await;
+				}
+				let named = join.drops().await;
+				for &(low, high) in &named[seen..] {
+					assert!(
+						within(low, high, start, end),
+						"routed {routed} round {round}: ({low}, {high}) outside {trace:?}"
+					);
+				}
+				let from = join.run.answer.resolved().expect("started");
+				let owed = from.max(start.unwrap_or(0))..first.min(end.map_or(u64::MAX, |end| end + 1));
+				let record = join.run.track.record();
+				for key in owed.filter(|key| key % 20 != 0) {
+					assert!(
+						record.told(key),
+						"routed {routed} round {round}: key {key} untold after {trace:?}"
+					);
+				}
+			}
 		}
 	}
 
