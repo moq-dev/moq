@@ -89,6 +89,9 @@ pub(crate) struct Setup {
 	/// The rate the client probes up to, in bytes per second, under a controller that always
 	/// lets it; zero never probes.
 	pub(crate) client_probe_target: u64,
+	/// Run TLS 1.3 on the default rustls provider rather than plaintext crypto, to count the
+	/// handshake's and the packet protection's real cost.
+	pub(crate) tls: bool,
 }
 
 impl Default for Setup {
@@ -99,6 +102,7 @@ impl Default for Setup {
 			server_receive_window: VarInt::MAX,
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
+			tls: false,
 		}
 	}
 }
@@ -473,7 +477,11 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		server_endpoint.server = Some(server_config(setup.server_receive_window));
+		let mut server_config = server_config(setup.server_receive_window);
+		if setup.tls {
+			server_config = tls::server(server_config.transport);
+		}
+		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -488,6 +496,9 @@ impl Pair {
 		};
 
 		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		if setup.tls {
+			client_config = tls::client(client_config.transport);
+		}
 		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
 		// empty ones stays on one path whatever `MOQ_QUIC_BENCH_PATHS` asks
 		if setup.client_cid_len == 0 {
@@ -815,6 +826,39 @@ fn client_config(send_window: u64, probe: bool) -> client::Config {
 	let mut config = Plaintext::client();
 	config.transport = transport(VarInt::MAX, send_window, probe);
 	config
+}
+
+/// TLS 1.3 on the default rustls provider, with a certificate made once for the benches.
+mod tls {
+	use std::sync::{Arc, LazyLock};
+
+	use kuic::{client, server, transport};
+	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A self-signed certificate for `localhost`, the server name every client dials, and its key.
+	static IDENTITY: LazyLock<(CertificateDer<'static>, Vec<u8>)> = LazyLock::new(|| {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).expect("certificate");
+		(cert.der().clone(), key.serialize_der())
+	});
+
+	pub(super) fn server(transport: transport::Config) -> server::Config {
+		let (cert, key) = &*IDENTITY;
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+		let mut config = server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS");
+		config.transport = transport;
+		config
+	}
+
+	pub(super) fn client(transport: transport::Config) -> client::Config {
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(IDENTITY.0.clone()).expect("root");
+		let mut config = client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS");
+		config.transport = transport;
+		config
+	}
 }
 
 /// A server connection ID generator that records every ID, so benchmarks can address them.
