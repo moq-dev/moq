@@ -44,5 +44,12 @@ Agent's choices, for the implementer to revisit:
   clients through `client::Config::sim`, all on one `Network`.
 - No turmoil or madsim: `kio::clock::sim` and `kuic::sim` already give a
   seeded scheduler and network with no shims.
+- Run with [exact replay](/quest/m4/kio-sim-exact-replay.md), so std hash
+  order and tokio's `select!` order replay from the seed too.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Exact replay](/quest/m4/kio-sim-exact-replay.md) - a failing seed
+  replays exactly only once hash and `select!` order follow it
