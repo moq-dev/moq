@@ -5,7 +5,7 @@ description: Model-check lite-07 subscription group accounting and a relay's N-t
 
 # Verify subscription accounting
 
-`rs/moq-net/verify/subscribe/SubscribeAccounting.tla` checks that one answered lite-07 subscription settles every start (a Group Stream, a GROUP_END, or a drop or skip) and names none twice, and `SubscribeDedup.tla` checks that a relay folding N readers' ranges into one upstream subscription sends each group once at the right priority and settles no reader on a stale drop too narrow for it. Each header states the model and scope; each rule and `.cfg` carries its own comment.
+`rs/moq-net/verify/subscribe/SubscribeAccounting.tla` checks that one answered lite-07 subscription settles every start (a Group Stream, a GROUP_END, or a drop or skip), and `SubscribeDedup.tla` checks that a relay folding N readers' ranges into one upstream subscription sends each group once at the right priority and settles no reader on a stale drop too narrow for it. Each header states the model and scope; each rule and `.cfg` carries its own comment.
 
 ## Run
 
