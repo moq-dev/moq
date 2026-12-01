@@ -24,9 +24,11 @@ Decided 2026-12-01 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
 every kodecs crate to `kodecs-<codec>` before it is published, then lift the
 publish hold (rejected: keeping `kopus`'s published name; other naming
-schemes). The new crates start at 0.1.0 under their new names. `kopus`, already
-published from this repository, gets a final pointer release naming
-`kodecs-opus`, like the `moq-v4l` and `moq-nvenc` pointers. Each move still
+schemes). The new crates start at 0.1.0 under their new names. The decision
+also gives `kopus`, which it took as already published from this repository, a
+final pointer release naming `kodecs-opus`, like the `moq-v4l` and `moq-nvenc`
+pointers; no agent publishes that pointer until the open item below settles.
+Each move still
 lands by admin merge with a merge commit. The hold lasts until the renamed
 crates are ready; publish nothing before then. The decisions below predate the
 rename and keep the old names; each child quest keeps its file and branch name.
@@ -117,7 +119,9 @@ Agent decisions:
   repository to the crates.io version and deletes the in-tree crate, stays a
   draft with a `Maintainer:` wait to re-enable `Release` (rejected: pausing
   the moves). Never publish by hand or re-enable `Release` without the
-  maintainer. Since this epic is in m2, the hold also holds the `0.22.0` cut
+  maintainer. Once the maintainer re-enables it, this epic's agent lands the
+  next ready kodecs PR (a pending move, or else release-plz's or the quest
+  bump's), whose push to `main` runs the first publish. Since this epic is in m2, the hold also holds the `0.22.0` cut
   until it lifts or the moq-side halves move out of m2.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
