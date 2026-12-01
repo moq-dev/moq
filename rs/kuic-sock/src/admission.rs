@@ -275,13 +275,11 @@ impl Admission {
 	/// Resolve once no admitted connection a pause waits on is active: every exempt one aside.
 	#[kio::wrapper]
 	pub fn poll_paused_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
-		Poll::Ready(open(ready!(self.state.poll_ref(
-			waiter,
-			|state| match state.public_active {
-				0 => Poll::Ready(()),
-				_ => Poll::Pending,
-			}
-		))))
+		open(ready!(self.state.poll_ref(waiter, |state| match state.public_active {
+			0 => Poll::Ready(()),
+			_ => Poll::Pending,
+		})));
+		Poll::Ready(())
 	}
 
 	/// Resolve with the instant admission closed after every active connection left.
