@@ -3,7 +3,7 @@
 //! The raw bindings can be found in [`sys`].
 //! Parts of the API have been wrapped in [`safe`].
 //!
-//! Feel free to contribute!
+//! New work happens in [`kodecs-nvenc`](https://crates.io/crates/kodecs-nvenc).
 //!
 //! ---
 //!
