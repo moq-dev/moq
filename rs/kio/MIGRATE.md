@@ -6,6 +6,21 @@ How to update your code for each breaking change, newest first.
 
 Everything below breaks code written against `0.6.4`, the last release.
 
+### Weak handles renamed to passive, `same_channel` to `is_clone`, and `Producer::close` returns `Closed` ([moq-dev/moq#9931](https://github.com/moq-dev/moq/pull/9931), [moq-dev/moq#9964](https://github.com/moq-dev/moq/pull/9964))
+
+A handle that keeps the state alive without counting as a producer or consumer is now
+called passive:
+
+- `ProducerWeak` and `ConsumerWeak` are `ProducerPassive` and `ConsumerPassive`.
+- `Producer::weak()` and `Consumer::weak()` are `passive()`.
+- `ProducerWeak::produce()` is `ProducerPassive::upgrade()`.
+
+`same_channel(&other)` is `is_clone(&other)` on every handle that had it.
+
+`Producer::close()` returns `Result<(), Closed>` instead of handing back the closed
+state's `Ref`, so a caller can't hold the lock by keeping the result. Read the state
+with `read()` if you used that `Ref`.
+
 ### `Wall::MOQ_EPOCH` removed and `MOQ_SIM_SEED` renamed ([kixel-ai/kio#22](https://github.com/kixel-ai/kio/pull/22))
 
 kio no longer names MoQ.
@@ -45,7 +60,7 @@ wakes, or release the lock before another thread wakes the waiters that take it.
 ### `async` methods moved behind the `async` feature ([moq-dev/moq#7506](https://github.com/moq-dev/moq/pull/7506))
 
 `Queue::{push, pop}`, `Producer::{wait, closed, wanted_changed}`, `Consumer::{wait,
-closed}`, `Shared::wait`, `ConsumerWeak::closed`, `ProducerWeak::closed`,
+closed}`, `Shared::wait`, `ConsumerPassive::closed`, `ProducerPassive::closed`,
 `clock::drive`, and `clock::Interval::tick` now compile only with the new `async`
 feature, which is off by default; `sim` enables it. Add `features = ["async"]` to
 the `kio` dependency of each crate that `.await`s them. Each `poll_*` method is
@@ -53,7 +68,7 @@ unchanged, and still drives the same wait without it.
 
 ### Used and unused renamed to wanted ([moq-dev/moq#7036](https://github.com/moq-dev/moq/pull/7036))
 
-On `Producer` and `ProducerWeak`:
+On `Producer` and `ProducerPassive`:
 
 - `is_used()` is now `wanted()`.
 - `Producer::write_unused()` is now `write_unwanted()`, and the `Unused` it returned
@@ -62,7 +77,7 @@ On `Producer` and `ProducerWeak`:
 - `used()`, `unused()`, `poll_used(waiter)`, and `poll_unused(waiter)` are replaced by
   `poll_wanted_changed(waiter, last)`, which resolves to the new `wanted()` once it
   differs from `last`, or `Err(Closed)`. `Producer::wanted_changed(last)` awaits it
-  with the `async` feature; `ProducerWeak` has no async form, so await
+  with the `async` feature; `ProducerPassive` has no async form, so await
   `kio::wait(|waiter| weak.poll_wanted_changed(waiter, last))`. Wait for a consumer
   with `last = false`, and for the last one to go with `last = true`.
 
