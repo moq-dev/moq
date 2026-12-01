@@ -8,6 +8,7 @@
 //! there the caps are measured on the wall clock as lower bounds on how long a transfer
 //! takes: uncapped, the same transfer takes milliseconds.
 
+use moq_net::frame::Frame;
 use std::{net::SocketAddr, time::Duration};
 
 use moq_relay::auth::Admissions;
@@ -116,7 +117,7 @@ async fn connect(
 	admissions: &mut Admissions,
 	grant: moq_auth::Grant,
 ) -> moq_tokio::Connection {
-	let connecting = client.connect(dial.url()).established();
+	let connecting = client.connect(dial.url());
 	let admitting = async {
 		let admission = admissions.next().await.expect("admission");
 		admission.grant(moq_auth::lease::Consumer::fixed(grant));
@@ -166,12 +167,12 @@ async fn transfer(
 		.expect("subscribe");
 
 	let start = kio::clock::now();
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![7u8; FRAME],
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![7u8; FRAME])
-		.expect("write frame");
 	group.finish().expect("finish group");
 	let mut group = kio::clock::timeout(TIMEOUT, subscription.recv_group())
 		.await
@@ -359,7 +360,7 @@ mod uring {
 		config.runtime.pin = false;
 		config.runtime.io_uring = true;
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-		let port = relay.addr().expect("workers bound an address").port();
+		let port = relay.quic_addr().expect("workers bound an address").port();
 		Some((relay, port, dir))
 	}
 

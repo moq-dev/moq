@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::Instant;
-use moq_quic::TransportError;
+use kuic::TransportError;
 
 use crate::Error;
 use crate::session::{Inner, Socket, State};

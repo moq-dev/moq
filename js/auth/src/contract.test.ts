@@ -80,9 +80,19 @@ test("an attachment has its own identity through its end", () => {
 		duration: 1,
 		bytes: { sent: 0, received: 0 },
 	});
+	const revalidate = RequestSchema.parse({ ...base, event: "revalidate", auth: "credential" });
+	if (attach.event !== "attach" || end.event !== "end" || revalidate.event !== "revalidate") {
+		throw new Error("parsed the wrong event");
+	}
 	expect(attach.auth).toBe("credential");
+	expect(revalidate.auth).toBe(attach.auth);
 	expect(end.auth).toBe(attach.auth);
 	expect(end.id).toBe(attach.id);
+	// The connection's own events carry none, and a connect has none to carry.
+	const own = RequestSchema.parse({ ...base, event: "revalidate" });
+	if (own.event !== "revalidate") throw new Error("parsed the wrong event");
+	expect(own.auth).toBeUndefined();
+	expect(RequestSchema.parse({ ...base, event: "connect", auth: "credential" })).not.toHaveProperty("auth");
 });
 
 test("a SETUP token parses as the Rust vector", () => {
@@ -178,8 +188,18 @@ test("a grant with a field the relay does not know is refused", () => {
 });
 
 test("peer is a temporary alias that must agree with link", () => {
-	for (const link of [{ peer: true }, { link: "peer" }, { link: "upstream", peer: true }, { peer: false }]) {
-		expect(GrantSchema.safeParse({ publish: [""], ...link }).success).toBe(true);
+	// Read as the Rust crate reads it, and written beside any link as it writes it.
+	for (const [link, read] of [
+		[{ peer: true }, { link: "peer", peer: true }],
+		[{ link: "peer" }, { link: "peer", peer: true }],
+		[{ link: "upstream" }, { link: "upstream", peer: true }],
+		[
+			{ link: "upstream", peer: true },
+			{ link: "upstream", peer: true },
+		],
+		[{ peer: false }, {}],
+	] as const) {
+		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: ["**"], ...read });
 	}
 	expect(() => GrantSchema.parse({ publish: [""], link: "upstream", peer: false })).toThrow(/not a peer/);
 });

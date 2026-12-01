@@ -8,6 +8,7 @@ import * as Json from "@moq/json";
 import { Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
+import { serveCatalog } from "./catalog.ts";
 
 // Effects and signal writes coalesce onto microtasks, so a chain of registration -> config -> catalog
 // needs a few flushes to settle.
@@ -20,7 +21,7 @@ async function settle(times = 5): Promise<void> {
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	broadcast.catalog.serve(track, effect);
+	serveCatalog(broadcast.catalog, track, effect);
 	const catalog = (await new Json.Snapshot.Consumer<Catalog.Root>({ track }).latest())?.value;
 	effect.close();
 	return catalog;
@@ -116,7 +117,7 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 			rendition.stats.set(stats);
 		}
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected a network producer");
 		const consumer = new Json.Snapshot.Consumer<Stats.Snapshot>({
 			track: net.track("stats.json"),
@@ -310,7 +311,7 @@ test("on demand hands the producer to the rendition only while a subscriber is a
 	});
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 
 	const rendition = broadcast.video("video");
@@ -341,7 +342,7 @@ test("serves the catalog through a shared static track", async () => {
 	broadcast.video("video").config.set(videoConfig);
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 
 	const reader = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
@@ -351,7 +352,7 @@ test("serves the catalog through a shared static track", async () => {
 	// Dropping the subscriber closes the served track; the broadcast keeps running for the next viewer.
 	reader.close();
 	await settle();
-	expect(broadcast.net.peek()).toBe(net);
+	expect(broadcast.out.active.peek()).toBe(net);
 
 	broadcast.close();
 });
@@ -377,7 +378,7 @@ test("serves no catalog until announced, so the first snapshot is the one at ann
 	announce.set(true);
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 
 	const subscriber = net.track(Broadcast.CATALOG_TRACK).subscribe({ ranges: [{}] });
@@ -405,7 +406,7 @@ test("a re-announce continues the catalog's group sequence", async () => {
 	broadcast.video("video").config.set(videoConfig);
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
 	const first = net.track(Broadcast.CATALOG_TRACK).subscribe().ordered();
@@ -425,7 +426,7 @@ test("a re-announce continues the catalog's group sequence", async () => {
 	// The follower continues the same identity, the same track keeps serving, and its newest group
 	// is past the first.
 	expect(announced?.active.peek()?.identity).toBe(identity);
-	expect(broadcast.net.peek()).toBe(net);
+	expect(broadcast.out.active.peek()).toBe(net);
 	const group = await first.nextGroup();
 	expect(group?.start).toBeGreaterThan(start);
 	const catalog = (await group?.readJson()) as Catalog.Root;
@@ -443,13 +444,13 @@ test("a rendition keeps its track across rendition changes", async () => {
 	const video = broadcast.video("video");
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const subscriber = net.track("video").subscribe();
 	await settle();
 	const track = video.track.peek();
 	if (!track) throw new Error("expected the demanded track");
-	track.appendGroup(Time.Timestamp.fromMicros(0)).finish();
+	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
 
 	// Registering another rendition leaves this one's track alone.
 	const audio = broadcast.audio("audio");
@@ -462,7 +463,7 @@ test("a rendition keeps its track across rendition changes", async () => {
 	const again = broadcast.video("video");
 	await settle();
 	expect(again.track.peek()).toBe(track);
-	expect(track.appendGroup(Time.Timestamp.fromMicros(1)).start).toBe(1n);
+	expect(track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(1) }).start).toBe(1n);
 
 	// The name keeps its kind.
 	again.close();
@@ -478,7 +479,7 @@ test("a rendition name may change kind on a new network broadcast", async () => 
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name });
 	const video = broadcast.video("x");
 	await settle();
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const subscriber = net.track("x").subscribe();
 	await settle();
@@ -500,7 +501,7 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 	const video = broadcast.video("video");
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const first = net.track("video").subscribe();
 	await settle();
@@ -508,7 +509,7 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 	if (!track) throw new Error("expected the demanded track");
 
 	// The encoder wrote, then failed.
-	track.appendGroup(Time.Timestamp.fromMicros(0)).finish();
+	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
 	track.abort(new Error("encoder failed"));
 	video.close();
 	await settle();
@@ -516,7 +517,7 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 	const again = broadcast.video("video");
 	again.config.set(videoConfig);
 	await settle();
-	const next = broadcast.net.peek();
+	const next = broadcast.out.active.peek();
 	expect(next).toBeDefined();
 	expect(next).toBe(net);
 	if (!next) throw new Error("expected the network producer");
@@ -530,7 +531,9 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 	const replacement = again.track.peek();
 	expect(replacement).toBeDefined();
 	expect(replacement).not.toBe(track);
-	expect(replacement?.appendGroup(Time.Timestamp.fromMicros(0)).start).toBe(0n);
+	expect(replacement?.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).start).toBe(
+		0n,
+	);
 
 	first.close();
 	second.close();
@@ -547,12 +550,12 @@ test("changing maxAge publishes a new network broadcast", async () => {
 	});
 	broadcast.video("video");
 	await settle();
-	const before = broadcast.net.peek();
+	const before = broadcast.out.active.peek();
 
 	// A track's retention is fixed at creation, so the tracks move to a fresh broadcast.
 	maxAge.set(Duration.millis(2000));
 	await settle();
-	const after = broadcast.net.peek();
+	const after = broadcast.out.active.peek();
 	expect(after).toBeDefined();
 	expect(after).not.toBe(before);
 	expect((await after?.track("video").info())?.maxAge).toEqual(Duration.millis(2000));
@@ -560,10 +563,10 @@ test("changing maxAge publishes a new network broadcast", async () => {
 	// Omitted is the media max age, and null is no publisher limit.
 	maxAge.set(undefined);
 	await settle();
-	expect((await broadcast.net.peek()?.track("video").info())?.maxAge).toEqual(Container.MAX_AGE);
+	expect((await broadcast.out.active.peek()?.track("video").info())?.maxAge).toEqual(Container.MAX_AGE);
 	maxAge.set(null);
 	await settle();
-	expect((await broadcast.net.peek()?.track("video").info())?.maxAge).toBeNull();
+	expect((await broadcast.out.active.peek()?.track("video").info())?.maxAge).toBeNull();
 
 	broadcast.close();
 });
@@ -582,7 +585,7 @@ test("the catalog track stays fresh as long as the media", async () => {
 			maxAge,
 		});
 		await settle();
-		const info = await broadcast.net.peek()?.track(Broadcast.CATALOG_TRACK).info();
+		const info = await broadcast.out.active.peek()?.track(Broadcast.CATALOG_TRACK).info();
 		expect(info?.maxAge).toEqual(expected);
 		broadcast.close();
 	}
@@ -601,7 +604,7 @@ test("keeps the current catalog snapshot for a reconnecting viewer", async () =>
 		broadcast.video("video").config.set(videoConfig);
 		await settle();
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected a network producer once connected");
 
 		const first = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
@@ -626,7 +629,7 @@ test("registering a sibling after an encoder failure keeps the network broadcast
 	const video = broadcast.video("video");
 	video.config.set(videoConfig);
 	await settle();
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected network broadcast");
 	const subscriber = net.track("video").subscribe();
 	try {
@@ -637,7 +640,7 @@ test("registering a sibling after an encoder failure keeps the network broadcast
 		await settle();
 		broadcast.audio("audio/new").config.set(audioConfig);
 		await settle();
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 	} finally {
 		subscriber.close();
 		broadcast.close();
@@ -660,7 +663,7 @@ test("a served decoder identity change moves the rendition to a fresh track name
 	video.config.set(sized);
 	await settle();
 
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
 	const identity = announced?.active.peek()?.identity;
@@ -673,7 +676,7 @@ test("a served decoder identity change moves the rendition to a fresh track name
 		await settle();
 		const track = video.track.peek();
 		if (!track) throw new Error("expected the demanded track");
-		track.appendGroup(Time.Timestamp.fromMicros(0)).finish();
+		track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
 
 		// Bitrate, frame rate, and coded size move either way on the served track.
 		for (const update of [
@@ -698,14 +701,16 @@ test("a served decoder identity change moves the rendition to a fresh track name
 		expect(track.closed.peek()).toBeNull();
 		// The replacement is handed over at once, with or without a subscriber.
 		expect(video.track.peek()?.name).toBe("video/1");
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 		expect(announced?.active.peek()?.identity).toBe(identity);
 
 		const second = net.track("video/1").subscribe();
 		await settle();
 		const replacement = video.track.peek();
 		expect(replacement?.name).toBe("video/1");
-		expect(replacement?.appendGroup(Time.Timestamp.fromMicros(0)).start).toBe(0n);
+		expect(
+			replacement?.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).start,
+		).toBe(0n);
 
 		// So is a display aspect change, which moves it again rather than redefining the second name.
 		video.config.set({
@@ -756,7 +761,7 @@ test("a minted track name skips a removed rendition's track", async () => {
 	video.config.set({ ...videoConfig, codec: "vp8" });
 	await settle();
 	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/2");
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const subscriber = net.track("video/2").subscribe();
 	await settle();
@@ -794,7 +799,7 @@ test("a replacement track name is never reused, even one never served", async ()
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("unserved.hang") });
 	let video = broadcast.video("video");
 	await settle();
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 
 	// Fail the rendition on its current track, then register a replacement for it.
@@ -898,7 +903,7 @@ test("identity changes before the first announce take a fresh track name", async
 	// The encoder writes before anyone can find the broadcast.
 	const cached = video.track.peek();
 	if (!cached) throw new Error("expected the track to be handed over before the first announce");
-	cached.appendGroup(Time.Timestamp.fromMicros(0)).finish();
+	cached.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
 
 	// Everything except identity still updates the track in place.
 	video.config.set({ ...videoConfig, bitrate: Catalog.u53(500_000) });
@@ -911,7 +916,7 @@ test("identity changes before the first announce take a fresh track name", async
 
 	announce.set(true);
 	await settle();
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 		track: net.track(Broadcast.CATALOG_TRACK),
@@ -924,7 +929,9 @@ test("identity changes before the first announce take a fresh track name", async
 	// The replacement starts empty, so no group from the old codec reads under the new config.
 	const replacement = video.track.peek();
 	expect(replacement?.name).toBe("video/1");
-	expect(replacement?.appendGroup(Time.Timestamp.fromMicros(0)).start).toBe(0n);
+	expect(replacement?.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).start).toBe(
+		0n,
+	);
 
 	broadcast.close();
 });
@@ -954,7 +961,7 @@ test("stats names a track in the catalog and reports each listed rendition while
 		await settle();
 		expect((await readCatalog(broadcast))?.stats).toEqual({ track: "stats.json" });
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected a network producer once connected");
 		const consumer = new Json.Snapshot.Consumer<Stats.Snapshot>({
 			track: net.track("stats.json"),
@@ -964,7 +971,7 @@ test("stats names a track in the catalog and reports each listed rendition while
 		await clock.advance(Duration.millis(1000));
 		// Sub-millisecond durations are floored on the wire.
 		expect((await consumer.latest())?.value as unknown).toEqual({
-			transport: { rtt: 12 },
+			transport: { rtt: Duration.millis(12) },
 			renditions: { video: { frames: 3, bytes: 300, keyframes: 1, skipped: 2, bitrate: 1_000_000 } },
 		});
 		consumer.close();
@@ -994,7 +1001,7 @@ test("an unsubscribed stats track writes nothing", async () => {
 		await settle();
 		await clock.advance(Duration.millis(3000));
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected a network producer once connected");
 		const subscriber = net.track("stats.json").subscribe();
 		await settle();
@@ -1114,7 +1121,7 @@ test("an on-demand rendition declares the interval before encoding, and a media 
 	video.join.set(Duration.millis(2000));
 	video.config.set(videoConfig);
 	await settle();
-	const net = broadcast.net.peek();
+	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer");
 
 	expect(video.track.peek()).toBeUndefined();
@@ -1161,7 +1168,9 @@ test("a new network broadcast starts every track name over", async () => {
 	await settle();
 	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBeUndefined();
 	expect(video.track.peek()?.name).toBe("video");
-	expect(video.track.peek()?.appendGroup(Time.Timestamp.fromMicros(0)).start).toBe(0n);
+	expect(
+		video.track.peek()?.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).start,
+	).toBe(0n);
 	expect(() => broadcast.video("video/1").close()).not.toThrow();
 
 	broadcast.close();

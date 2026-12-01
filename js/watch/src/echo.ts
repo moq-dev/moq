@@ -98,7 +98,10 @@ export class Echo {
 			// The catalog consumer already refuses a path above the root; this only narrows the type.
 			const prefix = Moq.Path.tryResolve(base, echo.path);
 			if (prefix === undefined) return undefined;
-			return { origin, base, path: Moq.Path.join(prefix, Moq.Path.from(`${checkName(name)}${Schema.SUFFIX}`)) };
+			// A feedback route that would pass the path limits is retracted, like one above the root.
+			const path = Moq.Path.tryJoin(prefix, Moq.Path.from(`${checkName(name)}${Schema.SUFFIX}`));
+			if (path === undefined) return undefined;
+			return { origin, base, path };
 		});
 
 		this.#signals.run((effect) => {

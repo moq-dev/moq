@@ -896,7 +896,12 @@ mod supervision_tests {
 		let route = origin.route("routed".into(), Default::default()).unwrap();
 		let broadcast = route.broadcast();
 		let track = broadcast.publish_track("data".into(), None).unwrap();
-		let open = track.append_group(crate::media::MoqTimestamp::unscaled(0)).unwrap();
+		let open = track
+			.append_group(crate::media::MoqFrame {
+				payload: b"head".to_vec(),
+				timestamp: crate::media::MoqTimestamp::unscaled(0),
+			})
+			.unwrap();
 		let consumer = origin.consume().request("routed".into(), None).await.unwrap();
 		let subscriber = consumer.subscribe_track("data".into(), None).await.unwrap();
 		let group = subscriber.recv_group().await.unwrap().unwrap();
@@ -929,12 +934,12 @@ mod supervision_tests {
 			dropped: Option<tokio::sync::oneshot::Sender<()>>,
 			ack: std::sync::mpsc::Receiver<()>,
 		}
-		impl moq_net::time::Driver for Driver {
+		impl moq_net::clock::Driver for Driver {
 			fn poll(
 				&mut self,
-				_: moq_net::time::Instant,
+				_: moq_net::clock::Instant,
 				_: &kio::Waiter,
-			) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+			) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 				panic!("injected driver panic");
 			}
 		}

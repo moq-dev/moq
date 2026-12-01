@@ -236,7 +236,7 @@ static int32_t video_demand(uint32_t producer, moq_status_callback on_demand, vo
 
 static const moq_video_encoder_input VIDEO_INPUT = {MOQ_VIDEO_PIXEL_FORMAT_RGBA, WIDTH, HEIGHT, {30000, 1001}};
 static const moq_video_encoder_output VIDEO_OUTPUT = {
-    MOQ_VIDEO_CODEC_H264, 0, 0, MOQ_VIDEO_ENCODER_KIND_SOFTWARE, NULL, 0,
+    MOQ_VIDEO_CODEC_H264, 0, 0, MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE, NULL, 0,
 };
 
 static int32_t encode_video(uint32_t broadcast) {

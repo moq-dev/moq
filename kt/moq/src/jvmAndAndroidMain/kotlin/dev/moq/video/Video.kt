@@ -38,8 +38,32 @@ typealias Codec = uniffi.moq.MoqVideoCodec
 /** A CPU pixel layout (I420 or RGBA). */
 typealias PixelFormat = uniffi.moq.MoqVideoPixelFormat
 
-/** The encoder backend preference. */
-typealias EncoderKind = uniffi.moq.MoqVideoEncoderKind
+/** The encoder backend: [autoEncoder], [hardwareEncoder], [softwareEncoder], or [namedEncoder]. */
+typealias EncoderBackend = uniffi.moq.MoqVideoEncoderBackend
+
+// Kotlin 2.0.21 cannot reach a sealed class's subtypes through its typealias
+// (`EncoderBackend.Software` does not resolve), so these constructors keep callers
+// out of `uniffi.moq` for one argument.
+
+/** Prefer a platform hardware encoder, falling back to software. */
+val autoEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Auto
+
+/**
+ * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred
+ * encoder is a software one on a device without hardware for the codec, such as an emulator. A
+ * device with no encoder for the codec at all fails.
+ */
+val hardwareEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Hardware
+
+/** Software only (openh264, H.264 only). */
+val softwareEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Software
+
+/**
+ * A specific backend these bindings compile: `"videotoolbox"` (macOS, iOS), `"mediafoundation"`
+ * (Windows), `"mediacodec"` (Android), `"nvenc"` / `"vaapi"` (Linux), or `"openh264"` (software,
+ * everywhere). Naming one this build lacks fails with a no-encoder error.
+ */
+fun namedEncoder(name: String): EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Named(name)
 
 /** Input, codec settings, and publication ownership for a producer. */
 typealias ProducerOptions = uniffi.moq.MoqVideoProducerOptions

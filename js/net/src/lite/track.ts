@@ -145,7 +145,9 @@ export class TrackInfo {
 			await w.u53(this.refresh === undefined ? 0 : this.refresh + 1);
 			await w.u62(this.refreshInterval === undefined ? 0n : BigInt(this.refreshInterval) + 1n);
 		}
-		if (hasCompression(version)) await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+		if (hasCompression(version)) {
+			await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+		}
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<TrackInfo> {
@@ -163,9 +165,11 @@ export class TrackInfo {
 		if (age !== undefined && age > BigInt(Number.MAX_SAFE_INTEGER))
 			throw new RangeError("maxAge exceeds safe milliseconds");
 		const maxAge = age === undefined ? undefined : Number(age);
-		// Lite-05/06 have no untimed encoding, so zero is malformed there.
+		// Lite-05/06 have no untimed encoding, so zero is malformed there. Their timestamps are
+		// dropped on receipt, so a copy is scale-less whatever the wire declares.
 		const scale = await r.u53();
-		const timescale = scale === 0 && !legacy ? undefined : Timescale(scale);
+		const declared = scale === 0 && !legacy ? undefined : Timescale(scale);
+		const timescale = legacy ? undefined : declared;
 		const refresh = hasRefresh(version) ? (await r.u53()) - 1 : undefined;
 		const interval = hasRefresh(version) ? (await r.u62()) - 1n : -1n;
 		if (interval > BigInt(Number.MAX_SAFE_INTEGER))

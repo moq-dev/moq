@@ -8,12 +8,11 @@ use crate::import::track::Written;
 /// The catalog comes from an AudioSpecificConfig (variable-length, typically extracted from an MP4
 /// ESDS atom); build the config with [`config`]. Every AAC packet is independently decodable, so
 /// [`decode`](Self::decode) marks only the first frame of each group a keyframe (the rest extend
-/// it): frames accumulate into the current group until the caller [`cut`](Self::cut)s or
-/// [`seek`](Self::seek)s. The [`import::Track`](crate::import::Track) facade cuts once a group (one
+/// it): frames accumulate into the current group until the caller [`cut`](Self::cut)s. The [`import::Track`](crate::import::Track) facade cuts once a group (one
 /// QUIC stream) holds 100 ms, as [`Join`](crate::container::Join) says. The codec's packet loss
 /// concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 	/// How long each access unit plays, from the AudioSpecificConfig, or `None` for an object type
 	/// coding frames of another length.
 	frame: Option<moq_net::Timestamp>,
@@ -39,7 +38,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let frame = config.description.as_deref().and_then(super::frame_duration);
 		// Build the writer before advertising the rendition: it is fallible (enrolling the track in
 		// the broadcast timeline can collide), and a rendition published for a track we then fail to
@@ -64,7 +63,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
 	}
 
@@ -107,17 +106,11 @@ impl Import {
 		Ok(())
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one AAC packet, stamping `pts` or a wall clock when absent.
 	///
 	/// AAC is independently decodable, so the packet is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}

@@ -9,7 +9,7 @@
 
 import * as jose from "jose";
 import * as z from "zod/mini";
-import type { Claims } from "./claims.ts";
+import type { Claims, ClaimsInput } from "./claims.ts";
 import * as Json from "./json.ts";
 import { Key, KeySchema, type PublicKey } from "./key.ts";
 
@@ -70,9 +70,18 @@ function find(set: KeySet, kid: string): Key | undefined {
 	return set.keys.find((key) => key.kid === kid);
 }
 
-/** Sign the claims with the first key that permits signing and contains signing material. */
-async function sign(set: KeySet, claims: Claims): Promise<string> {
-	const key = set.keys.find((key) => key.key_ops.includes("sign") && (key.kty === "oct" || key.d !== undefined));
+/**
+ * Sign the claims with the first key that permits signing and contains signing material. A set of
+ * several keys signs only with one that has a `kid`, since it verifies only a token naming one.
+ */
+async function sign(set: KeySet, claims: ClaimsInput): Promise<string> {
+	const multiple = set.keys.length > 1;
+	const key = set.keys.find(
+		(key) =>
+			key.key_ops.includes("sign") &&
+			(key.kty === "oct" || key.d !== undefined) &&
+			(!multiple || key.kid !== undefined),
+	);
 	if (!key) throw new Error("Cannot find signing key");
 	return await Key.sign(key, claims);
 }
@@ -116,7 +125,7 @@ export const KeySet = {
 	public: toPublic,
 	/** The key with the given `kid`, or undefined when the set has no such key. */
 	find,
-	/** Sign the claims with the first key that permits signing and contains signing material. */
+	/** Sign the claims with the first key that can sign, one with a `kid` when the set holds several. */
 	sign,
 	/** Verify a token with the key matching its `kid` header, returning its claims. */
 	verify,

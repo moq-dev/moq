@@ -1,4 +1,4 @@
-# [XS] moq-quic's long header type is one variant
+# [XS] kuic's long header type is one variant
 
 ## Goal
 
@@ -9,5 +9,5 @@ goes with it.
 
 ## Plan
 
-Planned 2026-11-01 (maintainer, follow-up planning after the 2026-11-01 /quest-complete run). A mechanical change in `rs/moq-quic/src/packet.rs`. Keep the packet fuzz
+Planned 2026-11-01 (maintainer, follow-up planning after the 2026-11-01 /quest-complete run). A mechanical change in `rs/kuic/src/packet.rs`. Keep the packet fuzz
 target and its regression seeds passing.

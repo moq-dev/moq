@@ -97,14 +97,20 @@ function source() {
 	// Write every group but the tail of the last, returning it still open: the live edge
 	// mid-group, which a reader may have only the head of when its route changes.
 	const writeHead = (c: Case) => {
+		// Held by a publisher that creates while it writes, so it may still create a group below the
+		// newest one; closed once it wrote every group, which skips the starts between.
+		const writer = c.append === false ? track.requests() : undefined;
 		let live: { start: number; group: GroupProducer } | undefined;
 		for (const start of c.groups ?? table.groups) {
 			if (live) writeTail(c, live);
 			const time = Timestamp.fromMillis(start);
-			const group = c.append === false ? track.createGroup(BigInt(start)) : track.appendGroup(time);
-			frames(group, start, 0, head);
+			const group = writer
+				? writer.createGroup({ payload: new Uint8Array([0x78]), timestamp: time })
+				: hooks.appendEmpty(track, time);
+			frames(group, start, writer ? 1 : 0, head);
 			live = { start, group };
 		}
+		writer?.close();
 		return live;
 	};
 	return {

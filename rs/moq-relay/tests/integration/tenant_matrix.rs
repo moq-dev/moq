@@ -6,6 +6,7 @@
 //! dials: `a` is rooted at `tenant-a`, `b` at `tenant-b` with a read-only
 //! mount of `tenant-a/public` at `shared`.
 
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -196,8 +197,7 @@ impl Publisher {
 			client()
 				.with_publisher(origin.consume())
 				.with_reconnect(false)
-				.connect(url)
-				.established(),
+				.connect(url),
 		)
 		.await
 		.expect("publisher connect timeout")
@@ -223,14 +223,12 @@ impl Publisher {
 			.broadcast()
 			.create_track("video", timed())
 			.expect("create track");
-		let mut group = track
-			.append_group(
+		let group = track
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
+				payload,
+			))
 			.expect("append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-			.expect("write frame");
 		self.held.push(Box::new((broadcast, track, group)));
 	}
 }
@@ -251,11 +249,7 @@ impl Watcher {
 		let mut announced = consumer.routes();
 		let session = kio::clock::timeout(
 			TIMEOUT,
-			client()
-				.with_subscriber(origin)
-				.with_reconnect(false)
-				.connect(url)
-				.established(),
+			client().with_subscriber(origin).with_reconnect(false).connect(url),
 		)
 		.await
 		.expect("subscriber connect timeout")
@@ -341,8 +335,7 @@ async fn synced_listing(url: url::Url) -> BTreeSet<String> {
 		client()
 			.with_subscriber(origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("listing connect timeout")

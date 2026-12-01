@@ -89,7 +89,7 @@ pub use shared::Shared;
 pub use task::{Task, TaskKey, Tasks};
 pub use waiter::{Hold, Park, Waiter, WaiterList, hold, wait, wake};
 pub use watch::Watch;
-pub use weak::{ConsumerWeak, ProducerWeak, Weak};
+pub use weak::{ConsumerPassive, ProducerPassive, Weak};
 
 /// Run an `async fn` test to completion on [`clock::sim::run`].
 #[cfg(feature = "sim")]

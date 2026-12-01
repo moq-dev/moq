@@ -45,7 +45,7 @@ pub struct Workers {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl std::fmt::Debug for Workers {
@@ -81,7 +81,7 @@ impl Workers {
 		// the port before the first member binds and holds it until the group is
 		// dropped, refuses a size the steering filter could not address, and
 		// binds one member per slot in the order the kernel numbers them by.
-		let group = moq_sock::shard::bind(requested, config.count).map_err(|err| group_error(err, requested))?;
+		let group = kuic_sock::shard::bind(requested, config.count).map_err(|err| group_error(err, requested))?;
 		Self::from_group(server, group, config.pin)
 	}
 
@@ -89,13 +89,17 @@ impl Workers {
 	/// the process it replaces, one worker per member this process serves.
 	///
 	/// Like [`Self::bind`], with the group in place of [`Config::count`]: build
-	/// one with [`moq_sock::shard::Config`], or take a predecessor's with
-	/// [`moq_sock::shard::Bound::adopt`]. `server.listen.bind` is replaced with the
+	/// one with [`kuic_sock::shard::Config`], or take a predecessor's with
+	/// [`kuic_sock::shard::Bound::adopt`]. `server.listen.bind` is replaced with the
 	/// group's address. The group stays reachable through [`Self::sockets`], to
 	/// steer it or hand it on.
 	///
-	/// Fails if a member was already taken with [`moq_sock::shard::Bound::member`].
-	pub fn from_group(mut server: crate::server::Config, mut group: moq_sock::shard::Bound, pin: bool) -> Result<Self> {
+	/// Fails if a member was already taken with [`kuic_sock::shard::Bound::member`].
+	pub fn from_group(
+		mut server: crate::server::Config,
+		mut group: kuic_sock::shard::Bound,
+		pin: bool,
+	) -> Result<Self> {
 		if server.tls.is_some() && server.listen.tls.configured() {
 			return Err(crate::tls::Error::ConflictingServe.into());
 		}
@@ -163,9 +167,9 @@ impl Workers {
 		})
 	}
 
-	/// The reuseport group the workers serve, to [steer](moq_sock::shard::Bound::steer)
-	/// or [hand to a successor](moq_sock::shard::Bound::handoff).
-	pub fn sockets(&self) -> &moq_sock::shard::Bound {
+	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
+	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
 
@@ -231,13 +235,13 @@ impl Workers {
 }
 
 /// The worker-group error for a reuseport group that could not form on `requested`.
-fn group_error(err: moq_sock::shard::Error, requested: SocketAddr) -> Error {
+fn group_error(err: kuic_sock::shard::Error, requested: SocketAddr) -> Error {
 	match err {
-		moq_sock::shard::Error::Count { count, max } => Error::WorkerCount { count, max },
-		moq_sock::shard::Error::Overlap { .. } => Error::WorkerOverlap { addr: requested },
-		moq_sock::shard::Error::Resolve(err)
-		| moq_sock::shard::Error::Bind { source: err, .. }
-		| moq_sock::shard::Error::Steer(err) => crate::quic::Error::BindSocket(err).into(),
+		kuic_sock::shard::Error::Count { count, max } => Error::WorkerCount { count, max },
+		kuic_sock::shard::Error::Overlap { .. } => Error::WorkerOverlap { addr: requested },
+		kuic_sock::shard::Error::Resolve(err)
+		| kuic_sock::shard::Error::Bind { source: err, .. }
+		| kuic_sock::shard::Error::Steer(err) => crate::quic::Error::BindSocket(err).into(),
 		err => crate::quic::Error::BindSocket(std::io::Error::other(err)).into(),
 	}
 }
@@ -290,7 +294,7 @@ pub struct Group {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl std::fmt::Debug for Group {
@@ -310,9 +314,9 @@ impl Group {
 		self.addr
 	}
 
-	/// The reuseport group the workers serve, to [steer](moq_sock::shard::Bound::steer)
-	/// or [hand to a successor](moq_sock::shard::Bound::handoff).
-	pub fn sockets(&self) -> &moq_sock::shard::Bound {
+	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
+	/// or [hand to a successor](kuic_sock::shard::Bound::handoff).
+	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
 		&self._group
 	}
 
@@ -677,7 +681,7 @@ impl Worker {
 		let (spawn_tx, spawn_rx) = tokio::sync::mpsc::unbounded_channel();
 
 		let thread = std::thread::Builder::new()
-			.name(format!("moq-quic-{index}"))
+			.name(format!("kuic-{index}"))
 			.spawn({
 				let shared = shared.clone();
 				move || run(member, core, server, ready_tx, stop_rx, spawn_rx, shared)
@@ -841,16 +845,16 @@ fn run(
 }
 
 /// A core to pin a worker to.
-type CoreId = moq_sock::cpu::CoreId;
+type CoreId = kuic_sock::cpu::CoreId;
 
 /// The cores workers may be pinned to; empty disables pinning with a warning.
 fn cores() -> Vec<CoreId> {
-	moq_sock::cpu::cores()
+	kuic_sock::cpu::cores()
 }
 
 /// Pin the calling thread to `core`, warning if the platform refuses.
 fn pin(index: u16, core: CoreId) {
-	if moq_sock::cpu::pin(core) {
+	if kuic_sock::cpu::pin(core) {
 		tracing::debug!(index, core = core.id(), "pinned QUIC worker");
 	} else {
 		tracing::warn!(index, core = core.id(), "failed to pin QUIC worker");

@@ -92,7 +92,7 @@ impl<S: ObjectStore> Track<S> {
 			return Ok(track);
 		};
 
-		track.timescale = timescale(&stored.info)?;
+		track.timescale = stored.info.timescale;
 		track.info = Some(stored.info);
 		track.end = stored.end;
 		track.next = stored.next;
@@ -128,7 +128,7 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Store the track's properties before its first object, refusing ones that changed.
 	async fn properties(&mut self, source: &moq_net::track::Info) -> Result<()> {
-		let info = Info::new(source.priority, source.timescale.map(Timescale::as_u64))?;
+		let info = Info::new(source.priority, source.timescale)?;
 		if let Some(existing) = &self.info {
 			if existing.priority != info.priority {
 				return Err(Error::Priority {
@@ -428,12 +428,6 @@ impl<S: ObjectStore> Track<S> {
 
 fn push(dir: &Path, name: &str) -> Result<Path> {
 	crate::path::push(dir, name)
-}
-
-fn timescale(info: &Info) -> Result<Option<Timescale>> {
-	info.timescale
-		.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
-		.transpose()
 }
 
 /// `duration` in `timescale` units, saturating.

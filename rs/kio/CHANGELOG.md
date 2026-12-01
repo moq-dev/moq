@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - kio-macros parses with syn 3, the version serde and futures already build, and the `sim` feature builds futures without its executor and macros.
+- **Breaking:** `ProducerWeak`/`ConsumerWeak` are `ProducerPassive`/`ConsumerPassive` (`weak()` is `passive()`, `produce()` is `upgrade()`), `same_channel` is `is_clone`, and `Producer::close` returns `Result<(), Closed>`.
 
 ## [0.6.4](https://github.com/moq-dev/moq/compare/kio-v0.6.3...kio-v0.6.4) - 2026-11-03
 

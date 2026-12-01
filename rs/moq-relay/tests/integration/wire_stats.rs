@@ -54,7 +54,7 @@ async fn wire_sources(io_uring: bool) {
 		config.runtime.io_uring = true;
 	}
 	let relay = Relay::load(config).await.unwrap().with_signals(false);
-	let addr = relay.addr().unwrap();
+	let addr = relay.quic_addr().unwrap();
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
 	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
@@ -80,7 +80,7 @@ async fn wire_sources(io_uring: bool) {
 		// A closed session's final count stays in the row, so each must add to what's there.
 		let base = presence(&registry);
 		let url: url::Url = format!("{scheme}://{addr}/wire").parse().unwrap();
-		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 			.await
 			.unwrap()
 			.unwrap();

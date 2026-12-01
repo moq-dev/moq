@@ -122,12 +122,12 @@ impl std::str::FromStr for CongestionControl {
 }
 
 /// The controller factory a QUIC transport config holds, so every runtime builds the same one.
-impl From<CongestionControl> for std::sync::Arc<dyn moq_congestion::Factory + Send + Sync> {
+impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
-			CongestionControl::Bbr => std::sync::Arc::new(moq_congestion::bbr3::Config::default()),
-			CongestionControl::Cubic => std::sync::Arc::new(moq_congestion::cubic::Config::default()),
-			CongestionControl::Unlimited => std::sync::Arc::new(moq_congestion::Unlimited),
+			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
+			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
+			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
 		}
 	}
 }
@@ -202,10 +202,10 @@ pub struct Config {
 	)]
 	pub gso: Option<bool>,
 
-	/// Idle timeout before an inactive connection is dropped. Defaults to 10s.
+	/// Idle timeout before an inactive connection is dropped. Defaults to 10s; `none`
+	/// turns it off, and zero is refused.
 	///
 	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "quic-idle-timeout",
 		long = "quic-idle-timeout",
@@ -213,17 +213,15 @@ pub struct Config {
 		setting = "quic.idle_timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub idle_timeout: Option<crate::cli::Duration>,
+	pub idle_timeout: Option<crate::cli::Bound>,
 
-	/// PING interval; `0s` uses the default. Defaults to under a third of
+	/// PING interval. Defaults to under a third of
 	/// the idle timeout both ends settle on (3s against the 10s default), so changing
 	/// the idle timeout needs no matching change here.
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout. A value no
 	/// shorter than the negotiated idle timeout could never keep the connection up,
-	/// so it is capped at the derived interval.
-	///
-	/// `None` and zero both use the default.
+	/// so it is capped at the derived interval. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
 		long = "quic-ping-interval",
@@ -591,9 +589,9 @@ impl Config {
 		self.validate_limits()
 	}
 
-	/// Reject limits QUIC cannot advertise, through moq-quic's own checks.
+	/// Reject limits QUIC cannot advertise, through kuic's own checks.
 	fn validate_limits(&self) -> crate::Result<()> {
-		use moq_quic::{ConfigError, LimitsError};
+		use kuic::{ConfigError, LimitsError};
 
 		// Zero credits nothing, so it would wedge the connection rather than tighten it, and
 		// `Limits` would read it as unset. Refuse it here, where the message can name the knob.
@@ -611,9 +609,10 @@ impl Config {
 		}
 
 		let resolved = self.resolve();
-		let mut transport = moq_quic::transport::Config::default();
+		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
+		transport.ping_interval = resolved.ping_interval;
 		match transport.validate() {
 			Ok(()) => {}
 			Err(ConfigError::Limits(LimitsError::MaxStreams)) => return Err(crate::Error::StreamsRange),
@@ -624,7 +623,8 @@ impl Config {
 				return Err(crate::Error::WindowRange("stream_receive_window"));
 			}
 			Err(ConfigError::IdleTimeout) => return Err(crate::Error::IdleTimeoutRange),
-			Err(err) => unreachable!("only the limits and idle timeout are set: {err}"),
+			Err(ConfigError::PingInterval) => return Err(crate::Error::PingIntervalZero),
+			Err(err) => unreachable!("only the limits, idle timeout, and PING interval are set: {err}"),
 		}
 
 		// Incomplete messages hold connection credit until they are complete.
@@ -642,14 +642,9 @@ impl Config {
 	/// first when the config came from a parser: a released spelling would show up
 	/// here as the default rather than the value that was written.
 	pub fn resolve(&self) -> Resolved {
-		// A configured zero turns the idle timeout off.
-		let idle_timeout = Some(self.idle_timeout.map(Into::into).unwrap_or(DEFAULT_IDLE_TIMEOUT))
-			.filter(|timeout: &Duration| !timeout.is_zero());
-		// Unset or zero stays unset: the backend derives it from the negotiated idle timeout.
-		let ping_interval = self
-			.ping_interval
-			.map(Into::into)
-			.filter(|interval: &Duration| !interval.is_zero());
+		let idle_timeout = self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into);
+		// Unset stays unset: the backend derives it from the negotiated idle timeout.
+		let ping_interval = self.ping_interval.map(Into::into);
 
 		Resolved {
 			max_streams: self.max_streams.unwrap_or(DEFAULT_MAX_STREAMS),
@@ -693,7 +688,7 @@ pub struct Resolved {
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
 	/// PING interval, or `None` to derive it from the negotiated idle timeout with
-	/// [`moq_quic::transport::ping_interval`].
+	/// [`kuic::transport::ping_interval`].
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
 	pub ping_interval: Option<Duration>,
@@ -704,7 +699,7 @@ pub struct Resolved {
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (moq-quic's connection window is unlimited), so every runtime
+	/// differ (kuic's connection window is unlimited), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
@@ -723,11 +718,11 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
-	/// The flow-control limits as moq-quic and qmux spell them.
-	pub fn limits(&self) -> moq_quic::Limits {
+	/// The flow-control limits as kuic and qmux spell them.
+	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
 
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
@@ -792,11 +787,12 @@ mod tests {
 	/// Against a peer whose idle timeout is no shorter than ours.
 	#[test]
 	fn ping_interval_derives_from_the_idle_timeout() {
-		let derived = |quic: Resolved| moq_quic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		let derived = |quic: Resolved| kuic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		// Zero idle seconds stands for `none`.
 		let interval = |idle: u64, ping_interval: Option<Duration>| {
 			derived(
 				Config {
-					idle_timeout: Some((Duration::from_secs(idle)).into()),
+					idle_timeout: Some((idle > 0).then(|| Duration::from_secs(idle)).into()),
 					ping_interval: ping_interval.map(Into::into),
 					..Default::default()
 				}
@@ -806,7 +802,6 @@ mod tests {
 		assert_eq!(derived(Resolved::default()), Duration::from_secs(3));
 		assert_eq!(interval(30, None), Duration::from_secs(9));
 		assert_eq!(interval(0, None), Duration::from_secs(9));
-		assert_eq!(interval(10, Some(Duration::ZERO)), Duration::from_secs(3));
 		assert_eq!(interval(10, Some(Duration::from_secs(5))), Duration::from_secs(5));
 		assert_eq!(interval(10, Some(Duration::from_secs(20))), Duration::from_secs(3));
 		assert_eq!(interval(0, Some(Duration::from_secs(20))), Duration::from_secs(20));
@@ -972,6 +967,28 @@ mod tests {
 
 	/// The backends convert this duration with an infallible-by-panic `expect`, and the
 	/// value arrives from a TOML file or a C caller, so validation has to catch it here.
+	/// `none` turns the idle timeout off and unset derives the PING interval; a zero
+	/// either, which used to mean one of those, is refused.
+	#[test]
+	fn zero_timers_are_refused() {
+		let idle = Config {
+			idle_timeout: Some(Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(idle.validate(), Err(crate::Error::IdleTimeoutRange)));
+		let ping = Config {
+			ping_interval: Some(Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(ping.validate(), Err(crate::Error::PingIntervalZero)));
+		let off = Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		assert!(off.validate().is_ok());
+		assert_eq!(off.resolve().idle_timeout, None);
+	}
+
 	#[test]
 	fn idle_timeout_beyond_the_varint_is_rejected() {
 		let over = Config {
@@ -1125,7 +1142,7 @@ mod duration_tests {
 		idle_timeout,
 		"--quic-idle-timeout",
 		|c: &Config| c.resolve().idle_timeout,
-		|d: Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 	crate::cli::duration::test_config_duration!(
 		ping_interval_set_in_code_beats_parser_default,
@@ -1133,6 +1150,6 @@ mod duration_tests {
 		ping_interval,
 		"--quic-ping-interval",
 		|c: &Config| c.resolve().ping_interval,
-		|d: Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 }

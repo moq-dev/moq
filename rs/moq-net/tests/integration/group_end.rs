@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const VERSIONS: &[&str] = &["moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-07-wip"];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -37,9 +38,8 @@ fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_n
 		.unwrap();
 	broadcast.announce().unwrap();
 	for (start, end) in [(0, Some(500)), (1000, None)] {
-		let mut group = track.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+		let group = track
+			.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 			.unwrap();
 		match end {
 			Some(end) => group.finish_at(end).unwrap(),

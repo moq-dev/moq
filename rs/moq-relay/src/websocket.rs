@@ -60,7 +60,7 @@ pub(crate) async fn serve_ws(
 	options.link.alpn = Some(protocol.clone());
 	options.link.server_name = server_name.map(|Extension(ServerName(name))| name);
 	options.identity = mtls.map(|Extension(MtlsPeer(identity))| identity);
-	options.socket_stats = socket_stats.map(|Extension(stats)| stats.0);
+	options.socket = socket_stats.map(|Extension(stats)| stats.0);
 	options.quic = state.quic.clone();
 
 	let upgrade = hyper::upgrade::on(&mut request);
@@ -299,7 +299,7 @@ mod tests {
 			.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
 			.collect();
 
-		let list = supported_subprotocols(&moq_net::Versions::all());
+		let list = supported_subprotocols(&moq_net::Versions::default());
 
 		// Newest moq ALPN under the preferred prefix must come first so axum
 		// picks it whenever the client offers it.
@@ -369,7 +369,7 @@ mod tests {
 
 	#[test]
 	fn select_subprotocol_requires_a_match_when_any_are_offered() {
-		let supported = supported_subprotocols(&moq_net::Versions::all());
+		let supported = supported_subprotocols(&moq_net::Versions::default());
 		let known = supported.first().expect("no supported subprotocols").clone();
 		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &supported).cloned();
 
@@ -450,7 +450,7 @@ mod tests {
 		);
 
 		// A supported identifier still upgrades.
-		let supported = supported_subprotocols(&moq_net::Versions::all());
+		let supported = supported_subprotocols(&moq_net::Versions::default());
 		let known = supported.first().expect("no supported subprotocols");
 		let status = handshake_status(addr, Some(&format!("bogus-99, {known}"))).await;
 		assert!(
@@ -486,7 +486,7 @@ mod tests {
 			let tx = tx.clone();
 			async move {
 				let key = upgrade_key(&request).ok_or(StatusCode::BAD_REQUEST)?;
-				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::all())?;
+				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default())?;
 				let upgrade = hyper::upgrade::on(&mut request);
 				let response = switching_protocols(&key, &wire);
 				tokio::spawn(async move {
@@ -575,7 +575,7 @@ mod tests {
 		let (addr, mut rx) = spawn_test_server().await;
 		let url = format!("ws://{addr}/");
 
-		for entry in supported_subprotocols(&moq_net::Versions::all()) {
+		for entry in supported_subprotocols(&moq_net::Versions::default()) {
 			// Bare fallbacks can't be offered in isolation via the qmux client API;
 			// they're covered by `axum_ws_negotiates_newest_moq_alpn`.
 			let Some((version, app)) = split_pair(&entry) else {
@@ -687,11 +687,11 @@ mod tests {
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let frozen = Arc::new(AtomicBool::new(false));
 
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_tokio::server::Admission::default();
 		let mut options = moq_tokio::websocket::Options::new(
 			"ws://localhost/".parse().unwrap(),
 			moq_net::Server::new()
-				.with_versions(moq_net::Versions::all())
+				.with_versions(moq_net::Versions::default())
 				.with_timeout(None),
 			admission.enter().unwrap(),
 		);
@@ -734,11 +734,11 @@ mod tests {
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let timeout = Duration::from_secs(10);
 
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_tokio::server::Admission::default();
 		let mut options = moq_tokio::websocket::Options::new(
 			"ws://localhost/".parse().unwrap(),
 			moq_net::Server::new()
-				.with_versions(moq_net::Versions::all())
+				.with_versions(moq_net::Versions::default())
 				.with_timeout(Some(timeout)),
 			admission.enter().unwrap(),
 		);

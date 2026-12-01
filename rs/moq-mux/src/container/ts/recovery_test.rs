@@ -943,6 +943,8 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 	let start = Instant::now();
 	let publisher = tokio::spawn(async move {
 		let _keep = &broadcast;
+		// A relay's copy creates what arrives, at any start.
+		let requests: Vec<_> = producers.iter().map(|producer| producer.requests()).collect();
 		let mut open: Vec<Option<moq_net::group::Producer>> = producers.iter().map(|_| None).collect();
 		let mut kept = vec![0; producers.len()];
 		for (at, event) in events {
@@ -971,24 +973,37 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 					(true, None) => {
 						group.finish().unwrap();
 					}
-					(false, _) => group.abort(moq_net::Error::Old).unwrap(),
+					(false, _) => group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap(),
 				}
 				continue;
 			};
 			if open[t].is_none() {
 				while let Some(run) = skips[t].next_if(|run| run.end <= *sequence) {
-					producers[t].skip_groups(run);
+					requests[t].skip_groups(run);
+				}
+				// What the relay neither delivered nor skipped below this group it lost.
+				let from = producers[t].largest().map_or(0, |largest| largest.group + 1);
+				if from < *sequence {
+					requests[t].drop_groups(from..*sequence, moq_net::StreamError::DeliveryTimeout);
 				}
 			}
-			let group = open[t].get_or_insert_with(|| {
-				kept[t] = 0;
-				let info = moq_net::group::Info { start: *sequence };
-				producers[t].create_group(info).unwrap()
-			});
-			assert_eq!(group.start, *sequence, "a schedule interleaves groups of track {t}");
-			group
-				.write_frame(frames[f].timestamp, frames[f].payload.clone())
-				.unwrap();
+			let (timestamp, payload) = (frames[f].timestamp, frames[f].payload.clone());
+			match &mut open[t] {
+				Some(group) => group
+					.write_frame(moq_net::frame::Frame::new(timestamp, payload))
+					.unwrap(),
+				// A group is keyed by its first frame, as the published one was.
+				None => {
+					kept[t] = 0;
+					open[t] = Some(
+						requests[t]
+							.create_group(moq_net::frame::Frame::new(timestamp, payload))
+							.unwrap(),
+					);
+				}
+			}
+			let start = open[t].as_ref().unwrap().start;
+			assert_eq!(start, *sequence, "a schedule interleaves groups of track {t}");
 			kept[t] += 1;
 		}
 		assert!(open.iter().all(Option::is_none), "every group ends");

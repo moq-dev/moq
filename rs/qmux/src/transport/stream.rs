@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Poll, ready};
 
 use bytes::{Buf, Bytes, BytesMut};
-use moq_quic::VarInt;
+use kuic::VarInt;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{READ_BUFFER, Transport};

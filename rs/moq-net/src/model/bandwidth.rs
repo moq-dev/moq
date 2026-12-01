@@ -241,13 +241,13 @@ impl Producer {
 
 	/// A handle that mints consumers without being one, so holding it is not demand.
 	pub fn weak(&self) -> Weak {
-		Weak(self.state.weak())
+		Weak(self.state.passive())
 	}
 
 	/// A watch-only handle to whether anyone reads the estimate.
 	pub fn demand(&self) -> Demand {
 		Demand {
-			state: self.state.weak(),
+			state: self.state.passive(),
 			prev: None,
 		}
 	}
@@ -266,7 +266,7 @@ impl Producer {
 /// waits end with [`Error::Dropped`]. Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	state: kio::ProducerWeak<State>,
+	state: kio::ProducerPassive<State>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -313,7 +313,7 @@ impl Default for Producer {
 
 /// Mints [`Consumer`]s on demand without counting as one, nor keeping the channel open.
 #[derive(Clone)]
-pub struct Weak(kio::ProducerWeak<State>);
+pub struct Weak(kio::ProducerPassive<State>);
 
 impl Weak {
 	/// A new consumer, which reports the closure once the producer is gone.
@@ -1762,7 +1762,7 @@ mod tests {
 		// which would prove nothing about pruning the track that closed.
 		let (_first_broadcast, first) = track(VIDEO);
 		let _first_share = allocator.reserve(&first.demand(), bps(4_000_000));
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let (_second_broadcast, second) = track(VIDEO);
 		let _second_share = allocator.reserve(&second.demand(), bps(4_000_000));
@@ -1969,7 +1969,7 @@ mod tests {
 
 		// A closed track's claim leaves with the next registration, even while its
 		// reservation is still held.
-		idle_track.abort(Error::Cancel).unwrap();
+		idle_track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		let (_other_broadcast, other) = track(VIDEO);
 		let _other = allocator.reserve(&other.demand(), bps(500_000));
 		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(500_000)));

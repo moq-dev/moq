@@ -696,14 +696,14 @@ impl Consume {
 		on_read: OnStatus,
 	) -> Result<Id, Error>
 	where
-		for<'a> moq_mux::catalog::hang::Container: TryFrom<&'a C, Error = moq_mux::Error>,
+		for<'a> moq_mux::catalog::hang::Wire: TryFrom<&'a C, Error = moq_mux::Error>,
 	{
 		let (consume, name, config) = self.select_enabled::<C>(catalog, index)?;
 		let name = hang::catalog::Reference::track(config, name).to_string();
 		// Consume with the container the catalog actually advertises (Legacy / Cmaf / Loc)
 		// instead of assuming Legacy, otherwise CMAF/fMP4 sources (e.g. ffmpeg moqenc,
 		// browser @moq/publish) are misread as raw frames.
-		let container = moq_mux::catalog::hang::Container::try_from(config)?;
+		let container = moq_mux::catalog::hang::Wire::try_from(config)?;
 		let playout = moq_mux::container::Playout::new(delay, config.warmup());
 		// The rendition may live in a sibling broadcast, so resolve its reference rather than
 		// assuming the catalog's own broadcast serves the track.
@@ -742,7 +742,7 @@ impl Consume {
 
 	async fn run_track(
 		callback: OnStatus,
-		mut track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+		mut track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
 		loop {
@@ -755,8 +755,10 @@ impl Consume {
 						let timestamp = frame.timestamp;
 						Read::Frame(Timed::new(frame, timestamp))
 					}
-					Some(moq_mux::container::Read::Gap { timestamp, duration }) => Read::gap(timestamp, duration)?,
+					Some(moq_mux::container::Read::Gap { timestamp, duration, .. }) => Read::gap(timestamp, duration)?,
 					Some(moq_mux::container::Read::End { end, .. }) => Read::end(end),
+					// A read kind the C API can't express carries no media: read past it.
+					Some(_) => continue,
 					None => return Ok(()),
 				},
 			};
@@ -1353,7 +1355,7 @@ impl Consume {
 		}
 	}
 
-	/// Fill `dst` with a datagram's payload, timestamp, and sequence. The pointer is
+	/// Fill `dst` with a datagram's payload and timestamp. The pointer is
 	/// valid until the datagram is released with [`Self::datagram_close`].
 	pub fn datagram(&self, datagram: Id, dst: &mut moq_datagram) -> Result<(), Error> {
 		let value = self.datagram.get(datagram).ok_or(Error::FrameNotFound)?;
@@ -1362,7 +1364,6 @@ impl Consume {
 			payload: value.item.payload.as_ptr(),
 			payload_size: value.item.payload.len(),
 			timestamp: value.timestamp(),
-			sequence: value.item.sequence,
 		};
 
 		Ok(())
@@ -1701,10 +1702,26 @@ mod rendition_tests {
 	}
 }
 
+/// A group created through `track`, whose first frame is `payload` at `at`, in the hang
+/// `legacy` container.
+#[cfg(test)]
+fn legacy_group(
+	track: &moq_net::track::Requests,
+	at: moq_net::Timestamp,
+	payload: bytes::Bytes,
+) -> moq_net::group::Producer {
+	let mut encoded = bytes::BytesMut::new();
+	hang::container::Frame { timestamp: at, payload }
+		.encode(&mut encoded)
+		.unwrap();
+	track
+		.create_group(moq_net::frame::Frame::new(at, encoded.freeze()))
+		.unwrap()
+}
+
 #[cfg(test)]
 mod read_tests {
 	use super::*;
-	use moq_mux::container::Container as _;
 
 	extern "C" fn received(data: *mut std::ffi::c_void, code: i32) {
 		// The vector is held until run_track completes on this thread.
@@ -1717,7 +1734,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
@@ -1730,34 +1747,21 @@ mod read_tests {
 			format(),
 		);
 		let timestamp = |us| moq_net::Timestamp::from_micros(us).unwrap();
-		let write = |start, us, payload: bytes::Bytes| {
-			let mut group = track.create_group(moq_net::group::Info { start }).unwrap();
-			format()
-				.write(
-					&mut group,
-					&[moq_mux::container::Frame {
-						timestamp: timestamp(us),
-						decode: None,
-						payload,
-						keyframe: true,
-						duration: None,
-					}],
-				)
-				.unwrap();
-			group.finish().unwrap();
-		};
+		// Created, so the keys between the groups stay owed: a break, not a skip.
+		let requests = track.requests();
+		let write = |us, payload: bytes::Bytes| legacy_group(&requests, timestamp(us), payload).finish().unwrap();
 		let mut ids = Vec::<i32>::new();
 		let callback = unsafe { OnStatus::new((&mut ids as *mut Vec<i32>).cast(), Some(received)) }.unwrap();
 		let (_close, closed) = oneshot::channel();
 		let mut run = std::pin::pin!(Consume::run_track(callback, consumer, closed));
-		write(0, 10_000, bytes::Bytes::from_static(b"encoded"));
+		write(10_000, bytes::Bytes::from_static(b"encoded"));
 		std::future::poll_fn(|cx| {
 			assert!(run.as_mut().poll(cx).is_pending());
 			Poll::Ready(())
 		})
 		.await;
 		assert_eq!(ids.len(), 1);
-		write(2, 20_000, bytes::Bytes::new());
+		write(20_000, bytes::Bytes::new());
 		let _track = track.finish().unwrap();
 		run.await.unwrap();
 		assert_eq!(ids.len(), 3);
@@ -1812,6 +1816,8 @@ mod tests {
 	struct MediaConsumer {
 		_broadcast: moq_net::broadcast::Producer,
 		track: moq_net::track::Producer,
+		/// Writes groups out of order, as a publisher replaying history does, until released.
+		requests: Option<moq_net::track::Requests>,
 		task: Id,
 		initial: moq_net::track::Subscription,
 		reads: Box<kio::Queue<i32>>,
@@ -1862,6 +1868,7 @@ mod tests {
 			let track = request.accept(hang::container::track_info(hang::catalog::PRIORITY.audio));
 			Self {
 				_broadcast: broadcast,
+				requests: Some(track.requests()),
 				track,
 				task,
 				initial,
@@ -1870,14 +1877,10 @@ mod tests {
 		}
 
 		fn write(&mut self, micros: u64) {
-			let mut group = self.track.create_group(moq_net::group::Info { start: micros }).unwrap();
-			hang::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				payload: bytes::Bytes::from_static(b"frame"),
-			}
-			.write_to(&mut group)
-			.unwrap();
-			group.finish().unwrap();
+			let at = moq_net::Timestamp::from_micros(micros).unwrap();
+			legacy_group(self.requests.as_ref().unwrap(), at, bytes::Bytes::from_static(b"frame"))
+				.finish()
+				.unwrap();
 		}
 
 		/// The next frame's timestamp, past any gap between groups.
@@ -1948,6 +1951,8 @@ mod tests {
 			consumer.write(5_000_000);
 			consumer.write(4_700_000);
 			consumer.write(4_400_000);
+			// Released, so the keys between the groups are skipped rather than awaited.
+			consumer.requests = None;
 			drop(consumer.track.clone().finish().unwrap());
 			let warming = warmup.is_some_and(|warmup| !warmup.is_zero());
 			let mut stamps = Vec::new();

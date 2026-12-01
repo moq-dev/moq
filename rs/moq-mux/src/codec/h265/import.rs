@@ -36,7 +36,7 @@ pub struct Import {
 	/// The NALU length size for the hvc1 shape, whose codec config is out-of-band (hvcC), so
 	/// frame payloads are length-prefixed rather than Annex-B. `None` for Annex-B.
 	length_size: Option<usize>,
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_sps: Option<Bytes>,
 	/// The hvcC's config, held until the first keyframe says whether the stream also repeats its
@@ -57,7 +57,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self {
@@ -147,7 +147,7 @@ impl Import {
 	/// the cause instead, so it can't be retried.
 	pub fn finish(
 		mut self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
 		match self.publish_pending() {
 			Ok(()) => self.track.finish(),
 			Err(err) => {
@@ -221,16 +221,10 @@ impl Import {
 		self.track.report_bitrate(bitrate);
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
 	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
 	/// container supplies this since the elementary stream alone carries no decode time.
-	pub fn observe_reorder(&mut self, reorder: moq_net::Timestamp) -> crate::Result<()> {
+	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
 	}

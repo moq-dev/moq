@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use moq_net::frame::Frame;
 
 use moq_mux::import;
 
@@ -99,7 +100,7 @@ pub(super) struct Closed {
 	/// A finished audio or video track, which no longer has a [`Sink`].
 	_media: Option<import::track::Finished>,
 	/// A finished text track, which no longer has a [`Sink`].
-	_text: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::TextConfig>>,
+	_text: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>>,
 	/// The catalog `_track` published in, kept open until the owner drops.
 	_catalog: Option<moq_mux::catalog::Producer>,
 }
@@ -182,7 +183,7 @@ impl<'a> ProducerOptions<'a> {
 /// would inflate every consumer's playback buffer by an arbitrary amount. Each cue is written and
 /// cut immediately, so the absent field says what is true: flushed as produced.
 struct Text {
-	producer: moq_mux::container::Producer<moq_mux::catalog::hang::Container, hang::catalog::TextConfig>,
+	producer: moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>,
 }
 
 impl Text {
@@ -686,7 +687,7 @@ impl Pad {
 		// this track and dropping the rendition removes it again.
 		let producer = reserved.text(
 			producer,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 			config,
 		)?;
 
@@ -932,7 +933,7 @@ impl Pad {
 								gst::warning!(CAT, "dropping frame: timestamp out of range");
 								return Ok(PushOutcome::Dropped);
 							};
-							producer.write_frame(ts, &data).map_err(Into::into)
+							producer.write_frame(Frame::new(ts, &data)).map_err(Into::into)
 						}
 					},
 				};
@@ -1528,7 +1529,7 @@ mod tests {
 		pad.place_wall(&buffer, buffer.pts(), sample).unwrap();
 		let mut consumer = moq_mux::container::Consumer::new(
 			futures::executor::block_on(broadcast.consume().track("camera").unwrap().subscribe(None)).unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let pushed = pad.push_buffer(h264_keyframe_au(), Some(gst::ClockTime::from_seconds(3)), None, None);
 		assert_eq!(pushed, Ok(PushOutcome::Published));
@@ -2255,7 +2256,7 @@ mod tests {
 			.unwrap();
 		let mut media = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::loc(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read())
 			.await

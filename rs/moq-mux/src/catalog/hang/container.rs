@@ -1,4 +1,4 @@
-use crate::container::{Container as ContainerTrait, Frame, Kind, cts, fmp4, legacy, loc, raw};
+use crate::container::{Container, Frame, Kind, cts, fmp4, legacy, loc, raw};
 
 /// Runtime-dispatched wire format for a track described by a hang catalog.
 ///
@@ -6,9 +6,9 @@ use crate::container::{Container as ContainerTrait, Frame, Kind, cts, fmp4, lega
 /// role with [`legacy`](Self::legacy), [`loc`](Self::loc), [`raw`](Self::raw), [`cts`](Self::cts),
 /// or [`cmaf`](Self::cmaf). Audio built from an [`AudioConfig`](hang::catalog::AudioConfig) whose
 /// codec states each packet's duration reads it; one built from a role alone reads none.
-pub struct Container(Wire);
+pub struct Wire(Format);
 
-enum Wire {
+enum Format {
 	/// varint timestamp + raw codec bitstream. The original hang wire format.
 	Legacy(Kind, Option<legacy::Audio>),
 	/// ISO-BMFF moof+mdat fragments, holding the track's `trak` box so per-frame writes and reads
@@ -23,31 +23,31 @@ enum Wire {
 	Cts(Kind, Option<legacy::Audio>),
 }
 
-impl Container {
+impl Wire {
 	/// The original hang wire format, a varint timestamp before each payload, for `kind`.
 	pub fn legacy(kind: Kind) -> Self {
-		Self(Wire::Legacy(kind, None))
+		Self(Format::Legacy(kind, None))
 	}
 
 	/// ISO-BMFF moof+mdat fragments for the track `wire` describes.
 	pub fn cmaf(wire: fmp4::Wire) -> Self {
-		Self(Wire::Cmaf(wire))
+		Self(Format::Cmaf(wire))
 	}
 
 	/// The Low Overhead Container, one LOC frame per moq frame, for `kind`.
 	pub fn loc(kind: Kind) -> Self {
-		Self(Wire::Loc(kind))
+		Self(Format::Loc(kind))
 	}
 
 	/// The raw codec payload timed by the transport timestamp, for `kind`.
 	pub fn raw(kind: Kind) -> Self {
-		Self(Wire::Raw(kind, None))
+		Self(Format::Raw(kind, None))
 	}
 
 	/// A composition time offset before the raw codec payload, timed by the transport timestamp as
 	/// its decode time, for `kind`.
 	pub fn cts(kind: Kind) -> Self {
-		Self(Wire::Cts(kind, None))
+		Self(Format::Cts(kind, None))
 	}
 
 	/// Configure a wire format for an explicitly named media role.
@@ -66,33 +66,33 @@ impl Container {
 	/// payload can stream in after them. `None` for CMAF and CTS.
 	pub(crate) fn prefix(&self, timestamp: moq_net::Timestamp) -> crate::Result<Option<bytes::Bytes>> {
 		match &self.0 {
-			Wire::Legacy(kind, _) => legacy::Wire(*kind).prefix(timestamp).map(Some),
-			Wire::Loc(kind) => loc::Wire(*kind).prefix(timestamp).map(Some),
-			Wire::Raw(kind, _) => Ok(Some(raw::Wire(*kind).prefix())),
-			Wire::Cmaf(_) | Wire::Cts(..) => Ok(None),
+			Format::Legacy(kind, _) => legacy::Wire(*kind).prefix(timestamp).map(Some),
+			Format::Loc(kind) => loc::Wire(*kind).prefix(timestamp).map(Some),
+			Format::Raw(kind, _) => Ok(Some(raw::Wire(*kind).prefix())),
+			Format::Cmaf(_) | Format::Cts(..) => Ok(None),
 		}
 	}
 }
 
-impl TryFrom<&hang::catalog::VideoConfig> for Container {
+impl TryFrom<&hang::catalog::VideoConfig> for Wire {
 	type Error = crate::Error;
 	fn try_from(config: &hang::catalog::VideoConfig) -> crate::Result<Self> {
 		Self::new(&config.container, Kind::Video)
 	}
 }
 
-impl TryFrom<&hang::catalog::AudioConfig> for Container {
+impl TryFrom<&hang::catalog::AudioConfig> for Wire {
 	type Error = crate::Error;
 	fn try_from(config: &hang::catalog::AudioConfig) -> crate::Result<Self> {
 		let mut container = Self::new(&config.container, Kind::Audio)?;
-		if let Wire::Legacy(_, audio) | Wire::Raw(_, audio) | Wire::Cts(_, audio) = &mut container.0 {
+		if let Format::Legacy(_, audio) | Format::Raw(_, audio) | Format::Cts(_, audio) = &mut container.0 {
 			*audio = legacy::Audio::new(config);
 		}
 		Ok(container)
 	}
 }
 
-impl TryFrom<&crate::catalog::VideoHint> for Container {
+impl TryFrom<&crate::catalog::VideoHint> for Wire {
 	type Error = crate::Error;
 	fn try_from(hint: &crate::catalog::VideoHint) -> crate::Result<Self> {
 		Self::new(&hint.container, Kind::Video)
@@ -113,76 +113,76 @@ pub(crate) fn supported(rendition: &str, container: &hang::catalog::Container) -
 	}
 }
 
-impl ContainerTrait for Container {
+impl Container for Wire {
 	type Error = crate::Error;
 
 	fn end(&self, frame: &Frame) -> Option<moq_net::Timestamp> {
 		match &self.0 {
-			Wire::Legacy(kind, _) => legacy::Wire(*kind).end(frame),
-			Wire::Cmaf(cmaf) => cmaf.end(frame),
-			Wire::Loc(kind) => loc::Wire(*kind).end(frame),
-			Wire::Raw(kind, _) => raw::Wire(*kind).end(frame),
-			Wire::Cts(kind, _) => cts::Wire(*kind).end(frame),
+			Format::Legacy(kind, _) => legacy::Wire(*kind).end(frame),
+			Format::Cmaf(cmaf) => cmaf.end(frame),
+			Format::Loc(kind) => loc::Wire(*kind).end(frame),
+			Format::Raw(kind, _) => raw::Wire(*kind).end(frame),
+			Format::Cts(kind, _) => cts::Wire(*kind).end(frame),
 		}
 	}
 
 	fn kind(&self) -> Kind {
 		match &self.0 {
-			Wire::Legacy(kind, _) | Wire::Loc(kind) | Wire::Raw(kind, _) | Wire::Cts(kind, _) => *kind,
-			Wire::Cmaf(wire) => <fmp4::Wire as ContainerTrait>::kind(wire),
+			Format::Legacy(kind, _) | Format::Loc(kind) | Format::Raw(kind, _) | Format::Cts(kind, _) => *kind,
+			Format::Cmaf(wire) => <fmp4::Wire as Container>::kind(wire),
 		}
 	}
 
 	fn writable(&self) -> Result<(), Self::Error> {
 		match &self.0 {
-			Wire::Cts(kind, _) => cts::Wire(*kind).writable(),
+			Format::Cts(kind, _) => cts::Wire(*kind).writable(),
 			_ => Ok(()),
 		}
 	}
 
 	fn decode_order(&self) -> bool {
-		matches!(self.0, Wire::Raw(..) | Wire::Cts(..))
+		matches!(self.0, Format::Raw(..) | Format::Cts(..))
 	}
 
 	fn check(&self, frame: &Frame) -> Result<(), Self::Error> {
 		match &self.0 {
-			Wire::Raw(kind, _) => raw::Wire(*kind).check(frame),
-			Wire::Cts(kind, _) => cts::Wire(*kind).check(frame),
+			Format::Raw(kind, _) => raw::Wire(*kind).check(frame),
+			Format::Cts(kind, _) => cts::Wire(*kind).check(frame),
 			_ => Ok(()),
 		}
 	}
 
 	fn finish_group(
 		&self,
-		group: &mut moq_net::group::Producer,
+		group: &mut crate::container::Writer<'_>,
 		end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		match &self.0 {
-			Wire::Legacy(kind, _) => legacy::Wire(*kind).finish_group(group, end),
-			Wire::Cmaf(wire) => wire.finish_group(group, end).map_err(Into::into),
-			Wire::Loc(kind) => loc::Wire(*kind).finish_group(group, end),
-			Wire::Raw(kind, _) => raw::Wire(*kind).finish_group(group, end),
-			Wire::Cts(kind, _) => cts::Wire(*kind).finish_group(group, end),
+			Format::Legacy(kind, _) => legacy::Wire(*kind).finish_group(group, end),
+			Format::Cmaf(wire) => wire.finish_group(group, end).map_err(Into::into),
+			Format::Loc(kind) => loc::Wire(*kind).finish_group(group, end),
+			Format::Raw(kind, _) => raw::Wire(*kind).finish_group(group, end),
+			Format::Cts(kind, _) => cts::Wire(*kind).finish_group(group, end),
 		}
 	}
 
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		match &self.0 {
-			Wire::Legacy(kind, _) => legacy::Wire(*kind).write(group, frames),
-			Wire::Cmaf(cmaf) => cmaf.write(group, frames).map_err(Into::into),
-			Wire::Loc(kind) => loc::Wire(*kind).write(group, frames),
-			Wire::Raw(kind, _) => raw::Wire(*kind).write(group, frames),
-			Wire::Cts(kind, _) => cts::Wire(*kind).write(group, frames),
+			Format::Legacy(kind, _) => legacy::Wire(*kind).write(group, frames),
+			Format::Cmaf(cmaf) => cmaf.write(group, frames).map_err(Into::into),
+			Format::Loc(kind) => loc::Wire(*kind).write(group, frames),
+			Format::Raw(kind, _) => raw::Wire(*kind).write(group, frames),
+			Format::Cts(kind, _) => cts::Wire(*kind).write(group, frames),
 		}
 	}
 
 	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		let (mut frames, audio) = match &self.0 {
-			Wire::Legacy(kind, audio) => (legacy::Wire(*kind).decode(frame)?, audio),
-			Wire::Cmaf(cmaf) => return Ok(cmaf.decode(frame)?),
-			Wire::Loc(kind) => return loc::Wire(*kind).decode(frame),
-			Wire::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
-			Wire::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
+			Format::Legacy(kind, audio) => (legacy::Wire(*kind).decode(frame)?, audio),
+			Format::Cmaf(cmaf) => return Ok(cmaf.decode(frame)?),
+			Format::Loc(kind) => return loc::Wire(*kind).decode(frame),
+			Format::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
+			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
 		};
 		// These wires carry no duration, but the codec states each packet's.
 		if let Some(audio) = audio {
@@ -205,7 +205,7 @@ mod tests {
 	fn opus_frame(wire: &hang::catalog::Container) -> moq_net::frame::Frame {
 		let at = moq_net::Timestamp::from_micros(20_000).unwrap();
 		let mut payload = match wire {
-			hang::catalog::Container::Legacy => Container::legacy(Kind::Audio).prefix(at).unwrap().unwrap().to_vec(),
+			hang::catalog::Container::Legacy => Wire::legacy(Kind::Audio).prefix(at).unwrap().unwrap().to_vec(),
 			hang::catalog::Container::Raw => Vec::new(),
 			// A zero composition offset.
 			hang::catalog::Container::Cts => vec![0],
@@ -220,14 +220,14 @@ mod tests {
 	#[test]
 	fn audio_from_its_config_reads_codec_durations() {
 		let wires = [
-			(hang::catalog::Container::Legacy, Container::legacy(Kind::Audio)),
-			(hang::catalog::Container::Raw, Container::raw(Kind::Audio)),
-			(hang::catalog::Container::Cts, Container::cts(Kind::Audio)),
+			(hang::catalog::Container::Legacy, Wire::legacy(Kind::Audio)),
+			(hang::catalog::Container::Raw, Wire::raw(Kind::Audio)),
+			(hang::catalog::Container::Cts, Wire::cts(Kind::Audio)),
 		];
 		for (wire, role) in wires {
 			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 			config.container = wire.clone();
-			let configured = Container::try_from(&config).unwrap();
+			let configured = Wire::try_from(&config).unwrap();
 			assert_eq!(configured.kind(), Kind::Audio);
 
 			let frames = configured.decode(opus_frame(&wire)).unwrap();

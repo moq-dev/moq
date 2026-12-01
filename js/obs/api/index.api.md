@@ -81,7 +81,7 @@ export interface Source {
 }
 
 export interface Stats {
-	bitrate: number | undefined;
+	bitrate?: number;
 	bytes: number;
 	congestion: number;
 	frames: {

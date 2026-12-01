@@ -9,7 +9,7 @@ from .types import Datagram, DatagramInfo, Timestamp
 
 
 class DatagramProducer:
-    """Writes live datagrams with an independent sequence counter and no cache."""
+    """Writes live datagrams keyed by their timestamp, with no cache."""
 
     def __init__(self, inner: MoqDatagramProducer) -> None:
         self._inner = inner
@@ -23,17 +23,13 @@ class DatagramProducer:
         """The publisher properties fixed when this track was created."""
         return self._inner.info()
 
-    def append(self, payload: bytes, *, timestamp: Timestamp) -> int:
-        """Send a datagram and return its sequence; keep the payload below the path MTU.
+    def write(self, payload: bytes, timestamp: Timestamp) -> None:
+        """Send a datagram keyed by its timestamp; keep the payload below the path MTU.
 
-        On a scale-less track ``timestamp`` is :meth:`Timestamp.unscaled` at the sequence to
-        write; a scaled one takes the next sequence.
+        On a scale-less track ``timestamp`` is a bare :meth:`Timestamp.unscaled` key. The same
+        timestamp must always carry the same payload.
         """
-        return self._inner.append(timestamp._ffi(), payload)
-
-    def insert(self, datagram: Datagram) -> None:
-        """Send a datagram at its explicit sequence; appends continue past the highest one."""
-        self._inner.insert(datagram._ffi())
+        self._inner.write(Datagram(timestamp=timestamp, payload=payload)._ffi())
 
     def consume(self) -> DatagramConsumer:
         """Create a local consumer starting with the next datagram written."""
@@ -122,11 +118,12 @@ class DatagramRequests(_Stream[DatagramRequest]):
     def __init__(self, inner: MoqDatagramRequests) -> None:
         self._inner = inner
 
-    async def requested(self) -> DatagramRequest:
-        """Wait for the next datagram track requested by a consumer."""
-        return DatagramRequest(await self._inner.requested())
+    async def requested(self) -> DatagramRequest | None:
+        """Wait for the next datagram track requested by a consumer, or ``None`` once the broadcast closes."""
+        request = await self._inner.requested()
+        return None if request is None else DatagramRequest(request)
 
-    async def _next(self) -> DatagramRequest:
+    async def _next(self) -> DatagramRequest | None:
         return await self.requested()
 
     def cancel(self) -> None:

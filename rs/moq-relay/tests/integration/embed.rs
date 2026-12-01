@@ -7,6 +7,7 @@
 //! live QUIC subscriber, then stops the owner through its shutdown trigger
 //! and proves `run` returned with its sockets closed.
 
+use moq_net::frame::Frame;
 #[cfg(not(target_os = "linux"))]
 use std::net::SocketAddr;
 use std::net::TcpListener;
@@ -64,11 +65,7 @@ async fn assert_owner_stopped(quic: SocketAddr, http: SocketAddr) {
 	// Without the Linux socket-inode proof, probe the listeners. A closed UDP
 	// port never answers, so this only ends at the timeout.
 	let url: url::Url = format!("https://{quic}/").parse().expect("parse url");
-	let after = kio::clock::timeout(
-		Duration::from_millis(500),
-		client().with_reconnect(false).connect(url).established(),
-	)
-	.await;
+	let after = kio::clock::timeout(Duration::from_millis(500), client().with_reconnect(false).connect(url)).await;
 	assert!(
 		matches!(after, Err(_) | Ok(Err(_))),
 		"QUIC still accepted after the owner stopped"
@@ -279,12 +276,12 @@ async fn embed_and_stop(mut config: Config) {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let url: url::Url = format!("https://{quic}/").parse().expect("parse url");
@@ -296,8 +293,7 @@ async fn embed_and_stop(mut config: Config) {
 		client()
 			.with_reconnect(false)
 			.with_subscriber(subscriber_origin)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")

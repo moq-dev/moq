@@ -13,10 +13,10 @@ use crate::import::track::Written;
 /// can initialize from the catalog alone; build the config with [`config`]. Every FLAC frame is
 /// independently decodable, so [`decode`](Self::decode) marks only the first frame of each group a
 /// keyframe (the rest extend it): frames accumulate into the current group until the caller
-/// [`cut`](Self::cut)s or [`seek`](Self::seek)s. The [`import::Track`](crate::import::Track) facade
+/// [`cut`](Self::cut)s. The [`import::Track`](crate::import::Track) facade
 /// cuts once a group holds 100 ms.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 	/// The STREAMINFO sample rate, which times each frame's block of samples.
 	sample_rate: u32,
 }
@@ -34,7 +34,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		// Build the writer before advertising the rendition: it is fallible (enrolling the track in
 		// the broadcast timeline can collide), and a rendition published for a track we then fail to
 		// produce would be advertised to consumers but never served.
@@ -54,7 +54,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
 	}
 
@@ -84,17 +84,11 @@ impl Import {
 		self.track.discontinuity()
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one FLAC frame, stamping `pts` or a wall clock when absent.
 	///
 	/// FLAC is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}

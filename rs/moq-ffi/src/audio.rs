@@ -246,7 +246,7 @@ impl MoqAudioRead {
 				timestamp, duration, ..
 			} => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
 			moq_audio::decode::Read::End { end, .. } => Self::End { end: end.into() },
 			_ => return None,
@@ -393,7 +393,7 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 	type Error = moq_audio::Error;
 
 	fn try_from(f: MoqAudioFrame) -> Result<Self, Self::Error> {
-		Ok(Self::new(f.data.into(), f.timestamp.try_into()?))
+		Ok(Self::new(f.timestamp.try_into()?, f.data.into()))
 	}
 }
 
@@ -406,8 +406,8 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 /// passed at publish time.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]

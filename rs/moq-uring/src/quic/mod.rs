@@ -17,7 +17,7 @@
 //! [`web`] layer's HTTP/3 CONNECT handshake on top of the same adapter, with
 //! [`web::Session`] as the one transport type covering both.
 //!
-//! moq-quic is the sans-IO QUIC stack underneath the worker.
+//! kuic is the sans-IO QUIC stack underneath the worker.
 //!
 //! Session waits take `&self` and a caller-owned `&kio::Waiter`; stream reads and writes
 //! take `&mut self`. Dropping the waiter cancels its registrations. Async helpers own their
@@ -37,9 +37,9 @@ pub use driver::{Connection, recv, send};
 pub use endpoint::Endpoint;
 /// The flow-control limits and bitrate caps a live connection can change; see
 /// [`Connection::set_limits`].
-pub use moq_quic::{KeepAlive, KeepAliveError, Limits, LimitsError, Rate};
+pub use kuic::{KeepAlive, KeepAliveError, Limits, LimitsError, Rate};
 /// Stream identity, and the varint every QUIC code is.
-pub use moq_quic::{VarInt, stream};
+pub use kuic::{VarInt, stream};
 
 /// Why a connection could not be set up or has ended.
 ///
@@ -102,7 +102,7 @@ pub enum Error {
 	Closed,
 	/// The transport settings are ones the QUIC stack refuses.
 	#[error("invalid quic config: {0}")]
-	Config(#[from] moq_quic::ConfigError),
+	Config(#[from] kuic::ConfigError),
 }
 
 impl moq_net::transport::Error for Error {

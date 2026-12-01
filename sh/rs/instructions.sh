@@ -34,6 +34,12 @@ case "$command" in
         ;;
 esac
 
+# mbx can compile a rebuilt crate incrementally even with CARGO_INCREMENTAL=0.
+# Use plain, non-incremental Cargo for both sides of a comparison and on CI,
+# where the Rust cache action installs the shim.
+export MBX_DISABLE=1
+export CARGO_INCREMENTAL=0
+
 # Cargo's home differs by host, and its registry paths land in the binaries' panic locations,
 # which shifts their data and so the instructions they count. Remapped, the same code builds the
 # same binary on every host. Cargo ignores RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is set.
@@ -59,11 +65,11 @@ targets=(
     "moq-net announce" "moq-net auth" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
     "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
-    "moq-quic endpoint" "moq-quic receive" "moq-quic sent_packets" "moq-quic streams"
+    "kuic endpoint" "kuic receive" "kuic sent_packets" "kuic streams"
     "moq-rtmp chunk_interleaving"
 )
 # The features a package's targets need.
-declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["moq-quic"]=fuzz)
+declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
 
 # The targets the `--benchmarks` file names, when given.
 named=()
@@ -94,7 +100,9 @@ if ((${#benches[@]} == 0)); then
     exit 1
 fi
 
-cargo=(--locked)
+# Cargo can treat artifacts left by the shim as fresh after MBX_DISABLE.
+# Keep plain builds separate from prior instruction runs and ordinary benches.
+cargo=(--locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions")
 features_list=()
 for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")

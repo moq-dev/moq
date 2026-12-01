@@ -1408,18 +1408,18 @@ impl Drop for Mesh {
 struct Leg {
 	/// The `conn` id `/nodes` lists it under.
 	id: u64,
-	connection: moq_tokio::Connection,
+	connecting: moq_tokio::Connecting,
 	monitor: moq_tokio::connection::Monitor,
 	observation: moq_tokio::connection::Observation,
 }
 
 impl Leg {
-	fn new(id: u64, connection: moq_tokio::Connection) -> Self {
-		let monitor = connection.monitor();
+	fn new(id: u64, connecting: moq_tokio::Connecting) -> Self {
+		let monitor = connecting.monitor();
 		let observation = monitor.state();
 		Self {
 			id,
-			connection,
+			connecting,
 			monitor,
 			observation,
 		}
@@ -1429,6 +1429,14 @@ impl Leg {
 	async fn changed(&mut self) -> moq_tokio::Result<()> {
 		self.observation = self.monitor.state_changed(self.observation.revision).await?;
 		Ok(())
+	}
+
+	/// The connection to drain, or `None` while the first dial runs, which carries nothing.
+	fn established(self) -> Option<moq_tokio::Connection> {
+		match self.connecting.poll_established(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(connection)) => Some(connection),
+			_ => None,
+		}
 	}
 
 	/// Whether a session serves now, as opposed to having connected once.
@@ -1442,13 +1450,10 @@ impl Leg {
 
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
 	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
-		let Self {
-			id,
-			connection,
-			monitor,
-			..
-		} = self;
-		if let Err(err) = connection.drain(timeout).await {
+		let (id, monitor) = (self.id, self.monitor.clone());
+		if let Some(connection) = self.established()
+			&& let Err(err) = connection.drain(timeout).await
+		{
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(id, &monitor.state());
@@ -1636,7 +1641,7 @@ pub(crate) struct Admitted {
 impl Cluster {
 	/// The request caps for an admitted session: only a `peer` grant gets the peer policy.
 	pub(crate) fn limits(&self, lease: &auth::Lease) -> moq_net::session::Limits {
-		if lease.token().link.is_some() {
+		if lease.granted().link.is_some() {
 			self.shared.peer_limits
 		} else {
 			self.shared.client_limits
@@ -1646,10 +1651,10 @@ impl Cluster {
 	/// The QUIC limits an admitted session runs under once it is answered: a `peer`
 	/// grant's wider ones, and the lease's bitrate caps. A receive window left unset opens
 	/// to the configured one.
-	pub(crate) fn quic_limits(&self, lease: &auth::Lease) -> moq_quic::Limits {
-		let mut limits = match lease.token().link.is_some() {
+	pub(crate) fn quic_limits(&self, lease: &auth::Lease) -> kuic::Limits {
+		let mut limits = match lease.granted().link.is_some() {
 			true => self.shared.peer_quic.limits(),
-			false => moq_quic::Limits::default(),
+			false => kuic::Limits::default(),
 		};
 		let caps = lease.caps().limits();
 		limits.receive_rate = caps.receive_rate;
@@ -1728,7 +1733,7 @@ impl Cluster {
 		origin_config.proxy = true;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		work.push(Child::new("origin driver", async move {
-			moq_net::time::run(driver).await;
+			moq_net::clock::run(driver).await;
 		}));
 		// Publish through the same origin cluster peers read from.
 		let stats_paths = stats.reserved()?;
@@ -1812,7 +1817,7 @@ impl Cluster {
 		request: &moq_auth::Request,
 	) -> Result<Admitted, auth::Error> {
 		let mut admitted = self.scope(lease, request)?;
-		let mut bound = admitted.lease.token().clone();
+		let mut bound = admitted.lease.granted().clone();
 		bound.publish.path = moq_net::Prefixes::all();
 		bound.subscribe.path = moq_net::Prefixes::all();
 		if request.role != Some(moq_auth::Role::Subscriber) {
@@ -1833,7 +1838,7 @@ impl Cluster {
 
 	/// Resolve origin handles for a lease already admitted by a local relay rule.
 	pub(crate) fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
-		let token = lease.token();
+		let token = lease.granted();
 		let publisher = self.publisher(token);
 		let subscriber = self.subscriber(token);
 		let allowed = match request.role {
@@ -1939,7 +1944,7 @@ impl Cluster {
 	/// Passed by reference to [`moq_net::Server::with_publisher`] (or the
 	/// equivalent per-request setter), which derives the read handle. On an
 	/// upstream grant that handle never sees a route learned from another upstream.
-	pub fn subscriber(&self, token: &auth::Token) -> Option<origin::Producer> {
+	pub fn subscriber(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		self.mounted(token)?.scope(&token.root, &token.subscribe.path).ok()
 	}
 
@@ -1947,7 +1952,7 @@ impl Cluster {
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
 	/// Nothing is published beneath the grant's mounts.
-	pub fn publisher(&self, token: &auth::Token) -> Option<origin::Producer> {
+	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
 		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
 			origin = origin.exclude(&stats.prefix).ok()?;
@@ -1958,7 +1963,7 @@ impl Cluster {
 	/// The origin marked with the grant's link and with its mounts applied,
 	/// before it is scoped to the session. A mount the origin refuses
 	/// (overlapping another) admits nothing.
-	fn mounted(&self, token: &auth::Token) -> Option<origin::Producer> {
+	fn mounted(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = match token.link {
 			Some(moq_auth::Link::Upstream) => self.origin.clone().with_link(origin::Link::Upstream),
 			Some(moq_auth::Link::Peer) => self.origin.clone().with_link(origin::Link::Peer),
@@ -2030,7 +2035,8 @@ impl Cluster {
 		self.shared
 			.lan_auth
 			.get()
-			.map(|auth| moq_tokio::mdns::ct_eq(&auth.credential, presented))
+			// Constant time, so the comparison leaks nothing of the credential through timing.
+			.map(|auth| rind::constant_time::verify(auth.credential.as_bytes(), presented.as_bytes()).is_ok())
 	}
 
 	/// The grant a LAN peer gets once its membership proof checks out: everything,
@@ -2685,7 +2691,7 @@ impl Cluster {
 					}
 					presented = tokens;
 					// Every later dial presents them, and the live session tries them in band.
-					let set = live.connection.tokens();
+					let set = live.connecting.tokens();
 					set.set(presented.clone());
 					retry = Redial::default();
 					renewal = match (&renewal, presented.is_empty()) {
@@ -2707,9 +2713,16 @@ impl Cluster {
 		drop(renewal);
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
-		let ((), ()) = tokio::join!(serving.drain_link(live.connection), async {
-			while retiring.next().await.is_some() {}
-		});
+		let ((), ()) = tokio::join!(
+			async {
+				match live.established() {
+					Some(connection) => serving.drain_link(connection).await,
+					// A first dial still running has nothing to drain.
+					None => drop(serving),
+				}
+			},
+			async { while retiring.next().await.is_some() {} }
+		);
 		Ok(())
 	}
 
@@ -2778,7 +2791,7 @@ impl Cluster {
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
 	/// without multicast.
 	#[cfg(test)]
-	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connection> {
+	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connecting> {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
 		let origin = self.origin.clone().with_link(origin::Link::Peer);
 		let mut client = self
@@ -3001,6 +3014,7 @@ impl Cluster {
 mod tests {
 	use super::*;
 	use crate::Config as RelayConfig;
+	use moq_net::frame::Frame;
 
 	#[tokio::test]
 	async fn session_limits_follow_the_admitted_grant() {
@@ -3110,7 +3124,7 @@ mod tests {
 		let everything = || moq_net::Prefixes::all();
 		let mut grant = moq_auth::Grant::new(everything(), everything());
 		grant.mounts.insert(".svc".into(), ".svc/pid".into());
-		let token = auth::Token::new("/pid", &grant).unwrap();
+		let token = auth::Granted::new("/pid", &grant).unwrap();
 
 		let _worker = cluster
 			.origin
@@ -3135,7 +3149,7 @@ mod tests {
 
 		// A mount the origin refuses admits nothing rather than half a grant.
 		grant.mounts.insert(".svc/x".into(), ".other".into());
-		let token = auth::Token::new("/pid", &grant).unwrap();
+		let token = auth::Granted::new("/pid", &grant).unwrap();
 		assert!(cluster.subscriber(&token).is_none());
 		assert!(cluster.publisher(&token).is_none());
 	}
@@ -3153,7 +3167,7 @@ mod tests {
 			for (at, target) in mounts {
 				grant.mounts.insert((*at).into(), (*target).into());
 			}
-			let token = auth::Token::new("/pid", &grant).unwrap();
+			let token = auth::Granted::new("/pid", &grant).unwrap();
 			assert!(cluster.subscriber(&token).is_none(), "{mounts:?}");
 			assert!(cluster.publisher(&token).is_none(), "{mounts:?}");
 		}
@@ -3220,7 +3234,7 @@ mod tests {
 			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 			grant.link = link;
 			let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-			let publisher = cluster.publisher(token.token()).expect("publish grant");
+			let publisher = cluster.publisher(token.granted()).expect("publish grant");
 			assert!(publisher.route("room", options()).is_ok());
 			for path in [".stats", ".stats/node", ".stats/node/evil"] {
 				assert_eq!(
@@ -3239,7 +3253,7 @@ mod tests {
 
 		let grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-		let consumer = cluster.subscriber(token.token()).expect("subscribe grant").consume();
+		let consumer = cluster.subscriber(token.granted()).expect("subscribe grant").consume();
 		let path = Path::from_static(".stats/node");
 		let read = async {
 			consumer
@@ -3270,15 +3284,14 @@ mod tests {
 		let lease = |root| auth::Lease::new(root, moq_auth::lease::Consumer::fixed(grant())).unwrap();
 		let (a, b) = (lease("/a"), lease("/b"));
 		let session = |lease: &auth::Lease| {
-			cluster
-				.stats
-				.tier(lease.token().tier.clone())
-				.session(moq_net::stats::SessionInfo::new(&lease.token().label).with_root(lease.token().root.clone()))
+			cluster.stats.tier(lease.granted().tier.clone()).session(
+				moq_net::stats::SessionInfo::new(&lease.granted().label).with_root(lease.granted().root.clone()),
+			)
 		};
 		let (session_a, _session_b) = (session(&a), session(&b));
 
 		let options = moq_net::origin::RouteOptions::default;
-		let publisher = cluster.publisher(a.token()).expect("publish grant");
+		let publisher = cluster.publisher(a.granted()).expect("publish grant");
 		let _live = publisher
 			.route("live", options())
 			.expect("a client publishes in its root");
@@ -3287,7 +3300,7 @@ mod tests {
 		}
 
 		let consumer = cluster
-			.subscriber(a.token())
+			.subscriber(a.granted())
 			.expect("subscribe grant")
 			.consume()
 			.with_stats(session_a);
@@ -3300,7 +3313,7 @@ mod tests {
 		.expect("root a's view is published")
 		.unwrap()
 		.unwrap();
-		let stats = moq_stats::Consumer::new(broadcast, Default::default());
+		let stats = moq_stats::Consumer::new(broadcast);
 		let mut totals = stats.totals().expect("totals");
 		let frame = kio::wait(|waiter| totals.poll_next(waiter))
 			.await
@@ -3312,7 +3325,7 @@ mod tests {
 		);
 
 		let mut report = moq_net::stats::Report::default();
-		cluster.stats.report(&mut report, moq_net::time::Instant::now());
+		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert!(
 			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
 			"reading root stats is uncounted: {:?}",
@@ -4082,7 +4095,9 @@ mod tests {
 			.route("cam", moq_net::origin::RouteOptions::default())
 			.expect("create");
 		let mut track = broadcast.broadcast().create_track("data", timed()).expect("track");
-		track.write_frame(moq_net::Timestamp::ZERO, b"hello").expect("write");
+		track
+			.write_frame(Frame::new(moq_net::Timestamp::ZERO, b"hello"))
+			.expect("write");
 		assert!(pool.used() > 0, "writes charge the constructed cache pool");
 
 		let consumer = cluster.origin.consume();
@@ -4153,7 +4168,7 @@ mod tests {
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
+		let config = RelayConfig::parse(args).expect("config load");
 		assert_eq!(
 			config.cluster.connect,
 			vec![
@@ -4287,7 +4302,7 @@ mod tests {
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
+		let config = RelayConfig::parse(args).expect("config load");
 		assert!(config.cluster.lan.enabled);
 		assert_eq!(
 			config.cluster.lan.secret.as_deref(),
@@ -4321,7 +4336,7 @@ mod tests {
 			std::ffi::OsString::from("--cluster-lan-app"),
 			std::ffi::OsString::from("from-cli"),
 		];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
+		let config = RelayConfig::parse(args).expect("config load");
 		assert_eq!(
 			config.cluster.lan.secret.as_deref(),
 			Some(std::path::Path::new("from-cli.key"))
@@ -4508,7 +4523,7 @@ mod tests {
 		let path = dir.path().join("cluster-id.toml");
 		std::fs::write(&path, "[cluster]\nid = 7\n").unwrap();
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let Err(err) = RelayConfig::parse_and_merge(args) else {
+		let Err(err) = RelayConfig::parse(args) else {
 			panic!("a removed cluster ID loaded");
 		};
 		assert!(format!("{err:#}").contains("[cluster] id -> removed"), "{err:#}");
@@ -4522,7 +4537,7 @@ mod tests {
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse_and_merge(args).expect("config load");
+		let config = RelayConfig::parse(args).expect("config load");
 		assert_eq!(
 			config.cluster.api.url.as_deref(),
 			Some("https://api.example.com/cluster/connect")
@@ -5393,10 +5408,10 @@ mod tests {
 		let cluster = new_cluster(Config::default()).expect("cluster");
 		let all = moq_net::Prefixes::all();
 
-		let client = auth::Token::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
+		let client = auth::Granted::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
 		let mut grant = moq_auth::Grant::new(all.clone(), all);
 		grant.link = Some(moq_auth::Link::Peer);
-		let peer = auth::Token::new("/", &grant).unwrap();
+		let peer = auth::Granted::new("/", &grant).unwrap();
 
 		let _ingest = cluster
 			.publisher(&client)
@@ -5429,12 +5444,12 @@ mod tests {
 		let cluster = new_cluster(Config::default()).expect("cluster");
 		let all = moq_net::Prefixes::all();
 
-		let client = auth::Token::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
+		let client = auth::Granted::new("/", &moq_auth::Grant::new(all.clone(), all.clone())).unwrap();
 		let mut grant = moq_auth::Grant::new(all.clone(), all);
 		grant.link = Some(moq_auth::Link::Peer);
-		let peer = auth::Token::new("/", &grant).unwrap();
+		let peer = auth::Granted::new("/", &grant).unwrap();
 		grant.link = Some(moq_auth::Link::Upstream);
-		let core = auth::Token::new("/", &grant).unwrap();
+		let core = auth::Granted::new("/", &grant).unwrap();
 
 		let _ingest = cluster
 			.publisher(&client)

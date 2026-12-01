@@ -60,30 +60,40 @@ impl Args {
 					})?;
 				}
 
-				let public_to_stdout = public.as_deref().is_some_and(is_dash);
-				let private_to_stdout = out_dir.is_none() && out.as_deref().is_none_or(is_dash);
-				if public_to_stdout && private_to_stdout {
+				// `-` is stdout, the default for the private key.
+				let named = |dir: Option<PathBuf>, path: Option<PathBuf>| match dir {
+					Some(dir) => Some(dir.join(format!("{id}.jwk"))),
+					None => path,
+				};
+				let private = named(out_dir, out).unwrap_or_else(|| PathBuf::from("-"));
+
+				// Both halves in one place would leave the signing key where the public one is
+				// published. Each file is created, then the two are compared by identity, which
+				// catches every alias of one file (a symlink, a hard link, a case-folded name, or
+				// stdout redirected into the other file).
+				// The public key is derived first, so a symmetric key fails without leaving a file.
+				let public = named(public_dir, public)
+					.map(|path| anyhow::Ok((key.public()?, Output::create(&path, false)?, path)))
+					.transpose()?;
+				let output = Output::create(&private, true)?;
+				if let Some((_, public, path)) = &public
+					&& public.is(&output)?
+				{
+					if public.created {
+						std::fs::remove_file(path)?;
+					}
 					anyhow::bail!(
-						"cannot write both keys to stdout; use --out/--public with a file path, or --out-dir/--public-dir"
+						"--out and --public name the same destination; give each key its own file, or --out-dir/--public-dir their own directories"
 					);
 				}
 
-				if let Some(dir) = public_dir {
-					let path = dir.join(format!("{id}.jwk"));
-					write_key(&key.public()?, &path)?;
-				} else if let Some(path) = public {
-					write_key(&key.public()?, &path)?;
+				// Written through the handles just compared, never reopened by path, so swapping a
+				// path for a symlink after the check cannot redirect a key. The public key goes
+				// first, so a failed write never replaces the signing key.
+				if let Some((public, out, _)) = &public {
+					out.write(public)?;
 				}
-
-				if let Some(dir) = out_dir {
-					let path = dir.join(format!("{id}.jwk"));
-					write_key(&key, &path)?;
-				} else if let Some(path) = out {
-					write_key(&key, &path)?;
-				} else {
-					let encoded = key.to_str()?;
-					println!("{encoded}");
-				}
+				output.write(&key)?;
 			}
 
 			Command::Sign {
@@ -128,7 +138,7 @@ impl Args {
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
-				println!("{payload:#?}");
+				println!("{}", serde_json::to_string_pretty(&payload)?);
 			}
 
 			Command::Sessions(filter) => filter.get("/sessions").await?,
@@ -231,7 +241,7 @@ enum Command {
 	/// Ask a relay to re-check matching sessions now.
 	Revalidate(SessionFilter),
 
-	/// Verify a token, writing the payload to stdout.
+	/// Verify a token, writing its verified claims to stdout as normalized JSON.
 	Verify {
 		/// Path to the key file. Use `-` for stdin (requires `--in` to be a file).
 		#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
@@ -398,7 +408,8 @@ pub struct Serve {
 	#[serde(skip)]
 	file: Option<PathBuf>,
 
-	/// Where to answer: a socket address, or `unix:<path>` for a unix socket.
+	/// Where to answer: a socket address, or a `unix:///path` URL for a unix socket, the
+	/// same URL a relay's `--auth-url` names it by.
 	#[usage(long, default = "127.0.0.1:4440", setting = "listen")]
 	listen: String,
 
@@ -450,7 +461,7 @@ pub struct Serve {
 
 	#[usage(flatten)]
 	#[serde(default)]
-	limit: SessionLimits,
+	limits: SessionLimits,
 }
 
 /// What an anonymous session may do.
@@ -503,14 +514,38 @@ struct MtlsRules {
 #[serde(deny_unknown_fields, default)]
 struct SessionLimits {
 	/// The most live sessions presenting one token. Needs `--revalidate`.
-	#[usage(name = "limit-token", long = "limit-token", setting = "limit.token")]
+	#[usage(name = "limits-token", long = "limits-token", setting = "limits.token")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	token: Option<usize>,
 
 	/// The most live sessions from one remote address. Needs `--revalidate`.
-	#[usage(name = "limit-remote", long = "limit-remote", setting = "limit.remote")]
+	#[usage(name = "limits-remote", long = "limits-remote", setting = "limits.remote")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	remote: Option<usize>,
+
+	/// The released spelling of [`Self::token`].
+	#[usage(name = "limit-token", long = "limit-token", hide = true)]
+	#[serde(skip)]
+	legacy_token: Option<usize>,
+
+	/// The released spelling of [`Self::remote`].
+	#[usage(name = "limit-remote", long = "limit-remote", hide = true)]
+	#[serde(skip)]
+	legacy_remote: Option<usize>,
+}
+
+impl SessionLimits {
+	/// The released spellings in use, each paired with what replaced it.
+	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if self.legacy_token.is_some() {
+			found.flag("--limit-token", None, "--limits-token");
+		}
+		if self.legacy_remote.is_some() {
+			found.flag("--limit-remote", None, "--limits-remote");
+		}
+		found
+	}
 }
 
 /// Every setting `moq auth serve` merges from its file, declared for the merge's registry.
@@ -541,7 +576,7 @@ struct ServeSettings {
 	#[usage(cli("--expires"))]
 	expires: Option<String>,
 	#[usage(flatten)]
-	limit: LimitSettings,
+	limits: LimitSettings,
 }
 
 #[allow(
@@ -577,17 +612,19 @@ struct MtlsSettings {
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
 #[derive(usage_rs::Config)]
-#[usage(prefix = "limit")]
+#[usage(prefix = "limits")]
 struct LimitSettings {
-	#[usage(cli("--limit-token"))]
+	#[usage(cli("--limits-token"))]
 	token: Option<u64>,
-	#[usage(cli("--limit-remote"))]
+	#[usage(cli("--limits-remote"))]
 	remote: Option<u64>,
 }
 
 impl Serve {
 	/// These flags over the settings in [`file`](Self::file), read from disk now.
 	fn merged(&self, cli: &usage_rs::config::CliLayer, env: &usage_rs::config::EnvLayer) -> anyhow::Result<Self> {
+		let deprecated = self.limits.deprecated();
+		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		let value = self
 			.file
 			.as_ref()
@@ -623,9 +660,9 @@ impl Serve {
 		}
 		// Only a re-check tells the session table a slot is still live; without one,
 		// a relay that died without an `end` would hold its slots forever.
-		if (self.limit.token.is_some() || self.limit.remote.is_some()) && revalidate.is_none() {
+		if (self.limits.token.is_some() || self.limits.remote.is_some()) && revalidate.is_none() {
 			anyhow::bail!(
-				"--limit-token and --limit-remote need --revalidate, which ages out the slots of dead relays"
+				"--limits-token and --limits-remote need --revalidate, which ages out the slots of dead relays"
 			);
 		}
 		let mtls = &self.mtls;
@@ -658,26 +695,31 @@ impl Serve {
 		policy.tier = self.tier.clone();
 		policy.revalidate = revalidate;
 		policy.expires = expires;
-		policy.limits.token = self.limit.token;
-		policy.limits.remote = self.limit.remote;
+		policy.limits.token = self.limits.token;
+		policy.limits.remote = self.limits.remote;
 		Ok(policy)
 	}
 
 	/// Where to listen, refusing a non-loopback address without `--listen-secret`.
 	fn listener(&self) -> anyhow::Result<Listen> {
-		if let Some(path) = self.listen.strip_prefix("unix:") {
+		if self.listen.starts_with("unix:") {
+			// Parsed as a relay parses its `--auth-url`, so one string names the socket on both sides.
+			let path = url::Url::parse(&self.listen)
+				.ok()
+				.and_then(|url| url.to_file_path().ok())
+				.with_context(|| format!("--listen expects unix:///absolute/path, got {}", self.listen))?;
 			// A unix URL carries no userinfo for a client to send the secret from.
 			if self.listen_secret.is_some() {
 				anyhow::bail!(
 					"--listen-secret guards a TCP listener; a unix socket is guarded by its file permissions"
 				);
 			}
-			return Ok(Listen::Unix(path.into()));
+			return Ok(Listen::Unix(path));
 		}
 		let addr: SocketAddr = self
 			.listen
 			.parse()
-			.with_context(|| format!("--listen expects a socket address or unix:<path>, got {}", self.listen))?;
+			.with_context(|| format!("--listen expects a socket address or unix:///path, got {}", self.listen))?;
 		if !addr.ip().is_loopback() && self.listen_secret.is_none() {
 			anyhow::bail!(
 				"--listen {addr} is not a loopback address; pass --listen-secret, so only relays can record sessions and fill the session limits"
@@ -754,7 +796,7 @@ impl Serve {
 		let listen = serve.listener()?;
 		let mut server = moq_auth::serve::Server::new(serve.policy()?)?;
 		if let Some(secret) = serve.secret()? {
-			server = server.with_secret(secret);
+			server = server.with_secret(secret)?;
 		}
 		let reload = self.reload(&serve, &server, cli);
 		let auth = async {
@@ -813,13 +855,79 @@ fn is_dash(path: &std::path::Path) -> bool {
 	path == std::path::Path::new("-")
 }
 
-fn write_key(key: &moq_auth::Key, path: &std::path::Path) -> anyhow::Result<()> {
-	if is_dash(path) {
-		println!("{}", key.to_str()?);
-		Ok(())
-	} else {
-		key.to_file(path)
-			.with_context(|| format!("failed to write key to {}", path.display()))
+/// A destination for a key, opened without truncating anything so it can be compared first.
+struct Output {
+	/// The file, or `None` for stdout.
+	handle: Option<same_file::Handle>,
+	/// Whether this run created the file, so a refusal can remove it again.
+	created: bool,
+	/// Whether it holds a private key, so it is kept owner-only.
+	secret: bool,
+}
+
+impl Output {
+	/// Open `path` for a key, or stdout for `-`, creating a missing file owner-only when `secret`.
+	fn create(path: &std::path::Path, secret: bool) -> anyhow::Result<Self> {
+		if is_dash(path) {
+			return Ok(Self {
+				handle: None,
+				created: false,
+				secret,
+			});
+		}
+		// Without following a symlink, so a refusal never removes one the operator made.
+		let created = std::fs::symlink_metadata(path).is_err();
+		let mut options = std::fs::OpenOptions::new();
+		options.write(true).create(true).truncate(false);
+		// Owner-only from the start: chmod before the write would not revoke a descriptor another
+		// user opened in between.
+		#[cfg(unix)]
+		if secret {
+			use std::os::unix::fs::OpenOptionsExt;
+			options.mode(0o600);
+		}
+		let file = options
+			.open(path)
+			.with_context(|| format!("failed to create {}", path.display()))?;
+		Ok(Self {
+			handle: Some(same_file::Handle::from_file(file)?),
+			created,
+			secret,
+		})
+	}
+
+	/// Replace the contents with `key`, or print it for stdout.
+	fn write(&self, key: &moq_auth::Key) -> anyhow::Result<()> {
+		let encoded = key.to_base64()?;
+		let Some(handle) = &self.handle else {
+			println!("{encoded}");
+			return Ok(());
+		};
+		let mut file = handle.as_file();
+		// A pipe or FIFO (`--public /dev/stdout | cmd`) keeps nothing to tighten or truncate, and
+		// truncating one fails.
+		if file.metadata()?.is_file() {
+			// The open's mode only applies to a new file; tighten an existing one before the write.
+			// Windows has no mode bits; the file inherits the directory's ACL.
+			#[cfg(unix)]
+			if self.secret {
+				use std::os::unix::fs::PermissionsExt;
+				file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+			}
+			file.set_len(0)?;
+		}
+		#[cfg(not(unix))]
+		let _ = self.secret;
+		io::Write::write_all(&mut file, encoded.as_bytes()).context("failed to write key")
+	}
+
+	/// Whether both are stdout, or both are one file however it was named, stdout included.
+	fn is(&self, other: &Self) -> anyhow::Result<bool> {
+		Ok(match (&self.handle, &other.handle) {
+			(None, None) => true,
+			(Some(a), Some(b)) => a == b,
+			(Some(file), None) | (None, Some(file)) => *file == same_file::Handle::stdout()?,
+		})
 	}
 }
 
@@ -969,6 +1077,21 @@ mod tests {
 		}
 	}
 
+	/// The released `--limit-*` spellings name their `--limits-*` replacement instead of
+	/// starting a server without the limits.
+	#[test]
+	fn released_limit_flags_name_their_replacement() {
+		for (old, new) in [
+			("--limit-token", "--limits-token"),
+			("--limit-remote", "--limits-remote"),
+		] {
+			let Err(err) = merged(&["moq", "auth", "serve", old, "3"]) else {
+				panic!("{old} must not start a server");
+			};
+			assert!(err.to_string().contains(&format!("{old} -> {new}")), "{err}");
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn a_non_utf8_path_merges_without_a_file() {
@@ -1003,22 +1126,38 @@ mod tests {
 		assert!(
 			matches!(serve(&["moq", "auth", "serve"]).listener(), Ok(Listen::Tcp(addr)) if addr.ip().is_loopback())
 		);
-		assert!(matches!(
-			serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
-			Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
-		));
-		let err = serve(&[
-			"moq",
-			"auth",
-			"serve",
-			"--listen",
-			"unix:/run/moq-auth.sock",
-			"--listen-secret",
-			"secret.txt",
-		])
-		.listener()
-		.unwrap_err();
-		assert!(err.to_string().contains("unix socket"), "{err}");
+		// A Windows file URL needs a drive letter, so only unix paths resolve these.
+		#[cfg(unix)]
+		{
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:///run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			// The released spelling is the same URL.
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			let err = serve(&[
+				"moq",
+				"auth",
+				"serve",
+				"--listen",
+				"unix:///run/moq-auth.sock",
+				"--listen-secret",
+				"secret.txt",
+			])
+			.listener()
+			.unwrap_err();
+			assert!(err.to_string().contains("unix socket"), "{err}");
+		}
+		// A relay could not reach a relative path or a host, so neither listens.
+		for listen in ["unix:moq-auth.sock", "unix://host/moq-auth.sock"] {
+			let err = serve(&["moq", "auth", "serve", "--listen", listen])
+				.listener()
+				.unwrap_err();
+			assert!(err.to_string().contains("unix:///absolute/path"), "{listen}: {err}");
+		}
 		assert!(
 			serve(&["moq", "auth", "serve", "--listen", "nowhere"])
 				.listener()
@@ -1048,9 +1187,9 @@ mod tests {
 			"30s",
 			"--expires",
 			"2h",
-			"--limit-token",
+			"--limits-token",
 			"3",
-			"--limit-remote",
+			"--limits-remote",
 			"8",
 		])
 		.policy()
@@ -1085,8 +1224,8 @@ mod tests {
 			// The contract refuses a cadence without a bound.
 			(&["--revalidate", "1m"][..], "--revalidate needs --expires"),
 			// Only a re-check keeps a slot alive.
-			(&["--limit-token", "3"], "need --revalidate"),
-			(&["--limit-remote", "3", "--expires", "1h"], "need --revalidate"),
+			(&["--limits-token", "3"], "need --revalidate"),
+			(&["--limits-remote", "3", "--expires", "1h"], "need --revalidate"),
 			// A peer marking with nothing granted to certificates marks nobody.
 			(&["--mtls-link", "peer"], "--mtls-link needs"),
 		] {
@@ -1217,7 +1356,7 @@ link = "none"
 			["".parse().unwrap()].into_iter().collect()
 		);
 
-		session.event = moq_auth::Event::Revalidate;
+		session.event = moq_auth::Event::Revalidate { auth: None };
 		write(&format!("[mtls.certificates.{leaf}]\npublish = [\"alice\"]"));
 		serve.apply(&server, &cli, &env).unwrap();
 		let narrowed = ["alice".parse().unwrap()].into_iter().collect();
@@ -1374,14 +1513,109 @@ link = "none"
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
 	}
 
-	// Both halves on stdout would interleave into one unparseable blob, so it's
-	// rejected up front rather than written.
+	// Both halves in one place would interleave on stdout, or leave the private key in the
+	// file meant to be published, so it's rejected before any key is written.
 	#[tokio::test]
-	async fn both_keys_to_stdout_is_rejected() {
-		let err = run(&["moq", "auth", "generate", "--algorithm", "ES256", "--public", "-"])
-			.await
-			.unwrap_err();
-		assert!(err.to_string().contains("cannot write both keys to stdout"), "{err}");
+	async fn both_keys_to_one_destination_is_rejected() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+		let (file, linked, link) = (path("key.jwk"), path("linked.jwk"), path("link.jwk"));
+		// One existing file under two names.
+		std::fs::write(&linked, "").unwrap();
+		std::fs::hard_link(&linked, &link).unwrap();
+		let mut cases = vec![
+			vec!["--public".to_string(), "-".to_string()],
+			vec!["--out".to_string(), file.clone(), "--public".to_string(), file.clone()],
+			vec![
+				"--out".to_string(),
+				linked.clone(),
+				"--public".to_string(),
+				link.clone(),
+			],
+			vec!["--out-dir".to_string(), path(""), "--public-dir".to_string(), path("")],
+		];
+		// The same new file through a symlinked directory, and through a dangling symlink whose
+		// target the refusal creates but whose link it keeps, since the operator made it.
+		#[cfg(unix)]
+		{
+			std::os::unix::fs::symlink(dir.path(), path("alias")).unwrap();
+			std::os::unix::fs::symlink(path("target.jwk"), path("dangling.jwk")).unwrap();
+			cases.push(vec![
+				"--out".to_string(),
+				file.clone(),
+				"--public".to_string(),
+				path("alias/key.jwk"),
+			]);
+			cases.push(vec![
+				"--out".to_string(),
+				path("target.jwk"),
+				"--public".to_string(),
+				path("dangling.jwk"),
+			]);
+		}
+		// The same new file under a case-folded name, where the filesystem folds case.
+		if std::fs::exists(path("LINKED.JWK")).unwrap() {
+			cases.push(vec![
+				"--out".to_string(),
+				path("Key.jwk"),
+				"--public".to_string(),
+				file.clone(),
+			]);
+		}
+
+		for args in &cases {
+			let mut argv = vec!["moq", "auth", "generate", "--algorithm", "ES256"];
+			argv.extend(args.iter().map(String::as_str));
+			let err = run(&argv).await.unwrap_err();
+			assert!(err.to_string().contains("same destination"), "{args:?}: {err}");
+		}
+		let mut written: Vec<_> = std::fs::read_dir(dir.path())
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.filter(|name| !["alias", "dangling.jwk", "target.jwk"].contains(&name.as_str()))
+			.collect();
+		written.sort();
+		assert_eq!(written, ["link.jwk", "linked.jwk"], "a file was left behind");
+		assert_eq!(std::fs::read_to_string(&linked).unwrap(), "", "a key was written");
+		#[cfg(unix)]
+		{
+			assert!(std::fs::symlink_metadata(path("dangling.jwk")).unwrap().is_symlink());
+			assert_eq!(
+				std::fs::read_to_string(path("target.jwk")).unwrap(),
+				"",
+				"a key was written"
+			);
+		}
+	}
+
+	// chmod after creating would not revoke a descriptor another user opened in between.
+	#[cfg(unix)]
+	#[test]
+	fn a_secret_output_is_created_owner_only() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("key.jwk");
+		let _output = Output::create(&path, true).unwrap();
+		let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+		assert_eq!(mode, 0o600);
+	}
+
+	// `--public /dev/stdout | cmd` hands the CLI a pipe, which cannot be truncated.
+	#[cfg(unix)]
+	#[test]
+	fn a_key_writes_into_a_pipe() {
+		use std::io::Read;
+		use std::os::fd::AsRawFd;
+
+		let (mut reader, writer) = std::io::pipe().unwrap();
+		let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
+		let key = moq_auth::Key::generate(Algorithm::ES256, None).unwrap();
+		Output::create(&path, false).unwrap().write(&key).unwrap();
+		drop(writer);
+		let mut written = String::new();
+		reader.read_to_string(&mut written).unwrap();
+		assert_eq!(written, key.to_base64().unwrap());
 	}
 
 	#[tokio::test]

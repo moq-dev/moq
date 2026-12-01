@@ -61,7 +61,7 @@ QUIC, since MoQ holds one per subscription and per live group. Set it with
 A dialed WebSocket session closes after 30 s without a frame and pings when
 quiet to stay open. Set `websocket.idleTimeout` in `@moq/net` or
 `connect.websocket.idle_timeout` in `moq-tokio` to change it, or to `null` and
-`0s` to turn it off when the server's is off too: a quiet session then sends
+`none` to turn it off when the server's is off too: a quiet session then sends
 nothing, which lets a server that sleeps between messages stay asleep, and a
 dead link surfaces as the WebSocket closing. QMux negotiates the timeout only on
 drafts 01 and later, so `@moq/net` runs no idle timer on a `qmux-00` session;

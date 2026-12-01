@@ -31,9 +31,6 @@ from moq_ffi import (
     MoqTimestamp,
     MoqTrackInfo,
     MoqTrackRefresh,
-    MoqVideoDecodedFrame,
-    MoqVideoPixelFormat,
-    MoqVideoSurface,
     MoqWebSocketConfig,
     moq_subscription_defaults,
 )
@@ -66,7 +63,7 @@ class Timestamp:
     track's timescale, and a write at another scale is floored to it.
 
     A scale-less track has no time, so there ``scale`` is ``None`` and ``value`` is the
-    frame's group key (a datagram's sequence); build one with :meth:`unscaled`.
+    frame's group key (a datagram's key); build one with :meth:`unscaled`.
     """
 
     value: int
@@ -74,7 +71,7 @@ class Timestamp:
 
     @staticmethod
     def unscaled(key: int) -> Timestamp:
-        """The scale-less timestamp at group key (or datagram sequence) ``key``."""
+        """The scale-less timestamp at group key (or datagram key) ``key``."""
         return Timestamp(key, None)
 
     @staticmethod
@@ -142,22 +139,20 @@ class FrameHeader:
 
 @dataclass(frozen=True)
 class Datagram:
-    """A datagram payload with its own sequence and timestamp.
+    """A datagram payload keyed by its timestamp.
 
-    On a scale-less track ``timestamp`` is :meth:`Timestamp.unscaled` at ``sequence``.
+    On a scale-less track ``timestamp`` is a bare :meth:`Timestamp.unscaled` key.
     """
 
-    sequence: int
     timestamp: Timestamp
     payload: bytes
 
     def _ffi(self) -> MoqDatagram:
-        return MoqDatagram(sequence=self.sequence, timestamp=self.timestamp._ffi(), payload=self.payload)
+        return MoqDatagram(timestamp=self.timestamp._ffi(), payload=self.payload)
 
     @staticmethod
     def _from_ffi(datagram: MoqDatagram) -> Datagram:
         return Datagram(
-            sequence=datagram.sequence,
             timestamp=Timestamp._from_ffi(datagram.timestamp),
             payload=datagram.payload,
         )
@@ -339,9 +334,7 @@ def _track_info(info: TrackInfo | None) -> MoqTrackInfo | None:
 class Backoff:
     """Retry pacing for the automatic reconnect.
 
-    Until the peer has accepted a session's credential or drained a session with a GOAWAY
-    (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or
-    a closed session, such as a refused credential, ends the connection with its error
+    It paces only redials of an established session: the first connect raises its error
     rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
@@ -402,16 +395,18 @@ class ClientTls:
 
 @dataclass(frozen=True)
 class QuicConfig:
-    """QUIC transport tuning for a :class:`Client`; the WebSocket fallback ignores it.
+    """QUIC transport tuning for a :class:`Client` or :class:`Server`; WebSocket ignores it.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and ``ping_interval``
-    how often an idle one sends a PING (zero uses the default). ``gso`` and ``mtu_discovery`` leave the
+    raised. ``idle_timeout`` is how long an idle connection survives, and
+    ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
+    an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
+    PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
-    decrypting a capture; without ``SSLKEYLOGFILE`` the client refuses to build.
+    decrypting a capture; without ``SSLKEYLOGFILE`` the client or server refuses to build.
     ``None`` keeps the library default throughout.
     """
 
@@ -423,11 +418,13 @@ class QuicConfig:
     congestion_control: MoqCongestionControl | None = None
     qlog: str | None = None
     keylog: bool = False
+    idle_timeout_unlimited: bool = field(default=False, kw_only=True)
 
     def _ffi(self) -> MoqQuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
             idle_timeout=self.idle_timeout,
+            idle_timeout_unlimited=self.idle_timeout_unlimited,
             ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,
@@ -510,32 +507,3 @@ class Grant:
             subscribe=tuple(grant.subscribe),
             expires=grant.expires,
         )
-
-
-class VideoDecodedFrame:
-    """One decoded picture. It owns the decoder's buffer until garbage collected, so drop it promptly."""
-
-    def __init__(self, inner: MoqVideoDecodedFrame) -> None:
-        self._inner = inner
-
-    def timestamp(self) -> Timestamp:
-        """The presentation timestamp, at the track's timescale."""
-        return Timestamp._from_ffi(self._inner.timestamp())
-
-    def width(self) -> int:
-        """The picture's width in pixels."""
-        return self._inner.width()
-
-    def height(self) -> int:
-        """The picture's height in pixels."""
-        return self._inner.height()
-
-    def pixels(self, format: MoqVideoPixelFormat) -> bytes:
-        """The picture converted to tightly packed CPU pixels in ``format``."""
-        return self._inner.pixels(format)
-
-    def surface(self) -> MoqVideoSurface | None:
-        """The decoder's platform surface, when the decoder output asked for one: a
-        ``VideoSurface.PIXEL_BUFFER`` on macOS and iOS, or ``VideoSurface.UNKNOWN`` for a kind
-        this version cannot name yet."""
-        return self._inner.surface()

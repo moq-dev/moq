@@ -11,11 +11,11 @@ use crate::import::track::Written;
 ///
 /// Every Opus packet is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
-/// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
+/// until the caller [`cut`](Self::cut)s. The
 /// [`import::Track`](crate::import::Track) facade cuts once a group (one QUIC stream) holds 100 ms,
 /// as [`Join`](crate::container::Join) says. Opus' packet loss concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -32,7 +32,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let track = reserved.audio(track, wire, config)?;
 		Ok(Self { track })
 	}
@@ -53,7 +53,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
 	}
 
@@ -91,17 +91,11 @@ impl Import {
 		Ok(())
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one Opus packet, stamping `pts` or a wall clock when absent.
 	///
 	/// Opus is independently decodable, so the packet is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}
@@ -227,7 +221,7 @@ mod tests {
 			.unwrap();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::loc(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
@@ -260,7 +254,7 @@ mod tests {
 				)]),
 			);
 		let config: hang::catalog::AudioConfig = crate::codec::opus::Config::new(48_000, 2).into();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let mut import = super::Import::new(track, catalog.reserve(), config).unwrap();
 
 		// Two 20 ms CELT packets, then a pause.

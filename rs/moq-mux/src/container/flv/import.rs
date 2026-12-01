@@ -118,7 +118,7 @@ enum VideoStream {
 
 /// An AV1 or VP9 track plus the config it was built from.
 struct PlainVideo {
-	track: crate::container::Producer<crate::catalog::hang::Container, VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>,
 	config: VideoConfig,
 }
 
@@ -128,14 +128,6 @@ impl VideoStream {
 			Self::H264 { import, .. } => import.decode([frame]),
 			Self::H265 { import, .. } => import.decode([frame]),
 			Self::Plain(plain) => plain.track.write(frame),
-		}
-	}
-
-	fn seek(&mut self, start: u64) -> crate::Result<()> {
-		match self {
-			Self::H264 { import, .. } => import.seek(start),
-			Self::H265 { import, .. } => import.seek(start),
-			Self::Plain(plain) => plain.track.seek(start),
 		}
 	}
 
@@ -168,7 +160,7 @@ impl VideoStream {
 
 /// The demuxed audio track plus its current catalog config.
 struct AudioStream {
-	track: crate::container::Producer<crate::catalog::hang::Container, AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>,
 	config: AudioConfig,
 	/// Where the open group closes.
 	join: crate::container::Join,
@@ -779,7 +771,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Build the wire producer before advertising the rendition. Both steps are fallible (an
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let media = match &self.initial_reservation {
 			Some(reserved) => reserved.video(net_track, wire, config.clone())?,
 			None => self.catalog.video(net_track, wire, config.clone())?,
@@ -812,7 +804,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Build the wire producer before advertising the rendition. Both steps are fallible (an
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let media = match &self.initial_reservation {
 			Some(reserved) => reserved.audio(net_track, wire, config.clone())?,
 			None => self.catalog.audio(net_track, wire, config.clone())?,
@@ -850,29 +842,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(self
 			.broadcast
 			.unique_track(".flv-a", self.catalog.track_info(hang::catalog::PRIORITY.audio)))
-	}
-
-	/// Close the current group on every track and reopen at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.input.check()?;
-		for stream in self.video.values_mut() {
-			stream.seek(start)?;
-		}
-		for stream in self.audio.values_mut() {
-			// Closed as a gap closes it, never past the seek, so the producer doesn't estimate its end
-			// from the spacing of its last frames.
-			// Compared in the track's timescale, where the seek counts, and only past the group's
-			// highest frame, which the cut can't fall below.
-			let cap = stream.track.track().info().timescale.and_then(|scale| {
-				let past = stream
-					.newest
-					.is_some_and(|newest| newest.as_scale(scale).is_ok_and(|newest| u128::from(start) > newest));
-				past.then(|| Timestamp::new(start, scale).ok()).flatten()
-			});
-			stream.close(cap)?;
-			stream.track.seek(start)?;
-		}
-		Ok(())
 	}
 
 	/// Finish every track, flushing the current group, and return the [`Finished`] import.

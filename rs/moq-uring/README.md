@@ -63,7 +63,7 @@ local (`!Send`) task set, and the UDP sockets bound through it.
   `Handle::metrics`. `moq-relay` publishes them at `/metrics` on its internal
   listener.
 - **Identity**: the socket names its worker. `Handle::udp` adopts a lone
-  `UdpSocket` or a member of a completed `moq-sock` steered `SO_REUSEPORT`
+  `UdpSocket` or a member of a completed `kuic-sock` steered `SO_REUSEPORT`
   group (`udp::Bound`), and a `quic::Endpoint` built on it runs its demux and
   every connection driver on that worker, whichever handle built it. A member
   brings its slot along, so every issued connection id leads with the group's
@@ -78,13 +78,13 @@ the tokio stack.
 
 ## Backends
 
-The `quic` module uses the sans-IO [moq-quic](../moq-quic) stack with rustls.
+The `quic` module uses the sans-IO [kuic](../kuic) stack with rustls.
 The `quic` feature is enabled by default and remains optional so the worker,
 timers, and UDP socket can be built without QUIC.
 
 | Feature | Stack | TLS |
 |---|---|---|
-| `quic` (default) | [moq-quic](../moq-quic) | rustls |
+| `quic` (default) | [kuic](../kuic) | rustls |
 
 Building without default features leaves the `quic` module out entirely.
 
@@ -100,7 +100,7 @@ the connect side.
 ## Validation
 
 `tests/integration/echo.rs` runs an echo against a tokio QUIC peer over the worker:
-handshake, half a megabyte each way, and timers driven by moq-quic's timeout.
+handshake, half a megabyte each way, and timers driven by kuic's timeout.
 `tests/integration/session.rs` runs full moq-lite sessions through
 `quic::Endpoint` (including two clients demuxed on one server socket), and
 `tests/integration/endpoint.rs` covers the endpoint mechanics (dial+accept on one socket,
@@ -132,7 +132,7 @@ just rs bench-echo
 
 `benchmark_socket_queues` (ignored integration tests, run nightly) attributes
 UDP loss between a sender and a steered worker group, on this ring and on
-moq-sock's `recvmmsg` under Tokio. It sweeps the kernel queue, the receive pool
+kuic-sock's `recvmmsg` under Tokio. It sweeps the kernel queue, the receive pool
 depth, workers, flows and GSO one at a time across worker stalls, CPU
 contention, sustained overload, and a rate-limited path with a deep finite
 queue (moq-shaper). Each row accounts for every datagram: delivered, dropped

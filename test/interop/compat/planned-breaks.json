@@ -6,5 +6,17 @@
 			"moq-relay": "0.17.18",
 			"@moq/net": "0.4.8"
 		}
+	},
+	"lite05-06-fetch": {
+		"reason": "Since moq-dev/moq#9848, a moq-lite-05/06 copy serves live media alone and the current CLI refuses FETCH on those drafts, so a fetch or js-publish cell fails whenever the relay or the FETCHing Rust reader is current. The break covers all 16 cells: the two that still pass (released relay and reader, current JS publisher) fail once a release refuses FETCH too, and covering them lets the remeasurement keep this break instead of aborting.",
+		"releases": {
+			"moq-cli": "0.14.18",
+			"moq-relay": "0.17.18",
+			"@moq/net": "0.4.8"
+		},
+		"cells": {
+			"lanes": ["fetch", "js-publish"],
+			"versions": ["moq-lite-05", "moq-lite-06"]
+		}
 	}
 }

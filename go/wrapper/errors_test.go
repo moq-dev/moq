@@ -21,7 +21,7 @@ func TestStreamAbortProtocolDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	producer, err := track.AppendGroup(moq.Unscaled(0))
+	producer, err := track.AppendGroup(moq.Frame{Timestamp: moq.Unscaled(0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestStreamAbortProtocolDetails(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = group.ReadFrame(ctx)
-	details, ok := moq.ProtocolError(err)
+	details, ok := moq.ProtocolErrorOf(err)
 	if !ok || details.Scope != moq.ErrorScopeStream || details.Code != 468 || details.Kind != moq.ProtocolKindApp {
 		t.Fatalf("lost protocol details: %+v, %v", details, err)
 	}
@@ -85,10 +85,10 @@ func TestErrorSentinels(t *testing.T) {
 		{"Json", ffi.NewMoqErrorJson(""), moq.ErrJSON},
 		{"Cancelled", ffi.NewMoqErrorCancelled(), moq.ErrCancelled},
 		{"Closed", ffi.NewMoqErrorClosed(), moq.ErrClosed},
+		{"Dropped", ffi.NewMoqErrorDropped(), moq.ErrDropped},
 		{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
 		{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
 		{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
-		{"Reject", ffi.NewMoqErrorReject(""), moq.ErrReject},
 		{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
 		{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
 		{"Unauthorized", ffi.NewMoqErrorUnauthorized(), moq.ErrUnauthorized},
@@ -120,20 +120,20 @@ func TestSessionLimitProtocolKind(t *testing.T) {
 	err := ffi.NewMoqErrorProtocol(ffi.MoqProtocolError{
 		Scope: moq.ErrorScopeSession, Code: 7, Kind: moq.ProtocolKindTooManyRequests, Message: "request limit",
 	})
-	details, ok := moq.ProtocolError(err)
-	if !ok || details.Kind != moq.ProtocolKindTooManyRequests || moq.IsAuthError(err) {
+	details, ok := moq.ProtocolErrorOf(err)
+	if !ok || details.Kind != moq.ProtocolKindTooManyRequests || moq.IsAuth(err) {
 		t.Fatalf("session limit lost its kind: %+v, %v", details, err)
 	}
 }
 
-func TestExpiredIsAuthError(t *testing.T) {
+func TestExpiredIsAuth(t *testing.T) {
 	err := ffi.NewMoqErrorProtocol(ffi.MoqProtocolError{
 		Scope: moq.ErrorScopeSession, Code: 0x18, Kind: moq.ProtocolKindExpired, Message: "expired",
 	})
-	if !moq.IsAuthError(err) {
+	if !moq.IsAuth(err) {
 		t.Fatalf("expired credentials are not an auth error: %v", err)
 	}
-	if !moq.IsAuthError(ffi.NewMoqErrorExpired()) {
+	if !moq.IsAuth(ffi.NewMoqErrorExpired()) {
 		t.Fatal("an expired request token is not an auth error")
 	}
 }
@@ -142,8 +142,28 @@ func TestTrackRevocationIsAuth(t *testing.T) {
 	err := ffi.NewMoqErrorProtocol(ffi.MoqProtocolError{
 		Scope: moq.ErrorScopeStream, Code: 0x3b, Kind: moq.ProtocolKindUnauthorized, Message: "unauthorized",
 	})
-	if !moq.IsAuthError(err) {
+	if !moq.IsAuth(err) {
 		t.Fatalf("a track revocation is not an auth error: %v", err)
+	}
+}
+
+// RetryOf finds the moq error in a wrapped chain and answers false for any other error.
+func TestRetryOf(t *testing.T) {
+	tests := []struct {
+		err  error
+		want moq.Retry
+	}{
+		{fmt.Errorf("read: %w", ffi.NewMoqErrorDropped()), moq.RetrySame},
+		{ffi.NewMoqErrorBusy(), moq.RetrySame},
+		{ffi.NewMoqErrorNotFound(), moq.RetryNever},
+	}
+	for _, test := range tests {
+		if got, ok := moq.RetryOf(test.err); !ok || got != test.want {
+			t.Errorf("RetryOf(%v) = %v, %v, want %v", test.err, got, ok, test.want)
+		}
+	}
+	if _, ok := moq.RetryOf(context.Canceled); ok {
+		t.Fatal("a non-moq error has a retry answer")
 	}
 }
 

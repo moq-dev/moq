@@ -185,7 +185,10 @@ async fn a_session_lists_its_peers_datagram_tracks() {
 	let received = kio::clock::timeout(TIMEOUT, async {
 		loop {
 			datagrams
-				.append(moq_net::Timestamp::from_millis(0).unwrap(), b"x".as_ref())
+				.write(moq_net::datagram::Datagram::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"x".as_ref(),
+				))
 				.unwrap();
 			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
 				break datagram;
@@ -219,10 +222,7 @@ async fn a_listed_track_serves_its_cached_group() {
 	assert_eq!(next(&mut tracks).await, "synced");
 
 	let late = broadcast.broadcast().create_track("late", None).unwrap();
-	let mut group = late.append_next().unwrap();
-	group
-		.write_frame(moq_net::Timestamp::unscaled(group.start), &b"first"[..])
-		.unwrap();
+	let group = late.append_next(&b"first"[..]).unwrap();
 	group.finish().unwrap();
 	assert_eq!(next(&mut tracks).await, "+late");
 
@@ -370,8 +370,12 @@ async fn a_listing_follows_its_broadcast_onto_another_route() {
 	assert_eq!(next(&mut listing).await, "+a");
 	assert_eq!(next(&mut listing).await, "synced");
 
-	p_to_a.server.abort(moq_net::Error::Cancel);
-	p_to_a.client.abort(moq_net::Error::Cancel);
+	p_to_a
+		.server
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	p_to_a
+		.client
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 
 	let _b = broadcast.broadcast().create_track("b", None).unwrap();

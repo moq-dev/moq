@@ -6,7 +6,7 @@ use std::task::{Poll, ready};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Polled};
-use crate::media::{MoqDatagram, MoqTimestamp};
+use crate::media::MoqDatagram;
 use crate::producer::{Child, Children, MoqBroadcastProducer};
 
 /// Publisher properties of a datagram track, fixed at creation.
@@ -77,7 +77,7 @@ impl MoqBroadcastConsumer {
 	}
 }
 
-/// Writes datagrams with a shared sequence counter and no groups or cache.
+/// Writes datagrams keyed by their timestamp, with no groups or cache.
 #[derive(uniffi::Object)]
 pub struct MoqDatagramProducer {
 	inner: Polled<moq_net::datagram::Producer>,
@@ -122,30 +122,17 @@ impl MoqDatagramProducer {
 			.ok_or(MoqError::Closed)
 	}
 
-	/// Append a datagram, returning its sequence; its timestamp must match the track.
+	/// Write a datagram keyed by its timestamp, which must match the track's timescale.
 	///
-	/// A scale-less track has no time, so there the timestamp is the
-	/// [unscaled](MoqTimestamp::unscaled) sequence to write.
-	pub fn append(&self, timestamp: MoqTimestamp, payload: Vec<u8>) -> Result<u64, MoqError> {
+	/// The same timestamp must always carry the same payload: new content takes a fresh one.
+	/// A scale-less track has no time, so there the timestamp is a bare
+	/// [unscaled](crate::media::MoqTimestamp::unscaled) key.
+	pub fn write(&self, datagram: MoqDatagram) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let timestamp = timestamp.try_into()?;
+		let datagram = moq_net::datagram::Datagram::new(datagram.timestamp.try_into()?, datagram.payload);
 		Ok(self
 			.inner
-			.peek_mut(|producer| producer.append(timestamp, payload))
-			.ok_or(MoqError::Closed)??)
-	}
-
-	/// Insert a datagram at its explicit sequence; later appends continue past the highest one.
-	pub fn insert(&self, datagram: MoqDatagram) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let datagram = moq_net::datagram::Datagram {
-			sequence: datagram.sequence,
-			timestamp: datagram.timestamp.try_into()?,
-			payload: datagram.payload.into(),
-		};
-		Ok(self
-			.inner
-			.peek_mut(|producer| producer.insert(datagram))
+			.peek_mut(|producer| producer.write(datagram))
 			.ok_or(MoqError::Closed)??)
 	}
 
@@ -235,7 +222,6 @@ impl MoqDatagramConsumer {
 		self.inner
 			.wait(|consumer, waiter| {
 				Poll::Ready(Ok(ready!(consumer.poll_recv(waiter))?.map(|datagram| MoqDatagram {
-					sequence: datagram.sequence,
 					timestamp: datagram.timestamp.into(),
 					payload: datagram.payload.to_vec(),
 				})))
@@ -280,15 +266,24 @@ impl MoqDatagramRequests {
 
 #[uniffi::export]
 impl MoqDatagramRequests {
-	/// Wait for the next datagram track requested by a consumer.
-	pub async fn requested(&self) -> Result<Arc<MoqDatagramRequest>, MoqError> {
+	/// Wait for the next datagram track requested by a consumer, or `None` once the broadcast
+	/// closes.
+	pub async fn requested(&self) -> Result<Option<Arc<MoqDatagramRequest>>, MoqError> {
 		let request = self
 			.inner
-			.wait(|requests, waiter| Poll::Ready(Ok(ready!(requests.poll_requested(waiter))?)))
+			.wait(|requests, waiter| {
+				Poll::Ready(match ready!(requests.poll_requested(waiter)) {
+					Ok(request) => Ok(Some(request)),
+					Err(moq_net::Error::Closed) => Ok(None),
+					Err(err) => Err(err.into()),
+				})
+			})
 			.await?;
-		Ok(Arc::new(MoqDatagramRequest {
-			inner: OneShot::new(request),
-			children: self.children.clone(),
+		Ok(request.map(|request| {
+			Arc::new(MoqDatagramRequest {
+				inner: OneShot::new(request),
+				children: self.children.clone(),
+			})
 		}))
 	}
 

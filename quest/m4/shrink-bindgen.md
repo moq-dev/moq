@@ -2,15 +2,16 @@
 
 ## Goal
 
-Shrink the checked-in bindgen bindings in `rs/moq-vaapi/src/bindings/libva.rs` (22.4k lines, only 24.4% of 1,556 pub items used) by regenerating it with explicit `bindgen` `--allowlist-*` filters covering only the symbols `moq-vaapi` uses and its 12 explicit `pub use bindings::{...}` re-exports in `rs/moq-vaapi/src/lib.rs`, while keeping all 7 native media crates in-tree, keeping runtime `dlopen`, requiring no libva SDK headers at build time, and preserving `moq-vaapi`'s public API unchanged.
+Shrink the checked-in bindgen bindings in `rs/moq-vaapi/src/bindings/libva.rs` (22.4k lines, only 24.4% of 1,556 pub items used) by regenerating it with explicit `bindgen` `--allowlist-*` filters covering only the symbols `moq-vaapi` uses and its 12 explicit `pub use bindings::{...}` re-exports in `rs/moq-vaapi/src/lib.rs`, keeping runtime `dlopen`, requiring no libva SDK headers at build time, and preserving `moq-vaapi`'s public API unchanged.
 
-Non-goals: moving `moq-vaapi`, `moq-nvenc`, `moq-opus`, `moq-v4l`, `moq-video`, `moq-audio`, or `moq-transcode` out of this repository; adding build-time C header or GPU driver dependencies; trimming `rs/moq-nvenc::sys` or `rs/moq-v4l::sys` (both crates publicly re-export `pub mod sys`, so allowlisting their raw bindings is a breaking public API change and would need a separate breaking quest if ever pursued).
+Non-goals: moving any crate between repositories ([kaapi](/quest/m2/kodecs/kaapi.md) moves moq-vaapi to moq-dev/kodecs and carries this quest with it, if it is still open); adding build-time C header or GPU driver dependencies; trimming `rs/moq-nvenc::sys` or `rs/moq-v4l::sys` (both crates publicly re-export `pub mod sys`, so allowlisting their raw bindings is a breaking public API change and would need a separate breaking quest if ever pursued).
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
-- Native media crates and vendored forks: ✅ keep all 7 crates (`moq-video`, `moq-audio`, `moq-transcode`, `moq-vaapi`, `moq-nvenc`, `moq-opus`, `moq-v4l`) in-tree and only shrink checked-in bindgen files where practical (rejected: extracting the 4 vendored forks out of `moq`; extracting all 7 native media crates; dropping native capture/codecs/render in favor of FFmpeg/GStreamer).
+- Superseded 2026-11-29 (maintainer, /quest-plan): moq-vaapi, moq-nvenc, kopus, and moq-v4l move to moq-dev/kodecs ([kodecs](/quest/m2/kodecs/README.md)); the binding-trimming scope below is unchanged. The earlier placement decision, kept for history:
+- Native media crates and vendored forks: ✅ keep all 7 crates (`moq-video`, `moq-audio`, `moq-transcode`, `moq-vaapi`, `moq-nvenc`, `kopus`, `moq-v4l`) in-tree and only shrink checked-in bindgen files where practical (rejected: extracting the 4 vendored forks out of `moq`; extracting all 7 native media crates; dropping native capture/codecs/render in favor of FFmpeg/GStreamer).
 
 Implementation guidance:
 

@@ -1,5 +1,6 @@
 //! Publishing a window over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -177,6 +178,11 @@ impl<T> Finished<T> {
 	/// Absolute index of the oldest retained record, and of the next one; see [`Producer::range`].
 	pub fn range(&self) -> std::ops::Range<u64> {
 		self.inner.lock().unwrap().encoder.range()
+	}
+
+	/// A watch-only handle to the underlying track's subscriber demand.
+	pub fn demand(&self) -> moq_net::track::Demand {
+		self.inner.lock().unwrap().track.inner.demand()
 	}
 
 	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
@@ -376,10 +382,11 @@ impl Track {
 	/// Write the header as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], refused
-	/// before the previous group closes.
+	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], and a
+	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
+	/// group closes, leaving no group behind.
 	fn write_header(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let mut group = self.inner.append_group(timestamp)?;
+		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -389,14 +396,6 @@ impl Track {
 			&& let Err(err) = previous.finish()
 		{
 			let _ = group.abort(err.clone());
-			return Err(err.into());
-		}
-
-		if let Err(err) = group.write_frame(timestamp, payload) {
-			// `append_group` already published this group, and a rejected frame (too large) doesn't
-			// close the track. Dropping the handle does NOT close the group, so leaving it would strand
-			// any subscriber that advanced into it with nothing to read and no end.
-			let _ = group.finish();
 			return Err(err.into());
 		}
 
@@ -410,7 +409,7 @@ impl Track {
 			.group
 			.as_mut()
 			.expect("the encoder only emits an op after a header opened a group");
-		group.write_frame(crate::frame_time(group, timestamp), payload)?;
+		group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload))?;
 		Ok(())
 	}
 
@@ -571,7 +570,9 @@ mod tests {
 			.produce()
 			.create_track("other", moq_net::track::Info::default())
 			.unwrap();
-		let aborted = other.append_group(moq_net::Timestamp::unscaled(1)).unwrap();
+		let aborted = other
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
+			.unwrap();
 		other.abort(moq_net::Error::GroupTooLarge).unwrap();
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();

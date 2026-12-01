@@ -8,6 +8,7 @@
 #![cfg(unix)]
 
 use futures::executor::block_on;
+use moq_net::frame::Frame;
 
 /// Serve one broadcast over every default transport and read it back over each.
 #[test]
@@ -25,12 +26,12 @@ fn sessions_without_a_runtime() {
 			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 		)
 		.expect("failed to create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("failed to append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("failed to write frame");
 	group.finish().expect("failed to finish group");
 
 	let dir = tempfile::tempdir().unwrap();
@@ -83,7 +84,6 @@ fn sessions_without_a_runtime() {
 				.with_subscriber(subscriber)
 				.with_reconnect(false)
 				.connect(url.parse::<url::Url>().unwrap())
-				.established()
 				.await
 				.unwrap_or_else(|err| panic!("failed to connect to {url}: {err}"));
 

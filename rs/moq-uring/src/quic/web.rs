@@ -681,7 +681,7 @@ impl Session {
 		Poll::Ready(self.map_err(err))
 	}
 	/// Return connection-level QUIC statistics.
-	pub fn stats(&self) -> moq_quic::connection::Stats {
+	pub fn stats(&self) -> kuic::connection::Stats {
 		self.conn.stats()
 	}
 	/// The QUIC connection carrying this session.
@@ -796,7 +796,7 @@ impl moq_net::transport::poll::Session for Session {
 		keep_alive: moq_net::transport::KeepAlive,
 	) -> Result<(), moq_net::transport::KeepAliveError> {
 		self.conn
-			.set_keep_alive(super::KeepAlive::new(keep_alive.soft, keep_alive.hard))
+			.set_keep_alive(super::KeepAlive::new(keep_alive.soft(), keep_alive.hard()))
 			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
 	}
 	fn poll_liveness(

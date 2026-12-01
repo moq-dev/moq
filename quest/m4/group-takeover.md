@@ -7,8 +7,8 @@ instead of dropped, and a later stream continues it. It loses the stream one
 of two ways, designed together: the publisher resets the lowest-priority
 Group Stream to free stream credit, or, when that stream's sent data is all
 acknowledged, the new group takes the stream over at once with an in-band
-marker and needs no credit. lite-07 and older, and moq-transport, keep the
-reset as a final drop that the reader FETCHes around.
+marker and needs no credit. Older versions keep the reset as a final drop.
+In lite-07 the reader can [ask for the missing group with a bounded subscription](/quest/m3/fetch-preempted-group.md).
 
 ## Plan
 
@@ -41,15 +41,21 @@ version" read as lite-08:
 - **A continuation should not resend.** lite-07-wip's continuation restarted
   at the reset stream's own `Frame Start`, since a reset can discard frames
   the transport acknowledged, so the reader skipped what it held. Weigh a
-  continuation that starts where the reader says it stopped, which is what
-  a FETCH from a frame index already is.
+  continuation that starts where the reader says it stopped. A lite-07
+  bounded SUBSCRIBE already supports a Position anchor with a frame index.
 - **Tracks carrying moq-transport object records** never yielded in
   lite-07-wip. Say what they do here.
 - **Measure first.** Before either half is built, measure a lossless reader
   of more tracks than the stream cap: how often a group is preempted, and
-  what a drop plus FETCH (lite-07's behaviour) costs against a continuation.
+  what a drop plus bounded SUBSCRIBE costs against a continuation. Use
+  the reader behavior in [fetch-preempted-group](/quest/m3/fetch-preempted-group.md)
+  (starting at the first missing frame via `Position` for uncompressed groups
+  and at frame 0 for compressed DEFLATE groups to preserve dictionary state,
+  decided 2026-11-29 on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992))
+  as the lite-07 baseline.
   The 2026-11-13 decision below asked this of takeover's round trip; it now
-  covers both halves. If the drop plus FETCH is close, delete this quest.
+  covers both halves. If the drop plus bounded SUBSCRIBE is close, delete
+  this quest.
 
 What lite-07-wip built is in history to start from:
 [moq-dev/moq#8545](https://github.com/moq-dev/moq/pull/8545) (YIELDED,
@@ -110,9 +116,11 @@ takeover text in the draft. This quest owns takeover itself:
 
 Implementation guidance (recommended): take over only a stream whose writer is
 parked between frames (waiting for its group's next frame) and fully
-acknowledged; a stream mid-frame falls back to the YIELDED reset, so no frame
-waits on a handoff. `SubscribeAccounting.tla` gains GROUP_END the way it gained
-YIELDED.
+acknowledged. If the stream is mid-frame or the transport cannot prove
+acknowledgment, use the reset path. JS's `Stream.acknowledged()` returns
+`undefined` without send-stream stats. Prove both paths, including with a
+browser publisher. Extend the [subscription state machine checks](/quest/m4/formal-invariants/moq-net-subscribe-machine.md)
+for pause, continuation, and cross-subscription takeover.
 
 Decided 2026-11-13 (maintainer, the pick round of
 [moq-dev/moq#8545](https://github.com/moq-dev/moq/pull/8545)): ✅ the new
@@ -123,9 +131,9 @@ track's. `GroupRecv` rebinds the stream at each GROUP message.
 
 Public API: `StreamError::Yielded`, or whatever replaces it, returns to Rust
 and `@moq/net`. Wire: lite-08 paused groups, continuations, a takeover
-marker, and multi-group streams. lite-07's GROUP has no `Frame Start` (only
-lite-06 carries one), so a continuation that starts partway through its group
-brings one back, or names its start some other way.
+marker, and multi-group streams. lite-07 GROUP already carries `Frame Start`
+for a subscription that starts partway through a group. Say how a lite-08
+continuation obtains that position after a pause.
 
 ## Required
 

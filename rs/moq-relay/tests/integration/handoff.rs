@@ -112,7 +112,6 @@ fn dial() -> moq_tokio::connect::Config {
 async fn established(client: moq_tokio::Client, url: &str) -> moq_tokio::Connection {
 	client
 		.connect(url.parse::<url::Url>().unwrap())
-		.established()
 		.await
 		.expect("connect failed")
 }
@@ -180,7 +179,7 @@ async fn takes_over(from: Backend, to: Backend) {
 		.await
 		.unwrap()
 		.with_signals(false);
-	let addr = old.addr().unwrap();
+	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let http = old.web_addrs().http.unwrap();
 	let internal = old.internal().addr().unwrap();
@@ -200,7 +199,7 @@ async fn takes_over(from: Backend, to: Backend) {
 		.await
 		.unwrap()
 		.with_signals(false);
-	assert_eq!(new.addr(), Some(addr));
+	assert_eq!(new.quic_addr(), Some(addr));
 	assert_eq!(new.tcp_addr(), Some(tcp));
 	assert_eq!(new.web_addrs().http, Some(http));
 	assert_eq!(new.internal().addr(), Some(internal));
@@ -266,7 +265,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	let config = || config(dir.path(), &cert, &key, Backend::Tokio);
 
 	let old = Relay::load(config()).await.unwrap().with_signals(false);
-	let addr = old.addr().unwrap();
+	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
 	let staying = old.shutdown().admission().enter().unwrap();
@@ -298,7 +297,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 		.await
 		.expect("the old relay refused the next one")
 		.with_signals(false);
-	assert_eq!(next.addr(), Some(addr));
+	assert_eq!(next.quic_addr(), Some(addr));
 	assert_eq!(next.tcp_addr(), Some(tcp));
 	let next_stats = next.cluster().stats.clone();
 	let trigger = next.shutdown_trigger().clone();

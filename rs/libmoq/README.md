@@ -32,6 +32,11 @@ The library exposes the following C functions, see [api.rs](src/api.rs) for full
 // Logging
 int32_t moq_log_level(const char *level, uintptr_t level_len);
 
+// Errors (the most recent failure on the calling thread)
+const char *moq_error(void);
+int32_t moq_error_protocol(moq_protocol_error *out);
+int32_t moq_error_retry(void);
+
 // Session
 int32_t moq_session_connect(const char *url, uintptr_t url_len, const moq_client_config *config, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
 moq_client_config moq_client_defaults(void);
@@ -127,7 +132,9 @@ int32_t moq_publish_container_finish(uint32_t container);
 int32_t moq_publish_media_finish(uint32_t media);
 int32_t moq_publish_media_frame(uint32_t media, const uint8_t *payload, uintptr_t payload_size, moq_timestamp timestamp);
 int32_t moq_publish_track(uint32_t broadcast, const char *name, uintptr_t name_len, const moq_track_info *info);
-int32_t moq_publish_track_group(uint32_t track, const moq_timestamp *start);
+int32_t moq_publish_track_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
+int32_t moq_publish_track_skip_to(uint32_t track, uint64_t end);
+int32_t moq_publish_track_drop_to(uint32_t track, uint64_t end);
 int32_t moq_publish_track_frame(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_frame(uint32_t group, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_start(uint32_t group, uint64_t *dst);
@@ -154,6 +161,9 @@ int32_t moq_publish_requests(uint32_t broadcast, moq_status_callback on_request,
 int32_t moq_publish_track_requests(uint32_t track, moq_status_callback on_group, void *user_data);
 int32_t moq_track_request_requests(uint32_t request, moq_status_callback on_group, void *user_data);
 int32_t moq_publish_requests_cancel(uint32_t dynamic);
+int32_t moq_publish_requests_create_group(uint32_t dynamic, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
+int32_t moq_publish_requests_skip(uint32_t dynamic, uint64_t start, uint64_t end);
+int32_t moq_publish_requests_drop(uint32_t dynamic, uint64_t start, uint64_t end);
 int32_t moq_track_request_name(uint32_t request, moq_string *dst);
 int32_t moq_track_request_accept(uint32_t request, const moq_track_info *info);
 int32_t moq_track_request_video(uint32_t request, const moq_video_init *config);
@@ -231,7 +241,9 @@ the frame's group key (a datagram's sequence). Every write takes a non-NULL
 timestamp: `moq_publish_track_frame` and `moq_publish_group_frame` convert
 theirs to the track's timescale, a microsecond one unless
 `moq_track_info.timescale` sets another with `timescale_present` true, and `moq_publish_group_start` reads
-the key a scale-less group's frames carry. `moq_consume_track_read` points
+the key a scale-less group's frames carry. `timescale_present` with a zero
+`timescale` creates a scale-less raw track, whose writes take unscaled keys.
+`moq_consume_track_read` points
 `moq_raw_read.frame.timestamp` at the timestamp read, never NULL, valid until
 the read is freed.
 
@@ -280,6 +292,6 @@ is true for a new target and false to hold the last one. Apply the target's `bit
 to your encoder and `enabled` through `moq_publish_media_set_enabled`.
 The shared controller drops immediately, ramps raises, ignores small changes,
 and holds without an estimate. A rung disables only with a probing session,
-which on native transports requires moq-quic with BBR3, so bandwidth can recover.
+which on native transports requires kuic with BBR3, so bandwidth can recover.
 Close controls with `moq_rate_control_close` and reservations with
 `moq_reservation_close`; neither owns or closes the media track.

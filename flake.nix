@@ -153,8 +153,6 @@
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             cargo-nextest
-            # Mutation testing of the route and resume code (`just rs mutants`).
-            cargo-mutants
             # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
             release-plz
             # Source-based test coverage (`just rs coverage`).
@@ -611,7 +609,8 @@
           # fetches it.
           route-proof = import ./nix/route-proof.nix { inherit system; };
 
-          # Nightly `just rs verify` proves kio's log with Verus. Its own toolchain
+          # Nightly `just rs verify` proves kio's log and moq-net's timestamp
+          # arithmetic with Verus. Its own toolchain
           # pin (nix/verus.nix), so neither the dev shell nor `nix flake check`
           # fetches it; Linux only, as Verus's release is.
           verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (

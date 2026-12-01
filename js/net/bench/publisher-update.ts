@@ -19,8 +19,8 @@ import * as Path from "../src/path.ts";
 import { Stream } from "../src/stream.ts";
 import { Timescale } from "../src/time.ts";
 
-/** Live ranges in the subscription. */
-const LIVE = [16, 1024, 8192];
+/** Live ranges in the subscription; 8192 one-group ranges overflow a 64 KiB SUBSCRIBE_UPDATE. */
+const LIVE = [16, 1024, 4096];
 /** Ranges each update retires, and adds. */
 const EDITED = [1, 16];
 /** Updates timed per run, beyond the run with none that measures teardown. */

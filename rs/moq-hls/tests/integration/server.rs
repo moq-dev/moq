@@ -16,7 +16,7 @@ async fn respond_serves_a_route_rewritten_into_scope() {
 	let server = pair.server();
 	let media = media_uri(&server.router(), "live").await;
 	let mut route = Route::parse(&format!("/tenant{media}")).expect("media route");
-	route.broadcast = route.broadcast.strip_prefix("tenant/").expect("scoped").to_string();
+	route.broadcast = moq_net::Path::new(route.broadcast.as_str().strip_prefix("tenant/").expect("scoped")).unwrap();
 
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	let body = loop {
@@ -48,7 +48,6 @@ async fn a_cursor_records_a_publisher_without_fetch() {
 		("moq-lite-02", HOLELESS),
 		("moq-lite-03", HOLELESS),
 		("moq-lite-04", HOLELESS),
-		("moq-lite-05", TIMEOUT),
 	] {
 		let pair = Pair::new(version.parse().unwrap(), Default::default()).await;
 		let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
@@ -59,7 +58,7 @@ async fn a_cursor_records_a_publisher_without_fetch() {
 			.expect("request timed out")
 			.expect("remote broadcast")
 			.unwrap();
-		let (broadcaster, driver) = Broadcaster::new(moq_mux::Source::new(origin, remote), Default::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(moq_mux::Source::new(origin, remote), Default::default());
 		tokio::spawn(driver.run());
 		// Recorded as soon as the catalog lists it with its records, as a recorder does.
 		let mut renditions = broadcaster.renditions();
@@ -206,7 +205,7 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	let mut media = reserved
 		.video(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			config,
 		)
 		.unwrap();

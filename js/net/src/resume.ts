@@ -82,6 +82,7 @@ import {
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
 import { keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
+import { Skips } from "./skips.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
@@ -160,9 +161,8 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
-// Every `track.Info` field but `unchecked`, so one added later fails to compile until it is
-// listed here. `unchecked` says how a copy arrived, not what it holds, so copies over different
-// lite versions still match. `ietf` is compared, like Rust's moq-transport `properties`.
+// Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
+// compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
 	compression: true,
 	timescale: true,
@@ -170,7 +170,7 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 	refresh: true,
 	ietf: true,
-} satisfies Record<Exclude<keyof track.Info, "unchecked">, true>) as (keyof track.Info)[];
+} satisfies Record<keyof track.Info, true>) as (keyof track.Info)[];
 
 /** Two copies claiming the same content must agree on all of it, like Rust's `Info` equality. */
 function compatible(a: track.Info, b: track.Info): boolean {
@@ -270,6 +270,8 @@ class Route {
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
 	readonly readers = new Set<Reader>();
+	/** What any copy of the track declared skipped, which outlives that copy. */
+	readonly skips = new Skips();
 	/** Called once the last reader leaves. */
 	idle: () => void = () => {};
 	/** Called once a reader subscribes a copy, or moves one onto a new source. */
@@ -596,6 +598,12 @@ class Reader implements ResumeSource {
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
 	#drops: DropRun[] = [];
+	/** The route's {@link Skips} revision {@link trySkip} last folded in. */
+	#skipsSeen = 0;
+	/** The cursor and window {@link trySkip} last folded the route's skips in under. */
+	#skipsView?: string;
+	/** Runs of the route's skips folded in and not reported yet, highest first, never more than it holds. */
+	#skipsQueued: Run[] = [];
 	/** A copy that declared the track's end ran out cleanly at it, even if since let go. */
 	#settled = false;
 	/** Whether groups were ever asked for; until then the reader keeps no replaced copy. */
@@ -693,6 +701,8 @@ class Reader implements ResumeSource {
 		const [returning] = index === -1 ? [] : this.#copies.splice(index, 1);
 		if (boundary !== undefined) {
 			for (const copy of this.#copies) {
+				// Harvested as it is replaced, so a reader joining now finds its skips too.
+				if (!copy.replaced) this.#keepSkips(copy);
 				copy.replaced = true;
 				this.#cap(copy, boundary);
 			}
@@ -704,7 +714,10 @@ class Reader implements ResumeSource {
 			// replacement only then; the rest go, as the Rust `Reader::sync` drops them.
 			const incumbent = route.incumbent;
 			this.#dropCopies((copy) => copy.source.from.closed !== incumbent?.from.closed);
-			for (const copy of this.#copies) copy.replaced = true;
+			for (const copy of this.#copies) {
+				if (!copy.replaced) this.#keepSkips(copy);
+				copy.replaced = true;
+			}
 		}
 		if (returning) {
 			const copy = returning;
@@ -2341,11 +2354,66 @@ class Reader implements ResumeSource {
 	}
 
 	#drop(copy: Copy, abort?: Error): void {
+		// Including what it learned since it was replaced, under its bound or not.
+		this.#keepSkips(copy);
 		copy.sub.close(abort);
 		copy.source.release();
 	}
 
+	// Keep every skip `copy` declared on the route, before the reader stops holding it: a skip is the
+	// content's own. Mirrors the Rust `Skips::learn` calls in `Reader`.
+	#keepSkips(copy: Copy): void {
+		this.route.skips.learn(hooks.skippedIn(copy.sub, 0n, UNBOUNDED));
+	}
+
+	/**
+	 * The next run of the route's skips within the cursor and the window that `report` has yet to
+	 * report, as it reports it. A skip is the content's own, so no copy holds it back, as one may
+	 * hold back the serving copy's drops. Folds in only the runs added since the last call, or every
+	 * one once the cursor or the window moved. Mirrors the Rust `Reader::poll_skip`.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined {
+		this.sync();
+		if (this.#closed) return undefined;
+		const { start, end = UNBOUNDED } = this.#shell.cursor.peek();
+		const window = this.#window();
+		const view = `${start}:${end}:${window
+			.runs(start, end)
+			.map((run) => `${run.start}-${run.end}`)
+			.join(",")}`;
+		const skips = this.route.skips;
+		const all = this.#skipsView !== view;
+		const found = skips.since(this.#skipsSeen, all, start, end);
+		// Highest first, so the lowest is popped and a remainder pushed back without moving the rest.
+		if (all) {
+			this.#skipsQueued = found.reverse();
+		} else if (found.length > 0) {
+			const queued = this.#skipsQueued.reverse();
+			for (const run of found) insertRun(queued, run.start, run.end);
+			this.#skipsQueued = queued.reverse();
+		}
+		this.#skipsSeen = skips.revision;
+		this.#skipsView = view;
+		for (let run = this.#skipsQueued.pop(); run; run = this.#skipsQueued.pop()) {
+			// A run forgotten since is unknown again, not skipped.
+			const held = skips.held(run);
+			if (!held) continue;
+			if (held.end < run.end) this.#skipsQueued.push({ start: held.end, end: run.end });
+			const [clipped] = window.runs(held.start, held.end);
+			if (!clipped) continue;
+			if (clipped.end < held.end) this.#skipsQueued.push({ start: clipped.end, end: held.end });
+			const reported = report(clipped.start, clipped.end);
+			if (!reported) continue;
+			if (reported.end < clipped.end) this.#skipsQueued.push({ start: reported.end, end: clipped.end });
+			return reported;
+		}
+		return undefined;
+	}
+
 	#handOut(copy: Copy, group: GroupConsumer): GroupConsumer {
+		hooks.settleIfDropping(copy.sub, group.start);
 		this.#newest = max(this.#newest ?? 0n, group.start);
 		// Another copy holding the group, now or once it lands there, is where a failure continues
 		// it, so it stays while the group is read; see #backs. Recorded even with one copy, since a
@@ -2379,7 +2447,11 @@ class Reader implements ResumeSource {
 			dispose();
 			fn();
 		};
-		disposes.push(this.route.changed.changed(once), this.#changed.changed(once));
+		disposes.push(
+			this.route.changed.changed(once),
+			this.#changed.changed(once),
+			this.route.skips.changed.changed(once),
+		);
 		for (const copy of this.#copies) disposes.push(hooks.groupChanged(copy.sub, once));
 		return dispose;
 	}
@@ -2536,7 +2608,8 @@ class Reader implements ResumeSource {
 
 	skippedBelow(key: bigint): bigint {
 		this.sync();
-		return this.#copies.reduce((longest, copy) => max(longest, hooks.skippedBelow(copy.sub, key)), 0n);
+		const copies = this.#copies.reduce((longest, copy) => max(longest, hooks.skippedBelow(copy.sub, key)), 0n);
+		return max(copies, this.route.skips.skippedBelow(key));
 	}
 
 	/** Whether a route's copy serves the reader now. */
@@ -2564,6 +2637,7 @@ class Reader implements ResumeSource {
 		for (const copy of this.#copies) {
 			for (const run of copySkips(copy, start, end)) skipped.addRun(run.start, run.end);
 		}
+		for (const run of this.route.skips.skippedIn(start, end)) skipped.addRun(run.start, run.end);
 		return runsIn(skipped, start, end);
 	}
 
@@ -2596,10 +2670,19 @@ class Reader implements ResumeSource {
 		return false;
 	}
 
-	// The serving route's copy holds what its publisher skipped or gave up.
+	// The serving route's copy holds what its publisher skipped or gave up; any other copy held or
+	// the route kept, only what was skipped: a replaced copy's drops are that route's own verdict.
+	// Mirrors the Rust `Reader::hole_end`.
 	holeEnd(key: bigint, dropped: boolean): bigint | undefined {
 		const serving = this.#serving();
-		return serving && hooks.holeEnd(serving.sub, key, dropped);
+		let end = serving && hooks.holeEnd(serving.sub, key, dropped);
+		for (const copy of this.#copies) {
+			if (copy === serving) continue;
+			const past = hooks.holeEnd(copy.sub, key, false);
+			if (past !== undefined) end = max(end ?? past, past);
+		}
+		const kept = this.route.skips.holeEnd(key);
+		return kept === undefined ? end : max(end ?? kept, kept);
 	}
 
 	wholeEnd(key: bigint): bigint | undefined {
@@ -3703,6 +3786,21 @@ export class Front {
 		);
 	}
 
+	/** Whether the serving source's datagram metadata comes from an application. */
+	get localDatagrams(): boolean {
+		return this.#source?.wire.localDatagrams ?? false;
+	}
+
+	/** Whether the serving source keeps a name's stream track and datagram track apart. */
+	get distinguishesKinds(): boolean {
+		return this.#source?.wire.distinguishesKinds ?? false;
+	}
+
+	/** Whether the serving source already publishes a stream track of this name. */
+	publishesTrack(name: string): boolean {
+		return this.#source?.wire.publishesTrack(name) ?? false;
+	}
+
 	/** Join the serving source's live datagram track; it holds no cached route copies. */
 	datagrams(name: string): import("./datagram.ts").Consumer {
 		if (!this.#source) throw new NotFound(`datagram track ${name}`);
@@ -3913,6 +4011,7 @@ class FrontConsumer extends broadcast.Consumer {
 			...view,
 			datagrams: (name) => front.datagrams(name),
 			liveDatagrams: (name) => front.liveDatagrams(name),
+			publishesTrack: (name) => front.publishesTrack(name),
 			tracks: view.tracks,
 			lister: view.lister,
 			subscribe: (name, options) => front.subscribe(name, options),
@@ -3928,7 +4027,14 @@ class FrontConsumer extends broadcast.Consumer {
 			largest: (name) => front.largest(name, true),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
 		};
-		registerWire(this, { ...routed, meta: () => meta });
+		// Read from the serving source when asked, since the route may change and none serves yet.
+		const serving = (wire: BroadcastWire): BroadcastWire =>
+			Object.defineProperties(wire, {
+				localDatagrams: { get: () => front.localDatagrams, enumerable: true },
+				distinguishesKinds: { get: () => front.distinguishesKinds, enumerable: true },
+			});
+		serving(meta);
+		registerWire(this, serving({ ...routed, meta: () => meta }));
 	}
 
 	static {

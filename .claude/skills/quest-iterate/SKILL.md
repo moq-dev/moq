@@ -1,6 +1,6 @@
 ---
 name: quest-iterate
-description: Iterate on an open PR to settle its open decisions, fix CI and review findings, and push.
+description: Use when updating an open PR to settle decisions, fix CI, resolve conflicts, or address review findings. Not for starting a new quest or queueing a ready PR to land.
 ---
 
 Run `quest skill iterate` and follow its output.

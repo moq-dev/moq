@@ -16,6 +16,7 @@
 //!   one identity, counted across resubscribes to that identity.
 //! - `status`: every `--report`, each path's state, groups read, and last arrival.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -185,22 +186,30 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 		.init(args.quic.clone())?
 		.with_publisher(&publish)
 		.with_subscriber(consume.clone());
-	let reconnect = client.connect(url);
+	// A stop during the first dial still takes the cleanup below.
+	let reconnect = tokio::select! {
+		res = client.connect(url) => Some(res),
+		_ = tokio::signal::ctrl_c() => None,
+	};
 
-	let result = loop {
-		tokio::select! {
-			// We hold the handle, so the loop only stops by giving up.
-			closed = reconnect.closed() => break Err(match closed {
-				Err(err) => anyhow::Error::from(err).context("the connection gave up"),
-				Ok(()) => anyhow::anyhow!("the connection stopped"),
-			}),
-			Some(res) = tasks.join_next() => match res {
-				Ok(Ok(())) => {}
-				Ok(Err(err)) => break Err(err),
-				Err(err) => break Err(err.into()),
-			},
-			_ = tokio::signal::ctrl_c() => break Ok(()),
-		}
+	let result = match &reconnect {
+		None => Ok(()),
+		Some(Err(err)) => Err(anyhow::Error::from(err.clone()).context("failed to connect")),
+		Some(Ok(reconnect)) => loop {
+			tokio::select! {
+				// We hold the handle, so the loop only stops by giving up.
+				closed = reconnect.closed() => break Err(match closed {
+					Err(err) => anyhow::Error::from(err).context("the connection gave up"),
+					Ok(()) => anyhow::anyhow!("the connection stopped"),
+				}),
+				Some(res) = tasks.join_next() => match res {
+					Ok(Ok(())) => {}
+					Ok(Err(err)) => break Err(err),
+					Err(err) => break Err(err.into()),
+				},
+				_ = tokio::signal::ctrl_c() => break Ok(()),
+			}
+		},
 	};
 
 	// A stop is a publisher leaving on purpose: finish every track before the producers go.
@@ -232,8 +241,7 @@ async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<(
 		let start = previous.map_or(millis(), |previous| millis().max(previous + 1));
 		previous = Some(start);
 		let start = moq_net::Timestamp::from_millis(start)?;
-		let mut group = track.append_group(start)?;
-		group.write_frame(start, Bytes::copy_from_slice(&sequence.to_be_bytes()))?;
+		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&sequence.to_be_bytes())))?;
 		group.finish()?;
 	}
 	Ok(())

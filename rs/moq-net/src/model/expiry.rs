@@ -69,11 +69,11 @@ struct Parked {
 	arrivals: BTreeMap<u64, kio::WaiterList>,
 	arrival_sweep: usize,
 	/// Reads by wall-clock deadline, released by the pool's driver.
-	wall: BTreeMap<crate::time::Instant, kio::WaiterList>,
+	wall: BTreeMap<crate::clock::Instant, kio::WaiterList>,
 	wall_sweep: usize,
 	/// The earliest `wall` deadline the pool was asked to release, so arming a later one
 	/// skips the pool's lock.
-	wall_armed: Option<crate::time::Instant>,
+	wall_armed: Option<crate::clock::Instant>,
 }
 
 /// The smallest index size worth sweeping.
@@ -155,9 +155,9 @@ impl Wakes {
 	/// `Some` of the one it replaces.
 	pub(super) fn watch_wall(
 		&self,
-		at: crate::time::Instant,
+		at: crate::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Option<Option<crate::time::Instant>> {
+	) -> Option<Option<crate::clock::Instant>> {
 		let mut parked = self.parked.lock();
 		// A swept deadline may stay armed with the pool, which then releases nothing.
 		if parked.wall.len() >= parked.wall_sweep {
@@ -172,13 +172,13 @@ impl Wakes {
 	}
 
 	/// The wall-clock deadline the pool releases for this track next.
-	pub(super) fn wall_armed(&self) -> Option<crate::time::Instant> {
+	pub(super) fn wall_armed(&self) -> Option<crate::clock::Instant> {
 		self.parked.lock().wall_armed
 	}
 
 	/// The wall clock reached `now`: wake the reads due by then, returning the earliest
 	/// deadline left for the pool to release next.
-	pub(super) fn release_wall(&self, now: crate::time::Instant) -> Option<crate::time::Instant> {
+	pub(super) fn release_wall(&self, now: crate::clock::Instant) -> Option<crate::clock::Instant> {
 		let mut woken = Vec::new();
 		let next = {
 			let mut parked = self.parked.lock();
@@ -405,7 +405,7 @@ mod test {
 	#[test]
 	fn live_deadlines_sweep_amortized() {
 		let wakes = Wakes::default();
-		let now = crate::time::Instant::ZERO;
+		let now = crate::clock::Instant::ZERO;
 		let mut live = Vec::new();
 		let (mut media_sweeps, mut wall_sweeps) = (0, 0);
 		for i in 0..1_024u64 {
@@ -431,7 +431,7 @@ mod test {
 	#[test]
 	fn departed_deadlines_are_swept() {
 		let wakes = Wakes::default();
-		let now = crate::time::Instant::ZERO;
+		let now = crate::clock::Instant::ZERO;
 		for i in 0..1_000u64 {
 			let waiter = parked();
 			let budget = Duration::from_secs(1) + Duration::from_micros(i);

@@ -11,15 +11,16 @@
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
 //! [`mdns`] finds peers on the local network.
 //!
-//! Cryptography always comes from rind. TLS setup checks CPU support and returns
-//! an error naming a missing CPU feature. Older x86_64 CPUs and aarch64 boards without
-//! crypto extensions use rind's software paths; aarch64 requires NEON. Armv7 is supported.
+//! Cryptography runs on rustls' process-default provider, installing rind's when none is: see
+//! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU
+//! feature. Older x86_64 CPUs and aarch64 boards without crypto extensions use rind's software
+//! paths; aarch64 requires NEON. Armv7 is supported.
 
 #![warn(missing_docs)]
 
 mod abort;
 pub mod accept;
-pub use moq_sock::bind;
+pub use kuic_sock::bind;
 pub mod cli;
 pub mod client;
 pub mod connect;
@@ -84,7 +85,7 @@ fn spawn_qmux<T: qmux::transport::Transport + Send + 'static>(
 // new `pub` item in these modules doesn't silently join it.
 pub use client::Client;
 pub use connect::{Addrs, ConnectError};
-pub use connection::{Backoff, Connection, Hold, Redirect, Restart};
+pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
 pub use log::{Log, RedactedUrl};
 pub use server::{Listener, Server};

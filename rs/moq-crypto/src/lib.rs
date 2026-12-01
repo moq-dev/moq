@@ -1,6 +1,7 @@
 //! Cryptography the MoQ crates share: the provider and the DIT guard.
 //!
-//! [`provider`] is rind's rustls provider; [`cpu`] re-exports rind's DIT guard.
+//! [`provider`] picks the rustls provider the native transports run on: the process default,
+//! installing rind's when none is. [`cpu`] re-exports rind's DIT guard.
 //!
 //! Both are off by default: `provider` gates the rustls provider and enables `cpu`, which needs
 //! only rind.

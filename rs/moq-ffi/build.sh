@@ -117,8 +117,12 @@ check_android_library() {
         echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
         exit 1
     fi
-    if "$bin/llvm-readelf" -d "$1" | grep -q 'libc++_shared' ||
-        "$bin/llvm-nm" -D --undefined-only "$1" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'; then
+    # Captured first, so a tool that fails stops the build rather than reading as a clean library.
+    local dynamic undefined
+    dynamic=$("$bin/llvm-readelf" -d "$1")
+    undefined=$("$bin/llvm-nm" -D --undefined-only "$1")
+    if grep -q 'libc++_shared' <<<"$dynamic" ||
+        grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality' <<<"$undefined"; then
         echo "Error: $1 does not carry its C++ runtime; is RUSTFLAGS set?" >&2
         exit 1
     fi

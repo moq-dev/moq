@@ -13,7 +13,7 @@ moq-net's half landed: `transport::poll::SendStream` carries `Offset`,
 moq-tokio and moq-uring `quic::web` adapters implement it over crate-private
 driver methods ([api-ack-one-primitive](https://github.com/moq-dev/moq/pull/8845)).
 Those methods, `poll_acked` on `send::Stream` and `send::Finished` and
-`Finished::offset`, forward to `moq-quic`'s public `send::Stream::poll_acked`.
+`Finished::offset`, forward to `kuic`'s public `send::Stream::poll_acked`.
 They fail with the peer's stop code (`send::Error::Stopped`) or the
 connection's loss (`send::Error::Connection`); a reset consumes the handle, so
 no handle ever waits past one. qmux answers `Acked::Sent` once its link
@@ -36,7 +36,7 @@ to m4 the same day (maintainer): it is now tests only (rejected: keep it in m3).
 Traps to test through each driver:
 
 - A finished stream whose every byte was acknowledged resolves as delivered.
-  moq-quic answers from the send-stream end it keeps until the id is
+  kuic answers from the send-stream end it keeps until the id is
   released: finished, with no STOP_SENDING, means delivered.
 - An offset past the data written cannot be built, since only `offset()`
   mints one, so it can only come from another stream: build it from a longer
@@ -44,7 +44,7 @@ Traps to test through each driver:
   `Half::poll_acked` checks it first), leaving other handles on the
   connection usable, before and after finish.
 - `reset_at` below the acknowledged prefix, or STOP_SENDING after a reset
-  (which truncates to 0), shrinks moq-quic's acknowledged prefix; keep the
+  (which truncates to 0), shrinks kuic's acknowledged prefix; keep the
   prefix a wait reports monotonic.
 
 Also cover an offset acknowledged before the first poll, an offset in the
@@ -60,4 +60,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Deadline-aware delivery](/quest/m4/quic-deadline.md) - the same pattern
-  for a moq-net method backed by `moq-quic`
+  for a moq-net method backed by `kuic`

@@ -714,7 +714,7 @@ mod tests {
 			.await
 			.expect("never asked")
 			.expect("the claim closed")
-			.reject(moq_net::Error::NotFound);
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 
 		let route = origin

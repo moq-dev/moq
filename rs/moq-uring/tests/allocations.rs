@@ -5,30 +5,35 @@
 #![cfg(target_os = "linux")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use moq_uring::{Config, Error, Worker, udp};
 
-/// Counts heap operations while [`ENABLED`], so a test can bracket one call.
+/// Counts the heap operations of a thread while it is counting, so a test can
+/// bracket one call without other threads (the harness, helpers) adding to it.
 struct CountingAlloc;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+	// Const-initialized and without a destructor, so reading them from the
+	// allocator never allocates and works for the whole life of the thread.
+	static ENABLED: Cell<bool> = const { Cell::new(false) };
+	static ALLOCS: Cell<usize> = const { Cell::new(0) };
+	static DEALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-		if ENABLED.load(Ordering::Relaxed) {
-			ALLOCS.fetch_add(1, Ordering::Relaxed);
+		if ENABLED.get() {
+			ALLOCS.set(ALLOCS.get() + 1);
 		}
 		// SAFETY: forwarded unchanged to the system allocator.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-		if ENABLED.load(Ordering::Relaxed) {
-			DEALLOCS.fetch_add(1, Ordering::Relaxed);
+		if ENABLED.get() {
+			DEALLOCS.set(DEALLOCS.get() + 1);
 		}
 		// SAFETY: `ptr` and `layout` came from the system allocator.
 		unsafe { System.dealloc(ptr, layout) }
@@ -38,17 +43,17 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
-/// Start counting heap operations.
+/// Start counting this thread's heap operations.
 fn count_from_zero() {
-	ALLOCS.store(0, Ordering::Relaxed);
-	DEALLOCS.store(0, Ordering::Relaxed);
-	ENABLED.store(true, Ordering::Relaxed);
+	ALLOCS.set(0);
+	DEALLOCS.set(0);
+	ENABLED.set(true);
 }
 
-/// Stop counting, returning the (allocations, deallocations) since the start.
+/// Stop counting, returning this thread's (allocations, deallocations) since the start.
 fn counted() -> (usize, usize) {
-	ENABLED.store(false, Ordering::Relaxed);
-	(ALLOCS.load(Ordering::Relaxed), DEALLOCS.load(Ordering::Relaxed))
+	ENABLED.set(false);
+	(ALLOCS.get(), DEALLOCS.get())
 }
 
 const SENDS: usize = 1_000;
@@ -75,6 +80,8 @@ fn steady_state_sends_do_not_allocate() {
 	let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
 	let to = sink.local_addr().expect("sink address");
 
+	// The worker polls this future on this thread, so the per-thread count
+	// sees every allocation the send path makes.
 	let (acquires, stage_allocs, stage_deallocs) = worker
 		.block_on(async {
 			// Grow every reusable pool before observing the steady state.

@@ -496,7 +496,7 @@ fn authorize(rules: &Permissions, path: &str) -> Result<Permissions, Denial> {
 /// connection's, still holding the first credential. An event with `auth` and no credential
 /// is refused, never decided on the anonymous or mTLS rules.
 fn jwt(request: &Request) -> Result<Option<Cow<'_, str>>, Denial> {
-	let query = match (&request.auth, &request.token) {
+	let query = match (request.event.auth(), &request.token) {
 		// TEMPORARY migration: a relay before this change rewrote an attached credential into
 		// `jwt` in the query and cleared the token. Delete once no such relay runs beside us.
 		(Some(_), None) => match query_jwt(request)? {
@@ -578,7 +578,7 @@ impl Sessions {
 			return Err(Denial::TokenLimit { root });
 		}
 		if let Some(slot) = self.slots.get_mut(&request.id) {
-			slot.tokens.insert(request.auth.clone(), token);
+			slot.tokens.insert(request.event.auth().map(str::to_owned), token);
 			slot.seen = Instant::now();
 			return Ok(());
 		}
@@ -591,7 +591,7 @@ impl Sessions {
 		self.slots.insert(
 			request.id.clone(),
 			Slot {
-				tokens: [(request.auth.clone(), token)].into(),
+				tokens: [(request.event.auth().map(str::to_owned), token)].into(),
 				remote,
 				seen: Instant::now(),
 			},
@@ -609,15 +609,15 @@ impl Sessions {
 			remote: remote(request),
 			seen: Instant::now(),
 		});
-		slot.tokens.insert(request.auth.clone(), token);
+		slot.tokens.insert(request.event.auth().map(str::to_owned), token);
 		slot.seen = Instant::now();
 	}
 
 	fn end(&mut self, request: &Request) {
-		match &request.auth {
-			Some(_) => {
+		match request.event.auth() {
+			Some(auth) => {
 				if let Some(slot) = self.slots.get_mut(&request.id) {
-					slot.tokens.remove(&request.auth);
+					slot.tokens.remove(&Some(auth.to_owned()));
 				}
 			}
 			None => {
@@ -705,9 +705,15 @@ impl Server {
 	/// Refuse with 401 every request whose HTTP Basic password is not `secret`, so only
 	/// the relays can drive the session table. A relay sends it from its URL's userinfo,
 	/// as in `https://relay:<secret>@auth.example/`.
-	pub fn with_secret(mut self, secret: impl Into<Arc<str>>) -> Self {
-		self.secret = Some(secret.into());
-		self
+	///
+	/// Refuses an empty secret, which a relay without userinfo would present.
+	pub fn with_secret(mut self, secret: impl Into<Arc<str>>) -> crate::Result<Self> {
+		let secret = secret.into();
+		if secret.is_empty() {
+			return Err(crate::Error::EmptySecret);
+		}
+		self.secret = Some(secret);
+		Ok(self)
 	}
 
 	/// The cadence the session table ages out by, or `None` when no limit needs a table.
@@ -720,12 +726,9 @@ impl Server {
 
 	/// Answer one event: the grant, or why the session is refused.
 	pub async fn answer(&self, request: &Request) -> Result<Option<Grant>, Denial> {
-		if matches!(request.event, Event::Attach) && request.auth.is_none() {
-			return Err(Denial::MalformedToken("an attachment needs an auth id".into()));
-		}
 		let policy = self.policy();
 		match request.event {
-			Event::Connect | Event::Attach => {
+			Event::Connect | Event::Attach { .. } => {
 				let (grant, root) = policy.decide_root(request).await?;
 				if let Some(cadence) = Self::cadence(&policy) {
 					let mut sessions = self.sessions.lock().unwrap();
@@ -734,7 +737,7 @@ impl Server {
 				}
 				Ok(Some(grant))
 			}
-			Event::Revalidate => {
+			Event::Revalidate { .. } => {
 				let grant = policy.decide(request).await?;
 				if let Some(cadence) = Self::cadence(&policy) {
 					let mut sessions = self.sessions.lock().unwrap();
@@ -1035,7 +1038,9 @@ mod tests {
 			..Default::default()
 		})
 		.unwrap()
-		.with_secret("hunter2:x");
+		.with_secret("hunter2:x")
+		.unwrap();
+		assert!(matches!(server.clone().with_secret(""), Err(crate::Error::EmptySecret)));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
 		tokio::spawn(async move { server.serve(listener).await });
@@ -1292,6 +1297,7 @@ mod tests {
 				Denial::RemoteLimit { root: None }
 			);
 			first.event = Event::End {
+				auth: None,
 				reason: Reason::Shutdown,
 				duration: Duration::ZERO,
 				bytes: Bytes::default(),
@@ -1391,8 +1397,9 @@ mod tests {
 		let dialed = sign(&key, "demo", &[""], &[], expired);
 		let attached = sign(&key, "demo", &[], &[""], None);
 		let mut attach = with_setup_token(with_token(request("/demo"), &dialed), Token::OUT_OF_BAND, &attached);
-		attach.auth = Some("attachment".into());
-		attach.event = Event::Attach;
+		attach.event = Event::Attach {
+			auth: "attachment".into(),
+		};
 		let grant = server.answer(&attach).await.unwrap().unwrap();
 		assert_eq!(grant.subscribe.path, prefixes(&[""]));
 		assert!(
@@ -1402,14 +1409,16 @@ mod tests {
 
 		// Its revalidation reads the same token, not the expired query.
 		let mut revalidate = attach.clone();
-		revalidate.event = Event::Revalidate;
+		revalidate.event = Event::Revalidate {
+			auth: Some("attachment".into()),
+		};
 		assert!(server.answer(&revalidate).await.is_ok());
 
 		// An attachment with no credential at all is refused, never decided anonymously.
 		let mut bare = attach.clone();
 		bare.token = None;
 		bare.query = None;
-		for event in [Event::Attach, Event::Revalidate] {
+		for event in [attach.event.clone(), revalidate.event.clone()] {
 			bare.event = event;
 			assert!(matches!(
 				server.answer(&bare).await.unwrap_err(),
@@ -1430,8 +1439,8 @@ mod tests {
 		.unwrap();
 		let attached = sign(&key, "demo", &[], &[""], None);
 		let mut attach = with_token(request("/demo"), &attached);
-		attach.auth = Some("attachment".into());
-		for event in [Event::Attach, Event::Revalidate] {
+		let auth = || "attachment".to_string();
+		for event in [Event::Attach { auth: auth() }, Event::Revalidate { auth: Some(auth()) }] {
 			attach.event = event;
 			let grant = server.answer(&attach).await.unwrap().unwrap();
 			assert_eq!(grant.subscribe.path, prefixes(&[""]));
@@ -1622,7 +1631,7 @@ mod tests {
 			prefixes(&[""])
 		);
 
-		session.event = Event::Revalidate;
+		session.event = Event::Revalidate { auth: None };
 		server
 			.update(Policy {
 				certificates: certificates([("alice", rule(&["alice"], &[]))]),
@@ -1838,6 +1847,7 @@ mod tests {
 		// An end frees the slot.
 		let mut ended = first.clone();
 		ended.event = Event::End {
+			auth: None,
 			reason: Reason::Dropped,
 			duration: Duration::ZERO,
 			bytes: Bytes::default(),
@@ -1847,7 +1857,7 @@ mod tests {
 
 		// A session that misses two cadences ages out; one that revalidates stays.
 		let mut revalidate = second.clone();
-		revalidate.event = Event::Revalidate;
+		revalidate.event = Event::Revalidate { auth: None };
 		tokio::time::advance(Duration::from_secs(90)).await;
 		server.answer(&revalidate).await.unwrap();
 		tokio::time::advance(Duration::from_secs(90)).await;
@@ -2085,8 +2095,9 @@ mod tests {
 		let attach = |session: &Request| {
 			// The dialed query still holds the connection's own `jwt`.
 			let mut attach = with_setup_token(session.clone(), Token::OUT_OF_BAND, &b);
-			attach.auth = Some("attachment".into());
-			attach.event = Event::Attach;
+			attach.event = Event::Attach {
+				auth: "attachment".into(),
+			};
 			attach
 		};
 		server.answer(&attach(&first)).await.unwrap();
@@ -2100,10 +2111,13 @@ mod tests {
 		);
 		assert_eq!(server.sessions.lock().unwrap().slots.len(), 2);
 		let mut duplicate = attach(&first);
-		duplicate.auth = Some("duplicate".into());
+		duplicate.event = Event::Attach {
+			auth: "duplicate".into(),
+		};
 		server.answer(&duplicate).await.unwrap();
 		let end = |mut request: Request| {
 			request.event = Event::End {
+				auth: request.event.auth().map(str::to_owned),
 				reason: crate::lease::Reason::Dropped,
 				duration: Duration::ZERO,
 				bytes: Default::default(),

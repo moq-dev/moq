@@ -555,7 +555,7 @@ pub struct moq_json_snapshot_config {
 /// `2^61 - 1` fails with `MOQ_ERROR_TIMESTAMP_OVERFLOW`.
 ///
 /// A scale-less track has no time, so there `has_scale` is false and `value` is the frame's
-/// group key, or a datagram's sequence. Zero-initialized, it is the unscaled key 0.
+/// group key, or a datagram's key. Zero-initialized, it is the unscaled key 0.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct moq_timestamp {
@@ -568,7 +568,7 @@ pub struct moq_timestamp {
 }
 
 impl moq_timestamp {
-	/// The scale-less timestamp at group key (or datagram sequence) `key`.
+	/// The scale-less timestamp at group key (or datagram key) `key`.
 	#[cfg(test)]
 	pub(crate) const fn unscaled(key: u64) -> Self {
 		Self {
@@ -791,19 +791,16 @@ pub struct moq_datagram {
 	/// The length in bytes of `payload`.
 	pub payload_size: usize,
 
-	/// The presentation timestamp of the datagram, or on a scale-less track its unscaled
-	/// sequence (`has_scale` false). Never NULL; valid as long as `payload`. A write requires
-	/// one too.
+	/// The datagram's key: its presentation timestamp, or on a scale-less track a bare
+	/// unscaled key (`has_scale` false). Never NULL; valid as long as `payload`.
 	pub timestamp: *const moq_timestamp,
-
-	/// The datagram track's own sequence number.
-	pub sequence: u64,
 }
 
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, and so does a zero-initialized struct.
+/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
+/// `timescale_present` with a zero `timescale` for a scale-less track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -818,7 +815,9 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second.
+	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
+	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
+	/// `timescale_present` is set.
 	pub timescale: u64,
 	/// Whether `timescale` is set. When false, a microsecond timescale applies.
 	pub timescale_present: bool,
@@ -865,7 +864,10 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
 		if info.timescale_present {
-			out = out.with_timescale(moq_net::Timescale::new(info.timescale)?);
+			out = out.with_timescale(match info.timescale {
+				0 => None,
+				scale => Some(moq_net::Timescale::new(scale)?),
+			});
 		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
@@ -1500,11 +1502,30 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 	}
 }
 
+/// What to do after the most recent failed call on the calling thread: ask the same source
+/// again, find another route, or give up.
+///
+/// Returns a positive [moq_retry](crate::moq_retry) discriminant, or `MOQ_ERROR_NOT_FOUND`
+/// when no error has been recorded on this thread. Same lifetime as [moq_error]: only
+/// meaningful after a call returned a negative code, and read from inside a status callback
+/// for the error it delivers.
+/// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
+/// [moq_error_protocol] for an unauthorized close before reconnecting. A dial refused as
+/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_error_retry() -> i32 {
+	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
+	match ffi::last_retry() {
+		Some(retry) => retry as i32,
+		None => Error::NotFound.code(),
+	}
+}
+
 /// The protocol version names this build offers by default, spelled the way
 /// [moq_client_config]'s `versions` expects. Built once; the slices are valid for the life of
 /// the process.
 static VERSION_NAMES: std::sync::LazyLock<Vec<String>> =
-	std::sync::LazyLock::new(|| moq_net::Versions::all().iter().map(|v| v.to_string()).collect());
+	std::sync::LazyLock::new(|| moq_net::Versions::default().iter().map(|v| v.to_string()).collect());
 
 /// List the protocol versions offered during the handshake by default.
 ///
@@ -1584,7 +1605,7 @@ pub struct moq_client_config {
 	/// The length in bytes of `bind`.
 	pub bind_len: usize,
 
-	/// How long a dial may take before it gives up.
+	/// How long a dial may take before it gives up, or zero to wait forever.
 	pub connect_timeout_us: u64,
 	/// Whether `connect_timeout_us` is present.
 	pub has_connect_timeout: bool,
@@ -2282,8 +2303,8 @@ pub extern "C" fn moq_session_request_reject(request: u32, code: u16) -> i32 {
 			401 | 403 => moq_net::SessionError::Unauthorized,
 			code => moq_net::SessionError::App(code),
 		};
-		// Rejecting only queues the close, so this never waits on the network.
-		Ok::<_, Error>(pollster::block_on(request.reject(reject))?)
+		request.reject(reject);
+		Ok::<_, Error>(())
 	})
 }
 
@@ -3206,21 +3227,6 @@ pub extern "C" fn moq_publish_media_cut(media: u32) -> i32 {
 	})
 }
 
-/// Draw a group boundary and start the next group at `start`, in the track's timescale.
-///
-/// [moq_publish_media_cut] keyed explicitly rather than at the next frame's time, which has to come
-/// after every group the track holds. Groups are keyed by their first frame's time, so two encoders
-/// of the same content align without it.
-///
-/// Returns a zero on success, or a negative code on failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_media_seek(media: u32, start: u64) -> i32 {
-	ffi::enter(move || {
-		let media = ffi::parse_id(media)?;
-		State::lock().publish.media_seek(media, start)
-	})
-}
-
 /// Finish a media track, flushing any buffered frames. No more frames can be written.
 ///
 /// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
@@ -3371,18 +3377,6 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 	ffi::enter(move || {
 		let container = ffi::parse_id(container)?;
 		State::lock().publish.container_cut(container)
-	})
-}
-
-/// Start a new segment whose first group starts at `start`, in its track's timescale, after
-/// every group the track holds.
-///
-/// Returns zero on success, or a negative code on failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_container_seek(container: u32, start: u64) -> i32 {
-	ffi::enter(move || {
-		let container = ffi::parse_id(container)?;
-		State::lock().publish.container_seek(container, start)
 	})
 }
 
@@ -3711,7 +3705,7 @@ pub unsafe extern "C" fn moq_publish_catalog_section_remove(
 /// as-is to subscribers using [moq_consume_track]. Use it for non-media tracks
 /// (control channels, JSON metadata, etc.), or pair it with
 /// [moq_publish_video_config] / [moq_publish_audio_config] to also describe the
-/// track in the catalog. Pass NULL for `info` to use moq-net defaults.
+/// track in the catalog. Pass NULL for `info` to use the [moq_track_info] defaults.
 ///
 /// Returns a non-zero handle to the track on success, or a negative code on failure.
 ///
@@ -3737,7 +3731,7 @@ pub unsafe extern "C" fn moq_publish_track(
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
-unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
+pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
 	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
@@ -3745,53 +3739,67 @@ unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track
 	}
 }
 
-/// Append the next group to a raw track, starting at `start`, returning a group producer.
+/// Append the next group to a raw track, whose first frame is `payload` at `timestamp`,
+/// returning a group producer.
 ///
-/// Groups are delivered independently and each may contain any number of frames
-/// written via [moq_publish_group_frame]. `start` is converted to the track's timescale,
-/// as a frame's timestamp is; a scale-less track takes the unscaled group key (`has_scale`
-/// false). A start at or before a group the track holds, or one that doesn't match the
-/// track, fails. Read the group's start in the track's timescale with
+/// The group starts at `timestamp`, converted to the track's timescale as a frame's is; a
+/// scale-less track takes the unscaled group key (`has_scale` false). A timestamp at or before
+/// a group the track holds, or one that doesn't match the track, fails. Write the group's later
+/// frames with [moq_publish_group_frame], and read its start in the track's timescale with
 /// [moq_publish_group_start]. NULL fails with `MOQ_ERROR_INVALID_POINTER`.
 ///
 /// Returns a non-zero handle to the group on success, or a negative code on failure.
 ///
 /// # Safety
-/// - `start` must be a valid pointer to a [moq_timestamp].
+/// - The caller must ensure that payload is a valid pointer to payload_size bytes of data.
+/// - `timestamp` must be a valid pointer to a [moq_timestamp].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_publish_track_group(track: u32, start: *const moq_timestamp) -> i32 {
+pub unsafe extern "C" fn moq_publish_track_group(
+	track: u32,
+	payload: *const u8,
+	payload_size: usize,
+	timestamp: *const moq_timestamp,
+) -> i32 {
 	ffi::enter(move || {
 		let track = ffi::parse_id(track)?;
-		let start = unsafe { ffi::parse_timestamp(start)? };
-		State::lock().publish.track_group(track, start)
+		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
+		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
+		State::lock().publish.track_group(track, timestamp, payload)
 	})
 }
 
-/// Create a raw group with an explicit start.
+/// Declare that a raw track will never produce a group below `end` it has not already: a gap
+/// appended at the head, as [moq_publish_track_group] at `end` would leave below its group.
 ///
-/// Unlike [moq_publish_track_group], this declares nothing below `start` skipped; settle empty
-/// gaps with [moq_publish_group_finish_at] or [moq_publish_track_skip].
-///
-/// Returns a non-zero group handle on success, or a negative code on failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_group_at(track: u32, start: u64) -> i32 {
-	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_group_at(track, start)
-	})
-}
-
-/// Declare that a raw track will never produce groups `start` up to the exclusive `end`.
-///
-/// Readers waiting on them move past without ending. The skip is final: creating a group
-/// there with [moq_publish_track_group_at] then fails, though a group already written stays.
+/// Readers waiting on those groups move past without ending. The skip is final: creating a group
+/// there with [moq_publish_requests_create_group] then fails, though a group already written
+/// stays. An `end` at or below an earlier group or skip skips nothing.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_skip(track: u32, start: u64, end: u64) -> i32 {
+pub extern "C" fn moq_publish_track_skip_to(track: u32, end: u64) -> i32 {
 	ffi::enter(move || {
 		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_skip(track, start, end)
+		State::lock().publish.track_skip_to(track, end)
+	})
+}
+
+/// Declare that a raw track has no group below `end` it has not already produced: each drops as
+/// not found at the head, the counterpart of [moq_publish_track_skip_to].
+///
+/// Readers waiting on those groups move past without ending, and a raw reader reports them as a
+/// not-found gap. Unlike a skip it says nothing of whether a group ever existed, so a relay still
+/// caching one keeps serving it: a publisher re-created under a name an earlier one wrote drops
+/// below its first group this way. The drop is not final: [moq_publish_requests_create_group]
+/// may create one again. Groups then skip only from `end`. A group already skipped or dropped
+/// keeps its verdict, and an `end` at or below an earlier group, skip, or drop drops nothing.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_track_drop_to(track: u32, end: u64) -> i32 {
+	ffi::enter(move || {
+		let track = ffi::parse_id(track)?;
+		State::lock().publish.track_drop_to(track, end)
 	})
 }
 
@@ -3823,33 +3831,27 @@ pub unsafe extern "C" fn moq_publish_track_frame(
 	})
 }
 
-/// Append a datagram to a producer from [crate::moq_publish_datagrams], returning its sequence.
+/// Write a datagram to a producer from [crate::moq_publish_datagrams], keyed by its timestamp.
 ///
 /// Keep the payload well below the path MTU. No stream fallback is available. The
-/// timestamp must match the track; a scale-less track has no time, so there it is the
-/// unscaled sequence to write (`has_scale` false). NULL fails with
-/// `MOQ_ERROR_INVALID_POINTER`.
+/// timestamp must match the track; a scale-less track has no time, so there it is a bare
+/// unscaled key (`has_scale` false). The same timestamp must always carry the same payload:
+/// new content takes a fresh one. NULL fails with `MOQ_ERROR_INVALID_POINTER`.
 ///
 /// # Safety
-/// `payload` must point to `payload_size` bytes, `timestamp` must be valid,
-/// and `out_sequence` must be NULL or writable.
+/// `payload` must point to `payload_size` bytes and `timestamp` must be valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_publish_datagrams_append(
-	track: u32,
+pub unsafe extern "C" fn moq_publish_datagrams_write(
+	datagrams: u32,
 	payload: *const u8,
 	payload_size: usize,
 	timestamp: *const moq_timestamp,
-	out_sequence: *mut u64,
 ) -> i32 {
 	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
+		let datagrams = ffi::parse_id(datagrams)?;
 		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
 		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
-		let sequence = State::lock().publish.datagrams_append(track, timestamp, payload)?;
-		if let Some(out) = unsafe { out_sequence.as_mut() } {
-			*out = sequence;
-		}
-		Ok(())
+		State::lock().publish.datagrams_write(datagrams, timestamp, payload)
 	})
 }
 
@@ -4024,6 +4026,68 @@ pub extern "C" fn moq_publish_requests_cancel(dynamic: u32) -> i32 {
 	ffi::enter(move || {
 		let dynamic = ffi::parse_id(dynamic)?;
 		State::lock().publish.dynamic_close(dynamic)
+	})
+}
+
+/// Create a raw group through a handler from [moq_publish_track_requests] or
+/// [moq_track_request_requests], whose first frame is `payload` at `timestamp`, where the group
+/// starts, below the track's newest group or not: for out-of-order or replayed tracks.
+///
+/// A group below it the track never produced stays owed while a handler lives, so a reader waits
+/// on it; once the last handler is cancelled or ends, those groups are skipped. A group already
+/// skipped fails. A handler of another kind, or one that ended, fails with `MOQ_ERROR_NOT_FOUND`.
+/// NULL fails with `MOQ_ERROR_INVALID_POINTER`.
+///
+/// Returns a non-zero group handle on success, or a negative code on failure.
+///
+/// # Safety
+/// - The caller must ensure that payload is a valid pointer to payload_size bytes of data.
+/// - `timestamp` must be a valid pointer to a [moq_timestamp].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_publish_requests_create_group(
+	dynamic: u32,
+	payload: *const u8,
+	payload_size: usize,
+	timestamp: *const moq_timestamp,
+) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
+		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
+		State::lock().publish.requests_create_group(dynamic, timestamp, payload)
+	})
+}
+
+/// Declare through a handler from [moq_publish_track_requests] or [moq_track_request_requests]
+/// that its track will never produce groups `start` up to the exclusive `end`, below the newest
+/// group or not.
+///
+/// Readers waiting on them move past without ending. The skip is final: creating a group there
+/// with [moq_publish_requests_create_group] then fails, though a group already written stays.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		State::lock().publish.requests_skip(dynamic, start, end)
+	})
+}
+
+/// Declare through a handler from [moq_publish_track_requests] or [moq_track_request_requests]
+/// that its track will not produce groups `start` up to the exclusive `end`, below the newest
+/// group or not: each drops as not found.
+///
+/// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
+/// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
+/// one again. A group already written stays.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_requests_drop(dynamic: u32, start: u64, end: u64) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		State::lock().publish.requests_drop(dynamic, start, end)
 	})
 }
 
@@ -4203,9 +4267,10 @@ pub unsafe extern "C" fn moq_group_request_frame_start(request: u32, dst: *mut u
 ///
 /// Consumes the request handle. The returned producer starts at
 /// [moq_group_request_frame_start], so the first frame you write lands at that
-/// index. Returns a non-zero group handle usable with [moq_publish_group_frame]
-/// and [moq_publish_group_finish], or a negative code on failure, including when
-/// the group is already cached.
+/// index. On a timed track, frame 0 must be stamped at [moq_group_request_start], the
+/// group's name, or its write fails. Returns a non-zero group handle usable with
+/// [moq_publish_group_frame] and [moq_publish_group_finish], or a negative code on
+/// failure, including when the group is already cached.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_group_request_accept(request: u32) -> i32 {
 	ffi::enter(move || {
@@ -4542,11 +4607,10 @@ pub unsafe extern "C" fn moq_publish_json_window(
 		let name = unsafe { ffi::parse_str(name, name_len)? };
 		let config = unsafe { config.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let mut producer = moq_json::window::Config::default();
-		if config.checkpoint_records > 0 {
-			let records = usize::try_from(config.checkpoint_records)
-				.map_err(|_| Error::InvalidConfig(format!("checkpoint_records {}", config.checkpoint_records)))?;
-			producer = producer.with_checkpoint_records(records);
-		}
+		let records = usize::try_from(config.checkpoint_records)
+			.map_err(|_| Error::InvalidConfig(format!("checkpoint_records {}", config.checkpoint_records)))?;
+		// Zero is the C ABI's "unbounded".
+		producer.checkpoint_records = std::num::NonZeroUsize::new(records);
 		State::lock().publish.json_window(broadcast, name, producer)
 	})
 }
@@ -5329,8 +5393,8 @@ pub unsafe extern "C" fn moq_consume_datagrams(
 /// Read a datagram delivered via the [moq_consume_datagrams] callback.
 ///
 /// Fills `dst.payload` / `dst.payload_size` (valid until the datagram is released with
-/// [moq_consume_datagram_free]), plus `dst.timestamp` (the unscaled sequence on a scale-less
-/// track, and valid as long as the payload) and `dst.sequence`.
+/// [moq_consume_datagram_free]), plus `dst.timestamp` (a bare unscaled key on a scale-less
+/// track, and valid as long as the payload).
 ///
 /// Returns a zero on success, or a negative code on failure.
 ///

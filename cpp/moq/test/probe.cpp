@@ -123,14 +123,15 @@ void datagram_tracks()
 	auto consumer = ok(source->datagrams("events"), "datagram consumer");
 	ok(consumer->set_priority(12), "priority update");
 	auto request = ok(datagrams->requested().get(), "datagram request");
+	CHECK(request != nullptr);
 	CHECK(ok(request->name(), "request name") == "events");
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
 	CHECK(!ok(stream->demand(), "stream demand")->wanted());
-	// A scale-less datagram track has no time: its timestamp is the unscaled sequence.
-	ok(producer->insert({7, moq::Timestamp{7, std::nullopt}, bytes("seven")}), "insert datagram");
+	// A scale-less datagram track has no time: its key is the bare unscaled timestamp.
+	ok(producer->write({moq::Timestamp{7, std::nullopt}, bytes("seven")}), "write datagram");
 	auto received = ok(consumer->recv().get(), "receive datagram");
-	CHECK(received && received->sequence == 7 && received->payload == bytes("seven"));
+	CHECK(received && received->payload == bytes("seven"));
 	CHECK(received->timestamp.value == 7 && !received->timestamp.scale);
 	consumer->cancel();
 	CHECK(!ok(producer->priority_changed(12).get(), "released demand"));
@@ -178,8 +179,11 @@ void group_finish_at()
 {
 	auto broadcast = ok(moq::BroadcastProducer::init(), "finish_at broadcast");
 	auto track = ok(broadcast->publish_track("ends", std::nullopt), "publish ends track");
-	ok(ok(track->create_group(10), "create group 10")->finish_at(20), "finish group at 20");
-	CHECK(!ok(track->create_group(30), "create group 30")->finish_at(25));
+	auto at = [](uint64_t key) {
+		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
+	};
+	ok(ok(track->append_group(at(10)), "append group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->append_group(at(30)), "append group 30")->finish_at(25));
 	ok(track->finish(), "finish ends track");
 	ok(broadcast->close(), "close finish_at broadcast");
 }
@@ -320,8 +324,10 @@ void minted_identity()
 	auto connecting = client->connect("https://" + addr);
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "lite-06 connect");
+	auto served = ok(serving.get(), "lite-06 request accept");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -436,8 +442,10 @@ int main()
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
+	auto served = ok(serving.get(), "request accept");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");

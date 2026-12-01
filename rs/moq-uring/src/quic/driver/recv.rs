@@ -1,13 +1,13 @@
 //! Incoming streams: their handles, leases, and errors.
 //!
-//! A read comes straight out of moq-quic's reassembly buffer, which wakes the driver's transmit
-//! wait itself when a read owes the peer credit, and the handles wait through moq-quic's poll
+//! A read comes straight out of kuic's reassembly buffer, which wakes the driver's transmit
+//! wait itself when a read owes the peer credit, and the handles wait through kuic's poll
 //! forms, which wake them.
 
 use std::task::{Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes};
-use moq_quic::recv::Chunks;
+use kuic::recv::Chunks;
 
 use super::Shared;
 use crate::quic::{Error as ConnectionError, VarInt, stream};
@@ -23,7 +23,7 @@ pub struct Stream {
 	drop_stop: VarInt,
 }
 
-/// How far a [`Stream`] got, which moq-quic forgets once it frees the stream
+/// How far a [`Stream`] got, which kuic forgets once it frees the stream
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
 	Reading,
@@ -148,8 +148,8 @@ impl Stream {
 
 	/// Take the connection's lease, which [`Lease`] wraps once this returns: the borrow of `self`
 	/// it holds cannot start inside a poll that may return `Pending`.
-	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<moq_quic::recv::Lease, Error>> {
-		// moq-quic freed the stream once it gave the reset's code to a read.
+	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<kuic::recv::Lease, Error>> {
+		// kuic freed the stream once it gave the reset's code to a read.
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Err(Error::Reset(code)));
 		}
@@ -161,8 +161,8 @@ impl Stream {
 			.poll_lease(waiter, want);
 		let err = match ready!(result) {
 			Ok(lease) => return Poll::Ready(Ok(lease)),
-			Err(moq_quic::recv::Error::Evicted) => Error::Evicted,
-			Err(moq_quic::recv::Error::TooLarge) => Error::TooLarge,
+			Err(kuic::recv::Error::Evicted) => Error::Evicted,
+			Err(kuic::recv::Error::TooLarge) => Error::TooLarge,
 			// The stream stays: a smaller lease may still take its reliable bytes.
 			Err(err) => {
 				let reset = self.shared.conn.borrow_mut().recv_stream(self.id).reset_code();
@@ -186,7 +186,7 @@ impl Stream {
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, returning the
-	/// connection credit the stream may hold. See `moq_quic`'s `RecvStream::set_window`.
+	/// connection credit the stream may hold. See `kuic`'s `RecvStream::set_window`.
 	pub fn set_window(&mut self, window: u64) -> u64 {
 		self.shared.conn.borrow_mut().recv_stream(self.id).set_window(window)
 	}
@@ -230,13 +230,13 @@ impl Stream {
 			.poll_received_reset(waiter);
 		match ready!(reset) {
 			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
-			Err(moq_quic::recv::Error::Evicted) => Poll::Ready(Err(Error::Evicted)),
+			Err(kuic::recv::Error::Evicted) => Poll::Ready(Err(Error::Evicted)),
 			Ok(code) => {
 				// The stream's state was just freed, so later reads fail with the cached code.
 				self.end = End::Reset(code);
 				Poll::Ready(Ok(Some(code)))
 			}
-			Err(moq_quic::recv::Error::ConnectionLost) => Poll::Ready(Err(Error::Connection(self.shared.lost()))),
+			Err(kuic::recv::Error::ConnectionLost) => Poll::Ready(Err(Error::Connection(self.shared.lost()))),
 			Err(_) => Poll::Ready(Ok(None)),
 		}
 	}
@@ -270,7 +270,7 @@ impl Stream {
 	fn poll_read_generic<U>(
 		&mut self,
 		waiter: &kio::Waiter,
-		read_fn: impl FnOnce(&mut Chunks<'_>, &kio::Waiter) -> Poll<Result<Option<U>, moq_quic::recv::Error>>,
+		read_fn: impl FnOnce(&mut Chunks<'_>, &kio::Waiter) -> Poll<Result<Option<U>, kuic::recv::Error>>,
 	) -> Poll<Result<Option<U>, Error>> {
 		match self.end {
 			End::Reading => {}
@@ -283,7 +283,7 @@ impl Stream {
 			match conn.recv_stream(self.id).read() {
 				Ok(mut chunks) => {
 					let read = read_fn(&mut chunks, waiter);
-					// What was read may have reached the finish, after which moq-quic forgets
+					// What was read may have reached the finish, after which kuic forgets
 					// the stream.
 					if chunks.is_finished() {
 						self.end = End::Finished;
@@ -301,9 +301,9 @@ impl Stream {
 		}
 	}
 
-	/// The error for a read or lease moq-quic refused: the peer's reset, or the connection's
+	/// The error for a read or lease kuic refused: the peer's reset, or the connection's
 	/// loss, which is all that ends a stream the handle still holds.
-	fn read_error(&mut self, err: moq_quic::recv::Error) -> Error {
+	fn read_error(&mut self, err: kuic::recv::Error) -> Error {
 		// Asking for the reset's code frees the stream.
 		let reset = self.shared.conn.borrow_mut().recv_stream(self.id).received_reset();
 		if let Ok(Some(code)) = reset {
@@ -314,7 +314,7 @@ impl Stream {
 	}
 
 	/// The connection's loss, which is the only other way a held receive stream fails.
-	fn lost(&self, err: moq_quic::recv::Error) -> Error {
+	fn lost(&self, err: kuic::recv::Error) -> Error {
 		match self.shared.closed() {
 			Some(closed) => Error::Connection(closed),
 			None => panic!("a held receive stream failed to read: {err:?}"),
@@ -330,7 +330,7 @@ fn fill(
 	chunks: &mut Chunks<'_>,
 	waiter: &kio::Waiter,
 	buf: &mut impl BufMut,
-) -> Poll<Result<Option<usize>, moq_quic::recv::Error>> {
+) -> Poll<Result<Option<usize>, kuic::recv::Error>> {
 	let noop = kio::Waiter::noop();
 	let mut read = 0;
 	while buf.has_remaining_mut() {
@@ -375,15 +375,15 @@ impl std::fmt::Debug for Stream {
 pub struct Lease<'a> {
 	stream: &'a mut Stream,
 	/// Taken only to hand it back.
-	inner: Option<moq_quic::recv::Lease>,
+	inner: Option<kuic::recv::Lease>,
 }
 
 impl Lease<'_> {
-	fn inner(&self) -> &moq_quic::recv::Lease {
+	fn inner(&self) -> &kuic::recv::Lease {
 		self.inner.as_ref().expect("only taken to hand it back")
 	}
 
-	fn inner_mut(&mut self) -> &mut moq_quic::recv::Lease {
+	fn inner_mut(&mut self) -> &mut kuic::recv::Lease {
 		self.inner.as_mut().expect("only taken to hand it back")
 	}
 
@@ -398,7 +398,7 @@ impl Lease<'_> {
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, applied as the lease
-	/// is handed back, in the same step as its credit returns. See `moq_quic`'s
+	/// is handed back, in the same step as its credit returns. See `kuic`'s
 	/// `recv::Lease::set_window`.
 	pub fn set_window(&mut self, window: u64) {
 		self.inner_mut().set_window(window);

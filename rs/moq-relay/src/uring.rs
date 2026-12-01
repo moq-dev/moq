@@ -2,14 +2,14 @@
 //!
 //! The [`moq_uring`] counterpart of [`moq_tokio::worker`]: one pinned thread
 //! per worker, each with its own ring, its own `SO_REUSEPORT` socket steered
-//! by connection id ([`moq_sock::shard`]), and its own
+//! by connection id ([`kuic_sock::shard`]), and its own
 //! [`moq_uring::quic::Endpoint`] serving browsers (WebTransport over `h3`)
 //! and native peers (raw QUIC) alike, on every version the listener is
 //! configured for. moq-lite on its own ALPN runs unboxed on the worker;
 //! moq-transport and the SETUP-negotiated versions run through
 //! [`moq_uring::transport::Local`], since their drivers need `Send`.
 //!
-//! Each accepted session runs through the same [`Connection`] as the tokio
+//! Each accepted session runs through the same [`Connection`](crate::Connection) as the tokio
 //! listeners. The split of work mirrors the relay's topology: a worker owns
 //! everything transport-shaped (the handshake, the session's protocol machine),
 //! while authentication and session supervision run on the shared tokio runtime,
@@ -27,7 +27,7 @@ use anyhow::Context as _;
 use futures::FutureExt as _;
 use tracing::Instrument;
 
-use crate::{Connection, auth, cluster, shutdown};
+use crate::{auth, cluster, shutdown};
 
 /// A stop signal a worker parks on, wakeable from the shared runtime.
 #[derive(Default)]
@@ -94,7 +94,7 @@ struct Serve {
 /// worker that quietly died. [`spawn`](Self::spawn) starts every thread, and
 /// nothing is served until [`Spawned::serve`].
 pub struct Workers {
-	members: Vec<moq_sock::shard::Socket>,
+	members: Vec<kuic_sock::shard::Socket>,
 	addr: SocketAddr,
 	server: moq_uring::quic::server::Config,
 	/// The TLS policy every worker serves, and the live resolver behind the
@@ -124,7 +124,7 @@ pub struct Workers {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl Workers {
@@ -160,7 +160,7 @@ impl Workers {
 			reset_secret,
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
-		let moq = server.listen.server();
+		let moq = server.listen.server()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
 			(preferred_v4.is_some(), "listen.preferred_v4"),
@@ -215,7 +215,7 @@ impl Workers {
 		// address, and binds members in the order the kernel numbers them by.
 		let mut group = match sockets.group(requested, config.count)? {
 			Some(group) => group,
-			None => moq_sock::shard::bind(requested, config.count)
+			None => kuic_sock::shard::bind(requested, config.count)
 				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
 		};
 		let count = group.count();
@@ -337,7 +337,7 @@ impl Workers {
 		};
 
 		let cores = match self.pin {
-			true => moq_sock::cpu::cores(),
+			true => kuic_sock::cpu::cores(),
 			false => Vec::new(),
 		};
 
@@ -492,8 +492,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		);
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
-	// The uring transport spells "no idle timeout" as zero.
-	transport.idle_timeout = quic.idle_timeout.unwrap_or_default();
+	transport.idle_timeout = quic.idle_timeout;
 	transport.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
@@ -517,9 +516,9 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
-	member: moq_sock::shard::Socket,
+	member: kuic_sock::shard::Socket,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
-	core: Option<moq_sock::cpu::CoreId>,
+	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
 	metrics: moq_uring::metrics::Metrics,
 	server: moq_uring::quic::server::Config,
@@ -582,7 +581,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	} = spawn;
 	let index = member.worker();
 	if let Some(core) = core {
-		if moq_sock::cpu::pin(core) {
+		if kuic_sock::cpu::pin(core) {
 			tracing::debug!(index, core = core.id(), "pinned io_uring QUIC worker");
 		} else {
 			tracing::warn!(index, core = core.id(), "failed to pin io_uring QUIC worker");
@@ -649,7 +648,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	true
 }
 
-/// Accept one connection on its worker, then serve it through [`Connection`].
+/// Accept one connection on its worker, then serve it through [`Connection`](crate::Connection).
 async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connection, serve: Serve) {
 	let remote = conn.remote_address();
 	// Like the tokio listener, a connection that never reaches its SETUP is no session.
@@ -659,10 +658,13 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 		// `isolate` logged the panic; only this handshake is lost.
 		None => return,
 	};
-	Connection::new(request, serve.cluster.clone(), serve.auth.clone())
-		.with_id(serve.cluster.next_connection_id())
-		.with_shutdown(serve.shutdown.clone())
-		.with_sessions(serve.sessions.clone())
+	crate::connection::Serving::new(request, serve.cluster.clone(), serve.auth.clone())
+		.map(|lifecycle| {
+			lifecycle
+				.with_id(serve.cluster.next_connection_id())
+				.with_shutdown(serve.shutdown.clone())
+				.with_sessions(serve.sessions.clone())
+		})
 		.run()
 		.await;
 }
@@ -713,7 +715,7 @@ async fn accept(
 	let session = moq_uring::transport::Local::new(conn.clone());
 	let handshake = serve
 		.moq
-		.handshake(moq_net::time::Instant::now(), session)
+		.handshake(moq_net::clock::Instant::now(), session)
 		.with_deadline(deadline)
 		.await
 		.context("moq handshake failed")?;
@@ -738,7 +740,7 @@ async fn accept(
 /// Nothing is established yet that could carry a close code, so an expired
 /// handshake is dropped, which closes its connection.
 async fn within<T, E: Into<anyhow::Error>>(
-	deadline: Option<moq_net::time::Instant>,
+	deadline: Option<moq_net::clock::Instant>,
 	handshake: impl Future<Output = Result<T, E>>,
 ) -> anyhow::Result<T> {
 	let done = match deadline {
@@ -770,11 +772,11 @@ pub(crate) struct Request {
 	/// The latest caps the lease paced, `None` until it paces any. The lease lives on the
 	/// shared runtime, so a task on this worker applies them to the connection.
 	caps: kio::Producer<Option<auth::Caps>>,
-	/// What [`ok`](crate::incoming::Sealed::ok) applies before answering SETUP.
-	quic_limits: moq_quic::Limits,
+	/// What [`ok`](crate::incoming::Incoming::ok) applies before answering SETUP.
+	quic_limits: kuic::Limits,
 }
 
-impl crate::incoming::Sealed for Request {
+impl crate::incoming::Incoming for Request {
 	/// Spawned on the worker by [`ok`](Self::ok).
 	type Driver = ();
 
@@ -829,7 +831,7 @@ impl crate::incoming::Sealed for Request {
 		}))
 	}
 
-	fn with_quic_limits(mut self, limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(mut self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		limits.validate()?;
 		self.quic_limits = limits;
 		Ok(self)
@@ -1164,7 +1166,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(window.into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
@@ -1177,7 +1179,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -1232,7 +1234,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(std::time::Duration::from_millis(100).into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
@@ -1245,7 +1247,7 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let url: url::Url = format!("moql://127.0.0.1:{port}/deadline").parse().unwrap();
 		let client = client.init(Default::default()).unwrap();
-		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).established().await });
+		let connecting = tokio::spawn(async move { client.with_reconnect(false).connect(url).await });
 		let mut admission = admissions.next().await.unwrap();
 
 		// The handshake deadline is an io_uring timer, which a paused tokio clock cannot

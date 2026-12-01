@@ -641,7 +641,7 @@ impl MediaFoundation {
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
 		let keyframe = keyframe_annexb(self.codec, &payload);
-		Ok(Some(Encoded::new(payload, self.take_timestamp(sample_time), keyframe)))
+		Ok(Some(Encoded::new(self.take_timestamp(sample_time), payload, keyframe)))
 	}
 
 	/// End the stream and wait the MFT's tail out, queueing everything it was
@@ -1088,7 +1088,7 @@ mod tests {
 			};
 			eprintln!("{codec:?}: {rate}");
 			let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
-			config.kind = crate::encode::Kind::Named(NAME.into());
+			config.backend = crate::encode::Backend::Named(NAME.into());
 			config.codec = codec;
 			config.join = std::time::Duration::from_secs(10);
 			let at = |bps: u64| Config {

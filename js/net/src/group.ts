@@ -38,6 +38,7 @@ import { floorAt, type Timescale, type Timestamp } from "./time.ts";
 import type { Info as TrackInfo } from "./track.ts";
 import { checkKey, RESERVED } from "./util/key.ts";
 import { MAX_FRAME_BYTES } from "./util/limits.ts";
+import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
 const TAIL_BYTES = 32 * 1024 * 1024;
@@ -72,7 +73,7 @@ export interface Frame {
 	 * into it, so a reader judges lateness on that rather than on when it got around to
 	 * reading. A write ignores it and stamps its own.
 	 */
-	arrived?: Instant;
+	created?: Instant;
 }
 
 // Whether a frame's head was shed, so it can no longer be read from its start.
@@ -126,7 +127,7 @@ class GroupState {
 	// The first frame's timestamp, retained after reads. Media time only: a scale-less group
 	// never has one, so it says nothing about whether a frame was written.
 	timestamp?: Timestamp;
-	// The highest frame timestamp: the last one, unless an unchecked track's rewound.
+	// The highest frame timestamp, which is the last one.
 	latest?: Timestamp;
 	// Accepted below the track's eviction watermark, where nothing proves where it starts,
 	// so this mirror drives no media-time expiry.
@@ -134,7 +135,7 @@ class GroupState {
 	// When the group joined the track this mirror belongs to, at this hop: the wall clock a
 	// superseded predecessor ages from. Per track, since one group can join several. A group
 	// no track holds arrived when it was created.
-	arrived = now();
+	created = now();
 	// Called with the frame count on every write, synchronously: a track's largest must not
 	// trail a write that already returned, as a batched `total` notification would.
 	progress = new Set<(total: number) => void>();
@@ -156,11 +157,11 @@ class GroupState {
 // A written frame and when it landed. It keeps the writer's frame rather than copying it, so a
 // lazy payload is read only when a reader takes it.
 class Landed implements Frame {
-	readonly arrived: Instant;
+	readonly created: Instant;
 	#frame: Frame;
-	constructor(frame: Frame, arrived: Instant) {
+	constructor(frame: Frame, created: Instant) {
 		this.#frame = frame;
-		this.arrived = arrived;
+		this.created = created;
 	}
 	get payload(): Uint8Array {
 		return this.#frame.payload;
@@ -176,11 +177,11 @@ class Header implements Frame {
 	readonly payload = EMPTY;
 	readonly timestamp: Timestamp;
 	readonly size: number;
-	readonly arrived: Instant;
-	constructor(timestamp: Timestamp, size: number, arrived: Instant) {
+	readonly created: Instant;
+	constructor(timestamp: Timestamp, size: number, created: Instant) {
 		this.timestamp = timestamp;
 		this.size = size;
-		this.arrived = arrived;
+		this.created = created;
 	}
 }
 
@@ -315,6 +316,8 @@ export class Producer {
 	// keeps its mirrors open for the duplicate that takes over to tee into.
 	#holds = 0;
 
+	// Whether a timed frame 0 must sit at the group's key (see `hooks.keyGroup`).
+	#keyed = false;
 	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
 	#meta = false;
 
@@ -430,6 +433,9 @@ export class Producer {
 			group.#meta = true;
 		};
 		hooks.groupMeta = (group) => group.#meta;
+		hooks.keyGroup = (group) => {
+			group.#keyed = true;
+		};
 		hooks.writeGroupHeader = (group, timestamp, size) => group.#writeHeader(timestamp, size);
 		hooks.groupCacheBytes = (group) => group.#state.flate?.bytes ?? group.#state.cacheBytes;
 		hooks.groupFrameCount = (group) => group.#state.total.peek();
@@ -527,7 +533,7 @@ export class Producer {
 		dst.compressed = this.#state.compressed;
 		dst.charge = this.#state.charge;
 		// A track restamps its own mirror with when the group joined it.
-		dst.arrived = this.#state.arrived;
+		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
 			for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
 		} else {
@@ -632,6 +638,7 @@ export class Producer {
 					if (this.#open !== open) throw new Error("group is closed");
 					this.#open = undefined;
 					this.#writeFrame({ payload, timestamp });
+					return this;
 				},
 				abort: (error) => this.abort(error),
 			});
@@ -655,12 +662,13 @@ export class Producer {
 			finish: () => {
 				if (this.#open !== open) throw new Error("group is closed");
 				this.#open = undefined;
-				entry.arrived = now();
+				entry.created = now();
 				this.#state.charge?.touch();
 				entry.done.set(null);
 				// Wake whole-frame readers waiting for it to complete.
 				this.#state.frames.mutate(() => {});
 				for (const mirror of this.#mirrors?.keys() ?? []) mirror.frames.mutate(() => {});
+				return this;
 			},
 			abort: (error) => this.abort(error),
 		});
@@ -681,8 +689,8 @@ export class Producer {
 		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
 			throw new ProtocolViolation("unexpected inflated frame size");
 
-		const arrived = now();
-		frame = new Landed(frame, arrived);
+		const created = now();
+		frame = new Landed(frame, created);
 		if (this.#state.flate) {
 			frame = this.#state.flate.push(frame, inflated);
 		}
@@ -704,12 +712,7 @@ export class Producer {
 		const track = this.#state.track;
 		if (!track) return frame;
 		const rescaled = rescaleIn(track, frame.timestamp, this.#state.start);
-		// An unscaled timestamp is a key, which may lie past what a number holds.
-		const moved =
-			rescaled.scale !== frame.timestamp.scale ||
-			(rescaled.scale === undefined
-				? rescaled.key !== frame.timestamp.key
-				: rescaled.value !== frame.timestamp.value);
+		const moved = rescaled.scale !== frame.timestamp.scale || rescaled.value !== frame.timestamp.value;
 		return moved ? { payload: frame.payload, timestamp: rescaled } : frame;
 	}
 
@@ -722,11 +725,9 @@ export class Producer {
 			throw new ProtocolViolation("group frame index exceeds the safe integer range");
 		checkTimed(this.#state.track, this.#state.start, frame);
 		// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
-		// moq-transport Object ID as their offset from the start. An unchecked copy is exempt: a
-		// lite-05/06 publisher may stamp decreasing presentation times, and lite-07 egress refuses
-		// that group instead.
+		// moq-transport Object ID as their offset from the start.
 		const { latest, track } = this.#state;
-		if (latest !== undefined && frame.timestamp.scale !== undefined && !track?.unchecked) {
+		if (latest !== undefined && frame.timestamp.scale !== undefined) {
 			// Compared as the wire carries them, at the track's timescale rounded down.
 			const below =
 				track?.timescale == null
@@ -737,6 +738,16 @@ export class Producer {
 		if (this.#limit !== undefined && this.#state.total.peek() >= this.#limit) {
 			throw new Error(`frame ${this.#state.total.peek()} is past the track's end`);
 		}
+		// A keyed group's timed frame 0 sits at its key, which names the group, or lite-07 could
+		// not carry it.
+		if (
+			this.#keyed &&
+			this.#state.total.peek() === 0 &&
+			track?.timescale != null &&
+			frame.timestamp.scale !== undefined &&
+			BigInt(floorAt(frame.timestamp, track.timescale)) !== this.#state.start
+		)
+			throw new TimestampMismatch();
 		// Frame 0 must fit between its neighbors in every track it joined, checked before
 		// any of them records it, so a refusal leaves the group and its tracks as they were.
 		if (this.#admits && frame.timestamp.scale !== undefined && this.#state.total.peek() === 0) {
@@ -943,6 +954,10 @@ class Expired implements GetPromise<Error> {
 		};
 	}
 
+	watch(fn: (value: Error | undefined) => void): Dispose {
+		return watchVia(this, fn);
+	}
+
 	changed(): Promise<Error | undefined>;
 	changed(fn: (value: Error | undefined) => void): Dispose;
 	changed(fn?: (value: Error | undefined) => void): Promise<Error | undefined> | Dispose {
@@ -1098,6 +1113,10 @@ class CombinedClosed implements GetPromise<Error | null> {
 		return this.#watch(() => this.#value.subscribe(fn));
 	}
 
+	watch(fn: (value: Error | null | undefined) => void): Dispose {
+		return this.#watch(() => this.#value.watch(fn));
+	}
+
 	// Counts a subscription as watching until its caller disposes it, as a race does once decided.
 	#watch(subscribe: () => Dispose): Dispose {
 		this.#watchers++;
@@ -1170,7 +1189,7 @@ export class Consumer {
 	// Settles once this reader is released, made only when something waits on it.
 	#releasing?: PromiseWithResolvers<void>;
 	// The arrival of the copy first read, kept once a replacement copy is adopted.
-	#arrived?: Instant;
+	#created?: Instant;
 	// The last frame handed out to stream before it completed. Cut short, it is lost, so no
 	// other copy can continue the group past it.
 	#streamed?: Chunked;
@@ -1186,11 +1205,11 @@ export class Consumer {
 	 * clock: its header was received, or it was fetched or created here.
 	 *
 	 * A reader that gets to the group late still measures from when it landed, as
-	 * {@link Frame.arrived} does for each frame. A consumer resumed onto a replacement copy
+	 * {@link Frame.created} does for each frame. A consumer resumed onto a replacement copy
 	 * keeps the original group's arrival.
 	 */
-	get arrived(): Instant {
-		return this.#arrived ?? this.#state.arrived;
+	get created(): Instant {
+		return this.#created ?? this.#state.created;
 	}
 
 	/**
@@ -1374,7 +1393,7 @@ export class Consumer {
 		hooks.unverifyGroup = (group) => {
 			group.#state.unverified = true;
 		};
-		hooks.groupArrived = (group) => group.#state.arrived;
+		hooks.groupArrived = (group) => group.#state.created;
 		hooks.skipGroupFrames = (group) => {
 			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
 		};
@@ -1393,7 +1412,7 @@ export class Consumer {
 			};
 		};
 		hooks.arriveGroup = (group, at) => {
-			group.#state.arrived = at;
+			group.#state.created = at;
 		};
 		hooks.expireGroup = (group, expiry) => {
 			group.#expiry = expiry;
@@ -1554,7 +1573,7 @@ export class Consumer {
 		replacement.adopt();
 		// The copy left behind stops teeing into the state this consumer read.
 		if (this.#state.closed.peek() === undefined) this.#state.closed.set(null);
-		this.#arrived ??= this.#state.arrived;
+		this.#created ??= this.#state.created;
 		this.#state = next;
 		this.#expiry = replacement.expiry;
 		this.#skip = index;
@@ -1617,7 +1636,7 @@ export class Consumer {
 			frame = {
 				payload: slice?.payload ?? buffered.payload,
 				timestamp: buffered.timestamp,
-				arrived: buffered.arrived,
+				created: buffered.created,
 			};
 		} catch (error) {
 			const verdict = this.#fail(error);
@@ -1812,7 +1831,7 @@ export class Consumer {
 				await Signal.race(...chunkChanged(chunks), this.#state.closed, ...(this.#expiry?.changed ?? []));
 			}
 			const payload = parts.length === 0 ? EMPTY : joined(parts, size);
-			return { index, frame: { payload, timestamp: chunks.timestamp, arrived: chunks.arrived } };
+			return { index, frame: { payload, timestamp: chunks.timestamp, created: chunks.created } };
 		} catch (error) {
 			const verdict = this.#fail(error);
 			this.#refresh();

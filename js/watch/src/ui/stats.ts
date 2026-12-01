@@ -1,7 +1,7 @@
 import { Duration, Instant, now } from "@moq/clock";
 import type { Effect, Getter } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
 import { formatBitrate, formatFps, formatHz, formatMillis, graph, statCard, statLine } from "@moq/ui";
+import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../element";
 import { audio as audioIcon, network as networkIcon, video as videoIcon } from "./icons";
 
@@ -104,13 +104,13 @@ export function statsTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		let fps: number | undefined;
 		if (vStats && vPrev.frames > 0) {
 			const elapsed = now - vPrev.when;
-			const delta = vStats.frameCount - vPrev.frames;
+			const delta = vStats.frames - vPrev.frames;
 			if (delta > 0 && elapsed > 0) fps = delta / (elapsed / 1000);
 		}
-		const vBitrate = vStats ? rate(vPrev, vStats.bytesReceived, now) : undefined;
+		const vBitrate = vStats ? rate(vPrev, vStats.bytes, now) : undefined;
 		vBitrateGraph.push(vBitrate);
 		vFpsGraph.push(fps);
-		if (vStats) vPrev = { frames: vStats.frameCount, bytes: vStats.bytesReceived, when: now };
+		if (vStats) vPrev = { frames: vStats.frames, bytes: vStats.bytes, when: now };
 		vLate.textContent = vStats ? `${vStats.late}` : "-";
 		vStalls.textContent = vStats ? `${vStats.stalls} (${formatMillis(vStats.stalled.asMillis())})` : "-";
 
@@ -120,9 +120,9 @@ export function statsTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		aCodec.textContent = aConf?.codec ?? "-";
 		aRate2.textContent = aConf?.sampleRate ? formatHz(aConf.sampleRate) : "-";
 		aChannels.textContent = aConf?.numberOfChannels ? `${aConf.numberOfChannels}` : "-";
-		const aBitrate2 = aStats ? rate(aPrev, aStats.bytesReceived, now) : undefined;
+		const aBitrate2 = aStats ? rate(aPrev, aStats.bytes, now) : undefined;
 		aBitrate.textContent = aBitrate2 !== undefined ? formatBitrate(aBitrate2) : "-";
-		if (aStats) aPrev = { bytes: aStats.bytesReceived, when: now };
+		if (aStats) aPrev = { bytes: aStats.bytes, when: now };
 
 		// A non-zero count means the target is below what arrivals actually need.
 		const aUnder = aStats?.underruns ?? 0;

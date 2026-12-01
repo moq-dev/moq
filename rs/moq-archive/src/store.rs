@@ -76,6 +76,7 @@ impl<T: ObjectStore> Store<T> {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::Timescale;
 	use object_store::memory::InMemory;
 
 	use super::*;
@@ -87,7 +88,7 @@ mod tests {
 	#[tokio::test]
 	async fn info_create_get_and_idempotent_retry() {
 		let store = memory();
-		let info = Info::new(1, Some(1_000)).unwrap();
+		let info = Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap();
 		store.put_info("catalog.json", &info, PutMode::Create).await.unwrap();
 		assert_eq!(store.get_info("catalog.json").await.unwrap(), info);
 
@@ -113,7 +114,7 @@ mod tests {
 	#[tokio::test]
 	async fn malformed_or_unsupported_existing_info_is_refused_and_kept() {
 		let store = memory();
-		let info = Info::new(0, Some(1_000)).unwrap();
+		let info = Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap();
 		for (track, existing, check) in [
 			(
 				"v1",
@@ -141,12 +142,20 @@ mod tests {
 	async fn info_property_mismatch_is_a_hard_error() {
 		let store = memory();
 		store
-			.put_info("video", &Info::new(0, Some(1_000)).unwrap(), PutMode::Create)
+			.put_info(
+				"video",
+				&Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap(),
+				PutMode::Create,
+			)
 			.await
 			.unwrap();
 		assert!(matches!(
 			store
-				.put_info("video", &Info::new(1, Some(1_000)).unwrap(), PutMode::Create)
+				.put_info(
+					"video",
+					&Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap(),
+					PutMode::Create
+				)
 				.await,
 			Err(Error::Priority {
 				existing: 0,
@@ -154,17 +163,15 @@ mod tests {
 			})
 		));
 		assert!(matches!(
-			store
-				.put_info("video", &Info::new(0, Some(2_000)).unwrap(), PutMode::Create)
-				.await,
+			store.put_info("video", &Info::new(0, Some(Timescale::new(2_000).unwrap())).unwrap(), PutMode::Create).await,
 			Err(Error::TimescaleMismatch {
-				existing: Some(1000),
-				intended: Some(2000)
-			})
+				existing: Some(existing),
+				intended: Some(intended)
+			}) if existing.as_u64() == 1000 && intended.as_u64() == 2000
 		));
 		assert_eq!(
 			store.get_info("video").await.unwrap(),
-			Info::new(0, Some(1_000)).unwrap()
+			Info::new(0, Some(Timescale::new(1_000).unwrap())).unwrap()
 		);
 	}
 }

@@ -92,7 +92,7 @@ async fn the_wait_ends_with_the_session() {
 		.connect(support::harness::now(), client)
 		.await
 		.expect("the client dials without waiting for SETUP");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 	// The driver outlives its result, as one kept in a struct or a join handle would.
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {

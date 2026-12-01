@@ -7,7 +7,6 @@
 
 use crate::support;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -156,8 +155,7 @@ async fn close_delivers_a_finished_track_for(version: &str) {
 		pair, track, reader, ..
 	} = setup(version).await;
 
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 
@@ -237,7 +235,13 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 			kio::clock::now() - started
 		);
 		match by_protocol {
-			true => assert!(!matches!(err, Error::GoawayTimeout | Error::Cancel), "{err:?}"),
+			true => assert!(
+				!matches!(
+					err,
+					Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)
+				),
+				"{err:?}"
+			),
 			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),
 		}
 	}
@@ -263,7 +267,7 @@ async fn abort_cuts_a_drain_short_for(version: &str) {
 	let started = kio::clock::now();
 	let close = kio::clock::sim::spawn(pair.client.close());
 	kio::clock::sleep(Duration::from_millis(100)).await;
-	other.abort(Error::Cancel);
+	other.abort(Error::Stream(moq_net::StreamError::Cancel));
 
 	let res = kio::clock::timeout(TIMEOUT, close)
 		.await
@@ -383,8 +387,7 @@ async fn close_tail_for(version: &str) {
 	} = setup(version).await;
 	pair.client_transport.ack_fins();
 	pair.client_transport.hold_unis();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	let close = kio::clock::sim::spawn(pair.client.close());
@@ -421,8 +424,7 @@ async fn close_requires_subscriber_fin_for(version: &str) {
 	} = setup(version).await;
 	pair.client_transport.ack_fins();
 	pair.server_transport.withhold_bidi_fins();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	let started = kio::clock::now();
@@ -454,8 +456,7 @@ async fn peer_close_reads_buffered_tail(version: &str) {
 	// Delivery to the transport acknowledges the FIN before the receiving
 	// protocol driver has consumed the buffered stream.
 	pair.client_transport.ack_fins();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+	let group = track.append_next(b"last".as_slice()).unwrap();
 	group.finish().unwrap();
 	let _track = track.finish().unwrap();
 	pair.client.close().await.expect("released draft still drains on ACKs");
@@ -480,8 +481,7 @@ async fn peer_close_before_receiver_poll_keeps_buffered_tail() {
 		} = setup_with_gate(version, Some(gate.consume())).await;
 		*gate.write().ok().expect("receiver gate remains open") = false;
 		pair.client_transport.ack_fins();
-		let mut group = track.append_next().unwrap();
-		group.write_frame(group.at_start(), b"last".as_slice()).unwrap();
+		let group = track.append_next(b"last".as_slice()).unwrap();
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
 		let res = pair.client.close().await;
@@ -581,19 +581,28 @@ async fn ended(version: &str, close: impl FnOnce(&MockPair)) -> (Error, moq_net:
 	(err, presence.sessions_failed)
 }
 
-/// A clean close is `Error::Cancel` and no failure, whichever side closed. Anything else
+/// A clean close is `Error::Session(SessionError::Cancel)` and no failure, whichever side closed. Anything else
 /// counts by its kind, without the caller recording it.
 #[kio::test]
 async fn a_session_records_how_it_ended() {
 	use moq_net::stats::Failures;
 	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
-		let (err, failed) = ended(version, |pair| pair.client.abort(Error::Cancel)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+		let (err, failed) = ended(version, |pair| {
+			pair.client.abort(Error::Stream(moq_net::StreamError::Cancel))
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		// A drain that gave up is still this side ending the session on purpose.
 		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		let (_, failed) = ended(version, |pair| pair.client.abort(Error::App(7))).await;

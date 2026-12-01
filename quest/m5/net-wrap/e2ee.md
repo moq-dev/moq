@@ -44,8 +44,9 @@ the reverse (decided 2026-10-20, maintainer):
   uncompressed, so writers work unchanged and a protected catalog ships
   uncompressed; [rust-publish](/quest/m5/e2ee/rust-publish.md) and
   [JS](/quest/m5/net-wrap/js.md) follow.
-- Datagram header allowance: a moq-lite datagram carries only Type,
-  Subscribe ID, Sequence, and Timestamp, since datagram tracks dropped the
+- Datagram header allowance: a moq-lite-07 datagram carries only Type,
+  Subscribe ID, and Timestamp (lite-05/06's body is Subscribe ID, Sequence, and
+  Timestamp, the width `MAX_DATAGRAM_HEADER` keeps), since datagram tracks dropped the
   relayed `ietf` fields and the Inflated Size from it, so
   `MAX_DATAGRAM_HEADER` (28, `rs/moq-e2ee/src/limits.rs` and
   `js/e2ee/src/limits.ts`) covers moq-lite. [moq-dev/moq#7959](https://github.com/moq-dev/moq/pull/7959)

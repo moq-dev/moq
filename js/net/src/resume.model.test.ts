@@ -39,7 +39,7 @@ const IDENTITIES: readonly Identity.Valid[] = [Identity.parse("first"), Identity
 const READERS = 4;
 const PATH = Path.from("room/alice");
 /** A budget spanning about three groups. */
-const SHORT = Duration.millis(30);
+const SHORT = Duration.millis(3);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -628,7 +628,7 @@ class Model {
 		}
 		if (entry.written === 0 && !entry.writer) {
 			try {
-				entry.writer = copy.track.createGroup(BigInt(group));
+				entry.writer = hooks.createEmpty(copy.track, BigInt(group));
 			} catch {
 				return;
 			}
@@ -642,7 +642,7 @@ class Model {
 		}
 		const until = Math.min(entry.written + more, frames(group));
 		while (entry.written < until) {
-			const timestamp = Timestamp.fromMillis(group * 10 + entry.written);
+			const timestamp = Timestamp.fromMillis(group);
 			writer.writeFrame({ payload: enc.encode(payload(identity, group, entry.written)), timestamp });
 			entry.written++;
 		}
@@ -672,7 +672,7 @@ class Model {
 		if (copy.groups.has(key)) return local();
 		const written = publisher.written.get(key) ?? 0;
 		if (key >= GROUPS || written === 0) throw new NotFound(`group ${key}`);
-		const writer = copy.track.createGroup(BigInt(key));
+		const writer = hooks.createEmpty(copy.track, BigInt(key));
 		copy.groups.set(key, { written: 0, writer });
 		const group = writer.consume();
 		this.write(identity, slot, key, written);

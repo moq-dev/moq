@@ -180,7 +180,7 @@ impl Reserved {
 		) {
 			Ok(track) => track,
 			Err(err) => {
-				let _ = held.abort(moq_net::Error::NotFound);
+				let _ = held.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				return Err(err.into());
 			}
 		};
@@ -341,7 +341,7 @@ impl Producer {
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
 	/// request names the track, so [`Options::track`] must be `None`. A config the codec refuses
-	/// rejects the request with [`NotFound`](moq_net::Error::NotFound), or ends the
+	/// rejects the request with [`NotFound`](moq_net::StreamError::NotFound), or ends the
 	/// accepted track with it.
 	pub fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
@@ -359,7 +359,7 @@ impl Producer {
 		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
 		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
 		if let (Err(_), Some(request)) = (&built, request) {
-			request.reject(moq_net::Error::NotFound);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		}
 		built
 	}
@@ -389,7 +389,9 @@ impl Producer {
 			Ok(registered) => Ok(reserved.encode(registered)),
 			Err(err) => {
 				// A subscriber may already be waiting on the track; tell it the track won't be served.
-				reserved.track.abort(moq_net::Error::NotFound);
+				reserved
+					.track
+					.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				Err(err)
 			}
 		}
@@ -1179,7 +1181,10 @@ mod tests {
 
 		let request = requests.requested_track().await.unwrap();
 		assert!(Producer::requested(request, catalog, input, &options).is_err());
-		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// A request names its track, so a requested producer given a name of its own fails and
@@ -1196,7 +1201,10 @@ mod tests {
 			..Options::default()
 		};
 		assert!(Producer::requested(request, catalog, Input::default(), &options).is_err());
-		assert!(matches!(pending.await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			pending.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// The catalog's stats follow the encoder's target from the first rendition on.
@@ -1836,7 +1844,7 @@ mod tests {
 			let impulse = pcm.len() - 100;
 			pcm[impulse] = 1.0;
 			let data: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-			producer.write(&Frame::new(Bytes::from(data), Timestamp::ZERO)).unwrap();
+			producer.write(&Frame::new(Timestamp::ZERO, Bytes::from(data))).unwrap();
 			let _finished = producer.finish().unwrap();
 
 			let mut decoded = Vec::new();
@@ -1902,7 +1910,7 @@ mod tests {
 				let mut published = Vec::new();
 				while let Some(read) = reader.read().await.unwrap() {
 					published.push(match read {
-						moq_mux::container::Read::Frame { group, frame } => (
+						moq_mux::container::Read::Frame { group, frame, .. } => (
 							format!("{group} {:?} {}", frame.timestamp, frame.keyframe),
 							frame.payload,
 						),
@@ -1966,7 +1974,7 @@ mod tests {
 				)
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Chosen so the tail decides a whole packet: 8838 frames at 44.1 kHz is ~9620
@@ -1974,7 +1982,7 @@ mod tests {
 		// remainder and its filter delay drops back under ten, costing a packet.
 		let data: Vec<u8> = vec![0.25f32; 8_838].iter().flat_map(|s| s.to_le_bytes()).collect();
 		producer
-			.write(&Frame::new(data.into(), moq_net::Timestamp::ZERO))
+			.write(&Frame::new(moq_net::Timestamp::ZERO, data.into()))
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -2012,13 +2020,13 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Too little to publish a packet, so it all sits in the resampler.
 		let data: Vec<u8> = vec![0.25f32; 441].iter().flat_map(|s| s.to_le_bytes()).collect();
 		producer
-			.write(&Frame::new(data.into(), moq_net::Timestamp::ZERO))
+			.write(&Frame::new(moq_net::Timestamp::ZERO, data.into()))
 			.unwrap();
 
 		producer.reanchor();
@@ -2055,7 +2063,7 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		producer.write(&full_frame(1_000_000)).unwrap();
@@ -2241,7 +2249,7 @@ mod tests {
 				"end at {end} us, transmission stopped at {paused} us"
 			);
 			let frame = |index: usize| match &read[index] {
-				Read::Frame { group, frame } => Some((*group, micros(frame.timestamp))),
+				Read::Frame { group, frame, .. } => Some((*group, micros(frame.timestamp))),
 				_ => None,
 			};
 			let (_, last) = frame(first - 1).expect("a frame before the end");
@@ -2394,7 +2402,7 @@ mod tests {
 
 	fn pcm_frame(samples: &[f32], timestamp_us: u64) -> Frame {
 		let data: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-		Frame::new(Bytes::from(data), Timestamp::from_micros(timestamp_us).unwrap())
+		Frame::new(Timestamp::from_micros(timestamp_us).unwrap(), Bytes::from(data))
 	}
 
 	/// Publish each frame and read back the resulting packet PTS (microseconds).

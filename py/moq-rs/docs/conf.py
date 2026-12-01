@@ -1,8 +1,7 @@
 """Sphinx configuration for the moq (moq-rs) API reference.
 
-Read the Docs builds this (see .readthedocs.yaml) and hosts the result. The
-native moq_ffi extension is mocked, so the pure-python wrapper documents
-without a Rust build. `just py docs` renders the same config locally.
+The docs site publishes this reference. The native moq_ffi extension is mocked,
+so `just py docs` can render it locally without a Rust build.
 """
 
 import sys

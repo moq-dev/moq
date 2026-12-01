@@ -1026,8 +1026,11 @@ impl moq_net::transport::Metrics for Metrics {
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.0.path.bandwidth_estimate.map(|bytes| bytes.saturating_mul(8))
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.0
+			.path
+			.bandwidth_estimate
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 
@@ -1126,7 +1129,7 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
-		let mut quic = moq_quic::Limits::default();
+		let mut quic = kuic::Limits::default();
 		quic.receive_window = limits.receive_window;
 		self.conn
 			.set_limits(quic)
@@ -1138,7 +1141,7 @@ impl moq_net::transport::poll::Session for Session {
 		keep_alive: moq_net::transport::KeepAlive,
 	) -> Result<(), moq_net::transport::KeepAliveError> {
 		self.conn
-			.set_keep_alive(moq_quic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
+			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft(), keep_alive.hard()))
 			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
@@ -1186,12 +1189,12 @@ mod tests {
 			&self,
 			cx: &mut Context<'_>,
 			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [moq_sock::udp::RecvMeta],
+			meta: &mut [kuic_sock::udp::RecvMeta],
 		) -> Poll<io::Result<usize>> {
 			self.inner.poll_recv(cx, bufs, meta)
 		}
 
-		fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 			if self.gate.blocked.load(Ordering::SeqCst) {
 				self.gate.attempted.notify_one();
 				return Err(io::ErrorKind::WouldBlock.into());
@@ -1709,6 +1712,25 @@ mod tests {
 		// Its writer learns the session closed instead of writing on.
 		assert!(held_writer.write(&mut &b"late"[..]).await.is_err());
 		assert!(client.close.get().is_none(), "the capsule arrived before the resets");
+		// Any stop of these would have arrived with the three above. Checked on the peer rather
+		// than by counting the server's STOP_SENDING frames, which includes loss probes' resends
+		// whenever an ACK runs late.
+		{
+			use futures::FutureExt;
+			let connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_ref().expect("CONNECT stream");
+			for (what, stream) in [
+				("control", web.settings.control()),
+				("CONNECT", connect),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
+				assert!(
+					stream.closed().now_or_never().is_none(),
+					"the {what} stream was stopped"
+				);
+			}
+		}
 
 		uni.reset(gone);
 		bi.reset(gone);
@@ -1717,11 +1739,6 @@ mod tests {
 		assert!(
 			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
 			"{err:?}"
-		);
-		assert_eq!(
-			server.conn.stats().frame_tx.stop_sending,
-			3,
-			"a QPACK or unclassified stream was stopped"
 		);
 	}
 

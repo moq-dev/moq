@@ -7,6 +7,7 @@
 //! dialed path: `/upstream` admits the dialer as an upstream peer, `/peer` as a
 //! plain one.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -189,15 +190,13 @@ fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let track = route.broadcast().create_track("video", timed()).expect("create track");
 	let writer = tokio::spawn(async move {
 		loop {
-			let Ok(mut group) = track.append_group(
+			let Ok(group) = track.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			) else {
+				b"hello".as_ref(),
+			)) else {
 				break;
 			};
-			if group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-				.is_err() || group.finish().is_err()
-			{
+			if group.finish().is_err() {
 				break;
 			}
 			kio::clock::sleep(Duration::from_millis(50)).await;

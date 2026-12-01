@@ -14,12 +14,12 @@
 //! The track is closed with [Error] when all writers or readers are dropped.
 
 use crate::{Error, Result, StreamError, Timescale, Timestamp, coding};
-use crate::{broadcast, cache, group, stats};
+use crate::{broadcast, cache, frame, group, stats};
 use std::sync::Mutex;
 
 use super::delivered::Delivered;
 use super::idle;
-use super::record::{Pending, Record, Report, Standing};
+use super::record::{Beside, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
 use crate::ledger::{self, Ledger};
 
 use super::subscription;
@@ -159,7 +159,7 @@ impl std::fmt::Display for Key {
 // Deliberately not `Copy`, even though it's now a plain value: adding `Copy` turns
 // every existing `info.clone()` in a consumer's code into a `clippy::clone_on_copy`
 // error under `-D warnings`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Info {
 	/// Units per second for per-frame timestamps on this track, or `None` for an untimed
@@ -200,8 +200,8 @@ pub struct Info {
 	/// Encoded as milliseconds in a QUIC varint, so a duration of `2^62` milliseconds
 	/// or more cannot be put on lite-07 wires. moq-transport egress never sends it, since
 	/// its `MAX_CACHE_DURATION` would also expire the newest group; a received one still sets it. Lite05/06 map values at or above
-	/// `2^53 - 1` milliseconds to no limit for older JavaScript readers. Sub-millisecond precision is truncated
-	/// (`Duration::as_millis`) at encode time.
+	/// `2^53 - 1` milliseconds to no limit for older JavaScript readers. Sub-millisecond precision is rounded up
+	/// at encode time.
 	pub max_age: Option<Duration>,
 	/// The publisher's priority for this track, higher first, defaulting to 0.
 	///
@@ -232,36 +232,7 @@ pub struct Info {
 	/// Shared, since every group holds a copy of the info.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
-	/// Whether this copy's groups skip the rewind check: set on a lite-05/06 copy, whose
-	/// untimed origin may be a released publisher stamping send times, so an older group
-	/// fetched later looks like a rewind.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) unchecked: bool,
 }
-
-// `unchecked` says how this copy arrived, not what it holds, so copies of one track over
-// different versions still match.
-impl PartialEq for Info {
-	fn eq(&self, other: &Self) -> bool {
-		let Self {
-			timescale,
-			max_age,
-			priority,
-			compression,
-			refresh,
-			properties,
-			unchecked: _,
-		} = self;
-		*timescale == other.timescale
-			&& *max_age == other.max_age
-			&& *priority == other.priority
-			&& *compression == other.compression
-			&& *refresh == other.refresh
-			&& *properties == other.properties
-	}
-}
-
-impl Eq for Info {}
 
 /// What asks a track for a new group; see [`Refresh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +272,7 @@ pub struct Refresh {
 	/// created), as expiry measures it. A request made sooner waits until then.
 	///
 	/// Encoded as milliseconds like [`Info::max_age`]; sub-millisecond precision is
-	/// truncated.
+	/// rounded up.
 	pub interval: Option<Duration>,
 }
 
@@ -347,7 +318,6 @@ impl Default for Info {
 			compression: Compression::None,
 			refresh: Refresh::default(),
 			properties: None,
-			unchecked: false,
 		}
 	}
 }
@@ -563,20 +533,20 @@ enum TailState {
 	Local,
 	/// Received copy whose wire subscription is still delivering up to `at`, waiting since the
 	/// recorded instant.
-	Pending(crate::time::Instant),
+	Pending(crate::clock::Instant),
 	/// Received copy whose wire subscription settled its tail: no further live groups arrive.
 	Settled,
 }
 
 impl TailState {
-	fn pending(self) -> Option<crate::time::Instant> {
+	fn pending(self) -> Option<crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
 			Self::Local | Self::Settled => None,
 		}
 	}
 
-	fn pending_mut(&mut self) -> Option<&mut crate::time::Instant> {
+	fn pending_mut(&mut self) -> Option<&mut crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
 			Self::Local | Self::Settled => None,
@@ -697,6 +667,33 @@ impl FeedStart {
 	}
 }
 
+/// Which groups a subscription upstream feeds a copy, as its session last said: only those
+/// arrive without a fill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fed {
+	/// Every group it reaches: a track's own publisher's, or a copy whose subscription covers
+	/// whatever its readers ask.
+	#[default]
+	All,
+	/// Only these groups. None when its session holds no subscription for it, so nothing
+	/// reaches it but what fills answer.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	Groups(RangeSet<u64>),
+}
+
+impl Fed {
+	/// No subscription feeds the copy.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn none() -> Self {
+		Self::Groups(RangeSet::new())
+	}
+
+	/// Whether nothing reaches the copy but what fills answer.
+	fn is_none(&self) -> bool {
+		matches!(self, Self::Groups(groups) if groups.is_empty())
+	}
+}
+
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
 /// starts resolve against. Each step replaces the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -717,6 +714,23 @@ impl Anchors {
 	fn received(self) -> bool {
 		self != Self::Local
 	}
+}
+
+/// Where the track's own publisher starts a range it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceStart {
+	/// Somewhere in the range.
+	At {
+		/// Where the range's groups may start: its own start, raised to the end of a whole
+		/// group's span reaching into it, where no other group starts.
+		floor: u64,
+		/// The first group to serve: `floor` when a fill handler restores what the copy misses,
+		/// else the first group it holds from `floor`. `None` while it holds none there, since
+		/// one may still be produced.
+		first: Option<u64>,
+	},
+	/// Nowhere: the range lies inside the span of a group it holds whole.
+	Empty,
 }
 
 /// How a received lite-07 copy's publisher answered the newest range asking one live join.
@@ -973,14 +987,21 @@ pub(crate) struct TrackState {
 	// The keys in `drops` no budget takes back, skips and final drops, as coalesced runs: a
 	// stale drop says nothing of a reader wider than the budget it was judged under.
 	gone: RangeSet<u64>,
-	// What this track's own publisher produced since its last `append_group`, which skips
-	// every key below it that never arrived and was not given up: the producer moved on.
-	// Arrivals cannot say so, since a gap folds into them once nobody waits for it. Only
-	// keys at or above `appended` are kept, so it holds the runs created since then.
+	// What this track's own publisher produced or dropped since its last `append_group`, which
+	// skips every key below it that never arrived and was not given up: the producer moved on.
+	// Arrivals cannot say so, since a gap folds into them once nobody waits for it, and a drop
+	// the cache let go of says nothing either. Only keys at or above `appended` are kept, so it
+	// holds the runs created or dropped since then.
 	produced: RangeSet<u64>,
-	// One past the last `append_group`: every key below it arrived, was given up, or
-	// was skipped.
+	// One past the last `append_group`, or the end of the last `skip_to`: every key below it
+	// arrived, was given up, or was skipped.
 	appended: Option<u64>,
+	// The span of keys at or above `appended` this track's own publisher dropped through a fill,
+	// kept as one span rather than per run, so readers asking disjoint keys cost no state. The
+	// cache may forget those drops, so settling the head or a released handle reports what in
+	// it nothing produced or gave up not found rather than skipped: whether it existed is not
+	// known.
+	dropped_span: Option<ops::Range<u64>>,
 	// Bumped on every insert into `drops`, so a cursor rescans it only after a change.
 	drops_revision: u64,
 	// Bumped whenever a stale run leaves `drops` or another verdict replaces it, so a front's
@@ -1020,11 +1041,14 @@ pub(crate) struct TrackState {
 	// creation, and only a session's copy goes idle: when its upstream subscription ends
 	// with the copy still held, until the route's answer shows in the cache.
 	feed: Feed,
-	// No subscription feeds this copy: its session holds none upstream for it, so nothing
-	// reaches it but what fills answer. Set and cleared only by the session, from its own
-	// state, never judged from the cache. A bounded read's holes are then misses up to its
-	// end at once, with nothing to wait for (see [`Self::nothing_arrives`]).
-	unfed: bool,
+	// The groups a subscription upstream feeds this copy. Set only by the session, from its
+	// own state, never judged from the cache. A bounded read's holes in history the copy
+	// reached that no subscription feeds are misses at once, with nothing to wait for (see
+	// [`Self::immediate_misses`] and `Misses::judge`).
+	fed: Fed,
+	// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
+	// judges it again.
+	fed_revision: u64,
 	// The route's live feed starts past a gap after everything cached, so the cache
 	// below this group is unjudgeable for readers with a finite delay budget.
 	live_floor: Option<u64>,
@@ -1054,7 +1078,7 @@ pub(crate) struct TrackState {
 #[derive(Clone, Copy, Debug)]
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	/// Where it started presenting, which bounds the reach of the group before it.
 	start: Option<Timestamp>,
 }
@@ -1117,7 +1141,7 @@ struct Slot {
 
 	// When the group arrived here, before its first frame: the start of the wall clock for
 	// the group before it (see [`TrackState::arrival`]). Read on the pool's clock.
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 
 	// A fetched copy of a live `group` that the feed started past the frames a fetch
 	// asked for. One that runs to the end of the group is served in the live group's
@@ -1466,14 +1490,15 @@ impl Holdings for TrackState {
 	/// same join (see [`Self::answered_join`]): the live edge is the upstream's, which no group held
 	/// here measures, and a start past groups a narrower `max` expired would skip groups this
 	/// reader still wants. Otherwise it waits on its upstream, which its session asks with a range
-	/// of its own. Another copy whose wire reports where its ranges start, or a lite-07 copy past
-	/// its declared end, places it only where the groups it holds prove, and waits otherwise,
-	/// until its end is declared and settled: then the join resolves as a time start.
+	/// of its own, until the copy completes: a session settles a lite-07 copy's tail only once
+	/// every range it asked is answered. Another copy whose wire reports where its ranges start,
+	/// or a lite-07 copy once complete, places it only where the groups it holds prove, and waits
+	/// otherwise, until its end is declared and settled: then the join resolves as a time start.
 	///
 	/// An idle copy waits as [`Self::latest_live`] does: what an ended feed left measures no
 	/// live edge, and the groups it missed since leave a hole the next feed may not fill.
 	fn join(&self, min: Option<Duration>, end: Option<u64>, budget: Duration, since: u64) -> Join {
-		// Once the end is declared, nothing more is answered: it places as the groups held
+		// Once the copy completes, nothing more is answered: it places as the groups held
 		// measure it, unless an answer already named a group (see `Window::place_range`).
 		if self.joins_answered() {
 			return match self.join_answer(min, end, budget, since) {
@@ -1730,9 +1755,16 @@ impl TrackState {
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
-	/// whose end is still undeclared, so its session may still ask.
+	/// whose session may still ask, until its end is reached with its tail settled. A publisher
+	/// may answer a range as late as the track's end, so an end alone leaves the join to its
+	/// answer, and a read waits on it for exactly as long as it cannot end.
 	fn joins_answered(&self) -> bool {
-		self.answers_joins && self.outcome.end().is_none() && !self.outcome.is_final()
+		self.answers_joins
+			&& match &self.outcome {
+				Outcome::Open => true,
+				Outcome::Ending(_) => !self.is_complete(),
+				Outcome::Sealed(_) | Outcome::Dropped { .. } | Outcome::Aborted { .. } => false,
+			}
 	}
 
 	/// [`Holdings::containing`] on a lite-07 copy, which holds only part of the track, for a
@@ -1799,6 +1831,66 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
+	/// Whether fills answer `subscription`, an [exact bounded](Subscription::exact_bounded)
+	/// read, so it needs no subscription upstream: it ends within the
+	/// [history reached](Self::reached_end), or the track's own publisher serves fetches.
+	fn reached(&self, subscription: &Subscription) -> bool {
+		subscription.exact_bounded()
+			&& subscription.end().is_some_and(|end| {
+				end > 0 && (self.fills_fetches() || self.reached_end().is_some_and(|reached| end <= reached))
+			})
+	}
+
+	/// Whether this is a track's own publisher's copy with a fill handler, which answers a
+	/// fetch's every miss, past its live edge too. A received copy's handler is its session,
+	/// which only an accepted copy is known not to be, and a logical track caches nothing.
+	pub(super) fn fills_fetches(&self) -> bool {
+		self.own_publisher() && self.fills.read().has_handlers()
+	}
+
+	/// Whether this is a track's own publisher's copy, which nothing feeds but its producer.
+	pub(super) fn own_publisher(&self) -> bool {
+		self.routes.is_none() && self.minted() && !self.anchors.received()
+	}
+
+	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
+	/// own publisher's. The span of a group held whole below it holds no other group's start
+	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
+	/// past it starts no earlier than its end.
+	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
+		if let (Some(end), Some(whole)) = (end, spanned)
+			&& whole >= end
+		{
+			return SourceStart::Empty;
+		}
+		let floor = spanned.map_or(start, |whole| whole.max(start));
+		let first = match self.fills_fetches() {
+			true => Some(floor),
+			false => {
+				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+				self.lookup
+					.range(keys)
+					.find(|(_, slot)| slot.is_read())
+					.map(|(key, _)| *key)
+			}
+		};
+		SourceStart::At { floor, first }
+	}
+
+	/// The end, exclusive, of the history this track reached: below the newest key it holds or
+	/// its upstream reported, and that group too once it is held whole. The newest group may
+	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
+	fn reached_end(&self) -> Option<u64> {
+		let newest = (self.max_key)
+			.max(self.newest_produced)
+			.max(self.cache.largest().map(|largest| largest.group))
+			.max(self.object_edge.map(|((group, _), _)| group))?;
+		let whole = (self.covering_group(newest, 0))
+			.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
+		Some(newest.saturating_add(whole.into()))
+	}
+
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
 	/// report outdates it, even one the cache has since evicted.
 	fn object_edge(&self) -> Option<(u64, u64)> {
@@ -1826,7 +1918,7 @@ impl TrackState {
 
 	/// [`Self::ask`] for a [`Subscriber::refresh`] caller, who waits for the request to be
 	/// sent and withdraws it by dropping the [`Refreshing`].
-	fn request(state: &kio::ConsumerWeak<TrackState>) -> Refreshing {
+	fn request(state: &kio::ConsumerPassive<TrackState>) -> Refreshing {
 		let Some((at, subscriptions)) = Self::admit(state.read(), Ask::Refresh) else {
 			return Refreshing::done();
 		};
@@ -1843,7 +1935,7 @@ impl TrackState {
 	}
 
 	/// When a request as `ask` takes effect, if the track's [`Refresh`] lets it ask at all.
-	fn admit(state: kio::Ref<'_, TrackState>, ask: Ask) -> Option<(crate::time::Instant, SubscriptionsLock)> {
+	fn admit(state: kio::Ref<'_, TrackState>, ask: Ask) -> Option<(crate::clock::Instant, SubscriptionsLock)> {
 		let refresh = state.info.as_ref().map(|info| info.refresh).filter(Refresh::enabled)?;
 		let latest = state.latest_group?;
 		let slot = state.lookup.get(&latest);
@@ -1882,11 +1974,7 @@ impl TrackState {
 	/// so the watermark caps it instead.
 	///
 	/// Usually one group lookup each way; only unstarted or partial neighbors are skipped.
-	/// `None` on an [unchecked](Info::unchecked) track, whose timestamps may rewind.
-	pub(super) fn neighbors(&self, key: u64) -> Option<Neighbors> {
-		if self.info.as_ref().is_some_and(|info| info.unchecked) {
-			return None;
-		}
+	pub(super) fn neighbors(&self, key: u64) -> Neighbors {
 		let bounds = self.bounds.lock().unwrap_or_else(PoisonError::into_inner);
 		let below = bounds.range(..key).next_back().map(|(_, start)| *start);
 		let above = bounds
@@ -1894,7 +1982,7 @@ impl TrackState {
 			.next()
 			.map(|(_, start)| *start);
 		drop(bounds);
-		Some(match self.evicted {
+		match self.evicted {
 			// The evicted group itself, fetched again, starts where it did.
 			Some((evicted, _)) if key == evicted => Neighbors {
 				floor: below,
@@ -1916,7 +2004,7 @@ impl TrackState {
 				ceiling: above,
 				late: false,
 			},
-		})
+		}
 	}
 
 	/// Group `key` wrote its first frame: share a just-checked `bound` with its neighbors.
@@ -1962,7 +2050,7 @@ impl TrackState {
 		let (size, fed) = (slot.cache_size(), slot.visible);
 		if fed {
 			let now = self.cache.pool().now_wall();
-			self.lost.expire(now, self.miss_grace());
+			self.lost.expire(now, self.arrival_grace());
 			self.lost.evicted(key, now, size);
 			// Paid out of what evicting the group frees, by the payment that evicts it.
 			let billed = self.lost.len() as u64 * miss::LOST_OVERHEAD;
@@ -2059,6 +2147,28 @@ impl TrackState {
 		};
 		gone.find(|(gone, _)| servable.contains(**gone))
 			.map(|(&gone, record)| (gone, record))
+	}
+
+	/// `keys` cut below each live group `servable` holds that the cache let go of inside it: a
+	/// group that landed late bounds the keys below it by its own arrival, so each piece shares
+	/// one successor and is judged by its newest key. One piece when none lies inside.
+	fn split_at_departed<'a>(
+		&'a self,
+		keys: ops::Range<u64>,
+		servable: &'a Servable,
+	) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		let from = keys.start.saturating_add(1);
+		let inside = (from < keys.end).then(|| self.departed.range(from..keys.end));
+		let mut start = keys.start;
+		(inside.into_iter().flatten())
+			.map(|(&gone, _)| gone)
+			.filter(|&gone| servable.contains(gone))
+			.chain(std::iter::once(keys.end))
+			.map(move |end| {
+				let piece = start..end;
+				start = end;
+				piece
+			})
 	}
 
 	/// [`Self::uncache`] a group that another copy displaces rather than one that ends, so a
@@ -2170,15 +2280,23 @@ impl TrackState {
 	}
 
 	/// When the latest group cached at `keys` landed here, `None` when none is.
-	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		self.lookup.range(keys).map(|(_, slot)| slot.arrived).max()
+	}
+
+	/// One past the declared skip run holding `key`, if `key` was declared skipped.
+	fn skip_end(&self, key: u64) -> Option<u64> {
+		match self.drops.get_key_value(&key) {
+			Some((run, Hole::Skip)) => Some(run.end),
+			_ => None,
+		}
 	}
 
 	/// Skip what of `groups` holds no cached group, replacing any drop of it, final or stale:
 	/// "never produced" is the most authoritative verdict on a key. A reader a drop
 	/// already ended stays ended, and a relay forwards the skip over the drop it reported.
 	/// A group that arrived is never overwritten, since it was produced after all. Returns
-	/// the cached keys left alone. See [`Producer::skip_groups`].
+	/// the cached keys left alone. See [`Producer::skip_to`].
 	fn skip_groups(&mut self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		let mut cached = RangeSet::new();
 		if groups.is_empty() {
@@ -2205,38 +2323,149 @@ impl TrackState {
 	}
 
 	/// Settle an append at `key`: skip every key below it that this track's own
-	/// publisher never produced, from just past its previous append (before the first, from
-	/// the lowest it produced, or 0 when the append is its own track's first group), since
-	/// appending says it will not go back. The skip replaces a drop given there, as
-	/// [`Self::skip_groups`] does.
+	/// publisher never produced or dropped, from just past its previous append (or 0 before the
+	/// first, even when groups were created earlier), since appending says it will not go back.
+	/// A drop given there stays a drop.
 	///
-	/// A first group that is appended skips from 0: a reader asking from the oldest group of
-	/// an empty track is owed every key from 0, so a time-keyed track whose first group starts
-	/// at its wall-clock time would otherwise leave it waiting on keys no one will produce.
+	/// A reader asking from the oldest group is owed every key from 0, so a time-keyed track
+	/// whose first group starts at its wall-clock time would otherwise leave it waiting on keys
+	/// no one will produce. A received copy records nothing it produced, so it skips nothing
+	/// before its first append.
 	fn appended(&mut self, key: u64) {
-		// The append's own group is in `produced` already, so only one below it counts.
-		let first = self
-			.produced
-			.iter()
-			.next()
-			.map(|run| run.start)
-			.filter(|start| *start < key);
-		// A received copy records nothing it produced, so it skips below no first group.
+		// The append's own group is in `produced` already.
+		self.skip_to(key);
+		self.appended = key.checked_add(1);
+		if let Some(appended) = self.appended {
+			self.produced.remove(0..appended);
+		}
+	}
+
+	/// Once no [`Requests`] handle is left to create them, skip the keys below the newest group
+	/// this track's own publisher never produced, except those a fill already taken still
+	/// answers, but `ending`'s, a fill closing now: its end does this again. Whether it skipped
+	/// any. Read first, so a call with nothing to skip never flags the state modified and wakes
+	/// its readers.
+	fn skip_unclaimed(state: &mut kio::Mut<'_, Self>, fills: &fill::FillState, ending: Option<u64>) -> bool {
+		if fills.has_handlers() || !state.own_publisher() {
+			return false;
+		}
+		let skips = state.unproduced(fills.taken(ending));
+		for run in skips.iter() {
+			state.settle_run(run.clone(), &Hole::Skip);
+		}
+		!skips.is_empty()
+	}
+
+	/// The keys below the newest group this track's own publisher never produced, skipped, or
+	/// gave up, from just past its previous append or skip (or 0), outside `covered`: what a
+	/// [`Requests`] handle could still create there.
+	fn unproduced(&self, covered: RangeSet<u64>) -> RangeSet<u64> {
+		let mut left = RangeSet::new();
+		let from = self.appended.unwrap_or(0);
+		// A declared end changes nothing: no writer is left to create below the newest group.
+		let Some(max) = self.max_key else {
+			return left;
+		};
+		if from >= max {
+			return left;
+		}
+		left.insert(from..max);
+		for run in self.produced.iter().chain(covered.iter()) {
+			left.remove(run.clone());
+		}
+		for (run, _) in self.drops.overlapping(&(0..max)) {
+			left.remove(run.clone());
+		}
+		left
+	}
+
+	/// Skip every key below `end` this track's own publisher never produced, from just past its
+	/// previous append or skip (or 0 before the first): a gap appended at the head. A group
+	/// created at or past `end` stays produced, for an append that must pass it.
+	fn skip_to(&mut self, end: u64) {
+		self.settle_head(end, Hole::Skip);
+	}
+
+	/// [`Self::skip_to`] with `hole` for what it settles: every key below `end` this track's own
+	/// publisher never produced, skipped, or dropped, from just past its previous append, skip, or
+	/// drop (or 0 before the first). A drop given there stays a drop: settling the head says
+	/// nothing new of a key the publisher already named.
+	fn settle_head(&mut self, end: u64, hole: Hole) {
 		let own = (!self.anchors.received()).then_some(0);
-		if let Some(from) = self.appended.or(first).or(own)
-			&& from < key
-		{
-			let mut left = RangeSet::new();
-			left.insert(from..key);
-			for run in self.produced.iter() {
-				left.remove(run.clone());
-			}
-			for run in left.iter().cloned().collect::<Vec<_>>() {
-				self.skip_groups(run);
+		let Some(from) = self.appended.or(own) else {
+			return;
+		};
+		if from >= end {
+			return;
+		}
+		let mut left = RangeSet::new();
+		left.insert(from..end);
+		for run in self.produced.iter() {
+			left.remove(run.clone());
+		}
+		for (run, _) in self.drops.overlapping(&(from..end)) {
+			left.remove(run.clone());
+		}
+		for run in left.iter().cloned().collect::<Vec<_>>() {
+			self.settle_run(run, &hole);
+		}
+		self.produced.remove(0..end);
+		self.appended = Some(end);
+		if let Some(span) = &mut self.dropped_span {
+			span.start = span.start.max(end);
+			if span.is_empty() {
+				self.dropped_span = None;
 			}
 		}
-		self.produced.clear();
-		self.appended = key.checked_add(1);
+	}
+
+	/// Give up `run`, which this track's own publisher never produced, skipped, or dropped, with
+	/// `hole`, except inside `dropped_span`, where it is a not-found drop whatever `hole` says: a
+	/// fill's drop there the cache forgot keeps the verdict it had.
+	fn settle_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
+		let lost = match &self.dropped_span {
+			Some(span) => span.start.max(run.start)..span.end.min(run.end),
+			None => run.end..run.end,
+		};
+		if lost.is_empty() {
+			self.give_up_run(run, hole);
+			return;
+		}
+		self.give_up_run(run.start..lost.start, hole);
+		self.give_up_run(lost.clone(), &Hole::drop(StreamError::NotFound));
+		self.give_up_run(lost.end..run.end, hole);
+	}
+
+	fn give_up_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
+		if run.is_empty() {
+			return;
+		}
+		match hole {
+			Hole::Skip => {
+				self.skip_groups(run);
+			}
+			_ => {
+				self.drop_groups(run, hole.clone());
+			}
+		}
+	}
+
+	/// Record that this track's own publisher dropped `groups` through a fill, widening
+	/// `dropped_span` over them.
+	fn record_lost(&mut self, groups: ops::Range<u64>) {
+		if self.anchors.received() {
+			return;
+		}
+		let start = self
+			.appended
+			.map_or(groups.start, |appended| groups.start.max(appended));
+		if start >= groups.end {
+			return;
+		}
+		self.dropped_span = Some(match self.dropped_span.take() {
+			Some(span) => span.start.min(start)..span.end.max(groups.end),
+			None => start..groups.end,
+		});
 	}
 
 	/// Forget every run held as stale; see [`Producer::supersede_stale`].
@@ -2425,12 +2654,14 @@ impl TrackState {
 	/// group stays: the publisher accounted for it, so neither the tail nor a reader waits on
 	/// it again, and a reader that never judged it asks a fill or judges it by its budget.
 	///
-	/// A reclaim never adds a run to the arrivals, so forgetting a flood of fragments costs
-	/// nothing there: a run touching no accounted one takes the gap below it too, given up
-	/// early as a fold would. Nothing below the tail's floor is accounted, since nothing waits
-	/// on it and accounting it would lower the floor onto gaps nobody waited for. Without a
-	/// declared start the first arrival stands in for that floor, which a lower arrival still
-	/// moves down, so a run reaching it extends it down instead: that opens no gap.
+	/// On a copy whose wire names every start, the run alone is accounted, since a gap below it
+	/// is still owed, and the arrivals' own bound covers what that adds. Otherwise a reclaim
+	/// never adds a run to the arrivals, so forgetting a flood of fragments costs nothing there:
+	/// a run touching no accounted one takes the gap below it too, given up early as a fold
+	/// would. Nothing below the tail's floor is accounted, since nothing waits on it and
+	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
+	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
+	/// reaching it extends it down instead: that opens no gap.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
@@ -2438,8 +2669,8 @@ impl TrackState {
 		let reaches = self.start == FeedStart::Unknown
 			&& self
 				.arrivals
-				.first()
-				.is_some_and(|first| run.start < first && first <= run.end);
+				.lowest()
+				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
 		let start = if reaches { run.start } else { run.start.max(floor) };
 		if start >= run.end {
 			return;
@@ -2448,6 +2679,7 @@ impl TrackState {
 		// at or past its start; otherwise it is the run below.
 		let start = match self.arrivals.end_below(run.end) {
 			Some(end) if end >= start => start,
+			_ if self.proven => start,
 			below => below.map_or(floor, |end| end.max(floor)),
 		};
 		let now = self.cache.pool().now_wall();
@@ -2918,12 +3150,15 @@ impl TrackState {
 	/// servable successor's start, so an unstamped successor leaves the reach unbounded
 	/// until it presents its first frame, and so does having no successor in `servable`
 	/// at all. A successor the cache let go of still bounds it (see [`Self::departed_above`]).
-	fn reach(&self, key: u64, servable: &Servable) -> Option<Timestamp> {
-		if let Some(end) = self.own_end(key) {
+	///
+	/// `above` finds what lies above `key`, asked only once the group's own end does not bound
+	/// it, which counts only when `own`.
+	fn reach<'a>(&'a self, key: u64, own: bool, above: &mut impl Above<'a>) -> Option<Timestamp> {
+		if own && let Some(end) = self.own_end(key) {
 			return Some(end);
 		}
-		let successor = self.successor(key, servable);
-		if let Some((_, gone)) = self.departed_above(key, servable, successor.map(|slot| slot.group.start)) {
+		let successor = above.successor();
+		if let Some((_, gone)) = above.departed(successor.map(|slot| slot.group.start)) {
 			return gone.start;
 		}
 		self.started_at(successor?)
@@ -2963,7 +3198,7 @@ impl TrackState {
 	/// its span, which stands in for a successor arriving, so the last group of a paused or
 	/// finished track ages out without one. A scale-less group's span is no time, so it waits
 	/// for a successor.
-	fn ended_at(&self, key: u64) -> Option<crate::time::Instant> {
+	fn ended_at(&self, key: u64) -> Option<crate::clock::Instant> {
 		let slot = self.lookup.get(&key)?;
 		let span = self.presented(slot.group.end()?.checked_sub(key)?)?;
 		slot.arrived.checked_add(Duration::try_from(span).ok()?)
@@ -3012,21 +3247,23 @@ impl TrackState {
 	/// a group that lands between the two restarts the clock, and an aborted successor
 	/// hands it to the next one. The clock is read only once there is a successor,
 	/// so judging the newest group, the common case, costs no clock read.
-	fn superseded(&self, key: u64, servable: &Servable, budget: Duration) -> bool {
-		let arrival = self.arrival(key, servable);
-		if let Some((_, gone)) = self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
+	///
+	/// `above` finds what lies above `key`; the group's own end counts only when `own`.
+	fn superseded<'a>(&'a self, key: u64, budget: Duration, own: bool, above: &mut impl Above<'a>) -> bool {
+		let arrival = above.arrival();
+		if let Some((_, gone)) = above.departed(arrival.map(|slot| slot.group.start)) {
 			return self.aged(gone.arrived, budget);
 		}
 		match arrival {
 			Some(successor) => self.aged(successor.arrived, budget),
-			None => self.ended_at(key).is_some_and(|ended| self.aged(ended, budget)),
+			None => own && self.ended_at(key).is_some_and(|ended| self.aged(ended, budget)),
 		}
 	}
 
 	/// Whether a full `budget` passed since a successor `arrived`, or since a group finished
 	/// whole stops presenting, which may still be ahead: a zero budget ages it only once
 	/// that comes.
-	fn aged(&self, arrived: crate::time::Instant, budget: Duration) -> bool {
+	fn aged(&self, arrived: crate::clock::Instant, budget: Duration) -> bool {
 		let now = self.cache.pool().now_wall();
 		now >= arrived && now.saturating_duration_since(arrived) >= budget
 	}
@@ -3042,7 +3279,7 @@ impl TrackState {
 		arrival: Option<&Slot>,
 		servable: &Servable,
 		superseded: Option<&Superseded>,
-	) -> Option<crate::time::Instant> {
+	) -> Option<crate::clock::Instant> {
 		let Some(superseded) = superseded else {
 			return arrival.map(|slot| slot.arrived);
 		};
@@ -3151,11 +3388,70 @@ impl TrackState {
 	/// Whether group `key`, cached or not, has a successor a full `budget` behind
 	/// the edge, or one that arrived a full `budget` ago.
 	fn drifted(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		if self.superseded(key, &edge.servable, budget) {
+		let mut above = Afresh {
+			state: self,
+			key,
+			servable: &edge.servable,
+		};
+		self.drifted_by(key, edge, budget, true, &mut above)
+	}
+
+	/// [`Self::drifted`], with what lies above `key` found by `above`, so a walk over many keys
+	/// finds each group above them once. Without `own`, judged as a key the track does not hold,
+	/// so its own end bounds nothing.
+	fn drifted_by<'a>(
+		&'a self,
+		key: u64,
+		edge: &Edge,
+		budget: Duration,
+		own: bool,
+		above: &mut impl Above<'a>,
+	) -> bool {
+		if self.superseded(key, budget, own, above) {
 			return true;
 		}
 		self.live_above(key, edge)
-			.is_some_and(|live| live.behind(self.reach(key, &edge.servable), budget))
+			.is_some_and(|live| live.behind(self.reach(key, own, above), budget))
+	}
+
+	/// Whether every key in `keys` that `delivered` lacks has [`Self::drifted`] past `budget`,
+	/// as its own successor judges it.
+	///
+	/// Keys between two groups that bound them, which the track caches or let go of, share a
+	/// successor, so a verdict: it judges the newest key of each gap and the key just below each
+	/// such group, as one the track does not hold, never key by key. A group the track holds
+	/// without an end of its own is judged exactly so. One with an explicit end is judged by it
+	/// too, since its successor's leading frames may start presenting before that end.
+	///
+	/// A group landing late restarts the clock of the keys below it, and an unstamped one leaves
+	/// their reach unbounded, so no group above them stands in for their own verdict.
+	fn drifted_through(&self, keys: ops::Range<u64>, delivered: &Delivered, edge: &Edge, budget: Duration) -> bool {
+		// Each key, and whether its own end counts.
+		let mut judged: Vec<(u64, bool)> = delivered.gaps(keys.clone()).map(|gap| (gap.end - 1, false)).collect();
+		for (&key, slot) in self.lookup.range(keys.start..=keys.end) {
+			if key > keys.start && slot.succeeds() {
+				judged.push((key - 1, false));
+			}
+			if key < keys.end && slot.group.end().is_some() {
+				judged.push((key, true));
+			}
+		}
+		judged.extend((self.departed.range(keys.start + 1..=keys.end)).map(|(&key, _)| (key - 1, false)));
+		judged.retain(|(key, _)| !delivered.contains(*key));
+		judged.sort_unstable();
+		judged.dedup();
+		let mut above = Walk {
+			state: self,
+			servable: &edge.servable,
+			key: 0,
+			arrival: None,
+			successor: None,
+			departed: None,
+		};
+		judged.into_iter().all(|(key, own)| {
+			above.key = key;
+			self.drifted_by(key, edge, budget, own, &mut above)
+		})
 	}
 
 	/// The edge that could convict group `key`: above it, and still holding the
@@ -3249,7 +3545,7 @@ impl TrackState {
 	}
 
 	/// Resolve a one-shot fetch from the track side: the cached group, or an [`Error`]
-	/// once it can never be served. A missing group is a failure ([`Error::NotFound`]), not an
+	/// once it can never be served. A missing group is a failure (`Error::Stream(StreamError::NotFound)`), not an
 	/// end-of-stream. The handler side (a refusal, or no [`Requests`] at all) lives
 	/// in the track's fills; [`Fetching`] polls both.
 	fn poll_fetch_cached(&self, key: u64, frames: group::Bounds) -> Poll<Result<group::Consumer>> {
@@ -3271,7 +3567,7 @@ impl TrackState {
 
 		// Past the final key: the group can never exist.
 		if self.final_key().is_some_and(|fin| key >= fin) {
-			return Poll::Ready(Err(Error::NotFound));
+			return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 		}
 
 		Poll::Pending
@@ -3380,7 +3676,7 @@ impl TrackState {
 			if slot.is_aborted() {
 				slot.retired.store(true, Ordering::Relaxed);
 			} else {
-				slot.abort(Error::Old);
+				slot.abort(Error::Stream(StreamError::Old));
 			}
 		}
 	}
@@ -3422,9 +3718,9 @@ impl TrackState {
 					continue;
 				}
 				// Take the group out of the cache and abort it, so any consumer
-				// still reading surfaces `Error::Old` instead of blocking forever
+				// still reading surfaces `Error::Stream(StreamError::Old)` instead of blocking forever
 				// on a frame that will never arrive.
-				self.evict_group(key, Error::Old);
+				self.evict_group(key, Error::Stream(StreamError::Old));
 			}
 		}
 
@@ -3628,15 +3924,32 @@ impl TrackState {
 		Some(slot)
 	}
 
-	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
-	fn record_arrival(&mut self, key: u64, now: crate::time::Instant) {
-		self.arrivals.arrive(key, now);
-		if !self.anchors.received()
-			&& self.appended.is_none_or(|appended| key >= appended)
-			&& let Some(end) = key.checked_add(1)
-		{
-			self.produced.insert(key..end);
+	/// Record that this track's own publisher produced `key`, live or as a fill answered, so
+	/// skipping what a handle left unclaimed never takes it, cached or not.
+	pub(super) fn record_produced(&mut self, key: u64) {
+		if let Some(end) = key.checked_add(1) {
+			self.record_settled(key..end);
 		}
+	}
+
+	/// Record that this track's own publisher produced or dropped `groups`, so a later append,
+	/// `skip_to`, or released handle never skips them, even once the cache forgets the drop.
+	fn record_settled(&mut self, groups: ops::Range<u64>) {
+		if self.anchors.received() {
+			return;
+		}
+		let start = self
+			.appended
+			.map_or(groups.start, |appended| groups.start.max(appended));
+		if start < groups.end {
+			self.produced.insert(start..groups.end);
+		}
+	}
+
+	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
+	fn record_arrival(&mut self, key: u64, now: crate::clock::Instant) {
+		self.arrivals.arrive(key, now);
+		self.record_produced(key);
 		// A feed still delivering keeps the gap above its last arrival open.
 		self.refresh_tail(now);
 		self.fold_arrivals(now);
@@ -3644,15 +3957,16 @@ impl TrackState {
 
 	/// Fold every gap in the arrivals a subscription's grace stopped waiting for: the grace
 	/// the session's tail uses, from the max delay the track's subscribers ask for.
-	fn fold_arrivals(&mut self, now: crate::time::Instant) {
-		// Only a gap folds, so an in-order feed never reads the subscriptions.
-		if self.arrivals.has_gaps() {
+	fn fold_arrivals(&mut self, now: crate::clock::Instant) {
+		// Only a gap folds, so an in-order feed never reads the subscriptions. While idle no
+		// feed delivers, so no gap is late until the next one answers.
+		if self.arrivals.has_gaps() && !matches!(self.feed, Feed::Idle { .. }) {
 			self.arrivals.set_grace(self.arrival_grace());
 			self.arrivals.expire(now);
 		}
 		// Only once something was lost, so an in-order feed still never reads the subscriptions.
 		if !self.lost.is_empty() {
-			self.lost.expire(now, self.miss_grace());
+			self.lost.expire(now, self.arrival_grace());
 			self.bill_lost();
 		}
 		self.bill_arrivals();
@@ -3716,9 +4030,11 @@ impl TrackState {
 	}
 
 	/// How long a missing live group is waited for, from the max delay the track's
-	/// subscribers ask for: for as long as it takes on a local track or a copy whose wire
-	/// names every start.
-	fn arrival_grace(&self) -> Duration {
+	/// subscribers ask for, bounded by the max age, or [`ledger::GRACE`] when neither bounds
+	/// it, so every hole on a wire that never names a start is given up in finite time: for as
+	/// long as it takes on a local track or a copy whose wire names every start. The one timer
+	/// the tail, the arrivals, and a reader's misses all wait by.
+	pub(super) fn arrival_grace(&self) -> Duration {
 		if self.proven || !self.anchors.received() {
 			return Duration::MAX;
 		}
@@ -4194,7 +4510,7 @@ impl TrackState {
 	///
 	/// The group stays cached, its timeline intact, so it still marks where the live edge is:
 	/// a live join is placed and staleness is judged as before, and a reader reaching a shed
-	/// frame reads [`Error::Evicted`], as after any shed.
+	/// frame reads `Error::Stream(StreamError::Evicted)`, as after any shed.
 	pub(super) fn shed_edge_taken(&mut self, moves: u64) {
 		for group in self.edge_copies(moves) {
 			group.shed_taken();
@@ -4259,7 +4575,7 @@ impl TrackState {
 	fn poll_arrival(
 		&self,
 		key: u64,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		grace: Duration,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
@@ -4316,13 +4632,13 @@ impl TrackState {
 		groups: ops::Range<u64>,
 		floor: bool,
 		grace: Duration,
-		mut f: impl FnMut(ops::Range<u64>, Option<crate::time::Instant>) -> Option<R>,
+		mut f: impl FnMut(ops::Range<u64>, Option<crate::clock::Instant>) -> Option<R>,
 	) -> Option<R> {
 		let start = match floor {
 			true => groups.start,
-			false => groups.start.max(self.arrivals.first()?),
+			false => groups.start.max(self.arrivals.lowest()?),
 		};
-		let start = start.max(self.start.key().unwrap_or(0));
+		let start = start.max(self.start.key().unwrap_or(0)).max(self.unproven());
 		let end = groups.end.min(self.final_key().unwrap_or(u64::MAX));
 		let now = self.cache.pool().now_wall();
 		for (gap, opened) in self.arrivals.gaps(start..end) {
@@ -4354,10 +4670,10 @@ impl TrackState {
 		drift: &Drift,
 		grace: Duration,
 		misses: Option<&miss::Misses>,
-	) -> Option<Option<crate::time::Instant>> {
+	) -> Option<Option<crate::clock::Instant>> {
 		let end = keys.end.min(self.final_key().unwrap_or(u64::MAX));
 		let now = self.cache.pool().now_wall();
-		for (gap, opened) in self.arrivals.gaps(keys.start..end) {
+		for (gap, opened) in self.arrivals.gaps(keys.start.max(self.unproven())..end) {
 			let folds = opened.and_then(|opened| opened.checked_add(grace));
 			if folds.is_some_and(|folds| now >= folds) {
 				continue;
@@ -4373,17 +4689,31 @@ impl TrackState {
 		None
 	}
 
+	/// The end of what the arrivals forgot to stay within their bound: a group below it they
+	/// do not cover may have arrived already, so a reader asks for it rather than wait on the
+	/// live feed, which delivers each group once.
+	fn unproven(&self) -> u64 {
+		self.arrivals.forgotten().unwrap_or(0)
+	}
+
 	/// The lowest group in `groups` and `window` a key-order reader still waits for:
 	/// one only a subscription owes, so a received copy's live feed may still land it. Not a
 	/// group accounted for by its arrivals (since evicted or aborted), dropped,
-	/// outside the feed, or in a gap its grace stopped waiting for. A local track owes none.
+	/// outside the feed, or in a gap its grace stopped waiting for. A track's own publisher owes
+	/// every key it has not produced, skipped, or dropped while a [`Requests`] handle may still
+	/// create it, until it finishes: a relayed reader waits on the same key, so a direct one
+	/// does too. Without a handle, only appends produce, and they skip what they pass.
 	fn owed(&self, groups: ops::Range<u64>, window: &Window) -> Option<u64> {
-		if !self.anchors.received() || self.outcome.is_released() || !self.readable() {
+		if self.outcome.is_released() || !self.readable() {
 			return None;
 		}
-		// A start still pending at no floor waits on SUBSCRIBE_START: groups arrive newest first,
-		// so the feed may start below the first to arrive.
-		let asked = self.start.key().is_some() || self.start == FeedStart::Pending(None);
+		let asked = match self.anchors.received() {
+			// A start still pending at no floor waits on SUBSCRIBE_START: groups arrive newest
+			// first, so the feed may start below the first to arrive.
+			true => self.start.key().is_some() || self.start == FeedStart::Pending(None),
+			false if self.final_key().is_none() && self.fills_fetches() => true,
+			false => return None,
+		};
 		self.find_landable(groups, asked, self.arrival_grace(), |open, _| {
 			window.clip(open).map(|run| run.start)
 		})
@@ -4409,7 +4739,7 @@ impl TrackState {
 	}
 
 	/// Restart a received copy's tail grace from `now`, once it is waiting one out.
-	fn refresh_tail(&mut self, now: crate::time::Instant) {
+	fn refresh_tail(&mut self, now: crate::clock::Instant) {
 		if let Some(tail) = self.outcome.end_mut().and_then(|end| end.tail.pending_mut()) {
 			*tail = now;
 		}
@@ -4515,17 +4845,11 @@ impl TrackState {
 		}
 	}
 
-	/// Whether nothing more reaches the cache but what fills answer: the track was aborted,
-	/// reached its end, or its session holds no subscription that feeds it.
-	pub(super) fn nothing_arrives(&self) -> bool {
-		self.outcome.aborted().is_some() || self.is_complete() || self.unfed
-	}
-
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
 	/// subscription feeds, whose groups in the window are the groups themselves however old
 	/// its live edge is. An open window still waits for the feed.
 	fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || self.unfed && window.end().is_some()
+		self.readable() || self.fed.is_none() && window.end().is_some()
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
@@ -4567,7 +4891,7 @@ impl TrackState {
 
 	/// When a received copy's declared end stops waiting for its tail: the latest instant a
 	/// key below `fin` it still misses is given up, or `Some(None)` when one is never given
-	/// up, as under an unbounded max delay, whose grace runs past the clock's range. `None`
+	/// up, as on a proven copy, which waits for its session to settle the tail, or an idle one. `None`
 	/// when nothing is missing.
 	///
 	/// A missing key is one no live group delivered and the publisher did
@@ -4576,11 +4900,30 @@ impl TrackState {
 	/// the end or a start was declared, or a group last arrived, so a feed still delivering toward an
 	/// end declared ahead of it is not cut off. Judged by the arrivals, not the cache, so an evicted group
 	/// counts as delivered, and the check costs the same however much is cached.
-	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::time::Instant>> {
+	///
+	/// A copy whose wire names every start owes its tail until its session settles it: that
+	/// session's own tail waits for every group it owes and for every range's start, which only
+	/// it knows were asked, so the copy never ends on what it happens to hold. Nor does an idle
+	/// copy give anything up: no feed delivers, so nothing is late until the next one answers,
+	/// which restarts the grace.
+	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::clock::Instant>> {
 		let active = self.outcome.end()?.tail.pending()?;
+		if self.proven {
+			return Some(None);
+		}
+		let deadline = self.fed_tail_deadline(fin, active)?;
+		match self.feed {
+			Feed::Idle { .. } => Some(None),
+			Feed::Live { .. } | Feed::Answered { .. } => Some(deadline),
+		}
+	}
+
+	/// [`Self::tail_deadline`] while a feed delivers to a copy that gives a gap up a grace
+	/// after it is late, from `active`, when its pending tail last restarted.
+	fn fed_tail_deadline(&self, fin: u64, active: crate::clock::Instant) -> Option<Option<crate::clock::Instant>> {
 		let grace = self.arrival_grace();
 		// Fetched backfill never reaches a reader in arrival order, so only the live feed's
-		// arrivals count. Without a declared start, the first one stands in for it.
+		// arrivals count. Without a declared start, the lowest one stands in for it.
 		// Where the feed starts is still unknown, so everything below the end not yet
 		// delivered or dropped is owed.
 		if self.start == FeedStart::Pending(None) {
@@ -4599,52 +4942,16 @@ impl TrackState {
 				// A gap that is never given up holds the end for good.
 				.reduce(|a, b| a.zip(b).map(|(a, b)| a.max(b)))
 		};
-		// On a proven copy (lite-07) with active demand ranges, only gaps inside the asked
-		// ranges are owed by the wire: a gap between two disjoint ranges is never named on the
-		// wire, so waiting on it would stall forever.
-		if self.proven
-			&& let Some(sub) = self.subscriptions.lock().combined()
-			&& !sub.ranges.is_empty()
-		{
-			let mut deadline: Option<Option<crate::time::Instant>> = None;
-			for range in &sub.ranges {
-				let lo = match range.start {
-					Start::Oldest | Start::Live { .. } => floor,
-					Start::Time(time) => {
-						let placed = self
-							.time_starts
-							.get(&time)
-							.and_then(|reported| reported.containing(time))
-							.and_then(|containing| match containing {
-								Containing::At(start) => Some(start),
-								Containing::Before | Containing::Unknown => None,
-							});
-						placed.unwrap_or(time).max(floor)
-					}
-				};
-				let hi = range.end.map_or(fin, |end| end.saturating_add(1).min(fin));
-				if lo >= hi {
-					continue;
-				}
-				if let Some(next) = check(lo..hi) {
-					deadline = Some(match deadline {
-						Some(prev) => prev.zip(next).map(|(a, b)| a.max(b)),
-						None => next,
-					});
-				}
-			}
-			return deadline;
-		}
 		// Nothing opened the gap above the last arrival, so its grace runs from `active`.
 		check(floor..fin)
 	}
 
 	/// The lowest key a received copy's tail owes: where the feed starts, or before a
-	/// start is declared, its first arrival.
+	/// start is declared, its lowest arrival ever, which no group leaving the arrivals raises.
 	fn tail_floor(&self) -> u64 {
 		match self.start {
 			FeedStart::Pending(None) => 0,
-			start => start.key().or(self.arrivals.first()).unwrap_or(0),
+			start => start.key().or(self.arrivals.lowest()).unwrap_or(0),
 		}
 	}
 
@@ -4743,8 +5050,23 @@ impl TrackState {
 			.filter(|(_, slot)| slot.visible && !slot.is_aborted() && !slot.copies().any(group::Handle::is_finished))
 			.map(|(&key, _)| key)
 			.collect();
+		// Nor did it arrive whole, so the arrivals stop counting it: an end, declared already or
+		// by the next feed, waits for it again as for any group still to come below it.
+		let now = self.cache.pool().now_wall();
+		let mut forgot = false;
 		for key in open {
 			self.displace(key);
+			forgot |= self.arrivals.forget(key, now);
+		}
+		if forgot {
+			self.bill_arrivals();
+			// Only a pending tail is judged by the arrivals, so one the ended feed settled
+			// reopens: the next feed settles it again once the group is back.
+			if let Outcome::Ending(end) = &mut self.outcome
+				&& end.tail == TailState::Settled
+			{
+				end.tail = TailState::Pending(now);
+			}
 		}
 		// Largest names an object, so an empty group holds nothing to judge.
 		let held = self
@@ -4864,6 +5186,11 @@ impl TrackState {
 		if !matches!(self.feed, Feed::Idle { .. }) {
 			return;
 		}
+		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
+		// late only from now.
+		let now = self.cache.pool().now_wall();
+		self.arrivals.demand(0..u64::MAX, now);
+		self.refresh_tail(now);
 		// An answer past the newest group still cached leaves a gap after it.
 		let cached = self.idle_cached();
 		// A feed asked from the cache's head resends what follows it, newest first on a
@@ -5305,7 +5632,7 @@ impl Refly {
 		self.frame
 	}
 
-	/// Poll for the frame on a flight, or [`Error::Evicted`] when nothing serves one: the
+	/// Poll for the frame on a flight, or `Error::Stream(StreamError::Evicted)` when nothing serves one: the
 	/// track is gone, has no handlers, or stores frames compressed, whose flights start at
 	/// the group's first frame. Each call after an answer asks a new flight.
 	pub(super) fn poll_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<crate::frame::Consumer>> {
@@ -5313,13 +5640,13 @@ impl Refly {
 			match &mut self.state {
 				ReflyState::Idle => {
 					let Some(track) = self.cache.track() else {
-						return Poll::Ready(Err(Error::Evicted));
+						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					};
 					if track.read().info.as_ref().is_none_or(|info| info.compressed()) {
-						return Poll::Ready(Err(Error::Evicted));
+						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					}
 					let Some(boarding) = board_at(&track, self.key, self.frame, self.asking) else {
-						return Poll::Ready(Err(Error::Evicted));
+						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					};
 					self.state = ReflyState::Boarding(boarding);
 				}
@@ -5379,13 +5706,15 @@ impl Boarding {
 		let key = self.key;
 		let answer = self.join.outcome().poll(waiter, |outcome| match outcome.refused(key) {
 			Some(err) => Poll::Ready(Err(err.clone())),
-			None if outcome.is_accepted(key) => Poll::Ready(outcome.partial(key, frames).ok_or(Error::Cancel)),
+			None if outcome.is_accepted(key) => {
+				Poll::Ready(outcome.partial(key, frames).ok_or(Error::Stream(StreamError::Cancel)))
+			}
 			None => Poll::Pending,
 		});
 		match ready!(answer.map(|answer| answer.map_err(drop))) {
-			Ok(Ok(copy)) => Poll::Ready(copy.try_consume().ok_or(Error::Cancel)),
+			Ok(Ok(copy)) => Poll::Ready(copy.try_consume().ok_or(Error::Stream(StreamError::Cancel))),
 			Ok(Err(err)) => Poll::Ready(Err(err)),
-			Err(_closed) => Poll::Ready(Err(Error::NotFound)),
+			Err(_closed) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
 		}
 	}
 }
@@ -5394,8 +5723,8 @@ impl Boarding {
 /// stale when its handler judged it too old, else the cache's eviction stands.
 pub(super) fn flight_failed(err: Error) -> Error {
 	match is_stale(&err) {
-		true => Error::Old,
-		false => Error::Evicted,
+		true => Error::Stream(StreamError::Old),
+		false => Error::Stream(StreamError::Evicted),
 	}
 }
 
@@ -5577,7 +5906,7 @@ fn largest_ended(state: &TrackState, waiter: &kio::Waiter) -> Poll<()> {
 	}
 }
 
-/// How [`Producer::create_group_inner`] treats a start another group already holds.
+/// How [`Writer::create_group_inner`] treats a start another group already holds.
 #[derive(Clone, Copy)]
 enum Admit {
 	/// Replace it: the producer says nothing else writes the start.
@@ -5631,6 +5960,314 @@ impl Drop for Hold {
 			if holds.get().is_empty() {
 				holds.remove();
 			}
+		}
+	}
+}
+
+/// Group creation at any start, shared by [`Producer`] (crate-internal copies and tests) and
+/// [`Requests`], the only public way to create a group below the head.
+struct Writer<'a>(&'a kio::Producer<TrackState>);
+
+impl Writer<'_> {
+	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
+	/// refused before the group exists, so a refused frame leaves no group behind.
+	fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
+		if size > group::MAX_CACHE_BYTES {
+			return Err(Error::FrameTooLarge);
+		}
+		// A request not yet accepted has no timescale to place the frame by.
+		TrackState::modify(self.0)?
+			.info
+			.as_ref()
+			.ok_or(Error::Stream(StreamError::NotFound))?
+			.rescale(timestamp)
+	}
+
+	fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		let group = self.create_unopened(group::Info {
+			start: frame.timestamp.value(),
+		})?;
+		open_with(group, frame)
+	}
+
+	fn claim_group(&self, mut frame: frame::Frame) -> Result<Option<group::Producer>> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		match self.claim_unopened(group::Info {
+			start: frame.timestamp.value(),
+		})? {
+			Some(group) => open_with(group, frame).map(Some),
+			None => Ok(None),
+		}
+	}
+
+	fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
+		let timestamp = self.first_frame(frame.timestamp, frame.size)?;
+		let group = self.create_unopened(group::Info {
+			start: timestamp.value(),
+		})?;
+		// It ends the group itself when it refuses the frame.
+		group.create_frame(frame::Info { timestamp, ..frame })
+	}
+
+	/// A group at `group.start` with no frame yet, replacing any other there.
+	fn create_unopened(&self, group: group::Info) -> Result<group::Producer> {
+		match self.create_group_inner(group, Admit::Replace, 0..0)? {
+			Some(Received::Group(group)) => Ok(group),
+			_ => unreachable!("a replacing create always creates"),
+		}
+	}
+
+	/// A group at `group.start` with no frame yet, unless a live group holds it: a received
+	/// copy whose frames arrive after it opens.
+	fn claim_unopened(&self, group: group::Info) -> Result<Option<group::Producer>> {
+		match self.create_group_inner(group, Admit::Claim, 0..0)? {
+			Some(Received::Group(group)) => Ok(Some(group)),
+			None => Ok(None),
+			Some(Received::Held(_)) => unreachable!("only a received copy waits on another"),
+		}
+	}
+
+	/// A received copy starts at its wire offset before any reader can see it.
+	///
+	/// A copy that already answers from `start` holds the key: a finished one refuses
+	/// this copy with [`Error::Duplicate`], and one still arriving is returned to wait on.
+	///
+	/// `passed` are the starts just below the group that its header says were never produced,
+	/// recorded as [`Producer::skip_to`] does whether or not the group is created. Both land
+	/// under one lock: a relay names the skip below a group only as it opens the group's
+	/// stream (a moq-transport Prior Group ID Gap), so one that saw the group first would
+	/// leave its reader waiting on keys that never come.
+	#[cfg(feature = "async")]
+	fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
+		let received = self.create_group_inner(group, Admit::Received(start), passed)?;
+		Ok(received.expect("a received copy is refused or held, never passed over"))
+	}
+
+	fn create_group_inner(&self, info: group::Info, admit: Admit, passed: ops::Range<u64>) -> Result<Option<Received>> {
+		// Reserved, so every group fits an exclusive range.
+		if info.start == u64::MAX {
+			return Err(coding::BoundsExceeded.into());
+		}
+		let mut state = TrackState::modify(self.0)?;
+		if !passed.is_empty() {
+			let cached = state.skip_groups(passed.clone());
+			state.charge_debt();
+			// A group that arrived was produced after all, so the skip contradicts it: it
+			// keeps the group, and the session goes on.
+			if let Some(first) = cached.iter().next() {
+				tracing::warn!(
+					group = info.start,
+					passed = ?passed,
+					cached = first.start,
+					"protocol error: GROUP passes over a group that arrived; keeping the group"
+				);
+			}
+		}
+		let admitted = self.admit_group(&mut state, info, admit);
+		let deferred = state.deferred();
+		drop(state);
+		let admitted = admitted.map(|admitted| {
+			admitted.map(|(received, adopted)| {
+				if let (Received::Group(group), Some(adopted)) = (&received, adopted) {
+					group.handle().settle_head(adopted);
+				}
+				received
+			})
+		});
+		deferred.wake();
+		admitted
+	}
+
+	/// [`Self::create_group_inner`] under the track lock, with the head the group adopted, which
+	/// is settled once the lock is released.
+	fn admit_group(
+		&self,
+		state: &mut TrackState,
+		info: group::Info,
+		admit: Admit,
+	) -> Result<Option<(Received, Option<group::Adopted>)>> {
+		if matches!(state.outcome, Outcome::Sealed(_)) || state.final_key().is_some_and(|fin| info.start >= fin) {
+			return Err(Error::Closed);
+		}
+		// A skip says the key will never be produced, so it is final. A drop is not: a
+		// publisher may re-create a group it cut or aborted.
+		if state.skipped(info.start) {
+			return Err(Error::Skipped);
+		}
+		let (start, content) = match admit {
+			Admit::Replace => (0, None),
+			Admit::Claim if state.holding_group(info.start, 0).is_some() => return Ok(None),
+			Admit::Claim => (0, None),
+			Admit::Received(start) => {
+				if let Some(holding) = state.holding_group(info.start, start) {
+					if holding.is_settled() {
+						return Err(Error::Duplicate);
+					}
+					let arriving = holding.clone();
+					state.holds.entry(info.start).or_default().push(arriving.clone());
+					let hold = Hold {
+						arriving,
+						track: self.0.downgrade(),
+						key: info.start,
+					};
+					return Ok(Some((Received::Held(hold), None)));
+				}
+				(start, state.content_for_copy(info.start)?)
+			}
+		};
+		let track = state.info.clone().unwrap();
+		// Whatever holds the key lets it go; readers draining it keep their own handle.
+		state.displace(info.start);
+		let mut group = state.new_group(info, track);
+		if start != 0 {
+			group.bound(group::Bounds { start, end: None })?;
+		}
+		if let Some(content) = content {
+			group.handle().share_content(content);
+		}
+		// Before any reader can see it, so none takes it without the head (lock order is track
+		// then group), settled once the track lock is released. A whole copy needs no loan,
+		// and drops it; one the head does not reach leaves it for a wider arrival.
+		let adopted = if start == 0 {
+			state.take_lent(info.start);
+			None
+		} else {
+			let adopted = state
+				.peek_lent(info.start)
+				.and_then(|head| group.handle().take_head(&head));
+			if adopted.is_some() {
+				state.take_lent(info.start);
+			}
+			adopted
+		};
+		state.cap(&group.handle())?;
+		state.commit_group(&group.handle());
+		Ok(Some((Received::Group(group), adopted)))
+	}
+
+	/// Skip `groups`, returning the cached keys it left alone.
+	fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let Ok(mut state) = TrackState::modify(self.0) else {
+			return RangeSet::new();
+		};
+		let cached = state.skip_groups(groups);
+		state.charge_debt();
+		let deferred = state.deferred();
+		drop(state);
+		deferred.wake();
+		cached
+	}
+
+	/// Record `groups` given up as `hole` describes, returning the runs recorded: a drop
+	/// leaves a skipped key skipped, and a group a copy still serves whole, since a group
+	/// stream wins over its drop: a stale drop leaves it still arriving or not, and a final one
+	/// ends the live copy still arriving but leaves a group finished here or served by a
+	/// fetched head. A head still filling holds that final drop until it finishes, which
+	/// wins, or dies, which leaves the drop as the slot's cut.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn give_up(&self, groups: ops::Range<u64>, hole: Hole) -> RangeSet<u64> {
+		if groups.is_empty() {
+			return RangeSet::new();
+		}
+		let error = match &hole {
+			Hole::Drop { error, .. } => error.clone(),
+			Hole::Skip => {
+				let mut runs = RangeSet::new();
+				runs.insert(groups.clone());
+				for cached in self.skip_received(groups).iter() {
+					runs.remove(cached.clone());
+				}
+				return runs;
+			}
+		};
+		if groups.is_empty() {
+			return RangeSet::new();
+		}
+		let (runs, open, carried, cache): (_, Vec<group::Handle>, Vec<u64>, _) = match TrackState::modify(self.0) {
+			Ok(mut state) => {
+				let stale = hole.stale_budget().is_some();
+				let mut left = RangeSet::new();
+				left.insert(groups.clone());
+				let mut open = Vec::new();
+				let mut carried = Vec::new();
+				for (&key, slot) in state.lookup.range_mut(groups) {
+					if !slot.visible {
+						continue;
+					}
+					// A final drop ends only the live feed's copy still arriving: a drop judges
+					// the subscription, so a fetched head or fetch-only backfill may still complete.
+					let arriving = !slot.group.is_aborted() && !slot.group.is_settled();
+					if !stale && arriving {
+						open.push(slot.group.clone());
+					}
+					// A lite-07 publisher may serve a group after its stale drop, and the group's
+					// stream may land first. A group a copy still serves whole stays, whichever
+					// copy serves it, as a re-sent copy the subscriber refused leaves it: naming
+					// it given up would hide it from every reader.
+					let ended = !stale && arriving && std::ptr::eq(slot.serving(), &slot.group);
+					if !ended
+						&& slot.serves_end()
+						&& let Some(end) = key.checked_add(1)
+					{
+						left.remove(key..end);
+						// A fetched head still filling may yet die, leaving the live copy this
+						// drop ended: the slot keeps the drop to surface as its cut then, and
+						// the head announces its death to cut watchers. A copy that finished
+						// already won.
+						if !stale
+							&& !slot.copies().any(group::Handle::is_settled)
+							&& let Some(head) = slot.head.as_deref()
+						{
+							slot.dropped = Some(Error::Stream(error.clone()));
+							head.carry_drop();
+							carried.push(key);
+						}
+					}
+				}
+				let mut runs = RangeSet::new();
+				for run in left.iter() {
+					runs.extend(state.drop_groups(run.clone(), hole.clone()).iter().cloned());
+				}
+				state.charge_debt();
+				let cache = state.cache.clone();
+				(runs, open, carried, cache)
+			}
+			Err(_) => return RangeSet::new(),
+		};
+		// Settle the readers of a group still arriving now, rather than once its stream's
+		// reset lands, with the track guard released.
+		for group in open {
+			group.abort_dropped(Error::Stream(error.clone()));
+		}
+		// A head, or one replacing it, that died before the live copy above ended announced its
+		// drop while that copy still served, so a cursor may have passed it by: announce every
+		// drop the slot now shows as its cut. Pairs with the fence in a head's abort: a head
+		// this misses announces after it, with the live copy ended.
+		if !carried.is_empty() {
+			std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+			let cut: Vec<u64> = {
+				let state = self.0.read();
+				carried
+					.into_iter()
+					.filter(|key| state.lookup.get(key).and_then(Slot::cut).is_some())
+					.collect()
+			};
+			for key in cut {
+				cache.aborted(key, true);
+			}
+		}
+		runs
+	}
+}
+
+/// Write frame 0 into a group just created for it, ending the group if it is refused.
+fn open_with(mut group: group::Producer, frame: frame::Frame) -> Result<group::Producer> {
+	match group.write_frame(frame) {
+		Ok(()) => Ok(group),
+		Err(err) => {
+			let _ = group.abort(err.clone());
+			Err(err)
 		}
 	}
 }
@@ -5731,183 +6368,96 @@ impl Producer {
 		&self.info
 	}
 
-	/// Create a new group starting at `group.start`, in the track's timescale.
-	///
-	/// It says nothing about the starts around it: groups may be created out of order, and
-	/// an aborted or evicted start created again. A gap it leaves is skipped only once the
-	/// producer says it will not fill it, with [`Self::skip_groups`] or [`Self::append_group`].
-	/// A start already skipped is refused with [`Error::Skipped`], and the reserved start
-	/// `u64::MAX` with [`Error::BoundsExceeded`].
-	///
-	/// A start another group holds is replaced: the new group takes the slot, and readers
-	/// already draining the old one keep their own handle. The same broadcast, track, and
-	/// group start always name the same content, and nothing checks it, as with
-	/// [`Self::append_group`]. Two writers that may race to one start use
-	/// [`Self::claim_group`] instead.
-	///
-	/// Readers and group demand reach it at once, but the track counts it as content (its
-	/// live edge, or the successor that ages the group before it) only once its first frame
-	/// opens or it finishes.
-	pub fn create_group(&self, group: group::Info) -> Result<group::Producer> {
-		match self.create_group_inner(group, Admit::Replace, 0..0)? {
-			Some(Received::Group(group)) => Ok(group),
-			_ => unreachable!("a replacing create always creates"),
-		}
+	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
+	/// refused before the group exists, so a refused frame leaves no group behind.
+	fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
+		self.writer().first_frame(timestamp, size)
 	}
 
-	/// [`Self::create_group`], unless another live group already holds the start: then
-	/// `None`, and that group is left alone. The first writer of a start wins.
-	pub fn claim_group(&self, group: group::Info) -> Result<Option<group::Producer>> {
-		match self.create_group_inner(group, Admit::Claim, 0..0)? {
-			Some(Received::Group(group)) => Ok(Some(group)),
-			None => Ok(None),
-			Some(Received::Held(_)) => unreachable!("only a received copy waits on another"),
-		}
+	/// The group creation this producer shares with its [`Requests`].
+	fn writer(&self) -> Writer<'_> {
+		Writer(&self.state)
 	}
 
-	/// A received copy starts at its wire offset before any reader can see it.
-	///
-	/// A copy that already answers from `start` holds the key: a finished one refuses
-	/// this copy with [`Error::Duplicate`], and one still arriving is returned to wait on.
-	///
-	/// `passed` are the starts just below the group that its header says were never produced,
-	/// recorded as [`Self::skip_groups`] does whether or not the group is created. Both land
-	/// under one lock: a relay names the skip below a group only as it opens the group's
-	/// stream (a moq-transport Prior Group ID Gap), so one that saw the group first would
-	/// leave its reader waiting on keys that never come.
+	/// [`Requests::create_group`] without holding a handle: for tests of a cache that takes
+	/// groups in any order, which leaves the keys below it neither owed nor skipped.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
+		self.writer().create_group(frame)
+	}
+
+	/// Create group `group` with no frame yet, as a received GROUP header opens it: for tests
+	/// that write its frames themselves.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn create_empty(&self, group: group::Info) -> Result<group::Producer> {
+		self.writer().create_unopened(group)
+	}
+
+	/// [`Self::create_empty`], unless another live group already holds the start.
+	#[cfg(test)]
+	pub(crate) fn claim_empty(&self, group: group::Info) -> Result<Option<group::Producer>> {
+		self.writer().claim_unopened(group)
+	}
+
+	/// A group at `group.start` with no frame yet, unless a live group holds it: a received
+	/// copy whose frames arrive after it opens.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	pub(crate) fn claim_unopened(&self, group: group::Info) -> Result<Option<group::Producer>> {
+		self.writer().claim_unopened(group)
+	}
+
+	/// A received copy starts at its wire offset before any reader can see it; see
+	/// [`Writer::create_group_at`].
 	#[cfg(feature = "async")]
 	pub(crate) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
-		let received = self.create_group_inner(group, Admit::Received(start), passed)?;
-		Ok(received.expect("a received copy is refused or held, never passed over"))
+		self.writer().create_group_at(group, start, passed)
 	}
 
-	fn create_group_inner(&self, info: group::Info, admit: Admit, passed: ops::Range<u64>) -> Result<Option<Received>> {
-		// Reserved, so every group fits an exclusive range.
-		if info.start == u64::MAX {
-			return Err(coding::BoundsExceeded.into());
-		}
-		let mut state = self.modify()?;
-		if !passed.is_empty() {
-			let cached = state.skip_groups(passed.clone());
-			state.charge_debt();
-			// A group that arrived was produced after all, so the skip contradicts it: it
-			// keeps the group, and the session goes on.
-			if let Some(first) = cached.iter().next() {
-				tracing::warn!(
-					group = info.start,
-					passed = ?passed,
-					cached = first.start,
-					"protocol error: GROUP passes over a group that arrived; keeping the group"
-				);
-			}
-		}
-		let admitted = self.admit_group(&mut state, info, admit);
-		let deferred = state.deferred();
-		drop(state);
-		let admitted = admitted.map(|admitted| {
-			admitted.map(|(received, adopted)| {
-				if let (Received::Group(group), Some(adopted)) = (&received, adopted) {
-					group.handle().settle_head(adopted);
-				}
-				received
-			})
-		});
-		deferred.wake();
-		admitted
-	}
-
-	/// [`Self::create_group_inner`] under the track lock, with the head the group adopted, which
-	/// is settled once the lock is released.
-	fn admit_group(
-		&self,
-		state: &mut TrackState,
-		info: group::Info,
-		admit: Admit,
-	) -> Result<Option<(Received, Option<group::Adopted>)>> {
-		if matches!(state.outcome, Outcome::Sealed(_)) || state.final_key().is_some_and(|fin| info.start >= fin) {
-			return Err(Error::Closed);
-		}
-		// A skip says the key will never be produced, so it is final. A drop is not: a
-		// publisher may re-create a group it cut or aborted.
-		if state.skipped(info.start) {
-			return Err(Error::Skipped);
-		}
-		let (start, content) = match admit {
-			Admit::Replace => (0, None),
-			Admit::Claim if state.holding_group(info.start, 0).is_some() => return Ok(None),
-			Admit::Claim => (0, None),
-			Admit::Received(start) => {
-				if let Some(holding) = state.holding_group(info.start, start) {
-					if holding.is_settled() {
-						return Err(Error::Duplicate);
-					}
-					let arriving = holding.clone();
-					state.holds.entry(info.start).or_default().push(arriving.clone());
-					let hold = Hold {
-						arriving,
-						track: self.state.downgrade(),
-						key: info.start,
-					};
-					return Ok(Some((Received::Held(hold), None)));
-				}
-				(start, state.content_for_copy(info.start)?)
-			}
-		};
-		let track = state.info.clone().unwrap();
-		// Whatever holds the key lets it go; readers draining it keep their own handle.
-		state.displace(info.start);
-		let mut group = state.new_group(info, track);
-		if start != 0 {
-			group.bound(group::Bounds { start, end: None })?;
-		}
-		if let Some(content) = content {
-			group.handle().share_content(content);
-		}
-		// Before any reader can see it, so none takes it without the head (lock order is track
-		// then group), settled once the track lock is released. A whole copy needs no loan,
-		// and drops it; one the head does not reach leaves it for a wider arrival.
-		let adopted = if start == 0 {
-			state.take_lent(info.start);
-			None
-		} else {
-			let adopted = state
-				.peek_lent(info.start)
-				.and_then(|head| group.handle().take_head(&head));
-			if adopted.is_some() {
-				state.take_lent(info.start);
-			}
-			adopted
-		};
-		state.cap(&group.handle())?;
-		state.commit_group(&group.handle());
-		Ok(Some((Received::Group(group), adopted)))
-	}
-
-	/// Create the next group, starting at `start`: after every group this track holds.
+	/// Create the next group, after every group this track holds, whose first frame is `frame`,
+	/// whose timestamp is where the group starts.
 	///
-	/// A timed track converts `start` into its timescale, as [`Self::write_frame`] does; a
-	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A `start` that
+	/// A timed track converts that timestamp into its timescale, as [`Self::write_frame`] does; a
+	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A timestamp that
 	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
-	/// group that it never produced, from just past its previous append (before the first,
-	/// from the lowest group it created, or from 0 when it creates the track's first group), as
-	/// [`Self::skip_groups`] would, replacing any drop there: consecutive appends name the span
-	/// between their starts. Those starts are then final: creating one is refused. A `start` at or before a group this track holds is
-	/// [`Error::TimestampMismatch`], like a rewound frame.
+	/// group that it never produced or dropped, from just past its previous append, skip, or
+	/// drop (from 0 before the first, even after [`Requests::create_group`]), as
+	/// [`Self::skip_to`] would: consecutive appends name the span between their starts. A drop
+	/// given there stays a drop. The skipped starts are then final: creating one is refused. A
+	/// start at or before a group this track holds, or below an earlier [`Self::skip_to`] or
+	/// [`Self::drop_to`], is [`Error::TimestampMismatch`], like a rewound frame (a skipped start
+	/// is [`Error::Skipped`]).
 	///
 	/// The same broadcast, track, and group start always name the same content, and nothing
 	/// checks it: the broadcast remembers nothing of an earlier producer of the name. A
 	/// recreated track, or a restarted publisher keeping its identity, keeps its starts moving
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
-	/// only corrupts this broadcast for its readers. Datagram sequences name no cached content
-	/// and are exempt.
-	pub fn append_group(&self, start: Timestamp) -> Result<group::Producer> {
+	/// only corrupts this broadcast for its readers.
+	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
+		let group = self.append_key(frame.timestamp.value())?;
+		open_with(group, frame)
+	}
+
+	/// [`Self::append_group`] with its first frame streamed: the group exists once this
+	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
+	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
+		let timestamp = self.first_frame(frame.timestamp, frame.size)?;
+		let group = self.append_key(timestamp.value())?;
+		// It ends the group itself when it refuses the frame.
+		group.create_frame(frame::Info { timestamp, ..frame })
+	}
+
+	/// [`Self::append_group`] with no frame yet, as a received GROUP header opens it: for tests
+	/// that write its frames themselves.
+	#[cfg(test)]
+	pub(crate) fn append_empty(&self, start: Timestamp) -> Result<group::Producer> {
 		let start = self.modify()?.info.as_ref().unwrap().rescale(start)?.value();
 		self.append_key(start)
 	}
 
-	/// [`Self::append_group`] at `start`, the group's key in the track's timescale.
+	/// The next group at `start`, the group's key in the track's timescale, with no frame yet.
 	fn append_key(&self, start: u64) -> Result<group::Producer> {
 		let mut state = self.modify()?;
 		// Reserved, so every group fits an exclusive range.
@@ -5925,6 +6475,10 @@ impl Producer {
 		if state.skipped(start) {
 			return Err(Error::Skipped);
 		}
+		// Below a head `drop_to` settled: the producer said it will not go back.
+		if state.appended.is_some_and(|head| start < head) {
+			return Err(Error::TimestampMismatch);
+		}
 
 		let track = state.info.clone().unwrap();
 
@@ -5939,7 +6493,7 @@ impl Producer {
 		Ok(group)
 	}
 
-	/// [`Self::append_group`] one past every group this track holds, or at 0 on an empty
+	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
@@ -5947,25 +6501,13 @@ impl Producer {
 		self.append_key(start)
 	}
 
-	/// Append a group holding one frame at `timestamp`, which is where the group starts.
+	/// Append a group holding only `frame`, whose timestamp is where the group starts.
 	///
 	/// The timestamp is converted into the track's timescale. On a scale-less track it is
 	/// [`Timestamp::unscaled`] at the group's key. The group finishes after its frame,
 	/// since nothing says where it ends (see [`group::Producer::finish`]).
-	pub fn write_frame<B: crate::IntoBytes>(&mut self, timestamp: Timestamp, frame: B) -> Result<()> {
-		let frame = crate::IntoBytes::into_bytes(frame);
-		if frame.len() as u64 > group::MAX_CACHE_BYTES {
-			return Err(Error::FrameTooLarge);
-		}
-		// Rescaled before the group exists, so a refused frame leaves no empty group behind.
-		let timestamp = self.modify()?.info.as_ref().unwrap().rescale(timestamp)?;
-		let mut group = self.append_group(timestamp)?;
-		if let Err(err) = group.write_frame(timestamp, frame) {
-			// A rewind is only known once the group exists; end it rather than leave it open.
-			let _ = group.abort(err.clone());
-			return Err(err);
-		}
-		group.finish()?;
+	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
+		self.append_group(frame)?.finish()?;
 		Ok(())
 	}
 
@@ -5987,6 +6529,12 @@ impl Producer {
 	/// the session has every group stream it will get, preserving the declared boundary and
 	/// error even when trailing keys were skipped, dropped, or never asked.
 	pub(crate) fn finish_shared(&self) -> Result<()> {
+		// A session settles its copy as soon as its tail does, and again as it finishes.
+		if let Outcome::Ending(declared) = &self.state.read().outcome
+			&& declared.tail == TailState::Settled
+		{
+			return Ok(());
+		}
 		let mut state = self.modify()?;
 		let end = Position::group(state.next_key());
 		if let Outcome::Ending(declared) = &mut state.outcome
@@ -6097,8 +6645,10 @@ impl Producer {
 	/// still promised. Pass `None` to clear it, for demand at the live edge:
 	/// its floor is unknown until the feed declares one.
 	///
-	/// Resolves a start a subscriber session left pending.
-	pub fn start_at(&mut self, key: impl Into<Option<u64>>) -> Result<()> {
+	/// Resolves a start a subscriber session left pending. A publisher's own track declares
+	/// nothing this way: it drops what it no longer has with [`Self::drop_to`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	pub(crate) fn start_at(&mut self, key: impl Into<Option<u64>>) -> Result<()> {
 		let start = key.into().map_or(FeedStart::Unknown, FeedStart::Declared);
 		self.modify()?.set_start(start);
 		Ok(())
@@ -6156,6 +6706,7 @@ impl Producer {
 	pub(crate) fn proven(&self) {
 		if let Ok(mut state) = self.modify() {
 			state.proven = true;
+			state.arrivals.prove();
 		}
 	}
 
@@ -6287,43 +6838,67 @@ impl Producer {
 		}
 	}
 
-	/// Record that the publisher gave up `groups` with `err`: none will arrive, so a reader
-	/// waiting on one moves past it, a group still arriving in them ends with `err`, the
-	/// declared end does not wait for them, and a relay serving this track forwards the drop.
+	/// Record that the publisher gave up `groups` with `err`, at any start; the public form is
+	/// [`Requests::drop_groups`].
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
 		self.give_up(groups, Hole::drop(err));
 	}
 
-	/// Declare that this producer will never produce `groups`: none will arrive, so a reader
-	/// waiting on one moves past it, the declared end does not wait for them, and a relay
-	/// serving this track forwards the skip (a lite-07 SUBSCRIBE_SKIP). Unlike a drop,
-	/// it ends no reader.
+	/// Declare that this producer will never produce a group below `end` it has not already:
+	/// a gap appended at the head, as [`Self::append_group`] at `end` would leave below its
+	/// group. Readers waiting on those starts move past them, the declared end does not wait for
+	/// them, and a relay serving this track forwards the skip (a lite-07 SUBSCRIBE_SKIP). Unlike a
+	/// drop, it ends no reader.
 	///
-	/// This and [`Self::append_group`] are the only sources of a skip: a gap between created
-	/// groups says nothing, since groups may be created out of order, so only the producer
-	/// knows a key will never exist. A skip is final: creating a group at a skipped
-	/// key is refused with [`Error::Skipped`], and a later drop of it is ignored.
+	/// A skip is final: creating a group at a skipped start is refused with [`Error::Skipped`],
+	/// and a later drop of it is ignored. A start this producer already dropped stays dropped. An
+	/// `end` at or below an earlier append, skip, or drop skips nothing.
+	pub fn skip_to(&self, end: u64) {
+		let Ok(mut state) = self.modify() else {
+			return;
+		};
+		state.skip_to(end);
+		state.charge_debt();
+		let deferred = state.deferred();
+		drop(state);
+		deferred.wake();
+	}
+
+	/// Declare that this producer no longer has any group below `end` it has not produced: each
+	/// is dropped with `err` at the head, the counterpart of [`Self::skip_to`], as a lite-07
+	/// SUBSCRIBE_DROP says. Readers waiting on those starts stop with `err`, and a relay serving
+	/// this track forwards the drop, but unlike a skip it says nothing of whether the group ever
+	/// existed: a relay still caching one keeps serving it. A publisher re-created under a name an
+	/// earlier one wrote drops below its first group this way rather than appending, which would
+	/// claim the earlier groups were never produced.
 	///
-	/// A skip replaces any drop of the same keys, whatever its error: a reader the drop
-	/// already ended stays ended, and every later reader and relay sees the skip. A group
-	/// already cached keeps what it is, since it was produced after all.
-	pub fn skip_groups(&self, groups: ops::Range<u64>) {
+	/// A drop is not final: a [`Requests`] handle may create a dropped start again. Appends then
+	/// skip only from `end`, and an append below it is refused. A start already skipped or
+	/// dropped keeps its verdict, and an `end` at or below an earlier append, skip, or drop drops
+	/// nothing. The reserved [`StreamError::Skip`] code skips instead, as [`Self::skip_to`] does.
+	pub fn drop_to(&self, end: u64, err: StreamError) {
+		let Ok(mut state) = self.modify() else {
+			return;
+		};
+		state.settle_head(end, Hole::given(err));
+		state.charge_debt();
+		let deferred = state.deferred();
+		drop(state);
+		deferred.wake();
+	}
+
+	/// Skip `groups` at any start; the public form is [`Requests::skip_groups`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		self.skip_received(groups);
 	}
 
 	/// [`Self::skip_groups`], returning the cached keys it left alone: a skip naming a
 	/// group that arrived contradicts it, which a subscriber reports.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
-		let Ok(mut state) = self.modify() else {
-			return RangeSet::new();
-		};
-		let cached = state.skip_groups(groups);
-		state.charge_debt();
-		let deferred = state.deferred();
-		drop(state);
-		deferred.wake();
-		cached
+		self.writer().skip_received(groups)
 	}
 
 	/// The parts of `groups` recorded skipped, never to be produced: a cost in the skipped
@@ -6366,94 +6941,7 @@ impl Producer {
 	/// wins, or dies, which leaves the drop as the slot's cut.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn give_up(&self, groups: ops::Range<u64>, hole: Hole) -> RangeSet<u64> {
-		let error = match &hole {
-			Hole::Drop { error, .. } => error.clone(),
-			Hole::Skip => {
-				let mut runs = RangeSet::new();
-				runs.insert(groups.clone());
-				for cached in self.skip_received(groups).iter() {
-					runs.remove(cached.clone());
-				}
-				return runs;
-			}
-		};
-		if groups.is_empty() {
-			return RangeSet::new();
-		}
-		let (runs, open, carried, cache): (_, Vec<group::Handle>, Vec<u64>, _) = match self.modify() {
-			Ok(mut state) => {
-				let stale = hole.stale_budget().is_some();
-				let mut left = RangeSet::new();
-				left.insert(groups.clone());
-				let mut open = Vec::new();
-				let mut carried = Vec::new();
-				for (&key, slot) in state.lookup.range_mut(groups) {
-					if !slot.visible {
-						continue;
-					}
-					// A final drop ends only the live feed's copy still arriving: a drop judges
-					// the subscription, so a fetched head or fetch-only backfill may still complete.
-					let arriving = !slot.group.is_aborted() && !slot.group.is_settled();
-					if !stale && arriving {
-						open.push(slot.group.clone());
-					}
-					// A lite-07 publisher may serve a group after its stale drop, and the group's
-					// stream may land first. A group a copy still serves whole stays, whichever
-					// copy serves it, as a re-sent copy the subscriber refused leaves it: naming
-					// it given up would hide it from every reader.
-					let ended = !stale && arriving && std::ptr::eq(slot.serving(), &slot.group);
-					if !ended
-						&& slot.serves_end()
-						&& let Some(end) = key.checked_add(1)
-					{
-						left.remove(key..end);
-						// A fetched head still filling may yet die, leaving the live copy this
-						// drop ended: the slot keeps the drop to surface as its cut then, and
-						// the head announces its death to cut watchers. A copy that finished
-						// already won.
-						if !stale
-							&& !slot.copies().any(group::Handle::is_settled)
-							&& let Some(head) = slot.head.as_deref()
-						{
-							slot.dropped = Some(Error::Stream(error.clone()));
-							head.carry_drop();
-							carried.push(key);
-						}
-					}
-				}
-				let mut runs = RangeSet::new();
-				for run in left.iter() {
-					runs.extend(state.drop_groups(run.clone(), hole.clone()).iter().cloned());
-				}
-				state.charge_debt();
-				let cache = state.cache.clone();
-				(runs, open, carried, cache)
-			}
-			Err(_) => return RangeSet::new(),
-		};
-		// Settle the readers of a group still arriving now, rather than once its stream's
-		// reset lands, with the track guard released.
-		for group in open {
-			group.abort_open(Error::Stream(error.clone()));
-		}
-		// A head, or one replacing it, that died before the live copy above ended announced its
-		// drop while that copy still served, so a cursor may have passed it by: announce every
-		// drop the slot now shows as its cut. Pairs with the fence in a head's abort: a head
-		// this misses announces after it, with the live copy ended.
-		if !carried.is_empty() {
-			std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-			let cut: Vec<u64> = {
-				let state = self.state.read();
-				carried
-					.into_iter()
-					.filter(|key| state.lookup.get(key).and_then(Slot::cut).is_some())
-					.collect()
-			};
-			for key in cut {
-				cache.aborted(key, true);
-			}
-		}
-		runs
+		self.writer().give_up(groups, hole)
 	}
 
 	/// Readers get nothing from the cache until [`Self::set_live`]: the upstream
@@ -6514,19 +7002,53 @@ impl Producer {
 		}
 	}
 
-	/// Whether a subscription feeds this copy: its session holds one upstream for it, or
-	/// none, so nothing reaches it but what fills answer. Only the session knows, from its
-	/// own state; the cache never tells. While unfed, a bounded read's holes are misses up
-	/// to its end at once, and it reads the cache whether or not the copy is idle.
+	/// Which groups a subscription upstream feeds this copy. Only the session knows, from its
+	/// own state; the cache never tells. A bounded read's holes in history the copy reached
+	/// that `fed` leaves out are misses at once, and while nothing feeds it, it reads the
+	/// cache whether or not the copy is idle.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn set_unfed(&self, unfed: bool) {
+	pub(crate) fn set_fed(&self, fed: Fed) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().unfed == unfed {
+		if self.state.read().fed == fed {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.unfed = unfed;
+			state.fed = fed;
+			state.fed_revision += 1;
 		}
+	}
+
+	/// Whether `subscription` reads only history this copy already reached, which its fills
+	/// answer without a subscription upstream.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached(&self, subscription: &Subscription) -> bool {
+		self.state.read().reached(subscription)
+	}
+
+	/// The end, exclusive, of the history this copy reached; see [`Self::reached`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached_end(&self) -> Option<u64> {
+		self.state.read().reached_end()
+	}
+
+	/// The groups the cache holds and still serves in `span` that are still open and owed to
+	/// a reader: one holds it, or none has yet and a cursor admits it (see
+	/// [`group::Handle::poll_released`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn owed_groups(&self, span: ops::Range<u64>) -> Vec<group::Handle> {
+		let groups: Vec<_> = {
+			let state = self.state.read();
+			(state.lookup.range(span))
+				.filter(|(_, slot)| slot.serves_end())
+				.map(|(_, slot)| slot.serving().clone())
+				.collect()
+		};
+		// Judged unlocked: owing a group polls this track's state.
+		let waiter = kio::Waiter::noop();
+		groups
+			.into_iter()
+			.filter(|group| group.poll_released(&waiter).is_pending())
+			.collect()
 	}
 
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
@@ -6620,14 +7142,6 @@ impl Producer {
 	pub(crate) fn request_start(&mut self, key: Option<u64>) -> Result<()> {
 		self.modify()?.set_start(FeedStart::Pending(key));
 		Ok(())
-	}
-
-	/// The declared first key of the live feed, once [`Self::start_at`]
-	/// declared one. `None` while nothing was declared.
-	#[cfg(test)]
-	#[cfg(feature = "async")]
-	pub(crate) fn start_key(&self) -> Option<u64> {
-		self.state.read().start.key()
 	}
 
 	/// The cached groups' keys in the order they arrived, which no reader's Group Order changes.
@@ -6834,7 +7348,7 @@ impl Producer {
 
 	/// Return true if this is the same track.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Create a weak reference that doesn't prevent auto-close.
@@ -6856,7 +7370,7 @@ impl Producer {
 	/// handle is weak, so holding one neither keeps the track alive nor pins its
 	/// cached groups.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Get a consumer handle for this in-process track.
@@ -6864,7 +7378,7 @@ impl Producer {
 	/// Unlike a wire subscription, the info is already known, so a subscription
 	/// opened from this handle resolves immediately.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.weak().consume_weak())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Subscribing to this in-process track, resolving synchronously.
@@ -6896,7 +7410,7 @@ impl Producer {
 			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription, None)),
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
-			_stats_sub: stats::Subscription::default(),
+			stats_sub: Some(stats::Subscription::default()),
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -7018,11 +7532,11 @@ impl Finished {
 		self.producer.requests()
 	}
 
-	/// Create an older group below the end, which arrived late; see [`Producer::create_group`].
-	///
-	/// A key at or past the end is refused with [`Error::Closed`].
-	pub fn create_group(&self, group: group::Info) -> Result<group::Producer> {
-		self.producer.create_group(group)
+	/// Create an empty older group below the end, for tests; see [`Producer::create_empty`].
+	#[cfg(test)]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn create_empty(&self, group: group::Info) -> Result<group::Producer> {
+		self.producer.create_empty(group)
 	}
 
 	/// Abort the track with the given error; see [`Producer::abort`].
@@ -7058,9 +7572,15 @@ impl Finished {
 /// [`Producer::requests`] or [`Request::requests`]) to pull past groups
 /// from upstream. While at least one is alive a reader's miss queues a [`FillGroups`] for it
 /// to serve; with none, the miss is named dropped, and a cache-miss
-/// [`Consumer::fetch_group`] on an accepted track fails fast with [`Error::NotFound`].
+/// [`Consumer::fetch_group`] on an accepted track fails fast with `Error::Stream(StreamError::NotFound)`.
 /// Keep taking fills until it drops: a reader waits on its fill until it is answered or
 /// dropped, so a handle left alive but unread stalls that reader.
+///
+/// On the track's own publisher a fetch ([`Consumer::fetch_group`], or a peer's bounded read of
+/// named groups) also asks for groups past the newest one produced. A handler that may still
+/// produce such a group, as a store still recording does, leaves it unanswered while keeping the
+/// fill: the live feed delivering it answers the fill. [`FillGroups::drop_groups`] says it never
+/// will be.
 ///
 /// A live handle also lets a reader at a frame a group copy shed replay it: a [`FillGroups`] of
 /// that one group from that frame asks for a flight, a copy of its own paced by the readers
@@ -7078,6 +7598,15 @@ pub struct Requests {
 }
 
 impl Requests {
+	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
+	/// fill may have installed provisional info, which is no publisher's to write under.
+	fn writer(&self) -> Result<Writer<'_>> {
+		match self.state.read().minted() {
+			true => Ok(Writer(&self.state)),
+			false => Err(Error::Stream(StreamError::NotFound)),
+		}
+	}
+
 	fn new(name: Arc<str>, state: kio::Producer<TrackState>, alive: Arc<Alive>) -> Self {
 		let fills = state.read().fills.clone();
 		let first = {
@@ -7104,7 +7633,8 @@ impl Requests {
 
 	/// The next run of groups readers miss, to serve via [`FillGroups::accept`] and
 	/// [`FillGroups::drop_groups`], including the group containing a reader's time start that
-	/// no group the cache holds places (see [`FillGroups::floor`]).
+	/// no group the cache holds places (see [`FillGroups::floor`]), and a fetch's groups past the
+	/// newest one produced (see [`Requests`]).
 	///
 	/// A relay fetches the run upstream; an origin serves the groups its cache evicted
 	/// from its own store, as `moq-archive` does. Errors once the track is aborted.
@@ -7125,7 +7655,73 @@ impl Requests {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.passive())
+	}
+
+	/// Create a group whose first frame is `frame`, whose timestamp is where the group starts:
+	/// its key on the track, in the track's timescale. Unlike [`Producer::append_group`] it may
+	/// start below the newest group, as a store replaying history or an end-to-end copy does.
+	///
+	/// It says nothing about the starts around it. A start below it the track's own publisher
+	/// never produced stays owed while a [`Requests`] handle lives, since that handle may still
+	/// create it: an ordered reader waits on it, locally or through a relay. Once the last
+	/// handle drops, every such start is skipped, except those a fill already taken still
+	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
+	/// doesn't match the track with [`Error::TimestampMismatch`] (as
+	/// [`Producer::write_frame`] says), and a request not yet accepted with [`Error::Stream(StreamError::NotFound)`](StreamError::NotFound).
+	///
+	/// A start another group holds is replaced: the new group takes the slot, and readers
+	/// already draining the old one keep their own handle. The same broadcast, track, and
+	/// group start always name the same content, and nothing checks it, as with
+	/// [`Producer::append_group`]. Two writers that may race to one start use
+	/// [`Self::claim_group`] instead.
+	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
+		self.writer()?.create_group(frame)
+	}
+
+	/// [`Self::create_group`], unless another live group already holds the start: then
+	/// `None`, and that group is left alone. The first writer of a start wins.
+	pub fn claim_group(&self, frame: frame::Frame) -> Result<Option<group::Producer>> {
+		self.writer()?.claim_group(frame)
+	}
+
+	/// [`Self::create_group`] with its first frame streamed: the group exists once this
+	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
+	pub fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
+		self.writer()?.create_frame(frame)
+	}
+
+	/// Whether a live group holds `start`, the key [`Self::claim_group`] would find taken: for
+	/// a writer that skips the work of producing a group another writer already holds.
+	pub fn has_group(&self, start: u64) -> bool {
+		self.state.read().holding_group(start, 0).is_some()
+	}
+
+	/// Record that the publisher gave up `groups` with `err`, at any start: none will arrive, so
+	/// a reader waiting on one moves past it, a group still arriving in them ends with `err`, the
+	/// declared end does not wait for them, and a relay serving this track forwards the drop.
+	///
+	/// For a producer that knows a group existed but cannot produce it, such as a replay whose
+	/// copy was pruned; one that never will produce it says so with [`Self::skip_groups`].
+	///
+	/// The reserved [`StreamError::Skip`] code skips them, as [`Self::skip_groups`] does. Unlike
+	/// a group, a drop needs no track info, so it lands before the request is accepted too.
+	pub fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
+		let hole = Hole::given(err);
+		if matches!(hole, Hole::Drop { .. })
+			&& let Ok(mut state) = TrackState::modify(&self.state)
+		{
+			state.record_settled(groups.clone());
+		}
+		Writer(&self.state).give_up(groups, hole);
+	}
+
+	/// Declare that the track will never hold `groups`, at any start; at the head,
+	/// [`Producer::skip_to`] says the same. A group already cached keeps what it is, since it
+	/// was produced after all. Unlike a group, a skip needs no track info, so it lands before
+	/// the request is accepted too.
+	pub fn skip_groups(&self, groups: ops::Range<u64>) {
+		Writer(&self.state).skip_received(groups);
 	}
 }
 
@@ -7148,7 +7744,26 @@ impl Drop for Requests {
 		// a live `Producer` may still be serving the subscription. It just stops serving
 		// fills: a queued one no handler will ever take closes, so its readers stop
 		// waiting on it, while one already taken stays with its `Fill`.
-		self.fills.lock().remove_handler();
+		//
+		// The last handle was the only writer that could create a start below the head, so the
+		// own publisher's starts it left unproduced are skipped first, under the track lock
+		// (then the fills lock, as everywhere): a reader waiting on one sees the skip, not the
+		// closed fill. A start a taken fill still answers stays with that fill.
+		let Ok(mut state) = TrackState::modify(&self.state) else {
+			self.fills.lock().remove_handler();
+			return;
+		};
+		let mut fills = self.fills.lock();
+		fills.remove_handler();
+		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
+		drop(fills);
+		if !skipped {
+			return;
+		}
+		state.charge_debt();
+		let deferred = state.deferred();
+		drop(state);
+		deferred.wake();
 	}
 }
 
@@ -7290,7 +7905,7 @@ impl Drop for Alive {
 		// would, and the reader waits on the same state for the next producer. The groups this
 		// producer left open end as superseded: nobody can finish them, and the next producer's
 		// groups replace them, so a reader holding one moves on as past any group gone old.
-		let (resume, mut open) = state.tear_down(Error::Old);
+		let (resume, mut open) = state.tear_down(Error::Stream(StreamError::Old));
 		state.publication = Publication::Pending;
 		state.handoff = resume;
 		drop(state);
@@ -7326,7 +7941,7 @@ impl Alive {
 	fn close_unwanted(mut state: kio::Mut<'_, TrackState>) {
 		let open = match std::mem::take(&mut state.outcome) {
 			Outcome::Open => {
-				let (resume, open) = state.tear_down(Error::Cancel);
+				let (resume, open) = state.tear_down(Error::Stream(StreamError::Cancel));
 				let end = Position::group(state.next_key());
 				state.outcome = match state.declare(end, None, TailState::Local, true) {
 					Ok(()) => match std::mem::take(&mut state.outcome) {
@@ -7443,7 +8058,11 @@ pub(crate) struct Routed {
 	/// The route's copy, which its source writes.
 	pub copy: Producer,
 	/// Concludes the logical track once dropped.
-	_routes: super::resume::Producer,
+	#[cfg_attr(
+		not(all(test, feature = "async")),
+		expect(dead_code, reason = "only tests switch routes")
+	)]
+	routes: super::resume::Producer,
 }
 
 #[cfg(any(feature = "fuzz", all(test, feature = "async")))]
@@ -7457,11 +8076,13 @@ impl Routed {
 			.accept(info.clone());
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
-		Self {
-			logical,
-			copy,
-			_routes: routes,
-		}
+		Self { logical, copy, routes }
+	}
+
+	/// Serve the logical track from `copy` from now on, as a front switching routes does.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn switch(&self, copy: &Producer) {
+		self.routes.serve(copy.consume());
 	}
 }
 
@@ -7519,7 +8140,9 @@ impl EdgesBench {
 	fn quiet(broadcast: &Arc<broadcast::Info>, name: &str, frame: &bytes::Bytes) -> (Producer, group::Producer) {
 		let producer = Producer::new(broadcast.clone(), name, Info::timed());
 		let mut group = producer.append_next().expect("open");
-		group.write_frame(Self::time(&group), frame.clone()).expect("open");
+		group
+			.write_frame(frame::Frame::new(Self::time(&group), frame.clone()))
+			.expect("open");
 		(producer, group)
 	}
 
@@ -7543,7 +8166,9 @@ impl EdgesBench {
 		}
 		self.frames += 1;
 		let time = Self::time(&self.group);
-		self.group.write_frame(time, self.frame.clone()).expect("open");
+		self.group
+			.write_frame(frame::Frame::new(time, self.frame.clone()))
+			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
 	}
@@ -7580,7 +8205,7 @@ impl AbortHandle {
 #[derive(Clone)]
 pub(super) struct TrackWeak {
 	key: Key,
-	state: kio::ProducerWeak<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 }
 
 impl TrackWeak {
@@ -7588,7 +8213,7 @@ impl TrackWeak {
 		let meta = state.read().meta;
 		Self {
 			key: Key { name, meta },
-			state: state.weak(),
+			state: state.passive(),
 		}
 	}
 
@@ -7618,8 +8243,8 @@ impl TrackWeak {
 	}
 
 	/// Read the cached track without joining its demand.
-	pub(super) fn peek(&self) -> kio::ConsumerWeak<TrackState> {
-		self.state.consume_weak()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.consume_passive()
 	}
 
 	/// The broadcast lookup key (clone is a refcount bump, and the same name `Arc` is shared
@@ -7642,7 +8267,7 @@ impl TrackWeak {
 	/// Closes the state like [`Producer::abort`], so a [`Request`] still held by the
 	/// publisher can't `accept` its way back to life afterwards.
 	pub(super) fn reject(&self, err: Error) -> bool {
-		let Some(producer) = self.state.produce() else {
+		let Some(producer) = self.state.upgrade() else {
 			return false;
 		};
 		let Ok(mut state) = producer.write() else {
@@ -7700,7 +8325,7 @@ impl TrackWeak {
 	/// lookup either gets a consumer in time to keep it, or finds it closed and asks
 	/// afresh. True once the track is gone.
 	pub(super) fn abort_unwanted(&self, err: Error) -> bool {
-		let Some(producer) = self.state.produce() else {
+		let Some(producer) = self.state.upgrade() else {
 			return true;
 		};
 		match producer.write_unwanted() {
@@ -7740,7 +8365,7 @@ impl super::WeakEntry for TrackWeak {
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -7758,7 +8383,7 @@ impl super::WeakEntry for TrackWeak {
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	name: Arc<str>,
-	state: kio::ProducerWeak<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -7770,7 +8395,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(name: Arc<str>, state: kio::ProducerWeak<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ProducerPassive<TrackState>) -> Self {
 		Self {
 			name,
 			state,
@@ -7882,7 +8507,7 @@ impl Demand {
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		TrackState::settle(
 			self.state
-				.consume_weak()
+				.consume_passive()
 				.poll(waiter, |state| state.poll_outcome(waiter)),
 		)
 	}
@@ -7968,7 +8593,7 @@ pub(super) enum DemandState {
 /// A watch-only handle to a track's live arrivals.
 // Legacy fetch batches share one ledger read per poll.
 pub(crate) struct Arrivals {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -7976,7 +8601,7 @@ impl Arrivals {
 	/// Whether both handles watch the same track.
 	// A fetch batch may share only one track's arrival ledger.
 	pub(crate) fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Read the ledger and wake its owner when arrivals or terminal bounds change.
@@ -8005,7 +8630,7 @@ impl ArrivalRead<'_> {
 
 	/// Gaps that can expire held fetches, including the gap before the first arrival.
 	// Only the session's held-fetch deadline index needs all live gaps.
-	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::time::Instant)> + '_ {
+	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::clock::Instant)> + '_ {
 		self.state.arrivals.folds(self.grace)
 	}
 
@@ -8015,7 +8640,7 @@ impl ArrivalRead<'_> {
 	pub(crate) fn poll_group(
 		&self,
 		key: u64,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
 		match self.state.poll_arrival(key, now, self.grace, waiter) {
@@ -8027,7 +8652,7 @@ impl ArrivalRead<'_> {
 	/// The groups of `groups` [`Self::poll_group`] gives up on, judged by run, so a span a
 	/// peer made wide costs what the cache and ledger hold rather than its width.
 	// Legacy wires lack FETCH, so a held fill settles what the feed gave up in bulk.
-	pub(crate) fn given_up(&self, groups: ops::Range<u64>, now: crate::time::Instant) -> RangeSet<u64> {
+	pub(crate) fn given_up(&self, groups: ops::Range<u64>, now: crate::clock::Instant) -> RangeSet<u64> {
 		let state = &*self.state;
 		let mut gone = RangeSet::new();
 		let mut give_up = |groups: ops::Range<u64>| {
@@ -8095,19 +8720,41 @@ pub struct Consumer {
 #[derive(Clone)]
 enum Source {
 	/// One track instance, from its producer or request.
-	Track(kio::ConsumerWeak<TrackState>),
+	Track(kio::ConsumerPassive<TrackState>),
 	/// Whatever the broadcast serves under the name when a request is made, asking for
 	/// the track only then. Once the broadcast has ended, the track it served when the
 	/// handle was made, if any: a handle already handed out keeps reading it. Boxed so the
 	/// handle stays small.
-	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerWeak<TrackState>>),
+	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerPassive<TrackState>>),
+}
+
+impl SkipLookup for kio::Consumer<TrackState> {
+	fn with_skips(&self, f: &mut dyn FnMut(SkipEnd<'_>)) {
+		let state = self.read();
+		f(&|key| state.skip_end(key));
+	}
+}
+
+impl Consumer {
+	/// Look up declared skips on this track (or its serving route) under a single read lock.
+	pub(super) fn with_skips(&self, f: &mut dyn FnMut(SkipEnd<'_>)) {
+		if let Some(serving) = self.serving() {
+			serving.with_skips(f);
+			return;
+		}
+		let _ = self.with_state(|state| {
+			let state = state?.read();
+			f(&|key| state.skip_end(key));
+			Some(())
+		});
+	}
 }
 
 impl Consumer {
 	/// Whether these handles resolve to the same cached track, without subscribing.
 	pub(super) fn same_channel(&self, other: &Self) -> bool {
 		self.with_state(|left| {
-			other.with_state(|right| left.zip(right).is_some_and(|(left, right)| left.same_channel(right)))
+			other.with_state(|right| left.zip(right).is_some_and(|(left, right)| left.is_clone(right)))
 		})
 	}
 
@@ -8122,7 +8769,7 @@ impl Consumer {
 		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
-	fn new(name: Arc<str>, state: kio::ConsumerWeak<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
 			(state.broadcast.clone(), state.meta)
@@ -8144,7 +8791,7 @@ impl Consumer {
 		key: Key,
 		info: Arc<broadcast::Info>,
 		broadcast: broadcast::Consumer,
-		current: Option<kio::ConsumerWeak<TrackState>>,
+		current: Option<kio::ConsumerPassive<TrackState>>,
 	) -> Self {
 		Self {
 			name: key.name,
@@ -8178,7 +8825,7 @@ impl Consumer {
 
 	/// Run `f` on the track instance this handle reads now, without joining its consumer
 	/// count: `None` when an open broadcast serves nothing under the name now.
-	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerWeak<TrackState>>) -> R) -> R {
+	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerPassive<TrackState>>) -> R) -> R {
 		match &self.source {
 			Source::Track(state) => f(Some(state)),
 			Source::Broadcast(broadcast, current) => f(broadcast.peek_track(&self.key(), current.as_ref()).as_ref()),
@@ -8233,6 +8880,11 @@ impl Consumer {
 	pub fn subscribe(&self, subscription: impl Into<Option<Subscription>>) -> kio::Pending<Subscribing> {
 		let (state, subscription) = self.resolve(Some(&subscription.into().unwrap_or_default()));
 		let subscription = subscription.expect("a subscription was requested");
+		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
+		// FETCH would, as it is requested, rather than as a subscription or viewer.
+		if subscription.read().fetches() {
+			self.stats.fetch();
+		}
 
 		kio::Pending::new(Subscribing {
 			name: self.name.clone(),
@@ -8509,7 +9161,7 @@ impl Consumer {
 	}
 
 	/// The wall clock this track's cache judges ages by.
-	pub(super) fn now(&self) -> crate::time::Instant {
+	pub(super) fn now(&self) -> crate::clock::Instant {
 		if let Some(serving) = self.serving() {
 			return serving.now();
 		}
@@ -8520,7 +9172,7 @@ impl Consumer {
 	}
 
 	/// Poll for this track's wall clock reaching `at`; see [`Self::now`].
-	pub(super) fn poll_wall(&self, at: crate::time::Instant, waiter: &kio::Waiter) -> Poll<()> {
+	pub(super) fn poll_wall(&self, at: crate::clock::Instant, waiter: &kio::Waiter) -> Poll<()> {
 		if let Some(serving) = self.serving() {
 			return serving.poll_wall(at, waiter);
 		}
@@ -8565,8 +9217,16 @@ impl Consumer {
 
 	/// The serving route's copy, for a front's logical track; see [`super::resume`].
 	fn serving(&self) -> Option<Consumer> {
-		let routes = self.with_state(|state| state?.read().routes.clone())?;
-		routes.serving()
+		self.routes()?.serving()
+	}
+
+	/// Whether `subscription` reads only history the track this handle reads already
+	/// reached; see [`TrackState::reached`].
+	pub(super) fn reached(&self, subscription: &Subscription) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.reached(subscription);
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().reached(subscription)))
 	}
 
 	/// Ask the identity this handle reads for a new group; see [`Subscriber::ask`].
@@ -8614,11 +9274,13 @@ impl Consumer {
 	/// the request (a wire FETCH for a relay). `options` accepts `None`, a [`group::Fetch`],
 	/// or `group::Fetch::default()`.
 	///
-	/// The returned future resolves to [`Error::NotFound`] when the group can never be served
+	/// The returned future resolves to `Error::Stream(StreamError::NotFound)` when the group can never be served
 	/// (past the final key, or no [`Requests`] on the track), the handler's
 	/// rejection (a relay's upstream miss is [`StreamError::NotFound`](StreamError::NotFound)),
 	/// or the track's abort error if it's already closed. A miss queues a one-group [`FillGroups`],
-	/// which concurrent fetches of the same key join.
+	/// which concurrent fetches of the same key from the same frame join. A key past the live
+	/// edge of a track fed over lite-07 waits for the group, as a subscription would; the
+	/// track's own publisher asks its [`Requests`] for it at once.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
 		self.fetching(
 			key,
@@ -8721,17 +9383,46 @@ impl Consumer {
 	/// The exclusive end of the run at `key` that no group will fill: one declared skipped,
 	/// or with `dropped`, also one given up for good. See [`Subscriber::next_in_range`].
 	pub(super) fn hole_end(&self, key: u64, dropped: bool) -> Option<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.hole_end(key, dropped);
+		if let Some(routes) = self.routes() {
+			// A front's logical track also knows the skips of the copies it served before.
+			let serving = routes.serving().and_then(|serving| serving.hole_end(key, dropped));
+			return serving.max(routes.skips().hole_end(key));
 		}
 		self.with_state(|state| state?.read().hole_end(key, dropped))
+	}
+
+	/// The front's routes, on a logical track.
+	fn routes(&self) -> Option<super::resume::Consumer> {
+		self.with_state(|state| state?.read().routes.clone())
+	}
+
+	/// Every run the publisher declared skipped, on a front's logical track those of the copies
+	/// it served before too: a cost in the runs, not their length.
+	pub(super) fn skips(&self) -> RangeSet<u64> {
+		if let Some(routes) = self.routes() {
+			let mut skips = routes.serving().map(|serving| serving.skips()).unwrap_or_default();
+			skips.extend(
+				routes
+					.skips()
+					.skipped_in(0..u64::MAX, &kio::Waiter::noop())
+					.iter()
+					.cloned(),
+			);
+			return skips;
+		}
+		self.with_state(|state| Some(state?.read().skipped_in(0..u64::MAX)))
+			.unwrap_or_default()
 	}
 
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
 	/// `waiter` until a change here while some of `groups` is not.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.skipped_in(groups, waiter);
+		if let Some(routes) = self.routes() {
+			let mut skipped = (routes.serving())
+				.map(|serving| serving.skipped_in(groups.clone(), waiter))
+				.unwrap_or_default();
+			skipped.extend(routes.skips().skipped_in(groups, waiter).iter().cloned());
+			return skipped;
 		}
 		self.with_state(|state| {
 			let state = state?;
@@ -8755,7 +9446,7 @@ impl Consumer {
 	}
 
 	/// When the latest group cached at `keys` landed; see [`Subscriber::landed`].
-	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		if let Some(serving) = self.serving() {
 			return serving.landed(keys);
 		}
@@ -8832,35 +9523,6 @@ impl Consumer {
 		})
 	}
 
-	/// Non-blocking snapshot of this hop's live edge (`Some((position, ended))` when known,
-	/// `None` when unknown, e.g. a relay copy whose upstream has not answered yet).
-	#[cfg(feature = "async")]
-	pub(crate) fn live_edge(&self) -> Option<(Option<Position>, bool)> {
-		self.with_state(|state| {
-			let state = state?;
-			let state = state.read();
-			if let Some(routes) = state.routes.clone() {
-				drop(state);
-				return routes.serving()?.live_edge();
-			}
-			if !state.readable() {
-				return None;
-			}
-			let ended = state.outcome.is_final() || state.declared().is_some();
-			let pos = state.cache.largest();
-			let known = match state.edge {
-				EdgeSource::Cache => true,
-				EdgeSource::Answer { answered } => answered || ended,
-				EdgeSource::FirstGroup { .. } => pos.is_some() || ended,
-			};
-			if !known {
-				return None;
-			}
-			let largest_ended = pos.is_some_and(|p| state.cache.largest_finished(p));
-			Some((pos, largest_ended))
-		})
-	}
-
 	/// Poll for a largest frame within `bounds` newer than `seen`, recording it there. A
 	/// front's logical track follows the route serving it. Reads the identity served now
 	/// without asking for it, so a broadcast serving nothing under the name ends the stream.
@@ -8902,8 +9564,9 @@ impl Consumer {
 	/// See [`TrackState::skipped_below`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
-		if let Some(serving) = self.serving() {
-			return serving.skipped_below(key);
+		if let Some(routes) = self.routes() {
+			let serving = routes.serving().map_or(0, |serving| serving.skipped_below(key));
+			return serving.max(routes.skips().skipped_below(key));
 		}
 		self.with_state(|state| state.map_or(0, |state| state.read().skipped_below(key)))
 	}
@@ -9099,23 +9762,35 @@ impl Subscribing {
 			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
 
 		let resume = self.state.read().routes.clone();
+		// Resolved, so a history read is judged now: a logical track asks the copy serving it
+		// too, which holds what the front has not read yet.
+		self.subscription.settle(|subscription| {
+			self.state.read().reached(subscription)
+				|| (resume.as_ref())
+					.and_then(|routes| routes.serving())
+					.is_some_and(|copy| copy.reached(subscription))
+		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
 				Box::new(resume.subscribe(self.subscription.clone())),
 				Logical {
 					state: self.state.clone(),
 					record: Record::default(),
+					dropping: false,
 				},
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
+		// A fetch counted as one when it was requested, and counts as a subscription and viewer
+		// only once a change makes it live (see `Subscriber::joined`).
+		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
 			info,
 			inner,
 			stats: self.stats.clone(),
-			_stats_sub: self.stats.subscribe(),
+			stats_sub,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -9168,7 +9843,7 @@ impl Resolving {
 			name: self.name.clone(),
 			meta: self.state.read().meta,
 			broadcast: self.broadcast.clone(),
-			source: Source::Track(self.state.weak()),
+			source: Source::Track(self.state.passive()),
 			stats: self.stats.clone(),
 			largest: None,
 		}
@@ -9229,7 +9904,7 @@ pub(crate) struct FetchOptions {
 ///
 /// Awaited via the [`kio::Pending`] wrapper; resolves to the
 /// [`group::Consumer`] once the group lands in the track's cache (already present,
-/// or produced after a wire FETCH), or [`Error::NotFound`] if it can never exist.
+/// or produced after a wire FETCH), or `Error::Stream(StreamError::NotFound)` if it can never exist.
 pub struct Fetching {
 	state: kio::Consumer<TrackState>,
 	fills: kio::Shared<FillState>,
@@ -9358,7 +10033,7 @@ impl Fetching {
 			let budget = clamp_max_delay(Duration::MAX, state.max_age_bound());
 			let _ = state.cache.wakes().watch_landing(key, waiter);
 			if self.judges_drift && state.poll_drifted(key, &Servable::ALL, budget, None, waiter) {
-				return Poll::Ready(Err(Error::Old));
+				return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 			}
 			state.cache.clone()
 		};
@@ -9366,7 +10041,7 @@ impl Fetching {
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
 		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			state: state.weak(),
+			state: state.passive(),
 			cache,
 			reading: Reading::new(state.clone()),
 			key,
@@ -9403,7 +10078,7 @@ impl Fetching {
 		let Some(result) = result else {
 			// No group is ever created at the reserved key, so no handler is asked for it.
 			if key == u64::MAX {
-				return Poll::Ready(Err(Error::NotFound));
+				return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 			}
 			// Never queued: no handler existed when the fetch was made. Fail fast while
 			// that's still true; a handler that appeared since may yet fill the cache.
@@ -9411,7 +10086,7 @@ impl Fetching {
 				false => Poll::Ready(()),
 				true => Poll::Pending,
 			}) {
-				Poll::Ready(_guard) => Poll::Ready(Err(Error::NotFound)),
+				Poll::Ready(_guard) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
 				Poll::Pending => Poll::Pending,
 			};
 		};
@@ -9420,11 +10095,13 @@ impl Fetching {
 		// closing without an answer means its handlers went away.
 		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
 			Some(err) => Poll::Ready((err.clone(), None)),
-			None if outcome.is_accepted(key) => Poll::Ready((Error::NotFound, outcome.partial(key, frames))),
+			None if outcome.is_accepted(key) => {
+				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
+			}
 			None => Poll::Pending,
 		}) {
 			Poll::Ready(Ok(res)) => res,
-			Poll::Ready(Err(_closed)) => (Error::NotFound, None),
+			Poll::Ready(Err(_closed)) => (Error::Stream(StreamError::NotFound), None),
 			Poll::Pending => return Poll::Pending,
 		};
 		// An accept caches the group before it answers the channel, which may land
@@ -9485,8 +10162,9 @@ pub struct Subscriber {
 	// (no-op) for an untagged track.
 	stats: stats::Scope,
 	// The subscription guard: bumps `subscriptions` (and the egress viewer refcount)
-	// while held, closing them on drop. Empty (no-op) for an untagged track.
-	_stats_sub: stats::Subscription,
+	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
+	// while the subscriber is a fetch, which counted in `fetches` instead.
+	stats_sub: Option<stats::Subscription>,
 	largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
@@ -9538,6 +10216,9 @@ enum Inner {
 struct Logical {
 	state: kio::Consumer<TrackState>,
 	record: Record,
+	/// Whether a publisher polled this reader's drops: only then does its record report what
+	/// it hands out. A debt fold raising the floor is no sign of it.
+	dropping: bool,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -9719,7 +10400,7 @@ impl Drift {
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
 struct GroupExpiry {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// The track's cache account, whose wakes judge a group with nothing above it without
 	/// locking `state`.
 	cache: Arc<cache::Track>,
@@ -9743,7 +10424,7 @@ enum Successors {
 
 /// Keeps one fetched group tied to the publisher's max age.
 struct FetchExpiry {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// See [`GroupExpiry::cache`].
 	cache: Arc<cache::Track>,
 	reading: Reading,
@@ -9762,7 +10443,7 @@ impl Reading {
 	}
 
 	/// The same hold on the copy a reader moved to, unless the group already ended.
-	fn moved(&self, track: &kio::ConsumerWeak<TrackState>) -> Self {
+	fn moved(&self, track: &kio::ConsumerPassive<TrackState>) -> Self {
 		let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some();
 		Self(Mutex::new(held.then(|| track.consume())))
 	}
@@ -9783,7 +10464,7 @@ struct Superseded(Mutex<Option<Successor>>);
 /// A successor, when it arrived, and whether it has since failed.
 struct Successor {
 	key: u64,
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	fate: group::Fate,
 }
 
@@ -10453,6 +11134,126 @@ impl Servable {
 	}
 }
 
+/// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it.
+trait Above<'a> {
+	/// What [`TrackState::arrival`] finds.
+	fn arrival(&mut self) -> Option<&'a Slot>;
+	/// What [`TrackState::successor`] finds.
+	fn successor(&mut self) -> Option<&'a Slot>;
+	/// What [`TrackState::departed_above`] finds below `held`.
+	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)>;
+}
+
+/// [`Above`] found afresh for one key.
+struct Afresh<'a> {
+	state: &'a TrackState,
+	key: u64,
+	servable: &'a Servable,
+}
+
+impl<'a> Above<'a> for Afresh<'a> {
+	fn arrival(&mut self) -> Option<&'a Slot> {
+		self.state.arrival(self.key, self.servable)
+	}
+
+	fn successor(&mut self) -> Option<&'a Slot> {
+		self.state.successor(self.key, self.servable)
+	}
+
+	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
+		self.state.departed_above(self.key, self.servable, held)
+	}
+}
+
+/// What a search found above the key it was asked from, which holds for any key from there up
+/// to just below the group it found.
+type Seen<T> = Option<(u64, Option<(u64, T)>)>;
+
+/// [`Above`] carried up a walk over keys, lowest first: each group a search found above one key
+/// serves every later key below it, so the groups between that bound nothing cost one walk.
+struct Walk<'a> {
+	state: &'a TrackState,
+	servable: &'a Servable,
+	/// The key judged now.
+	key: u64,
+	arrival: Seen<&'a Slot>,
+	successor: Seen<&'a Slot>,
+	departed: Option<Scanned<'a>>,
+}
+
+/// The first departed group a search found above `from`, among those below `until`, the
+/// exclusive bound it scanned to, or onward without one.
+struct Scanned<'a> {
+	from: u64,
+	until: Option<u64>,
+	found: Option<(u64, &'a Departed)>,
+}
+
+impl Walk<'_> {
+	/// What `seen` holds for `key`, or what `find` finds afresh from it.
+	fn reuse<T: Copy>(seen: &mut Seen<T>, key: u64, find: impl FnOnce() -> Option<(u64, T)>) -> Option<(u64, T)> {
+		match *seen {
+			Some((from, group)) if from <= key && group.is_none_or(|(start, _)| key < start) => group,
+			_ => {
+				let group = find();
+				*seen = Some((key, group));
+				group
+			}
+		}
+	}
+}
+
+impl<'a> Above<'a> for Walk<'a> {
+	fn arrival(&mut self) -> Option<&'a Slot> {
+		let (state, key, servable) = (self.state, self.key, self.servable);
+		Self::reuse(&mut self.arrival, key, || {
+			state.arrival(key, servable).map(|slot| (slot.group.start, slot))
+		})
+		.map(|(_, slot)| slot)
+	}
+
+	fn successor(&mut self) -> Option<&'a Slot> {
+		let (state, key, servable) = (self.state, self.key, self.servable);
+		Self::reuse(&mut self.successor, key, || {
+			state.successor(key, servable).map(|slot| (slot.group.start, slot))
+		})
+		.map(|(_, slot)| slot)
+	}
+
+	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
+		let (state, key, servable) = (self.state, self.key, self.servable);
+		if let Some(seen) = &mut self.departed
+			&& seen.from <= key
+		{
+			match seen.found {
+				Some((gone, record)) if key < gone => {
+					return held.is_none_or(|held| gone < held).then_some((gone, record));
+				}
+				Some(_) => {}
+				// None between `from` and `until`, so only past `until` is new: never past `held`,
+				// the group the track holds above `key`, so groups out of reach cost no scan.
+				None => {
+					let until = seen.until?;
+					if held.is_some_and(|held| held <= until) {
+						return None;
+					}
+					seen.from = key;
+					seen.until = held;
+					seen.found = state.departed_above(until.max(key + 1) - 1, servable, held);
+					return seen.found;
+				}
+			}
+		}
+		let found = state.departed_above(key, servable, held);
+		self.departed = Some(Scanned {
+			from: key,
+			until: held,
+			found,
+		});
+		found
+	}
+}
+
 /// The newest servable group that has presented at least one frame.
 #[derive(Clone, Copy)]
 struct PresentationEdge {
@@ -10944,6 +11745,7 @@ impl DropCursor {
 		state: &TrackState,
 		cut: BTreeSet<u64>,
 		within: &Within<'_>,
+		withdrawable: bool,
 	) -> Option<(ops::Range<u64>, Hole)> {
 		let (span, window) = (&within.span, within.window);
 		// A cut already reclaimed from the cache is in the track's drops instead.
@@ -11062,7 +11864,7 @@ impl DropCursor {
 			if clipped.end < range.end {
 				record.pending.insert(clipped.end..range.end, pending.clone());
 			}
-			if let Some(gap) = record.report(clipped, &pending.hole) {
+			if let Some(gap) = record.report(clipped, &pending.hole, withdrawable) {
 				if gap.end < range.end {
 					record.pending.insert(gap.end..range.end, pending.clone());
 				}
@@ -11118,6 +11920,8 @@ struct Filter {
 	arrived: Vec<u64>,
 	/// The time starts [`Self::window`] looks up from the track's history, each asked once.
 	lookups: Vec<Lookup>,
+	/// Whether the window is a fetch, as of [`Self::resolved`]; see [`demand::Prefs::fetches`].
+	fetch: bool,
 }
 
 impl Cursor {
@@ -11142,6 +11946,7 @@ impl Cursor {
 			);
 			let filter = Filter {
 				window,
+				fetch: preferences.fetches(),
 				resolved: ranges_revision,
 				revision: 0,
 				stale: false,
@@ -11251,17 +12056,25 @@ impl Cursor {
 		// this. Taken before reading the track, so a cut after the read still wakes.
 		let cut = drops.cuts.poll(waiter);
 		let record = &mut self.record;
-		match self.state.poll(waiter, |state| {
+		let withdrawable = self.withdrawn.is_some();
+		let next = match self.state.poll(waiter, |state| {
 			drops
-				.next(record, state, cut, &within)
+				.next(record, state, cut, &within, withdrawable)
 				.map_or(Poll::Pending, Poll::Ready)
 		}) {
 			Poll::Ready(Ok(range)) => Poll::Ready(range),
 			Poll::Ready(Err(state)) => drops
-				.next(record, &state, BTreeSet::new(), &within)
+				.next(record, &state, BTreeSet::new(), &within, withdrawable)
 				.map_or(Poll::Pending, Poll::Ready),
 			Poll::Pending => Poll::Pending,
+		};
+		if let Poll::Ready((ref gap, Hole::Skip)) = next
+			&& let Some(misses) = &mut self.misses
+			&& self.record.delivered.covers(gap.clone())
+		{
+			misses.forget(gap.clone());
 		}
+		next
 	}
 
 	/// The keys that landed in this cursor's window since it last looked, below `below`: a key
@@ -11402,6 +12215,7 @@ impl Cursor {
 					Change::Edit(changes) => changes.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
 					Change::All(ranges) => ranges.iter().map(|(key, _)| *key).collect(),
 				};
+				self.filter.fetch = preferences.fetches();
 				(preferences.revision, change, since_of(&preferences, keys))
 			})
 		};
@@ -11484,7 +12298,7 @@ impl Cursor {
 
 	/// Whether a bounded window has nothing left to deliver: every group in its ranges was
 	/// handed out, dropped, skipped as stale, or given up as unfillable (see [`Self::accounts`]).
-	fn is_exhausted(&mut self, ordered: bool, waiter: &kio::Waiter) -> bool {
+	fn is_exhausted(&mut self, waiter: &kio::Waiter) -> bool {
 		let window = &self.filter.window;
 		let Some(end) = window.end() else {
 			return false;
@@ -11497,7 +12311,7 @@ impl Cursor {
 				self.record.delivered.gaps(run)
 			})
 			.collect();
-		self.accounts(&gaps, ordered, waiter)
+		self.accounts(&gaps, waiter)
 	}
 
 	/// Whether this cursor accounts for every key of `gaps` it did not hand out itself: each
@@ -11506,27 +12320,24 @@ impl Cursor {
 	/// yet, and a key the local floor or cap keeps out stays owed, since a reader may lower or
 	/// raise them again, until the track proves it gone. One it cannot prove is asked of a fill
 	/// (see [`Self::ask_kept_out`]), parking `waiter` on the answer.
-	fn accounts(&mut self, gaps: &[ops::Range<u64>], ordered: bool, waiter: &kio::Waiter) -> bool {
-		match self.unproven(gaps, ordered) {
+	fn accounts(&mut self, gaps: &[ops::Range<u64>], waiter: &kio::Waiter) -> bool {
+		match self.unproven(gaps) {
 			Some(unproven) => self.ask_kept_out(unproven, waiter),
 			None => false,
 		}
 	}
 
 	/// The keys of `gaps` the local floor or cap keeps out that nothing accounts for, once
-	/// every other key of them is: `None` while one this cursor reads is not.
-	///
-	/// An `ordered` read of the track's own publisher also passes a key below a group that
-	/// publisher created (see [`Self::passes`]). A received copy never does: only what its
-	/// feed proved, such as a whole group's GROUP_END, accounts for a key there.
-	fn unproven(&self, gaps: &[ops::Range<u64>], ordered: bool) -> Option<RangeSet<u64>> {
+	/// every other key of them is: `None` while one this cursor reads is not. A key its
+	/// publisher has yet to produce, skip, or drop is not accounted for, on a copy or on the
+	/// track's own publisher alike, since that publisher may still create it.
+	fn unproven(&self, gaps: &[ops::Range<u64>]) -> Option<RangeSet<u64>> {
 		let window = &self.filter.window;
 		let end = window.end().filter(|_| !window.is_pending() && !self.awaits_fill())?;
 		let given_up = self.misses.as_ref().map(|misses| misses.given_up());
 		let coverage = self.coverage();
 		let state = self.state.read();
 		let budget = window.budget().clamped(state.max_age_bound());
-		let passes = ordered && !state.anchors.received();
 		let mut unproven = RangeSet::new();
 		let mut accounted = |gap: ops::Range<u64>| {
 			let mut left = RangeSet::new();
@@ -11551,11 +12362,7 @@ impl Cursor {
 			for key in self.seek_pending.range(gap).map(|(key, _)| *key) {
 				left.remove(key..key + 1);
 			}
-			for open in left
-				.iter()
-				.flat_map(|open| state.outside_spans(open.clone()))
-				.filter(|open| !(passes && Self::passes(&state, open)))
-			{
+			for open in left.iter().flat_map(|open| state.outside_spans(open.clone())) {
 				let read = open.start.max(self.min_key)..open.end.min(self.end_key.unwrap_or(u64::MAX));
 				if !read.is_empty() {
 					return false;
@@ -11646,7 +12453,10 @@ impl Cursor {
 			id,
 			None,
 			window.named(),
-			window.end(),
+			window.end().map(|end| miss::Bound {
+				end,
+				fetch: self.filter.fetch,
+			}),
 			target,
 			&self.record.delivered,
 			&drift,
@@ -11665,15 +12475,6 @@ impl Cursor {
 		// A group answered is held by the cache, where it stays owed, not by this reader.
 		misses.let_go_filled();
 		!misses.is_waiting() && owed.iter().all(|run| misses.given_up().gaps(run).next().is_none())
-	}
-
-	/// Whether an ordered read of its track's own publisher passes `gap` without a group: that
-	/// publisher created one at its last key or past it, which the read hands out (or would,
-	/// were it in range and still held) before any created later below it, and no group the
-	/// read may still hand out, or wait on a cap for, lies in it.
-	fn passes(state: &TrackState, gap: &ops::Range<u64>) -> bool {
-		state.max_key.is_some_and(|max| max >= gap.end - 1)
-			&& !state.lookup.range(gap.clone()).any(|(_, slot)| slot.visible)
 	}
 
 	/// Whether group `key`, at or above [`Self::floor`], is one this cursor reads now:
@@ -12154,6 +12955,18 @@ impl Cursor {
 		})
 	}
 
+	/// The first group in `groups` the track still owes (`TrackState::owed`), past what this
+	/// reader told as a gap where the track's own publisher owes it: a fill refusing such a key
+	/// is a gap for this reader alone, recorded nowhere on the track, and the publisher's debt
+	/// has no clock to give it up.
+	fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
+		let window = &self.filter.window;
+		match state.anchors.received() {
+			true => state.owed(groups, window),
+			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
+		}
+	}
+
 	/// Pending while a group in `groups` that the live feed still owes is within the drift
 	/// budget, so a read in key order waits for it; see `TrackState::owed`. A budget
 	/// with no deadline waits until the hole resolves: the group lands, or the track learns
@@ -12186,7 +12999,7 @@ impl Cursor {
 			// The gap's first owed group stands for the rest only under its own budget, so each
 			// stretch under another is judged by its own first.
 			for (run, budget) in drift.budget.runs(floor..groups.end) {
-				let Some(owed) = state.owed(run, window) else {
+				let Some(owed) = self.unanswered(state, run) else {
 					continue;
 				};
 				if state.poll_drifted(owed, &drift.edge.servable, budget, None, waiter) {
@@ -12336,14 +13149,74 @@ impl Cursor {
 		self.forget_past_budget(&mut delivered, terms, None);
 		self.record.delivered = delivered;
 		self.retire_written_off();
+		// Only prune `misses.given_up` once drops are being polled (so any give-up was already
+		// queued into `record.pending` and will not be lost if `poll_drop` is called later).
+		// Behind an ordered reader, keep stale verdicts for buffered unreturned gaps intact so
+		// a budget widening between reads can still withdraw them.
+		if self.drops.is_some()
+			&& let Some(misses) = &mut self.misses
+		{
+			let floor = self.record.delivered.floor();
+			let limit = match self.withdrawn {
+				Some(_) => {
+					let reported = &self.record.reported;
+					let unreturned_stale = misses.stale_runs().find_map(|run| {
+						if run.start >= floor {
+							return None;
+						}
+						// Any key in `run` not yet settled as `Report::Final` may still be
+						// withdrawn on a budget widening.
+						let end = run.end.min(floor);
+						let mut at = run.start;
+						for (rep, kind) in reported.overlapping(at..end) {
+							if rep.start > at {
+								return Some(at);
+							}
+							if *kind != Report::Final {
+								return Some(at.max(rep.start));
+							}
+							at = at.max(rep.end);
+						}
+						(at < end).then_some(at)
+					});
+					[
+						unreturned_stale,
+						reported
+							.overlapping(0..floor)
+							.find(|(_, report)| **report == Report::Withdrawable)
+							.map(|(run, _)| run.start),
+						self.record
+							.pending
+							.overlapping(0..floor)
+							.find(|(_, pending)| pending.hole.stale_budget().is_some())
+							.map(|(run, _)| run.start),
+					]
+					.into_iter()
+					.flatten()
+					.min()
+					.unwrap_or(u64::MAX)
+				}
+				None => u64::MAX,
+			};
+			let after = floor.min(limit);
+			if after > 0 {
+				misses.forget(0..after);
+			}
+			if key >= after
+				&& let Some(end) = key.checked_add(1)
+			{
+				misses.forget(key..end);
+			}
+		}
 	}
 
-	/// Forget the gaps in `delivered` below each group past `budget` now, whether this track
-	/// holds it or not: one landing there would be written off. A group skipped as stale is
-	/// not forgotten, since a wider budget owes it again, and neither is one a widening still
-	/// owes, which a newest-first re-offer has yet to judge, nor any gap at or above `keep`.
-	/// A gap no range holds, which the budget never judged, a range added later owes again
-	/// (see [`Delivered::fold_below`]).
+	/// Forget the gaps in `delivered` below each group past the budget of `terms` now whose
+	/// every key is past it too, as its own successor judges it, whether this track holds it or
+	/// not: one landing there would be written off. A group skipped as stale is not forgotten,
+	/// since a wider budget owes it again, and neither is one a widening still owes, which a
+	/// newest-first re-offer has yet to judge, nor any gap at or above `keep`. A gap no range
+	/// holds, which the budget never judged, a range added later owes again (see
+	/// [`Delivered::fold_below`]).
 	///
 	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
 	fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms, keep: Option<u64>) {
@@ -12385,13 +13258,19 @@ impl Cursor {
 			let last = delivered
 				.last_before(shared)
 				.expect("the oldest run is below its successor");
-			if let Some(kept) = kept
-				&& kept < last
-			{
-				delivered.fold_below(kept, judged);
+			let until = kept.map_or(last, |kept| kept.min(last));
+			if until <= delivered.floor() {
 				break;
 			}
-			delivered.fold_below(last, judged);
+			// Unless a key below a group landing in between is fresh by that group: then every
+			// key sharing its successor stays owed, whichever runs lie between, so the batch waits.
+			if !state.drifted_through(delivered.floor()..until, delivered, &edge, budget) {
+				break;
+			}
+			delivered.fold_below(until, judged);
+			if until < last {
+				break;
+			}
 		}
 	}
 
@@ -12402,7 +13281,7 @@ impl Cursor {
 	fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
-			state: self.state.weak(),
+			state: self.state.passive(),
 			cache: self.cache.clone(),
 			reading: Reading::new(self.state.clone()),
 			subscription: self.subscription.consume(),
@@ -12558,8 +13437,10 @@ impl Cursor {
 	fn probe(&mut self, from: u64, drift: &Drift, waiter: &kio::Waiter) {
 		self.let_go_kept_out();
 		self.look_up(waiter);
+		if let Some(drops) = &mut self.drops {
+			drops.drift = Some((drift.budget.clone(), drift.coverage.clone()));
+		}
 		self.rejudge(drift);
-		let taken = &self.record.delivered;
 		let (window, cap, revision) = (&self.filter.window, self.end_key, self.filter.revision);
 		let misses = self.misses.get_or_insert_with(Box::default);
 		let mut given_up = Vec::new();
@@ -12569,12 +13450,16 @@ impl Cursor {
 		// One lock for the judgement, since every subscriber of the track probes through it.
 		let asks = {
 			let state = self.state.read();
+			let taken = &self.record.delivered;
 			misses.judge(
 				&state,
 				(from, revision, cap),
 				window.missable_groups(),
 				window.named(),
-				window.end(),
+				window.end().map(|end| miss::Bound {
+					end,
+					fetch: self.filter.fetch,
+				}),
 				|span| {
 					let end = cap.map_or(*span.end(), |cap| (*span.end()).min(cap.saturating_sub(1)));
 					if cap == Some(0) || *span.start() > end {
@@ -12630,7 +13515,7 @@ impl Cursor {
 			let mut open = record.untold(run.clone());
 			if self.withdrawn.is_some() {
 				for (dropped, report) in record.reported.overlapping(run) {
-					if *report == Report::Dropped {
+					if *report == Report::Withdrawable {
 						open.insert(dropped.start.max(run.start)..dropped.end.min(run.end));
 					}
 				}
@@ -13396,8 +14281,8 @@ pub struct Control {
 /// The track a reader's refresh asks: its own, or for a front's reader, the copy serving it.
 #[derive(Clone)]
 enum Target {
-	Plain(kio::ConsumerWeak<TrackState>),
-	Front(kio::ConsumerWeak<TrackState>),
+	Plain(kio::ConsumerPassive<TrackState>),
+	Front(kio::ConsumerPassive<TrackState>),
 }
 
 impl Target {
@@ -13412,15 +14297,15 @@ impl Target {
 /// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
 #[derive(Clone)]
 struct Republish {
-	state: kio::ConsumerWeak<TrackState>,
-	published: kio::ProducerWeak<Published>,
+	state: kio::ConsumerPassive<TrackState>,
+	published: kio::ProducerPassive<Published>,
 }
 
 impl Republish {
 	/// Resolve the ranges in `preferences` as the cursor will, and publish them under the
 	/// cap the cursor holds then, unless the cursor already published them or newer.
 	fn publish(&self, preferences: &Preferences) {
-		let Some(published) = self.published.produce() else {
+		let Some(published) = self.published.upgrade() else {
 			return;
 		};
 		let (ranges, since, revision) = {
@@ -13520,8 +14405,8 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
 		let state = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.weak(),
-			Inner::Resume(_, logical) => logical.state.weak(),
+			Inner::Plain(cursor) => cursor.state.passive(),
+			Inner::Resume(_, logical) => logical.state.passive(),
 		};
 		Consumer::new(self.name.clone(), state)
 	}
@@ -13532,8 +14417,8 @@ impl Subscriber {
 			Inner::Plain(cursor) => Control {
 				subscription: cursor.subscription.clone(),
 				republish: Some(Republish {
-					state: cursor.state.weak(),
-					published: cursor.published.weak(),
+					state: cursor.state.passive(),
+					published: cursor.published.passive(),
 				}),
 				mirror: None,
 				target: self.target(),
@@ -13549,8 +14434,8 @@ impl Subscriber {
 
 	fn target(&self) -> Target {
 		match &self.inner {
-			Inner::Plain(cursor) => Target::Plain(cursor.state.weak()),
-			Inner::Resume(_, logical) => Target::Front(logical.state.weak()),
+			Inner::Plain(cursor) => Target::Plain(cursor.state.passive()),
+			Inner::Resume(_, logical) => Target::Front(logical.state.passive()),
 		}
 	}
 
@@ -13580,7 +14465,7 @@ impl Subscriber {
 	/// Across same-identity route copies, the first group any copy holds in that order is
 	/// delivered first.
 	/// The budget remains attached to a returned group: if it stalls while newer data
-	/// advances, its pending frame read ends with [`Error::Old`].
+	/// advances, its pending frame read ends with `Error::Stream(StreamError::Old)`.
 	///
 	/// Honors the group range set by [`Self::with_range`]: a group beyond the cap is
 	/// passed without blocking in-range groups that arrive behind it, and holds nothing
@@ -13734,7 +14619,7 @@ impl Subscriber {
 						Poll::Pending => {
 							// A read that only skipped since its last hand-out settles its write-offs too.
 							cursor.retire_written_off();
-							break match !self.parks && cursor.is_exhausted(ordered, parked) {
+							break match !self.parks && cursor.is_exhausted(parked) {
 								true => {
 									if ordered && let Some(end) = cursor.filter.window.end() {
 										cursor.pass_end(cursor.end_key.map_or(end, |cap| cap.min(end)));
@@ -13778,11 +14663,10 @@ impl Subscriber {
 		&mut self,
 		logical: &[&Delivered],
 		gaps: &[ops::Range<u64>],
-		ordered: bool,
 		waiter: &kio::Waiter,
 	) -> bool {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.accounts(gaps, ordered, waiter),
+			Inner::Plain(cursor) => cursor.accounts(gaps, waiter),
 			Inner::Resume(resume, own) => {
 				let mut taken = Vec::with_capacity(logical.len() + 1);
 				taken.push(&own.record.delivered);
@@ -13791,7 +14675,7 @@ impl Subscriber {
 					.iter()
 					.flat_map(|gap| own.record.delivered.gaps(gap.clone()))
 					.collect();
-				resume.accounts(&taken, &gaps, ordered, waiter)
+				resume.accounts(&taken, &gaps, waiter)
 			}
 		}
 	}
@@ -13863,7 +14747,7 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
-		let Some(owed) = state.owed(groups, &cursor.filter.window) else {
+		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
 		if let Some(folds) = state.arrivals.folds_at(owed, state.arrival_grace()) {
@@ -13995,6 +14879,9 @@ impl Subscriber {
 	#[cfg(feature = "async")]
 	pub(crate) fn hold(&mut self, key: Option<u64>) {
 		self.held = key;
+		if let Inner::Resume(resume, _) = &mut self.inner {
+			resume.hold(key);
+		}
 	}
 
 	/// Take back group `key`, handed out by an unordered read and never read, so a read hands
@@ -14019,12 +14906,18 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.hand_out(key, ordered),
 			Inner::Resume(resume, logical) => {
-				let delivered = &mut logical.record.delivered;
+				let record = &mut logical.record;
 				if ordered {
-					delivered.forget_below(key);
+					// What a copy gave up below the group is the reader's gap, reported before the
+					// group: taken first, since passing the keys below counts them handed out, and
+					// a copy reports none it counts so.
+					for (run, hole) in resume.take_drops_below(key, &record.delivered) {
+						record.pending.insert(run, Pending::own(hole));
+					}
+					record.delivered.forget_below(key);
 				}
-				delivered.insert(key);
-				resume.forget_past_budget(delivered);
+				record.delivered.insert(key);
+				resume.forget_past_budget(&mut record.delivered);
 			}
 		}
 	}
@@ -14049,6 +14942,15 @@ impl Subscriber {
 		}
 	}
 
+	/// The front's reader this subscriber resumes through.
+	#[cfg(all(test, feature = "async"))]
+	pub(super) fn resumed(&self) -> &super::resume::Subscriber {
+		match &self.inner {
+			Inner::Resume(resume, _) => resume,
+			Inner::Plain(_) => panic!("not a front's subscriber"),
+		}
+	}
+
 	/// How many runs of handed-out groups this subscriber remembers.
 	#[cfg(test)]
 	pub(super) fn delivered_runs(&self) -> usize {
@@ -14063,16 +14965,21 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				let window = &cursor.filter.window;
+				let state = &cursor.state;
 				let reader = Standing {
 					from,
 					handed,
 					held,
 					ranges: window.is_settled().then(|| window.groups().cloned()).flatten(),
 				};
-				let state = &cursor.state;
+				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
 				match cursor.misses.as_deref_mut() {
-					Some(misses) => cursor.record.settle(|| state.read().cache.clone(), misses, reader),
-					None => cursor.record.settle(|| state.read().cache.clone(), &mut (), reader),
+					Some(misses) => cursor
+						.record
+						.settle_with(|| state.read().cache.clone(), misses, reader, skips),
+					None => cursor
+						.record
+						.settle_with(|| state.read().cache.clone(), &mut (), reader, skips),
 				}
 			}
 			Inner::Resume(resume, logical) => {
@@ -14083,7 +14990,10 @@ impl Subscriber {
 					ranges: resume.ranges(),
 				};
 				let state = &logical.state;
-				logical.record.settle(|| state.read().cache.clone(), &mut (), reader)
+				let skips: Option<&dyn SkipLookup> = Some(&**resume);
+				logical
+					.record
+					.settle_with(|| state.read().cache.clone(), &mut (), reader, skips)
 			}
 		}
 	}
@@ -14119,14 +15029,35 @@ impl Subscriber {
 		}
 	}
 
+	/// Record `key` as final in `reported` when this subscriber is already tracking drops, so a
+	/// front's copy coalesces each handed-out group with the skipped runs between them without
+	/// adding runs to a copy that never polls drops.
+	pub(super) fn settle_if_dropping(&mut self, key: u64) {
+		let Some(end) = key.checked_add(1) else {
+			return;
+		};
+		match &mut self.inner {
+			Inner::Plain(cursor) if cursor.drops.is_some() => {
+				cursor.record.tell(key..end, Report::Final);
+			}
+			Inner::Resume(_, logical) if logical.dropping => {
+				logical.record.tell(key..end, Report::Final);
+			}
+			_ => {}
+		}
+	}
+
 	/// Rescan the track's recorded drops on the next drop poll, once delivery has widened below
 	/// where an earlier start held drops back.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn rescan_drops(&mut self) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.record.rescan = true,
-			// Each copy scans its own drops; the logical record holds none to rescan.
-			Inner::Resume(resume, _) => resume.rescan_drops(),
+			// Each copy scans its own drops, and the reader the skips its copies declared.
+			Inner::Resume(resume, logical) => {
+				logical.record.rescan = true;
+				resume.rescan_drops();
+			}
 		}
 	}
 
@@ -14233,11 +15164,32 @@ impl Subscriber {
 
 	/// Record `keys` as served or reported, so no cut or drop of them is reported again.
 	fn settle_range(&mut self, keys: ops::Range<u64>) {
-		let record = match &mut self.inner {
-			Inner::Plain(cursor) => &mut cursor.record,
-			Inner::Resume(_, logical) => &mut logical.record,
-		};
-		record.tell(keys, Report::Settled);
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.record.tell(keys, Report::Final);
+				// The walk parked on these keys may now pass them, and nothing notifies it.
+				idle::Idle::disarm(&mut cursor.idle);
+			}
+			Inner::Resume(resume, logical) => {
+				logical.record.tell(keys.clone(), Report::Final);
+				resume.settle_own(keys);
+			}
+		}
+	}
+
+	/// The ordered read reading this copy told `keys` as a gap. Where the track's own publisher
+	/// still owes them, this copy stops waiting on them (see [`Cursor::unanswered`]); a received
+	/// copy's live feed judges its own debt.
+	pub(super) fn settle_own(&mut self, keys: ops::Range<u64>) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				if cursor.state.read().own_publisher() {
+					cursor.record.tell(keys, Report::Final);
+					idle::Idle::disarm(&mut cursor.idle);
+				}
+			}
+			Inner::Resume(resume, _) => resume.settle_own(keys),
+		}
 	}
 
 	/// Pending while a waiting time start below `end` holds back a gap an [`Ordered`] read at
@@ -14281,7 +15233,7 @@ impl Subscriber {
 	/// Whether `other` was cloned from this subscriber (shares the same underlying state).
 	pub fn is_clone(&self, other: &Self) -> bool {
 		match (&self.inner, &other.inner) {
-			(Inner::Plain(a), Inner::Plain(b)) => a.state.same_channel(&b.state),
+			(Inner::Plain(a), Inner::Plain(b)) => a.state.is_clone(&b.state),
 			(Inner::Resume(a, _), Inner::Resume(b, _)) => a.subscription().same_channel(b.subscription()),
 			_ => false,
 		}
@@ -14363,10 +15315,24 @@ impl Subscriber {
 	/// pre-lite-07 wire's start does: the group containing it is out of range then. Likewise
 	/// while a live join waits on its upstream's answer or a group starting to place it: a
 	/// start answered before then names none for it, for good.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		self.poll_start_from(true, waiter)
+	}
+
+	/// [`Self::poll_start`] without the fill this cursor waits on: only where the source says
+	/// its feed starts, raised to the floor. A pre-lite-06 join at the latest group reaches
+	/// below its first group only for that, never for history a reader's fill asks.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	pub(crate) fn poll_declared_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		self.poll_start_from(false, waiter)
+	}
+
+	/// [`Self::poll_start`], lowered to the fill this cursor waits on if `fills`.
+	pub(super) fn poll_start_from(&mut self, fills: bool, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let cursor = match &mut self.inner {
 			Inner::Plain(cursor) => cursor,
-			Inner::Resume(resume, _) => return resume.poll_start(waiter),
+			Inner::Resume(resume, _) => return resume.poll_start(fills, waiter),
 		};
 		let start = ready!(Consumer::poll_state_start(&cursor.state, waiter));
 		cursor.sync();
@@ -14394,7 +15360,9 @@ impl Subscriber {
 			}
 		}
 		let start = start.map(|start| start.max(cursor.floor()));
-		let filling = cursor.misses.as_ref().and_then(|misses| misses.lowest());
+		let filling = (cursor.misses.as_ref())
+			.filter(|_| fills)
+			.and_then(|misses| misses.lowest());
 		Poll::Ready(match (start, filling) {
 			(Some(start), Some(filling)) => Some(start.min(filling)),
 			(start, filling) => start.or(filling),
@@ -14467,6 +15435,46 @@ impl Subscriber {
 		}
 	}
 
+	/// What this subscriber gave up below `below` and queued without judging anything anew, for
+	/// a front's ordered read about to pass those keys (see [`resume::Subscriber::take_drops_below`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn take_queued_drops(&mut self, below: u64) -> Vec<(ops::Range<u64>, Hole)> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let mut taken = Vec::new();
+				while let Poll::Ready(drop) = cursor.poll_drop(false, &kio::Waiter::noop()) {
+					taken.push(drop);
+				}
+				taken
+			}
+			Inner::Resume(resume, logical) => {
+				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending()).collect();
+				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
+				taken
+			}
+		}
+	}
+
+	/// Whether this subscriber reads the track's own publisher's copy, which holds every group
+	/// it produced and still keeps, so a range resolved here is what the source answers.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
+			Inner::Resume(resume, _) => resume.reads_source(waiter),
+		}
+	}
+
+	/// Where the source starts a range from `start`, below `end` when bounded, read on the
+	/// track's own publisher's copy (see [`Self::reads_source`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
+			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
+		}
+	}
+
 	/// Whether the copy this subscriber reads places a range only where its publisher would,
 	/// from that publisher's answer for it or groups proving it, so [`Self::resolved_keys`]
 	/// needs no other range answered first. `false` while a front's reader has no copy serving.
@@ -14531,7 +15539,7 @@ impl Subscriber {
 
 	/// The lowest group at or above `from` this subscriber's ranges and
 	/// [`Self::with_range`] floor cover, past the starts the publisher declared skipped
-	/// (see [`Producer::skip_groups`]) and those given up for good, `None` when none does:
+	/// (see [`Producer::skip_to`]) and those given up for good, `None` when none does:
 	/// the groups between are never read, so a reader waiting on each group in key need not
 	/// wait for them. A wire before lite-07 forwards a skip as such a drop. `Some` from there
 	/// while a live join waits on the first group, which can't say yet.
@@ -14560,7 +15568,7 @@ impl Subscriber {
 	}
 
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced
-	/// (see [`Producer::skip_groups`], which appending does between groups), so no group can
+	/// (see [`Producer::skip_to`], which appending does between groups), so no group can
 	/// arrive there: true for an empty range. This ignores the subscriber's ranges. A copy
 	/// knows only the skips its wire forwarded.
 	///
@@ -14606,7 +15614,7 @@ impl Subscriber {
 
 	/// When the latest group the track's cache holds at `keys` landed here, `None` when it
 	/// holds none: a group evicted since leaves no trace.
-	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().landed(keys),
 			Inner::Resume(resume, _) => resume.landed(keys),
@@ -14799,9 +15807,17 @@ impl Subscriber {
 			// Each copy reports to its own route; the logical record keeps one route's run from
 			// going out over what another's already settled.
 			Inner::Resume(resume, logical) => loop {
+				logical.dropping = true;
+				// What any copy declared skipped, one the front served before too, goes first: a
+				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
+				// as the serving copy giving up a gap it never received, goes out over none of it.
+				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
+					return Poll::Ready(next);
+				}
 				if let Some(next) = logical.record.next_pending() {
 					return Poll::Ready(next);
 				}
+				// Letting a copy go may keep its skips, which the next turn reports.
 				let (range, hole) = std::task::ready!(resume.poll_drop(&logical.record.delivered, probe, waiter));
 				logical.record.pending.insert(range, Pending::own(hole));
 			},
@@ -15000,6 +16016,7 @@ impl Subscriber {
 			false => channel.restate(subscription)?,
 		}
 		channel.stamp(since)?;
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15011,6 +16028,14 @@ impl Subscriber {
 		// Retire the gaps the ranges left behind now, not on the next read.
 		self.settle_record(None);
 		Ok(())
+	}
+
+	/// Count a fetch a change made live as a subscription and viewer from now on, its fetch
+	/// still counted. Once it counts as one, nothing changes that.
+	fn joined(&mut self) {
+		if self.stats_sub.is_none() && !self.preferences().read().fetches() {
+			self.stats_sub = Some(self.stats.subscribe());
+		}
 	}
 
 	/// Apply `edit` to this subscriber's preferences, costing the ranges it names: only the
@@ -15032,6 +16057,7 @@ impl Subscriber {
 		};
 		channel.edit(edit)?;
 		channel.stamp(since)?;
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15086,6 +16112,19 @@ impl Subscriber {
 			}
 			Inner::Resume(resume, _) => resume.poll_largest(seen, bounds, waiter),
 		}
+	}
+
+	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
+	/// is retrieved from upstream. `None` when the track ends before any group. Keep this
+	/// subscriber while reading the group, which carries no demand of its own: dropped, the
+	/// feed may end before the group's last frames arrive.
+	#[cfg(feature = "async")]
+	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
+		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
+			return Ok(None);
+		};
+		let track = self.consume().with_stats(self.stats.clone());
+		track.fetch_group(largest.group, None).await.map(Some)
 	}
 
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its
@@ -15150,7 +16189,7 @@ impl Subscriber {
 	}
 
 	/// How many keys just below `key` the publisher declared it never produced; see
-	/// [`Producer::skip_groups`].
+	/// [`Producer::skip_to`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
 		match &self.inner {
@@ -15213,7 +16252,7 @@ pub struct Refreshing {
 /// logical track is open, it asks the copy serving next, so only the logical track closing
 /// rejects it.
 struct Failover {
-	logical: kio::ConsumerWeak<TrackState>,
+	logical: kio::ConsumerPassive<TrackState>,
 	routes: super::resume::Consumer,
 	/// The route generation of the copy last asked.
 	asked: u64,
@@ -15266,7 +16305,7 @@ impl Failover {
 
 /// A caller's claim on a pending request: [`Refreshing`] without the parked waiter.
 struct Ticket {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	subscriptions: SubscriptionsLock,
 	epoch: u64,
 }
@@ -15289,7 +16328,7 @@ impl Refreshing {
 	}
 
 	/// A request on the logical track `logical`, asking the copy its routes serve.
-	fn front(logical: &kio::ConsumerWeak<TrackState>) -> Self {
+	fn front(logical: &kio::ConsumerPassive<TrackState>) -> Self {
 		let Some(routes) = logical.read().routes.clone() else {
 			return Self::done();
 		};
@@ -15393,7 +16432,7 @@ impl Drop for Ticket {
 /// reading a gap-free key needs.
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
-/// ahead, a read still waiting on it ends with [`Error::Old`] and the cursor moves on.
+/// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.
 ///
 /// # Gaps
 ///
@@ -15402,8 +16441,10 @@ impl Drop for Ticket {
 /// read first, until the same budget gives up on it. Without a budget (`None`, which a
 /// history or VOD read uses) it waits until the hole resolves. A group the track knows will never land costs nothing:
 /// one the publisher dropped, one that arrived and was since evicted or aborted, or one
-/// below where the feed starts. A locally produced track owes
-/// nothing, so there the cursor seeks to the lowest cached group in range.
+/// below where the feed starts. A locally produced track owes a key below its newest group
+/// only while a [`Requests`] handle may still create it, as a relay's copy of it does; once
+/// the last handle drops, those keys are skipped. Append, [`Producer::skip_to`], or
+/// [`Requests::skip_groups`] say a key will never come.
 ///
 /// An unlimited or long budget only avoids blocking where the feed signals its gaps:
 /// moq-lite, whose publisher sends `SUBSCRIBE_DROP` for every group it won't deliver, or an
@@ -15417,7 +16458,7 @@ impl Drop for Ticket {
 /// landed after the read passed its key (reported as `Old`). A gap carries the keys it
 /// spans and is returned once, after any group the read still owes below it and before
 /// the next group above it, or when the track ends. Keys the publisher declared skipped
-/// (see [`Producer::skip_groups`]) were never groups, so they are no gap;
+/// (see [`Producer::skip_to`]) were never groups, so they are no gap;
 /// [`Self::is_skipped`] answers for them.
 ///
 /// The budget is updatable mid-stream through [`Self::control`]. [`Duration::ZERO`] (the
@@ -15465,7 +16506,7 @@ pub enum Item {
 		/// When the latest of those groups landed here, `None` when none did or the cache
 		/// has since evicted it: a reader timing arrivals learns when what it never read came
 		/// in, such as a join's backlog skipped as stale.
-		landed: Option<crate::time::Instant>,
+		landed: Option<crate::clock::Instant>,
 	},
 }
 
@@ -15507,8 +16548,7 @@ impl Ordered {
 	/// Honors the group range set by [`Subscriber::with_range`] before [`Subscriber::ordered`]:
 	/// a group past the cap stays in the producer's cache and becomes eligible again if
 	/// the cap rises or is removed. Ranges that all end end the read once they are
-	/// accounted for, as for [`Subscriber::poll_recv_group`]. On a locally produced track that
-	/// includes a key below a group the producer created, which this read hands out first.
+	/// accounted for, as for [`Subscriber::poll_recv_group`].
 	/// Later reads return `Ok(None)` immediately too; widening the ranges with
 	/// [`Self::update`] resumes reading above the end the read passed (or the cap, when that
 	/// was lower), so a group created below that end afterward is never handed out.
@@ -15831,7 +16871,7 @@ impl Ordered {
 	}
 
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced
-	/// (see [`Producer::skip_groups`], which appending does between groups), so no group can
+	/// (see [`Producer::skip_to`], which appending does between groups), so no group can
 	/// arrive there: true for an empty range. Unlike the gaps, this ignores the ranges. A copy
 	/// knows only the skips its wire forwarded.
 	///
@@ -16013,6 +17053,8 @@ impl Request {
 	/// reaches the copy whose info is still in flight.
 	pub(super) fn routes(self, routes: super::resume::Consumer) -> Self {
 		if let Ok(mut state) = self.state.write() {
+			// What its copies declared skipped is billed to the logical track.
+			routes.bind_skips(&state.cache);
 			state.routes = Some(routes);
 		}
 		self
@@ -16057,7 +17099,7 @@ impl Request {
 
 	/// A [`Consumer`] for the eventual track, usable before the request is accepted.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.weak().consume_weak())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached
@@ -16069,7 +17111,7 @@ impl Request {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Join the eventual track's demand, for a request made through its broadcast.
@@ -16079,8 +17121,8 @@ impl Request {
 	}
 
 	/// Read the eventual track without joining its demand.
-	pub(super) fn peek(&self) -> kio::ConsumerWeak<TrackState> {
-		self.state.weak().consume_weak()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.passive().consume_passive()
 	}
 
 	/// Mark this request as taken by a dynamic handler, which alone decides its answer.
@@ -16292,6 +17334,7 @@ fn skips(state: &TrackState, groups: &ops::Range<u64>, found: &mut RangeSet<u64>
 mod test {
 	use super::*;
 	use crate::frame;
+	use crate::frame::Frame;
 	use crate::test_tracing::count_drop_warnings;
 	use std::time::Duration;
 
@@ -16321,14 +17364,53 @@ mod test {
 		Producer::new(Arc::new(broadcast::Info::default()), name, info)
 	}
 
+	/// A group a cursor admits is owed to it before the cursor picks it up, and to nobody once
+	/// the cursor took it and let it go.
+	#[test]
+	fn a_group_a_cursor_waits_for_is_owed_until_taken_and_left() {
+		let producer = track_producer("test", Info::timed());
+		let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::groups(1..2)]));
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		assert_eq!(
+			producer.owed_groups(0..3).len(),
+			1,
+			"the cursor has not picked it up yet"
+		);
+
+		let Poll::Ready(Ok(Some(taken))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
+			panic!("the cursor never took the group");
+		};
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		drop(taken);
+		assert!(producer.owed_groups(0..3).is_empty(), "its reader left");
+	}
+
+	/// A finished group is owed to nobody, though a reader still holds it: nothing more
+	/// arrives for it.
+	#[test]
+	fn a_finished_group_is_owed_to_nobody() {
+		let producer = track_producer("test", Info::timed());
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		let _reader = group.consume();
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		group.finish().unwrap();
+		assert!(producer.owed_groups(0..3).is_empty(), "it finished");
+	}
+
 	/// The runs of a range outside every whole group's span: a span that reaches past the
 	/// range's end leaves nothing of it, rather than a range read backwards.
 	#[test]
 	fn outside_spans_stops_at_a_span_past_the_range() {
 		let producer = Producer::new(Arc::new(broadcast::Info::default()), "test", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 10 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(10).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish_at(20).unwrap();
 		let state = producer.state.read();
@@ -16352,7 +17434,7 @@ mod test {
 		producer.drop_groups(15..25, StreamError::Cancel);
 		indexed();
 		// Still arriving, so the next drop ends it and covers it again.
-		let _recreated = producer.create_group(group::Info { start: 17 }).unwrap();
+		let _recreated = producer.create_empty(group::Info { start: 17 }).unwrap();
 		indexed();
 		producer.drop_groups(14..26, StreamError::Old);
 		indexed();
@@ -16405,7 +17487,7 @@ mod test {
 				match op {
 					0 => producer.drop_groups(groups, StreamError::Cancel),
 					1 => producer.skip_groups(groups),
-					2 => drop(producer.create_group(group::Info { start })),
+					2 => drop(producer.create_empty(group::Info { start })),
 					3 => producer.modify().unwrap().forget_drops(groups),
 					// Evict the first group held from `start`, as expiry does.
 					4 => {
@@ -16415,7 +17497,7 @@ mod test {
 						}
 					}
 					// A group at the last key that can start one, past every time but the last.
-					_ => drop(producer.create_group(group::Info { start: u64::MAX - 1 })),
+					_ => drop(producer.create_empty(group::Info { start: u64::MAX - 1 })),
 				}
 				check(&producer)?;
 			}
@@ -16491,11 +17573,11 @@ mod test {
 	fn a_final_drop_leaves_a_finished_group() {
 		let producer = track_producer("test", Info::default());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
-		let open = producer.create_group(group::Info { start: 1 }).unwrap();
+		let open = producer.create_empty(group::Info { start: 1 }).unwrap();
 		producer.drop_groups(0..2, StreamError::Cancel);
 
 		let drops: Vec<_> = producer.state.read().drops.iter().map(|(run, _)| run.clone()).collect();
@@ -16515,22 +17597,22 @@ mod test {
 		let consumer = producer.consume();
 		let mut lives = Vec::new();
 		for key in 0..2 {
-			let mut live = producer.create_group(group::Info { start: key }).unwrap();
+			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(1).unwrap();
-			live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+			live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 				.unwrap();
 			let fetch = consumer.fetch_group(key, None);
 			let request = dynamic.requested_fill_group().await.unwrap();
 			let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 			for payload in [&b"snapshot"[..], b"delta"] {
-				head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+				head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 					.unwrap();
 			}
 			head.finish().unwrap();
 			fetch.await.unwrap();
 			lives.push(live);
 		}
-		lives.pop().unwrap().abort(Error::Cancel).unwrap();
+		lives.pop().unwrap().abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		producer.drop_groups(0..1, StreamError::App(5));
 		producer.give_up(1..2, Hole::stale(Duration::from_millis(500)));
@@ -16550,14 +17632,14 @@ mod test {
 	async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer) {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		let _fetch = consumer.fetch_group(0, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"snapshot"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
 			.unwrap();
 		(live, head)
 	}
@@ -16579,7 +17661,7 @@ mod test {
 			assert!(state.given_up(0).is_none());
 		}
 
-		head.abort(Error::Cancel).unwrap();
+		head.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let state = producer.state.read();
 		assert!(state.lookup[&0].is_read(), "a reader is handed the drop");
 		assert!(matches!(state.given_up(0), Some(Error::Stream(StreamError::Old))));
@@ -16597,7 +17679,7 @@ mod test {
 		producer.drop_groups(0..1, StreamError::Old);
 		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
 
-		head.abort(Error::Cancel).unwrap();
+		head.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		match sub.poll_drop(&kio::Waiter::noop()) {
 			Poll::Ready((run, hole)) => {
 				assert_eq!(run, 0..1);
@@ -16617,8 +17699,8 @@ mod test {
 		let live = live.finish().unwrap();
 
 		producer.drop_groups(0..1, StreamError::Old);
-		head.abort(Error::Cancel).unwrap();
-		live.abort(Error::Evicted).unwrap();
+		head.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		live.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		let state = producer.state.read();
 		assert!(state.drops.iter().next().is_none());
 		assert!(state.given_up(0).is_none());
@@ -16633,7 +17715,7 @@ mod test {
 		let (_live, mut head) = arriving_head(&producer).await;
 
 		producer.drop_groups(0..1, StreamError::Old);
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"delta"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		let head = head.finish().unwrap();
 		{
@@ -16645,7 +17727,7 @@ mod test {
 		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
 		assert_eq!(sub.assert_group().start, 0);
 
-		head.abort(Error::Evicted).unwrap();
+		head.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		assert!(
 			producer.state.read().given_up(0).is_none(),
 			"a freed head was still whole"
@@ -16666,7 +17748,7 @@ mod test {
 		let feed = producer.consume();
 		let waiter = kio::Waiter::noop();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -16751,7 +17833,7 @@ mod test {
 		);
 
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
 			.unwrap();
 		assert_eq!(producer.largest(), Some(Position { group: 0, frame: 0 }));
 		assert!(
@@ -16760,10 +17842,10 @@ mod test {
 		);
 
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"b"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"b"[..]))
 			.unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"c"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"c"[..]))
 			.unwrap();
 		assert_eq!(subscriber.largest().await, Some(Position { group: 0, frame: 2 }));
 
@@ -16780,13 +17862,13 @@ mod test {
 	fn a_late_group_below_the_largest_changes_nothing() {
 		let mut producer = track_producer("test", Info::default());
 		let noop = kio::Waiter::noop();
-		let mut framed = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut framed = producer.create_empty(group::Info { start: 2 }).unwrap();
 		framed
-			.write_frame(crate::Timestamp::unscaled(framed.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(framed.start), &b"a"[..]))
 			.unwrap();
 		framed.finish().unwrap();
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -16797,8 +17879,8 @@ mod test {
 		assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 
 		// Late content below the end is still admitted; it just isn't the largest.
-		let mut late = producer.create_group(group::Info { start: 4 }).unwrap();
-		late.write_frame(crate::Timestamp::unscaled(late.start), &b"b"[..])
+		let mut late = producer.create_empty(group::Info { start: 4 }).unwrap();
+		late.write_frame(Frame::new(crate::Timestamp::unscaled(late.start), &b"b"[..]))
 			.unwrap();
 		assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 		let mut fresh = producer.consume();
@@ -16811,11 +17893,11 @@ mod test {
 	fn a_recreated_largest_group_is_reported_before_the_end() {
 		let mut producer = track_producer("test", Info::default());
 		let noop = kio::Waiter::noop();
-		let mut first = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
 		first
-			.write_frame(crate::Timestamp::unscaled(first.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), &b"a"[..]))
 			.unwrap();
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		producer.finish_at(Position::group(1)).unwrap();
 
 		let mut reader = producer.consume();
@@ -16825,10 +17907,10 @@ mod test {
 			"the aborted group can be recreated"
 		);
 
-		let mut again = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut again = producer.create_empty(group::Info { start: 0 }).unwrap();
 		for payload in [&b"a"[..], b"b"] {
 			again
-				.write_frame(crate::Timestamp::unscaled(again.start), payload)
+				.write_frame(Frame::new(crate::Timestamp::unscaled(again.start), payload))
 				.unwrap();
 		}
 		assert_eq!(
@@ -16847,9 +17929,9 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let noop = kio::Waiter::noop();
-		let mut first = producer.create_group(group::Info { start: 0 }).unwrap();
-		first.write_frame(first.key_time(), &b"a"[..]).unwrap();
-		first.abort(Error::Cancel).unwrap();
+		let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
+		first.write_frame(Frame::new(first.key_time(), &b"a"[..])).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		producer.finish_at(Position::group(1)).unwrap();
 
 		let mut reader = producer.consume();
@@ -16868,7 +17950,7 @@ mod test {
 			.accept(Info::timed())
 			.unwrap()
 			.expect("a fresh group");
-		bounded.write_frame(bounded.key_time(), &b"a"[..]).unwrap();
+		bounded.write_frame(Frame::new(bounded.key_time(), &b"a"[..])).unwrap();
 		bounded.finish().unwrap();
 		fetch.await.unwrap();
 		assert!(
@@ -16885,7 +17967,7 @@ mod test {
 		let noop = kio::Waiter::noop();
 		let mut first = producer.append_next().unwrap();
 		first
-			.write_frame(crate::Timestamp::unscaled(first.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), &b"a"[..]))
 			.unwrap();
 		first.finish().unwrap();
 		let empty = producer.append_next().unwrap();
@@ -16899,7 +17981,7 @@ mod test {
 
 		empty.finish().unwrap();
 		let mut next = producer.append_next().unwrap();
-		next.write_frame(crate::Timestamp::unscaled(next.start), &b"b"[..])
+		next.write_frame(Frame::new(crate::Timestamp::unscaled(next.start), &b"b"[..]))
 			.unwrap();
 
 		// It holds both, so the newer goes first.
@@ -16931,7 +18013,7 @@ mod test {
 		let mut subscriber = producer.subscribe(replay());
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
 			.unwrap();
 		let noop = kio::Waiter::noop();
 		assert_eq!(
@@ -16945,7 +18027,7 @@ mod test {
 			"the open group can still grow"
 		);
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"b"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"b"[..]))
 			.unwrap();
 		assert_eq!(
 			subscriber.poll_largest(&noop),
@@ -16977,9 +18059,9 @@ mod test {
 
 		// An older report or frame does not move it back.
 		producer.report_largest(Position { group: 7, frame: 1 }, false);
-		let mut _open = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut _open = producer.create_empty(group::Info { start: 2 }).unwrap();
 		_open
-			.write_frame(crate::Timestamp::unscaled(_open.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(_open.start), &b"a"[..]))
 			.unwrap();
 		assert!(subscriber.largest().now_or_never().is_none());
 
@@ -17038,10 +18120,10 @@ mod test {
 
 	/// Write group `key` with `frames` frames, left open.
 	fn framed(producer: &Producer, key: u64, frames: usize) -> group::Producer {
-		let mut group = producer.create_group(group::Info { start: key }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		for _ in 0..frames {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 		}
 		group
@@ -17112,13 +18194,15 @@ mod test {
 		assert_eq!(read_groups(|waiter| ordered.poll_next_group(waiter)), want);
 	}
 
-	/// A time end between two groups ends an ordered read once the track's own publisher
-	/// created a group past it, waking the read parked there: handing that group out would have
-	/// passed the starts between. An arrival read keeps waiting, since the publisher may still
-	/// create a group between, until it says it won't (see the next test).
+	/// A time end between two created groups ends neither read while the track's own
+	/// publisher may still create a key below it, even once it created a group past it: a
+	/// relayed read waits the same. Once it skips the keys left, both end (see the next test for
+	/// an appending publisher, which skips them as it goes).
 	#[test]
-	fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
+	fn a_time_end_between_created_groups_waits_for_the_keys_below_it() {
 		let producer = track_producer("test", None);
+		// Held, so the publisher may still create a key below its newest group.
+		let _requests = producer.requests();
 		let range = Range {
 			start: crate::track::Start::Time(1_500),
 			end: Some(1_999),
@@ -17132,28 +18216,21 @@ mod test {
 		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_000));
 		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_000));
 
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
-		assert!(
-			ordered.poll_next_group(&waiter).is_pending(),
-			"a group may still come below the end"
-		);
 		let _past = framed(&producer, 2_000, 1).finish().unwrap();
-		assert!(woken.load(Ordering::SeqCst), "the group past the end wakes the read");
-		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		assert!(ordered.poll_next_group(&noop).is_pending(), "1001 may still be created");
 		assert!(arrival.poll_recv_group(&noop).is_pending(), "1500 may still be created");
-		// The ended read passed every key below its end: a group created there now is late.
-		let _late = framed(&producer, 1_500, 1).finish().unwrap();
-		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		let _between = framed(&producer, 1_500, 1).finish().unwrap();
 		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
+		assert!(ordered.poll_next_group(&noop).is_pending(), "1001 may still be created");
 
-		// A group created between before a read reaches the end is still read. The time start
-		// now resolves to 1500, which contains it.
-		let mut later = bounded().ordered();
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
-		let _between = framed(&producer, 1_600, 1).finish().unwrap();
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_600));
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		producer.skip_groups(1_001..1_500);
+		producer.skip_groups(1_501..2_000);
+		// A live waiter, since the skip settles the fill the reader asked as it polls.
+		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken))));
+		assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
+		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(None))));
 	}
 
 	/// An appending publisher says it will not go back, so the starts between its groups are
@@ -17162,8 +18239,10 @@ mod test {
 	fn a_time_end_between_appended_groups_ends_either_read() {
 		let producer = track_producer("test", None);
 		for key in [1_000, 2_000] {
-			let mut group = producer.append_group(crate::Timestamp::unscaled(key)).unwrap();
-			group.write_frame(crate::Timestamp::unscaled(key), &b"x"[..]).unwrap();
+			let mut group = producer.append_empty(crate::Timestamp::unscaled(key)).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		let range = Range {
@@ -17268,7 +18347,7 @@ mod test {
 		assert!(reader.poll_drop(&waiter).is_pending());
 		producer.drop_groups(5..6, StreamError::Cancel);
 		assert!(reader.poll_drop(&waiter).is_pending(), "outside the range");
-		let _group = producer.create_group(group::Info { start: 3 }).unwrap();
+		let _group = producer.create_empty(group::Info { start: 3 }).unwrap();
 		assert_eq!(
 			reader.poll_drop(&waiter),
 			Poll::Ready((5..6, Hole::drop(StreamError::Cancel))),
@@ -17281,11 +18360,11 @@ mod test {
 	#[test]
 	fn a_group_missing_its_head_lags() {
 		let producer = track_producer("test", Info::default());
-		let mut headless = producer.create_group(group::Info { start: 4 }).unwrap();
+		let mut headless = producer.create_empty(group::Info { start: 4 }).unwrap();
 		headless.start_at(2).unwrap();
 		for _ in 0..3 {
 			headless
-				.write_frame(crate::Timestamp::unscaled(headless.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(headless.start), &b"x"[..]))
 				.unwrap();
 		}
 		headless.finish().unwrap();
@@ -17305,10 +18384,10 @@ mod test {
 	fn a_group_missing_its_head_fetches_it() {
 		let producer = track_producer("test", Info::default());
 		let requests = producer.requests();
-		let mut headless = producer.create_group(group::Info { start: 4 }).unwrap();
+		let mut headless = producer.create_empty(group::Info { start: 4 }).unwrap();
 		headless.start_at(2).unwrap();
 		headless
-			.write_frame(crate::Timestamp::unscaled(headless.start), &b"tail"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(headless.start), &b"tail"[..]))
 			.unwrap();
 		headless.finish().unwrap();
 
@@ -17325,7 +18404,9 @@ mod test {
 		assert_eq!((fill.key(), fill.frame_start()), (4, 0), "asks for the head");
 		let mut whole = fill.accept(Info::default()).unwrap().unwrap();
 		for payload in [&b"head0"[..], b"head1", b"tail"] {
-			whole.write_frame(crate::Timestamp::unscaled(4), payload).unwrap();
+			whole
+				.write_frame(Frame::new(crate::Timestamp::unscaled(4), payload))
+				.unwrap();
 		}
 		whole.finish().unwrap();
 
@@ -17554,11 +18635,13 @@ mod test {
 			again: AtomicBool::new(false),
 			known: AtomicBool::new(false),
 		});
-		let mut group = producer.create_group(group::Info { start: 5 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
 		std::task::Wake::wake_by_ref(&repoll);
 		assert!(!repoll.known.load(Ordering::SeqCst), "a frameless header shows no edge");
 
-		group.write_frame(crate::Timestamp::unscaled(5), &b"x"[..]).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::unscaled(5), &b"x"[..]))
+			.unwrap();
 		assert!(repoll.known.load(Ordering::SeqCst), "the first frame wakes the reader");
 		// The waiter's waker holds the reader: drop it to free both.
 		repoll.reader.lock().unwrap().1 = None;
@@ -17674,9 +18757,9 @@ mod test {
 	/// Append the next 500 ms group, presenting at its start.
 	fn append_half_second(producer: &mut Producer) -> u64 {
 		let start = producer.state.read().latest_group.map_or(0, |latest| latest + 500);
-		let mut group = producer.create_group(group::Info { start }).unwrap();
+		let mut group = producer.create_empty(group::Info { start }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		start
@@ -17714,9 +18797,9 @@ mod test {
 
 		// Measured from the newest frame, not the latest group's start.
 		let producer = half_second_groups();
-		let mut group = producer.create_group(group::Info { start: 5500 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 5500 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(5900).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(5900).unwrap(), &b"x"[..]))
 			.unwrap();
 		let mut reader = producer.subscribe(joining(Range::ALL, Duration::from_secs(2)));
 		assert_eq!(ready_groups(&mut reader), vec![5500, 5000, 4500, 4000, 3500]);
@@ -17831,9 +18914,9 @@ mod test {
 		producer.received();
 		producer.starts_at_keys();
 		for key in 0..10 {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(key * 500).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(key * 500).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -17852,13 +18935,13 @@ mod test {
 		producer.received();
 		producer.starts_at_keys();
 		let groups: Vec<_> = (0..10)
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		let mut reader = producer.subscribe(joining(Range::ALL, Duration::from_secs(2)));
 		assert_eq!(ready_groups(&mut reader), Vec::<u64>::new(), "nothing to measure by");
 		for (key, mut group) in (0..).zip(groups) {
 			group
-				.write_frame(Timestamp::from_millis(key * 500).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(key * 500).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -17875,11 +18958,11 @@ mod test {
 		for _ in (0..=2500).step_by(500) {
 			append_half_second(&mut producer);
 		}
-		let aborted = producer.create_group(group::Info { start: 3000 }).unwrap();
-		aborted.abort(Error::Cancel).unwrap();
-		let mut group = producer.create_group(group::Info { start: 3500 }).unwrap();
+		let aborted = producer.create_empty(group::Info { start: 3000 }).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 3500 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(3500).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(3500).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		for _ in (4000..=5000).step_by(500) {
@@ -17895,9 +18978,9 @@ mod test {
 	fn a_live_join_rounds_its_min_age_up_to_whole_ticks() {
 		let producer = track_producer("test", Info::timed());
 		for start in 0..=2 {
-			let mut group = producer.create_group(group::Info { start }).unwrap();
+			let mut group = producer.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -17910,8 +18993,8 @@ mod test {
 	#[test]
 	fn a_live_join_measures_from_groups_still_held() {
 		let producer = half_second_groups();
-		let aborted = producer.create_group(group::Info { start: 10_000 }).unwrap();
-		aborted.abort(Error::Cancel).unwrap();
+		let aborted = producer.create_empty(group::Info { start: 10_000 }).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let mut reader = producer.subscribe(joining(Range::ALL, Duration::from_secs(2)));
 		assert_eq!(ready_groups(&mut reader).last(), Some(&3000));
 	}
@@ -18032,12 +19115,12 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for (object, ok) in [(50, false), (100, true)] {
 			let mut producer = track_producer("test", None);
-			let mut group = producer.create_group(group::Info { start: 2 }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 			group.set_wire(wire.clone()).unwrap();
 			for id in [0, 100] {
 				let mut frame = group
@@ -18091,7 +19174,7 @@ mod test {
 				values: Vec::new(),
 			}));
 			let producer = track_producer("test", info);
-			let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 			group.start_at(3).unwrap();
 			group
 				.set_wire(group::Wire {
@@ -18100,7 +19183,7 @@ mod test {
 					first_id: 3,
 					extensions: true,
 					has_end: false,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -18136,13 +19219,13 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		// A group of `objects` objects 0.., then its END_OF_GROUP, offered each answer.
 		for (objects, object, ok) in [(1, 0, true), (1, 1, true), (2, 0, false), (2, 1, true)] {
 			let mut producer = track_producer("test", None);
-			let mut group = producer.create_group(group::Info { start: 2 }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 			group.set_wire(wire.clone()).unwrap();
 			for id in 0..objects {
 				let mut frame = group
@@ -18241,9 +19324,9 @@ mod test {
 	async fn dropped_group_writer_aborts_and_releases_its_cached_copy() {
 		let pool = cache::Pool::unbounded();
 		let producer = track_producer_pooled("test", pool.clone());
-		let mut group = producer.create_group(group::Info { start: 3 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		let mut reader = group.consume();
 		assert!(pool.used() > 0);
@@ -18263,9 +19346,9 @@ mod test {
 	#[kio::test]
 	async fn dropped_group_writer_is_absent_and_its_key_can_be_recreated() {
 		let producer = track_producer("test", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 3 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		drop(group);
 
@@ -18279,10 +19362,10 @@ mod test {
 			Poll::Ready(Err(Error::Dropped))
 		));
 		let mut replacement = producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.expect("the dead copy is replaceable");
 		replacement
-			.write_frame(replacement.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(replacement.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		replacement.finish().unwrap();
 		let mut later = producer.subscribe(Subscription::default().with_range(0..));
@@ -18296,9 +19379,9 @@ mod test {
 	async fn dropped_group_writer_preserves_the_committed_resume_position() {
 		let producer = track_producer("test", Info::timed());
 		let consumer = producer.consume();
-		let mut group = producer.create_group(group::Info { start: 3 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		let handle = group.handle();
 		let _partial = group
@@ -18322,7 +19405,7 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 		let fetch = consumer.fetch_group(u64::MAX, None).now_or_never();
-		assert!(matches!(fetch, Some(Err(Error::NotFound))));
+		assert!(matches!(fetch, Some(Err(Error::Stream(StreamError::NotFound)))));
 		assert!(dynamic.requested_fill().now_or_never().is_none(), "nothing to fill");
 	}
 
@@ -18369,18 +19452,18 @@ mod test {
 	#[cfg(feature = "async")]
 	async fn aging_out_a_finished_group_keeps_the_clean_end() {
 		let producer = track_producer("test", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		let mut consumer = group.consume();
 
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"hello".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
 			.unwrap();
 		assert_eq!(consumer.next_frame().await.unwrap().unwrap().size, 5);
 
 		// The group stays open well past the LRU window, then the next period starts.
 		elapse(&producer, cache::DEFAULT_EXPIRY * 2);
 		group.finish().unwrap();
-		let _next = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _next = producer.create_empty(group::Info { start: 1 }).unwrap();
 
 		assert!(consumer.next_frame().await.unwrap().is_none());
 	}
@@ -18395,15 +19478,17 @@ mod test {
 		let mut subscriber = producer.subscribe(None);
 
 		// A finished group with one frame per step of the read loop below.
-		let mut group = producer.create_group(0u64.into()).unwrap();
+		let mut group = producer.create_empty(0u64.into()).unwrap();
 		for _ in 0..10 {
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut reading = subscriber.assert_group();
 
 		// A sibling written at the same time that nobody ever reads.
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 
 		// Each step stays well inside the retention window, but the whole read
 		// spans several windows. New groups keep the expiry scan running.
@@ -18414,7 +19499,7 @@ mod test {
 				matches!(frame, Ok(Some(_))),
 				"an actively-read group must not expire mid-read (step {seq})"
 			);
-			producer.create_group(seq.into()).unwrap().finish().unwrap();
+			producer.create_empty(seq.into()).unwrap().finish().unwrap();
 		}
 
 		let state = producer.state.read();
@@ -18432,9 +19517,11 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 
-		let mut group = producer.create_group(0u64.into()).unwrap();
+		let mut group = producer.create_empty(0u64.into()).unwrap();
 		for _ in 0..20 {
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut reading = subscriber.assert_group();
@@ -18448,7 +19535,7 @@ mod test {
 				matches!(frame, Ok(Some(_))),
 				"a slow prefetch reader must not expire mid-read (step {seq})"
 			);
-			producer.create_group(seq.into()).unwrap().finish().unwrap();
+			producer.create_empty(seq.into()).unwrap().finish().unwrap();
 		}
 	}
 
@@ -18461,11 +19548,13 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 
-		let mut group = producer.create_group(0u64.into()).unwrap();
-		group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+		let mut group = producer.create_empty(0u64.into()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+			.unwrap();
 		group.finish().unwrap();
 		// A second group so seq 0 leaves the protected live edge.
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 
 		// Deliver just inside the window: the delivery stamps the group.
 		elapse(&producer, cache::DEFAULT_EXPIRY - Duration::from_secs(1));
@@ -18474,7 +19563,7 @@ mod test {
 		// Almost another full window passes: far beyond the write, inside the
 		// delivery stamp. The new group runs the expiry scan.
 		elapse(&producer, cache::DEFAULT_EXPIRY - Duration::from_secs(1));
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
 
 		let frame = reading.read_frame().await.unwrap();
 		assert!(frame.is_some(), "a just-delivered group must not expire unread");
@@ -18486,9 +19575,9 @@ mod test {
 	#[test]
 	fn streaming_frame_writes_keep_the_group_alive() {
 		let producer = track_producer("test", Info::timed());
-		let straggler = producer.create_group(0u64.into()).unwrap();
+		let straggler = producer.create_empty(0u64.into()).unwrap();
 		// The live edge moves on, so the straggler is demoted and expirable.
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 
 		let mut frame = straggler
 			.create_frame(frame::Info {
@@ -18501,7 +19590,7 @@ mod test {
 		for seq in 2..12u64 {
 			elapse(&producer, cache::DEFAULT_EXPIRY / 2);
 			frame.write(bytes::Bytes::from_static(b"x")).unwrap();
-			producer.create_group(seq.into()).unwrap().finish().unwrap();
+			producer.create_empty(seq.into()).unwrap().finish().unwrap();
 		}
 		let straggler = frame.finish().unwrap();
 		straggler.finish().unwrap();
@@ -18520,9 +19609,9 @@ mod test {
 	#[test]
 	fn coalesced_frame_completion_keeps_the_group_alive() {
 		let producer = track_producer("test", Info::timed());
-		let straggler = producer.create_group(0u64.into()).unwrap();
+		let straggler = producer.create_empty(0u64.into()).unwrap();
 		// The live edge moves on, so the straggler is demoted and expirable.
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 
 		let mut frame = straggler
 			.create_frame(frame::Info {
@@ -18540,7 +19629,7 @@ mod test {
 		straggler.finish().unwrap();
 
 		// A new group runs the expiry scan.
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
 
 		let state = producer.state.read();
 		assert!(
@@ -18559,8 +19648,10 @@ mod test {
 		subscriber.set_range(..1);
 
 		for seq in 0..2u64 {
-			let mut group = producer.create_group(seq.into()).unwrap();
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			let mut group = producer.create_empty(seq.into()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -18577,7 +19668,7 @@ mod test {
 		// Almost another full window passes: far beyond the write, inside the
 		// re-offer stamp. The new group runs the expiry scan.
 		elapse(&producer, cache::DEFAULT_EXPIRY - Duration::from_secs(1));
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
 
 		let frame = reading.read_frame().await.unwrap();
 		assert!(frame.is_some(), "a just-re-offered group must not expire unread");
@@ -18613,7 +19704,7 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default()).with_range(high..);
 		let waiter = kio::Waiter::noop();
 		producer
-			.create_group(group::Info { start: high })
+			.create_empty(group::Info { start: high })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -18626,7 +19717,7 @@ mod test {
 		for key in 0..n {
 			elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -18719,7 +19810,9 @@ mod test {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 		let producer = track_producer_pooled("test", pool.clone());
 		let mut stalled = producer.append_next().unwrap(); // seq 0, left open
-		stalled.write_frame(stalled.key_time(), b"x".as_slice()).unwrap();
+		stalled
+			.write_frame(Frame::new(stalled.key_time(), b"x".as_slice()))
+			.unwrap();
 		let _open = producer.append_next().unwrap(); // seq 1, the live edge
 
 		elapse(&producer, Duration::from_secs(2));
@@ -18741,7 +19834,9 @@ mod test {
 		);
 		let producer = track_producer_pooled("test", pool.clone());
 		let mut group = producer.append_next().unwrap();
-		group.write_frame(group.key_time(), b"first".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"first".as_slice()))
+			.unwrap();
 		let _open = producer.append_next().unwrap();
 		// Activity written while cleanup was idle gets the new supplied time.
 		let later = now.saturating_add(Duration::from_secs(60));
@@ -18787,7 +19882,9 @@ mod test {
 		let mut _open = Vec::new();
 		for _ in 0..backlog {
 			let mut group = producer.append_next().unwrap();
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			_open.push(group);
 		}
 		let _open = producer.append_next().unwrap(); // the live edge, always protected
@@ -18823,7 +19920,7 @@ mod test {
 		let mut live = producer.append_next().unwrap(); // seq 1
 
 		elapse(&producer, Duration::from_secs(2));
-		live.write_frame(live.key_time(), b"x".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
 
 		let expired = !producer.state.read().lookup.contains_key(&0);
 		assert!(expired, "a small frame write runs expiry");
@@ -18849,12 +19946,12 @@ mod test {
 		let mut follower = producer.subscribe(replay());
 		let noop = kio::Waiter::noop();
 		assert_eq!(follower.poll_largest(&noop), Poll::Ready(Some(Position::group(1))));
-		live.write_frame(live.key_time(), b"x".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
 		let advanced = Arc::new(AtomicBool::new(false));
 		let largest = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(advanced.clone()))));
 		assert!(follower.poll_largest(&largest).is_pending());
 
-		live.write_frame(live.key_time(), b"y".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"y".as_slice())).unwrap();
 		assert!(
 			!woken.load(Ordering::SeqCst),
 			"a no-op expiry scan must not wake track consumers"
@@ -18962,7 +20059,8 @@ mod test {
 			}
 			let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 			let mut held = producer.append_next().unwrap();
-			held.write_frame(at, bytes::Bytes::from_static(b"x")).unwrap();
+			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			let mut reading = subscriber.assert_group();
 			assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
@@ -18991,7 +20089,10 @@ mod test {
 				"{info:?} primed={primed}: the wall deadline never fired"
 			);
 			let result = reading.poll_read_frame(&waiter);
-			assert!(matches!(result, Poll::Ready(Err(Error::Old))), "{info:?}: {result:?}");
+			assert!(
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+				"{info:?}: {result:?}"
+			);
 		}
 	}
 
@@ -19002,11 +20103,11 @@ mod test {
 	fn the_next_group_in_range_passes_over_skips() {
 		let producer = track_producer("test", Info::default().with_max_age(None));
 		let subscriber = producer.subscribe(Subscription::default());
-		producer.append_group(Timestamp::unscaled(0)).unwrap().finish().unwrap();
+		producer.append_empty(Timestamp::unscaled(0)).unwrap().finish().unwrap();
 		assert_eq!(subscriber.next_in_range(1), Some(1), "nothing skipped yet");
 		assert!(!subscriber.is_skipped(1..2));
 		producer
-			.append_group(Timestamp::unscaled(10))
+			.append_empty(Timestamp::unscaled(10))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -19035,9 +20136,9 @@ mod test {
 	async fn a_whole_group_ages_only_once_it_ends() {
 		let producer = track_producer("test", Info::timed().with_max_age(Duration::ZERO));
 		elapse(&producer, Duration::ZERO);
-		let mut group = producer.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+		let mut group = producer.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
 		group
-			.write_frame(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish_at(40).unwrap();
 
@@ -19047,7 +20148,11 @@ mod test {
 		assert!(fetched.is_ok(), "before its end: {:?}", fetched.err());
 		elapse(&producer, Duration::from_millis(1));
 		let fetched = consumer.fetch_group(0, None).now_or_never().unwrap();
-		assert!(matches!(fetched, Err(Error::Old)), "{:?}", fetched.err());
+		assert!(
+			matches!(fetched, Err(Error::Stream(StreamError::Old))),
+			"{:?}",
+			fetched.err()
+		);
 	}
 
 	/// A successor whose header landed but whose first frame never does still starts the
@@ -19062,14 +20167,15 @@ mod test {
 			elapse(&producer, Duration::ZERO);
 			let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 			let mut held = producer.append_next().unwrap();
-			held.write_frame(at, bytes::Bytes::from_static(b"x")).unwrap();
+			held.write_frame(Frame::new(at, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			let mut reading = subscriber.assert_group();
 			assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 			let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
 			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
 			assert!(reading.poll_read_frame(&waiter).is_pending());
-			let _successor = producer.create_group(group::Info { start: 1 }).unwrap();
+			let _successor = producer.create_empty(group::Info { start: 1 }).unwrap();
 			assert!(
 				woken.swap(false, Ordering::SeqCst),
 				"{info:?}: the header never woke the read"
@@ -19081,7 +20187,10 @@ mod test {
 			elapse(&producer, Duration::from_millis(100));
 			assert!(woken.load(Ordering::SeqCst), "{info:?}: the wall deadline never fired");
 			let result = reading.poll_read_frame(&waiter);
-			assert!(matches!(result, Poll::Ready(Err(Error::Old))), "{info:?}: {result:?}");
+			assert!(
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+				"{info:?}: {result:?}"
+			);
 		}
 	}
 
@@ -19177,7 +20286,7 @@ mod test {
 
 		let failed = producer.append_next().unwrap();
 		assert_eq!(expired(&mut held), [false; 2], "the successor is recorded");
-		failed.abort(Error::Cancel).unwrap();
+		failed.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let replacement = Duration::from_secs(10);
 		elapse(&producer, replacement);
 		append_frozen(&mut producer);
@@ -19282,11 +20391,11 @@ mod test {
 		let mut producer = track_producer_pooled("test", pool.clone());
 		for millis in [1000, 2000, 3000] {
 			producer
-				.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		producer
-			.create_group(group::Info { start: 4000 })
+			.create_empty(group::Info { start: 4000 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -19352,9 +20461,9 @@ mod test {
 		producer.received();
 		producer.starts_at_keys();
 		for key in 1..=3 {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(key * 1000).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(key * 1000).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -19372,7 +20481,7 @@ mod test {
 		pool.sweep();
 		pool.step(cache::DEFAULT_EXPIRY / 2);
 		producer
-			.create_group(group::Info { start: 4 })
+			.create_empty(group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -19524,7 +20633,7 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		assert!(guard.protects(0));
-		guard.reject(Error::NotFound, None);
+		guard.reject(Error::Stream(StreamError::NotFound), None);
 		assert!(!guard.protects(0));
 		assert!(
 			guard.evict.iter().any(|(key, _)| *key == 0),
@@ -19711,7 +20820,10 @@ mod test {
 	fn append_at(producer: &mut Producer, millis: u64) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(millis).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -19722,7 +20834,7 @@ mod test {
 	fn append_frozen(producer: &mut Producer) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -19751,16 +20863,22 @@ mod test {
 		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(400)));
 		append_at(&mut producer, 0);
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Timestamp::from_millis(500).unwrap(), bytes::Bytes::from_static(b"x"))
-			.unwrap();
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(500).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 
 		producer.set_idle();
-		open.abort(Error::Cancel).unwrap();
+		open.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
-		let mut answer = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut answer = producer.create_empty(group::Info { start: 2 }).unwrap();
 		producer.set_live(Some(Position::group(2)), Some(false), None).unwrap();
 		answer
-			.write_frame(Timestamp::from_millis(533).unwrap(), bytes::Bytes::from_static(b""))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(533).unwrap(),
+				bytes::Bytes::from_static(b""),
+			))
 			.unwrap();
 
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(400)));
@@ -19836,7 +20954,7 @@ mod test {
 			for key in 3..6 {
 				let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -19899,7 +21017,7 @@ mod test {
 		for key in 3..6 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -20024,20 +21142,26 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		append_at(&mut producer, 0);
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x"))
-			.unwrap();
+		open.write_frame(Frame::new(
+			Timestamp::from_millis(1000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 
 		producer.set_idle();
-		open.abort(Error::Cancel).unwrap();
+		open.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		let mut subscriber = producer.subscribe(replay());
 		let waiter = kio::Waiter::noop();
 		assert!(subscriber.poll_drop(&waiter).is_pending(), "nothing was given up");
 
-		let mut again = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut again = producer.create_empty(group::Info { start: 1 }).unwrap();
 		producer.set_live(Some(Position::group(1)), Some(false), None).unwrap();
 		again
-			.write_frame(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert_eq!(drain(&mut subscriber), vec![1, 0]);
 		assert!(subscriber.poll_drop(&waiter).is_pending(), "nothing was given up");
@@ -20110,8 +21234,11 @@ mod test {
 		append_at(&mut producer, 0);
 		append_at(&mut producer, 1000);
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"a"))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"a"),
+		))
+		.unwrap();
 
 		// Oldest first, so the catch-up starts behind the edge.
 		let mut subscriber = producer.subscribe(
@@ -20126,8 +21253,11 @@ mod test {
 
 		// The edge is still the same group, but its newest presentation moved far
 		// enough that group 1 has fallen out of range.
-		edge.write_frame(Timestamp::from_millis(5000).unwrap(), bytes::Bytes::from_static(b"b"))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(5000).unwrap(),
+			bytes::Bytes::from_static(b"b"),
+		))
+		.unwrap();
 		assert_eq!(drain(&mut subscriber), vec![2]);
 	}
 
@@ -20332,11 +21462,11 @@ mod test {
 		}
 		assert_eq!(asks(&producer), [1500, 1700]);
 
-		producer.refuse_time(1500, Error::NotFound);
+		producer.refuse_time(1500, Error::Stream(StreamError::NotFound));
 		assert_eq!(asks(&producer), [1700], "its readers stop asking at once");
 		for subscriber in &mut waiting {
 			assert!(
-				matches!(subscriber.refused(), Some(Error::NotFound)),
+				matches!(subscriber.refused(), Some(Error::Stream(StreamError::NotFound))),
 				"fails with its error"
 			);
 		}
@@ -20351,8 +21481,8 @@ mod test {
 			[1500, 1700],
 			"the failed readers leaving takes no other ask"
 		);
-		producer.refuse_time(1500, Error::Cancel);
-		assert!(matches!(later.refused(), Some(Error::Cancel)));
+		producer.refuse_time(1500, Error::Stream(StreamError::Cancel));
+		assert!(matches!(later.refused(), Some(Error::Stream(StreamError::Cancel))));
 		assert_eq!(asks(&producer), [1700]);
 		drop(later);
 		assert_eq!(asks(&producer), [1700]);
@@ -20383,13 +21513,16 @@ mod test {
 		write_group(&producer, 1000);
 		let mut first = producer.subscribe(from(1500));
 		assert!(first.refused().is_none());
-		producer.refuse_time(1500, Error::NotFound);
+		producer.refuse_time(1500, Error::Stream(StreamError::NotFound));
 		// `first` reads its refusal only after the second.
 		let mut second = producer.subscribe(from(1500));
 		assert!(second.refused().is_none());
-		producer.refuse_time(1500, Error::Cancel);
-		assert!(matches!(first.refused(), Some(Error::NotFound)), "keeps its own error");
-		assert!(matches!(second.refused(), Some(Error::Cancel)));
+		producer.refuse_time(1500, Error::Stream(StreamError::Cancel));
+		assert!(
+			matches!(first.refused(), Some(Error::Stream(StreamError::NotFound))),
+			"keeps its own error"
+		);
+		assert!(matches!(second.refused(), Some(Error::Stream(StreamError::Cancel))));
 
 		let mut third = producer.subscribe(from(1500));
 		assert_eq!(asks(&producer), [1500]);
@@ -20416,9 +21549,9 @@ mod test {
 			let producer = track_producer("test", Info::timed());
 			producer.received();
 			producer.anchored();
-			let mut group = producer.create_group(group::Info { start: 1000 }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 				.unwrap();
 			producer.skip_groups(1001..2000);
 			let from = || {
@@ -20444,7 +21577,7 @@ mod test {
 			let (_finished, taken) = match place {
 				Place::Frame => {
 					group
-						.write_frame(Timestamp::from_millis(1600).unwrap(), &b"x"[..])
+						.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
 						.unwrap();
 					(None, Some(1000))
 				}
@@ -20487,10 +21620,13 @@ mod test {
 			);
 			let waiter = kio::Waiter::noop();
 			assert!(waiting.poll_start(&waiter).is_pending(), "finish={finish}");
-			producer.refuse_time(1500, Error::NotFound);
+			producer.refuse_time(1500, Error::Stream(StreamError::NotFound));
 			assert!(waiting.poll_start(&waiter).is_ready(), "finish={finish}");
 			assert!(
-				matches!(waiting.poll_recv_group(&waiter), Poll::Ready(Err(Error::NotFound))),
+				matches!(
+					waiting.poll_recv_group(&waiter),
+					Poll::Ready(Err(Error::Stream(StreamError::NotFound)))
+				),
 				"finish={finish}"
 			);
 		}
@@ -20516,14 +21652,14 @@ mod test {
 		write_group(&producer, 1000);
 		let mut reader = producer.subscribe(from(1500, None));
 		assert!(reader.refused().is_none());
-		producer.refuse_time(1500, Error::NotFound);
+		producer.refuse_time(1500, Error::Stream(StreamError::NotFound));
 		reader.update(from(1500, Some(5000))).unwrap();
 		assert!(reader.refused().is_none(), "the new ranges ask afresh");
 		let asks = producer.subscription().map(|aggregate| aggregate.asks);
 		assert_eq!(asks.unwrap_or_default(), [1500]);
-		producer.refuse_time(1500, Error::Cancel);
+		producer.refuse_time(1500, Error::Stream(StreamError::Cancel));
 		assert!(
-			matches!(reader.refused(), Some(Error::Cancel)),
+			matches!(reader.refused(), Some(Error::Stream(StreamError::Cancel))),
 			"only a refusal since fails them"
 		);
 		drop(reader);
@@ -20571,7 +21707,7 @@ mod test {
 		});
 		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
 		producer.watch_subscription(&waiter);
-		producer.refuse_time(1500, Error::NotFound);
+		producer.refuse_time(1500, Error::Stream(StreamError::NotFound));
 		assert!(
 			reenter.unlocked.load(std::sync::atomic::Ordering::SeqCst),
 			"woke under the demand's lock"
@@ -20598,9 +21734,9 @@ mod test {
 		producer.received();
 		producer.anchored();
 		// As a GROUP_END arrives: the group ends whole at 1400 and the starts inside it are given up.
-		let mut group = producer.create_group(group::Info { start: 1000 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish_at(1400).unwrap();
 		producer.skip_groups(1001..1400);
@@ -20651,9 +21787,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		producer.received();
 		producer.anchored();
-		let mut group = producer.create_group(group::Info { start: 1000 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		// As the successor's Previous Start links it to 1000, while 1000 is still open.
 		producer.skip_groups(1001..3000);
@@ -20661,7 +21797,7 @@ mod test {
 		assert_eq!(start(&producer, 1000), Some(1000), "its own start");
 		assert_eq!(start(&producer, 1700), None, "its End may leave 1700 in a pause");
 		group
-			.write_frame(Timestamp::from_millis(1800).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1800).unwrap(), &b"x"[..]))
 			.unwrap();
 		assert_eq!(start(&producer, 1700), Some(1000), "a frame past it");
 		assert_eq!(start(&producer, 1900), None);
@@ -20851,8 +21987,11 @@ mod test {
 			)
 			.unwrap();
 		assert!(ordered.inner.refused().is_none(), "counted as an ask");
-		producer.refuse_time(5, Error::NotFound);
-		assert!(matches!(ordered.next_item().now_or_never(), Some(Err(Error::NotFound))));
+		producer.refuse_time(5, Error::Stream(StreamError::NotFound));
+		assert!(matches!(
+			ordered.next_item().now_or_never(),
+			Some(Err(Error::Stream(StreamError::NotFound)))
+		));
 		// Ranges that no longer refuse take it up again.
 		ordered.update(Subscription::default().with_max(None)).unwrap();
 		assert_eq!(
@@ -20974,9 +22113,12 @@ mod test {
 		write_group(&producer, 2);
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 		assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
-		producer.abort(Error::NotFound).unwrap();
+		producer.abort(Error::Stream(StreamError::NotFound)).unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(2)));
-		assert!(matches!(ordered.next_item().now_or_never(), Some(Err(Error::NotFound))));
+		assert!(matches!(
+			ordered.next_item().now_or_never(),
+			Some(Err(Error::Stream(StreamError::NotFound)))
+		));
 	}
 
 	/// A later group's start rules out a time start past it for a held group with no end of
@@ -21021,8 +22163,9 @@ mod test {
 		write_group(&producer, 0);
 		producer.drop_groups(1..2, StreamError::NotFound);
 		write_group(&producer, 2);
-		let mut ten = producer.create_group(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Timestamp::from_millis(4).unwrap(), &b"x"[..]).unwrap();
+		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
+		ten.write_frame(Frame::new(Timestamp::from_millis(4).unwrap(), &b"x"[..]))
+			.unwrap();
 		ten.finish().unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 		assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
@@ -21043,9 +22186,9 @@ mod test {
 		let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
 		write_group(&producer, 0);
 		producer.drop_groups(1..2, StreamError::NotFound);
-		let mut group = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(2).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), &b"x"[..]))
 			.unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 		assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
@@ -21080,9 +22223,12 @@ mod test {
 			}))
 			.with_max(None);
 		ordered.update(both).unwrap();
-		producer.refuse_time(5, Error::NotFound);
+		producer.refuse_time(5, Error::Stream(StreamError::NotFound));
 		assert!(
-			matches!(ordered.next_item().now_or_never(), Some(Err(Error::NotFound))),
+			matches!(
+				ordered.next_item().now_or_never(),
+				Some(Err(Error::Stream(StreamError::NotFound)))
+			),
 			"not the gap past group 2"
 		);
 		ordered.update(from_time(0)).unwrap();
@@ -21100,9 +22246,9 @@ mod test {
 		let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
 		write_group(&producer, 0);
 		producer.drop_groups(1..2, StreamError::NotFound);
-		let mut group = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(2).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish_at(3).unwrap();
 		assert_eq!(held_next(&mut ordered), Some(Ok(0)));
@@ -21263,7 +22409,7 @@ mod test {
 			let mut producer = track_producer("test", Info::timed());
 			for millis in [1000, 2000, 3000] {
 				producer
-					.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 					.unwrap();
 			}
 			for &key in evicted {
@@ -21366,7 +22512,7 @@ mod test {
 			let mut producer = track_producer("test", Info::timed());
 			for millis in [1000, 2000, 3000, 4000, 5000] {
 				producer
-					.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 					.unwrap();
 			}
 			let finished = producer.finish().unwrap();
@@ -21404,17 +22550,20 @@ mod test {
 	fn a_join_ignores_an_evicted_older_group_running_past_the_edge() {
 		let read = |evicted: bool| {
 			let producer = track_producer("test", Info::timed());
-			let mut old = producer.create_group(group::Info { start: 1000 }).unwrap();
-			old.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			let mut old = producer.create_empty(group::Info { start: 1000 }).unwrap();
+			old.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 				.unwrap();
 			for millis in [2000, 3000] {
-				let mut group = producer.create_group(group::Info { start: millis }).unwrap();
+				let mut group = producer.create_empty(group::Info { start: millis }).unwrap();
 				group
-					.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
-			old.write_frame(Timestamp::from_millis(10_000).unwrap(), &b"x"[..])
+			// Created, not appended: the producer says the keys between were never produced.
+			producer.skip_groups(1001..2000);
+			producer.skip_groups(2001..3000);
+			old.write_frame(Frame::new(Timestamp::from_millis(10_000).unwrap(), &b"x"[..]))
 				.unwrap();
 			old.finish().unwrap();
 			if evicted {
@@ -21515,11 +22664,11 @@ mod test {
 		producer.received();
 		producer.anchored();
 		producer.start_resolved(1000).unwrap();
-		let mut big = producer.create_group(group::Info { start: 1000 }).unwrap();
-		big.write_frame(
+		let mut big = producer.create_empty(group::Info { start: 1000 }).unwrap();
+		big.write_frame(Frame::new(
 			Timestamp::from_millis(1000).unwrap(),
 			bytes::Bytes::from(vec![0u8; 10_000]),
-		)
+		))
 		.unwrap();
 		big.finish().unwrap();
 		for (key, below) in [(2000, 1001), (3000, 2001)] {
@@ -21557,6 +22706,7 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		producer.received();
 		producer.anchored();
+		producer.proven();
 		elapse(&producer, Duration::ZERO);
 		write_group(&producer, 2000);
 		let mut ordered = producer
@@ -21732,8 +22882,8 @@ mod test {
 			.expect("a fresh group")
 			.finish()
 			.unwrap();
-		fill.refuse_groups(1000..1200, Error::Old);
-		fill.refuse_groups(1201..1500, Error::Old);
+		fill.refuse_groups(1000..1200, Error::Stream(StreamError::Old));
+		fill.refuse_groups(1201..1500, Error::Stream(StreamError::Old));
 		assert_eq!(read(), [Err(1000..1200), Ok(1200), Err(1201..1500), Err(1500..1600)]);
 	}
 
@@ -21768,7 +22918,7 @@ mod test {
 		assert_eq!(read(&mut ordered), [Ok(900)], "901..1000 is still owed");
 		let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
 		assert_eq!(fill.start().group..fill.end(), 1000..1500);
-		fill.refuse_groups(1000..1500, Error::Old);
+		fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 		assert_eq!(read(&mut ordered), [], "the gap waits behind 901..1000");
 
 		ordered.update(ordered.subscription().with_max(None)).unwrap();
@@ -21809,7 +22959,7 @@ mod test {
 		};
 		assert_eq!(read(&mut ordered), [Ok(900)]);
 		let fill = dynamic.requested_fill().now_or_never().expect("asked").unwrap();
-		fill.refuse_groups(1000..1500, Error::Old);
+		fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 		assert_eq!(read(&mut ordered), [Err(1000..1500)]);
 
 		ordered.update(ordered.subscription().with_max(None)).unwrap();
@@ -21983,8 +23133,8 @@ mod test {
 		producer.answers_joins();
 		let mut reader = producer.subscribe(past);
 		let start = Timestamp::unscaled(0);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-		group.write_frame(start, &b"x"[..]).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group.write_frame(Frame::new(start, &b"x"[..])).unwrap();
 		group.finish().unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
 		assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "waits on its upstream");
@@ -22006,8 +23156,10 @@ mod test {
 		producer.received();
 		producer.anchored();
 		producer.answers_joins();
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-		group.write_frame(Timestamp::unscaled(0), &b"x"[..]).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+			.unwrap();
 		group.finish().unwrap();
 		let mut reader = producer.subscribe(both);
 		let starts = |reader: &mut Subscriber| -> Vec<Option<u64>> {
@@ -22041,16 +23193,17 @@ mod test {
 		producer.answers_joins();
 		let mut reader = producer.subscribe(past);
 		let start = Timestamp::unscaled(0);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-		group.write_frame(start, &b"x"[..]).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group.write_frame(Frame::new(start, &b"x"[..])).unwrap();
 		producer.finish_at(Position::group(1)).unwrap();
 		assert_eq!(drain_groups(&mut reader), vec![0]);
 		group.finish().unwrap();
 	}
 
-	/// A received copy's end can land on another thread between a read settling its window
-	/// and walking the track: a join that waited on its upstream then places at the group the
-	/// walk passed, rather than the read ending without it.
+	/// A lite-07 copy's end alone leaves a waiting join to its upstream's answer, which may come
+	/// as late as the end: the read neither ends nor places it from the cache. Its settled end
+	/// can land on another thread between a read settling its window and walking the track: the
+	/// join then places at the group the walk passed, rather than the read ending without it.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_read_finding_the_end_places_its_waiting_join_first() {
@@ -22061,17 +23214,25 @@ mod test {
 			producer.proven();
 			producer.answers_joins();
 			let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
-			let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-			group.write_frame(Timestamp::unscaled(0), &b"x"[..]).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "waits on its upstream");
+			producer.finish_at(Position::group(1)).unwrap();
+			assert_eq!(
+				drain_groups(&mut reader),
+				Vec::<u64>::new(),
+				"the end alone waits on it"
+			);
 
 			let Inner::Plain(cursor) = &mut reader.inner else {
 				unreachable!("a plain track");
 			};
 			let noop = kio::Waiter::noop();
 			cursor.sync();
-			producer.finish_at(Position::group(1)).unwrap();
+			producer.finish_shared().unwrap();
 			let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &noop) else {
 				panic!("a drift");
 			};
@@ -22104,8 +23265,10 @@ mod test {
 		producer.received();
 		producer.anchored();
 		let mut reader = producer.subscribe(past);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-		group.write_frame(Timestamp::unscaled(0), &b"x"[..]).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(drain_groups(&mut reader), vec![0]);
 	}
@@ -22128,9 +23291,9 @@ mod test {
 		producer.anchored();
 		producer.answers_joins();
 		let mut reader = producer.subscribe(join);
-		let mut group = producer.create_group(group::Info { start: at }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: at }).unwrap();
 		group
-			.write_frame(Timestamp::from_micros(at).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_micros(at).unwrap(), &b"x"[..]))
 			.unwrap();
 		producer.finish_at(Position::group(at + 1)).unwrap();
 		assert_eq!(drain_groups(&mut reader), vec![at]);
@@ -22153,11 +23316,11 @@ mod test {
 		);
 		producer.received();
 		let mut reader = producer.subscribe(join);
-		let mut group = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 		producer.finish_at(Position::group(3)).unwrap();
 		assert_eq!(drain_groups(&mut reader), vec![2]);
 		group
-			.write_frame(Timestamp::from_micros(2).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_micros(2).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -22256,7 +23419,7 @@ mod test {
 
 			// The group's stream lands before the answer that places the join there, which
 			// comes back under the ceiling.
-			let mut group = producer.create_group(group::Info { start: 3513 }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 3513 }).unwrap();
 			let mut live = producer.clone();
 			live.answer_join(Some(Duration::ZERO), None, Some(3513), ceiling);
 			live.report_edge(3513);
@@ -22264,7 +23427,7 @@ mod test {
 				.unwrap();
 			live.answer_edge();
 			group
-				.write_frame(Timestamp::from_millis(3513).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(3513).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 			let expected: &[u64] = if placed { &[3513] } else { &[] };
@@ -22500,10 +23663,13 @@ mod test {
 	#[cfg(feature = "async")]
 	fn a_live_join_starts_inside_a_held_group() {
 		let producer = track_producer("test", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 1000 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
 		for millis in (1000..=1900).step_by(100) {
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		let join = Subscription::default()
@@ -22521,9 +23687,12 @@ mod test {
 	fn a_late_lower_group_within_the_budget_is_delivered() {
 		let producer = track_producer("test", Info::timed());
 		for (key, millis) in [(5, 1000), (6, 2000), (7, 3000)] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -22534,9 +23703,12 @@ mod test {
 		// Arriving below everything already delivered is not what makes content stale:
 		// the budget is the only gate, and this straggler's timestamp is within it. A
 		// consumer that needs key order reorders (or drops) it itself.
-		let mut late = producer.create_group(group::Info { start: 4 }).unwrap();
-		late.write_frame(Timestamp::from_millis(500).unwrap(), bytes::Bytes::from_static(b"late"))
-			.unwrap();
+		let mut late = producer.create_empty(group::Info { start: 4 }).unwrap();
+		late.write_frame(Frame::new(
+			Timestamp::from_millis(500).unwrap(),
+			bytes::Bytes::from_static(b"late"),
+		))
+		.unwrap();
 		late.finish().unwrap();
 		assert_eq!(drain(&mut subscriber), vec![4]);
 	}
@@ -22590,7 +23762,10 @@ mod test {
 
 		// The producer never finished it, so even an empty prefix is not the group.
 		let result = pending.await.unwrap();
-		assert!(matches!(result, Err(Error::Old)), "the held group fails: {result:?}");
+		assert!(
+			matches!(result, Err(Error::Stream(StreamError::Old))),
+			"the held group fails: {result:?}"
+		);
 	}
 
 	/// A first timestamp on a *newer* group can convict a held one, so the held reader has
@@ -22607,7 +23782,7 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut old = producer.append_next().unwrap();
-		old.write_frame(old.key_time(), bytes::Bytes::from_static(b"old"))
+		old.write_frame(Frame::new(old.key_time(), bytes::Bytes::from_static(b"old")))
 			.unwrap();
 
 		// Group 1 bounds group 0's reach at 1s.
@@ -22622,17 +23797,20 @@ mod test {
 		assert!(!pending.is_finished(), "the newer group has no timestamp yet");
 
 		// 2s edge against group 0's 1s reach: a full second past the budget.
-		live.write_frame(
+		live.write_frame(Frame::new(
 			Timestamp::from_millis(2000).unwrap(),
 			bytes::Bytes::from_static(b"live"),
-		)
+		))
 		.unwrap();
 		kio::clock::sim::yield_now().await;
 
 		assert!(pending.is_finished(), "the new presentation edge wakes the held reader");
 		// Drained but never finished, so the budget fails the group.
 		let result = pending.await.unwrap();
-		assert!(matches!(result, Err(Error::Old)), "the held group fails: {result:?}");
+		assert!(
+			matches!(result, Err(Error::Stream(StreamError::Old))),
+			"the held group fails: {result:?}"
+		);
 	}
 
 	/// An appended group wakes only the parked reads whose expiry it crosses, plus the
@@ -22663,10 +23841,10 @@ mod test {
 			.map(|i| {
 				let mut group = producer.append_next().unwrap();
 				group
-					.write_frame(
+					.write_frame(Frame::new(
 						Timestamp::from_micros(i * FRAME).unwrap(),
 						bytes::Bytes::from_static(b"x"),
-					)
+					))
 					.unwrap();
 				group
 			})
@@ -22699,10 +23877,10 @@ mod test {
 		// Read `i` can reach its successor's start, `(i + 1) * FRAME`, so an edge at 210ms
 		// puts reads 0..=3 a full 200ms behind and leaves every later one in budget.
 		let mut next = producer.append_next().unwrap();
-		next.write_frame(
+		next.write_frame(Frame::new(
 			Timestamp::from_micros(210_000).unwrap(),
 			bytes::Bytes::from_static(b"x"),
-		)
+		))
 		.unwrap();
 
 		let woken: Vec<_> = (0..PARKED)
@@ -22718,7 +23896,7 @@ mod test {
 			let result = group.poll_read_frame(waiter);
 			if i < 4 {
 				assert!(
-					matches!(result, Poll::Ready(Err(Error::Old))),
+					matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 					"read {i} expired: {result:?}"
 				);
 			} else {
@@ -22740,7 +23918,7 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut head = producer.append_next().unwrap();
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"head"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		append_at(&mut producer, 1000); // the successor bounds the head's reach
 		let mut between = producer.append_next().unwrap();
@@ -22762,7 +23940,10 @@ mod test {
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
 		between
-			.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			!woken.load(Ordering::SeqCst),
@@ -22771,13 +23952,19 @@ mod test {
 
 		let mut beyond = producer.append_next().unwrap();
 		beyond
-			.write_frame(Timestamp::from_millis(4000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(4000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(!woken.load(Ordering::SeqCst), "a new edge short of the deadline");
 
 		// The edge's own later frame reaches the deadline.
 		beyond
-			.write_frame(Timestamp::from_millis(11_000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(11_000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			woken.load(Ordering::SeqCst),
@@ -22785,7 +23972,7 @@ mod test {
 		);
 		let result = next.as_mut().poll(&mut cx);
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Old))),
+			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 			"the head is stale: {result:?}"
 		);
 	}
@@ -22801,7 +23988,7 @@ mod test {
 		let head = |start: u64| {
 			let mut prefix = group::Info { start }.produce();
 			prefix
-				.write_frame(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new())
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 			prefix.consume().handoff().head().unwrap()
 		};
@@ -22870,7 +24057,7 @@ mod test {
 		};
 		let mut prefix = group::Info { start: 5 }.produce();
 		prefix
-			.write_frame(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new())
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new()))
 			.unwrap();
 		// One frame does not reach the cached copy's first, so that copy cannot adopt it.
 		consumer.lend_head(5, prefix.consume().handoff().head().unwrap());
@@ -22895,7 +24082,7 @@ mod test {
 		let consumer = producer.consume();
 		let mut prefix = group::Info { start: 5 }.produce();
 		prefix
-			.write_frame(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new())
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new()))
 			.unwrap();
 		consumer.lend_head(5, prefix.consume().handoff().head().unwrap());
 		let Received::Group(late) = producer.create_group_at(group::Info { start: 5 }, 2, 0..0).unwrap() else {
@@ -22926,7 +24113,7 @@ mod test {
 		let mut prefix = group::Info { start: 7 }.produce();
 		for _ in 0..2 {
 			prefix
-				.write_frame(Timestamp::from_millis(7).unwrap(), bytes::Bytes::new())
+				.write_frame(Frame::new(Timestamp::from_millis(7).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 		}
 		consumer.lend_head(7, prefix.consume().handoff().head().unwrap());
@@ -22953,7 +24140,7 @@ mod test {
 			let mut prefix = group::Info { start }.produce();
 			for _ in 0..frames {
 				prefix
-					.write_frame(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new())
+					.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new()))
 					.unwrap();
 			}
 			prefix.consume().handoff().head().unwrap()
@@ -22979,7 +24166,7 @@ mod test {
 		let aborted = track_producer("aborted", Info::timed());
 		let reader = aborted.consume();
 		reader.lend_head(3, head(3, 1));
-		aborted.abort(Error::Cancel).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(reader.with_state(|state| state.unwrap().read().lent.lock().unwrap().loans.is_empty()));
 		for (key, at) in [(7, 2), (9, 1)] {
 			let Received::Group(group) = producer.create_group_at(group::Info { start: key }, at, 0..0).unwrap() else {
@@ -23001,12 +24188,12 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut old = producer.append_next().unwrap();
-		old.write_frame(Timestamp::from_millis(0).unwrap(), bytes::Bytes::new())
+		old.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), bytes::Bytes::new()))
 			.unwrap();
 		append_at(&mut producer, 1000);
 		let mut edge = producer.append_next().unwrap();
 		edge.start_at(2).unwrap();
-		edge.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::new())
+		edge.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::new()))
 			.unwrap();
 		let mut held = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 		assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
@@ -23018,7 +24205,7 @@ mod test {
 		let mut prefix = group::Info { start: 2 }.produce();
 		for ms in [1500, 11_000] {
 			prefix
-				.write_frame(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new())
+				.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 		}
 		let head = prefix.consume().handoff().head().unwrap();
@@ -23028,7 +24215,10 @@ mod test {
 			woken.load(Ordering::SeqCst),
 			"the adopted prefix reaches the drift deadline"
 		);
-		assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Err(Error::Old))));
+		assert!(matches!(
+			next.as_mut().poll(&mut cx),
+			Poll::Ready(Err(Error::Stream(StreamError::Old)))
+		));
 		old.finish().unwrap();
 		edge.finish().unwrap();
 		prefix.finish().unwrap();
@@ -23046,13 +24236,16 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut head = producer.append_next().unwrap();
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"head"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		append_at(&mut producer, 1000); // the successor bounds the head's reach
 		let mut between = producer.append_next().unwrap();
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x"))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		let edge = edge.finish().unwrap();
 
 		let mut held = subscriber
@@ -23070,11 +24263,14 @@ mod test {
 		let mut next = std::pin::pin!(held.read_frame());
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
-		edge.abort(Error::Cancel).unwrap();
+		edge.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		// Starts between its neighbors, then runs past the deadline.
 		for millis in [1500, 10_000] {
 			between
-				.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		assert!(
@@ -23083,7 +24279,7 @@ mod test {
 		);
 		let result = next.as_mut().poll(&mut cx);
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Old))),
+			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 			"the head is stale: {result:?}"
 		);
 	}
@@ -23100,7 +24296,7 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut head = producer.append_next().unwrap();
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"head"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		let successor = producer.append_next().unwrap();
 		let mut replacement = producer.append_next().unwrap();
@@ -23121,7 +24317,7 @@ mod test {
 		let mut next = std::pin::pin!(held.read_frame());
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
-		successor.abort(Error::Cancel).unwrap();
+		successor.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(
 			woken.load(Ordering::SeqCst),
 			"the successor's abort wakes the parked read"
@@ -23133,7 +24329,10 @@ mod test {
 		);
 
 		replacement
-			.write_frame(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(
 			woken.load(Ordering::SeqCst),
@@ -23141,7 +24340,7 @@ mod test {
 		);
 		let result = next.as_mut().poll(&mut cx);
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Old))),
+			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 			"the head is stale: {result:?}"
 		);
 	}
@@ -23159,19 +24358,25 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut head = producer.append_next().unwrap();
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"head"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		append_at(&mut producer, 1000); // the successor bounds the head's reach
 		// Starts below the edge but presents past the deadline.
 		let mut long = producer.append_next().unwrap();
 		for millis in [1500, 10_000] {
-			long.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(millis).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		let mut edge = producer.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x"))
-			.unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		let edge = edge.finish().unwrap();
 
 		let mut held = subscriber
@@ -23189,11 +24394,11 @@ mod test {
 		let mut next = std::pin::pin!(held.read_frame());
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
-		edge.abort(Error::Cancel).unwrap();
+		edge.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(woken.load(Ordering::SeqCst), "the edge's abort lost its wakeup");
 		let result = next.as_mut().poll(&mut cx);
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Old))),
+			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 			"the head is stale: {result:?}"
 		);
 	}
@@ -23211,7 +24416,7 @@ mod test {
 				.ordered(Order::Ascending),
 		);
 		let mut head = producer.append_next().unwrap();
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"head"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		append_at(&mut producer, 1000); // the successor bounds the head's reach
 
@@ -23230,7 +24435,7 @@ mod test {
 		let mut next = std::pin::pin!(held.read_frame());
 		assert!(next.as_mut().poll(&mut cx).is_pending());
 
-		let mut received = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut received = producer.create_empty(group::Info { start: 2 }).unwrap();
 		woken.store(false, Ordering::SeqCst);
 		assert!(
 			next.as_mut().poll(&mut cx).is_pending(),
@@ -23238,12 +24443,15 @@ mod test {
 		);
 
 		received
-			.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		assert!(woken.load(Ordering::SeqCst), "the first frame wakes the expired read");
 		let result = next.as_mut().poll(&mut cx);
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Old))),
+			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 			"the head is stale: {result:?}"
 		);
 	}
@@ -23258,7 +24466,7 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(60)));
 		producer.finish_at(Position::group(2)).unwrap();
 		let mut received: Vec<_> = (0..2)
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		let mut first = subscriber.assert_group();
 		let mut second = subscriber.assert_group();
@@ -23272,7 +24480,7 @@ mod test {
 		);
 		for group in &mut received {
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
 				.unwrap();
 		}
 		assert!(
@@ -23293,14 +24501,14 @@ mod test {
 		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(producer.poll_past(0, &waiter).is_pending());
 
-		let mut group = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
 		woken.store(false, Ordering::SeqCst);
 		assert!(
 			producer.poll_past(0, &waiter).is_pending(),
 			"a frameless header is not content"
 		);
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		assert!(woken.load(Ordering::SeqCst), "its first frame wakes the parked poll");
 		assert!(producer.poll_past(0, &waiter).is_ready());
@@ -23315,7 +24523,7 @@ mod test {
 			let mut producer = track_producer("test", None);
 			let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(60)));
 			producer.finish_at(Position::group(1)).unwrap();
-			let group = producer.create_group(group::Info { start: 0 }).unwrap();
+			let group = producer.create_empty(group::Info { start: 0 }).unwrap();
 			let mut reading = subscriber.assert_group();
 			assert_eq!(reading.start, 0);
 
@@ -23323,7 +24531,7 @@ mod test {
 				let mut next = std::pin::pin!(reading.read_frame());
 				assert!(futures::poll!(next.as_mut()).is_pending(), "the group is still open");
 				match abort {
-					true => group.abort(Error::Cancel).unwrap(),
+					true => group.abort(Error::Stream(StreamError::Cancel)).unwrap(),
 					false => {
 						group.finish().unwrap();
 					}
@@ -23333,7 +24541,7 @@ mod test {
 					.expect("the end wakes the reader")
 			};
 			match abort {
-				true => assert!(matches!(ended, Err(Error::Cancel)), "{ended:?}"),
+				true => assert!(matches!(ended, Err(Error::Stream(StreamError::Cancel))), "{ended:?}"),
 				false => assert!(matches!(ended, Ok(None)), "{ended:?}"),
 			}
 			assert!(subscriber.recv_group().now_or_never().unwrap().unwrap().is_none());
@@ -23347,7 +24555,7 @@ mod test {
 	///
 	/// The reader is parked at its group's end when the successor opens, because the FIN
 	/// and the next group's first frame are separate events and the wire does not order
-	/// them. A zero budget gives up there, and the group fails with [`Error::Old`] since
+	/// them. A zero budget gives up there, and the group fails with `Error::Stream(StreamError::Old)` since
 	/// its producer never finished it, but only after the reader took every frame.
 	#[kio::test]
 	#[cfg(feature = "async")]
@@ -23362,7 +24570,9 @@ mod test {
 			]
 		};
 		let write = |group: &mut group::Producer, timestamp| {
-			group.write_frame(timestamp, bytes::Bytes::from_static(b"x")).unwrap();
+			group
+				.write_frame(Frame::new(timestamp, bytes::Bytes::from_static(b"x")))
+				.unwrap();
 		};
 
 		let mut open = producer.append_next().unwrap();
@@ -23400,7 +24610,7 @@ mod test {
 					Poll::Pending => end.await,
 				};
 				assert!(
-					matches!(res, Err(Error::Old)),
+					matches!(res, Err(Error::Stream(StreamError::Old))),
 					"group {key} gives up at the boundary, after its last frame: {res:?}"
 				);
 				opened
@@ -23431,12 +24641,12 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(open.key_time(), bytes::Bytes::from_static(b"key"))
+		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from_static(b"key")))
 			.unwrap();
-		open.write_frame(
+		open.write_frame(Frame::new(
 			Timestamp::from_millis(1900).unwrap(),
 			bytes::Bytes::from_static(b"tail"),
-		)
+		))
 		.unwrap();
 
 		let mut reading = subscriber.recv_group().await.unwrap().expect("the live group");
@@ -23448,18 +24658,21 @@ mod test {
 
 		// The next GOP opens. The reader is 100ms behind it, inside its 1s budget.
 		let mut next = producer.append_next().unwrap();
-		next.write_frame(Timestamp::from_millis(2000).unwrap(), bytes::Bytes::from_static(b"key"))
-			.unwrap();
+		next.write_frame(Frame::new(
+			Timestamp::from_millis(2000).unwrap(),
+			bytes::Bytes::from_static(b"key"),
+		))
+		.unwrap();
 		assert!(
 			futures::poll!(end.as_mut()).is_pending(),
 			"a reader inside its budget is not expired by the next group opening"
 		);
 
 		// A straggler from the old group, still within the budget.
-		open.write_frame(
+		open.write_frame(Frame::new(
 			Timestamp::from_millis(1950).unwrap(),
 			bytes::Bytes::from_static(b"late"),
-		)
+		))
 		.unwrap();
 		let late = end.await.expect("the straggler is not truncated");
 		assert_eq!(
@@ -23489,7 +24702,7 @@ mod test {
 	async fn stalled_under(producer: &mut Producer) -> Option<Duration> {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(None));
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(open.key_time(), bytes::Bytes::from_static(b"a"))
+		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from_static(b"a")))
 			.unwrap();
 
 		let mut group = subscriber.recv_group().await.unwrap().expect("group");
@@ -23505,11 +24718,14 @@ mod test {
 		append_at(producer, 2000);
 
 		let (read, under) = stalled.await.unwrap();
-		assert!(matches!(read, Err(Error::Old)), "the group fails: {read:?}");
+		assert!(
+			matches!(read, Err(Error::Stream(StreamError::Old))),
+			"the group fails: {read:?}"
+		);
 		under
 	}
 
-	/// A drained group the budget gives up on fails with [`Error::Old`] on every probe,
+	/// A drained group the budget gives up on fails with `Error::Stream(StreamError::Old)` on every probe,
 	/// including [`group::Consumer::finished`]: the producer never finished it.
 	#[kio::test]
 	#[cfg(feature = "async")]
@@ -23517,7 +24733,7 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(open.key_time(), bytes::Bytes::from_static(b"a"))
+		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from_static(b"a")))
 			.unwrap();
 
 		let mut group = subscriber.recv_group().await.unwrap().expect("group");
@@ -23534,9 +24750,18 @@ mod test {
 		append_at(&mut producer, 1000);
 
 		let (first, second, finished) = probes.await.unwrap();
-		assert!(matches!(first, Err(Error::Old)), "the group fails: {first:?}");
-		assert!(matches!(second, Err(Error::Old)), "and stays failed: {second:?}");
-		assert!(matches!(finished, Err(Error::Old)), "never finished: {finished:?}");
+		assert!(
+			matches!(first, Err(Error::Stream(StreamError::Old))),
+			"the group fails: {first:?}"
+		);
+		assert!(
+			matches!(second, Err(Error::Stream(StreamError::Old))),
+			"and stays failed: {second:?}"
+		);
+		assert!(
+			matches!(finished, Err(Error::Stream(StreamError::Old))),
+			"never finished: {finished:?}"
+		);
 	}
 
 	#[kio::test]
@@ -23583,10 +24808,10 @@ mod test {
 
 		let result = pending.await.unwrap();
 		assert!(
-			matches!(result, Err(Error::Old)),
+			matches!(result, Err(Error::Stream(StreamError::Old))),
 			"the in-flight frame expires: {result:?}"
 		);
-		writing.abort(Error::Cancel).unwrap();
+		writing.abort(Error::Stream(StreamError::Cancel)).unwrap();
 	}
 
 	#[test]
@@ -23658,8 +24883,11 @@ mod test {
 		// Group 0 spans 0..2000ms; group 1 starts at 2000ms, where group 0 ends.
 		let mut long = producer.append_next().unwrap();
 		for ms in [0u64, 500, 1000, 1500, 2000] {
-			long.write_frame(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::from_static(b"x"))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		append_at(&mut producer, 2000);
@@ -23681,8 +24909,11 @@ mod test {
 
 		let mut long = producer.append_next().unwrap();
 		for ms in [0u64, 500, 1000] {
-			long.write_frame(Timestamp::from_millis(ms).unwrap(), bytes::Bytes::from_static(b"x"))
-				.unwrap();
+			long.write_frame(Frame::new(
+				Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
+			.unwrap();
 		}
 		long.finish().unwrap();
 		// Group 0 reaches at most 3s (where group 1 starts), a full second behind the 4s
@@ -23728,12 +24959,15 @@ mod test {
 		assert_eq!(Info::default().timescale, None);
 		for track in [&mut created, &mut accepted] {
 			assert!(matches!(
-				track.write_frame(Timestamp::ZERO, bytes::Bytes::from_static(b"x")),
+				track.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
 				Err(Error::TimestampMismatch)
 			));
-			let mut group = track.append_group(Timestamp::unscaled(0)).unwrap();
+			let mut group = track.append_empty(Timestamp::unscaled(0)).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 	}
@@ -23743,7 +24977,10 @@ mod test {
 	fn append_untimed(producer: &mut Producer) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -23814,7 +25051,7 @@ mod test {
 	fn a_mismatched_frame_appends_no_group() {
 		let mut producer = untimed_producer();
 		assert!(matches!(
-			producer.write_frame(Timestamp::ZERO, bytes::Bytes::from_static(b"x")),
+			producer.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
 			Err(Error::TimestampMismatch)
 		));
 		assert_eq!(producer.append_next().unwrap().start, 0);
@@ -23924,7 +25161,7 @@ mod test {
 		let consumer = producer.consume();
 		assert!(matches!(
 			consumer.fetch_group(0, None).now_or_never().unwrap(),
-			Err(Error::Old)
+			Err(Error::Stream(StreamError::Old))
 		));
 		assert_eq!(consumer.fetch_group(1, None).now_or_never().unwrap().unwrap().start, 1);
 	}
@@ -23933,17 +25170,38 @@ mod test {
 	fn cold_fetch_expires_without_waiting_for_the_upstream_group() {
 		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::ZERO));
 		let _dynamic = producer.requests();
-		let mut successor = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut successor = producer.create_empty(group::Info { start: 1 }).unwrap();
 		successor
-			.write_frame(Timestamp::from_millis(1000).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1000).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		successor.finish().unwrap();
 		append_at(&mut producer, 2000);
 
 		assert!(matches!(
 			producer.consume().fetch_group(0, None).now_or_never().unwrap(),
-			Err(Error::Old)
+			Err(Error::Stream(StreamError::Old))
 		));
+	}
+
+	/// A publisher's drop naming OLD or EVICTED is its word on the group, not this node's cache
+	/// policy: a copy still arriving lends its frames on rather than freeing them.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_dropped_arriving_copy_lends_its_frames_on() {
+		for code in [StreamError::Old, StreamError::Evicted] {
+			let producer = track_producer("test", Info::timed());
+			let mut arriving = producer.append_next().unwrap();
+			arriving
+				.write_frame(Frame::new(arriving.key_time(), bytes::Bytes::from_static(b"first")))
+				.unwrap();
+			let fetched = producer.consume().fetch_group(0, None).await.unwrap();
+			let lends = fetched.lends();
+			producer.drop_groups(0..1, code.clone());
+			assert!(lends(), "{code:?}");
+		}
 	}
 
 	#[kio::test]
@@ -23951,7 +25209,7 @@ mod test {
 	async fn fetched_group_keeps_its_budget_while_reading() {
 		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(500)));
 		let mut old = producer.append_next().unwrap();
-		old.write_frame(old.key_time(), bytes::Bytes::from_static(b"first"))
+		old.write_frame(Frame::new(old.key_time(), bytes::Bytes::from_static(b"first")))
 			.unwrap();
 
 		let consumer = producer.consume();
@@ -23966,7 +25224,7 @@ mod test {
 
 		let result = pending.await.unwrap();
 		assert!(
-			matches!(result, Err(Error::Old)),
+			matches!(result, Err(Error::Stream(StreamError::Old))),
 			"a drained but unfinished group fails: {result:?}"
 		);
 	}
@@ -23989,7 +25247,7 @@ mod test {
 
 		// Nothing below the floor is waited for, and a group above it reads at once.
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -24024,7 +25282,7 @@ mod test {
 		};
 		let mut fetched = req.accept(None).unwrap().expect("a fresh group");
 		fetched
-			.write_frame(crate::Timestamp::unscaled(fetched.start), b"2-0".as_ref())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(fetched.start), b"2-0".as_ref()))
 			.unwrap();
 		fetched.finish().unwrap();
 		let Poll::Ready(Ok(mut group)) = kio::Task::poll(&mut *pending, &waiter) else {
@@ -24070,10 +25328,10 @@ mod test {
 			.unwrap();
 		let mut fetched = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		fetched
-			.write_frame(
+			.write_frame(Frame::new(
 				Timestamp::from_millis(100_000).unwrap(),
 				bytes::Bytes::from_static(b"fetched"),
-			)
+			))
 			.unwrap();
 		fetched.finish().unwrap();
 		pending.await.unwrap();
@@ -24095,7 +25353,7 @@ mod test {
 		let mut subscriber = producer.subscribe(replay());
 		for key in [0, 1] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -24111,7 +25369,7 @@ mod test {
 				.unwrap();
 			let mut group = fill.accept(None).unwrap().expect("a fresh group");
 			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 			pending
@@ -24133,7 +25391,7 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_failed_fill_answer_holds_an_ordered_reader() {
-		for error in [Error::Cancel, Error::App(1)] {
+		for error in [Error::Stream(StreamError::Cancel), Error::App(1)] {
 			let producer = received_producer(None);
 			let dynamic = producer.requests();
 			let consumer = producer.consume();
@@ -24194,7 +25452,7 @@ mod test {
 
 		// The edge dies between resolving it and judging the candidate.
 		let slot = producer.modify().unwrap().remove_slot(edge).unwrap();
-		let _ = slot.group.abort(Error::Evicted);
+		let _ = slot.group.abort(Error::Stream(StreamError::Evicted));
 
 		let state = producer.state.read();
 		assert!(
@@ -24210,16 +25468,19 @@ mod test {
 		// A high timestamp on a lower key is not a live edge: a group whose frames run
 		// past where its successor starts sits there. Only groups above the candidate
 		// anchor the measure, so it cannot convict the group that follows it.
-		let mut straggler = producer.create_group(0u64.into()).unwrap();
+		let mut straggler = producer.create_empty(0u64.into()).unwrap();
 		for millis in [0, 60_000] {
 			straggler
-				.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 		}
 		straggler.finish().unwrap();
 
-		let mut next = producer.create_group(1u64.into()).unwrap();
-		next.write_frame(next.key_time(), bytes::Bytes::from_static(b"x"))
+		let mut next = producer.create_empty(1u64.into()).unwrap();
+		next.write_frame(Frame::new(next.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		next.finish().unwrap();
 
@@ -24271,18 +25532,24 @@ mod test {
 		};
 		let producer = track_producer("test", Info::timed());
 		for (key, millis) in [(0, 0), (1, 1000), (8, 8000), (9, 9000)] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(millis).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
 		// Under a zero budget, the newest group the ranges cover is the edge.
 		assert_eq!(drain(&mut producer.subscribe(ranges())), vec![9]);
 
-		let mut ten = producer.create_group(group::Info { start: 10 }).unwrap();
-		ten.write_frame(Timestamp::from_millis(10_000).unwrap(), bytes::Bytes::from_static(b"x"))
-			.unwrap();
+		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
+		ten.write_frame(Frame::new(
+			Timestamp::from_millis(10_000).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
 		ten.finish().unwrap();
 		assert_eq!(drain(&mut producer.subscribe(ranges())), vec![10]);
 	}
@@ -24298,13 +25565,15 @@ mod test {
 		let budget = Subscription::default().with_max(Duration::from_secs(15));
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(budget.clone());
-		let mut zero = producer.create_group(group::Info { start: 0 }).unwrap();
-		zero.write_frame(at(0), bytes::Bytes::from_static(b"x")).unwrap();
+		let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
+		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		let mut held = subscriber.recv_group().await.unwrap().expect("group 0");
 		assert!(held.read_frame().await.unwrap().is_some());
 
-		let mut ten = producer.create_group(group::Info { start: 10 }).unwrap();
-		ten.write_frame(at(10_000), bytes::Bytes::from_static(b"x")).unwrap();
+		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
+		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		ten.finish().unwrap();
 		let run = Range {
 			start: Start::Live {
@@ -24316,8 +25585,10 @@ mod test {
 		};
 		subscriber.update(budget.with_ranges([run])).unwrap();
 		for (key, millis) in [(1, 1000), (19, 19_000)] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
-			group.write_frame(at(millis), bytes::Bytes::from_static(b"x")).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -24341,9 +25612,12 @@ mod test {
 			let subscription = |range| Subscription::default().with_ranges([range]).ordered(order);
 			let mut sub = producer.subscribe(subscription(Range::groups(1..3)));
 			for key in 0..5 {
-				let mut group = producer.create_group(group::Info { start: key }).unwrap();
+				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 				group
-					.write_frame(Timestamp::from_millis(key).unwrap(), bytes::Bytes::from_static(b"x"))
+					.write_frame(Frame::new(
+						Timestamp::from_millis(key).unwrap(),
+						bytes::Bytes::from_static(b"x"),
+					))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -24428,7 +25702,7 @@ mod test {
 			let producer = track_producer("test", Info::timed());
 			// Group 10 is held, so the time start names it.
 			producer
-				.append_group(Timestamp::from_millis(10).unwrap())
+				.append_empty(Timestamp::from_millis(10).unwrap())
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -24498,10 +25772,10 @@ mod test {
 				let (producer, groups) = (&producers[track], &mut groups[track]);
 				match next(6) {
 					0 | 1 => {
-						if let Ok(mut group) = producer.create_group(group::Info { start: key }) {
+						if let Ok(mut group) = producer.create_empty(group::Info { start: key }) {
 							if next(3) > 0 {
 								group
-									.write_frame(at(key * 10), bytes::Bytes::from_static(b"x"))
+									.write_frame(Frame::new(at(key * 10), bytes::Bytes::from_static(b"x")))
 									.unwrap();
 							}
 							groups.push(group);
@@ -24509,7 +25783,7 @@ mod test {
 					}
 					2 => {
 						if let Some(index) = groups.iter().position(|group| group.start == key) {
-							let _ = groups.swap_remove(index).abort(Error::Cancel);
+							let _ = groups.swap_remove(index).abort(Error::Stream(StreamError::Cancel));
 						}
 					}
 					3 => {
@@ -24568,7 +25842,7 @@ mod test {
 	fn a_search_keeps_its_cover_across_batches() {
 		let producer = track_producer("test", Info::timed());
 		let _groups: Vec<_> = (0..40)
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		let live = Arc::default();
 		let mine = Cover::new([0..=9, 11..=19]);
@@ -24599,7 +25873,7 @@ mod test {
 	fn the_live_index_shrinks_with_the_cache() {
 		let producer = track_producer("test", Info::timed());
 		let groups: Vec<_> = (0..100)
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		let runs = Cover::new([0..=999, 1001..=u64::MAX]);
 		let servable = Servable::covering(runs, None, &Arc::default());
@@ -24732,13 +26006,15 @@ mod test {
 		let budget = Subscription::default().with_max(Duration::from_secs(15));
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(budget.clone());
-		let mut zero = producer.create_group(group::Info { start: 0 }).unwrap();
-		zero.write_frame(at(0), bytes::Bytes::from_static(b"x")).unwrap();
+		let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
+		zero.write_frame(Frame::new(at(0), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		let mut held = subscriber.recv_group().await.unwrap().expect("group 0");
 		assert!(held.read_frame().await.unwrap().is_some());
 
-		let mut ten = producer.create_group(group::Info { start: 10 }).unwrap();
-		ten.write_frame(at(10_000), bytes::Bytes::from_static(b"x")).unwrap();
+		let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
+		ten.write_frame(Frame::new(at(10_000), bytes::Bytes::from_static(b"x")))
+			.unwrap();
 		ten.finish().unwrap();
 		let run = Range {
 			start: Start::Live {
@@ -24750,8 +26026,10 @@ mod test {
 		};
 		subscriber.control().update(budget.with_ranges([run])).unwrap();
 		for (key, millis) in [(1, 1000), (19, 19_000)] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
-			group.write_frame(at(millis), bytes::Bytes::from_static(b"x")).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(at(millis), bytes::Bytes::from_static(b"x")))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -24910,9 +26188,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 
 		// Arrive out of order: seq 5 first, then 3, then 4.
-		let _open = producer.create_group(group::Info { start: 5 }).unwrap();
-		let _open = producer.create_group(group::Info { start: 3 }).unwrap();
-		let _open = producer.create_group(group::Info { start: 4 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 5 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 3 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 4 }).unwrap();
 
 		// max_key = 5, which is at the front of the VecDeque.
 		{
@@ -24945,7 +26223,7 @@ mod test {
 
 		// Arrive: seq 5, then seq 3.
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -24954,7 +26232,7 @@ mod test {
 
 		// Seq 3 arrives late; max_key is still 5 (at front).
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -24972,7 +26250,7 @@ mod test {
 
 		// Seq 2 arrives late, triggering eviction.
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25007,7 +26285,7 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		assert_eq!(live_groups(&producer.state.read()), 2);
 
-		producer.clone().abort(Error::Cancel).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		// Nobody will finish them, so they leave the cache rather than park a reader.
 		assert!(
@@ -25015,7 +26293,7 @@ mod test {
 			"open groups are dropped on abort"
 		);
 		let result = consumer.recv_group().now_or_never().expect("should not block");
-		assert!(matches!(result, Err(Error::Cancel)));
+		assert!(matches!(result, Err(Error::Stream(StreamError::Cancel))));
 	}
 
 	#[test]
@@ -25046,16 +26324,16 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		let mut writer = producer.append_next().unwrap();
 		writer
-			.write_frame(writer.key_time(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		let mut group = consumer.assert_group();
 		assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		producer.clone().abort(Error::Cancel).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let read = group.read_frame().now_or_never().expect("should not block");
-		assert!(matches!(read, Err(Error::Cancel)), "{read:?}");
-		let write = writer.write_frame(writer.key_time(), bytes::Bytes::from_static(b"y"));
-		assert!(matches!(write, Err(Error::Cancel)), "{write:?}");
+		assert!(matches!(read, Err(Error::Stream(StreamError::Cancel))), "{read:?}");
+		let write = writer.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"y")));
+		assert!(matches!(write, Err(Error::Stream(StreamError::Cancel))), "{write:?}");
 	}
 
 	/// A reader still in an open group keeps the track used after its subscription leaves,
@@ -25067,19 +26345,19 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		let mut writer = producer.append_next().unwrap();
 		writer
-			.write_frame(writer.key_time(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		let mut group = consumer.assert_group();
 		assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
 		drop(consumer);
 
 		let producer = producer
-			.abort_unwanted(Error::Cancel)
+			.abort_unwanted(Error::Stream(StreamError::Cancel))
 			.expect_err("the group's reader keeps the track");
 		drop(group);
-		assert!(producer.abort_unwanted(Error::Cancel).is_ok());
-		let write = writer.write_frame(writer.key_time(), bytes::Bytes::from_static(b"y"));
-		assert!(matches!(write, Err(Error::Cancel)), "{write:?}");
+		assert!(producer.abort_unwanted(Error::Stream(StreamError::Cancel)).is_ok());
+		let write = writer.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"y")));
+		assert!(matches!(write, Err(Error::Stream(StreamError::Cancel))), "{write:?}");
 	}
 
 	/// Dropping the last producer without a finish aborts its open groups with
@@ -25091,7 +26369,7 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		let mut writer = producer.append_next().unwrap();
 		writer
-			.write_frame(writer.key_time(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		let mut group = consumer.assert_group();
 		assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
@@ -25099,7 +26377,7 @@ mod test {
 		drop(producer);
 		let read = group.read_frame().now_or_never().expect("should not block");
 		assert!(matches!(read, Err(Error::Dropped)), "{read:?}");
-		let write = writer.write_frame(writer.key_time(), bytes::Bytes::from_static(b"y"));
+		let write = writer.write_frame(Frame::new(writer.key_time(), bytes::Bytes::from_static(b"y")));
 		assert!(matches!(write, Err(Error::Dropped)), "{write:?}");
 	}
 
@@ -25111,15 +26389,15 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 
 		let _fetch = consumer.fetch_group(0, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"snapshot"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
 			.unwrap();
 		let mut reading = consumer.peek_group(0).expect("the head serves group 0");
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
@@ -25127,7 +26405,7 @@ mod test {
 		producer.abort(Error::App(7)).unwrap();
 		let read = reading.read_frame().now_or_never().expect("the abort settles the head");
 		assert!(matches!(read, Err(Error::App(7))), "{read:?}");
-		let write = head.write_frame(head.key_time(), bytes::Bytes::from_static(b"delta"));
+		let write = head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")));
 		assert!(matches!(write, Err(Error::App(7))), "{write:?}");
 	}
 
@@ -25142,7 +26420,7 @@ mod test {
 			let group = writer.append_next().unwrap();
 			group.finish().unwrap();
 			let _consumer = producer.subscribe(None);
-			writer.abort(Error::Cancel).unwrap();
+			writer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			drop(keep);
 		});
 		assert_eq!(warns, 0, "abort-then-drop must not emit unfinished-producer WARN");
@@ -25209,12 +26487,12 @@ mod test {
 	fn ordered_ends_cleanly_when_sealed_short_of_the_boundary() {
 		let mut producer = track_producer("test", Info::timed());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25234,7 +26512,7 @@ mod test {
 	fn an_abandon_keeps_a_declared_end() {
 		let mut producer = track_producer("test", Info::timed());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25328,18 +26606,18 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut ordered = producer.subscribe(replay()).ordered();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		let finished = producer.finish().unwrap();
 		assert!(matches!(
-			finished.create_group(group::Info { start: 2 }),
+			finished.create_empty(group::Info { start: 2 }),
 			Err(Error::Closed)
 		));
 
-		let mut late = finished.create_group(group::Info { start: 0 }).unwrap();
-		late.write_frame(late.key_time(), &b"late"[..]).unwrap();
+		let mut late = finished.create_empty(group::Info { start: 0 }).unwrap();
+		late.write_frame(Frame::new(late.key_time(), &b"late"[..])).unwrap();
 		let late = late.finish().unwrap();
 		assert_eq!(late.frame_count(), 1);
 		let first = ordered.next_group().now_or_never().expect("group 0").unwrap().unwrap();
@@ -25354,7 +26632,7 @@ mod test {
 	#[test]
 	fn finish_at_rejects_a_boundary_at_or_below_the_live_edge() {
 		let mut producer = track_producer("test", Info::timed());
-		let _open = producer.create_group(group::Info { start: 5 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 5 }).unwrap();
 
 		// The boundary is exclusive, so it must be strictly above the highest produced
 		// group. 5 or below would orphan groups that already exist.
@@ -25368,8 +26646,8 @@ mod test {
 		// boundary can be created.
 		assert!(producer.finish_at(Position::group(6)).is_ok());
 		assert!(producer.finish_at(Position::group(7)).is_err());
-		assert!(producer.create_group(group::Info { start: 4 }).is_ok());
-		assert!(producer.create_group(group::Info { start: 6 }).is_err());
+		assert!(producer.create_empty(group::Info { start: 4 }).is_ok());
+		assert!(producer.create_empty(group::Info { start: 6 }).is_err());
 	}
 
 	#[test]
@@ -25378,9 +26656,11 @@ mod test {
 		let mut producer = track_producer_pooled("test", pool.clone());
 		let end = Position { group: 5, frame: 5 };
 		producer.finish_at(end).unwrap();
-		let mut group = producer.create_group(group::Info { start: 5 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
 		for _ in 0..5 {
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let consumer = producer.consume();
@@ -25416,9 +26696,11 @@ mod test {
 	#[test]
 	fn a_mid_group_end_refuses_to_cut_existing_frames() {
 		let mut producer = track_producer("test", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 5 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
 		for _ in 0..6 {
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 		}
 		assert!(matches!(
 			producer.finish_at(Position { group: 5, frame: 5 }),
@@ -25437,14 +26719,18 @@ mod test {
 			if early {
 				producer.finish_at(end).unwrap();
 			}
-			let mut group = producer.create_group(group::Info { start: 5 }).unwrap();
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 5 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			if !early {
 				producer.finish_at(end).unwrap();
 			}
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			assert!(matches!(
-				group.write_frame(group.key_time(), b"x".as_slice()),
+				group.write_frame(Frame::new(group.key_time(), b"x".as_slice())),
 				Err(Error::Closed)
 			));
 			let mut frames = frame::Buffer::<1>::new();
@@ -25463,7 +26749,7 @@ mod test {
 				}),
 				Err(Error::Closed)
 			));
-			assert!(producer.create_group(group::Info { start: 6 }).is_err());
+			assert!(producer.create_empty(group::Info { start: 6 }).is_err());
 		}
 	}
 
@@ -25472,7 +26758,7 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		assert_eq!(producer.finished(), None);
 
-		let _open = producer.create_group(group::Info { start: 5 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 5 }).unwrap();
 		assert_eq!(producer.finished(), None, "a group does not declare an end");
 
 		producer.finish_at(Position::group(9)).unwrap();
@@ -25485,7 +26771,7 @@ mod test {
 	#[test]
 	fn end_reports_the_live_edge_after_finish() {
 		let producer = track_producer("test", Info::timed());
-		let _open = producer.create_group(group::Info { start: 5 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 5 }).unwrap();
 		producer.finish_shared().unwrap();
 		assert_eq!(producer.finished(), Some(Position::group(6)));
 	}
@@ -25495,7 +26781,7 @@ mod test {
 	fn finish_at_declares_a_future_boundary() {
 		let mut producer = track_producer("test", Info::timed());
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25521,7 +26807,7 @@ mod test {
 
 		// The trailing group arrives (below the boundary), then the track completes.
 		producer
-			.create_group(group::Info { start: 6 })
+			.create_empty(group::Info { start: 6 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25543,7 +26829,7 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		for key in 0..2 {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -25614,29 +26900,29 @@ mod test {
 	fn an_append_starts_at_a_timestamp_matching_its_track() {
 		let timed = track_producer("timed", Info::timed());
 		assert_eq!(
-			timed.append_group(Timestamp::from_secs(1).unwrap()).unwrap().start,
+			timed.append_empty(Timestamp::from_secs(1).unwrap()).unwrap().start,
 			1_000
 		);
 		assert!(matches!(
-			timed.append_group(Timestamp::unscaled(2_000)),
+			timed.append_empty(Timestamp::unscaled(2_000)),
 			Err(Error::TimestampMismatch)
 		));
 		assert_eq!(timed.largest().map(|largest| largest.group), Some(1_000));
 
 		let untimed = track_producer("untimed", Info::default());
-		assert_eq!(untimed.append_group(Timestamp::unscaled(5)).unwrap().start, 5);
+		assert_eq!(untimed.append_empty(Timestamp::unscaled(5)).unwrap().start, 5);
 		assert!(matches!(
-			untimed.append_group(Timestamp::from_millis(6).unwrap()),
+			untimed.append_empty(Timestamp::from_millis(6).unwrap()),
 			Err(Error::TimestampMismatch)
 		));
 		assert_eq!(untimed.largest().map(|largest| largest.group), Some(5));
 		untimed
-			.append_group(Timestamp::unscaled(u64::MAX - 1))
+			.append_empty(Timestamp::unscaled(u64::MAX - 1))
 			.unwrap()
 			.finish()
 			.unwrap();
 		assert!(matches!(
-			untimed.append_group(Timestamp::unscaled(u64::MAX)),
+			untimed.append_empty(Timestamp::unscaled(u64::MAX)),
 			Err(Error::BoundsExceeded(_))
 		));
 	}
@@ -25648,13 +26934,14 @@ mod test {
 	async fn a_finished_group_declares_no_end() {
 		let producer = track_producer("test", Info::timed());
 		let mut open = producer.append_next().unwrap();
-		open.write_frame(Timestamp::from_millis(0).unwrap(), &b"a"[..]).unwrap();
-		open.write_frame(Timestamp::from_millis(10).unwrap(), &b"b"[..])
+		open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+			.unwrap();
+		open.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
 			.unwrap();
 		open.finish().unwrap();
-		let mut ended = producer.append_group(Timestamp::from_millis(20).unwrap()).unwrap();
+		let mut ended = producer.append_empty(Timestamp::from_millis(20).unwrap()).unwrap();
 		ended
-			.write_frame(Timestamp::from_millis(20).unwrap(), &b"c"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(20).unwrap(), &b"c"[..]))
 			.unwrap();
 		ended.finish_at(30).unwrap();
 
@@ -25674,7 +26961,7 @@ mod test {
 		let mut arrival = producer.subscribe(within(Duration::ZERO, None));
 		let mut ordered = producer.subscribe(within(Duration::ZERO, None)).ordered();
 		producer.finish_at(Position::group(3)).unwrap();
-		let _open = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 2 }).unwrap();
 
 		// Missing lower groups do not hold either reader for the wire's grace.
 		// The last group's own stream remains open independently of the track end.
@@ -25717,15 +27004,15 @@ mod test {
 		// The wire declares where the feed starts.
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(3)).unwrap();
-		let _high = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _high = producer.create_empty(group::Info { start: 2 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 2);
 		assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
 
 		// The late lower groups are delivered, then the full tail ends the reader.
-		let _low = producer.create_group(group::Info { start: 0 }).unwrap();
+		let _low = producer.create_empty(group::Info { start: 0 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 0);
 		assert!(arrival.recv_group().now_or_never().is_none(), "group 1 is still owed");
-		let _mid = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _mid = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 		assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
 
@@ -25735,7 +27022,7 @@ mod test {
 		let mut arrival = producer.subscribe(replay());
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
-		let _high = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _high = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 		assert!(arrival.recv_group().now_or_never().is_none());
 		// The subscription's max delay is the grace.
@@ -25748,7 +27035,7 @@ mod test {
 		let mut arrival = producer.subscribe(replay());
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
-		let _high = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _high = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 		drop(producer);
 		assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
@@ -25769,7 +27056,7 @@ mod test {
 			let mut arrival = producer.subscribe(replay());
 			producer.start_at(0).unwrap();
 			producer
-				.create_group(group::Info { start: 1 })
+				.create_empty(group::Info { start: 1 })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -25807,38 +27094,59 @@ mod test {
 		}
 	}
 
-	/// An unbounded max delay never gives up on a hole, below an arrival or above the last
-	/// one, until it fills.
+	/// A copy whose wire names every start never gives up on a hole, below an arrival or above
+	/// the last one, until it fills; one whose wire does not gives it up [`ledger::GRACE`] after
+	/// it is late under an unbounded max delay, as under none, since nothing may ever name it.
 	#[test]
 	#[cfg(feature = "async")]
-	fn an_unbounded_tail_holds_readers_at_a_hole() {
+	fn an_unbounded_tail_holds_readers_at_a_hole_only_on_a_proven_copy() {
 		// Hole 0 sits below arrival 1; hole 1 sits above arrival 0.
-		for (arrived, missing) in [(1, 0), (0, 1)] {
-			let mut producer = track_producer("test", None);
-			producer.received();
-			let mut arrival = producer.subscribe(replay().with_max(None));
-			producer.start_at(0).unwrap();
-			producer.finish_at(Position::group(2)).unwrap();
-			producer
-				.create_group(group::Info { start: arrived })
-				.unwrap()
-				.finish()
-				.unwrap();
-			assert_eq!(arrival.assert_group().start, arrived);
+		for proven in [true, false] {
+			for (arrived, missing) in [(1, 0), (0, 1)] {
+				let mut producer = track_producer("test", None);
+				producer.received();
+				if proven {
+					producer.proven();
+				}
+				elapse(&producer, Duration::ZERO);
+				let mut arrival = producer.subscribe(replay().with_max(None));
+				producer.start_at(0).unwrap();
+				producer.finish_at(Position::group(2)).unwrap();
+				producer
+					.create_empty(group::Info { start: arrived })
+					.unwrap()
+					.finish()
+					.unwrap();
+				assert_eq!(arrival.assert_group().start, arrived);
 
-			elapse(&producer, Duration::from_secs(3600));
-			assert!(
-				arrival.recv_group().now_or_never().is_none(),
-				"hole {missing}: given up on"
-			);
-
-			producer
-				.create_group(group::Info { start: missing })
-				.unwrap()
-				.finish()
-				.unwrap();
-			assert_eq!(arrival.assert_group().start, missing);
-			assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
+				elapse(&producer, ledger::GRACE - Duration::from_millis(1));
+				assert!(
+					arrival.recv_group().now_or_never().is_none(),
+					"proven={proven} hole {missing}: given up on within the grace"
+				);
+				elapse(&producer, Duration::from_secs(3600));
+				if !proven {
+					assert!(
+						arrival.recv_group().now_or_never().unwrap().unwrap().is_none(),
+						"hole {missing}: given up a grace after it was late"
+					);
+					continue;
+				}
+				assert!(
+					arrival.recv_group().now_or_never().is_none(),
+					"hole {missing}: given up on"
+				);
+				producer
+					.create_empty(group::Info { start: missing })
+					.unwrap()
+					.finish()
+					.unwrap();
+				assert_eq!(arrival.assert_group().start, missing);
+				// Its session settles the tail once it has every group stream.
+				assert!(arrival.recv_group().now_or_never().is_none(), "the session settles it");
+				producer.finish_shared().unwrap();
+				assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
+			}
 		}
 	}
 
@@ -25856,7 +27164,7 @@ mod test {
 		for key in 0..3 {
 			elapse(&producer, grace / 2);
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -25896,7 +27204,7 @@ mod test {
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25914,7 +27222,7 @@ mod test {
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(3)).unwrap();
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25943,7 +27251,7 @@ mod test {
 		producer.request_start(None).unwrap();
 		let mut arrival = producer.subscribe(replay());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -25958,7 +27266,7 @@ mod test {
 		producer.request_start(None).unwrap();
 		let mut arrival = producer.subscribe(replay());
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -26007,7 +27315,7 @@ mod test {
 		let mut arrival = producer.subscribe(None);
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
-		let _high = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _high = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 
 		let _pending = consumer.fetch_group(0, None);
@@ -26029,7 +27337,7 @@ mod test {
 		let mut arrival = producer.subscribe(None);
 		producer.start_at(0).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
-		let high = producer.create_group(group::Info { start: 1 }).unwrap();
+		let high = producer.create_empty(group::Info { start: 1 }).unwrap();
 		high.finish().unwrap();
 		assert_eq!(arrival.assert_group().start, 1);
 		assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
@@ -26053,7 +27361,7 @@ mod test {
 		producer.finish_at(Position::group(2)).unwrap();
 		for key in [1, 0] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -26077,7 +27385,7 @@ mod test {
 			producer.finish_at(Position::group(3)).unwrap();
 			for key in [0, 2] {
 				producer
-					.create_group(group::Info { start: key })
+					.create_empty(group::Info { start: key })
 					.unwrap()
 					.finish()
 					.unwrap();
@@ -26104,7 +27412,7 @@ mod test {
 		producer.finish_at(Position::group(3)).unwrap();
 		for key in [0, 1] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -26112,7 +27420,7 @@ mod test {
 		}
 		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -26131,7 +27439,7 @@ mod test {
 		producer.received();
 		let mut arrival = producer.subscribe(replay());
 		producer.start_at(0).unwrap();
-		let _high = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _high = producer.create_empty(group::Info { start: 2 }).unwrap();
 		assert_eq!(arrival.assert_group().start, 2);
 		assert!(arrival.recv_group().now_or_never().is_none());
 
@@ -26145,7 +27453,7 @@ mod test {
 
 		let mut _low = Vec::new();
 		for key in [0, 1] {
-			_low.push(producer.create_group(group::Info { start: key }).unwrap());
+			_low.push(producer.create_empty(group::Info { start: key }).unwrap());
 			assert_eq!(arrival.assert_group().start, key);
 		}
 		assert!(arrival.recv_group().now_or_never().unwrap().unwrap().is_none());
@@ -26159,9 +27467,9 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay().ordered(Order::Ascending));
 
-		let head = producer.create_group(group::Info { start: 0 }).unwrap();
+		let head = producer.create_empty(group::Info { start: 0 }).unwrap();
 		head.finish().unwrap();
-		let _tail = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _tail = producer.create_empty(group::Info { start: 1 }).unwrap();
 		producer.finish_at(Position::group(2)).unwrap();
 		assert_eq!(consumer.assert_group().start, 0);
 
@@ -26179,10 +27487,10 @@ mod test {
 		producer.append_next().unwrap().finish().unwrap();
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"a"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"a")))
 			.unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"b"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"b")))
 			.unwrap();
 		producer
 			.abort(Error::Stream(StreamError::Session(crate::SessionError::Cancel)))
@@ -26215,7 +27523,7 @@ mod test {
 			"lower groups may still arrive"
 		);
 
-		producer.clone().abort(Error::Cancel).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.closed().now_or_never(), Some(Ok(()))));
 	}
@@ -26241,10 +27549,10 @@ mod test {
 		let _open = cut.append_next().unwrap();
 		cut.finish_at(Position::group(1)).unwrap();
 		assert!(cut.poll_closed(&kio::Waiter::noop()).is_pending());
-		cut.clone().abort(Error::Cancel).unwrap();
+		cut.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			cut.poll_closed(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Cancel))
+			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 		));
 	}
 
@@ -26260,7 +27568,7 @@ mod test {
 		producer.finish_at(Position::group(3)).unwrap();
 		for key in [0, 2] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -26271,7 +27579,7 @@ mod test {
 
 		let _long = producer.subscribe(Subscription::default().with_max(ledger::GRACE * 10));
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
-		producer.clone().abort(Error::Cancel).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 	}
 
@@ -26284,16 +27592,16 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		let demand = producer.demand();
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer.finish_at(Position::group(6)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 
-		let _late = producer.create_group(group::Info { start: 4 }).unwrap();
+		let _late = producer.create_empty(group::Info { start: 4 }).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
-		producer.clone().abort(Error::Cancel).unwrap();
+		producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.closed().now_or_never(), Some(Ok(()))));
 	}
@@ -26335,12 +27643,12 @@ mod test {
 
 		for key in 0..2 {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
 		}
-		let _open = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 2 }).unwrap();
 		producer.abort(Error::Timeout).unwrap();
 
 		assert_eq!(arrival.assert_group().start, 1);
@@ -26364,7 +27672,7 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(None);
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -26420,7 +27728,7 @@ mod test {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 		let producer = track_producer_pooled("cut", pool.clone());
 		let mut group = producer.append_next().unwrap();
-		group.write_frame(group.key_time(), &b"a"[..]).unwrap();
+		group.write_frame(Frame::new(group.key_time(), &b"a"[..])).unwrap();
 		group.abort(Error::Stream(StreamError::App(5))).unwrap();
 		let producer = producer.finish().unwrap();
 		let stale = producer.consume();
@@ -26453,7 +27761,7 @@ mod test {
 		let mut consumer = producer.subscribe(replay());
 
 		for key in 0..2 {
-			let group = producer.create_group(group::Info { start: key }).unwrap();
+			let group = producer.create_empty(group::Info { start: key }).unwrap();
 			group.finish().unwrap();
 		}
 		producer.finish_at(Position::group(2)).unwrap();
@@ -26474,7 +27782,7 @@ mod test {
 		let mut consumer = producer.subscribe(replay()).ordered();
 
 		for key in 0..2 {
-			let group = producer.create_group(group::Info { start: key }).unwrap();
+			let group = producer.create_empty(group::Info { start: key }).unwrap();
 			group.finish().unwrap();
 		}
 		producer.finish_at(Position::group(2)).unwrap();
@@ -26499,7 +27807,7 @@ mod test {
 		let mut consumer = producer.subscribe(None).ordered();
 		for key in 0..2 {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -26523,7 +27831,7 @@ mod test {
 		let mut consumer = producer.subscribe(None).ordered();
 		for key in [0, 2] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -26549,7 +27857,7 @@ mod test {
 	fn recv_group_finishes_without_waiting_for_gaps() {
 		let producer = track_producer("test", Info::timed());
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -26588,7 +27896,7 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(300), &b"a"[..]).unwrap();
+			first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 			let mut reader = first.consume();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a", "{case}");
 
@@ -26598,7 +27906,7 @@ mod test {
 			let Ok(Received::Held(second)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("a second duplicate waits too");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let waiter = kio::Waiter::noop();
 			assert!(
 				reader.poll_read_frame(&waiter).is_pending(),
@@ -26631,8 +27939,8 @@ mod test {
 			}
 			// Parked on frame 1, which the re-offer has yet to write.
 			assert!(reader.poll_read_frame(&waiter).is_pending());
-			again.write_frame(at(300), &b"a"[..]).unwrap();
-			again.write_frame(at(301), &b"b"[..]).unwrap();
+			again.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+			again.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
 			again.finish().unwrap();
 			drop(third);
@@ -26651,7 +27959,7 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(300), &b"a"[..]).unwrap();
+		first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 		let mut reader = first.consume();
 		let handle = first.handle();
 		let mut open = first
@@ -26668,15 +27976,15 @@ mod test {
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		handle.abort(Error::Cancel).unwrap();
+		handle.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		drop(open);
 		let Ok(Received::Group(mut reoffer)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer takes the group");
 		};
 		drop(hold);
-		reoffer.write_frame(at(300), &b"a"[..]).unwrap();
-		reoffer.write_frame(at(301), &b"abcd"[..]).unwrap();
-		reoffer.write_frame(at(302), &b"c"[..]).unwrap();
+		reoffer.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+		reoffer.write_frame(Frame::new(at(301), &b"abcd"[..])).unwrap();
+		reoffer.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
 		reoffer.finish().unwrap();
 		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 1);
 		assert!(reader.next_frame().await.unwrap().is_none());
@@ -26692,14 +28000,14 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(300), &b"a"[..]).unwrap();
+		first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 		let mut reader = first.consume();
 		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
 
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_finished(&waiter).is_pending(), "waits on the held re-offer");
 
@@ -26707,8 +28015,8 @@ mod test {
 			panic!("the re-offer takes the group");
 		};
 		drop(hold);
-		again.write_frame(at(300), &b"a"[..]).unwrap();
-		again.write_frame(at(301), &b"b"[..]).unwrap();
+		again.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+		again.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 		assert!(reader.poll_finished(&waiter).is_pending(), "the re-offer is still open");
 		again.finish().unwrap();
 		assert_eq!(reader.finished().await.unwrap(), 1);
@@ -26727,14 +28035,14 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(300), &b"a"[..]).unwrap();
+			first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 			let mut reader = first.consume();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a", "{torn}");
 
 			let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer waits on the copy still arriving");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer takes the group");
 			};
@@ -26746,7 +28054,7 @@ mod test {
 			let handle = again.handle();
 			let streaming = if torn {
 				// The reader streams part of frame 1 from the re-offer before it fails.
-				again.write_frame(at(300), &b"a"[..]).unwrap();
+				again.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 				let mut frame = again
 					.create_frame(frame::Info {
 						size: 2,
@@ -26769,7 +28077,7 @@ mod test {
 				assert!(reader.poll_read_frame(&waiter).is_pending());
 				frame
 			};
-			handle.abort(Error::Cancel).unwrap();
+			handle.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			drop(streaming);
 			if torn {
 				drop(next);
@@ -26784,8 +28092,8 @@ mod test {
 				panic!("the next re-offer takes the group");
 			};
 			drop(next);
-			last.write_frame(at(300), &b"a"[..]).unwrap();
-			last.write_frame(at(301), &b"b"[..]).unwrap();
+			last.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+			last.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 			last.finish().unwrap();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
 			assert!(reader.read_frame().await.unwrap().is_none());
@@ -26804,8 +28112,8 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(300), &b"a"[..]).unwrap();
-			first.write_frame(at(301), &b"b"[..]).unwrap();
+			first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+			first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 			let mut reader = first.consume();
 			// Takes frame 1 into its prefetch with frame 0.
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
@@ -26813,7 +28121,7 @@ mod test {
 			let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer waits on the copy still arriving");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, 2, 0..0) else {
 				panic!("the re-offer takes the group");
 			};
@@ -26828,7 +28136,7 @@ mod test {
 			);
 			if !again_fails {
 				drop(next);
-				again.write_frame(at(302), &b"c"[..]).unwrap();
+				again.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
 				again.finish().unwrap();
 				assert_eq!(reader.finished().await.unwrap(), 1);
 				assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
@@ -26836,7 +28144,7 @@ mod test {
 				assert!(reader.read_frame().await.unwrap().is_none());
 				continue;
 			}
-			again.abort(Error::Cancel).unwrap();
+			again.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let res = reader.poll_finished(&waiter);
 			assert!(res.is_pending(), "waits on the next re-offer: {res:?}");
 			let Ok(Received::Group(mut last)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
@@ -26844,7 +28152,7 @@ mod test {
 			};
 			drop(next);
 			for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c")] {
-				last.write_frame(at(millis), &payload[..]).unwrap();
+				last.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 			}
 			last.finish().unwrap();
 			assert_eq!(reader.finished().await.unwrap(), 1);
@@ -26866,8 +28174,8 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(300), &b"a"[..]).unwrap();
-			first.write_frame(at(301), &b"b"[..]).unwrap();
+			first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+			first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 			let mut reader = first.consume();
 			// Takes frame 1 into its prefetch with frame 0.
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
@@ -26875,7 +28183,7 @@ mod test {
 			let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer waits on the copy still arriving");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let waiter = kio::Waiter::noop();
 			assert!(reader.poll_finished(&waiter).is_pending(), "{start}: waits on the hold");
 			let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, start, 0..0) else {
@@ -26888,7 +28196,7 @@ mod test {
 				assert!(reader.read_frame().await.is_err(), "nor can a read find it");
 				continue;
 			}
-			again.write_frame(at(302), &b"c"[..]).unwrap();
+			again.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
 			let res = reader.poll_finished(&waiter);
 			assert!(res.is_pending(), "the re-offer is still open: {res:?}");
 			// The end check keeps reading the re-offer, so a fetch would not abandon it.
@@ -26916,8 +28224,8 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(300), &b"a"[..]).unwrap();
-		first.write_frame(at(301), &b"b"[..]).unwrap();
+		first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+		first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 		let mut reader = subscriber.assert_group();
 		drop(subscriber);
 		// Takes frame 1 into its prefetch with frame 0.
@@ -26926,12 +28234,12 @@ mod test {
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, 2, 0..0) else {
 			panic!("the re-offer takes the group");
 		};
 		drop(hold);
-		again.write_frame(at(302), &b"c"[..]).unwrap();
+		again.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
 		again.finish().unwrap();
 		assert_eq!(producer.demand().wanted_start(), Some(0), "not read to its end yet");
 		assert_eq!(reader.finished().await.unwrap(), 1);
@@ -26949,7 +28257,7 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 1, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(301), &b"b"[..]).unwrap();
+		first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 		let mut reader = first.consume().with_range(..3);
 		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
 
@@ -26962,10 +28270,10 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c")] {
-			head.write_frame(at(millis), &payload[..]).unwrap();
+			head.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 		}
 		head.finish().unwrap();
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		// An uncapped reader needs frames past the head, which no copy holds.
 		assert!(reader.clone().with_end(None).read_frame().await.is_err());
 		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"c");
@@ -26990,7 +28298,7 @@ mod test {
 			.expect("a fresh group");
 		let mut reader = head.consume().with_range(..3);
 		for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c")] {
-			head.write_frame(at(millis), &payload[..]).unwrap();
+			head.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 		}
 		head.finish().unwrap();
 		// Takes frames 1 and 2 into its prefetch with frame 0.
@@ -27018,15 +28326,15 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(300), &b"a"[..]).unwrap();
-		first.write_frame(at(301), &b"b"[..]).unwrap();
+		first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
+		first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 		let mut reader = first.consume().with_range(..3);
 		// Takes frame 1 into its prefetch with frame 0.
 		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
 		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let mut cut = producer
 			.state
 			.write()
@@ -27036,7 +28344,7 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		drop(hold);
-		cut.write_frame(at(302), &b"c"[..]).unwrap();
+		cut.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_finished(&waiter).is_pending(), "the cut copy is still open");
 		let mut reader = reader.with_range(..);
@@ -27070,7 +28378,7 @@ mod test {
 				assert_eq!(&part.read_chunk().await.unwrap().unwrap()[..], b"a");
 				first = frame.finish().unwrap();
 			} else {
-				first.write_frame(at(300), &b"a"[..]).unwrap();
+				first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
 				assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
 			}
 			reader.skip_to(3);
@@ -27078,7 +28386,7 @@ mod test {
 			let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer waits on the copy still arriving");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let waiter = kio::Waiter::noop();
 			assert!(
 				reader.poll_read_frame(&waiter).is_pending(),
@@ -27089,7 +28397,7 @@ mod test {
 			};
 			drop(hold);
 			for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c"), (303, b"d")] {
-				again.write_frame(at(millis), &payload[..]).unwrap();
+				again.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 			}
 			again.finish().unwrap();
 			assert_eq!(
@@ -27113,7 +28421,7 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 1, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(301), &b"b"[..]).unwrap();
+			first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
 			let mut reader = first.consume().with_range(..3);
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
 
@@ -27126,10 +28434,10 @@ mod test {
 				.unwrap()
 				.expect("a fresh group");
 			for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c")] {
-				head.write_frame(at(millis), &payload[..]).unwrap();
+				head.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 			}
 			head.finish().unwrap();
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"c");
 
 			let mut reader = reader.with_end(None);
@@ -27145,7 +28453,7 @@ mod test {
 				panic!("the re-offer takes the group");
 			};
 			for (millis, payload) in [(300, b"a"), (301, b"b"), (302, b"c"), (303, b"d")] {
-				again.write_frame(at(millis), &payload[..]).unwrap();
+				again.write_frame(Frame::new(at(millis), &payload[..])).unwrap();
 			}
 			again.finish().unwrap();
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"d");
@@ -27166,14 +28474,14 @@ mod test {
 			let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the first copy opens");
 			};
-			first.write_frame(at(0), &b"a"[..]).unwrap();
+			first.write_frame(Frame::new(at(0), &b"a"[..])).unwrap();
 			let mut reader = subscriber.recv_group().await.unwrap().expect("group 3");
 			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
 
 			let Ok(Received::Held(_hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 				panic!("the re-offer waits on the copy still arriving");
 			};
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			let waiter = kio::Waiter::noop();
 			assert!(reader.poll_read_frame(&waiter).is_pending(), "{finished}");
 
@@ -27183,24 +28491,27 @@ mod test {
 				let Ok(Received::Group(mut next)) = producer.create_group_at(group::Info { start }, 0, 0..0) else {
 					panic!("group {start} opens");
 				};
-				next.write_frame(at(millis), &b"x"[..]).unwrap();
+				next.write_frame(Frame::new(at(millis), &b"x"[..])).unwrap();
 				later.push(next);
 			}
 			let res = match finished {
 				true => reader.finished().await.map(|_| ()),
 				false => reader.read_frame().await.map(|_| ()),
 			};
-			assert!(matches!(res, Err(Error::Old)), "{finished}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Old))),
+				"{finished}: {res:?}"
+			);
 		}
 	}
 
 	/// Create and finish group `key`, with one frame at `millis` on a timed track.
 	#[cfg(feature = "async")]
 	fn put(producer: &Producer, key: u64, millis: Option<u64>) {
-		let mut group = producer.create_group(group::Info { start: key }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		if let Some(millis) = millis {
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -27290,17 +28601,63 @@ mod test {
 		assert_eq!(drain(&mut subscriber), [2], "group 2 is owed without a limit");
 	}
 
-	/// A local track owes nothing: a gap costs nothing, as before.
+	/// A track's own publisher may still create a key it never produced, so an ordered read
+	/// waits on it, as a relayed one does, until the producer skips it.
 	#[test]
 	#[cfg(feature = "async")]
-	fn next_group_skips_a_local_gap() {
+	fn next_group_waits_on_a_local_gap_until_skipped() {
 		let producer = track_producer("test", None);
+		// Held, so the publisher may still create a key below its newest group.
+		let _requests = producer.requests();
 		let mut consumer = producer
 			.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
 			.ordered();
 		put(&producer, 0, None);
 		put(&producer, 2, None);
-		assert_eq!(drain_ordered(&mut consumer), [0, 2]);
+		assert_eq!(items(&mut consumer), ["group 0", "pending"]);
+		producer.skip_groups(1..2);
+		// A live waiter, since the skip settles the fill the reader asked for key 1 as it polls.
+		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken))));
+		assert!(matches!(consumer.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 2));
+	}
+
+	/// A handler answering an ordered local reader's miss of the keys below a created group
+	/// ends the wait: a refusal is a gap for this reader alone, and a fill dropped unanswered
+	/// is a recorded miss. A handler leaving before its fill leaves no one to create those keys,
+	/// so the fill ending skips them, and a late create of one is refused.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_local_ordered_reader_ends_its_wait_however_a_handler_answers() {
+		for answer in ["refuse", "drop fill", "drop handler"] {
+			let producer = track_producer("test", None);
+			let dynamic = producer.requests();
+			put(&producer, 3, None);
+			let mut ordered = producer.subscribe(replay().with_range(0..4)).ordered();
+			assert_eq!(items(&mut ordered), ["pending"], "{answer}");
+			let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap();
+			assert_eq!(fill.start().group..fill.end(), 0..3, "{answer}");
+			let want: &[&str] = match answer {
+				"refuse" => {
+					fill.refuse_groups(0..3, Error::Unsupported);
+					&["gap 0..3 (not found)", "group 3"]
+				}
+				"drop fill" => {
+					drop(fill);
+					&["gap 0..3 (not found)", "group 3"]
+				}
+				_ => {
+					drop(dynamic);
+					drop(fill);
+					assert!(matches!(
+						producer.create_empty(group::Info { start: 1 }),
+						Err(Error::Skipped)
+					));
+					&["group 3"]
+				}
+			};
+			assert_eq!(items(&mut ordered), want, "{answer}");
+		}
 	}
 
 	/// An untimed track with groups 0 and 2..10 keeps delivering: the wall clock gives up
@@ -27343,21 +28700,21 @@ mod test {
 		put(&producer, 5, Some(5000));
 		assert_eq!(drain_ordered(&mut consumer), [5]);
 
-		let mut later = producer.create_group(group::Info { start: 7 }).unwrap();
+		let mut later = producer.create_empty(group::Info { start: 7 }).unwrap();
 		later
-			.write_frame(Timestamp::from_millis(7000).unwrap(), &b"start"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(7000).unwrap(), &b"start"[..]))
 			.unwrap();
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(consumer.poll_next_group(&waiter).is_pending(), "group 6 is still owed");
 		woken.store(false, Ordering::SeqCst);
 		later
-			.write_frame(Timestamp::from_millis(8999).unwrap(), &b"within"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(8999).unwrap(), &b"within"[..]))
 			.unwrap();
 		assert!(consumer.poll_next_group(&waiter).is_pending());
 		woken.store(false, Ordering::SeqCst);
 		later
-			.write_frame(Timestamp::from_millis(9000).unwrap(), &b"deadline"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(9000).unwrap(), &b"deadline"[..]))
 			.unwrap();
 		assert!(woken.load(Ordering::SeqCst), "the deadline never woke the reader");
 		assert_eq!(drain_ordered(&mut consumer), [7]);
@@ -27374,8 +28731,8 @@ mod test {
 			.ordered();
 		put(&producer, 0, Some(0));
 		assert_eq!(drain_ordered(&mut consumer), [0]);
-		let mut edge = producer.create_group(group::Info { start: 4 }).unwrap();
-		edge.write_frame(Timestamp::from_millis(4000).unwrap(), &b"edge"[..])
+		let mut edge = producer.create_empty(group::Info { start: 4 }).unwrap();
+		edge.write_frame(Frame::new(Timestamp::from_millis(4000).unwrap(), &b"edge"[..]))
 			.unwrap();
 
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -27398,7 +28755,7 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		drop((track, open));
 		let given_up = handle.with_state(|state| state?.read().given_up(0));
@@ -27419,15 +28776,15 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		let next = dynamic.assert_request().accept(Info::timed());
 		next.append_next().unwrap().finish().unwrap();
 		let mut open = next.append_next().unwrap();
-		open.write_frame(at(2), b"c".as_slice()).unwrap();
-		open.abort(Error::Cancel).unwrap();
+		open.write_frame(Frame::new(at(2), b"c".as_slice())).unwrap();
+		open.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		next.modify().unwrap().reclaim_aborted(2);
 		assert_eq!(handle.resume_position(), Some(Position::group(3)));
 	}
@@ -27445,7 +28802,7 @@ mod test {
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		drop(track);
@@ -27471,10 +28828,10 @@ mod test {
 		let mut consumer = producer.subscribe(Subscription::default().with_max(budget)).ordered();
 		put(&producer, 0, None);
 		assert_eq!(drain_ordered(&mut consumer), [0]);
-		let opener = producer.create_group(group::Info { start: 2 }).unwrap();
+		let opener = producer.create_empty(group::Info { start: 2 }).unwrap();
 		elapse(&producer, Duration::from_millis(40));
 		put(&producer, 3, None);
-		opener.abort(Error::Cancel).unwrap();
+		opener.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		producer.modify().unwrap().reclaim_aborted(2);
 
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -27502,8 +28859,8 @@ mod test {
 		put(&producer, 4, None);
 		assert_eq!(drain_ordered(&mut consumer), [4], "groups 1 to 3 were dropped");
 
-		let aborted = producer.create_group(group::Info { start: 5 }).unwrap();
-		aborted.abort(Error::Cancel).unwrap();
+		let aborted = producer.create_empty(group::Info { start: 5 }).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		producer.modify().unwrap().reclaim_aborted(5);
 		assert!(!producer.state.read().lookup.contains_key(&5), "the slot was reclaimed");
 		put(&producer, 6, None);
@@ -27553,12 +28910,12 @@ mod test {
 		);
 
 		// A group handed out and then cut is read as the failure it is, never reported twice.
-		let cut = producer.create_group(group::Info { start: 7 }).unwrap();
+		let cut = producer.create_empty(group::Info { start: 7 }).unwrap();
 		let Poll::Ready(Ok(Some(Item::Group(read)))) = ordered.poll_next_item(&kio::Waiter::noop()) else {
 			panic!("group 7 is ready")
 		};
 		assert_eq!(read.start, 7);
-		cut.abort(Error::Cancel).unwrap();
+		cut.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert_eq!(items(&mut ordered), ["pending"]);
 	}
 
@@ -27707,22 +29064,23 @@ mod test {
 	fn an_ordered_read_ended_past_a_stale_group_reports_it_first() {
 		let producer = track_producer("test", Info::timed());
 		elapse(&producer, Duration::ZERO);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-		group.write_frame(Timestamp::ZERO, &b"x"[..]).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group.write_frame(Frame::new(Timestamp::ZERO, &b"x"[..])).unwrap();
 		group.finish_at(10).unwrap();
 		elapse(&producer, Duration::from_millis(100));
 		put(&producer, 100, Some(100));
+		producer.skip_groups(1..100);
 		let mut ordered = producer.subscribe(within(Duration::from_millis(50), 49)).ordered();
 		assert_eq!(items(&mut ordered), ["gap 0..1 (old)"]);
 		assert!(matches!(ordered.next_item().now_or_never(), Some(Ok(None))));
 	}
 
-	/// A gap says when the latest group it gives up landed: one the read passed as stale or
-	/// that landed behind it, and none for keys that never came.
+	/// A gap says when the latest group it gives up landed: one the read passed as stale, and
+	/// none for keys that never came.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_gap_reports_when_what_it_gives_up_landed() {
-		fn landed(ordered: &mut Ordered) -> Vec<(String, Option<crate::time::Instant>)> {
+		fn landed(ordered: &mut Ordered) -> Vec<(String, Option<crate::clock::Instant>)> {
 			let mut items = Vec::new();
 			while let Some(next) = ordered.next_item().now_or_never() {
 				match next.unwrap() {
@@ -27756,16 +29114,6 @@ mod test {
 			],
 			"group 0 landed before it went stale, and group 3 never did"
 		);
-
-		let producer = track_producer("test", None);
-		let mut ordered = producer.subscribe(replay()).ordered();
-		put(&producer, 0, None);
-		put(&producer, 5, None);
-		assert_eq!(landed(&mut ordered).len(), 2);
-		elapse(&producer, Duration::from_millis(10));
-		let late = producer.broadcast.pool.now_wall();
-		put(&producer, 3, None);
-		assert_eq!(landed(&mut ordered), [("gap 3..4".to_string(), Some(late))]);
 	}
 
 	/// A final drop replaces the part of a stale gap it covers while that gap still waits, so
@@ -27802,24 +29150,6 @@ mod test {
 		assert_eq!(
 			items(&mut ordered),
 			["gap 3..4 (delivery timeout)", "gap 5..6 (delivery timeout)", "pending"]
-		);
-	}
-
-	#[test]
-	#[cfg(feature = "async")]
-	fn a_late_arrival_is_a_gap() {
-		let producer = track_producer("test", None);
-		let mut ordered = producer.subscribe(replay()).ordered();
-		put(&producer, 0, None);
-		put(&producer, 5, None);
-		assert_eq!(items(&mut ordered), ["group 0", "group 5", "pending"]);
-		put(&producer, 3, None);
-		assert_eq!(items(&mut ordered), ["gap 3..4 (old)", "pending"]);
-		put(&producer, 6, None);
-		assert_eq!(
-			items(&mut ordered),
-			["group 6", "pending"],
-			"reported once, nothing else"
 		);
 	}
 
@@ -27975,14 +29305,30 @@ mod test {
 		assert_eq!(drain_ordered(&mut consumer), [2], "the narrowed budget gave up");
 
 		let producer = received_producer(None);
+		producer.proven();
 		let mut consumer = producer.subscribe(Subscription::default().with_max(None)).ordered();
 		put(&producer, 0, None);
 		put(&producer, 2, None);
 		assert_eq!(drain_ordered(&mut consumer), [0]);
 		elapse(&producer, Duration::from_secs(3600));
-		assert!(drain_ordered(&mut consumer).is_empty(), "no deadline, however long");
+		assert!(
+			drain_ordered(&mut consumer).is_empty(),
+			"no deadline on a proven copy, however long"
+		);
 		put(&producer, 1, None);
 		assert_eq!(drain_ordered(&mut consumer), [1, 2]);
+
+		// A wire that never names a start gives a hole up a grace after it is late, however
+		// unbounded the budget.
+		let producer = received_producer(None);
+		let mut consumer = producer.subscribe(Subscription::default().with_max(None)).ordered();
+		put(&producer, 0, None);
+		put(&producer, 2, None);
+		assert_eq!(drain_ordered(&mut consumer), [0]);
+		elapse(&producer, ledger::GRACE - Duration::from_millis(1));
+		assert!(drain_ordered(&mut consumer).is_empty(), "within the grace");
+		elapse(&producer, Duration::from_millis(1));
+		assert_eq!(drain_ordered(&mut consumer), [2], "the grace gave up");
 	}
 
 	#[test]
@@ -27993,7 +29339,7 @@ mod test {
 
 		// Seq 5 arrives first.
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28007,19 +29353,19 @@ mod test {
 
 		// Seq 3 arrives late, skipped because 3 <= 5.
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		// Seq 4 arrives late and is also skipped.
 		producer
-			.create_group(group::Info { start: 4 })
+			.create_empty(group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		// Seq 7 arrives and is returned, after the groups it passed are reported.
 		producer
-			.create_group(group::Info { start: 7 })
+			.create_empty(group::Info { start: 7 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28032,15 +29378,18 @@ mod test {
 	fn next_group_returns_arrivals_in_order() {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay()).ordered();
+		// The keys around them were never produced.
+		producer.skip_groups(0..3);
+		producer.skip_groups(4..5);
 
 		// Seq 3 arrives first, then seq 5. Both should be returned in key order.
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28075,7 +29424,7 @@ mod test {
 		let mut subscriber = producer.subscribe(replay());
 		for key in [u64::MAX - 2, u64::MAX - 1] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28123,9 +29472,10 @@ mod test {
 			for raise_floor in [false, true] {
 				let producer = track_producer("test", Info::timed());
 				let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+				producer.skip_groups(0..1);
 				for key in [1, 2] {
 					producer
-						.create_group(group::Info { start: key })
+						.create_empty(group::Info { start: key })
 						.unwrap()
 						.finish()
 						.unwrap();
@@ -28156,9 +29506,11 @@ mod test {
 		for ordered in [false, true] {
 			let producer = track_producer("test", Info::timed());
 			let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+			producer.skip_groups(0..1);
+			producer.skip_groups(2..3);
 			for key in [1, 3] {
 				producer
-					.create_group(group::Info { start: key })
+					.create_empty(group::Info { start: key })
 					.unwrap()
 					.finish()
 					.unwrap();
@@ -28184,7 +29536,7 @@ mod test {
 		subscriber.set_range(..0);
 		for key in [1, 2] {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28207,9 +29559,10 @@ mod test {
 		for ordered in [false, true] {
 			let producer = track_producer("test", Info::timed());
 			let mut subscriber = producer.subscribe(replay());
+			producer.skip_groups(0..1);
 			for key in [2, 1] {
 				producer
-					.create_group(group::Info { start: key })
+					.create_empty(group::Info { start: key })
 					.unwrap()
 					.finish()
 					.unwrap();
@@ -28241,9 +29594,11 @@ mod test {
 				let producer = track_producer("test", Info::timed());
 				let mut ordered = producer.subscribe(replay().ordered(order)).ordered();
 				let mut arrival = producer.subscribe(replay().ordered(order));
+				producer.skip_groups(0..3);
+				producer.skip_groups(4..5);
 				for key in arrivals {
 					producer
-						.create_group(group::Info { start: key })
+						.create_empty(group::Info { start: key })
 						.unwrap()
 						.finish()
 						.unwrap();
@@ -28269,7 +29624,7 @@ mod test {
 
 		for s in 0..6 {
 			producer
-				.create_group(group::Info { start: s })
+				.create_empty(group::Info { start: s })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28297,7 +29652,7 @@ mod test {
 
 		for s in 0..6 {
 			producer
-				.create_group(group::Info { start: s })
+				.create_empty(group::Info { start: s })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28329,7 +29684,7 @@ mod test {
 
 		for s in 0..3 {
 			producer
-				.create_group(group::Info { start: s })
+				.create_empty(group::Info { start: s })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28343,12 +29698,12 @@ mod test {
 		// Lower the cap below the cursor. New groups beyond the cap are blocked.
 		consumer.set_range(..2);
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 4 })
+			.create_empty(group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28370,31 +29725,33 @@ mod test {
 		let mut consumer = producer.subscribe(replay()).ordered();
 
 		consumer.set_range(..6);
+		producer.skip_groups(0..2);
+		producer.skip_groups(6..8);
 
 		// Out-of-order arrivals all within the cap.
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 5 })
+			.create_empty(group::Info { start: 5 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		// One beyond the cap; should be held even though it arrived in the middle.
 		producer
-			.create_group(group::Info { start: 8 })
+			.create_empty(group::Info { start: 8 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 4 })
+			.create_empty(group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28423,7 +29780,7 @@ mod test {
 
 		for s in 0..3 {
 			producer
-				.create_group(group::Info { start: s })
+				.create_empty(group::Info { start: s })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28438,7 +29795,7 @@ mod test {
 		assert_eq!(consumer.recv_group().now_or_never().unwrap().unwrap().unwrap().start, 2);
 
 		consumer.set_range(..3);
-		let _open = producer.create_group(group::Info { start: 3 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 3 }).unwrap();
 		assert!(consumer.recv_group().now_or_never().is_none(), "capped at 3");
 		let _producer = producer.finish().unwrap();
 		assert!(
@@ -28459,17 +29816,17 @@ mod test {
 
 		// Reordered burst: the beyond-cap group arrives first.
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28489,31 +29846,31 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 		consumer.set_range(2..=2);
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		assert_eq!(consumer.recv_group().await.unwrap().unwrap().start, 2);
 		consumer.set_range(..4);
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 3 })
+			.create_empty(group::Info { start: 3 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		assert_eq!(consumer.recv_group().await.unwrap().unwrap().start, 3);
 		consumer.set_range(0..=4);
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 4 })
+			.create_empty(group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28530,7 +29887,7 @@ mod test {
 
 		consumer.set_range(..1);
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28541,7 +29898,7 @@ mod test {
 
 		consumer.set_range(2..);
 		producer
-			.create_group(group::Info { start: 2 })
+			.create_empty(group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28562,21 +29919,21 @@ mod test {
 		let mut consumer = producer.subscribe(None);
 
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		assert_eq!(consumer.recv_group().now_or_never().unwrap().unwrap().unwrap().start, 0);
 
 		consumer.set_range(..1);
-		let straggler = producer.create_group(group::Info { start: 1 }).unwrap();
+		let straggler = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert!(
 			consumer.recv_group().now_or_never().is_none(),
 			"group 1 parked at the cap"
 		);
 
 		// The cache evicts the parked group (abort-as-tombstone), then the track ends.
-		straggler.abort(Error::Old).unwrap();
+		straggler.abort(Error::Stream(StreamError::Old)).unwrap();
 		let _producer = producer.finish().unwrap();
 
 		consumer.set_range(..);
@@ -28593,12 +29950,12 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28626,7 +29983,7 @@ mod test {
 
 		for s in 0..3 {
 			producer
-				.create_group(group::Info { start: s })
+				.create_empty(group::Info { start: s })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -28660,9 +30017,9 @@ mod test {
 		consumer.set_range((Bound::Unbounded, Bound::Included(end.group)));
 
 		for s in 0..3u64 {
-			let mut group = producer.create_group(group::Info { start: s }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: s }).unwrap();
 			for i in 0..3u8 {
-				group.write_frame(group.key_time(), vec![i]).unwrap();
+				group.write_frame(Frame::new(group.key_time(), vec![i])).unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -28697,13 +30054,14 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay()).ordered();
 		consumer.set_range(..=u64::MAX);
+		producer.skip_groups(0..u64::MAX - 1);
 
 		assert!(matches!(
-			producer.create_group(group::Info { start: u64::MAX }),
+			producer.create_empty(group::Info { start: u64::MAX }),
 			Err(Error::BoundsExceeded(_))
 		));
 		producer
-			.create_group(group::Info { start: u64::MAX - 1 })
+			.create_empty(group::Info { start: u64::MAX - 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -28745,7 +30103,7 @@ mod test {
 		let frame = bytes::Bytes::from(vec![0; group::MAX_CACHE_BYTES as usize + 1]);
 
 		assert!(matches!(
-			producer.write_frame(Timestamp::ZERO, frame),
+			producer.write_frame(Frame::new(Timestamp::ZERO, frame)),
 			Err(Error::FrameTooLarge)
 		));
 		assert_eq!(
@@ -28763,7 +30121,7 @@ mod test {
 		// Produce a cached group.
 		let mut group = producer.append_next().unwrap(); // seq 0
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"hello"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hello")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -28805,7 +30163,7 @@ mod test {
 		// Serve it by accepting the request; the fetch then resolves.
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"hi"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -28828,8 +30186,8 @@ mod test {
 			.expect("should not block")
 			.unwrap();
 
-		req.reject(Error::Cancel);
-		assert!(matches!(pending.await, Err(Error::Cancel)));
+		req.reject(Error::Stream(StreamError::Cancel));
+		assert!(matches!(pending.await, Err(Error::Stream(StreamError::Cancel))));
 		let fetch = producer.state.read().fills.clone();
 		assert!(fetch.read().is_empty());
 	}
@@ -28970,7 +30328,7 @@ mod test {
 			.expect("a withdrawn request still accepts")
 			.expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"hi"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -29006,13 +30364,13 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		drop(first.await.unwrap());
 
 		let hit = consumer.fetch_group(5, None);
 		assert!(
-			!group.handle().abort_unwanted(Error::Cancel),
+			!group.handle().abort_unwanted(Error::Stream(StreamError::Cancel)),
 			"the pending hit wants the group"
 		);
 		let mut fetched = hit.await.unwrap();
@@ -29038,7 +30396,9 @@ mod test {
 		assert_eq!((fill.frame_start(), fill.frame_end()), (0, Some(4)));
 		let mut prefix = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in 0..4 {
-			prefix.write_frame(prefix.key_time(), b"prefix".as_slice()).unwrap();
+			prefix
+				.write_frame(Frame::new(prefix.key_time(), b"prefix".as_slice()))
+				.unwrap();
 		}
 		prefix.finish().unwrap();
 		let mut bounded = bounded.await.unwrap().with_range(2..).with_end(Some(4));
@@ -29065,7 +30425,9 @@ mod test {
 		assert_eq!((fill.frame_start(), fill.frame_end()), (0, None));
 		let mut complete = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in 0..6 {
-			complete.write_frame(complete.key_time(), b"prefix".as_slice()).unwrap();
+			complete
+				.write_frame(Frame::new(complete.key_time(), b"prefix".as_slice()))
+				.unwrap();
 		}
 		complete.finish().unwrap();
 		let mut whole = whole.await.unwrap();
@@ -29083,9 +30445,10 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(live.key_time(), b"live".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		for start in (1..100).rev() {
 			let fetched = consumer.fetch_range(
 				0,
@@ -29100,7 +30463,8 @@ mod test {
 			let fill = dynamic.requested_fill_group().await.unwrap();
 			assert_eq!((fill.frame_start(), fill.frame_end()), (start, Some(start + 1)));
 			let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			tail.write_frame(tail.key_time(), b"tail".as_slice()).unwrap();
+			tail.write_frame(Frame::new(tail.key_time(), b"tail".as_slice()))
+				.unwrap();
 			tail.finish().unwrap();
 			assert_eq!(fetched.await.unwrap().index(), start);
 			assert_eq!(producer.state.read().lookup[&0].copies().count(), 2);
@@ -29112,7 +30476,7 @@ mod test {
 			200,
 			"a bounded head does not replace the live feed for whole-group readers"
 		);
-		live.abort(Error::Cancel).unwrap();
+		live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		// The backfill remains cache-owned after the live copy failed.
 		assert!(!producer.state.read().lookup[&0].is_aborted());
 	}
@@ -29125,9 +30489,10 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(live.key_time(), b"live".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		let range = |start, end| FetchOptions {
 			options: group::Fetch {
 				frame_start: start,
@@ -29140,7 +30505,9 @@ mod test {
 			assert_eq!((fill.frame_start(), fill.frame_end()), (frames.start, Some(frames.end)));
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 			for _ in frames {
-				group.write_frame(group.key_time(), b"tail".as_slice()).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		};
@@ -29160,14 +30527,17 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(live.key_time(), b"live".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+			.unwrap();
 		let fill = async |start: u64, end: Option<u64>| {
 			let fill = dynamic.requested_fill_group().await.unwrap();
 			assert_eq!((fill.frame_start(), fill.frame_end()), (start, end));
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			group.write_frame(group.key_time(), b"tail".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
+				.unwrap();
 			group
 		};
 		let tail = consumer.fetch_group(
@@ -29214,7 +30584,9 @@ mod test {
 				(frames.options.frame_start, frames.end)
 			);
 			let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-			group.write_frame(group.key_time(), b"copy".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+				.unwrap();
 			group
 		};
 		let fetch = async |key, frames: FetchOptions| {
@@ -29224,9 +30596,10 @@ mod test {
 		};
 		let mut lives = Vec::new();
 		for key in 0..2 {
-			let mut live = producer.create_group(group::Info { start: key }).unwrap();
+			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(200).unwrap();
-			live.write_frame(live.key_time(), b"live".as_slice()).unwrap();
+			live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+				.unwrap();
 			lives.push(live);
 		}
 		// A bounded copy beside a cached whole tail never enters the cache.
@@ -29242,10 +30615,16 @@ mod test {
 			fetched.read_frame().await.unwrap().unwrap();
 		}
 
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		for (mut held, mut fetched) in detached {
-			assert!(matches!(fetched.read_frame().now_or_never(), Some(Err(Error::Cancel))));
-			assert!(held.write_frame(held.key_time(), b"late".as_slice()).is_err());
+			assert!(matches!(
+				fetched.read_frame().now_or_never(),
+				Some(Err(Error::Stream(StreamError::Cancel)))
+			));
+			assert!(
+				held.write_frame(Frame::new(held.key_time(), b"late".as_slice()))
+					.is_err()
+			);
 		}
 	}
 
@@ -29272,12 +30651,14 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		for _ in 0..2 {
-			group.write_frame(group.key_time(), b"copy".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		let mut fetched = fetch.await.unwrap();
 
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(fetched.read_frame().await.unwrap().is_some());
 		assert!(fetched.read_frame().await.unwrap().is_some());
 		assert!(fetched.read_frame().await.unwrap().is_none());
@@ -29301,11 +30682,13 @@ mod test {
 		let fill = dynamic.requested_fill_group().await.unwrap();
 		assert_eq!(fill.frame_end(), Some(1));
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-		group.write_frame(group.key_time(), b"copy".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
+			.unwrap();
 		// The end is reached while the copy is still being written, so only the abort
 		// can find it settled.
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -29344,17 +30727,20 @@ mod test {
 				.accept(Info::timed())
 				.unwrap()
 				.expect("a fresh group");
-			group.write_frame(group.key_time(), b"head".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"head".as_slice()))
+				.unwrap();
 			group.finish().unwrap();
 			fetch.await.unwrap();
 		};
 		let history = Subscription::default().with_ranges([Range::ALL]);
 		let mut arrival = producer.subscribe(history.clone());
 		let mut ordered = producer.subscribe(history).ordered();
-		for (key, err) in [(0, Error::App(5)), (1, Error::Cancel)] {
-			let mut live = producer.create_group(group::Info { start: key }).unwrap();
+		for (key, err) in [(0, Error::App(5)), (1, Error::Stream(StreamError::Cancel))] {
+			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(200).unwrap();
-			live.write_frame(live.key_time(), b"live".as_slice()).unwrap();
+			live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
+				.unwrap();
 			bounded(key).await;
 			live.abort(err).unwrap();
 		}
@@ -29445,7 +30831,7 @@ mod test {
 			.unwrap();
 		let group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		drop(first.await.unwrap());
-		assert!(group.handle().abort_unwanted(Error::Cancel));
+		assert!(group.handle().abort_unwanted(Error::Stream(StreamError::Cancel)));
 
 		let retry = consumer.fetch_group(5, None);
 		let req = dynamic
@@ -29474,8 +30860,8 @@ mod test {
 			.now_or_never()
 			.expect("should not block")
 			.unwrap();
-		req.reject(Error::Cancel);
-		assert!(matches!(pending.await, Err(Error::Cancel)));
+		req.reject(Error::Stream(StreamError::Cancel));
+		assert!(matches!(pending.await, Err(Error::Stream(StreamError::Cancel))));
 
 		let retry = consumer.fetch_group(5, None);
 		let req = dynamic
@@ -29485,7 +30871,7 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"retry"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"retry")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -29504,10 +30890,10 @@ mod test {
 		let consumer = producer.consume();
 
 		// The live subscription resumed mid-group, so only the tail is cached.
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		group.start_at(3).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"tail"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"tail")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -29536,7 +30922,7 @@ mod test {
 		// Serving it replaces the too-narrow entry rather than colliding with it.
 		let mut whole = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		whole
-			.write_frame(whole.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(whole.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 		whole.finish().unwrap();
 
@@ -29558,16 +30944,16 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 
 		let fetch = consumer.fetch_group(0, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 		assert_eq!(fetch.await.unwrap().index(), 0);
@@ -29581,8 +30967,8 @@ mod test {
 		);
 
 		// An abandoned fetch leaves the live group in its slot, still written by the feed.
-		head.abort(Error::Cancel).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta2"))
+		head.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta2")))
 			.unwrap();
 		let mut sub = producer.subscribe(None);
 		let group = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
@@ -29603,9 +30989,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		live.finish().unwrap();
 
@@ -29625,7 +31011,7 @@ mod test {
 		assert_eq!(request.frame_start(), 0);
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 		head.finish().unwrap();
@@ -29642,14 +31028,17 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		live.finish().unwrap();
-		let mut newer = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 		newer
-			.write_frame(Timestamp::from_secs(1).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_secs(1).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		newer.finish().unwrap();
 
@@ -29664,7 +31053,7 @@ mod test {
 			.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 		head.finish().unwrap();
@@ -29680,14 +31069,17 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		live.finish().unwrap();
-		let mut newer = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 		newer
-			.write_frame(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(1).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		newer.finish().unwrap();
 
@@ -29713,16 +31105,19 @@ mod test {
 			let producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
 
-			let mut first = producer.create_group(group::Info { start: 0 }).unwrap();
+			let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
 			first
-				.write_frame(first.key_time(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(first.key_time(), bytes::Bytes::from_static(b"x")))
 				.unwrap();
 			first.finish().unwrap();
 			// Its GROUP_END ages it from its own end, with no successor.
-			let mut live = producer.create_group(group::Info { start: 1 }).unwrap();
+			let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
 			live.start_at(1).unwrap();
-			live.write_frame(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"delta"))
-				.unwrap();
+			live.write_frame(Frame::new(
+				Timestamp::from_millis(1).unwrap(),
+				bytes::Bytes::from_static(b"delta"),
+			))
+			.unwrap();
 			live.finish_at(2).unwrap();
 			if finished {
 				producer.finish_shared().unwrap();
@@ -29759,9 +31154,9 @@ mod test {
 			let producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
 
-			let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+			let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 			live.start_at(1).unwrap();
-			live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+			live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 				.unwrap();
 			live.finish().unwrap();
 
@@ -29770,9 +31165,12 @@ mod test {
 			let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 			assert_eq!(request.key(), 0);
 
-			let mut newer = producer.create_group(group::Info { start: 1 }).unwrap();
+			let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 			newer
-				.write_frame(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from_static(b"x"))
+				.write_frame(Frame::new(
+					Timestamp::from_millis(1).unwrap(),
+					bytes::Bytes::from_static(b"x"),
+				))
 				.unwrap();
 			newer.finish().unwrap();
 			if evict {
@@ -29801,12 +31199,12 @@ mod test {
 			let producer = track_producer("test", None);
 			let dynamic = producer.requests();
 			for key in 0..2 {
-				let mut live = producer.create_group(group::Info { start: key }).unwrap();
+				let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 				live.start_at(1).unwrap();
-				live.write_frame(
+				live.write_frame(Frame::new(
 					crate::Timestamp::unscaled(live.start),
 					bytes::Bytes::from_static(b"delta"),
-				)
+				))
 				.unwrap();
 				live.finish().unwrap();
 			}
@@ -29823,10 +31221,10 @@ mod test {
 			assert_eq!(requests.len(), 2, "{order:?}: both heads are asked");
 			for request in requests {
 				let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-				head.write_frame(
+				head.write_frame(Frame::new(
 					crate::Timestamp::unscaled(head.start),
 					bytes::Bytes::from_static(b"snapshot"),
-				)
+				))
 				.unwrap();
 				head.finish().unwrap();
 			}
@@ -29851,12 +31249,12 @@ mod test {
 		let producer = track_producer("test", None);
 		let dynamic = producer.requests();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(
+		live.write_frame(Frame::new(
 			crate::Timestamp::unscaled(live.start),
 			bytes::Bytes::from_static(b"delta"),
-		)
+		))
 		.unwrap();
 		live.finish().unwrap();
 		framed(&producer, 1, 1).finish().unwrap();
@@ -29870,10 +31268,10 @@ mod test {
 
 		sub.update(replay().with_range(1..2)).unwrap();
 		let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-		head.write_frame(
+		head.write_frame(Frame::new(
 			crate::Timestamp::unscaled(head.start),
 			bytes::Bytes::from_static(b"snapshot"),
-		)
+		))
 		.unwrap();
 		head.finish().unwrap();
 		assert!(
@@ -29890,12 +31288,12 @@ mod test {
 		let producer = track_producer("test", None);
 		let dynamic = producer.requests();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(
+		live.write_frame(Frame::new(
 			crate::Timestamp::unscaled(live.start),
 			bytes::Bytes::from_static(b"delta"),
-		)
+		))
 		.unwrap();
 		live.finish().unwrap();
 		framed(&producer, 1, 1).finish().unwrap();
@@ -29915,7 +31313,7 @@ mod test {
 			.await
 			.expect("the head is asked")
 			.unwrap();
-		request.reject(Error::NotFound);
+		request.reject(Error::Stream(StreamError::NotFound));
 		assert_eq!(reading.await.unwrap(), ["gap 0..1", "group 1"]);
 	}
 
@@ -29928,9 +31326,10 @@ mod test {
 		let consumer = producer.consume();
 
 		// The live copy holds frames 0 and 1, the fetched head frames 0 to 2.
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), b"delta".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
+			.unwrap();
 		let fetch = consumer.fetch_group(0, None);
 		let mut head = dynamic
 			.requested_fill_group()
@@ -29945,7 +31344,7 @@ mod test {
 			} else {
 				b"delta".as_slice()
 			};
-			head.write_frame(head.key_time(), payload).unwrap();
+			head.write_frame(Frame::new(head.key_time(), payload)).unwrap();
 		}
 		fetch.await.unwrap();
 
@@ -29954,7 +31353,8 @@ mod test {
 			Err(Error::ProtocolViolation)
 		));
 		assert_eq!(producer.finished(), None);
-		live.write_frame(live.key_time(), b"delta".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
+			.unwrap();
 	}
 
 	/// A live group with a fetched head: group 0, fed from frame 1, plus a two-frame head.
@@ -29963,16 +31363,16 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 
 		let fetch = consumer.fetch_group(0, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 		let head = head.finish().unwrap();
@@ -29989,14 +31389,14 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		let fetch = consumer.fetch_group(0, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"snapshot"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
 			.unwrap();
 		let _head = head.finish_at(20).unwrap();
 		assert_eq!(fetch.await.unwrap().index(), 0);
@@ -30015,10 +31415,10 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		group.start_at(1).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"delta"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		let _fetch = consumer.fetch_group(0, None);
 		let mut head = dynamic
@@ -30029,7 +31429,7 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 
@@ -30051,7 +31451,11 @@ mod test {
 	async fn a_fetched_head_settles_the_end_once_it_finishes() {
 		use std::sync::atomic::{AtomicBool, Ordering};
 
-		for live in [Some(Error::Cancel), Some(Error::Evicted), None] {
+		for live in [
+			Some(Error::Stream(StreamError::Cancel)),
+			Some(Error::Stream(StreamError::Evicted)),
+			None,
+		] {
 			for polled in [false, true] {
 				let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
 				let woken = Arc::new(AtomicBool::new(false));
@@ -30099,7 +31503,7 @@ mod test {
 			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
 			assert!(producer.poll_closed(&waiter).is_pending(), "{live:?}");
 
-			head.abort(Error::Cancel).unwrap();
+			head.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			assert!(
 				woken.load(Ordering::SeqCst),
 				"{live:?}: the head aborting wakes the wait"
@@ -30130,7 +31534,7 @@ mod test {
 		producer.finish_at(Position::group(1)).unwrap();
 		assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))));
 
-		live.abort(Error::Cancel).unwrap();
+		live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		producer.clone().abort(Error::Timeout).unwrap();
 		assert!(matches!(producer.poll_closed(&noop), Poll::Ready(Ok(()))));
 		assert!(matches!(consumer.poll_complete(&noop), Poll::Ready(Ok(()))));
@@ -30144,14 +31548,18 @@ mod test {
 	async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 		use std::sync::atomic::{AtomicBool, Ordering};
 
-		for (err, parked) in [(Error::Cancel, false), (Error::Cancel, true), (Error::App(5), true)] {
+		for (err, parked) in [
+			(Error::Stream(StreamError::Cancel), false),
+			(Error::Stream(StreamError::Cancel), true),
+			(Error::App(5), true),
+		] {
 			let mut producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
 			let consumer = producer.consume();
 			let noop = kio::Waiter::noop();
 			// The feed delivered group 1 and never group 0, which a fetch asks of the source.
 			producer
-				.create_group(group::Info { start: 1 })
+				.create_empty(group::Info { start: 1 })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -30165,7 +31573,7 @@ mod test {
 				.unwrap()
 				.expect("a fresh group");
 			fetched
-				.write_frame(fetched.key_time(), bytes::Bytes::from_static(b"backfill"))
+				.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"backfill")))
 				.unwrap();
 			let woken = Arc::new(AtomicBool::new(false));
 			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
@@ -30207,9 +31615,9 @@ mod test {
 		let mut reader = consumer.clone();
 		let noop = kio::Waiter::noop();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		assert_eq!(
 			reader.poll_largest(&noop),
@@ -30220,15 +31628,15 @@ mod test {
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(head.key_time(), bytes::Bytes::from_static(payload))
+			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
 				.unwrap();
 		}
 
-		live.abort(Error::Cancel).unwrap();
+		live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		let _producer = producer.finish().unwrap();
 		assert!(reader.poll_largest(&noop).is_pending(), "the head still writes");
 
-		head.write_frame(head.key_time(), bytes::Bytes::from_static(b"more"))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"more")))
 			.unwrap();
 		assert_eq!(
 			reader.poll_largest(&noop),
@@ -30247,7 +31655,7 @@ mod test {
 		let mut subscriber = producer.subscribe(replay());
 		subscriber.set_range(..0);
 		assert!(subscriber.poll_recv_group(&kio::Waiter::noop()).is_pending());
-		live.abort(Error::Cancel).unwrap();
+		live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(subscriber.poll_recv_group(&kio::Waiter::noop()).is_pending());
 		subscriber.set_range(..);
 		let mut group = subscriber.recv_group().await.unwrap().unwrap();
@@ -30265,9 +31673,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let (live, _head) = live_group_with_head(&producer).await;
 
-		live.abort(Error::Cancel).unwrap();
+		live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		// The next group demotes 0 into the eviction order and runs an expiry scan.
-		let _open = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 1 }).unwrap();
 
 		let mut group = producer.consume().peek_group(0).expect("the head still serves group 0");
 		assert_eq!(
@@ -30298,12 +31706,12 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let (live, _head) = live_group_with_head(&producer).await;
 		live.finish().unwrap();
-		let _open = producer.create_group(group::Info { start: 1 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 1 }).unwrap();
 
 		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
 		// A fetch hit on the head, past the window the live copy was last written in.
 		producer.consume().fetch_group(0, None).await.unwrap();
-		let _open = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _open = producer.create_empty(group::Info { start: 2 }).unwrap();
 
 		assert!(producer.consume().peek_group(0).is_some(), "a read head keeps its slot");
 	}
@@ -30317,9 +31725,9 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"delta"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
 			.unwrap();
 		let live = live.finish().unwrap();
 		let fetch = consumer.fetch_group(0, None);
@@ -30330,17 +31738,17 @@ mod test {
 			.accept(Info::timed())
 			.unwrap()
 			.expect("a fresh group");
-		head.write_frame(head.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 			.unwrap();
 		head.finish().unwrap();
 		drop(fetch.await.unwrap());
 		if abort_live {
-			live.abort(Error::Cancel).unwrap();
+			live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		}
 
-		let mut next = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut next = producer.create_empty(group::Info { start: 1 }).unwrap();
 		for _ in 0..30 {
-			next.write_frame(next.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+			next.write_frame(Frame::new(next.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 				.unwrap();
 		}
 		consumer.peek_group(0).is_none()
@@ -30362,11 +31770,200 @@ mod test {
 		assert!(pressure_evicts_a_headed_slot(false).await);
 	}
 
-	/// Joining a queued fetch widens its range. A caller that arrives once the range is
-	/// already on the wire asks for its own frames rather than being handed the narrower group.
+	/// A fetch of a group's later frames reads what it would alone though a wider fill
+	/// already asks for that group from its first frame, whichever arrives first: the source
+	/// may hold only the later frames, so the fetch asks for them on its own, and a fill
+	/// asking more of the group never widens it.
+	#[cfg(feature = "async")]
+	fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.start_at(3).unwrap();
+		write_group(&producer, 3);
+		let waiter = kio::Waiter::noop();
+		let subscribe = || {
+			let mut subscriber = producer.subscribe(replay().with_range(0..));
+			assert_eq!(drain_groups(&mut subscriber), [3]);
+			subscriber
+		};
+		let suffix = || {
+			consumer.fetch_group(
+				1,
+				group::Fetch {
+					frame_start: 2,
+					..Default::default()
+				},
+			)
+		};
+
+		let _subscriber;
+		let mut fetch;
+		match fetch_first {
+			true => {
+				fetch = suffix();
+				_subscriber = subscribe();
+			}
+			false => {
+				_subscriber = subscribe();
+				fetch = suffix();
+			}
+		}
+		assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+		// A whole-group fetch arriving later leaves the suffix's start alone too.
+		let _whole = consumer.fetch_group(1, None);
+
+		let mut fills = Vec::new();
+		while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		let (own, rest): (Vec<_>, Vec<_>) = fills
+			.into_iter()
+			.partition(|fill| fill.start() == Position { group: 1, frame: 2 });
+		let [own] = <[_; 1]>::try_from(own).ok().expect("the suffix asks once");
+		assert_eq!(own.end(), 2);
+		let asked: RangeSet<u64> = rest.iter().map(|fill| fill.start().group..fill.end()).collect();
+		assert!(
+			asked.gaps(&(0..3)).next().is_none(),
+			"the rest asks every group of the history"
+		);
+		let wholes: Vec<_> = rest
+			.iter()
+			.filter(|fill| (fill.start().group..fill.end()).contains(&1))
+			.collect();
+		assert_eq!(
+			wholes.len(),
+			1,
+			"the whole-group fetch joins the fill asking group 1 whole"
+		);
+
+		// The source holds only group 1's frames from 2 on.
+		for fill in wholes {
+			assert_eq!(fill.frame_start(1), 0);
+			fill.refuse_groups(1..2, Error::Stream(StreamError::NotFound));
+		}
+		assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+		let mut group = own.accept(1, None).unwrap().expect("a fresh group");
+		group.start_at(2).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *fetch, &waiter) else {
+			panic!("the fetch reads the suffix");
+		};
+		assert_eq!(group.index(), 2);
+	}
+
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_suffix_fetch_joining_a_wider_fill_keeps_its_start() {
+		a_suffix_fetch_keeps_its_start(false);
+	}
+
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_wider_fill_joining_a_suffix_fetch_keeps_its_start() {
+		a_suffix_fetch_keeps_its_start(true);
+	}
+
+	/// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
+	/// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
+	#[cfg(feature = "async")]
+	fn answer_from(fill: &FillGroups, held: &[u64; 4]) {
+		for key in fill.start().group..fill.end().min(4) {
+			let from = fill.frame_start(key);
+			if from < held[key as usize] {
+				fill.refuse_groups(key..key + 1, Error::Stream(StreamError::NotFound));
+				continue;
+			}
+			let Ok(Some(mut group)) = fill.accept(key, None) else {
+				continue;
+			};
+			group.start_at(from).unwrap();
+			for _ in from..4 {
+				group
+					.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
+					.unwrap();
+			}
+			group.finish().unwrap();
+		}
+	}
+
+	#[cfg(feature = "async")]
+	proptest::proptest! {
+		/// Fetches from any frame, a history reader, and a source taking and answering fills
+		/// in any interleaving: every fetch reads what it would alone, its group from its start
+		/// frame when the source holds that much of it, and nothing otherwise.
+		#[test]
+		fn a_fetch_reads_what_it_would_alone(
+			held in proptest::array::uniform4(0u64..4),
+			ops in proptest::collection::vec((0u8..4, 0u64..4, 0u64..4), 1..12),
+		) {
+			let mut producer = track_producer("test", Info::timed());
+			producer.received();
+			let dynamic = producer.requests();
+			let consumer = producer.consume();
+			producer.start_at(4).unwrap();
+			write_group(&producer, 4);
+			let waiter = kio::Waiter::noop();
+			let mut fetches = Vec::new();
+			let mut readers = Vec::new();
+			let mut taken = Vec::new();
+			for (op, key, frame_start) in ops {
+				match op {
+					0 | 1 => {
+						let mut fetch = consumer.fetch_group(key, group::Fetch { frame_start, ..Default::default() });
+						let _ = kio::Task::poll(&mut *fetch, &waiter);
+						fetches.push((key, frame_start, fetch));
+					}
+					2 => {
+						let mut reader = producer.subscribe(replay().with_range(0..));
+						let _ = drain_groups(&mut reader);
+						readers.push(reader);
+					}
+					_ => {
+						// Take what is queued, answering only what was taken before: a fill
+						// stays on the wire while later readers arrive.
+						for fill in taken.drain(..) {
+							answer_from(&fill, &held);
+						}
+						while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+							taken.push(fill);
+						}
+					}
+				}
+			}
+			loop {
+				for fill in taken.drain(..) {
+					answer_from(&fill, &held);
+				}
+				while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+					taken.push(fill);
+				}
+				if taken.is_empty() {
+					break;
+				}
+			}
+			for (key, frame_start, mut fetch) in fetches {
+				let Poll::Ready(result) = kio::Task::poll(&mut *fetch, &waiter) else {
+					panic!("fetch of {key} from {frame_start} never answered");
+				};
+				match frame_start >= held[key as usize] {
+					true => proptest::prop_assert_eq!(result.map(|group| group.index()).ok(), Some(frame_start), "fetch of {} from {}", key, frame_start),
+					false => proptest::prop_assert!(result.is_err(), "fetch of {} from {}", key, frame_start),
+				}
+			}
+		}
+	}
+
+	/// A fetch from another frame of a group already asked, queued or taken, asks for its
+	/// own: a source may hold the group's later frames and not its earlier ones, so no fetch
+	/// moves another's start. One from the same frame joins.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn fetch_widens_or_asks_afresh() {
+	async fn a_fetch_from_another_frame_asks_its_own() {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
@@ -30377,24 +31974,24 @@ mod test {
 
 		let mut narrow = std::pin::pin!(consumer.fetch_group(0, from(5)));
 		assert!(futures::poll!(narrow.as_mut()).is_pending());
-
-		// Still queued: widening is honored, because nothing has read the range yet.
 		let mut wider = std::pin::pin!(consumer.fetch_group(0, from(2)));
 		assert!(futures::poll!(wider.as_mut()).is_pending());
-
 		let request = dynamic.requested_fill_group().await.unwrap();
-		assert_eq!(request.frame_start(), 2, "widened while queued");
+		let wide = dynamic.requested_fill_group().await.unwrap();
+		assert_eq!((request.frame_start(), wide.frame_start()), (5, 2), "neither widened");
 
-		// Handed off now: the handler holds its own copy of the range, so a later wider
-		// caller cannot move what is already being served. It asks for its own.
-		let mut widest = std::pin::pin!(consumer.fetch_group(0, from(0)));
-		assert!(futures::poll!(widest.as_mut()).is_pending());
-		assert_eq!(request.frame_start(), 2, "the in-flight range is already on the wire");
-		let whole = dynamic.requested_fill_group().await.unwrap();
-		assert_eq!(
-			(whole.key(), whole.frame_start()),
-			(0, 0),
-			"the earlier frames are asked"
+		// Taken now, and the same once on the wire.
+		let mut whole = std::pin::pin!(consumer.fetch_group(0, from(0)));
+		assert!(futures::poll!(whole.as_mut()).is_pending());
+		let mut again = std::pin::pin!(consumer.fetch_group(0, from(0)));
+		assert!(futures::poll!(again.as_mut()).is_pending());
+		let mut twin = std::pin::pin!(consumer.fetch_group(0, from(5)));
+		assert!(futures::poll!(twin.as_mut()).is_pending());
+		let head = dynamic.requested_fill_group().await.unwrap();
+		assert_eq!((head.key(), head.frame_start()), (0, 0), "the earlier frames are asked");
+		assert!(
+			dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
+			"a fetch from the same frame joins"
 		);
 
 		// A handler may keep tracking the group's readers past the accept, as the lite
@@ -30402,25 +31999,31 @@ mod test {
 		let _readers = request.readers();
 		let mut group = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		// A handler numbers the frames from where it was asked to start, as `serve_fetch`
-		// does; that offset is what makes the cached group too narrow for `widest`.
-		group.start_at(2).unwrap();
+		// does; that offset is what makes the cached group too narrow for the wider fetches.
+		group.start_at(5).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"from2"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from5")))
 			.unwrap();
-
-		// The two callers it covers resolve; the one it doesn't waits on its own fill
-		// rather than being handed a group that starts above what it asked for.
 		assert_eq!(narrow.await.unwrap().index(), 5);
-		assert_eq!(wider.await.unwrap().index(), 2);
-		assert!(futures::poll!(widest.as_mut()).is_pending());
+		assert_eq!(twin.await.unwrap().index(), 5);
+		assert!(futures::poll!(wider.as_mut()).is_pending());
 		group.finish().unwrap();
+		// The fill routed for the group answered, and one from frame 2 still owes it.
+		let mut late = std::pin::pin!(consumer.fetch_group(0, from(2)));
+		assert!(futures::poll!(late.as_mut()).is_pending());
+		assert!(
+			dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
+			"a fetch from frame 2 joins the fill asking it"
+		);
 
-		let mut group = whole.accept(None).unwrap().expect("a fresh group");
+		let mut group = head.accept(None).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"from0"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from0")))
 			.unwrap();
-		assert_eq!(widest.await.unwrap().index(), 0);
+		assert_eq!(whole.await.unwrap().index(), 0);
+		assert_eq!(again.await.unwrap().index(), 0);
 		group.finish().unwrap();
+		drop(wide);
 	}
 
 	#[kio::test]
@@ -30454,7 +32057,7 @@ mod test {
 		// One accept resolves all of them.
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"hi"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -30477,10 +32080,10 @@ mod test {
 			.now_or_never()
 			.expect("should not block")
 			.unwrap();
-		req.reject(Error::Cancel);
+		req.reject(Error::Stream(StreamError::Cancel));
 
-		assert!(matches!(first.await, Err(Error::Cancel)));
-		assert!(matches!(second.await, Err(Error::Cancel)));
+		assert!(matches!(first.await, Err(Error::Stream(StreamError::Cancel))));
+		assert!(matches!(second.await, Err(Error::Stream(StreamError::Cancel))));
 
 		// The rejected attempt is gone: a retry starts a fresh one.
 		let mut retry = consumer.fetch_group(5, None);
@@ -30504,7 +32107,7 @@ mod test {
 		let mut pending = consumer.fetch_group(5, None);
 		assert!(kio::Task::poll(&mut *pending, &kio::Waiter::noop()).is_pending());
 		drop(dynamic);
-		assert!(matches!(pending.await, Err(Error::NotFound)));
+		assert!(matches!(pending.await, Err(Error::Stream(StreamError::NotFound))));
 
 		// And the attempt didn't leak.
 		let fetch = producer.state.read().fills.clone();
@@ -30519,7 +32122,10 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let _open = producer.append_next().unwrap(); // seq 0, but we miss on seq 5
 		let consumer = producer.consume();
-		assert!(matches!(consumer.fetch_group(5, None).await, Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.fetch_group(5, None).await,
+			Err(Error::Stream(StreamError::NotFound))
+		));
 	}
 
 	#[kio::test]
@@ -30533,7 +32139,10 @@ mod test {
 		// so it resolves to NotFound.
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		assert!(matches!(consumer.fetch_group(5, None).await, Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.fetch_group(5, None).await,
+			Err(Error::Stream(StreamError::NotFound))
+		));
 
 		// And it doesn't signal the dynamic handler.
 		assert!(dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending());
@@ -30556,7 +32165,7 @@ mod test {
 	fn finished_group(producer: &mut Producer, size: usize) -> u64 {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; size]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; size])))
 			.unwrap();
 		let group = group.finish().unwrap();
 		group.start
@@ -30605,7 +32214,7 @@ mod test {
 		let groups = 16;
 		for _ in 0..groups {
 			let mut group = producer.append_next().unwrap();
-			group.write_frame(group.key_time(), frame.clone()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), frame.clone())).unwrap();
 			group.finish().unwrap();
 		}
 		assert!(pool.used() < capacity, "the slices fit: {}", pool.used());
@@ -30618,7 +32227,7 @@ mod test {
 			match group.read_frame().now_or_never().expect("cached") {
 				Ok(Some(read)) => assert_eq!(read.payload.len(), frame.len()),
 				Ok(None) => panic!("group {key} ended without its frame"),
-				Err(err) => assert!(matches!(err, Error::Evicted), "group {key}: {err}"),
+				Err(err) => assert!(matches!(err, Error::Stream(StreamError::Evicted)), "group {key}: {err}"),
 			}
 		}
 		// The live edge and the group being read stay, whatever the budget.
@@ -30704,7 +32313,7 @@ mod test {
 		};
 		assert!(matches!(read(newest), Ok(Some(_))), "the newest edge was shed");
 		assert!(
-			matches!(read(tracks[0].consume()), Err(Error::Evicted)),
+			matches!(read(tracks[0].consume()), Err(Error::Stream(StreamError::Evicted))),
 			"the oldest edge kept its frame"
 		);
 		assert!(matches!(read(bystander.consume()), Ok(Some(_))), "another session paid");
@@ -30767,18 +32376,21 @@ mod test {
 		let frame = || bytes::Bytes::from(vec![0u8; FRAME]);
 
 		let mut open = a.append_next().unwrap();
-		open.write_frame(open.key_time(), frame()).unwrap();
+		open.write_frame(Frame::new(open.key_time(), frame())).unwrap();
 		// Past the budget: a's edge moved longest ago, so it is shed.
 		finished_group(&mut b, 2 * FRAME);
 		assert!(broadcast.edges.used() <= 25_000);
 		// a's edge grows; b's is now the oldest queued, and goes.
-		open.write_frame(open.key_time(), frame()).unwrap();
+		open.write_frame(Frame::new(open.key_time(), frame())).unwrap();
 		assert!(broadcast.edges.used() <= 25_000);
 		// A third track's write finds a's edge queued again, and sheds it.
 		finished_group(&mut c, 2 * FRAME);
 		assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
 		let mut group = a.consume().peek_group(0).expect("the edge stays cached");
-		assert!(matches!(group.read_frame().now_or_never(), Some(Err(Error::Evicted))));
+		assert!(matches!(
+			group.read_frame().now_or_never(),
+			Some(Err(Error::Stream(StreamError::Evicted)))
+		));
 		drop(open);
 	}
 
@@ -30848,7 +32460,7 @@ mod test {
 		// The writer's two frames pass the budget.
 		let mut open = writer.append_next().unwrap();
 		for _ in 0..2 {
-			open.write_frame(open.key_time(), bytes::Bytes::from(vec![0u8; FRAME]))
+			open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from(vec![0u8; FRAME])))
 				.unwrap();
 		}
 		assert_eq!(opened.lock().unwrap().len(), 2, "no pass started");
@@ -30859,7 +32471,10 @@ mod test {
 			"the writer paid while a lower edge still held its frame"
 		);
 		let mut shed = mid.consume().peek_group(0).expect("the edge stays cached");
-		assert!(matches!(shed.read_frame().now_or_never(), Some(Err(Error::Evicted))));
+		assert!(matches!(
+			shed.read_frame().now_or_never(),
+			Some(Err(Error::Stream(StreamError::Evicted)))
+		));
 		drop(open);
 	}
 
@@ -30879,7 +32494,7 @@ mod test {
 			let mut group = producer.append_next().unwrap();
 			let reader = producer.consume().peek_group(group.start).expect("cached");
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; FRAME]))
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; FRAME])))
 				.unwrap();
 			(group, reader)
 		};
@@ -30895,7 +32510,10 @@ mod test {
 		);
 		let mut late = high.consume().peek_group(0).expect("the edge stays cached");
 		assert!(
-			matches!(late.read_frame().now_or_never(), Some(Err(Error::Evicted))),
+			matches!(
+				late.read_frame().now_or_never(),
+				Some(Err(Error::Stream(StreamError::Evicted)))
+			),
 			"the taken frame was kept"
 		);
 	}
@@ -30911,7 +32529,7 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let broadcast = session_broadcast(&pool, Some(1 << 30));
 		let producer = Producer::new(broadcast.clone(), "test", info);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		// The plain copy starts on the first two slices, then lags the last two.
 		for object in &stored[..2] {
 			group = ingest_slice(group, object);
@@ -30931,7 +32549,10 @@ mod test {
 		drop(reader);
 		let mut late = producer.consume().peek_group(0).expect("the edge stays cached");
 		let read = late.read_frame().now_or_never();
-		assert!(matches!(read, Some(Err(Error::Evicted))), "{read:?}");
+		assert!(
+			matches!(read, Some(Err(Error::Stream(StreamError::Evicted)))),
+			"{read:?}"
+		);
 		drop(group);
 	}
 
@@ -30949,7 +32570,7 @@ mod test {
 		let broadcast = session_broadcast(&pool, Some(LIMIT));
 		let producer = Producer::new(broadcast.clone(), "test", info);
 		let mut writer = Producer::new(broadcast.clone(), "writer", Info::timed());
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		// A plain reader decodes the first slices, then a raw one takes every slice.
 		for object in &stored[..2] {
 			group = ingest_slice(group, object);
@@ -31010,7 +32631,7 @@ mod test {
 		let low = Producer::new(broadcast.clone(), "low", Info::timed().with_priority(-5));
 		let mut writer = Producer::new(broadcast.clone(), "writer", Info::timed());
 
-		let mut group = high.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = high.create_empty(group::Info { start: 0 }).unwrap();
 		for object in &stored {
 			group = ingest_slice(group, object);
 		}
@@ -31019,7 +32640,7 @@ mod test {
 
 		let mut open = low.append_next().unwrap();
 		let mut owed = low.consume().peek_group(open.start).expect("cached");
-		open.write_frame(open.key_time(), bytes::Bytes::from(vec![0u8; FRAME]))
+		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from(vec![0u8; FRAME])))
 			.unwrap();
 		let before = broadcast.edges.used();
 		assert!(
@@ -31115,14 +32736,14 @@ mod test {
 		let mut group = producer.append_next().unwrap();
 		let mut reader = producer.consume().peek_group(group.start).expect("cached");
 		let frame = || bytes::Bytes::from(vec![0u8; 100]);
-		group.write_frame(group.key_time(), frame()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
 		assert!(!listed(), "listed before any read");
 		assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
 		assert!(listed(), "a live-edge read went unreported");
 
 		// Written after the first read, so the read after the move takes it from the group,
 		// moving the reader's progress past a group that is no longer the edge.
-		group.write_frame(group.key_time(), frame()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
 		let next = producer.append_next().unwrap();
 		assert!(!listed(), "the listing outlived the edge");
 		assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
@@ -31158,12 +32779,12 @@ mod test {
 		let Ok(Received::Group(mut live)) = producer.create_group_at(group::Info { start: 3 }, 1, 0..0) else {
 			panic!("the live copy opens");
 		};
-		live.write_frame(at(301), payload()).unwrap();
+		live.write_frame(Frame::new(at(301), payload())).unwrap();
 		let mut cut = fetched(Some(1));
 		let mut reader = cut.consume();
 		// A whole fetch of the group displaces the cut one from the slot.
 		let whole = fetched(None);
-		cut.write_frame(at(300), payload()).unwrap();
+		cut.write_frame(Frame::new(at(300), payload())).unwrap();
 		assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
 		assert!(!listed(), "a displaced copy's read listed the track");
 		drop((live, whole));
@@ -31196,9 +32817,9 @@ mod test {
 		// a's reader takes its first frame, and its writer parks a frame ahead of that reader.
 		let mut group = a.append_next().unwrap();
 		let mut reader = a.consume().peek_group(group.start).expect("cached");
-		group.write_frame(group.key_time(), frame()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
 		assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
-		group.write_frame(group.key_time(), frame()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
 		let probe = Arc::new(Probe {
 			edges: broadcast.edges.clone(),
 			woken: AtomicBool::new(false),
@@ -31221,10 +32842,10 @@ mod test {
 	#[cfg(feature = "async")]
 	fn stored_slices(info: &Info) -> arrayvec::ArrayVec<frame::Object, 4> {
 		let source = track_producer("source", info.clone());
-		let mut written = source.create_group(group::Info { start: 0 }).unwrap();
+		let mut written = source.create_empty(group::Info { start: 0 }).unwrap();
 		for index in 0..4 {
 			let payload = bytes::Bytes::from(format!("frame {index}; ").repeat(1000));
-			written.write_frame(written.key_time(), payload).unwrap();
+			written.write_frame(Frame::new(written.key_time(), payload)).unwrap();
 		}
 		let written = written.finish().unwrap();
 		let mut stored = arrayvec::ArrayVec::<frame::Object, 4>::new();
@@ -31265,7 +32886,7 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let broadcast = session_broadcast(&pool, Some(1 << 30));
 		let producer = Producer::new(broadcast.clone(), "test", info);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 
 		let moves = producer.state.read().cache.moves();
 		producer.state.write().ok().expect("open").shed_edge_all(moves);
@@ -31291,7 +32912,7 @@ mod test {
 		let pool = cache::Pool::unbounded();
 		let broadcast = session_broadcast(&pool, Some(1 << 30));
 		let producer = Producer::new(broadcast.clone(), "test", info);
-		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		for object in &stored[..3] {
 			group = ingest_slice(group, object);
 		}
@@ -31331,7 +32952,7 @@ mod test {
 		let mut written = b.append_next().unwrap();
 		let _reader = b.consume().peek_group(written.start).expect("cached");
 		written
-			.write_frame(written.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+			.write_frame(Frame::new(written.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 			.unwrap();
 		assert!(broadcast.edges.used() <= 15_000, "{:?}", broadcast.edges);
 		// The rest of the frame lands in an aborted copy, which finishing reports.
@@ -31380,7 +33001,7 @@ mod test {
 		let producer = Producer::new(broadcast.clone(), "test", Info::timed());
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 			.unwrap();
 		assert!(broadcast.edges.used() >= 10_000);
 
@@ -31406,7 +33027,7 @@ mod test {
 		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 1, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(301), payload(b'b')).unwrap();
+		first.write_frame(Frame::new(at(301), payload(b'b'))).unwrap();
 		let mut head = producer
 			.state
 			.write()
@@ -31416,7 +33037,7 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		for (millis, byte) in [(300, b'a'), (301, b'b'), (302, b'c')] {
-			head.write_frame(at(millis), payload(byte)).unwrap();
+			head.write_frame(Frame::new(at(millis), payload(byte))).unwrap();
 		}
 		(broadcast, producer, first, head)
 	}
@@ -31435,7 +33056,7 @@ mod test {
 			"the live edge holds 3 frames, billing {before}"
 		);
 		// Everything the aborted copy held, the live edge holds too.
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert_eq!(broadcast.edges.used(), before);
 		head.finish().unwrap();
 	}
@@ -31464,7 +33085,7 @@ mod test {
 		// No reader holds the group yet, so none took a frame: each shed still keeps the newest.
 		for _ in 0..5 {
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 				.unwrap();
 			let held = broadcast.edges.used();
 			assert!(held <= 25_000, "the open edge holds {held}");
@@ -31474,7 +33095,7 @@ mod test {
 		// Demoting the edge stops billing the session.
 		let mut next = producer.append_next().unwrap();
 		assert!(broadcast.edges.used() < 10_000);
-		next.write_frame(next.key_time(), bytes::Bytes::from(vec![0u8; 100]))
+		next.write_frame(Frame::new(next.key_time(), bytes::Bytes::from(vec![0u8; 100])))
 			.unwrap();
 		drop((group, next, producer));
 	}
@@ -31525,7 +33146,10 @@ mod test {
 		finished_group(&mut producer, 10_000); // seq 2: pays by evicting seq 0
 
 		let read = group0.read_frame().await;
-		assert!(matches!(read, Err(Error::Evicted)), "expected Evicted, got {read:?}");
+		assert!(
+			matches!(read, Err(Error::Stream(StreamError::Evicted))),
+			"expected Evicted, got {read:?}"
+		);
 	}
 
 	/// Waiting for enough debt to evict an old group must not shed the live group's
@@ -31540,7 +33164,9 @@ mod test {
 		let mut group = producer.append_next().unwrap();
 		let mut reader = group.consume();
 		for _ in 0..3 {
-			group.write_frame(group.key_time(), vec![0u8; unit as usize]).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), vec![0u8; unit as usize]))
+				.unwrap();
 		}
 		group.finish().unwrap();
 		for _ in 0..3 {
@@ -31594,10 +33220,10 @@ mod test {
 		let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
 		let mut group = failed.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
 			.unwrap();
 		let handoff = group.consume().handoff();
-		group.abort(crate::Error::Cancel).unwrap();
+		group.abort(crate::Error::Stream(crate::StreamError::Cancel)).unwrap();
 		drop(failed);
 		assert!(handoff.head().is_some(), "held for a successor route");
 
@@ -31646,9 +33272,12 @@ mod test {
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(1 << 40));
 		let catalog = track_producer_pooled("catalog.json", pool.clone());
 		for start in [0, 1_000, 2_000] {
-			let mut group = catalog.create_group(group::Info { start }).unwrap();
+			let mut group = catalog.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from(vec![start as u8; 2_000]))
+				.write_frame(Frame::new(
+					group.key_time(),
+					bytes::Bytes::from(vec![start as u8; 2_000]),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -31701,7 +33330,7 @@ mod test {
 		let mut backfill = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		pending.await.unwrap();
 		backfill
-			.write_frame(backfill.key_time(), bytes::Bytes::from(vec![0u8; 30_000]))
+			.write_frame(Frame::new(backfill.key_time(), bytes::Bytes::from(vec![0u8; 30_000])))
 			.unwrap();
 
 		// Accept with a fresh Info: the pre-accept group's writes must still be
@@ -31722,11 +33351,11 @@ mod test {
 	#[test]
 	fn recreated_key_bounds_eviction_hints() {
 		let (producer, _pool) = pooled_producer(1 << 40);
-		producer.create_group(5u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(5u64.into()).unwrap().finish().unwrap();
 
 		for _ in 0..200 {
-			let group = producer.create_group(1u64.into()).unwrap();
-			group.abort(Error::Cancel).unwrap();
+			let group = producer.create_empty(1u64.into()).unwrap();
+			group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		}
 
 		let state = producer.state.read();
@@ -31770,7 +33399,7 @@ mod test {
 		// One large frame crosses the charge threshold: the write itself pays,
 		// with no further group insert on this track.
 		demoted
-			.write_frame(demoted.key_time(), bytes::Bytes::from(vec![0u8; 300_000]))
+			.write_frame(Frame::new(demoted.key_time(), bytes::Bytes::from(vec![0u8; 300_000])))
 			.unwrap();
 
 		assert!(
@@ -31778,7 +33407,7 @@ mod test {
 			"the frame write settled the debt: {}",
 			pool.used()
 		);
-		assert!(matches!(demoted.finish(), Err(Error::Evicted)));
+		assert!(matches!(demoted.finish(), Err(Error::Stream(StreamError::Evicted))));
 	}
 
 	/// One `Info` describing several tracks must not join their eviction accounting:
@@ -31836,7 +33465,7 @@ mod test {
 		// Open, so only the abrupt teardown releases it.
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 100]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
 			.unwrap();
 		drop(group);
 
@@ -31907,7 +33536,7 @@ mod test {
 		// No further insert: the late write into the demoted backfill is the only
 		// thing that can pay the debt it just took on.
 		backfill
-			.write_frame(backfill.key_time(), bytes::Bytes::from(vec![0u8; 300_000]))
+			.write_frame(Frame::new(backfill.key_time(), bytes::Bytes::from(vec![0u8; 300_000])))
 			.unwrap();
 
 		assert!(
@@ -31929,7 +33558,7 @@ mod test {
 		// Idle past the window, then the straggler receives a late frame.
 		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
 		straggler
-			.write_frame(straggler.key_time(), bytes::Bytes::from(vec![0u8; 100]))
+			.write_frame(Frame::new(straggler.key_time(), bytes::Bytes::from(vec![0u8; 100])))
 			.unwrap();
 		producer.append_next().unwrap().finish().unwrap(); // seq 2 runs expiry
 
@@ -31951,7 +33580,7 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		for key in 1..=5u64 {
 			let pending = consumer.fetch_group(key, None);
 			let req = dynamic
@@ -31961,7 +33590,7 @@ mod test {
 				.unwrap();
 			let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 100]))
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
 				.unwrap();
 			group.finish().unwrap();
 			pending.await.unwrap();
@@ -31988,11 +33617,11 @@ mod test {
 	fn recreated_key_delivered_once() {
 		let (producer, _pool) = pooled_producer(1 << 40);
 
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
-		let aborted = producer.create_group(1u64.into()).unwrap();
-		aborted.abort(Error::Cancel).unwrap();
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
+		let aborted = producer.create_empty(1u64.into()).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 
 		let mut subscriber = producer.subscribe(replay());
 		assert_eq!(subscriber.assert_group().start, 2);
@@ -32011,7 +33640,7 @@ mod test {
 		let _open = producer.append_next().unwrap(); // demotes seq 0 into the mean
 
 		assert!(pool.average().is_some(), "demoted group is sampled");
-		group0.abort(Error::Cancel).unwrap();
+		group0.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert_eq!(pool.average(), None, "the abort must remove the sample");
 	}
 
@@ -32043,7 +33672,7 @@ mod test {
 
 		// The demoted group balloons: no eviction yet (nothing ran), but billed.
 		straggler
-			.write_frame(straggler.key_time(), bytes::Bytes::from(vec![0u8; 10_000]))
+			.write_frame(Frame::new(straggler.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
 			.unwrap();
 
 		// The next append observes the growth and evicts the straggler.
@@ -32067,10 +33696,10 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
-		let aborted = producer.create_group(1u64.into()).unwrap();
-		aborted.abort(Error::Cancel).unwrap();
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
+		let aborted = producer.create_empty(1u64.into()).unwrap();
+		aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
 
 		// Re-serve seq 1 as backfill; its slot replaces the aborted one, and the
 		// old arrival entry for seq 1 now resolves to it.
@@ -32082,7 +33711,7 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"backfill"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"backfill")))
 			.unwrap();
 		group.finish().unwrap();
 		pending.await.unwrap();
@@ -32116,7 +33745,7 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		producer.create_group(5u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(5u64.into()).unwrap().finish().unwrap();
 		for key in [2u64, 3u64] {
 			let pending = consumer.fetch_group(key, None);
 			let req = dynamic
@@ -32126,7 +33755,7 @@ mod test {
 				.unwrap();
 			let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 100]))
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
 				.unwrap();
 			group.finish().unwrap();
 			pending.await.unwrap();
@@ -32136,7 +33765,7 @@ mod test {
 		elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
 		consumer.fetch_group(2, None).await.unwrap();
 		elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
-		producer.create_group(6u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(6u64.into()).unwrap().finish().unwrap();
 
 		let consumer = producer.consume();
 		assert!(consumer.peek_group(2).is_some(), "refreshed backfill survives");
@@ -32179,7 +33808,7 @@ mod test {
 
 		// The publisher aborts its own latest group; the key stays at the live edge.
 		let latest = producer.append_next().unwrap(); // seq 1
-		latest.abort(Error::Cancel).unwrap();
+		latest.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		// Re-fetch it: the replacement takes over max_key.
 		let pending = consumer.fetch_group(1, None);
@@ -32190,7 +33819,7 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 1000]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1000])))
 			.unwrap();
 		group.finish().unwrap();
 		pending.await.unwrap();
@@ -32233,7 +33862,7 @@ mod test {
 
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"refetched"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"refetched")))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -32255,20 +33884,20 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let consumer = producer.consume();
 
-		let mut group = producer.create_group(group::Info { start: 3 }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"head"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
 			.unwrap();
 
 		// While it lives the slot answers, so a claim of the key is left out.
-		assert!(producer.claim_group(group::Info { start: 3 }).unwrap().is_none());
+		assert!(producer.claim_empty(group::Info { start: 3 }).unwrap().is_none());
 		assert!(consumer.peek_group(3).is_some());
 
-		group.abort(Error::Cancel).unwrap();
+		group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		assert!(consumer.peek_group(3).is_none(), "an aborted slot is a cache miss");
 		producer
-			.claim_group(group::Info { start: 3 })
+			.claim_empty(group::Info { start: 3 })
 			.unwrap()
 			.expect("an aborted slot releases its key")
 			.finish()
@@ -32283,13 +33912,13 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let consumer = producer.consume();
 
-		let mut old = producer.create_group(group::Info { start: 3 }).unwrap();
-		old.write_frame(old.key_time(), bytes::Bytes::from_static(b"old"))
+		let mut old = producer.create_empty(group::Info { start: 3 }).unwrap();
+		old.write_frame(Frame::new(old.key_time(), bytes::Bytes::from_static(b"old")))
 			.unwrap();
 		let mut draining = consumer.peek_group(3).expect("the old group answers");
 
-		let mut new = producer.create_group(group::Info { start: 3 }).unwrap();
-		new.write_frame(new.key_time(), bytes::Bytes::from_static(b"new"))
+		let mut new = producer.create_empty(group::Info { start: 3 }).unwrap();
+		new.write_frame(Frame::new(new.key_time(), bytes::Bytes::from_static(b"new")))
 			.unwrap();
 		new.finish().unwrap();
 		old.finish().unwrap();
@@ -32310,7 +33939,7 @@ mod test {
 		let (producer, _pool) = pooled_producer(1 << 40);
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
-		producer.create_group(5u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(5u64.into()).unwrap().finish().unwrap();
 		let mut subscriber = producer.subscribe(replay().with_range(5..));
 		assert_eq!(subscriber.assert_group().start, 5);
 
@@ -32322,11 +33951,11 @@ mod test {
 			.unwrap();
 		let mut fetched = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		fetched
-			.write_frame(fetched.key_time(), bytes::Bytes::from_static(b"backfill"))
+			.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"backfill")))
 			.unwrap();
 		fetched.finish().unwrap();
 		pending.await.unwrap();
-		let _frameless = producer.create_group(group::Info { start: 3 }).unwrap();
+		let _frameless = producer.create_empty(group::Info { start: 3 }).unwrap();
 
 		subscriber.update(replay().with_range(0..)).unwrap();
 		assert_eq!(subscriber.assert_group().start, 3, "offered before its first frame");
@@ -32359,8 +33988,8 @@ mod test {
 		let consumer = producer.consume();
 
 		// The publisher starts at seq 5; earlier groups exist only upstream.
-		producer.create_group(5u64.into()).unwrap().finish().unwrap();
-		producer.create_group(6u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(5u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(6u64.into()).unwrap().finish().unwrap();
 
 		// Fetch the gap: it lands in the cache and resolves the fetch...
 		let pending = consumer.fetch_group(2, None);
@@ -32371,7 +34000,7 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"backfill"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"backfill")))
 			.unwrap();
 		group.finish().unwrap();
 		let mut fetched = pending.await.unwrap();
@@ -32414,7 +34043,7 @@ mod test {
 			.unwrap();
 		let mut fetching = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		fetching
-			.write_frame(fetching.key_time(), bytes::Bytes::from_static(b"snapshot"))
+			.write_frame(Frame::new(fetching.key_time(), bytes::Bytes::from_static(b"snapshot")))
 			.unwrap();
 		let mut fetched = pending.await.unwrap();
 		subscriber.assert_no_group();
@@ -32422,7 +34051,7 @@ mod test {
 		let Ok(Received::Group(mut live)) = producer.create_group_at(0u64.into(), 0, 0..0) else {
 			panic!("the feed takes the slot");
 		};
-		live.write_frame(live.key_time(), bytes::Bytes::from_static(b"snapshot"))
+		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"snapshot")))
 			.unwrap();
 		let mut group = subscriber.assert_group();
 		assert_eq!(group.start, 0);
@@ -32431,7 +34060,7 @@ mod test {
 
 		// The fetch giving up never cuts the group short for the subscriber.
 		drop(fetched);
-		fetching.abort(Error::Cancel).unwrap();
+		fetching.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		live.finish().unwrap();
 		assert!(group.read_frame().await.unwrap().is_none());
 		assert!(matches!(
@@ -32449,7 +34078,7 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		producer.create_group(5u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(5u64.into()).unwrap().finish().unwrap();
 
 		// Serve a backfill fetch for an old key.
 		let pending = consumer.fetch_group(2, None);
@@ -32460,7 +34089,7 @@ mod test {
 			.unwrap();
 		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from(vec![0u8; 1000]))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1000])))
 			.unwrap();
 		group.finish().unwrap();
 		pending.await.unwrap();
@@ -32468,7 +34097,7 @@ mod test {
 
 		// Age past the pool's LRU window; the next write reclaims the backfill.
 		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-		producer.create_group(6u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(6u64.into()).unwrap().finish().unwrap();
 
 		assert!(consumer.peek_group(2).is_none(), "expired backfill is reclaimed");
 		assert!(pool.used() < used, "its bytes are released");
@@ -32478,11 +34107,11 @@ mod test {
 	fn refresh_group(producer: &Producer, delta: usize) {
 		let mut group = producer.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"key"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
 			.unwrap();
 		if delta > 0 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), vec![0u8; delta])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), vec![0u8; delta]))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -32550,7 +34179,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(writing.key_time(), &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let mut group = subscriber.assert_group();
 		let other = group.clone();
 		drop(subscriber);
@@ -32572,7 +34203,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(None);
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(writing.key_time(), &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let group = subscriber.assert_group();
 		let mut capped = group.clone().with_range(..1);
 		drop(subscriber);
@@ -32588,10 +34221,12 @@ mod test {
 		);
 		drop(group);
 		let producer = producer
-			.abort_unwanted(Error::Cancel)
+			.abort_unwanted(Error::Stream(StreamError::Cancel))
 			.expect_err("the capped reader can raise its cap");
 
-		writing.write_frame(writing.key_time(), &b"delta"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"delta"[..]))
+			.unwrap();
 		let mut capped = capped.with_range(..);
 		assert!(matches!(capped.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		writing.finish().unwrap();
@@ -32605,7 +34240,9 @@ mod test {
 	fn a_fetched_group_keeps_its_track_wanted() {
 		let producer = track_producer("test", Info::timed());
 		let mut writing = producer.append_next().unwrap();
-		writing.write_frame(writing.key_time(), &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
+			.unwrap();
 		let group = producer
 			.consume()
 			.fetch_group(0, None)
@@ -32665,10 +34302,10 @@ mod test {
 	fn wanted_changed_errors_once_closed() {
 		let producer = track_producer("test", Info::default());
 		let mut demand = producer.demand();
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			demand.poll_wanted_changed(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Cancel))
+			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 		));
 		assert_eq!(demand.wanted_start(), None);
 	}
@@ -32887,10 +34524,10 @@ mod test {
 		assert!(sent(&mut refresh), "the landed group answered it");
 
 		let mut refresh = subscriber.refresh();
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			refresh.poll(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Cancel))
+			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 		));
 	}
 
@@ -32932,7 +34569,7 @@ mod test {
 			let (woken, waiter) = Flag::waiter();
 			let mut refresh = subscriber.refresh();
 			assert!(refresh.poll(&waiter).is_pending(), "deferred on the first copy");
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			assert!(woken.take());
 			assert!(refresh.poll(&waiter).is_pending(), "the logical track is still open");
 
@@ -32950,10 +34587,16 @@ mod test {
 			refresh_group(&second, 0);
 			let mut refresh = subscriber.refresh();
 			assert!(refresh.poll(&waiter).is_pending());
-			logical.abort(Error::Cancel).unwrap();
-			assert!(matches!(refresh.poll(&waiter), Poll::Ready(Err(Error::Cancel))));
+			logical.abort(Error::Stream(StreamError::Cancel)).unwrap();
+			assert!(matches!(
+				refresh.poll(&waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
+			));
 			assert!(
-				matches!(subscriber.refresh().poll(&waiter), Poll::Ready(Err(Error::Cancel))),
+				matches!(
+					subscriber.refresh().poll(&waiter),
+					Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
+				),
 				"asked after the logical track closed"
 			);
 		}
@@ -33047,7 +34690,7 @@ mod test {
 	fn write_filled(group: Result<Option<group::Producer>>, millis: u64) {
 		let mut group = group.unwrap().expect("a fresh group");
 		group
-			.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -33103,9 +34746,9 @@ mod test {
 	#[cfg(feature = "async")]
 	fn no_fill_below_a_start_resolved_from_the_budget() {
 		let write = |producer: &Producer, key| {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -33314,6 +34957,52 @@ mod test {
 		}
 	}
 
+	/// A group the cache let go of that landed late keeps the stretch below it owed, whichever
+	/// way a fill's stale give-up reaches the stretch: judged when the fill is asked, or when
+	/// the one out for it ages. The stretch above it is judged by its own, older successor.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_departed_late_group_keeps_its_stretch_of_a_stalled_fill() {
+		for asked_first in [false, true] {
+			let mut producer = track_producer("test", Info::timed());
+			let dynamic = producer.requests();
+			let mut subscriber = producer.subscribe(within(Duration::from_secs(30), None));
+			producer.start_at(10).unwrap();
+			write_group(&producer, 10);
+			write_group(&producer, 8);
+			let waiter = kio::Waiter::noop();
+			let mut fill = None;
+			if asked_first {
+				let _ = subscriber.poll_next_group(&waiter);
+				let Poll::Ready(Ok(taken)) = dynamic.poll_requested_fill(&waiter) else {
+					panic!("below the start is a miss");
+				};
+				fill = Some(taken);
+			}
+			elapse(&producer, Duration::from_secs(20));
+			write_group(&producer, 5);
+			evict(&producer, 5);
+			elapse(&producer, Duration::from_secs(11));
+			let _ = subscriber.poll_next_group(&waiter);
+			let fill = match fill {
+				Some(fill) => fill,
+				None => {
+					let Poll::Ready(Ok(taken)) = dynamic.poll_requested_fill(&waiter) else {
+						panic!("below the start is a miss");
+					};
+					taken
+				}
+			};
+			// 5 arrived 11s ago, 8 and 10 a full 31s ago.
+			for key in 0..5 {
+				assert!(fill.is_wanted(key), "{asked_first}: {key} is fresh by group 5");
+			}
+			for key in 5..8 {
+				assert!(!fill.is_wanted(key), "{asked_first}: {key} is stale by group 8");
+			}
+		}
+	}
+
 	/// A fetched group aborted once its readers left is a hole, not an arrival: the fill asked
 	/// to replace it keeps it wanted.
 	#[test]
@@ -33330,7 +35019,7 @@ mod test {
 		};
 		let group = first.accept(3, None).unwrap().expect("a fresh group");
 		drop(fetch);
-		group.abort(Error::Cancel).unwrap();
+		group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		drop(first);
 
 		let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -33400,8 +35089,11 @@ mod test {
 		let Poll::Ready(Ok(first)) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("an evicted group is a miss");
 		};
-		first.group(3).reject(Error::NotFound);
-		assert!(matches!(fetch.now_or_never(), Some(Err(Error::NotFound))));
+		first.group(3).reject(Error::Stream(StreamError::NotFound));
+		assert!(matches!(
+			fetch.now_or_never(),
+			Some(Err(Error::Stream(StreamError::NotFound)))
+		));
 		drop(first);
 
 		// From group 2, which names the start, so group 3 is owed rather than looked up.
@@ -33651,7 +35343,7 @@ mod test {
 			fill.accept(1, None).unwrap().expect("a fresh group"),
 		];
 		for key in 2..10 {
-			fill.group(key).reject(Error::NotFound);
+			fill.group(key).reject(Error::Stream(StreamError::NotFound));
 		}
 		let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
 			panic!("the first filled group is read");
@@ -33905,9 +35597,9 @@ mod test {
 			let producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
 			let append = |start: u64, end: u64| {
-				let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+				let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 				group
-					.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 					.unwrap();
 				drop(group.finish_at(end).unwrap());
 			};
@@ -33936,7 +35628,7 @@ mod test {
 				assert_eq!((start.start().group, start.floor()), (1700, 400));
 				let mut group = start.accept(1000, None).unwrap().expect("a fresh group");
 				group
-					.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 					.unwrap();
 				assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "waits for its End");
 				drop(group.finish_at(1400).unwrap());
@@ -33966,9 +35658,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for (start, end) in [(0, 400), (1000, 1400), (3000, 3400)] {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(end).unwrap());
 		}
@@ -33989,7 +35681,7 @@ mod test {
 		};
 		let mut group = start.accept(1000, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		drop(start);
 		assert!(subscriber.poll_recv_group(&waiter).is_pending(), "waits for its End");
@@ -34008,9 +35700,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for start in [0, 1000, 3000] {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(start + 400).unwrap());
 		}
@@ -34033,7 +35725,7 @@ mod test {
 		drop(fill);
 		for (time, read) in [(1000, Vec::<u64>::new()), (1300, Vec::new()), (1350, vec![1000, 3000])] {
 			group
-				.write_frame(Timestamp::from_millis(time).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(time).unwrap(), &b"x"[..]))
 				.unwrap();
 			let mut drained = drain_groups(&mut subscriber);
 			drained.sort();
@@ -34052,9 +35744,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for start in [0, 1000, 3000] {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(start + 400).unwrap());
 		}
@@ -34081,12 +35773,12 @@ mod test {
 		let chunks = group::MAX_CACHE_BYTES / chunk.len() as u64 + 2;
 		for _ in 0..chunks {
 			group
-				.write_frame(Timestamp::from_millis(1000).unwrap(), chunk.clone())
+				.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), chunk.clone()))
 				.unwrap();
 		}
 		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "still waiting");
 		group
-			.write_frame(Timestamp::from_millis(1350).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1350).unwrap(), &b"x"[..]))
 			.unwrap();
 		drop(group.finish_at(1400).unwrap());
 		let mut reads = BTreeMap::new();
@@ -34110,9 +35802,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for (start, end) in [(0, 1000), (1000, 1400), (3000, 3400)] {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(end).unwrap());
 		}
@@ -34138,7 +35830,7 @@ mod test {
 		);
 		let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		drop(group.finish_at(1400).unwrap());
 		drop(fill);
@@ -34155,12 +35847,12 @@ mod test {
 		for evicted in [false, true] {
 			let producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
-			let mut open = producer.create_group(group::Info { start: 1000 }).unwrap();
-			open.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			let mut open = producer.create_empty(group::Info { start: 1000 }).unwrap();
+			open.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 				.unwrap();
-			let mut later = producer.create_group(group::Info { start: 3000 }).unwrap();
+			let mut later = producer.create_empty(group::Info { start: 3000 }).unwrap();
 			later
-				.write_frame(Timestamp::from_millis(3000).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(3000).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(later.finish_at(3400).unwrap());
 			let mut subscriber = producer.subscribe(
@@ -34206,9 +35898,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for start in [0, 1000, 3000] {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(start + 400).unwrap());
 		}
@@ -34239,7 +35931,7 @@ mod test {
 				group.poll_ready(&waiter, &info).is_ready(),
 				"a reader holds it at {time}"
 			);
-			group.write_frame(info.timestamp, &b"x"[..]).unwrap();
+			group.write_frame(Frame::new(info.timestamp, &b"x"[..])).unwrap();
 		}
 		let mut drained = drain_groups(&mut subscriber);
 		drained.sort();
@@ -34256,9 +35948,9 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		for (start, end) in [(0, 400), (3000, 3400)] {
-			let mut group = producer.create_group(group::Info { start }).unwrap();
+			let mut group = producer.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			drop(group.finish_at(end).unwrap());
 		}
@@ -34281,7 +35973,7 @@ mod test {
 		assert_eq!(fills.len(), 2, "each reader looks its time up");
 		let mut group = fills[0].accept(1000, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		drop(group.finish_at(1400).unwrap());
 		assert!(fills[1].accept(1000, None).unwrap().is_none(), "already cached");
@@ -34640,11 +36332,11 @@ mod test {
 			// The first group out is served whole.
 			let first = *held.keys().last().unwrap();
 			for (&key, &whole) in &held {
-				let mut group = producer.create_group(group::Info { start: key }).unwrap();
+				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 				if !whole && key != first {
 					group.start_at(1).unwrap();
 				}
-				group.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..]).unwrap();
+				group.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..])).unwrap();
 				group.finish().unwrap();
 			}
 			// Newest first, the read hands out the last group written and holds the rest.
@@ -34686,8 +36378,10 @@ mod test {
 		let dynamic = producer.requests();
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let write = |key: u64| {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
-			group.write_frame(Timestamp::unscaled(key), &b"x"[..]).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		};
 		for key in 0..4 {
@@ -34706,7 +36400,9 @@ mod test {
 		// Answered once its successor 2 arrived a full budget ago, so it lands stale.
 		producer.broadcast.pool.step(budget);
 		let mut filled = fill.accept(1, None).unwrap().expect("a fresh group");
-		filled.write_frame(Timestamp::unscaled(1), &b"x"[..]).unwrap();
+		filled
+			.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..]))
+			.unwrap();
 		filled.finish().unwrap();
 		drop(fill);
 		write(4);
@@ -34733,8 +36429,10 @@ mod test {
 		let dynamic = producer.requests();
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let write = |key: u64| {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
-			group.write_frame(Timestamp::unscaled(key), &b"x"[..]).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		};
 		for key in 0..4 {
@@ -34752,7 +36450,9 @@ mod test {
 		};
 		producer.broadcast.pool.step(budget);
 		let mut filled = fill.accept(1, None).unwrap().expect("a fresh group");
-		filled.write_frame(Timestamp::unscaled(1), &b"x"[..]).unwrap();
+		filled
+			.write_frame(Frame::new(Timestamp::unscaled(1), &b"x"[..]))
+			.unwrap();
 		filled.finish().unwrap();
 		drop(fill);
 		write(4);
@@ -35017,7 +36717,7 @@ mod test {
 	fn write_sized(group: Result<Option<group::Producer>>, key: u64, size: usize) {
 		let mut group = group.unwrap().expect("a fresh group");
 		group
-			.write_frame(Timestamp::from_millis(key).unwrap(), vec![0u8; size])
+			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; size]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -35058,7 +36758,7 @@ mod test {
 		let requests = producer.requests();
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 		for key in 0..41 {
-			write_sized(producer.create_group(group::Info { start: key }).map(Some), key, SIZE);
+			write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 		}
 		let waiter = kio::Waiter::noop();
 		let mut read = Vec::new();
@@ -35100,7 +36800,7 @@ mod test {
 		let requests = producer.requests();
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 		for key in 0..5 {
-			write_sized(producer.create_group(group::Info { start: key }).map(Some), key, SIZE);
+			write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 		}
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(Some(_))) = subscriber.poll_next_group(&waiter) else {
@@ -35136,7 +36836,7 @@ mod test {
 		let (producer, pool) = pooled_producer(u64::MAX - 1);
 		let requests = producer.requests();
 		for key in 0..21 {
-			write_sized(producer.create_group(group::Info { start: key }).map(Some), key, SIZE);
+			write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 		}
 		for key in 0..20 {
 			producer.evict(key);
@@ -35154,7 +36854,7 @@ mod test {
 		serve_fills(&requests, &mut fills, SIZE);
 		assert!(!pool.holds_fit(), "twenty holds outgrow the room");
 		for key in 21..31 {
-			write_sized(producer.create_group(group::Info { start: key }).map(Some), key, SIZE);
+			write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 		}
 		assert!(
 			pool.used() <= CAPACITY + 2 * SIZE as u64,
@@ -35190,7 +36890,7 @@ mod test {
 		let requests = producer.requests();
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 		for key in 0..3 {
-			write_sized(producer.create_group(group::Info { start: key }).map(Some), key, SIZE);
+			write_sized(producer.create_empty(group::Info { start: key }).map(Some), key, SIZE);
 		}
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(Some(_))) = subscriber.poll_next_group(&waiter) else {
@@ -35246,7 +36946,7 @@ mod test {
 		);
 		// Group 9 lands from elsewhere, held for the fill, and a debt evicts it with no room to
 		// hold it again.
-		write_sized(producer.create_group(group::Info { start: 9 }).map(Some), 9, 100_000);
+		write_sized(producer.create_empty(group::Info { start: 9 }).map(Some), 9, 100_000);
 		assert!(producer.state.read().fill_holds.holds(9), "held as it lands");
 		pool.resize(pool.pinned() + 1_000);
 		producer.evict_for_debt(9);
@@ -35350,7 +37050,7 @@ mod test {
 		let write = |group: Result<Option<group::Producer>>, key: u64| {
 			let mut group = group.unwrap().expect("a fresh group");
 			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), vec![0u8; size])
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; size]))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -35400,7 +37100,7 @@ mod test {
 			taken
 		};
 		for key in 0..GROUPS {
-			write(producer.create_group(group::Info { start: key }).map(Some), key);
+			write(producer.create_empty(group::Info { start: key }).map(Some), key);
 			if key % 4 < pace {
 				take(&mut subscriber);
 			}
@@ -35490,12 +37190,12 @@ mod test {
 		let write = |group: Result<Option<group::Producer>>, key: u64| {
 			let mut group = group.unwrap().expect("a fresh group");
 			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), vec![0u8; size])
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; size]))
 				.unwrap();
 			group.finish().unwrap();
 		};
 		producer.start_at(GROUPS).unwrap();
-		write(producer.create_group(group::Info { start: GROUPS }).map(Some), GROUPS);
+		write(producer.create_empty(group::Info { start: GROUPS }).map(Some), GROUPS);
 		let waiter = kio::Waiter::noop();
 		assert!(subscriber.poll_next_group(&waiter).is_pending(), "group 0 is a miss");
 		let Poll::Ready(Ok(mut fill)) = dynamic.poll_requested_fill(&waiter) else {
@@ -36158,11 +37858,17 @@ mod test {
 		producer.received();
 		let dynamic = producer.requests();
 		write_group(&producer, 5);
-		assert!(matches!(drop_through_fill(&producer, &dynamic, true), Error::NotFound));
+		assert!(matches!(
+			drop_through_fill(&producer, &dynamic, true),
+			Error::Stream(StreamError::NotFound)
+		));
 		assert!(drops(&producer).is_empty(), "the feed may still deliver 3");
 
 		kio::clock::sim::advance(Duration::from_secs(60)).await;
-		assert!(matches!(drop_through_fill(&producer, &dynamic, true), Error::NotFound));
+		assert!(matches!(
+			drop_through_fill(&producer, &dynamic, true),
+			Error::Stream(StreamError::NotFound)
+		));
 		assert_eq!(drops(&producer), vec![3..4], "clipped to the fill");
 	}
 
@@ -36187,7 +37893,7 @@ mod test {
 		let mut pending = consumer.fetch_group(3, None);
 		assert!(kio::Task::poll(&mut *pending, &kio::Waiter::noop()).is_pending());
 
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(pending.await.is_err());
 		drop(dynamic);
 	}
@@ -36512,9 +38218,9 @@ mod test {
 
 	/// Write a finished one-frame group, presented at its key in milliseconds.
 	fn write_group(producer: &Producer, key: u64) {
-		let mut group = producer.create_group(group::Info { start: key }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -36534,10 +38240,10 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay());
 		write_group(&producer, 0);
-		let open = producer.create_group(group::Info { start: 1 }).unwrap();
+		let open = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(drain_groups(&mut subscriber), [1, 0]);
 
-		open.abort(Error::Cancel).unwrap();
+		open.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		write_group(&producer, 1);
 		write_group(&producer, 2);
 		assert_eq!(drain_groups(&mut subscriber), [2]);
@@ -36638,9 +38344,9 @@ mod test {
 
 	/// A group of one untimed frame at `key`.
 	fn write_untimed_group(producer: &Producer, key: u64) {
-		let mut group = producer.create_group(group::Info { start: key }).unwrap();
+		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -36717,9 +38423,9 @@ mod test {
 	async fn a_scale_less_whole_group_ages_only_once_superseded() {
 		let producer = track_producer("test", Info::default().with_max_age(Duration::ZERO));
 		elapse(&producer, Duration::ZERO);
-		let mut group = producer.append_group(Timestamp::unscaled(0)).unwrap();
+		let mut group = producer.append_empty(Timestamp::unscaled(0)).unwrap();
 		group
-			.write_frame(Timestamp::unscaled(0), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(Timestamp::unscaled(0), bytes::Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish_at(1).unwrap();
 
@@ -36729,7 +38435,11 @@ mod test {
 		assert!(fetched.is_ok(), "before a successor: {:?}", fetched.err());
 		write_untimed_group(&producer, 1);
 		let fetched = consumer.fetch_group(0, None).now_or_never().unwrap();
-		assert!(matches!(fetched, Err(Error::Old)), "{:?}", fetched.err());
+		assert!(
+			matches!(fetched, Err(Error::Stream(StreamError::Old))),
+			"{:?}",
+			fetched.err()
+		);
 	}
 
 	/// An empty successor gives the lowest group above a gap no reach, so media time never
@@ -36748,7 +38458,7 @@ mod test {
 			match key {
 				3 => {
 					producer
-						.create_group(group::Info { start: key })
+						.create_empty(group::Info { start: key })
 						.unwrap()
 						.finish()
 						.unwrap();
@@ -36771,7 +38481,7 @@ mod test {
 		write_group(&producer, 0);
 		// Group 1 never arrives.
 		let open: Vec<_> = (2..2 + RUN)
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		assert_eq!(
 			drain_groups(&mut subscriber),
@@ -36795,15 +38505,15 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
 		let mut handed = Vec::new();
 		for key in (0..20).step_by(2) {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 				.unwrap();
 			handed.push(group);
 		}
 		assert_eq!(drain_groups(&mut subscriber).len(), 10);
 		for group in handed.drain(..5) {
-			group.abort(Error::Cancel).unwrap();
+			group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		}
 		// Groups 0 to 8 reach until group 10 at 10ms, which a group at 1.01s puts past the
 		// budget. Group 10 reaches until 12ms, so the gap at 9 is kept.
@@ -36825,15 +38535,15 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let mut open = Vec::new();
 		for key in (0..=10).step_by(2) {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			open.push(group);
 		}
 		assert_eq!(drain_groups(&mut subscriber), [10, 8, 6, 4, 2, 0]);
 		for group in open.drain(..5) {
-			group.abort(Error::Cancel).unwrap();
+			group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		}
 		elapse(&producer, budget / 2);
 		write_untimed_group(&producer, 12);
@@ -36854,6 +38564,386 @@ mod test {
 		);
 	}
 
+	/// A reader's fold judges a gap by its own successor: an empty group landing late, after
+	/// the group above it, bounds nothing below it and restarts their wall clock, so the keys
+	/// below it stay owed after the group above goes stale, as a reader that never folded
+	/// judges them.
+	#[test]
+	fn a_reader_keeps_the_gap_below_a_late_empty_group_it_handed_out() {
+		let budget = Duration::from_millis(200);
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		write_group(&producer, 0);
+		assert_eq!(drain_groups(&mut subscriber), [0]);
+		write_group(&producer, 40);
+		assert_eq!(drain_groups(&mut subscriber), [40]);
+		elapse(&producer, budget / 2);
+		producer
+			.create_empty(group::Info { start: 30 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [30]);
+		// 40 arrived a full budget ago, 30 only half of one.
+		elapse(&producer, budget / 2);
+		write_group(&producer, 300);
+		assert_eq!(drain_groups(&mut subscriber), [300]);
+		assert!(!subscriber.record().delivered.contains(29), "29 is still owed");
+		write_group(&producer, 29);
+		assert_eq!(drain_groups(&mut subscriber), [29]);
+	}
+
+	/// A late group the cache let go of bounds every key below it down to the next group,
+	/// across the runs of aborted groups between, even with the key just below it handed out:
+	/// a fold that finds one of them fresh keeps them all.
+	#[test]
+	fn a_reader_keeps_every_key_a_departed_late_group_bounds() {
+		let budget = Duration::from_millis(200);
+		let producer = track_producer("test", None);
+		producer.received();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		let mut groups: Vec<group::Producer> = [0, 10, 20, 40]
+			.into_iter()
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
+			.collect();
+		for group in &mut groups {
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(group.start), &b"x"[..]))
+				.unwrap();
+		}
+		assert_eq!(drain_groups(&mut subscriber), [40, 20, 10, 0]);
+		for group in groups.drain(1..3) {
+			group.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		}
+		elapse(&producer, budget * 3 / 4);
+		let mut below = producer.create_empty(group::Info { start: 12 }).unwrap();
+		below
+			.write_frame(Frame::new(Timestamp::unscaled(12), &b"x"[..]))
+			.unwrap();
+		producer
+			.create_empty(group::Info { start: 13 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [13, 12]);
+		below.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		evict(&producer, 13);
+		elapse(&producer, budget / 4);
+		producer
+			.create_empty(group::Info { start: 50 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [50]);
+		for key in [9, 11] {
+			assert!(
+				!subscriber.record().delivered.contains(key),
+				"{key} is fresh by 13's arrival"
+			);
+		}
+	}
+
+	/// A fetched group at a gap's top, ended by its own end and written off for good, judges no
+	/// key below it: those share the late unstamped group above as successor, which leaves
+	/// their reach unbounded.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap() {
+		let budget = Duration::from_millis(200);
+		let producer = track_producer("test", Info::timed().with_max_age(budget));
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		write_group(&producer, 0);
+		write_group(&producer, 60);
+		assert_eq!(drain_groups(&mut subscriber), [60, 0]);
+		elapse(&producer, budget / 2);
+		producer
+			.create_empty(group::Info { start: 40 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [40]);
+		let pending = consumer.fetch_group(39, None);
+		let request = dynamic.requested_fill_group().await.unwrap();
+		let mut fetched = request.accept(Info::timed()).unwrap().expect("a fresh group");
+		fetched
+			.write_frame(Frame::new(Timestamp::from_millis(39).unwrap(), &b"x"[..]))
+			.unwrap();
+		fetched.finish_at(40).unwrap();
+		pending.await.unwrap();
+		// 60 arrived a full budget ago, 40 only half of one.
+		elapse(&producer, budget / 2);
+		write_group(&producer, 300);
+		assert_eq!(drain_groups(&mut subscriber), [300]);
+		assert!(!subscriber.record().delivered.contains(38), "38 is still owed");
+	}
+
+	/// A fetched group ended by its own end judges itself by it, not by the group above, whose
+	/// leading frames may start before that end.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
+		let budget = Duration::from_millis(100);
+		let producer = track_producer("test", Info::timed().with_max_age(budget));
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		write_group(&producer, 0);
+		for (key, first) in [(200, 150), (230, 160)] {
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(first).unwrap(), &b"x"[..]))
+				.unwrap();
+			group.finish().unwrap();
+		}
+		assert_eq!(drain_groups(&mut subscriber), [230, 200, 0]);
+		let pending = consumer.fetch_group(199, None);
+		let request = dynamic.requested_fill_group().await.unwrap();
+		let mut fetched = request.accept(Info::timed()).unwrap().expect("a fresh group");
+		fetched
+			.write_frame(Frame::new(Timestamp::from_millis(140).unwrap(), &b"x"[..]))
+			.unwrap();
+		fetched.finish_at(200).unwrap();
+		pending.await.unwrap();
+		elapse(&producer, budget / 2);
+		let mut edge = producer.create_empty(group::Info { start: 300 }).unwrap();
+		edge.write_frame(Frame::new(Timestamp::from_millis(260).unwrap(), &b"x"[..]))
+			.unwrap();
+		edge.finish().unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [300]);
+		// 199 ends 60 ms behind the edge, though 200 starts presenting 110 ms behind it.
+		assert!(!subscriber.record().delivered.contains(199), "199 is still owed");
+	}
+
+	/// What a reader's budget fold writes off, over random groups landing in any order (stamped,
+	/// empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache
+	/// evicting, is only what each key's own successor puts past the budget then: a reader that
+	/// folded asks for no fewer keys than one that judges each key alone.
+	#[test]
+	fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
+		use rand::{RngExt, SeedableRng};
+		const KEYS: u64 = 120;
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x666f6c64);
+		for _ in 0..200 {
+			// A max age at or under the budget writes a group off for good, and a cache shorter
+			// than the budget lets go of groups still bounding the keys below them.
+			let max_age = [None, Some(50), Some(100)][rng.random_range(0..3)].map(Duration::from_millis);
+			let expiry = Duration::from_millis([150, 400][rng.random_range(0..2)]);
+			let producer = Producer::new(
+				Arc::new(broadcast::Info {
+					pool: cache::Pool::new(cache::Config::default().with_expiry(expiry)),
+					..Default::default()
+				}),
+				"test",
+				Info::timed().with_max_age(max_age),
+			);
+			producer.received();
+			let budgets = [20, 50, 100, 250].map(Duration::from_millis);
+			let mut subscriber = producer.subscribe(Subscription::default().with_max(budgets[1]));
+			// Each key that has drifted past the reader's budget now, as it judges that key alone.
+			let stale = |subscriber: &Subscriber, key: u64| {
+				let Inner::Plain(cursor) = &subscriber.inner else {
+					unreachable!("a plain reader");
+				};
+				let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) else {
+					return false;
+				};
+				let (state, budget) = (cursor.state.read(), drift.budget.at(key));
+				key < state.cache_floor(budget) || state.drifted(key, &drift.edge, budget)
+			};
+			// A key the reader wrote off as stale itself stays so until a wider budget offers it
+			// again: only what a fold writes off unseen is judged here.
+			let written_off = |subscriber: &Subscriber, seen: &mut BTreeSet<u64>| {
+				for run in subscriber.record().written_off.iter() {
+					seen.extend(run.start..run.end.min(KEYS));
+				}
+			};
+			let mut seen = BTreeSet::new();
+			let mut handed = BTreeSet::new();
+			let mut landed = BTreeSet::new();
+			let mut open = Vec::new();
+			let mut log: Vec<String> = Vec::new();
+			for _ in 0..80 {
+				written_off(&subscriber, &mut seen);
+				let before: Vec<bool> = (0..KEYS)
+					.map(|key| subscriber.record().delivered.contains(key))
+					.collect();
+				match rng.random_range(0..10) {
+					0..6 => {
+						let key = rng.random_range(0..KEYS);
+						// One the cache already let go of below its window is refused.
+						if landed.insert(key)
+							&& let Ok(mut group) = producer.create_empty(group::Info { start: key })
+						{
+							let form = rng.random_range(0..4);
+							log.push(format!("land {key} form {form}"));
+							match form {
+								0 => {
+									group.finish().unwrap();
+								}
+								1 => open.push(group),
+								_ => {
+									group
+										.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+										.unwrap();
+									group.finish().unwrap();
+								}
+							}
+						}
+					}
+					6 if !open.is_empty() => {
+						let mut group: group::Producer = open.swap_remove(rng.random_range(0..open.len()));
+						log.push(format!("start {}", group.start));
+						// The cache may have let it go meanwhile.
+						if rng.random_bool(0.5) {
+							let _ =
+								group.write_frame(Frame::new(Timestamp::from_millis(group.start).unwrap(), &b"x"[..]));
+						}
+						let _ = group.finish();
+					}
+					6..9 => {
+						let ms = rng.random_range(1..300);
+						log.push(format!("elapse {ms}"));
+						elapse(&producer, Duration::from_millis(ms));
+					}
+					_ => {
+						let budget = budgets[rng.random_range(0..budgets.len())];
+						log.push(format!("budget {budget:?}"));
+						subscriber.update(Subscription::default().with_max(budget)).unwrap();
+					}
+				}
+				let drained = drain_groups(&mut subscriber);
+				log.push(format!("  drained={drained:?}"));
+				handed.extend(drained);
+				written_off(&subscriber, &mut seen);
+				for key in 0..KEYS {
+					if !before[key as usize]
+						&& subscriber.record().delivered.contains(key)
+						&& !handed.contains(&key)
+						&& !seen.contains(&key)
+					{
+						assert!(stale(&subscriber, key), "the fold wrote off fresh key {key}: {log:#?}");
+					}
+				}
+			}
+		}
+	}
+
+	/// A cached group a fill's stretch ends at judges only itself: a finished one whose own end is
+	/// past the budget does not stand for the keys above it, whose successor keeps them fresh.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
+		let mut producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let mut subscriber = producer.subscribe(within(Duration::from_millis(30), None));
+		producer.start_at(100).unwrap();
+		write_group(&producer, 100);
+		let waiter = kio::Waiter::noop();
+		assert!(subscriber.poll_next_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the start is a miss");
+		};
+		// Both land before the reader polls again; 5 ends at 6, 94 ms behind the edge.
+		let mut ended = producer.create_empty(group::Info { start: 5 }).unwrap();
+		ended
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
+			.unwrap();
+		ended.finish_at(6).unwrap();
+		write_group(&producer, 90);
+		elapse(&producer, Duration::from_millis(1));
+		let _ = subscriber.poll_next_group(&waiter);
+		for key in [6, 7, 50, 89] {
+			assert!(fill.is_wanted(key), "{key} is fresh by group 90");
+		}
+		for key in [0, 1, 4] {
+			assert!(!fill.is_wanted(key), "{key} is stale by group 5");
+		}
+	}
+
+	/// What a reader gives up of a stalled fill, over random groups landing in any order, the
+	/// clock moving, budgets moving, and the cache expiring groups, is only keys stale by their own
+	/// successor then: a key a fill still owes is never given up fresh.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_stalled_fill_is_given_up_only_for_keys_stale_by_their_own_successor() {
+		use rand::{RngExt, SeedableRng};
+		const KEYS: u64 = 60;
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x66696c6c);
+		for _ in 0..300 {
+			let expiry = Duration::from_millis([150, 400][rng.random_range(0..2)]);
+			let mut producer = Producer::new(
+				Arc::new(broadcast::Info {
+					pool: cache::Pool::new(cache::Config::default().with_expiry(expiry)),
+					..Default::default()
+				}),
+				"test",
+				Info::timed(),
+			);
+			let dynamic = producer.requests();
+			let budgets = [20, 50, 100, 250].map(Duration::from_millis);
+			let mut subscriber = producer.subscribe(Subscription::default().with_max(budgets[1]));
+			producer.start_at(KEYS).unwrap();
+			write_group(&producer, KEYS);
+			let waiter = kio::Waiter::noop();
+			let stale = |subscriber: &Subscriber, key: u64| {
+				let Inner::Plain(cursor) = &subscriber.inner else {
+					unreachable!("a plain reader");
+				};
+				let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
+					return false;
+				};
+				let (state, budget) = (cursor.state.read(), drift.budget.at(key));
+				key < state.cache_floor(budget) || state.drifted(key, &drift.edge, budget)
+			};
+			// The handlers take every fill and never answer one.
+			let mut fills = Vec::new();
+			let mut landed = BTreeSet::new();
+			let mut log: Vec<String> = Vec::new();
+			for _ in 0..60 {
+				let owed = |fills: &[FillGroups]| -> Vec<u64> {
+					(0..KEYS)
+						.filter(|key| fills.iter().any(|fill| fill.is_wanted(*key)))
+						.collect()
+				};
+				let before = owed(&fills);
+				match rng.random_range(0..10) {
+					0..5 => {
+						let key = rng.random_range(0..KEYS);
+						if landed.insert(key) {
+							log.push(format!("land {key}"));
+							write_group(&producer, key);
+						}
+					}
+					5..9 => {
+						let ms = rng.random_range(1..120);
+						log.push(format!("elapse {ms}"));
+						elapse(&producer, Duration::from_millis(ms));
+					}
+					_ => {
+						let budget = budgets[rng.random_range(0..budgets.len())];
+						log.push(format!("budget {budget:?}"));
+						subscriber.update(Subscription::default().with_max(budget)).unwrap();
+					}
+				}
+				drain_groups(&mut subscriber);
+				while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+					fills.push(fill);
+				}
+				let after = owed(&fills);
+				for key in before {
+					if !after.contains(&key) && !landed.contains(&key) {
+						assert!(stale(&subscriber, key), "gave up fresh key {key}: {log:#?}");
+					}
+				}
+			}
+		}
+	}
+
 	/// An untimed sparse feed whose groups all arrive within the budget keeps every gap
 	/// and still hands out every group. The hand-out cost stays flat over the retained
 	/// gaps; `track_sparse_read` measures it.
@@ -36862,14 +38952,612 @@ mod test {
 		let producer = untimed_producer();
 		let mut subscriber = producer.subscribe(replay());
 		for key in (0..2000u64).step_by(2) {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(drain_groups(&mut subscriber), [key]);
 		}
 		assert_eq!(subscriber.delivered_runs(), 1000);
+	}
+
+	/// A live reader of a track whose groups start at sparse keys, each ending whole where the
+	/// next starts, keeps a bounded record however long the track runs, whether the keys between
+	/// groups are skipped by the publisher's append or by the upstream's group end:
+	/// - Under a finite freshness budget (even with a huge pool), `reported` coalesces to O(1)
+	///   and budget retirement keeps `delivered` + `misses` bounded to the budget window.
+	/// - Under an unlimited budget and finite cache capacity, pool debt folds both reporting and
+	///   non-reporting readers to O(1) runs.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_sparse_live_track_keeps_a_bounded_record() {
+		#[derive(Clone, Copy, Debug)]
+		enum Reader {
+			Told,
+			Dropped,
+			Untold,
+			Receive,
+			Ordered,
+		}
+		const GROUPS: u64 = 2000;
+		const SPACING: u64 = 17;
+		// Live groups start well above key 0, as a timestamp does.
+		const BASE: u64 = 1_000_003;
+		for reader in [
+			Reader::Told,
+			Reader::Dropped,
+			Reader::Untold,
+			Reader::Receive,
+			Reader::Ordered,
+		] {
+			for received in [false, true] {
+				// (pool_capacity, max_delay, max_expected_runs)
+				let configs: &[(u64, Option<Duration>, u64)] = &[
+					// Finite freshness budget on a roomy pool (no debt folding needed).
+					(1 << 40, Some(Duration::from_millis(200)), 40),
+					// Unlimited budget under finite pool capacity (debt folding keeps it O(1)).
+					(1 << 14, None, 200),
+				];
+				for &(capacity, max_delay, limit) in configs {
+					let (producer, pool) = pooled_producer(capacity);
+					if received {
+						producer.received();
+					}
+					let mut subscriber = Some(producer.subscribe(Subscription::default().with_max(max_delay)));
+					let mut ordered = match reader {
+						Reader::Ordered => subscriber.take().map(Subscriber::ordered),
+						_ => None,
+					};
+					let mut most = 0;
+					for n in 0..GROUPS {
+						let key = BASE + n * SPACING;
+						let span = key..key + SPACING;
+						let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+						let group = match received {
+							false => producer.append_group(frame).unwrap(),
+							true => producer.create_group(frame).unwrap(),
+						};
+						group.finish_at(span.end).unwrap();
+						// A GROUP_END accounts for the starts inside its span.
+						if received {
+							producer.skip_groups(key + 1..span.end);
+						}
+						if max_delay.is_some() {
+							elapse(&producer, Duration::from_millis(SPACING));
+						}
+						match (&mut subscriber, &mut ordered) {
+							(Some(subscriber), _) => {
+								assert_eq!(
+									drain_groups(subscriber),
+									[key],
+									"{reader:?} received={received} max_delay={max_delay:?}"
+								);
+								match reader {
+									Reader::Told => {
+										subscriber.record_mut().tell(span, Report::Final);
+									}
+									Reader::Dropped => {
+										drained_drops(subscriber);
+										subscriber.record_mut().tell(span, Report::Final);
+									}
+									Reader::Untold => {
+										drained_drops(subscriber);
+										subscriber.settle_if_dropping(key);
+									}
+									_ => {}
+								}
+								assert!(
+									subscriber.record().reported.len() <= 2,
+									"{reader:?} received={received} max_delay={max_delay:?}: reported grew to {}",
+									subscriber.record().reported.len()
+								);
+							}
+							(None, Some(ordered)) => {
+								let mut items = Vec::new();
+								while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&kio::Waiter::noop()) {
+									items.push(match item {
+										Item::Group(group) => group.start,
+										Item::Gap { range, .. } => {
+											panic!("{reader:?} received={received}: gap {range:?}")
+										}
+									});
+								}
+								assert_eq!(items, [key], "{reader:?} received={received}");
+							}
+							(None, None) => unreachable!(),
+						}
+						most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
+					}
+					assert!(
+						most <= limit,
+						"{reader:?} received={received} max_delay={max_delay:?}: the record grew to {most} runs (limit {limit})"
+					);
+				}
+			}
+		}
+	}
+
+	/// A group whose key was reported dropped and then arrives whole later is never silently
+	/// marked delivered: both an arrival-order subscriber and a key-order reader that has not
+	/// passed it still deliver the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
+		let oldest = || {
+			Subscription::default().with_ranges([Range {
+				start: Start::Oldest,
+				end: None,
+				..Default::default()
+			}])
+		};
+		for ordered_mode in [false, true] {
+			let (producer, _pool) = pooled_producer(1 << 30);
+			producer.received();
+			let mut sub = producer.subscribe(oldest());
+			let mut group0 = producer.create_empty(group::Info { start: 100 }).unwrap();
+			group0
+				.write_frame(Frame::new(Timestamp::from_millis(100).unwrap(), &b"a"[..]))
+				.unwrap();
+			group0.finish_at(110).unwrap();
+			producer.skip_groups(101..110);
+
+			if ordered_mode {
+				let mut ord = sub.ordered();
+				assert!(matches!(
+					ord.poll_next_item(&kio::Waiter::noop()),
+					Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == 100
+				));
+				// Drop 120 (coalesced with skip 121..130) while 110 is still open/owed.
+				producer.give_up(120..121, Hole::drop(StreamError::NotFound));
+				producer.skip_groups(121..130);
+				// Polling registers drop 120 in `reported` + `gaps`, blocked behind owed 110.
+				assert!(ord.poll_next_item(&kio::Waiter::noop()).is_pending());
+				// Now 110 and 120 both arrive whole!
+				let mut g1 = producer.create_empty(group::Info { start: 110 }).unwrap();
+				g1.write_frame(Frame::new(Timestamp::from_millis(110).unwrap(), &b"b"[..]))
+					.unwrap();
+				g1.finish_at(120).unwrap();
+				producer.skip_groups(111..120);
+				let mut g2 = producer.create_empty(group::Info { start: 120 }).unwrap();
+				g2.write_frame(Frame::new(Timestamp::from_millis(120).unwrap(), &b"c"[..]))
+					.unwrap();
+				g2.finish_at(130).unwrap();
+				let mut got = Vec::new();
+				while let Poll::Ready(Ok(Some(item))) = ord.poll_next_item(&kio::Waiter::noop()) {
+					if let Item::Group(g) = item {
+						got.push(g.start);
+					}
+				}
+				assert_eq!(got, [110, 120], "ordered reader must deliver late whole group 120");
+			} else {
+				assert_eq!(drain_groups(&mut sub), [100]);
+				producer.give_up(110..111, Hole::drop(StreamError::NotFound));
+				producer.skip_groups(111..120);
+				let drops = drained_drops(&mut sub);
+				assert!(drops.iter().any(|(s, e)| (*s..*e).contains(&110)));
+				// Late whole group 110 arrives after its drop was reported.
+				let mut group1 = producer.create_empty(group::Info { start: 110 }).unwrap();
+				group1
+					.write_frame(Frame::new(Timestamp::from_millis(110).unwrap(), &b"b"[..]))
+					.unwrap();
+				group1.finish_at(120).unwrap();
+				assert_eq!(
+					drain_groups(&mut sub),
+					[110],
+					"arrival reader must still deliver late whole group 110"
+				);
+			}
+		}
+	}
+
+	/// A lagging lite-07 viewer whose publisher reports stale `OLD` drops alternating with skips
+	/// keeps a bounded record, and a `Receive`-only reader with an unbounded budget keeps a
+	/// bounded record even when `GROUP_END` skips land after the next group opens.
+	#[test]
+	#[cfg(feature = "async")]
+	fn lagging_stale_drops_and_late_group_end_keep_a_bounded_record() {
+		const GROUPS: u64 = 2000;
+		const SPACING: u64 = 17;
+		const BASE: u64 = 1_000_003;
+
+		// Case 1: lagging wire viewer receiving stale OLD drops + skips.
+		let (producer, pool) = pooled_producer(1 << 40);
+		producer.received();
+		let mut sub = producer.subscribe(Subscription::default().with_start(0).with_max(Duration::from_secs(1)));
+		let mut most = 0;
+		for n in 0..GROUPS {
+			let key = BASE + n * SPACING;
+			producer.give_up(key..key + 1, Hole::stale(Duration::from_secs(1)));
+			producer.skip_groups(key + 1..key + SPACING);
+			drained_drops(&mut sub);
+			most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
+		}
+		assert!(most <= 8, "lagging stale drops grew record to {most} runs");
+
+		// Case 2: Receive-only reader with unbounded budget (`Start::Oldest`) and out-of-order
+		// `GROUP_END` skips arriving after the next group opens, bounded under finite pool capacity.
+		let (producer, pool) = pooled_producer(64 * 1024);
+		producer.received();
+		let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
+			start: Start::Oldest,
+			end: None,
+			..Default::default()
+		}]));
+		let mut open: Option<(u64, group::Producer)> = None;
+		let mut most = 0;
+		for n in 0..GROUPS {
+			let key = BASE + n * SPACING;
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+				.unwrap();
+			assert_eq!(drain_groups(&mut sub), [key]);
+			if let Some((prev, prev_group)) = open.take() {
+				let _ = prev_group.finish_at(key);
+				producer.skip_groups(prev + 1..key);
+			}
+			open = Some((key, group));
+			most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
+		}
+		if let Some((_, prev_group)) = open.take() {
+			let _ = prev_group.finish();
+		}
+		assert!(most <= 600, "out-of-order GROUP_END grew record to {most} runs");
+	}
+
+	/// `Misses` never forgets a fill refusal while `delivered` does not cover that key, even as
+	/// later sparse groups and skips pass by; under pool debt, subsequent stretches fold cleanly
+	/// without ever re-asking the refused key.
+	#[test]
+	#[cfg(feature = "async")]
+	fn misses_keep_uncovered_fill_verdicts_and_prune_covered_ones() {
+		let (producer, pool) = pooled_producer(1 << 40);
+		producer.received();
+		let fills = producer.requests();
+		let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
+			start: Start::Oldest,
+			end: None,
+			..Default::default()
+		}]));
+
+		// Seed group 100 and 120 so 110 is the sole miss (0..100, 101..110, 111..120 skipped).
+		producer.skip_groups(0..100);
+		let mut g0 = producer.create_empty(group::Info { start: 100 }).unwrap();
+		g0.write_frame(Frame::new(Timestamp::from_millis(100).unwrap(), &b"a"[..]))
+			.unwrap();
+		g0.finish_at(110).unwrap();
+		producer.skip_groups(101..110);
+		producer.skip_groups(111..120);
+		let mut g2 = producer.create_empty(group::Info { start: 120 }).unwrap();
+		g2.write_frame(Frame::new(Timestamp::from_millis(120).unwrap(), &b"c"[..]))
+			.unwrap();
+		g2.finish_at(137).unwrap();
+		producer.skip_groups(121..137);
+		assert_eq!(drain_groups(&mut sub), [120, 100]);
+
+		// Probe past arrival grace asks the fill handler for 110 once; refuse it.
+		elapse(&producer, Duration::from_secs(2));
+		assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+		let mut asked = Vec::new();
+		while let Poll::Ready(Ok(fill)) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+			let range = fill.start().group..fill.end();
+			asked.push(range.clone());
+			fill.refuse_groups(range, Error::Stream(crate::StreamError::NotFound));
+		}
+		assert_eq!(asked, std::slice::from_ref(&(110..111)), "110 asked once");
+		// Take in the refusal.
+		assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+
+		// Advance 200 sparse groups with roomy pool: 110 stays uncovered and is NEVER re-asked.
+		for n in 1..=200u64 {
+			let key = 120 + n * 17;
+			let mut g = producer.create_empty(group::Info { start: key }).unwrap();
+			g.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+				.unwrap();
+			g.finish_at(key + 17).unwrap();
+			producer.skip_groups(key + 1..key + 17);
+			assert_eq!(drain_groups(&mut sub), [key]);
+			drained_drops(&mut sub);
+			sub.record_mut().tell(key..key + 1, Report::Final);
+			assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+			assert!(
+				fills.poll_requested_fill(&kio::Waiter::noop()).is_pending(),
+				"refused key 110 must never be re-asked at step {n}"
+			);
+		}
+
+		// Under pool pressure, `Record::fold` folds the settled stretch and frees `misses` runs
+		// without re-asking 110. Write 4 KiB frames so eviction clears the 200 cached groups
+		// while the pinned live edge stays well below the record's bill.
+		pool.resize(1);
+		for step in 0..32u64 {
+			let key = 120 + (201 + step) * 17;
+			let mut g = producer.create_empty(group::Info { start: key }).unwrap();
+			g.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; 4 * 1024]))
+				.unwrap();
+			g.finish_at(key + 17).unwrap();
+			producer.skip_groups(key + 1..key + 17);
+			assert_eq!(drain_groups(&mut sub), [key]);
+			drained_drops(&mut sub);
+			sub.record_mut().tell(key..key + 1, Report::Final);
+			assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+			while let Poll::Ready(Ok(fill)) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+				assert!(
+					!(fill.start().group..fill.end()).contains(&110),
+					"refused key 110 must never be re-asked after fold"
+				);
+			}
+		}
+		assert!(
+			pool.recorded() / super::super::record::RUN_OVERHEAD <= 8,
+			"record + misses did not fold under pool pressure: {} runs",
+			pool.recorded() / super::super::record::RUN_OVERHEAD
+		);
+	}
+
+	/// A drop-reporting reader (plain or behind a front) under cache pool debt never absorbs
+	/// unreported skips on hand-out, so `Record::fold` cannot mark them `Final` before
+	/// `poll_drop` emits `SUBSCRIBE_SKIP`.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
+		let from_zero = || {
+			Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: None,
+				..Default::default()
+			}])
+		};
+		// Plain subscriber under pool debt.
+		{
+			let (producer, pool) = pooled_producer(1 << 20);
+			producer.received();
+			let mut sub = producer.subscribe(from_zero());
+			// Mark as drop-reporting (as TrackRun does before receiving groups).
+			assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
+
+			let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
+			g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+				.unwrap();
+			g0.finish_at(10).unwrap();
+			producer.skip_groups(1..10);
+			assert_eq!(drain_groups(&mut sub), [0]);
+
+			let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
+			g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
+				.unwrap();
+			g1.finish_at(20).unwrap();
+			producer.skip_groups(11..20);
+
+			// Shrink the pool below what the track holds so handing out group 10 triggers
+			// debt folding in `settle_record`.
+			pool.resize(1);
+			assert_eq!(drain_groups(&mut sub), [10]);
+			let drops = drained_drops(&mut sub);
+			assert!(
+				drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
+				"unreported skips must survive pool debt: {drops:?}"
+			);
+		}
+		// Front (resume) subscriber under pool debt.
+		{
+			let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 20));
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+			let routes = super::super::resume::Producer::new();
+			let logical = Request::new(broadcast.clone(), "sparse")
+				.routes(routes.consume())
+				.accept(crate::track::Info::timed());
+			let source = Producer::new(broadcast, "sparse", crate::track::Info::timed());
+			source.received();
+			routes.serve(source.consume());
+
+			let mut sub = match logical.consume().subscribe(from_zero()).poll_ok(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(sub)) => sub,
+				_ => panic!("logical subscription should resolve"),
+			};
+			assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
+
+			let mut g0 = source.create_empty(group::Info { start: 0 }).unwrap();
+			g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
+				.unwrap();
+			g0.finish_at(10).unwrap();
+			source.skip_groups(1..10);
+			assert_eq!(drain_groups(&mut sub), [0]);
+
+			let mut g1 = source.create_empty(group::Info { start: 10 }).unwrap();
+			g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
+				.unwrap();
+			g1.finish_at(20).unwrap();
+			source.skip_groups(11..20);
+
+			pool.resize(1);
+			assert_eq!(drain_groups(&mut sub), [10]);
+			let drops = drained_drops(&mut sub);
+			assert!(
+				drops.contains(&(1, 10)) && drops.contains(&(11, 20)),
+				"front reader unreported skips must survive pool debt: {drops:?}"
+			);
+		}
+	}
+
+	/// A drop-reporting reader polling drops before handing out groups coalesces adjacent
+	/// already-reported skips into `reported` (1 run), and compacts `delivered` under pool debt.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_reporting_reader_coalesces_skips_reported_before_their_group() {
+		let (producer, pool) = pooled_producer(1 << 40);
+		producer.received();
+		let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
+			start: Start::Oldest,
+			end: None,
+			..Default::default()
+		}]));
+		for n in 0..200u64 {
+			let key = 1_000 + 2 * n;
+			let mut g = producer.create_empty(group::Info { start: key }).unwrap();
+			g.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+				.unwrap();
+			g.finish_at(key + 1).unwrap();
+			producer.skip_groups(key + 1..key + 2);
+			// Poll drops FIRST, before handing out group `key`.
+			let drops = drained_drops(&mut sub);
+			assert_eq!(drops, [(key + 1, key + 2)]);
+			assert_eq!(drain_groups(&mut sub), [key]);
+			sub.record_mut().tell(key..key + 1, Report::Final);
+			assert!(
+				sub.record().reported.len() <= 2,
+				"reported grew to {} runs",
+				sub.record().reported.len()
+			);
+		}
+		assert_eq!(sub.delivered_runs(), 200, "unlimited budget keeps every run until debt");
+		// Under pool pressure, `Record::fold` compacts all 200 `delivered` runs into 1.
+		// Write 4 KiB frames so eviction clears the 200 cached groups while the pinned live
+		// edge stays well below the record's bill.
+		pool.resize(1);
+		for step in 0..96u64 {
+			let key = 1_400 + 2 * step;
+			let mut g = producer.create_empty(group::Info { start: key }).unwrap();
+			g.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; 4 * 1024]))
+				.unwrap();
+			g.finish_at(key + 1).unwrap();
+			producer.skip_groups(key + 1..key + 2);
+			drained_drops(&mut sub);
+			assert_eq!(drain_groups(&mut sub), [key]);
+			sub.record_mut().tell(key..key + 1, Report::Final);
+		}
+		assert!(
+			sub.delivered_runs() <= 2,
+			"expected folded delivered runs <= 2, got {}",
+			sub.delivered_runs(),
+		);
+	}
+
+	/// A wire publisher serving disjoint ranges `[0, 0]` and `[10, 10]` must not bridge the
+	/// out-of-range unreported skip `[1, 10)` into `delivered`, so folding under cache debt
+	/// cannot advance the report floor over `[1, 10)` and widening to `[0, 10]` still emits it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn disjoint_wire_publisher_does_not_fold_unreported_skip_bridge() {
+		let (producer, _pool) = pooled_producer(1);
+		producer.received();
+		let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
+		g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
+			.unwrap();
+		g0.finish_at(10).unwrap();
+		producer.skip_groups(1..10);
+		let mut g10 = producer.create_empty(group::Info { start: 10 }).unwrap();
+		g10.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+			.unwrap();
+		g10.finish().unwrap();
+
+		let mut sub = producer.subscribe(Subscription::default().with_ranges([
+			Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			},
+			Range {
+				start: Start::Time(10),
+				end: Some(10),
+				..Default::default()
+			},
+		]));
+		// Serve group 0, record on wire, then serve group 10 and record on wire.
+		assert_eq!(drain_groups(&mut sub), [10, 0]);
+		sub.record_mut().tell(0..1, Report::Final);
+		sub.record_mut().tell(10..11, Report::Final);
+		// Owe the reader debt, so the poll that settles the record folds it.
+		sub.settle_record(None);
+		let mut debt = 1 << 20;
+		producer.state.read().cache.owe_readers(&mut debt);
+		assert!(
+			matches!(&sub.inner, Inner::Plain(cursor) if cursor.record.owes()),
+			"reader must owe debt before folding"
+		);
+		assert!(drained_drops(&mut sub).is_empty());
+		assert!(
+			!sub.record_mut().told(5),
+			"unreported out-of-range skip must never be folded into the report floor"
+		);
+		// Widening to [0, 10] must still report [1, 10).
+		sub.update(Subscription::default().with_ranges([Range {
+			start: Start::Time(0),
+			end: Some(10),
+			..Default::default()
+		}]))
+		.unwrap();
+		assert_eq!(drained_drops(&mut sub), [(1, 10)]);
+	}
+
+	/// When an ordered reader buffers two stale gaps before taking a newer group internally,
+	/// both `hand_out` and a pool-debt fold must keep the second gap's stale verdict
+	/// withdrawable until it is returned or withdrawn, so widening the budget still withdraws it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_ordered_reader_keeps_second_buffered_stale_gap_withdrawable_after_budget_widening() {
+		for force_debt in [false, true] {
+			let pool = crate::cache::Pool::unbounded();
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+			let producer = Producer::new(broadcast, "test", Info::timed());
+			producer.received();
+			producer.anchored();
+			let _fills = producer.requests();
+			producer.skip_groups(0..100);
+			producer.give_up(100..200, Hole::stale(Duration::from_millis(100)));
+			producer.skip_groups(200..300);
+			producer.give_up(300..400, Hole::stale(Duration::from_millis(100)));
+			producer.skip_groups(400..2000);
+			write_group(&producer, 2000);
+
+			let mut ord = producer.subscribe(within(Duration::from_millis(100), None)).ordered();
+
+			// First poll: `find_gap(true)` adopts both stale runs (100..200 and 300..400) into
+			// `misses.stale` and buffers them as withdrawable gaps; then `read()` takes group 2000
+			// internally (`hand_out(2000, ordered=true)` advances `delivered.floor()` past 300..400)
+			// and returns the first gap (100..200) while keeping 300..400 buffered behind it.
+			assert!(matches!(
+				ord.poll_next_item(&kio::Waiter::noop()),
+				Poll::Ready(Ok(Some(Item::Gap { range, .. }))) if range == (100..200)
+			));
+
+			if force_debt {
+				// Shrink capacity to 1 byte without evicting drops, assign real reader debt, and
+				// run a debt fold while 300..400 is still buffered as `Report::Withdrawable`.
+				ord.inner.settle_record(None);
+				pool.resize(1);
+				let mut debt = 1 << 20;
+				producer.state.read().cache.owe_readers(&mut debt);
+				assert!(
+					matches!(&ord.inner.inner, Inner::Plain(cursor) if cursor.record.owes()),
+					"reader must owe debt before folding"
+				);
+				ord.inner.settle_record(None);
+			}
+
+			// Widen the budget before reading the next item: gap 300..400 must be withdrawn
+			// rather than returned as `Old`.
+			ord.update(within(Duration::from_secs(60), None)).unwrap();
+			let mut items = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = ord.poll_next_item(&kio::Waiter::noop()) {
+				match item {
+					Item::Group(g) => items.push(Ok(g.start)),
+					Item::Gap { range, .. } => items.push(Err(range)),
+				}
+			}
+			assert_eq!(
+				items,
+				[Ok(2000)],
+				"widening budget must withdraw buffered second stale gap 300..400 (force_debt={force_debt})"
+			);
+		}
 	}
 
 	/// A peer that keeps moving its ranges to a disjoint single group, up or down the track,
@@ -37050,7 +39738,7 @@ mod test {
 		let req = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 		req.accept(None).unwrap().expect("a fresh group").finish().unwrap();
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -37067,9 +39755,9 @@ mod test {
 		let producer = untimed_producer();
 		let mut behind = producer.subscribe(live_join());
 		let write = |key| {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -37121,8 +39809,8 @@ mod test {
 	/// A group `key` whose first frame lands at `millis`, or the write's refusal. A
 	/// refused group is aborted, as a caller would.
 	fn start_at_millis(producer: &Producer, key: u64, millis: u64) -> Result<group::Producer> {
-		let mut group = producer.create_group(group::Info { start: key })?;
-		match group.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..]) {
+		let mut group = producer.create_empty(group::Info { start: key })?;
+		match group.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..])) {
 			Ok(()) => Ok(group),
 			Err(err) => {
 				group.abort(err.clone()).unwrap();
@@ -37144,16 +39832,16 @@ mod test {
 		append_at(&mut producer, 1000);
 
 		let mut group = producer.append_next().unwrap();
-		let refused = group.write_frame(Timestamp::from_millis(500).unwrap(), &b"x"[..]);
+		let refused = group.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
 		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
 		assert_eq!(group.frame_count(), 0);
 		assert_eq!(group.handle().timestamp(), None);
 
 		// Starts strictly increase, so an equal start is refused like a rewind.
-		let tie = group.write_frame(Timestamp::from_millis(1000).unwrap(), &b"x"[..]);
+		let tie = group.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]));
 		assert!(matches!(tie, Err(Error::TimestampMismatch)), "{tie:?}");
 		group
-			.write_frame(Timestamp::from_millis(1001).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1001).unwrap(), &b"x"[..]))
 			.unwrap();
 	}
 
@@ -37162,7 +39850,7 @@ mod test {
 	fn a_rewound_single_frame_group_is_aborted() {
 		let mut producer = track_producer("test", Info::timed());
 		append_at(&mut producer, 1000);
-		let refused = producer.write_frame(Timestamp::from_millis(500).unwrap(), &b"x"[..]);
+		let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
 		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
 		let state = producer.state.read();
 		assert!(state.lookup.get(&500).unwrap().group.is_aborted());
@@ -37226,13 +39914,13 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		start_at_millis(&producer, 0, 0).unwrap().finish().unwrap();
 		start_at_millis(&producer, 1, 1000).unwrap().finish().unwrap();
-		let mut delayed = producer.create_group(group::Info { start: 2 }).unwrap();
+		let mut delayed = producer.create_empty(group::Info { start: 2 }).unwrap();
 		evict(&producer, 1);
 
-		let refused = delayed.write_frame(Timestamp::from_millis(500).unwrap(), &b"x"[..]);
+		let refused = delayed.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
 		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
 		delayed
-			.write_frame(Timestamp::from_millis(1500).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(1500).unwrap(), &b"x"[..]))
 			.unwrap();
 	}
 
@@ -37270,7 +39958,7 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		start_at_millis(&producer, 0, 1000)
 			.unwrap()
-			.abort(Error::Cancel)
+			.abort(Error::Stream(StreamError::Cancel))
 			.unwrap();
 		let replacement = start_at_millis(&producer, 0, 500).unwrap();
 		assert_eq!(replacement.handle().bound(), None, "a late replacement bounds nothing");
@@ -37287,10 +39975,10 @@ mod test {
 	fn a_resumed_partial_group_is_neither_checked_nor_a_bound() {
 		let producer = track_producer("test", Info::timed());
 		start_at_millis(&producer, 0, 1000).unwrap().finish().unwrap();
-		let mut partial = producer.create_group(group::Info { start: 1 }).unwrap();
+		let mut partial = producer.create_empty(group::Info { start: 1 }).unwrap();
 		partial.start_at(3).unwrap();
 		partial
-			.write_frame(Timestamp::from_millis(2100).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(2100).unwrap(), &b"x"[..]))
 			.unwrap();
 		start_at_millis(&producer, 2, 2000).unwrap().finish().unwrap();
 	}
@@ -37300,9 +39988,9 @@ mod test {
 	fn an_untimed_track_takes_groups_in_any_order() {
 		let producer = untimed_producer();
 		for key in [5, 3, 4] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 		}
 	}
@@ -37388,10 +40076,10 @@ mod test {
 				let key = next(KEYS);
 				match next(5) {
 					0 | 1 => {
-						if let Ok(mut group) = producer.create_group(group::Info { start: key }) {
+						if let Ok(mut group) = producer.create_empty(group::Info { start: key }) {
 							if next(2) == 0 {
 								group
-									.write_frame(at(key * 20), bytes::Bytes::from_static(b"x"))
+									.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")))
 									.unwrap();
 							}
 							groups.push(group);
@@ -37401,7 +40089,7 @@ mod test {
 						if let Some(group) = groups.iter_mut().find(|group| group.start == key)
 							&& group.handle().timestamp().is_none()
 						{
-							let _ = group.write_frame(at(key * 20), bytes::Bytes::from_static(b"x"));
+							let _ = group.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")));
 						}
 					}
 					3 => match next(4) {
@@ -37458,7 +40146,7 @@ mod test {
 		let mut narrow = producer.subscribe(replay().with_range(0..2));
 		for key in 0..1000 {
 			producer
-				.create_group(group::Info { start: key })
+				.create_empty(group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -37673,7 +40361,7 @@ mod test {
 			reader.poll_drop(&waiter).is_pending(),
 			"the groups above it are not all read"
 		);
-		let _group = producer.create_group(group::Info { start: 6 }).unwrap();
+		let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
 		assert_eq!(reader.poll_drop(&waiter), Poll::Ready((5..6, Hole::stale(budget))));
 	}
 
@@ -37742,7 +40430,7 @@ mod test {
 		producer.start_at(3).unwrap();
 		write_group(&producer, 3);
 		// No subscription feeds the copy, so nothing below the start arrives but what a fill does.
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let terms = || {
 			Subscription::default()
 				.with_ranges([Range::groups(0..)])
@@ -37757,7 +40445,7 @@ mod test {
 		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("a fill is asked below the start");
 		};
-		fill.reject_groups(0..3, Error::Old);
+		fill.reject_groups(0..3, Error::Stream(StreamError::Old));
 		drop(fill);
 		assert_eq!(drained_drops(&mut subscriber), [(0, 3)]);
 		assert_eq!(
@@ -37888,7 +40576,7 @@ mod test {
 		for key in 0..2 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
-				.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -37922,7 +40610,7 @@ mod test {
 	}
 
 	/// Appending says the producer will not go back: every key below the new group it
-	/// never produced since its first group is skipped, and readers are told at once.
+	/// never produced is skipped, down to 0, and readers are told at once.
 	#[test]
 	#[cfg(feature = "async")]
 	fn appending_skips_the_holes_below_it() {
@@ -37933,6 +40621,7 @@ mod test {
 		write_group(&producer, 5);
 		write_group(&producer, 7);
 		producer.append_next().unwrap().finish().unwrap();
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((0..2, Hole::Skip)));
 		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((3..5, Hole::Skip)));
 		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((6..7, Hole::Skip)));
 		assert_eq!(drain_groups(&mut subscriber), [8, 7, 5, 2]);
@@ -37948,14 +40637,22 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(skipped, [(3..5, Hole::Skip), (6..7, Hole::Skip), (9..10, Hole::Skip)]);
+		assert_eq!(
+			skipped,
+			[
+				(0..2, Hole::Skip),
+				(3..5, Hole::Skip),
+				(6..7, Hole::Skip),
+				(9..10, Hole::Skip)
+			]
+		);
 	}
 
-	/// An append's skip replaces a drop below it, whatever its error: the key was never
-	/// produced, which is the most authoritative verdict.
+	/// An append's skip leaves a drop below it alone, whatever its error: the publisher already
+	/// named that key, and the skip covers only what it left unsaid.
 	#[test]
 	#[cfg(feature = "async")]
-	fn appending_replaces_a_drop_with_a_skip() {
+	fn appending_keeps_a_drop_below_it() {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
 		write_group(&producer, 4);
@@ -37968,7 +40665,180 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(drops, [(1..4, Hole::Skip)]);
+		assert_eq!(drops, [(1..2, Hole::drop(StreamError::Cancel)), (2..4, Hole::Skip)]);
+	}
+
+	/// `drop_to` drops at the head what this producer never produced, from just past its last
+	/// append, and `skip_to` then skips only from there; at or below the head neither settles
+	/// anything. A drop at the head is not final.
+	#[test]
+	#[cfg(feature = "async")]
+	fn drop_to_drops_at_the_head() {
+		let producer = track_producer("test", Info::timed());
+		write_group(&producer, 0);
+		write_group(&producer, 4);
+		producer.append_next().unwrap().finish().unwrap();
+		producer.drop_to(8, StreamError::NotFound);
+		producer.skip_to(9);
+		producer.drop_to(7, StreamError::Cancel);
+		producer.skip_to(9);
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(
+			drops,
+			[
+				(1..4, Hole::Skip),
+				(6..8, Hole::drop(StreamError::NotFound)),
+				(8..9, Hole::Skip)
+			]
+		);
+		producer
+			.create_empty(group::Info { start: 6 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		// The head does not rewind: an append below it is refused.
+		assert!(matches!(producer.append_key(8), Err(Error::Skipped)));
+		producer.drop_to(12, StreamError::NotFound);
+		assert!(matches!(producer.append_key(10), Err(Error::TimestampMismatch)));
+		producer.append_key(12).unwrap().finish().unwrap();
+		// The reserved skip code skips.
+		producer.drop_to(15, StreamError::Skip);
+		assert_eq!(producer.state.read().drops.get(&14), Some(&Hole::Skip));
+	}
+
+	/// A drop a `Requests` handle gave stays settled once the cache forgets it: an append past
+	/// it does not skip it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_append_keeps_a_drop_the_cache_forgot() {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		requests.drop_groups(2..4, StreamError::NotFound);
+		producer.modify().unwrap().drops.remove(2..4);
+		producer.append_key(6).unwrap().finish().unwrap();
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(drops, [(0..2, Hole::Skip), (4..6, Hole::Skip)]);
+		// An empty range, even with the skip code, records nothing; a raw skip code skips.
+		requests.drop_groups(9..9, StreamError::Skip);
+		#[expect(clippy::reversed_empty_ranges, reason = "a reversed range drops nothing")]
+		requests.drop_groups(9..7, StreamError::NotFound);
+		requests.drop_groups(7..8, StreamError::from_code(StreamError::Skip.to_code()));
+		assert_eq!(producer.state.read().drops.get(&7), Some(&Hole::Skip));
+	}
+
+	/// A drop the publisher's own fill gave is never later called a skip, even once the cache
+	/// forgets it: what it spanned is reported not found.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_append_keeps_a_fill_drop_the_cache_forgot() {
+		let producer = fill_dropped_below_five();
+		producer.append_key(8).unwrap().finish().unwrap();
+		assert_eq!(
+			drops_of(&producer),
+			[(0..5, Hole::drop(StreamError::NotFound)), (6..8, Hole::Skip)]
+		);
+
+		// A head drop with another error keeps the fill's not-found verdict too.
+		let producer = fill_dropped_below_five();
+		producer.drop_to(10, StreamError::Cancel);
+		assert_eq!(
+			drops_of(&producer),
+			[
+				(0..5, Hole::drop(StreamError::NotFound)),
+				(6..10, Hole::drop(StreamError::Cancel))
+			]
+		);
+	}
+
+	/// A fill split off for a group's later frames keeps that group owed after the last
+	/// `Requests` handle leaves, though the whole-group fill sharing its route has gone.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_frame_start_fill_keeps_its_group_past_the_last_handle() {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		dynamic
+			.create_group(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let consumer = producer.consume();
+		let waiter = kio::Waiter::noop();
+		let whole = consumer.fetch_group(5, None);
+		let mut suffix = consumer.fetch_group(
+			5,
+			group::Fetch {
+				frame_start: 2,
+				..Default::default()
+			},
+		);
+		let mut fills = Vec::new();
+		while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		let (own, rest): (Vec<_>, Vec<_>) = fills
+			.into_iter()
+			.partition(|fill| fill.start() == Position { group: 5, frame: 2 });
+		let [own] = <[_; 1]>::try_from(own).ok().expect("the suffix asks once");
+		drop(whole);
+		drop(rest);
+		drop(dynamic);
+		let mut group = own.accept(5, None).unwrap().expect("a fresh group");
+		group.start_at(2).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *suffix, &waiter) else {
+			panic!("the suffix fetch reads its group");
+		};
+		assert_eq!(group.index(), 2);
+	}
+
+	/// A track whose fill dropped keys 0..5 below a created group 5, with the cache having
+	/// forgotten that drop.
+	#[cfg(feature = "async")]
+	fn fill_dropped_below_five() -> Producer {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		dynamic
+			.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut subscriber = producer.subscribe(replay().with_range(0..));
+		let waiter = kio::Waiter::noop();
+		while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the created group is a miss");
+		};
+		let groups = fill.start().group..fill.end();
+		assert_eq!(groups, 0..5);
+		fill.drop_groups(groups);
+		producer.modify().unwrap().drops.remove(0..5);
+		producer
+	}
+
+	#[cfg(feature = "async")]
+	fn drops_of(producer: &Producer) -> Vec<(ops::Range<u64>, Hole)> {
+		let state = producer.state.read();
+		state
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect()
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`
@@ -37981,13 +40851,13 @@ mod test {
 		write_group(&producer, 3);
 		producer.append_next().unwrap().finish().unwrap();
 		assert!(matches!(
-			producer.create_group(group::Info { start: 1 }),
+			producer.create_empty(group::Info { start: 1 }),
 			Err(Error::Skipped)
 		));
 
 		producer.skip_groups(5..7);
 		assert!(matches!(
-			producer.create_group(group::Info { start: 6 }),
+			producer.create_empty(group::Info { start: 6 }),
 			Err(Error::Skipped)
 		));
 		// The next key, 5, was skipped too.
@@ -37995,7 +40865,7 @@ mod test {
 		// A later drop leaves a skipped key skipped.
 		producer.give_up(1..2, Hole::drop(StreamError::Cancel));
 		assert!(matches!(
-			producer.create_group(group::Info { start: 1 }),
+			producer.create_empty(group::Info { start: 1 }),
 			Err(Error::Skipped)
 		));
 		// No fill holds a skipped key either.
@@ -38076,7 +40946,7 @@ mod test {
 		for millis in [1000, 3000, 4000] {
 			producer
 				.clone()
-				.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		let held = read();
@@ -38104,7 +40974,7 @@ mod test {
 		for millis in [1000, 3000, 4000] {
 			producer
 				.clone()
-				.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		let mut state = producer.state.write().ok().unwrap();
@@ -38201,7 +41071,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn an_abort_after_a_reached_end_drops_expire_ends_readers_cleanly() {
 		let (producer, mut subscriber, _pool) = reached_then_expired();
-		producer.abort(Error::Cancel).unwrap();
+		producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(matches!(
 			subscriber.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(None))
@@ -38312,7 +41182,7 @@ mod test {
 		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the forgotten skip is asked of a fill");
 		};
-		fill.reject_groups(3..6, Error::NotFound);
+		fill.reject_groups(3..6, Error::Stream(StreamError::NotFound));
 		assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
 
 		assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
@@ -38485,16 +41355,18 @@ mod test {
 				.with_max(Duration::from_secs(60))
 				.with_range(0..),
 		);
+		let write = |key: u64| {
+			producer
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; 16 * 1024]))
+				.unwrap()
+		};
+		// A flood of drops, each between two groups handed out: final runs, but none adjacent to
+		// coalesce with another, so the record bills each until a debt folds them.
 		for run in 0..RUNS {
-			producer.give_up(2 * run..2 * run + 1, Hole::drop(StreamError::Cancel));
-			producer.give_up(2 * run + 1..2 * run + 2, Hole::Skip);
+			producer.give_up(2 * run + 1..2 * run + 2, Hole::drop(StreamError::Cancel));
+			subscriber.record_mut().delivered.insert(2 * run);
 		}
 		while subscriber.poll_drop(&waiter).is_ready() {}
-		let write = |key: u64| {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
-			(group.write_frame(Timestamp::from_millis(key).unwrap(), vec![0u8; 16 * 1024])).unwrap();
-			group
-		};
 
 		// Handed out and told as served, it waits for credit.
 		let held = 2 * RUNS;
@@ -38503,7 +41375,7 @@ mod test {
 			panic!("the group is read");
 		};
 		assert_eq!(group.start, held);
-		subscriber.record_mut().tell(held..held + 1, Report::Settled);
+		subscriber.record_mut().tell(held..held + 1, Report::Final);
 		subscriber.hold(Some(held));
 
 		// The pool shrinks, and the reads of the groups that land after it accrue the debt they
@@ -38573,9 +41445,9 @@ mod test {
 			pool.resize(capacity);
 			let mut read = None;
 			for key in 2 * RUNS..2 * RUNS + 64 {
-				let mut group = producer.create_group(group::Info { start: key }).unwrap();
+				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 				group
-					.write_frame(Timestamp::from_millis(key).unwrap(), vec![0u8; 16 * 1024])
+					.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; 16 * 1024]))
 					.unwrap();
 				group.finish().unwrap();
 				match subscriber.poll_recv_group(&waiter) {
@@ -38695,7 +41567,7 @@ mod test {
 		assert!(producer.state.read().skipped(0), "a skip above the edge stays");
 
 		// The write's own expiry scan finds the skip, with nothing else to rearm it.
-		let _group = producer.create_group(group::Info { start: 10 }).unwrap();
+		let _group = producer.create_empty(group::Info { start: 10 }).unwrap();
 		let state = producer.state.read();
 		assert!(!state.skipped(0), "the edge passed the skip");
 		assert_eq!(state.drops_bill.size(), 0, "its bill went with it");
@@ -38710,9 +41582,9 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		// Presented just after group 0, since its key in milliseconds overflows.
 		let write_far = |producer: &Producer| {
-			let mut group = producer.create_group(group::Info { start: FAR }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: FAR }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -38743,7 +41615,7 @@ mod test {
 	fn an_aborted_key_is_created_again() {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay().with_range(0..));
-		let group = producer.create_group(group::Info { start: 0 }).unwrap();
+		let group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		group.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		write_group(&producer, 0);
 		producer.append_next().unwrap().finish().unwrap();
@@ -38793,17 +41665,24 @@ mod test {
 		assert!(copy.state.read().drops.is_empty());
 	}
 
-	/// Appending and a first group leave no gap, so they skip nothing; nor is anything below
-	/// a track's first group skipped when that group was created.
+	/// An append after a created first group skips from 0, not from the created group: the
+	/// producer said it will not go back, and nothing below the created group was produced.
 	#[test]
 	#[cfg(feature = "async")]
-	fn appending_and_a_first_group_skip_nothing() {
+	fn appending_after_a_created_group_skips_from_zero() {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay().with_range(0..));
 		write_group(&producer, 3);
 		producer.append_next().unwrap().finish().unwrap();
-		assert!(producer.state.read().drops.is_empty());
-		assert!(drained_drops(&mut subscriber).is_empty());
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(drops, [(0..3, Hole::Skip)]);
+		assert_eq!(drained_drops(&mut subscriber), [(0, 3)]);
 	}
 
 	/// A received copy's groups land in any order, so a gap above its newest is still owed.
@@ -38894,10 +41773,12 @@ mod test {
 	fn a_drop_ends_a_held_group_with_its_error() {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
-		let mut open = producer.create_group(group::Info { start: 0 }).unwrap();
-		open.write_frame(open.key_time(), &b"a"[..]).unwrap();
-		let mut finished = producer.create_group(group::Info { start: 1 }).unwrap();
-		finished.write_frame(finished.key_time(), &b"b"[..]).unwrap();
+		let mut open = producer.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(open.key_time(), &b"a"[..])).unwrap();
+		let mut finished = producer.create_empty(group::Info { start: 1 }).unwrap();
+		finished
+			.write_frame(Frame::new(finished.key_time(), &b"b"[..]))
+			.unwrap();
 		finished.finish().unwrap();
 
 		let mut held = subscriber.assert_group();
@@ -38933,16 +41814,16 @@ mod test {
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
 
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(live.key_time(), &b"delta"[..]).unwrap();
+		live.write_frame(Frame::new(live.key_time(), &b"delta"[..])).unwrap();
 		let _fetch = consumer.fetch_group(0, None);
 		let fill = dynamic.requested_fill().await.unwrap();
 		let mut head = fill.accept(0, Info::timed()).unwrap().expect("a fresh group");
-		head.write_frame(head.key_time(), &b"snapshot"[..]).unwrap();
+		head.write_frame(Frame::new(head.key_time(), &b"snapshot"[..])).unwrap();
 
 		producer.drop_groups(0..1, StreamError::App(5));
-		head.write_frame(head.key_time(), &b"delta"[..]).unwrap();
+		head.write_frame(Frame::new(head.key_time(), &b"delta"[..])).unwrap();
 		head.finish().unwrap();
 
 		let mut group = consumer.peek_group(0).expect("the head still serves group 0");
@@ -38961,11 +41842,11 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut arrival = producer.subscribe(replay());
 		let mut ordered = producer.subscribe(replay()).ordered();
-		let mut cut = producer.create_group(group::Info { start: 0 }).unwrap();
-		cut.write_frame(cut.key_time(), &b"a"[..]).unwrap();
+		let mut cut = producer.create_empty(group::Info { start: 0 }).unwrap();
+		cut.write_frame(Frame::new(cut.key_time(), &b"a"[..])).unwrap();
 		cut.abort(Error::App(5)).unwrap();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -38991,21 +41872,21 @@ mod test {
 	#[cfg(feature = "async")]
 	fn a_policy_abort_is_a_hole() {
 		for err in [
-			Error::Old,
-			Error::Evicted,
+			Error::Stream(StreamError::Old),
+			Error::Stream(StreamError::Evicted),
 			Error::Timeout,
-			Error::Cancel,
+			Error::Stream(StreamError::Cancel),
 			Error::Stream(StreamError::Old),
 			Error::Stream(StreamError::DeliveryTimeout),
 			Error::Stream(StreamError::Cancel),
 		] {
 			let producer = track_producer("test", Info::timed());
 			let mut subscriber = producer.subscribe(replay());
-			let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
-			group.write_frame(group.key_time(), &b"a"[..]).unwrap();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group.write_frame(Frame::new(group.key_time(), &b"a"[..])).unwrap();
 			group.abort(err.clone()).unwrap();
 			producer
-				.create_group(group::Info { start: 1 })
+				.create_empty(group::Info { start: 1 })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -39021,15 +41902,15 @@ mod test {
 	fn a_cut_outlives_the_sweep_until_it_expires() {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 		let producer = track_producer_pooled("test", pool.clone());
-		let mut cut = producer.create_group(group::Info { start: 0 }).unwrap();
-		cut.write_frame(cut.key_time(), &b"a"[..]).unwrap();
+		let mut cut = producer.create_empty(group::Info { start: 0 }).unwrap();
+		cut.write_frame(Frame::new(cut.key_time(), &b"a"[..])).unwrap();
 		cut.abort(Error::App(5)).unwrap();
 		producer
-			.create_group(group::Info { start: 1 })
+			.create_empty(group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
-		let _live = producer.create_group(group::Info { start: 2 }).unwrap();
+		let _live = producer.create_empty(group::Info { start: 2 }).unwrap();
 
 		elapse(&producer, Duration::from_secs(1));
 		pool.sweep();
@@ -39062,12 +41943,12 @@ mod test {
 		let mut arrival = producer.subscribe(replay()).with_range(..1);
 		let mut ordered = producer.subscribe(replay()).ordered().with_range(..1);
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();
-		let mut cut = producer.create_group(group::Info { start: 1 }).unwrap();
-		cut.write_frame(cut.key_time(), &b"a"[..]).unwrap();
+		let mut cut = producer.create_empty(group::Info { start: 1 }).unwrap();
+		cut.write_frame(Frame::new(cut.key_time(), &b"a"[..])).unwrap();
 		cut.abort(Error::App(5)).unwrap();
 
 		assert_eq!(arrival.assert_group().start, 0);
@@ -39131,9 +42012,9 @@ mod test {
 	fn time_anchors_resolve_against_group_spans() {
 		let producer = track_producer("test", Info::timed());
 		let append = |start: u64, end: Option<u64>| {
-			let mut group = producer.append_group(Timestamp::from_millis(start).unwrap()).unwrap();
+			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
 				.unwrap();
 			match end {
 				Some(end) => drop(group.finish_at(end).unwrap()),
@@ -39188,10 +42069,13 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
 		write_group(&producer, 1000);
-		let mut partial = producer.create_group(group::Info { start: 2000 }).unwrap();
+		let mut partial = producer.create_empty(group::Info { start: 2000 }).unwrap();
 		partial.start_at(1).unwrap();
 		partial
-			.write_frame(Timestamp::from_millis(2500).unwrap(), bytes::Bytes::from_static(b"x"))
+			.write_frame(Frame::new(
+				Timestamp::from_millis(2500).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+			))
 			.unwrap();
 		partial.finish().unwrap();
 
@@ -39211,7 +42095,7 @@ mod test {
 		for order in [Order::Ascending, Order::Descending] {
 			let producer = track_producer("test", Info::timed());
 			let _groups: Vec<_> = (2..10)
-				.map(|second| producer.create_group(group::Info { start: second * 1000 }).unwrap())
+				.map(|second| producer.create_empty(group::Info { start: second * 1000 }).unwrap())
 				.collect();
 			let since = [Range {
 				start: crate::track::Start::Time(2500),
@@ -39237,7 +42121,7 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let _groups: Vec<_> = [0, 400, 600]
 			.into_iter()
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		let mut subscriber = producer.subscribe(replay().with_ranges([Range {
 			start: crate::track::Start::Time(0),
@@ -39262,7 +42146,7 @@ mod test {
 		let producer = untimed_producer();
 		for key in [0, 5, 10, 15] {
 			producer
-				.append_group(Timestamp::unscaled(key))
+				.append_empty(Timestamp::unscaled(key))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -39570,9 +42454,9 @@ mod test {
 				let pool = producer.broadcast.pool.clone();
 				let dynamic = producer.requests();
 				let consumer = producer.consume();
-				let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+				let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 				live.start_at(32).unwrap();
-				live.write_frame(live.key_time(), vec![32; size]).unwrap();
+				live.write_frame(Frame::new(live.key_time(), vec![32; size])).unwrap();
 				assert!(
 					live.handle().content().is_none(),
 					"a single copy keeps its fast representation"
@@ -39594,7 +42478,8 @@ mod test {
 					let fill = dynamic.requested_fill_group().await.unwrap();
 					let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 					for frame in start..end {
-						tail.write_frame(tail.key_time(), vec![frame as u8; size]).unwrap();
+						tail.write_frame(Frame::new(tail.key_time(), vec![frame as u8; size]))
+							.unwrap();
 					}
 					let tail = tail.finish().unwrap();
 					deliveries.push(tail.handle());
@@ -39641,7 +42526,7 @@ mod test {
 					"identity probes neither own nor conceal payload copies"
 				);
 				drop(held);
-				live.abort(Error::Cancel).unwrap();
+				live.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			}
 		}
 	}
@@ -39652,9 +42537,10 @@ mod test {
 	#[cfg(feature = "async")]
 	async fn tail_owner_survives_slot_removal_but_not_live_recreation() {
 		let producer = track_producer("test", Info::timed());
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(8).unwrap();
-		live.write_frame(live.key_time(), b"eight".as_slice()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"eight".as_slice()))
+			.unwrap();
 		let mut tails = Vec::new();
 		let mut held = Vec::new();
 		for start in [4, 2] {
@@ -39673,7 +42559,8 @@ mod test {
 				)
 				.unwrap()
 				.expect("a fresh group");
-			tail.write_frame(tail.key_time(), vec![start as u8; 4]).unwrap();
+			tail.write_frame(Frame::new(tail.key_time(), vec![start as u8; 4]))
+				.unwrap();
 			let tail = tail.finish().unwrap();
 			held.push(tail.consume().with_range(start..));
 			tails.push(tail);
@@ -39700,13 +42587,15 @@ mod test {
 			.unwrap()
 			.expect("a fresh group");
 		assert!(Arc::ptr_eq(&owner, &refill.handle().content().unwrap()));
-		refill.write_frame(refill.key_time(), b"zero".as_slice()).unwrap();
+		refill
+			.write_frame(Frame::new(refill.key_time(), b"zero".as_slice()))
+			.unwrap();
 		let refill = refill.finish().unwrap();
-		refill.abort(Error::Cancel).unwrap();
-		let mut recreated = producer.create_group(group::Info { start: 0 }).unwrap();
+		refill.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		let mut recreated = producer.create_empty(group::Info { start: 0 }).unwrap();
 		recreated.start_at(8).unwrap();
 		recreated
-			.write_frame(recreated.key_time(), b"new eight".as_slice())
+			.write_frame(Frame::new(recreated.key_time(), b"new eight".as_slice()))
 			.unwrap();
 		assert!(
 			recreated.handle().content().is_none(),
@@ -39720,7 +42609,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		new.write_frame(new.key_time(), b"new zero".as_slice()).unwrap();
+		new.write_frame(Frame::new(new.key_time(), b"new zero".as_slice()))
+			.unwrap();
 		assert!(!Arc::ptr_eq(&owner, &new.handle().content().unwrap()));
 		assert_eq!(held[0].read_frame().await.unwrap().unwrap().payload.as_ref(), &[4; 4]);
 	}
@@ -39737,7 +42627,7 @@ mod test {
 				..Default::default()
 			});
 			let producer = Producer::new(broadcast, "test", Info::timed());
-			let mut first = producer.create_group(group::Info { start: 0 }).unwrap();
+			let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
 			first.start_at(4).unwrap();
 			let mut first_read = first.consume().with_range(4..);
 			let mut first = first
@@ -39758,7 +42648,9 @@ mod test {
 				.insert_group_request(0, group::Bounds { start: 3, end: Some(5) }, None)
 				.unwrap()
 				.expect("a fresh group");
-			second.write_frame(second.key_time(), b"three".as_slice()).unwrap();
+			second
+				.write_frame(Frame::new(second.key_time(), b"three".as_slice()))
+				.unwrap();
 			let mut second_read = second.consume().with_range(4..);
 			let mut second = second
 				.create_frame(frame::Info {
@@ -39776,12 +42668,15 @@ mod test {
 			assert!(streaming.read_chunk().now_or_never().is_none());
 			kio::clock::sim::advance(Duration::from_millis(20)).await;
 			if abort_first {
-				first.abort(Error::Cancel).unwrap();
+				first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				assert!(budget.reserve(1).is_none(), "the survivor still holds admission");
 				second.write(vec![4; 768]).unwrap();
 				let second = second.finish().unwrap();
 				second.finish().unwrap();
-				assert!(matches!(streaming.read_chunk().await, Err(Error::Cancel)));
+				assert!(matches!(
+					streaming.read_chunk().await,
+					Err(Error::Stream(StreamError::Cancel))
+				));
 				let frame = second_read.read_frame().await.unwrap().unwrap();
 				assert_eq!(frame.payload.as_ref(), &[4; 1024]);
 				assert_eq!(
@@ -39806,7 +42701,7 @@ mod test {
 				let first = first.finish().unwrap();
 				let original_copy = first.consume().with_range(4..).read_frame().await.unwrap().unwrap();
 				assert_eq!(
-					original_copy.arrived().duration_since(later_copy.arrived()),
+					original_copy.created.duration_since(later_copy.created),
 					Duration::from_millis(10)
 				);
 				assert_eq!(original_copy.payload.as_ptr(), later_copy.payload.as_ptr());
@@ -39831,7 +42726,7 @@ mod test {
 				first_id: first,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			}
 		}
@@ -39859,7 +42754,7 @@ mod test {
 			frame.finish().unwrap()
 		}
 		let producer = track_producer("test", Info::timed());
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(2).unwrap();
 		live.set_wire(wire(100)).unwrap();
 		let live = write(live, 100, b"a");
@@ -39970,12 +42865,14 @@ mod test {
 		}
 		let info = Info::timed().with_compression(Compression::Deflate);
 		let reference = track_producer("reference", info.clone());
-		let mut source = reference.create_group(group::Info { start: 0 }).unwrap();
+		let mut source = reference.create_empty(group::Info { start: 0 }).unwrap();
 		let expected: Vec<_> = (0..9)
 			.map(|index| bytes::Bytes::from(format!("shared dictionary frame {index}; ").repeat(64)))
 			.collect();
 		for payload in &expected {
-			source.write_frame(source.key_time(), payload.clone()).unwrap();
+			source
+				.write_frame(Frame::new(source.key_time(), payload.clone()))
+				.unwrap();
 		}
 		let source = source.finish().unwrap();
 		let mut stored = arrayvec::ArrayVec::<frame::Object, 16>::new();
@@ -39989,7 +42886,7 @@ mod test {
 		let producer = track_producer("test", info.clone());
 		let requests = producer.requests();
 		let consumer = producer.consume();
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(8).unwrap();
 		let live = ingest(live, &stored[8]);
 		let mut raw_live = live.consume().with_range(8..).compressed();
@@ -40035,7 +42932,7 @@ mod test {
 			"the relay does not recompress"
 		);
 		assert_eq!(
-			raw_head.arrived().duration_since(raw_live.arrived()),
+			raw_head.created.duration_since(raw_live.created),
 			Duration::from_millis(20)
 		);
 		let mut second = head.consume().with_meter(meter);
@@ -40083,7 +42980,7 @@ mod test {
 	#[cfg(feature = "async")]
 	async fn canonical_owner_follows_an_evicted_streaming_frame_reader() {
 		let producer = track_producer("test", Info::timed());
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(4).unwrap();
 		let observing = live.handle();
 		let mut reader = live.consume().with_range(4..);
@@ -40106,7 +43003,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 3, end: Some(4) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		head.write_frame(head.key_time(), b"three".as_slice()).unwrap();
+		head.write_frame(Frame::new(head.key_time(), b"three".as_slice()))
+			.unwrap();
 		head.finish().unwrap();
 		let identity = Arc::downgrade(&observing.content().unwrap());
 		producer
@@ -40150,18 +43048,22 @@ mod test {
 			"refill reuses the reader-held content"
 		);
 		assert_eq!(complete.payload.as_ref(), &[4; 1024]);
-		assert!(matches!(streaming.read_chunk().await, Err(Error::Evicted)));
+		assert!(matches!(
+			streaming.read_chunk().await,
+			Err(Error::Stream(StreamError::Evicted))
+		));
 	}
 
 	/// Existing limits apply to each delivery, not the union of disjoint valid ranges.
 	#[test]
 	fn canonical_content_preserves_individually_valid_disjoint_ranges() {
 		let producer = track_producer("test", Info::timed());
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		const FRAMES: usize = 8192;
 		live.start_at(FRAMES as u64).unwrap();
 		for _ in 0..FRAMES {
-			live.write_frame(live.key_time(), bytes::Bytes::new()).unwrap();
+			live.write_frame(Frame::new(live.key_time(), bytes::Bytes::new()))
+				.unwrap();
 		}
 		let mut head = producer
 			.state
@@ -40171,7 +43073,8 @@ mod test {
 			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		head.write_frame(head.key_time(), bytes::Bytes::new()).unwrap();
+		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::new()))
+			.unwrap();
 		let head = head.finish().unwrap();
 		assert_eq!(live.handle().content().unwrap().cost().0, FRAMES + 1);
 		assert_eq!(live.frame_count(), 2 * FRAMES);
@@ -40192,18 +43095,21 @@ mod test {
 		const POOL: u64 = 4 * 1024 * 1024;
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
 		let producer = track_producer_pooled("test", pool.clone());
-		let mut live = producer.create_group(group::Info { start: 0 }).unwrap();
+		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reader = live.consume();
 		let mut late = live.consume();
 		// 48 MiB, past the 32 MiB tail: pool debt sheds first.
 		for index in 0..3_000 {
-			live.write_frame(live.key_time(), numbered(index)).unwrap();
+			live.write_frame(Frame::new(live.key_time(), numbered(index))).unwrap();
 			let frame = reader.read_frame().now_or_never().unwrap();
 			let frame = frame.unwrap_or_else(|err| panic!("frame {index}: {err}")).unwrap();
 			assert_eq!(frame.payload, numbered(index));
 			assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
 		}
-		assert!(matches!(late.read_frame().now_or_never().unwrap(), Err(Error::Evicted)));
+		assert!(matches!(
+			late.read_frame().now_or_never().unwrap(),
+			Err(Error::Stream(StreamError::Evicted))
+		));
 		assert!(!live.is_aborted(), "shedding never ends the group");
 	}
 
@@ -40222,7 +43128,7 @@ mod test {
 		);
 		let mut live = producer.append_next().unwrap();
 		for index in 0..1_000 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		let _subscriber = producer.subscribe(None);
@@ -40248,13 +43154,13 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
 		for index in 0..1_000 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		assert_eq!(producer.demand().wanted_start(), Some(0), "nothing asked yet");
 		assert!(matches!(
 			reader.read_frame().now_or_never().unwrap(),
-			Err(Error::Evicted)
+			Err(Error::Stream(StreamError::Evicted))
 		));
 		assert_eq!(producer.demand().wanted_start(), Some(1), "the reader asked");
 
@@ -40283,7 +43189,7 @@ mod test {
 		let requests = producer.requests();
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
-		live.write_frame(crate::Timestamp::unscaled(live.start), numbered(0))
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(0));
 		let handle = live.handle();
@@ -40304,7 +43210,7 @@ mod test {
 		assert_eq!(fill.start(), Position { group: 0, frame: 1 });
 		let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 		flight
-			.write_frame(crate::Timestamp::unscaled(flight.start), numbered(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(1), "the rest of the group");
 		flight.finish().unwrap();
@@ -40378,7 +43284,7 @@ mod test {
 		let requests = producer.requests();
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
-		live.write_frame(crate::Timestamp::unscaled(live.start), numbered(0))
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(0));
 		let handle = live.handle();
@@ -40401,7 +43307,7 @@ mod test {
 		assert!(flag.take(), "the accepted flight woke the end");
 		assert!(reader.poll_finished(&waiter).is_pending(), "the flight is open");
 		flight
-			.write_frame(crate::Timestamp::unscaled(flight.start), numbered(1))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
 			.unwrap();
 		flight.finish().unwrap();
 		assert!(flag.take(), "the flight's finish woke the end");
@@ -40427,7 +43333,7 @@ mod test {
 		let mut reader = live.consume();
 		let mut behind = live.consume();
 		for index in 0..3_000 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut reader), Some(index));
 			if index < 10 {
@@ -40443,7 +43349,7 @@ mod test {
 		let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 		for index in 0..12 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 		}
 		flight.finish().unwrap();
@@ -40464,7 +43370,7 @@ mod test {
 		let requests = producer.requests();
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
-		live.write_frame(crate::Timestamp::unscaled(live.start), numbered(0))
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(0));
 		let handle = live.handle();
@@ -40483,7 +43389,10 @@ mod test {
 		fill.refuse_groups(0..1, Error::Stream(StreamError::Old));
 		assert!(flag.take(), "the refusal woke the end");
 		assert!(
-			matches!(reader.poll_finished(&waiter), Poll::Ready(Err(Error::Old))),
+			matches!(
+				reader.poll_finished(&waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::Old)))
+			),
 			"stale, not evicted"
 		);
 		drop(arriving);
@@ -40519,7 +43428,10 @@ mod test {
 		fill.refuse_groups(0..1, Error::Stream(StreamError::Old));
 		assert!(flag.take(), "the refusal woke the read");
 		assert!(
-			matches!(frame.poll_read_chunk(&waiter), Poll::Ready(Err(Error::Old))),
+			matches!(
+				frame.poll_read_chunk(&waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::Old)))
+			),
 			"stale, not evicted"
 		);
 		drop(arriving);
@@ -40535,7 +43447,7 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
 		for index in 0..3 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		// Reading frame 0 prefetches 1 and 2.
@@ -40558,7 +43470,7 @@ mod test {
 		assert_eq!(fill.start(), Position { group: 0, frame: 3 });
 		let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 		flight
-			.write_frame(crate::Timestamp::unscaled(flight.start), numbered(3))
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(3)))
 			.unwrap();
 		flight.finish().unwrap();
 		assert!(flag.take(), "the flight's finish woke the end");
@@ -40582,7 +43494,7 @@ mod test {
 		let requests = producer.requests();
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
-		live.write_frame(crate::Timestamp::unscaled(live.start), numbered(0))
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(0));
 		let handle = live.handle();
@@ -40613,7 +43525,7 @@ mod test {
 			let requests = producer.requests();
 			let mut subscriber = producer.subscribe(None);
 			let mut live = producer.append_next().unwrap();
-			live.write_frame(live.key_time(), numbered(0)).unwrap();
+			live.write_frame(Frame::new(live.key_time(), numbered(0))).unwrap();
 			let mut reader = subscriber
 				.recv_group()
 				.now_or_never()
@@ -40639,7 +43551,7 @@ mod test {
 			let _fill = asked(&requests).expect("a flight is asked");
 			append_at(&mut producer, 1000);
 			assert!(
-				matches!(poll(&mut reader), Poll::Ready(Err(Error::Old))),
+				matches!(poll(&mut reader), Poll::Ready(Err(Error::Stream(StreamError::Old)))),
 				"end only: {end_only}"
 			);
 			drop(arriving);
@@ -40661,7 +43573,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();
@@ -40676,7 +43588,10 @@ mod test {
 		assert!(matches!(frame.poll_read_chunk(&noop), Poll::Ready(Ok(Some(_)))));
 		handle.shed_all();
 
-		assert!(matches!(frame.poll_read_chunk(&noop), Poll::Ready(Err(Error::Evicted))));
+		assert!(matches!(
+			frame.poll_read_chunk(&noop),
+			Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+		));
 		assert!(asked(&requests).is_none(), "no flight is asked");
 		drop(arriving);
 	}
@@ -40689,14 +43604,14 @@ mod test {
 		let requests = producer.requests();
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
-		live.write_frame(crate::Timestamp::unscaled(live.start), numbered(0))
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(0));
-		live.abort(Error::Evicted).unwrap();
+		live.abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 		assert!(matches!(
 			reader.poll_finished(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Evicted))
+			Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
 		));
 		assert!(asked(&requests).is_none(), "no flight is asked");
 	}
@@ -40716,7 +43631,7 @@ mod test {
 		// 48 MiB, half again the live tail.
 		const FRAMES: u32 = 3_000;
 		for index in 0..FRAMES {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut reader), Some(index));
 		}
@@ -40737,7 +43652,7 @@ mod test {
 		let mut index = 0;
 		while !unwanted(&flight) {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut late), Some(index));
 			index += 1;
@@ -40750,7 +43665,7 @@ mod test {
 			.poll_ready(&kio::Waiter::noop(), &frame_info(&numbered(0)))
 			.is_ready()
 		{
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(written))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(written)))
 				.unwrap();
 			written += 1;
 		}
@@ -40779,7 +43694,7 @@ mod test {
 		let mut behind = live.consume();
 		const FRAMES: u32 = 3_000;
 		for index in 0..FRAMES {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut reader), Some(index));
 			if index < 10 {
@@ -40795,14 +43710,14 @@ mod test {
 		let unwanted = |flight: &group::Producer| flight.handle().poll_unwanted(&kio::Waiter::noop()).is_ready();
 		for index in 0..10 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut behind), None, "frame {index} is skipped");
 		}
 		let mut index = 10;
 		while !unwanted(&flight) {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut behind), Some(index));
 			index += 1;
@@ -40838,7 +43753,7 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		let mut reader = live.consume();
 		for index in 0..frames {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut reader), Some(index));
 		}
@@ -40870,7 +43785,7 @@ mod test {
 		// 8 MiB in, half the reach.
 		for index in 0..500 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut first), Some(index));
 		}
@@ -40881,7 +43796,7 @@ mod test {
 		// 17 MiB in, past the reach.
 		for index in 500..1_100 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut first), Some(index));
 		}
@@ -40913,7 +43828,7 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		let mut late = live.consume();
 		for index in 0..1_000 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		assert_eq!(read_numbered(&mut late), None);
@@ -40925,7 +43840,7 @@ mod test {
 		assert_eq!(read_numbered(&mut late), None);
 		for index in 0..1_000 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert_eq!(read_numbered(&mut late), Some(index));
 			assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
@@ -40943,16 +43858,19 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		for index in 0..3_000u32 {
 			let at = Timestamp::from_millis(index.into()).unwrap();
-			live.write_frame(at, numbered(index)).unwrap();
+			live.write_frame(Frame::new(at, numbered(index))).unwrap();
 		}
 		let mut late = sub.recv_group().now_or_never().unwrap().unwrap().expect("group 0");
 		assert!(late.read_frame().now_or_never().is_none(), "boarding");
 		let _flight = asked(&requests).expect("a flight, never answered");
 		let mut newer = producer.append_next().unwrap();
 		newer
-			.write_frame(Timestamp::from_millis(100_000).unwrap(), numbered(0))
+			.write_frame(Frame::new(Timestamp::from_millis(100_000).unwrap(), numbered(0)))
 			.unwrap();
-		assert!(matches!(late.read_frame().now_or_never(), Some(Err(Error::Old))));
+		assert!(matches!(
+			late.read_frame().now_or_never(),
+			Some(Err(Error::Stream(StreamError::Old)))
+		));
 	}
 
 	/// A flight asks upstream with its rider's priority, a subscriber's or a fetch's, as any
@@ -40972,7 +43890,7 @@ mod test {
 		);
 		let mut live = producer.append_next().unwrap();
 		for index in 0..3_000u32 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		let mut late = sub.recv_group().now_or_never().unwrap().unwrap().expect("group 0");
@@ -41017,7 +43935,7 @@ mod test {
 		let mut old = producer.append_next().unwrap();
 		let mut late = old.consume();
 		for index in 0..1_000 {
-			old.write_frame(crate::Timestamp::unscaled(old.start), numbered(index))
+			old.write_frame(Frame::new(crate::Timestamp::unscaled(old.start), numbered(index)))
 				.unwrap();
 		}
 		assert_eq!(read_numbered(&mut late), None);
@@ -41031,18 +43949,18 @@ mod test {
 		let mut newer = producer.append_next().unwrap();
 		for index in 0..1_000 {
 			newer
-				.write_frame(crate::Timestamp::unscaled(newer.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(newer.start), numbered(index)))
 				.unwrap();
 		}
 		assert!(!producer.state.read().lookup.contains_key(&0), "group 0 evicted");
 		for index in 0..1_000 {
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), numbered(index))
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 				.unwrap();
 			assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
 		}
 		// Ending every copy frees what they held, though the read still holds their slots.
-		flight.abort(Error::Cancel).unwrap();
+		flight.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		drop((late, old, newer));
 		assert_eq!(pool.used(), 0);
 	}
@@ -41062,13 +43980,18 @@ mod test {
 		let mut live = producer.append_next().unwrap();
 		let mut late = live.consume();
 		for index in 0..3_000 {
-			live.write_frame(crate::Timestamp::unscaled(live.start), numbered(index))
+			live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 				.unwrap();
 		}
 		assert_eq!(read_numbered(&mut late), None, "asks a flight");
 		assert_eq!(producer.demand().wanted_start(), Some(0), "nothing refreshed yet");
-		asked(&requests).expect("a flight").refuse_groups(0..1, Error::NotFound);
-		assert!(matches!(late.read_frame().now_or_never().unwrap(), Err(Error::Evicted)));
+		asked(&requests)
+			.expect("a flight")
+			.refuse_groups(0..1, Error::Stream(StreamError::NotFound));
+		assert!(matches!(
+			late.read_frame().now_or_never().unwrap(),
+			Err(Error::Stream(StreamError::Evicted))
+		));
 		assert_eq!(
 			producer.demand().wanted_start(),
 			Some(1),
@@ -41102,7 +44025,7 @@ mod test {
 				"frame {index}: paced by the fast rider only"
 			);
 			flight
-				.write_frame(crate::Timestamp::unscaled(flight.start), payload)
+				.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), payload))
 				.unwrap();
 			assert_eq!(read_numbered(&mut fast), Some(index));
 		}
@@ -41197,7 +44120,7 @@ mod test {
 	#[test]
 	fn a_read_with_more_to_come_parks() {
 		let producer = track_producer("test", Info::timed());
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
 
 		let mut open = producer.subscribe(replay().with_range(0..));
 		assert_eq!(read_now(&mut open, false), Some(Some(0)));
@@ -41210,7 +44133,7 @@ mod test {
 		let mut owed = producer.subscribe(replay().with_range(0..2));
 		assert_eq!(read_now(&mut owed, false), Some(Some(0)));
 		assert_eq!(read_now(&mut owed, false), None, "group 1 may still arrive");
-		producer.create_group(1u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(1u64.into()).unwrap().finish().unwrap();
 		assert_eq!(read_now(&mut owed, false), Some(Some(1)));
 		assert_eq!(read_now(&mut owed, false), Some(None));
 	}
@@ -41221,7 +44144,7 @@ mod test {
 	fn a_bounded_read_ends_past_dropped_and_stale_groups() {
 		let producer = track_producer("test", Info::timed());
 		let mut dropped = producer.subscribe(replay().with_range(0..2));
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
 		assert_eq!(read_now(&mut dropped, false), Some(Some(0)));
 		assert_eq!(read_now(&mut dropped, false), None);
 		producer.drop_groups(1..2, StreamError::NotFound);
@@ -41232,10 +44155,13 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		// Group 1 runs on past where group 0 could still present.
 		for (key, frames) in [(0u64, &[0u64][..]), (1, &[1_000, 1_100])] {
-			let mut group = producer.create_group(key.into()).unwrap();
+			let mut group = producer.create_empty(key.into()).unwrap();
 			for at in frames {
 				group
-					.write_frame(Timestamp::from_millis(*at).unwrap(), bytes::Bytes::from_static(b"f"))
+					.write_frame(Frame::new(
+						Timestamp::from_millis(*at).unwrap(),
+						bytes::Bytes::from_static(b"f"),
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -41252,7 +44178,7 @@ mod test {
 	#[test]
 	fn a_parked_bounded_read_waits_past_its_end() {
 		let producer = track_producer("test", Info::timed());
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(replay().with_range(0..1)).parked();
 		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 		assert_eq!(read_now(&mut reader, false), None);
@@ -41266,8 +44192,8 @@ mod test {
 		// A received copy, whose missing groups may still arrive.
 		producer.received();
 		let dynamic = producer.requests();
-		producer.create_group(0u64.into()).unwrap().finish().unwrap();
-		producer.create_group(2u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(0u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(2u64.into()).unwrap().finish().unwrap();
 		let producer = producer.finish().unwrap();
 		// From group 0, which a time start names without a lookup, through the hole at 1.
 		let mut reader = producer.subscribe(replay().ordered(Order::Ascending).with_range(0..2));
@@ -41281,7 +44207,7 @@ mod test {
 		assert_eq!(fill.key(), 1);
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"filled"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(read_now(&mut reader, false), Some(Some(1)));
@@ -41298,7 +44224,7 @@ mod test {
 		let (producer, _pool) = pooled_producer(1 << 40);
 		producer.received();
 		let dynamic = producer.requests();
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		assert_eq!(read_now(&mut reader, false), None, "group 0 may still arrive");
 		assert!(dynamic.requested_fill_group().now_or_never().is_none());
@@ -41310,13 +44236,13 @@ mod test {
 			.expect("the hole is asked once the grace passed")
 			.unwrap();
 		assert_eq!(fill.key(), 0);
-		fill.reject(Error::NotFound);
+		fill.reject(Error::Stream(StreamError::NotFound));
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 
 		// With no fill handler on a legacy received copy, the hole is given up once the grace passed.
 		let (producer, _pool) = pooled_producer(1 << 40);
 		producer.received();
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		assert_eq!(read_now(&mut reader, false), None);
 		elapse(&producer, ledger::GRACE);
@@ -41336,7 +44262,7 @@ mod test {
 			}
 			let dynamic = producer.requests();
 			producer.start_at(10).unwrap();
-			producer.create_group(10u64.into()).unwrap().finish().unwrap();
+			producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 			let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 			assert_eq!(read_now(&mut reader, false), None, "received: {received}");
 			let fill = dynamic
@@ -41345,7 +44271,7 @@ mod test {
 				.expect("a hole below the start is asked at once")
 				.unwrap();
 			assert_eq!(fill.key(), 0, "received: {received}");
-			fill.reject(Error::NotFound);
+			fill.reject(Error::Stream(StreamError::NotFound));
 			if received {
 				assert_eq!(
 					read_now(&mut reader, false),
@@ -41374,7 +44300,7 @@ mod test {
 			"an idle copy a feed may still answer asks nothing"
 		);
 
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		assert_eq!(read_now(&mut reader, false), None, "the fill is out");
 		let fill = dynamic
 			.requested_fill()
@@ -41384,7 +44310,7 @@ mod test {
 		assert_eq!((fill.start(), fill.end()), (Position::group(0), 2));
 		let mut group = fill.accept(0, Info::timed()).unwrap().expect("a fresh group");
 		group
-			.write_frame(group.key_time(), bytes::Bytes::from_static(b"filled"))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
 			.unwrap();
 		group.finish().unwrap();
 		fill.refuse_groups(1..2, Error::Unsupported);
@@ -41392,12 +44318,172 @@ mod test {
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}
 
+	/// A fetch of a group above the newest held, below the largest the upstream reported, that
+	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
+	/// rather than wait on a subscription that never delivers it.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_dropped_stale() {
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+			.unwrap();
+		group.finish().unwrap();
+		producer.report_largest(Position::group(2), false);
+		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+		producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(1),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the stale group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	}
+
+	/// A fetch waiting on a group above the newest held, below the largest the upstream
+	/// reported, asks for it once the feed stops covering it, though the feed's start stays,
+	/// even when that start was pending as the feed changed.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_stops_covering() {
+		for pending in [false, true] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+				.unwrap();
+			group.finish().unwrap();
+			producer.report_largest(Position::group(2), false);
+			producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 1)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(1),
+					end: Some(1),
+					..Default::default()
+				}])
+			});
+			assert_eq!(
+				read_now(&mut fetch, false),
+				None,
+				"pending: {pending}: the feed brings it"
+			);
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: nothing is asked yet"
+			);
+			if pending {
+				producer.request_start(None).unwrap();
+			}
+			producer.set_fed(Fed::Groups([0..1, 2..3].into_iter().collect()));
+			if pending {
+				assert_eq!(read_now(&mut fetch, false), None, "the start is pending");
+				producer.start_at(None).unwrap();
+			}
+			assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}: the fill is out");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.expect("the uncovered group is asked")
+				.unwrap();
+			assert_eq!(
+				(fill.start(), fill.end()),
+				(Position::group(1), 2),
+				"pending: {pending}"
+			);
+		}
+	}
+
+	/// A fetch on a received copy that reached nothing yet, such as a cold relay's, asks no
+	/// fill while no subscription feeds it: no group is history there, so the subscription the
+	/// read asks for delivers it, whether or not that subscription's start is still pending.
+	/// One a subscription already feeds without that group is asked at once.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
+		for pending in [false, true] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			if pending {
+				producer.request_start(None).unwrap();
+			}
+			producer.set_fed(Fed::none());
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 0)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(0),
+					end: Some(0),
+					..Default::default()
+				}])
+			});
+			assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}");
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: nothing is history yet"
+			);
+			if pending {
+				producer.start_at(None).unwrap();
+			}
+			producer.set_fed(Fed::All);
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+				.unwrap();
+			group.finish().unwrap();
+			assert_eq!(read_now(&mut fetch, false), Some(Some(0)), "pending: {pending}");
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: the subscription delivered it"
+			);
+		}
+
+		// A subscription that feeds only other groups never delivers it, so it is asked at once.
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		producer.set_fed(Fed::Groups(std::iter::once(5..u64::MAX).collect()));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the unfed group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(0), 1));
+	}
+
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its
 	/// window, idle or not, while an open read still waits for a feed to answer.
 	#[test]
 	fn an_unfed_copy_serves_a_bounded_read_from_its_cache() {
 		let producer = idle_copy();
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let mut bounded = producer.subscribe(replay().ordered(Order::Ascending).with_range(1..3));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(1)));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(2)));
@@ -41419,10 +44505,13 @@ mod test {
 			// Group 2k+1 runs on past where group 2k could still present, so 2k is stale.
 			let at = 2_000 * round;
 			for (key, frames) in [(2 * round, vec![at]), (2 * round + 1, vec![at + 1_000, at + 1_100])] {
-				let mut group = producer.create_group(key.into()).unwrap();
+				let mut group = producer.create_empty(key.into()).unwrap();
 				for at in frames {
 					group
-						.write_frame(Timestamp::from_millis(at).unwrap(), bytes::Bytes::from_static(b"f"))
+						.write_frame(Frame::new(
+							Timestamp::from_millis(at).unwrap(),
+							bytes::Bytes::from_static(b"f"),
+						))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -41446,10 +44535,13 @@ mod test {
 			let budget = Duration::from_millis(10);
 			let mut reader = producer.subscribe(within(budget, None).ordered(Order::Ascending));
 			for (key, frames) in [(0u64, &[0u64][..]), (1, &[1_000, 1_100])] {
-				let mut group = producer.create_group(key.into()).unwrap();
+				let mut group = producer.create_empty(key.into()).unwrap();
 				for at in frames {
 					group
-						.write_frame(Timestamp::from_millis(*at).unwrap(), bytes::Bytes::from_static(b"f"))
+						.write_frame(Frame::new(
+							Timestamp::from_millis(*at).unwrap(),
+							bytes::Bytes::from_static(b"f"),
+						))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -41468,7 +44560,7 @@ mod test {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
 		producer.received();
 		producer.start_at(10).unwrap();
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		let (flag, waiter) = Flag::waiter();
 		assert!(reader.poll_group(false, &waiter).is_pending());
@@ -41478,12 +44570,13 @@ mod test {
 		assert_eq!(read_now(&mut reader, false), Some(None));
 	}
 
-	/// On a proven received copy (lite-07) with disjoint ranges, an unasked gap between two
-	/// ranges never holds the declared end open, and finishing the subscription settles the tail
-	/// cleanly or with its declared error.
+	/// A proven received copy (lite-07) ends only once its session settles the tail, whatever it
+	/// holds: only the session knows what its ranges asked, so neither an unasked gap between two
+	/// disjoint ranges nor every asked group arriving decides it. Settling ends readers cleanly or
+	/// with the declared error.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn disjoint_ranges_on_a_proven_copy_settle_at_end_without_waiting_on_unasked_gap() {
+	async fn a_proven_copy_ends_once_its_session_settles_its_tail() {
 		for err in [None, Some(Error::App(7))] {
 			let (mut producer, _pool) = pooled_producer(1 << 40);
 			producer.received();
@@ -41495,12 +44588,14 @@ mod test {
 			);
 			producer.start_at(0).unwrap();
 			for key in [0u64, 1, 10, 11] {
-				producer.create_group(key.into()).unwrap().finish().unwrap();
+				producer.create_empty(key.into()).unwrap().finish().unwrap();
 			}
 			producer.end_at(Position::group(12), err.clone()).unwrap();
 			for expected in [0, 1, 10, 11] {
 				assert_eq!(read_now(&mut sub, false), Some(Some(expected)));
 			}
+			assert!(!producer.modify().unwrap().is_complete(), "not settled yet");
+			producer.finish_shared().unwrap();
 			let end = sub
 				.poll_recv_group(&kio::Waiter::noop())
 				.map(|res| res.map(|opt| opt.map(|group| group.start)));
@@ -41512,6 +44607,354 @@ mod test {
 		}
 	}
 
+	/// A lite-07 copy holding a whole burst for a live join still waiting on its upstream,
+	/// whose publisher declares the end before answering the join, as the draft lets it: each
+	/// range's SUBSCRIBE_START may come as late as the track's finish. The read is not over at
+	/// that end, nor placed from the cache, and the answer wakes it. The copy is complete only
+	/// once its session settles the tail.
+	#[cfg(feature = "async")]
+	fn ended_before_answered<R>(
+		order: Order,
+		open: impl FnOnce(Subscriber) -> R,
+		poll: impl Fn(&mut R, &kio::Waiter) -> bool,
+	) -> R {
+		let lag = Some(Duration::from_secs(1));
+		let join =
+			Subscription::default().with_ranges([Range::from(Start::Live { min: lag, max: None }).with_order(order)]);
+		let mut producer = track_producer("test", Info::default().with_max_age(Duration::from_secs(30)));
+		producer.received();
+		producer.anchored();
+		producer.proven();
+		producer.answers_joins();
+		// The SUBSCRIBE asked from the live edge, so where its feed starts waits on the answer.
+		producer.request_start(None).unwrap();
+		let mut reader = open(producer.subscribe(join));
+		for key in 10..13 {
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
+			group.finish().unwrap();
+		}
+		producer.skip_groups(0..10);
+		producer.finish_at(Position::group(13)).unwrap();
+		let (woken, waiter) = Flag::waiter();
+		assert!(
+			poll(&mut reader, &waiter),
+			"the end leaves the join waiting on its answer"
+		);
+		assert!(
+			!producer.modify().unwrap().is_complete(),
+			"the end alone completes nothing"
+		);
+		producer.answer_join(lag, None, Some(10), Duration::MAX);
+		producer.start_resolved(10).unwrap();
+		assert!(woken.take(), "the answer wakes the read");
+		assert!(!producer.modify().unwrap().is_complete(), "nor does the answer");
+		producer.finish_shared().unwrap();
+		reader
+	}
+
+	/// An arrival read whose live join is answered after the end its publisher declared first
+	/// reads the join's groups before it ends.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_arrival_read_takes_a_join_answered_after_the_end() {
+		let mut reader = ended_before_answered(
+			Order::Descending,
+			|reader| reader,
+			|reader, waiter| reader.poll_recv_group(waiter).is_pending(),
+		);
+		assert_eq!(drain_groups(&mut reader), [12, 11, 10]);
+		assert!(matches!(
+			reader.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Ok(None))
+		));
+	}
+
+	/// The ordered read of the same order reads the join's groups in key order before it ends.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_ordered_read_takes_a_join_answered_after_the_end() {
+		let mut ordered = ended_before_answered(Order::Ascending, Subscriber::ordered, |ordered, waiter| {
+			ordered.poll_next_item(waiter).is_pending()
+		});
+		assert_eq!(items(&mut ordered), ["group 10", "group 11", "group 12"]);
+	}
+
+	/// A copy whose wire names every start never folds a gap in its arrivals: neither paying
+	/// pool debt nor reclaiming a drop above it gives the gap up, so the group stays owed. Past
+	/// the arrivals' run bound it forgets its lowest runs instead, and a group below them is
+	/// asked for rather than waited on, never read as delivered. A copy whose wire does not
+	/// name every start folds the gap in each case.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_proven_copy_never_folds_an_arrival_gap() {
+		for proven in [true, false] {
+			let mut producer = track_producer("test", Info::default());
+			producer.received();
+			if proven {
+				producer.proven();
+			}
+			producer.start_at(0).unwrap();
+			framed(&producer, 0, 1).finish().unwrap();
+			framed(&producer, 2, 1).finish().unwrap();
+			framed(&producer, 4, 1).finish().unwrap();
+			producer.drop_groups(6..7, StreamError::NotFound);
+			let mut state = producer.modify().unwrap();
+			state.debt = u64::MAX;
+			state.shed_arrivals(u64::MAX);
+			assert_eq!(!state.arrivals.covers(1..2), proven, "proven={proven}: pool debt");
+			state.forget_drops(6..7);
+			assert_eq!(
+				!state.arrivals.covers(5..6),
+				proven,
+				"proven={proven}: a reclaimed drop"
+			);
+			assert!(state.arrivals.covers(6..7), "proven={proven}: the drop stays accounted");
+		}
+
+		let mut producer = track_producer("test", Info::default());
+		producer.received();
+		producer.proven();
+		producer.start_at(0).unwrap();
+		let runs = ledger::MAX_RUNS as u64 + 1;
+		for key in 0..runs {
+			producer
+				.create_empty(group::Info { start: key * 2 })
+				.unwrap()
+				.finish()
+				.unwrap();
+		}
+		let state = producer.modify().unwrap();
+		assert_eq!(state.unproven(), 1, "the lowest run was forgotten");
+		assert!(!state.arrivals.covers(0..1), "forgotten, never claimed");
+		let landable = |groups: ops::Range<u64>| state.find_landable(groups, true, Duration::MAX, |open, _| Some(open));
+		assert_eq!(
+			landable(0..1),
+			None,
+			"below what it forgot, asked rather than waited on"
+		);
+		assert_eq!(landable(1..2), Some(1..2), "still owed");
+		assert_eq!(
+			state.arrivals.folds_at(0, Duration::MAX),
+			Some(crate::clock::Instant::ZERO)
+		);
+		// A hole across the forgotten key gives up only that key; the feed still owes the next.
+		let unfed = state.unfed(0..2, state.cache.pool().now_wall(), false);
+		let never: Vec<_> = unfed.never.iter().cloned().collect();
+		assert_eq!(never, vec![0..1], "the forgotten key is asked");
+		let awaited: Vec<_> = unfed.awaited.iter().map(|(groups, _)| groups.clone()).collect();
+		assert_eq!(awaited, vec![1..2], "the feed still owes the next");
+	}
+
+	/// A copy whose wire does not name every start waits for a late group by one timer,
+	/// whichever bounds it: the readers' max delay, the publisher's max age, or a grace when
+	/// neither does. The tail gives it up then, and so does a reader's read.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_legacy_copy_gives_a_gap_up_by_one_timer() {
+		let age = Duration::from_millis(300);
+		let cases = [
+			(None, Some(Duration::from_millis(200)), Duration::from_millis(200)),
+			(Some(age), None, age),
+			(None, None, ledger::GRACE),
+		];
+		for (max_age, max_delay, grace) in cases {
+			let mut producer = track_producer("test", Info::default().with_max_age(max_age));
+			producer.received();
+			elapse(&producer, Duration::ZERO);
+			let mut reader = producer.subscribe(replay().with_max(max_delay));
+			producer.start_at(0).unwrap();
+			producer.finish_at(Position::group(2)).unwrap();
+			framed(&producer, 1, 1).finish().unwrap();
+			assert_eq!(read_now(&mut reader, false), Some(Some(1)));
+			elapse(&producer, grace - Duration::from_millis(1));
+			assert_eq!(
+				read_now(&mut reader, false),
+				None,
+				"{max_age:?} {max_delay:?}: within the grace"
+			);
+			assert!(!producer.modify().unwrap().is_complete());
+			elapse(&producer, Duration::from_millis(1));
+			assert!(
+				producer.modify().unwrap().is_complete(),
+				"{max_age:?} {max_delay:?}: the tail"
+			);
+			assert_eq!(
+				read_now(&mut reader, false),
+				Some(None),
+				"{max_age:?} {max_delay:?}: the read"
+			);
+		}
+	}
+
+	/// A copy that goes idle with a group still open drops it, and the next feed sends it again,
+	/// so a returning reader waits for it whatever end was declared and in whichever order: one
+	/// the ended feed declared, pending or settled, or one the next feed declares before the
+	/// group lands again, however long after the last reader left the next one returns. One that
+	/// never comes leaves an abort, not a clean end without it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_idle_copy_waits_for_a_group_it_dropped() {
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum Case {
+			EndedPending,
+			EndedSettled,
+			EndedLater,
+			Aborted,
+		}
+		let cases = [Case::EndedPending, Case::EndedSettled, Case::EndedLater, Case::Aborted];
+		for (case, proven) in cases.into_iter().flat_map(|case| [(case, true), (case, false)]) {
+			let mut producer = track_producer("test", Info::default());
+			producer.received();
+			if proven {
+				producer.proven();
+			}
+			elapse(&producer, Duration::ZERO);
+			let open = framed(&producer, 0, 1);
+			if case != Case::EndedLater {
+				producer.finish_at(Position::group(1)).unwrap();
+			}
+			if case == Case::EndedSettled {
+				producer.finish_shared().unwrap();
+			}
+			// The last reader left before the group's stream finished.
+			producer.set_idle();
+			drop(open);
+			// The next reader returns long after any grace.
+			elapse(&producer, Duration::from_secs(60));
+
+			let mut reader = producer.subscribe(Subscription::default());
+			let noop = kio::Waiter::noop();
+			if case == Case::Aborted {
+				producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+				assert!(
+					matches!(reader.poll_recv_group(&noop), Poll::Ready(Err(_))),
+					"{case:?} proven={proven}: the copy never held the whole track"
+				);
+				continue;
+			}
+			let (woken, waiter) = Flag::waiter();
+			assert!(reader.poll_recv_group(&waiter).is_pending(), "{case:?} proven={proven}");
+
+			// The next feed answers and may repeat the end before the group lands again.
+			producer
+				.set_live(Some(Position::group(0)), Some(true), Some(0))
+				.unwrap();
+			producer.finish_at(Position::group(1)).unwrap();
+			assert!(
+				reader.poll_recv_group(&waiter).is_pending(),
+				"{case:?} proven={proven}: the end alone"
+			);
+			framed(&producer, 0, 1).finish().unwrap();
+			producer.finish_shared().unwrap();
+			assert!(woken.take(), "{case:?} proven={proven}: the group wakes the reader");
+			let Poll::Ready(Ok(Some(mut group))) = reader.poll_recv_group(&noop) else {
+				panic!("{case:?} proven={proven}: group 0 arrives");
+			};
+			assert_eq!(group.start, 0, "{case:?} proven={proven}");
+			assert!(matches!(group.poll_read_frame(&noop), Poll::Ready(Ok(Some(_)))));
+			assert!(
+				matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))),
+				"{case:?} proven={proven}: then the track ends"
+			);
+		}
+	}
+
+	/// A group an idle copy still owed is not given up while it idles, so a session abort
+	/// after any grace still reads as an abort: one it dropped below a group that finished,
+	/// one still in flight when it went idle, and one dropped before a second feed went idle
+	/// unanswered. The next answer restarts the grace for what is still owed.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_idle_copy_keeps_what_it_owed_across_an_abort() {
+		#[derive(Clone, Copy, Debug)]
+		enum Case {
+			DroppedBelowArrival,
+			InFlight,
+			IdledTwice,
+		}
+		for case in [Case::DroppedBelowArrival, Case::InFlight, Case::IdledTwice] {
+			for answered in [false, true] {
+				let mut producer = track_producer("test", Info::default());
+				producer.received();
+				elapse(&producer, Duration::ZERO);
+				framed(&producer, 0, 1).finish().unwrap();
+				let open = match case {
+					Case::DroppedBelowArrival => {
+						let open = framed(&producer, 1, 1);
+						framed(&producer, 2, 1).finish().unwrap();
+						producer.finish_at(Position::group(3)).unwrap();
+						Some(open)
+					}
+					Case::InFlight => {
+						producer.finish_at(Position::group(2)).unwrap();
+						None
+					}
+					Case::IdledTwice => {
+						let open = framed(&producer, 1, 1);
+						producer.finish_at(Position::group(2)).unwrap();
+						Some(open)
+					}
+				};
+				producer.set_idle();
+				drop(open);
+				if let Case::IdledTwice = case {
+					elapse(&producer, Duration::from_secs(60));
+					producer.set_idle();
+				}
+				elapse(&producer, Duration::from_secs(60));
+				let mut reader = producer.subscribe(Subscription::default());
+				if answered {
+					producer.set_live(Some(Position::group(2)), None, Some(0)).unwrap();
+					elapse(&producer, ledger::GRACE - Duration::from_millis(1));
+					assert!(
+						!producer.modify().unwrap().is_complete(),
+						"{case:?}: a grace from the answer"
+					);
+				}
+				producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+				let noop = kio::Waiter::noop();
+				loop {
+					match reader.poll_recv_group(&noop) {
+						Poll::Ready(Ok(Some(group))) => {
+							assert_ne!(group.start, 1, "{case:?}: group 1 never arrived whole")
+						}
+						Poll::Ready(Ok(None)) => panic!("{case:?}: the copy never held group 1"),
+						Poll::Ready(Err(_)) => break,
+						Poll::Pending => panic!("{case:?}: an aborted track ends its readers"),
+					}
+				}
+			}
+		}
+	}
+
+	/// A finish from the feed after an idle copy's, one that delivered no group, settles the
+	/// tail: the dropped group is not coming.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_idle_copy_settles_on_a_finish_with_no_group() {
+		for proven in [true, false] {
+			let mut producer = track_producer("test", Info::default());
+			producer.received();
+			if proven {
+				producer.proven();
+			}
+			elapse(&producer, Duration::ZERO);
+			let open = framed(&producer, 0, 1);
+			producer.finish_at(Position::group(1)).unwrap();
+			producer.set_idle();
+			drop(open);
+			assert!(!producer.modify().unwrap().is_settled(), "proven={proven}: still owed");
+			producer.finish_shared().unwrap();
+			assert!(
+				producer.modify().unwrap().is_complete(),
+				"proven={proven}: the tail settled"
+			);
+		}
+	}
+
 	/// On a local track, a fill handler is asked immediately and its refusal is final at once
 	/// with zero clock advance. With no handler, a hole stays owed past [`ledger::GRACE`] until
 	/// created, skipped, ended, or a handler attaches.
@@ -41520,7 +44963,7 @@ mod test {
 	async fn local_track_holes_settle_immediately_with_handler_and_wait_without_timer() {
 		let (producer, _pool) = pooled_producer(1 << 40);
 		let dynamic = producer.requests();
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		assert_eq!(read_now(&mut reader, false), None, "fill is asked immediately");
 		let fill = dynamic
@@ -41529,7 +44972,7 @@ mod test {
 			.expect("local fill handler asked with zero timer")
 			.unwrap();
 		assert_eq!(fill.key(), 0);
-		fill.reject(Error::NotFound);
+		fill.reject(Error::Stream(StreamError::NotFound));
 		assert_eq!(
 			read_now(&mut reader, false),
 			Some(None),
@@ -41538,7 +44981,7 @@ mod test {
 
 		// Without a handler, no timer drops the hole; attaching a handler later wakes the reader.
 		let (producer, _pool) = pooled_producer(1 << 40);
-		producer.create_group(10u64.into()).unwrap().finish().unwrap();
+		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		let (flag, waiter) = Flag::waiter();
 		assert!(reader.poll_group(false, &waiter).is_pending());
@@ -41555,7 +44998,7 @@ mod test {
 			.now_or_never()
 			.expect("newly attached handler is asked at once")
 			.unwrap();
-		fill.reject(Error::NotFound);
+		fill.reject(Error::Stream(StreamError::NotFound));
 		assert_eq!(read_now(&mut reader, false), Some(None));
 	}
 
@@ -41567,7 +45010,7 @@ mod test {
 		let (producer, _pool) = pooled_producer(1 << 40);
 		producer.starts_at_keys();
 		let dynamic = producer.requests();
-		let group = producer.create_group(10u64.into()).unwrap();
+		let group = producer.create_empty(10u64.into()).unwrap();
 		group.finish_at(20).unwrap();
 
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(10..20));
@@ -41601,5 +45044,69 @@ mod test {
 			"after dropping 10, skipped 11..20 finishes immediately"
 		);
 		assert!(dynamic.requested_fill().now_or_never().is_none());
+	}
+
+	/// A read naming every group it reads, as a lite-07 peer's fetch, counts once in `fetches`
+	/// as it is requested, even one its track then refuses, and as a subscription and viewer
+	/// too once a change makes it live.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
+		let registry = stats::Registry::new(stats::Config::new());
+		let scope = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(crate::Path::from_static("")))
+			.egress(crate::Path::from_static("room"));
+		// Fetches, subscriptions opened, and viewers opened.
+		let counts = || {
+			(registry.snapshot().traffic().into_iter())
+				.filter(|(_, role, _)| *role == stats::Role::Publisher)
+				.fold((0, 0, 0), |(fetches, subscriptions, viewers), (_, _, traffic)| {
+					(
+						fetches + traffic.fetches,
+						subscriptions + traffic.subscriptions_started,
+						viewers + traffic.broadcasts_started,
+					)
+				})
+		};
+		let fetch = || Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			}])
+		};
+
+		let request = Request::new(Arc::new(broadcast::Info::default()), "missing");
+		let refused = request.consume().with_stats(scope.clone()).subscribe(fetch());
+		request.reject(Error::Stream(StreamError::NotFound));
+		assert!(refused.await.is_err());
+		assert_eq!(counts(), (1, 0, 0), "a refused fetch still counts");
+
+		let producer = track_producer("test", Info::timed());
+		producer
+			.append_group(Frame::new(Timestamp::ZERO, b"0".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut subscriber = producer.consume().with_stats(scope).subscribe(fetch()).await.unwrap();
+		assert_eq!(counts(), (2, 0, 0));
+		subscriber
+			.edit(Edit {
+				retire: Vec::new(),
+				add: vec![(
+					1,
+					Range {
+						start: Start::Time(1),
+						end: None,
+						..Default::default()
+					},
+				)],
+				placed: BTreeMap::new(),
+			})
+			.unwrap();
+		assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");
 	}
 }

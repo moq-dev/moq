@@ -20,7 +20,7 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	if !quic.mtu_discovery {
 		transport.mtu = None;
 	}
-	// The windows replace moq-quic's own defaults, so every runtime honors the same section.
+	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
@@ -221,7 +221,7 @@ pub enum Error {
 
 	/// The flow-control limits are ones a peer would refuse, so none were applied.
 	#[error("invalid quic limits: {0}")]
-	Limits(#[from] moq_quic::LimitsError),
+	Limits(#[from] kuic::LimitsError),
 
 	/// The QUIC-LB forward socket failed to bind.
 	#[error("failed to bind the QUIC-LB forward socket")]
@@ -692,6 +692,8 @@ impl Server {
 			tls.key_log = keylog;
 		}
 
+		// The endpoint, and so its forwards, run on the provider the served TLS was built on.
+		let provider = tls.crypto_provider().clone();
 		let mut server = driver::server::Config::new(Arc::new(tls));
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
@@ -731,7 +733,7 @@ impl Server {
 				"encoding the shard in connection IDs"
 			);
 			endpoint_config.cid_generator = Some(Arc::new(move || {
-				let mut cids = moq_quic::RandomConnectionIdGenerator::default();
+				let mut cids = kuic::RandomConnectionIdGenerator::default();
 				cids.set_shard(shard.index(), shard.count())
 					.set_generations(shard.generations());
 				Box::new(cids)
@@ -758,6 +760,7 @@ impl Server {
 					config,
 					&server_id,
 					endpoint_config.max_udp_payload_size,
+					&provider,
 				)?);
 			}
 			endpoint_config.cid_generator = Some(Arc::new(move || {
@@ -948,8 +951,17 @@ struct Forwarding {
 }
 
 impl Forwarding {
-	fn start(config: &crate::quic::Forward, id: &ServerId, max_udp_payload_size: u16) -> Result<Self> {
+	fn start(
+		config: &crate::quic::Forward,
+		id: &ServerId,
+		max_udp_payload_size: u16,
+		provider: &crate::crypto::Provider,
+	) -> Result<Self> {
 		let key = crate::secret::Secret::read(&config.key).map_err(Error::ForwardKey)?;
+		let sha = crate::crypto::Sha256::new(provider).ok_or(Error::Config(driver::ConfigError::MissingSuite(
+			rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+		)))?;
+		let key = driver::forward::Key::new(sha, key.as_bytes());
 		let peers = driver::forward::Peers::default();
 		peers.set(read_peers(&config.peers, id, config.bind)?);
 
@@ -967,7 +979,7 @@ impl Forwarding {
 		.map_err(Error::WatchPeers)?;
 
 		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
-		let forward = driver::forward::Forward::new(socket, &id.0, peers, key.as_bytes(), max_udp_payload_size)
+		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
 		Ok(Self { forward, watcher })
@@ -1141,7 +1153,7 @@ mod tests {
 				assert_eq!(datagram.remote, peer.local_addr().unwrap());
 				received.push(datagram.data.to_vec());
 			}
-			feed.send(&moq_sock::udp::Transmit {
+			feed.send(&kuic_sock::udp::Transmit {
 				destination: peer.local_addr().unwrap(),
 				ecn: None,
 				contents: b"reply",
@@ -1220,7 +1232,7 @@ mod tests {
 	}
 
 	/// Every window reaches the transport config, and unset windows get our defaults instead
-	/// of moq-quic's.
+	/// of kuic's.
 	#[test]
 	fn transport_writes_each_window() {
 		let quic = crate::quic::Config {
@@ -1253,14 +1265,14 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = moq_congestion::Init {
+		let init = kongest::Init {
 			now: kio::clock::Instant::now(),
 			mtu: 1200,
 			rtt: std::time::Duration::from_millis(333),
 			seed: 0,
 		};
 		let build = |algorithm: CongestionControl| {
-			let factory: Arc<dyn moq_congestion::Factory + Send + Sync> = algorithm.into();
+			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)
 		};
 
@@ -1280,8 +1292,8 @@ mod tests {
 	/// Each end's controller on a live loopback connection, and whether the client's offers
 	/// moq-net a probe target.
 	struct Live {
-		client: Box<dyn moq_congestion::Controller>,
-		server: Box<dyn moq_congestion::Controller>,
+		client: Box<dyn kongest::Controller>,
+		server: Box<dyn kongest::Controller>,
 		probe: bool,
 	}
 

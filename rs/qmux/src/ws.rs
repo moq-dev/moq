@@ -4,8 +4,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
+use kuic::Side;
 use moq_net::transport::Address;
-use moq_quic::Side;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -264,7 +264,7 @@ impl Client {
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		let mut request = url.into_client_request().map_err(Error::websocket)?;
 
@@ -314,7 +314,11 @@ impl Client {
 			return Err(Error::InvalidProtocol(negotiated.unwrap_or("<none>").to_string()));
 		}
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let tcp = match ws_stream.get_ref() {
 			MaybeTlsStream::Plain(tcp) => Some(tcp),
 			MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
@@ -436,7 +440,7 @@ impl Server {
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		// The version and protocol picked, or why the session config refuses them
 		type Negotiated = Result<(Version, Option<String>), Error>;
@@ -519,7 +523,11 @@ impl Server {
 			(Ok(_), None) => unreachable!("an upgrade completes only once the callback negotiated"),
 		};
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let transport = WsTransport::new(ws, Address::Uri);
 		let transport = match self.ping {
 			Some(ping) => transport.with_ping(ping)?,

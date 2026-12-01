@@ -28,12 +28,15 @@ type relay struct {
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0) and accepts sessions until ctx ends. Close releases the socket before
+// host:0) and accepts sessions until ctx ends. Every session shares one origin,
+// so one client's broadcast reaches another. Close releases the socket before
 // it returns, so a restart reuses the port with no retry.
 func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"))
+	origin := moq.NewOriginProducer()
+	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
+		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
@@ -149,20 +152,24 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	defer func() { _ = second.Close() }()
 }
 
-// The keylog opt-in reaches the native server, which refuses it without SSLKEYLOGFILE.
-func TestListenKeylogRequiresSSLKEYLOGFILE(t *testing.T) {
+// The server's QUIC config reaches the native side, which refuses a keylog without
+// SSLKEYLOGFILE, and a negative duration is refused before the converter panics on it.
+func TestListenQUICConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 	t.Setenv("SSLKEYLOGFILE", "")
 
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUICKeylog(false))
+	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: false}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = server.Close()
 
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUICKeylog(true)); !errors.Is(err, moq.ErrConfig) {
+	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: true})); !errors.Is(err, moq.ErrConfig) {
 		t.Fatalf("keylog without SSLKEYLOGFILE: got %v, want ErrConfig", err)
+	}
+	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithServerQUIC(moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)})); err == nil {
+		t.Fatal("a negative idle timeout was accepted")
 	}
 }
 
@@ -229,10 +236,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	if frame, err := trackConsumer.ReadFrame(ctx); err != nil || frame == nil {
 		t.Fatalf("frame before restart: frame=%+v err=%v", frame, err)
 	}
-	// Connected once the relay accepted each session, so the drop below redials rather than
-	// ending them as refusals.
-	waitConnects(t, ctx, publisher.Session(), 1)
-	waitConnects(t, ctx, subscriber.Session(), 1)
+	// Dial returned once the relay accepted each session, so the drop below redials.
 	if state := subscriber.Session().State(); !isConnected(state) {
 		t.Fatalf("not serving before any drop: %+v", state)
 	}
@@ -328,7 +332,6 @@ func TestDialConnectionOptions(t *testing.T) {
 		ResolutionDelay: ptr(time.Duration(0)),
 		QUIC: moq.QUICConfig{
 			IdleTimeout:       ptr(5 * time.Second),
-			PingInterval:      ptr(time.Duration(0)),
 			GSO:               ptr(false),
 			MTUDiscovery:      ptr(true),
 			CongestionControl: moq.CubicCongestionControl(),
@@ -345,9 +348,8 @@ func TestDialConnectionOptions(t *testing.T) {
 	}
 }
 
-// A public wrapper owns its first dial through Session and observes it fail: a first dial
-// that reaches no session ends the session with its error rather than retrying.
-func TestFirstDialState(t *testing.T) {
+// A first dial that reaches no session fails Dial itself rather than retrying.
+func TestDialFailsOnFirstDial(t *testing.T) {
 	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -355,41 +357,57 @@ func TestFirstDialState(t *testing.T) {
 	defer silent.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
-	client, err := moq.Dial(ctx, "https://"+silent.LocalAddr().String(), moq.ClientConfig{
+	_, err = moq.Dial(ctx, "https://"+silent.LocalAddr().String(), moq.ClientConfig{
 		Bind:      "127.0.0.1:0",
 		Timeout:   ptr(100 * time.Millisecond),
 		TLS:       moq.ClientTLS{Insecure: true},
 		WebSocket: moq.WebSocketConfig{Enabled: ptr(false)},
-		Backoff:   moq.Backoff{Initial: ptr(50 * time.Millisecond), Max: ptr(50 * time.Millisecond)},
+	})
+	if !errors.Is(err, moq.ErrConnect) {
+		t.Fatalf("Dial = %v, want ErrConnect", err)
+	}
+}
+
+// State waiters are independent: cancelling one leaves the session and another observer
+// live, and a wait at the terminal revision reports how the session ended.
+func TestSessionStateWaiters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
+	defer cancel()
+	r := startRelay(t, ctx, "127.0.0.1:0")
+	defer r.server.Close()
+	client, err := moq.Dial(ctx, "https://"+r.addr, moq.ClientConfig{
+		TLS:  moq.ClientTLS{Insecure: true},
+		Once: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 	session := client.Session()
-	defer session.Cancel(0)
-	initial := session.State()
-	if _, ok := initial.Phase.(moq.ConnectionPhaseConnecting); !ok || initial.Connects != 0 {
-		t.Fatalf("initial state: %+v", initial)
+	state := session.State()
+	if !isConnected(state) || state.Connects != 1 {
+		t.Fatalf("state after Dial: %+v", state)
 	}
-	// A canceled waiter must leave both the session and another observer live.
 	canceled, stop := context.WithCancel(ctx)
 	stop()
-	if _, err := session.StateChanged(canceled, initial.Revision); !errors.Is(err, context.Canceled) {
+	if _, err := session.StateChanged(canceled, state.Revision); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled waiter: %v", err)
 	}
-	state, err := session.StateChanged(ctx, initial.Revision)
-	if err != nil {
-		t.Fatalf("independent waiter: %v", err)
+	session.Cancel(0)
+	for {
+		if _, ok := state.Phase.(moq.ConnectionPhaseClosed); ok {
+			break
+		}
+		if state, err = session.StateChanged(ctx, state.Revision); err != nil {
+			t.Fatalf("independent waiter: %v", err)
+		}
 	}
-	if phase, ok := state.Phase.(moq.ConnectionPhaseClosed); !ok || !errors.Is(phase.Failure, moq.ErrConnect) || state.Connects != 0 {
-		t.Fatalf("failed dial state: %+v", state)
+	if phase := state.Phase.(moq.ConnectionPhaseClosed); phase.Failure != nil {
+		t.Fatalf("a local close reports a failure: %v", phase.Failure)
 	}
-	// The terminal revision never changes again, so a wait there reports the failure.
-	if _, err := session.StateChanged(ctx, state.Revision); !errors.Is(err, moq.ErrConnect) {
-		t.Fatalf("terminal waiter: %v", err)
-	}
-	if err := session.Closed(ctx); !errors.Is(err, moq.ErrConnect) {
-		t.Fatalf("closed: %v", err)
+	// The terminal revision never changes again, so a wait there reports the close.
+	if _, err := session.StateChanged(ctx, state.Revision); err == nil {
+		t.Fatal("terminal waiter returned no error")
 	}
 }
 

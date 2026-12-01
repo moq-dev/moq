@@ -62,9 +62,9 @@ func (r *Request) Transport() Transport {
 	return r.inner.Transport()
 }
 
-// Accept completes the handshake, inheriting server origins wherever an argument is nil.
-// Hold the session to keep the connection alive. Pass fresh origins for isolation,
-// or the same fresh origin on both sides to share it.
+// Accept completes the handshake, inheriting the server's origins wherever an argument is nil
+// (a fresh one per session when the server has none). Hold the session to keep the connection
+// alive.
 func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) (*Session, error) {
 	var ffiPublish, ffiConsume **ffi.MoqOriginProducer
 	if publish != nil {
@@ -82,14 +82,21 @@ func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) 
 	return &Session{inner: inner}, nil
 }
 
-// Reject refuses the session with an application error code; 401 and 403 map to unauthorized.
+// Reject refuses the session with code, sent verbatim as an application error code. To refuse
+// the client's credentials, use RejectUnauthorized.
 func (r *Request) Reject(ctx context.Context, code uint16) error {
 	return bridge.CallErr(ctx, r.inner.Cancel, func(ctx context.Context) error {
 		return r.inner.Reject(ctx, code)
 	})
 }
 
-// Cancel aborts an in-flight Accept or Reject.
+// RejectUnauthorized refuses the session as unauthorized, which the client reports as an
+// auth failure (see IsAuth) rather than retrying.
+func (r *Request) RejectUnauthorized(ctx context.Context) error {
+	return bridge.CallErr(ctx, r.inner.Cancel, r.inner.RejectUnauthorized)
+}
+
+// Cancel aborts an in-flight Accept, Reject, or RejectUnauthorized.
 func (r *Request) Cancel() {
 	r.inner.Cancel()
 }
@@ -98,14 +105,13 @@ func (r *Request) Cancel() {
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	tlsCert        []string
-	tlsKey         []string
-	tlsGenerate    []string
-	versions       []string
-	quicMaxStreams *uint64
-	quicKeylog     *bool
-	publish        *OriginProducer
-	consume        *OriginProducer
+	tlsCert     []string
+	tlsKey      []string
+	tlsGenerate []string
+	versions    []string
+	quic        QUICConfig
+	publish     *OriginProducer
+	consume     *OriginProducer
 }
 
 // WithTLSCert sets paths to TLS certificate chains.
@@ -130,36 +136,31 @@ func WithServerVersions(versions ...string) ServerOption {
 	return func(c *serverConfig) { c.versions = accepted }
 }
 
-// WithServerQUICMaxStreams caps the concurrent QUIC streams each peer may open
-// toward this server (default 10,000; 0 is refused).
-func WithServerQUICMaxStreams(maxStreams uint64) ServerOption {
-	return func(c *serverConfig) { c.quicMaxStreams = &maxStreams }
+// WithServerQUIC tunes the QUIC transport of every incoming connection, as ClientConfig.QUIC
+// does for a client; on Keylog without SSLKEYLOGFILE fails Listen.
+func WithServerQUIC(config QUICConfig) ServerOption {
+	return func(c *serverConfig) { c.quic = config }
 }
 
-// WithServerQUICKeylog writes TLS session secrets to the file SSLKEYLOGFILE names, for
-// decrypting a capture. Off by default; on without SSLKEYLOGFILE fails Listen.
-func WithServerQUICKeylog(enabled bool) ServerOption {
-	return func(c *serverConfig) { c.quicKeylog = &enabled }
-}
-
-// WithServerPublishOrigin sets the origin whose broadcasts are served to
-// incoming sessions. Omit both origin options to get a shared internal origin.
+// WithServerPublishOrigin sets the origin whose broadcasts are served to every incoming
+// session: create routes on it to publish. Without it, each session gets its own fresh origin.
 func WithServerPublishOrigin(o *OriginProducer) ServerOption {
 	return func(c *serverConfig) { c.publish = o }
 }
 
-// WithServerConsumeOrigin sets the origin that receives broadcasts published
-// by incoming sessions.
+// WithServerConsumeOrigin sets the origin that receives broadcasts published by incoming
+// sessions. Without it, each session gets its own fresh origin; pass the publish origin here
+// too to let sessions see each other's broadcasts.
 func WithServerConsumeOrigin(o *OriginProducer) ServerOption {
 	return func(c *serverConfig) { c.consume = o }
 }
 
-// Server accepts incoming sessions with automatic origin wiring.
+// Server accepts incoming sessions. Sessions are isolated from each other unless the
+// server is given shared origins (WithServerPublishOrigin, WithServerConsumeOrigin).
 type Server struct {
-	inner         *ffi.MoqServer
-	publishOrigin *OriginProducer
-	localAddr     string
-	closeOnce     sync.Once
+	inner     *ffi.MoqServer
+	localAddr string
+	closeOnce sync.Once
 }
 
 // Listen binds the server and starts accepting. Cancel ctx to abort the bind.
@@ -168,10 +169,9 @@ func Listen(ctx context.Context, bind string, opts ...ServerOption) (*Server, er
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	if cfg.publish == nil && cfg.consume == nil {
-		shared := NewOriginProducer()
-		cfg.publish = shared
-		cfg.consume = shared
+	quic, err := cfg.quic.ffi()
+	if err != nil {
+		return nil, err
 	}
 
 	config := ffi.MoqServerConfig{
@@ -182,7 +182,7 @@ func Listen(ctx context.Context, bind string, opts ...ServerOption) (*Server, er
 			Key:      cfg.tlsKey,
 			Generate: cfg.tlsGenerate,
 		},
-		Quic:           ffi.MoqQuicConfig{MaxStreams: cfg.quicMaxStreams, Keylog: cfg.quicKeylog},
+		Quic:           quic,
 		Implementation: &implementation,
 	}
 	if cfg.publish != nil {
@@ -196,7 +196,7 @@ func Listen(ctx context.Context, bind string, opts ...ServerOption) (*Server, er
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{inner: inner, publishOrigin: cfg.publish}
+	s := &Server{inner: inner}
 
 	addr, err := bridge.Call(ctx, inner.Cancel, inner.Listen)
 	if err != nil {
@@ -217,16 +217,6 @@ func (s *Server) LocalAddr() string {
 // certificate in a browser via WebTransport's serverCertificateHashes.
 func (s *Server) CertFingerprints() ([]string, error) {
 	return s.inner.CertFingerprints()
-}
-
-// Route creates a route at exactly path on the publish origin, owning a new broadcast to fill.
-//
-// See [OriginProducer.Route].
-func (s *Server) Route(path string, options RouteOptions) (*Route, error) {
-	if s.publishOrigin == nil {
-		return nil, ErrNoPublishOrigin
-	}
-	return s.publishOrigin.Route(path, options)
 }
 
 // Accept returns the next incoming request, or (nil, nil) when the server stops.
@@ -260,7 +250,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 //	        return err
 //	    }
 //	    if req.Path() == "/admin" {
-//	        _ = req.Reject(ctx, 403)
+//	        _ = req.RejectUnauthorized(ctx)
 //	        continue
 //	    }
 //	    session, err := req.Accept(ctx, nil, nil)

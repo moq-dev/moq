@@ -47,11 +47,11 @@
 //! * `subscriptions_started` / `subscriptions_ended`: cumulative track-level
 //!   subscriptions opened/dropped (egress `track::Subscriber`, ingress
 //!   `track::Producer`).
-//! * `fetches`: cumulative one-shot group fetches *requested* by a calling
-//!   context, counted once per coalesced fetch at request time. A fetch that
-//!   resolves to `NotFound` still counts. Separate from `subscriptions_started`
-//!   and the viewer refcount; fetched payload still flows into `bytes` /
-//!   `frames` / `groups`.
+//! * `fetches`: cumulative group fetches *requested* by a calling context,
+//!   counted once per coalesced fetch at request time, a lite-07 subscription
+//!   naming every group it reads included. A fetch that resolves to `NotFound`
+//!   still counts. Separate from `subscriptions_started` and the viewer
+//!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
 //!   groups/frames are read (egress) or written (ingress) in the model. A
 //!   session's egress `bytes` / `frames` count only payload the peer
@@ -102,9 +102,6 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes_refused` ([`Presence`]): cumulative routes and claims that lite-07
-//!   sessions under the label forwarded and this node refused, each withdrawn while
-//!   the session stays open; [`Routes::refused`] splits it by reason.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -113,6 +110,10 @@
 //!   announcements, or subscriptions, any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
+//!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
 //!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -174,7 +175,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -207,7 +208,7 @@ pub(crate) struct Counters {
 	announced_bytes: AtomicU64,
 	subscriptions_started: AtomicU64,
 	subscriptions_ended: AtomicU64,
-	// Cumulative one-shot group fetches requested by a calling context. Counted
+	// Cumulative group fetches requested by a calling context. Counted
 	// once per coalesced fetch, at request time rather than on resolution; does
 	// not touch `subscriptions_started` or the viewer refcount.
 	fetches: AtomicU64,
@@ -223,6 +224,19 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -288,6 +302,14 @@ impl Counters {
 			inflated,
 			stale,
 		}
+	}
+
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
 	}
 }
 
@@ -370,7 +392,6 @@ impl SessionCounters {
 			received_bytes,
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
-			routes_refused: routes.refused.total(),
 			routes,
 			..Presence::default()
 		};
@@ -528,7 +549,7 @@ pub struct Traffic {
 	pub subscriptions_started: u64,
 	/// Cumulative track-level subscriptions closed.
 	pub subscriptions_ended: u64,
-	/// Cumulative one-shot group fetches requested. Counted once per coalesced fetch
+	/// Cumulative group fetches requested. Counted once per coalesced fetch
 	/// when the fetch is issued, so one that resolves to `NotFound` still counts.
 	/// Separate from `subscriptions_started` and the viewer refcount. Fetched payload still
 	/// flows into `bytes`/`frames`/`groups`.
@@ -658,10 +679,6 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// Cumulative routes and claims a lite-07 session forwarded that this
-	/// node refused, withdrawing each and keeping the session: the total of
-	/// [`Routes::refused`].
-	pub routes_refused: u64,
 	/// What the label's lite-07 sessions did on the route layer.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
@@ -670,10 +687,18 @@ pub struct Presence {
 
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
-	pub const WIRE_FIELDS: usize = 9;
+	pub(crate) const WIRE_FIELDS: usize = 9;
+
+	/// Count the transport counters (`wire_*`, `credit_*`, `*_blocked_us`) from `start`'s
+	/// readings instead of from zero, leaving every other field as it is.
+	pub fn rebase_wire(&mut self, mut start: Presence) {
+		for (value, start) in self.wire_mut().into_iter().zip(start.wire_mut()) {
+			*value = value.saturating_sub(*start);
+		}
+	}
 
 	/// The fields summed from transports' [`crate::transport::Wire`] counters, in a fixed order.
-	pub fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
+	pub(crate) fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
 		[
 			&mut self.wire_tx,
 			&mut self.wire_rx,
@@ -707,7 +732,6 @@ impl Presence {
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused = self.routes_refused.saturating_add(other.routes_refused);
 		self.routes.add(other.routes);
 	}
 
@@ -976,9 +1000,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<kio::clock::Wall>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1302,13 +1342,17 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: publisher_since,
+						subscriber: subscriber_since,
+					},
 					closed,
 				});
 				if closed {
@@ -2304,8 +2348,15 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			if held.count == 0 {
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2405,11 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -2817,7 +2873,7 @@ mod tests {
 
 	fn drain(stats: &Registry) -> Report {
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		report
 	}
 
@@ -2833,12 +2889,12 @@ mod tests {
 			.collect();
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8);
 		assert_eq!(report.sessions.len(), 1);
 		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 		assert_eq!(report.sessions.len(), 1);
 		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -2988,7 +3044,7 @@ mod tests {
 		];
 		assert_eq!(registry.snapshot().control(), expected);
 		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
+		registry.report(&mut Report::default(), crate::clock::Instant::now());
 		assert_eq!(registry.snapshot().control(), expected);
 		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 	}
@@ -3385,12 +3441,12 @@ mod tests {
 		drop(session);
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 		meter.datagram(4);
 		drop(meter);
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 		assert!(report.sessions[0].closed);
 		assert_eq!(
@@ -3580,7 +3636,7 @@ mod tests {
 		drop(request);
 		drop(clone);
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 			let tier = Tier::new(crate::Path::new(label).unwrap());
 			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -3602,7 +3658,7 @@ mod tests {
 				bytes
 			);
 		}
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		let totals = stats.snapshot().sessions();
 		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);
@@ -3667,6 +3723,48 @@ mod tests {
 			r.announced_bytes,
 			path_len * 2,
 			"path length recorded on open and close"
+		);
+	}
+
+	#[kio::test]
+	async fn announced_holds_the_start_while_any_guard_does() {
+		let stats = test_stats();
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+		let announced = |stats: &Registry| {
+			let report = drain(stats);
+			let row = report
+				.traffic
+				.iter()
+				.find(|row| row.path.as_str() == "demo/bbb")
+				.expect("the held entry is reported");
+			assert_eq!(row.announced.publisher, None, "egress never announced");
+			let held = row.subscriber.announces_started > row.subscriber.announces_ended;
+			assert_eq!(row.announced.subscriber.is_some(), held, "a start exactly while held");
+			row.announced.subscriber
+		};
+
+		let first = scope.announce();
+		let start = kio::clock::wall();
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		// A second route overlapping the first keeps the start, after the first ends too.
+		let second = scope.announce();
+		assert_eq!(announced(&stats), Some(start));
+		drop(first);
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
+
+		drop(second);
+		assert_eq!(announced(&stats), None, "nothing held, nothing announced");
+
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		let _third = scope.announce();
+		assert_eq!(
+			announced(&stats),
+			Some(kio::clock::wall()),
+			"announced again after a gap starts over"
 		);
 	}
 

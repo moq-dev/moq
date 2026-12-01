@@ -7,6 +7,7 @@
 //! dialed path, `anon` at `/anon` meant `anon/anon`, and at `/rooms/123` it let an
 //! anonymous client into `rooms/123/anon`.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{auth, cluster, web};
@@ -41,7 +42,8 @@ async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -66,19 +68,18 @@ async fn publish(url: url::Url, name: &str) -> Box<dyn std::any::Any> {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		))
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	let session = kio::clock::timeout(
 		TIMEOUT,
 		client()
 			.with_publisher(origin.consume())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("publisher connect timeout")
@@ -94,11 +95,7 @@ async fn first_broadcast(url: url::Url) -> String {
 	let mut announcements = consumer.routes();
 	let _session = kio::clock::timeout(
 		TIMEOUT,
-		client()
-			.with_subscriber(origin)
-			.with_reconnect(false)
-			.connect(url)
-			.established(),
+		client().with_subscriber(origin).with_reconnect(false).connect(url),
 	)
 	.await
 	.expect("subscriber connect timeout")
@@ -148,8 +145,7 @@ async fn assert_refused(url: url::Url) {
 		client()
 			.with_subscriber(origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("connect timeout");

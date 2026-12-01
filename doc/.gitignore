@@ -2,6 +2,7 @@
 .vitepress/dist
 .vitepress/cache
 .vitepress/.temp
+/public/lib/py/api/
 
 # Dependencies
 node_modules

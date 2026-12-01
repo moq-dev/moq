@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use moq_quic::{connection::Error as ConnectionError, recv::Chunks};
+use kuic::{connection::Error as ConnectionError, recv::Chunks};
 use thiserror::Error;
 use tokio::io::ReadBuf;
 
@@ -65,7 +65,7 @@ struct Reader {
 	drop_stop: VarInt,
 }
 
-/// How far a [`Reader`] got, which moq-quic forgets once it frees the stream
+/// How far a [`Reader`] got, which kuic forgets once it frees the stream
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
 	Reading,
@@ -199,7 +199,7 @@ impl Stream {
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, returning the
-	/// connection credit the stream may hold. See `moq_quic`'s `RecvStream::set_window`.
+	/// connection credit the stream may hold. See `kuic`'s `RecvStream::set_window`.
 	pub fn set_window(&mut self, window: u64) -> u64 {
 		let mut conn = self.reader.conn.state.lock();
 		conn.inner.recv_stream(self.reader.id).set_window(window)
@@ -261,20 +261,20 @@ impl Stream {
 impl Reader {
 	/// Take the connection's lease, which [`Lease`] wraps once this returns: the borrow of `self`
 	/// it holds cannot start inside a poll that may return `Pending`.
-	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<moq_quic::recv::Lease, Error>> {
-		// moq-quic freed the stream once it gave the reset's code to a read.
+	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<kuic::recv::Lease, Error>> {
+		// kuic freed the stream once it gave the reset's code to a read.
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Err(Error::Reset(code)));
 		}
 		let mut conn = self.conn.state.lock();
-		// moq-quic wakes the driver for any credit the lease returned.
+		// kuic wakes the driver for any credit the lease returned.
 		let err = match ready!(conn.inner.recv_stream(self.id).poll_lease(waiter, want)) {
 			Ok(lease) => return Poll::Ready(Ok(lease)),
 			Err(err) => err,
 		};
 		Poll::Ready(Err(match err {
-			moq_quic::recv::Error::Evicted => Error::Evicted,
-			moq_quic::recv::Error::TooLarge => Error::TooLarge,
+			kuic::recv::Error::Evicted => Error::Evicted,
+			kuic::recv::Error::TooLarge => Error::TooLarge,
 			// The stream stays: a smaller lease may still take its reliable bytes.
 			err => match conn.inner.recv_stream(self.id).reset_code() {
 				Ok(Some(code)) => Error::Reset(code),
@@ -303,8 +303,8 @@ impl Reader {
 					Ok(Some(error_code))
 				}
 				// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
-				Err(moq_quic::recv::Error::Evicted) => Err(Error::Evicted),
-				Err(moq_quic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
+				Err(kuic::recv::Error::Evicted) => Err(Error::Evicted),
+				Err(kuic::recv::Error::ConnectionLost) => Err(Error::Connection(conn.lost())),
 				Err(_) => Ok(None),
 			},
 		)
@@ -317,7 +317,7 @@ impl Reader {
 	fn poll_read_generic<U>(
 		&mut self,
 		waiter: &kio::Waiter,
-		read_fn: impl FnOnce(&mut Chunks<'_>, &kio::Waiter) -> Poll<Result<Option<U>, moq_quic::recv::Error>>,
+		read_fn: impl FnOnce(&mut Chunks<'_>, &kio::Waiter) -> Poll<Result<Option<U>, kuic::recv::Error>>,
 	) -> Poll<Result<Option<U>, Error>> {
 		match self.end {
 			End::Reading => {}
@@ -329,11 +329,11 @@ impl Reader {
 		let read = match conn.inner.recv_stream(self.id).read() {
 			Ok(mut chunks) => {
 				let read = read_fn(&mut chunks, waiter);
-				// What was read may have reached the finish, after which moq-quic forgets the stream.
+				// What was read may have reached the finish, after which kuic forgets the stream.
 				if chunks.is_finished() {
 					self.end = End::Finished;
 				}
-				// moq-quic wakes the driver for the credit the read returned.
+				// kuic wakes the driver for the credit the read returned.
 				chunks.finalize();
 				read
 			}
@@ -346,9 +346,9 @@ impl Reader {
 	}
 }
 
-/// The error for a read or lease moq-quic refused: the peer's reset, or the connection's loss,
+/// The error for a read or lease kuic refused: the peer's reset, or the connection's loss,
 /// which is all that ends a stream the handle still holds.
-fn read_error(mut conn: MutexGuard<'_, State>, id: stream::Id, end: &mut End, err: moq_quic::recv::Error) -> Error {
+fn read_error(mut conn: MutexGuard<'_, State>, id: stream::Id, end: &mut End, err: kuic::recv::Error) -> Error {
 	// Asking for the reset's code frees the stream.
 	if let Ok(Some(code)) = conn.inner.recv_stream(id).received_reset() {
 		*end = End::Reset(code);
@@ -358,7 +358,7 @@ fn read_error(mut conn: MutexGuard<'_, State>, id: stream::Id, end: &mut End, er
 }
 
 /// The connection's loss, which is the only other way a held receive stream fails.
-fn lost(conn: MutexGuard<'_, State>, err: moq_quic::recv::Error) -> Error {
+fn lost(conn: MutexGuard<'_, State>, err: kuic::recv::Error) -> Error {
 	let closed = conn.error();
 	// Panicking under the lock would poison it for every handle.
 	drop(conn);
@@ -376,7 +376,7 @@ fn fill(
 	chunks: &mut Chunks<'_>,
 	waiter: &kio::Waiter,
 	buf: &mut impl BufMut,
-) -> Poll<Result<Option<usize>, moq_quic::recv::Error>> {
+) -> Poll<Result<Option<usize>, kuic::recv::Error>> {
 	let noop = kio::Waiter::noop();
 	let mut read = 0;
 	while buf.has_remaining_mut() {
@@ -406,15 +406,15 @@ fn fill(
 pub struct Lease<'a> {
 	reader: &'a mut Reader,
 	/// Taken only to hand it back.
-	inner: Option<moq_quic::recv::Lease>,
+	inner: Option<kuic::recv::Lease>,
 }
 
 impl Lease<'_> {
-	fn inner(&self) -> &moq_quic::recv::Lease {
+	fn inner(&self) -> &kuic::recv::Lease {
 		self.inner.as_ref().expect("only taken to hand it back")
 	}
 
-	fn inner_mut(&mut self) -> &mut moq_quic::recv::Lease {
+	fn inner_mut(&mut self) -> &mut kuic::recv::Lease {
 		self.inner.as_mut().expect("only taken to hand it back")
 	}
 
@@ -429,7 +429,7 @@ impl Lease<'_> {
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, applied as the lease
-	/// is handed back, in the same step as its credit returns. See `moq_quic`'s
+	/// is handed back, in the same step as its credit returns. See `kuic`'s
 	/// `recv::Lease::set_window`.
 	pub fn set_window(&mut self, window: u64) {
 		self.inner_mut().set_window(window);

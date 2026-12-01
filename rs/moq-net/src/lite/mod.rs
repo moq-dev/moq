@@ -15,6 +15,8 @@
 
 mod announce;
 mod auth;
+#[cfg(test)]
+mod bounds_tests;
 mod compress;
 #[cfg(test)]
 mod corpus;

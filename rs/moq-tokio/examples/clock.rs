@@ -14,6 +14,7 @@
 
 use anyhow::Context;
 use chrono::prelude::*;
+use moq_net::frame::Frame;
 use moq_net::*;
 
 #[derive(usage_rs::Cli, Clone)]
@@ -77,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
 			route.announce().context("failed to announce broadcast")?;
 			let clock = Publisher::new(track);
 
-			let reconnect = client.with_publisher(&origin).connect(url);
+			let reconnect = client.with_publisher(&origin).connect(url).await?;
 
 			// Keep the result out of the `select!` arm (a `?` there would return
 			// before the close below runs), so the broadcast is always closed.
@@ -91,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
 			result
 		}
 		Command::Subscribe => {
-			let reconnect = client.with_subscriber(origin.clone()).connect(url);
+			let reconnect = client.with_subscriber(origin.clone()).connect(url).await?;
 
 			// IETF MoQ + the current origin::Consumer API don't let us call
 			// `session.consume_broadcast(&path)` directly, so loop on announces
@@ -152,8 +153,11 @@ impl Publisher {
 		let mut now = Utc::now();
 
 		loop {
-			// A group starts at its first frame: the minute, in the track's milliseconds.
-			let segment = self.track.append_group(Timestamp::from_millis(millis(now)?)?)?;
+			// A group starts at its first frame, the minute's base, in the track's milliseconds.
+			let base = now.format("%Y-%m-%d %H:%M:").to_string();
+			let segment = self
+				.track
+				.append_group(Frame::new(Timestamp::from_millis(millis(now)?)?, base))?;
 
 			tokio::spawn(async move {
 				if let Err(err) = Self::send_segment(segment, now).await {
@@ -172,14 +176,12 @@ impl Publisher {
 	}
 
 	async fn send_segment(mut segment: group::Producer, mut now: DateTime<Utc>) -> anyhow::Result<()> {
-		// Everything but the second.
-		let base = now.format("%Y-%m-%d %H:%M:").to_string();
-
-		segment.write_frame(moq_net::Timestamp::from_millis(millis(now)?)?, base.clone())?;
-
 		loop {
 			let delta = now.format("%S").to_string();
-			segment.write_frame(moq_net::Timestamp::from_millis(millis(now)?)?, delta.clone())?;
+			segment.write_frame(Frame::new(
+				moq_net::Timestamp::from_millis(millis(now)?)?,
+				delta.clone(),
+			))?;
 
 			let next = now + chrono::Duration::try_seconds(1).unwrap();
 			let next = next.with_nanosecond(0).unwrap();
