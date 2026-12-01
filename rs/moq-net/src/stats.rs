@@ -492,7 +492,8 @@ impl SessionBytes {
 
 	/// Count `traffic` here from `start` on, continuing `sample`.
 	fn join(&mut self, traffic: Arc<SessionTraffic>, start: Payload, sample: Sample) {
-		self.live.insert(Self::key(&traffic), Arrival { traffic, start, sample });
+		self.live
+			.insert(Self::key(&traffic), Arrival { traffic, start, sample });
 	}
 
 	/// Stop counting `traffic` here, keeping what it recorded so far, and return the
