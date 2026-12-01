@@ -1852,6 +1852,18 @@ class Reader implements ResumeSource {
 		return feeding;
 	}
 
+	/** Whether the serving copy holds a stale drop in `[start, end)`. */
+	holdsStale(start: bigint, end: bigint): boolean {
+		this.sync();
+		const serving = this.#serving();
+		return serving !== undefined && hooks.holdsStale(serving.sub, start, end);
+	}
+
+	/** Have every copy fold its drops in again in full. Mirrors the Rust `Reader::rescan_drops`. */
+	rescanDrops(): void {
+		for (const copy of this.#copies) hooks.rescanDrops(copy.sub);
+	}
+
 	/**
 	 * The final drops of `[start, end)` the serving copy holds that no copy may still deliver and
 	 * the reader has not been handed, as `#tryDrop` would report them. Mirrors the Rust

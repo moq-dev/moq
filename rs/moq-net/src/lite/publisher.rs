@@ -6302,7 +6302,6 @@ impl TrackRun {
 
 	/// Before lite-07: start delivery no higher than `group`, owing the final drops the track
 	/// holds below the old start from there up, within the ranges, which the scan left untold.
-	/// A stale one the reader judges again under its own budget.
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
@@ -6315,8 +6314,17 @@ impl TrackRun {
 		if owed.is_empty() {
 			return;
 		}
+		// A stale run the scan left untold below the old start is the reader's to judge, under
+		// its own budget and routes: its scan takes the history in again, as a lite-07 range
+		// lowered below delivery does.
+		if self.track.holds_stale(owed.clone()) {
+			self.track.rescan_drops();
+		}
 		for (range, hole) in self.track.final_drops(owed) {
-			let range = range.start..self.track.span_end(range.end);
+			let range = match hole {
+				Hole::Skip => range,
+				Hole::Drop { .. } => range.start..self.track.span_end(range.end),
+			};
 			let record = self.track.record_mut();
 			for gap in record.untold(range).iter() {
 				record.tell(gap.clone(), Report::Final);
@@ -14251,6 +14259,23 @@ mod serve_group_test {
 			);
 			assert!(lowered.contains(&(21, 39)), "{version:?} routed {routed}: {lowered:?}");
 		}
+	}
+
+	/// A stale verdict a relay's copy received below where delivery starts, which settles the
+	/// reader, is named once a group a wider budget re-offers lowers the start past it: the
+	/// reader's scan takes it in again, as nothing else would while the track stays live.
+	#[kio::test]
+	async fn a_lowered_start_names_a_stale_verdict_it_passes() {
+		let mut join = GappedJoin::fed(Version::Lite06, false, Some(0)).await;
+		let start = join.start;
+		let key = start - 70;
+		let track = join._track.0.as_mut().expect("a plain track");
+		track.give_up(key..key + 1, Hole::stale(Duration::from_millis(200)));
+		join.update(None, 100);
+		assert_eq!(join.drops().await, [], "withheld below where delivery starts");
+		join.update(None, 200);
+		let widened = join.drops().await;
+		assert!(widened.contains(&(key, key)), "start {start}: {widened:?}");
 	}
 
 	/// A wider budget places its join on the groups a copy holds, judged against the reader's

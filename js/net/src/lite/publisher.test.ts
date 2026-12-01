@@ -4367,6 +4367,42 @@ for (const routed of [false, true] as const) {
 	});
 }
 
+// A stale verdict a relay's copy received below where delivery starts, which settles the reader, is
+// named once a group a wider budget re-offers lowers the start past it: the reader's scan takes it in
+// again, as nothing else would while the track stays live. Mirrors the Rust
+// `a_lowered_start_names_a_stale_verdict_it_passes`.
+test("lite draft-06: a lowered start names a stale verdict it passes", async () => {
+	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+	const sub = await servedSubscription({
+		version: Version.DRAFT_06,
+		prefill: keys,
+		dropped: keys.map((key) => [key + 1n, key + 20n]),
+		maxDelay: 100,
+		received: { start: 0n },
+	});
+	try {
+		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+		const start = response.start.start;
+		if (start === undefined) throw new Error("expected a start");
+		const drop = async () => {
+			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+			return String([response.drop.start, response.drop.end]);
+		};
+		for (let key = start - 20n; key < 1000n; key += 20n) await drop();
+		const key = start - 70n;
+		hooks.dropTrackGroups(sub.track, key, key + 1n, staleHole(200));
+		await new SubscribeUpdate({ priority: 1, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
+		const stale = String([key, key + 1n]);
+		const named: string[] = [];
+		while (!named.includes(stale)) named.push(await drop());
+		expect(named).toContain(stale);
+	} finally {
+		await sub.close();
+	}
+});
+
 // A relay's copy whose own feed starts above history it holds from an earlier feed vouches for none
 // of that history, so a wider budget names what the copy vouches for once and none of the rest: the
 // scan holds it below where delivery starts. Mirrors the Rust

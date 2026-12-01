@@ -783,6 +783,10 @@ export interface ResumeSource {
 	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
 	/** The final drops of `[start, end)` the serving copy holds that no copy may still deliver. */
 	finalDrops(start: bigint, end: bigint): DropRun[];
+	/** Whether the serving copy holds a stale drop in `[start, end)`. */
+	holdsStale(start: bigint, end: bigint): boolean;
+	/** Have every copy fold its drops in again in full. */
+	rescanDrops(): void;
 	/** The runs of `[start, end)` the reader's ranges name, across every copy. */
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
@@ -1273,10 +1277,21 @@ export const hooks: {
 	 */
 	freshStart: (subscriber: Subscriber, placed: bigint, budget: number, cap: bigint | undefined) => bigint;
 	/**
-	 * The final drops of `[start, end)` a subscriber's track holds, with why; none on a front's
-	 * reader. Mirrors the Rust `Subscriber::final_drops`; assigned by `track.ts`.
+	 * The final drops of `[start, end)` a subscriber's track holds, with why; on a front's reader,
+	 * its serving copy's, less what the reader was handed or another copy may still deliver.
+	 * Mirrors the Rust `Subscriber::final_drops`; assigned by `track.ts`.
 	 */
 	finalDrops: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun[];
+	/**
+	 * Whether a subscriber's track holds a stale drop in `[start, end)`, on a front's serving copy.
+	 * Mirrors the Rust `Subscriber::holds_stale`; assigned by `track.ts`.
+	 */
+	holdsStale: (subscriber: Subscriber, start: bigint, end: bigint) => boolean;
+	/**
+	 * Have a subscriber fold its track's drops in again in full on its next drop poll. Mirrors the
+	 * Rust `Subscriber::rescan_drops`; assigned by `track.ts`.
+	 */
+	rescanDrops: (subscriber: Subscriber) => void;
 	/**
 	 * Edit a subscriber's preferences by key, costing the ranges the edit names rather than every
 	 * range: lite-07's SUBSCRIBE_UPDATE, by Range ID. Mirrors the Rust `Subscriber::edit`. Assigned
@@ -1859,6 +1874,12 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	finalDrops: () => {
+		throw new Error("track.ts not loaded");
+	},
+	holdsStale: () => {
+		throw new Error("track.ts not loaded");
+	},
+	rescanDrops: () => {
 		throw new Error("track.ts not loaded");
 	},
 	editSubscriber: () => {

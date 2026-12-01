@@ -1831,6 +1831,18 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
+	/// Whether the serving copy holds a stale drop in `run`; see
+	/// [`track::Subscriber::holds_stale`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn holds_stale(&self, run: std::ops::Range<u64>) -> bool {
+		let reader = self.reader();
+		let serving = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation);
+		matches!(serving.map(|copy| &copy.sub), Some(Sub::Ready(sub)) if sub.holds_stale(run))
+	}
+
 	/// The final drops of `run` the serving copy holds that no copy may still deliver; see
 	/// [`track::Subscriber::final_drops`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

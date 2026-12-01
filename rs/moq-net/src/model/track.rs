@@ -3294,6 +3294,11 @@ impl TrackState {
 			.collect()
 	}
 
+	/// Whether this track holds a stale drop in `run`.
+	fn holds_stale(&self, run: ops::Range<u64>) -> bool {
+		(self.drops.overlapping(&run)).any(|(_, hole)| hole.stale_budget().is_some())
+	}
+
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
 	/// bound. Unlimited history still owes it, and one-shot fetches judge their own budget.
 	fn cache_floor(&self, budget: Duration) -> u64 {
@@ -15173,6 +15178,15 @@ impl Subscriber {
 					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
 				None => placed,
 			},
+		}
+	}
+
+	/// Whether this subscriber's track holds a stale drop in `run`, read on a front's serving copy.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn holds_stale(&self, run: ops::Range<u64>) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().holds_stale(run),
+			Inner::Resume(resume, _) => resume.holds_stale(run),
 		}
 	}
 

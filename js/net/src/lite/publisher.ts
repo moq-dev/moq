@@ -1860,6 +1860,9 @@ export class Publisher {
 		const lowerFrom = (start: bigint, last: bigint | undefined) => {
 			if (record && answer.kind === "started" && start < answer.from) {
 				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
+				// A stale run the scan left untold below the old start is the reader's to judge, under
+				// its own budget and routes: its scan takes the history in again.
+				if (start < end && hooks.holdsStale(track, start, end)) hooks.rescanDrops(track);
 				for (const run of start < end ? hooks.finalDrops(track, start, end) : [])
 					for (const gap of record.untold(run.start, run.skip ? run.end : reach(run.end))) {
 						record.tell(gap.start, gap.end);
