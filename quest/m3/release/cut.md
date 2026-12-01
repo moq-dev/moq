@@ -29,7 +29,7 @@ api-diff`, checked 2026-12-01), so `rs/qmux` publishes at 0.8.0 or higher, a min
 so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. `just version` skips
 exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
 `moq-tokio` and `moq-relay` fail to resolve the path dependency.
-`kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check.
+`kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check.
 `release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
 0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
 `CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
@@ -329,8 +329,8 @@ candidate:
   after the roll and after a withdrawal and return.
 - The 2026-12-01 readiness rehearsal (main `fdfa3c95ea` merged with release `9f19149795`: 344
   conflicted paths, 209 release-only non-merge commits) found one release-only shipped behavior that
-  main lacks: release's MSF catalog size limit (`98aa7a5763`, 32 MiB), which
-  [msf-catalog-limit](/quest/m2/msf-catalog-limit.md) forward-ports before the cut. Check that the
+  main lacked: release's MSF catalog size limit (`98aa7a5763`, 32 MiB), which
+  [moq-dev/moq#10101](https://github.com/moq-dev/moq/pull/10101) forward-ported. Check that the
   merge keeps that port. For every other release-only fix, it found main already has the behavior,
   so those conflicts can take main's side. The tests the bullet above names still run on the
   candidate. All 28 deleted-on-main paths stay deleted.

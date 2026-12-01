@@ -59,7 +59,7 @@ The delta pass, once m2 has landed:
   open m2 work will touch, notably
   `net-and-clock` (`moq_net::time` to
   `clock`, `Versions`, `Error` variants, `@moq/clock` `until()`), the
-  `moq-sock` to `kuic-sock` rename, the kodecs crate moves to
+  kodecs crate moves to
   `kodecs-<codec>` names (`kopus`, `moq-v4l`, `moq-nvenc`, the RTMP module;
   [kodecs](/quest/m2/kodecs/README.md) maps old to new), and kio: if kio 0.7.0
   publishes before the cut, kio's baseline becomes 0.7.0.
@@ -98,7 +98,7 @@ The landed-so-far pass's open questions (the ledger's `## Decisions` sections ma
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ `c/moq` and `cpp/moq` each get one "First release" note, and moq-c links to libmoq's guide instead of copying it (rejected: keeping per-change entries).
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ document the `Sync` losses of moq-relay's `Cache`, `cluster::Options`, and `auth::Lease`, and the `UnwindSafe` losses (moq-tokio, moq-mux, moq-audio, moq-transcode, moq-relay), without restoring them (rejected: folding them into restore-sync).
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ mark `moq_mux::container::Read` `#[non_exhaustive]` before the cut, in its own PR on `main` (rejected: leaving it exhaustive). [moq-dev/moq#10084](https://github.com/moq-dev/moq/pull/10084) lands it.
-- Decided 2026-12-01 (maintainer, /quest-run): ✅ forward-port an MSF catalog size limit to `main` before the cut as an m2 quest, [msf-catalog-limit](/quest/m2/msf-catalog-limit.md) (rejected: m3 after the cut).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ forward-port an MSF catalog size limit to `main` before the cut as an m2 quest, msf-catalog-limit ([#10101](https://github.com/moq-dev/moq/pull/10101)) (rejected: m3 after the cut).
 
 ## Required
 

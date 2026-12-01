@@ -1153,7 +1153,7 @@ mod tests {
 				assert_eq!(datagram.remote, peer.local_addr().unwrap());
 				received.push(datagram.data.to_vec());
 			}
-			feed.send(&moq_sock::udp::Transmit {
+			feed.send(&kuic_sock::udp::Transmit {
 				destination: peer.local_addr().unwrap(),
 				ecn: None,
 				contents: b"reply",

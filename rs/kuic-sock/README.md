@@ -1,4 +1,4 @@
-# moq-sock
+# kuic-sock
 
 Socket and thread-per-core listener plumbing shared by the native MoQ
 runtimes (`moq-tokio` and `moq-uring`).

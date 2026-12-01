@@ -873,7 +873,7 @@ async fn a_group_missing_a_member_is_refused() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	for taken in [1, 2] {
-		let mut group = moq_sock::shard::bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+		let mut group = kuic_sock::shard::bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
 		for _ in 0..taken {
 			group.member().unwrap().expect("a member");
 		}

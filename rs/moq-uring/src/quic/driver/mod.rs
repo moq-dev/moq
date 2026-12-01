@@ -88,7 +88,7 @@ impl From<kuic::connection::Error> for Error {
 /// The endpoint-wide configuration: how connection ids are minted, the reset key, and what to
 /// serve.
 pub(crate) fn endpoint_config(
-	shard: Option<moq_sock::shard::Shard>,
+	shard: Option<kuic_sock::shard::Shard>,
 	reset_secret: Option<[u8; 32]>,
 	server: Option<kuic::server::Config>,
 	provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,

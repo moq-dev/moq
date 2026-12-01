@@ -19,7 +19,7 @@
 //!
 //! ```no_run
 //! # fn example(addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
-//! let mut group = moq_sock::shard::bind(addr, 4)?;
+//! let mut group = kuic_sock::shard::bind(addr, 4)?;
 //! let mut members = Vec::new();
 //! while let Some(member) = group.member()? {
 //!     members.push((member.shard(), member.into_inner()));
@@ -1526,7 +1526,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	fn an_ephemeral_group_draws_past_another_address_lock() {
 		// Locks of its own, so the 200 it holds refuse no other test's named port.
-		let dir = std::env::temp_dir().join(format!("moq-sock-test-{}", std::process::id()));
+		let dir = std::env::temp_dir().join(format!("kuic-sock-test-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
 		LOCK_DIR.set(Some(dir.clone()));
 

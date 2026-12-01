@@ -938,7 +938,12 @@ enum Ending {
 		err: MoqError,
 		drain: bool,
 	},
-	Draining(Shutdown),
+	/// [`MoqSession::shutdown`] started a drain; `cancelled` records a later
+	/// [`MoqSession::cancel`], which interrupts it once.
+	Draining {
+		shutdown: Shutdown,
+		cancelled: bool,
+	},
 }
 
 /// A connection that exchanges broadcasts with a peer.
@@ -1066,7 +1071,7 @@ impl MoqSession {
 					.and(self.consumer.driver.check())
 					.and(Err(err.clone()));
 			}
-			Ending::Draining(shutdown) => shutdown.clone(),
+			Ending::Draining { shutdown, .. } => shutdown.clone(),
 		};
 		shutdown.finished().await
 	}
@@ -1110,17 +1115,24 @@ impl MoqSession {
 		.await
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
 		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
 		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
 		let mut ending = self.ending.lock().unwrap();
-		if matches!(*ending, Ending::Open) {
-			*ending = Ending::Cancelled {
-				err: err.clone().into(),
-				drain: false,
-			};
+		match &mut *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: err.clone().into(),
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } | Ending::Draining { cancelled: true, .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining { cancelled, .. } => *cancelled = true,
 		}
 		drop(ending);
 		self.teardown(err);
@@ -1147,7 +1159,7 @@ impl MoqSession {
 				*drain = true;
 				return;
 			}
-			Ending::Draining(_) => return,
+			Ending::Draining { .. } => return,
 		}
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
@@ -1170,7 +1182,10 @@ impl MoqSession {
 				.write()
 				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
 		});
-		*ending = Ending::Draining(Shutdown { result: receiver, task });
+		*ending = Ending::Draining {
+			shutdown: Shutdown { result: receiver, task },
+			cancelled: false,
+		};
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised

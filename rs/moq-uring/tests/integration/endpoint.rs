@@ -220,8 +220,8 @@ fn dropping_the_last_connection_handle_closes_it() {
 fn a_close_reaches_both_ends_with_its_code() {
 	let Some(mut worker) = worker() else { return };
 	let handle = worker.handle();
-	let admission = moq_sock::admission::Admission::default();
-	let outgoing = moq_sock::admission::Admission::default();
+	let admission = kuic_sock::admission::Admission::default();
+	let outgoing = kuic_sock::admission::Admission::default();
 	let certs = support::certs().expect("certificates");
 
 	let socket = |handle: &moq_uring::Handle| {
@@ -242,7 +242,7 @@ fn a_close_reaches_both_ends_with_its_code() {
 				.connect(&dial_config(), server.local_addr(), "localhost")
 				.await
 				.expect("dial");
-			let closes = |admission: &moq_sock::admission::Admission| {
+			let closes = |admission: &kuic_sock::admission::Admission| {
 				let mut future = std::pin::pin!(admission.close());
 				std::future::Future::poll(
 					future.as_mut(),

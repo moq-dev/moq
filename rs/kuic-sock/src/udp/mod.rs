@@ -63,7 +63,7 @@ mod imp;
 
 #[allow(
 	unused_imports,
-	reason = "moq-sock always logs through `tracing`, so quinn-udp's `log` and no-op backends are not carried"
+	reason = "kuic-sock always logs through `tracing`, so quinn-udp's `log` and no-op backends are not carried"
 )]
 mod log {
 	pub(crate) use tracing::{debug, error, info, trace, warn};

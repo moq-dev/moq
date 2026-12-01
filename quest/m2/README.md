@@ -16,11 +16,11 @@ Decided 2026-11-30 (maintainer, `/quest-plan` on group aborts and per-group erro
 
 Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ added [kodecs](/quest/m2/kodecs/README.md) and the `kuic`/`kongest`/`kopus` renames to `m2`, so the `0.22.0` line publishes and depends on the final crate names (`kuic`, `kongest`, `kopus`, `kaapi`, `nvenk`, `k4l`, `ktmp`, `k264`, `k265`) and never bumps `moq-vaapi`, `moq-nvenc`, or `moq-v4l` to `0.22.0` (rejected: only the renames before the cut with the repository moves in `m4`; renames plus k264/k265 only; keeping kodecs in `m4`).
 
-Decided 2026-12-01 (maintainer, /quest-run, from the landed-so-far migration audit): ✅ added [msf-catalog-limit](/quest/m2/msf-catalog-limit.md), forward-porting release's MSF catalog size limit ([#9288](https://github.com/moq-dev/moq/pull/9288)) before the cut (rejected: m3 after the cut).
+Decided 2026-12-01 (maintainer, /quest-run, from the landed-so-far migration audit): ✅ added msf-catalog-limit ([#10101](https://github.com/moq-dev/moq/pull/10101)), forward-porting release's MSF catalog size limit ([#9288](https://github.com/moq-dev/moq/pull/9288)) before the cut (rejected: m3 after the cut).
 
 Decided 2026-12-01 (maintainer, /quest-run, https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ the kodecs crates take `kodecs-<codec>` names before they publish (`kodecs-opus`, `kodecs-vaapi`, `kodecs-nvenc`, `kodecs-v4l`, `kodecs-rtmp`, `kodecs-h264`, `kodecs-h265`), superseding the kodecs names in the 2026-11-29 line above; [kodecs](/quest/m2/kodecs/README.md) maps old to new.
 
-Decided 2026-11-30 (maintainer, `/quest-plan`): ✅ added [kuic-sock](/quest/m2/kuic-sock.md), renaming `moq-sock` in place so the `0.22.0` line publishes the final name, while the QUIC stack stays in this repository (rejected: moving it to moq-dev/kuic after the cut; renaming `kongest` to `kuic-congest`).
+Decided 2026-11-30 (maintainer, `/quest-plan`): ✅ rename `moq-sock` to `kuic-sock` in place ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)) so the `0.22.0` line publishes the final name, while the QUIC stack stays in this repository (rejected: moving it to moq-dev/kuic after the cut; renaming `kongest` to `kuic-congest`).
 
 Decided 2026-12-01 (maintainer, `/quest-run`): ✅ added `fetch-join-frame-offset` (now done), so the cut waits on a fetch that joins an in-flight history fill keeping its starting frame when its group isn't the fill's first, a bug review of [moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066) found (rejected: `m3` after the cut).
 

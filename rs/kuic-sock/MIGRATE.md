@@ -1,4 +1,4 @@
-# Migrating moq-sock
+# Migrating kuic-sock
 
 How to update your code for each breaking change, newest first.
 

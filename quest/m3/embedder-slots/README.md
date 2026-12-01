@@ -10,7 +10,7 @@ TCP, Unix, and internal HTTP) through the relay's existing per-`Role` socket
 source, single-socket and multi-worker listeners (including `--cluster-listen`)
 accept a clean, composable `CidGenerator` trait re-exported from `kuic`
 across `moq-tokio`, `moq-uring`, and `moq-relay`, and
-`moq_sock::admission::Admission` (re-exported as `moq_tokio::server::Admission`) plus `moq_relay::shutdown::Trigger` support
+`kuic_sock::admission::Admission` (re-exported as `moq_tokio::server::Admission`) plus `moq_relay::shutdown::Trigger` support
 reversible `pause` / `resume` draining (with a pause-exempt `Observer` view for
 an embedder's own internal peer listener) distinct from terminal shutdown.
 
@@ -40,7 +40,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   and `io_uring` workers (rejected: a separate wrapper trait in `moq-tokio`; a
   narrow shard-config plus callback hook only; keeping the clunky `&mut self`
   factory closure unchanged).
-- ✅ Make `moq_sock::admission::Admission` and `moq_relay::shutdown::Trigger`
+- ✅ Make `kuic_sock::admission::Admission` and `moq_relay::shutdown::Trigger`
   themselves reversible with `pause` / `resume` backed by `Admission`'s single
   locked lifecycle state (rejected: adding a separate `Relay`-only standby
   handle beside `shutdown::Trigger`).

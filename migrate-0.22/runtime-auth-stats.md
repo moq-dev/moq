@@ -411,7 +411,7 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
 - Covered by the Missing notes above: #7045, #8944, #7258, #6602 (congestion configs), #9876, #7347 (`ping_interval`), #9931, #8300, #8167, #8003, #5910, #8247
 - No note needed: #9967, #9848, #9874, #9719, #9720, #9686, #9565, #9398, #9329, #9328, #9150, #9152, #9053, #9041, #8959, #8957, #8961, #8852, #8845, #8638, #8739, #8660, #8527, #8220, #8265, #8266, #8267, #8088, #8014, #7806, #7607, #7678, #7729, #7345, #7490, #7334, #6950, #7172, #7042, #6751, #6809, #6749, #6633, #6529, #6298, #6409, #5878, #5817, #5681, #5711, #5690, #5083, #4904, #4709, #4614, #4262, #4032, #4156 (caller updates, behavior, or surface added and changed on `main` after 0.0.26; the net result is in the notes above)
 
-## rs/moq-sock (moq-sock 0.2.0 -> 0.22)
+## rs/kuic-sock (moq-sock 0.2.0 -> kuic-sock 0.1.0)
 
 ### Corrections to `## Unreleased`
 
@@ -428,15 +428,25 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
   > `cid_prefix`.
   >
   > ```rust
-  > let mut bound = moq_sock::shard::bind(addr, count)?;
+  > let mut bound = kuic_sock::shard::bind(addr, count)?;
   > while let Some(socket) = bound.member()? {
   > 	// serve socket
   > }
   > ```
 
+### Missing notes
+
+- [#10066](https://github.com/moq-dev/moq/pull/10066) renames the crate. Add, first:
+  > `moq-sock` is now `kuic-sock`, on its own version line from `0.1.0`; `moq-sock` stops at
+  > `0.2.x`. Depend on `kuic-sock = "0.1"` and replace `moq_sock::` paths with `kuic_sock::`.
+  > moq-tokio and moq-uring items that name its types (`server::Admission`,
+  > `worker::Workers::sockets`, `udp::Bound::Member`, and the rest `BREAKING.md` lists) now
+  > name `kuic_sock` types.
+
 ### Disposition
 
 - Covered by `## Unreleased`: #5688 (corrected above)
+- Covered by the Missing notes above: #10066
 - No note needed: #9996 (caller rename only), #8957, #8461, #8088 (removed `udp`/ICMP, `fast-apple-datapath`, and `classify` surface added on `main` after 0.2.0, which shipped only `bind`, `cpu`, and `shard`), #8122 (caller rename), #7475 (WASM target removal; no API change on native targets), #5664 (caller only)
 
 ## rs/qmux (qmux 0.7.0 -> 0.8)
@@ -1036,10 +1046,10 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 ## Notes for the cut
 
 - \#9919 is listed as open in BRIEF.md but is merged on HEAD (db606a503e); its moq-auth, @moq/auth, and moq-stats changes are covered above.
-- moq-sock: a quest plans the rename to kuic-sock before the cut; it is not merged, so the guide still says moq-sock. If it lands, the moq-sock section moves with it.
+- kuic-sock: [#10066](https://github.com/moq-dev/moq/pull/10066) renamed moq-sock in place, so its section is kuic-sock's, against the moq-sock 0.2.0 baseline, and its guide is `rs/kuic-sock/MIGRATE.md`. `just api-diff` finds no kuic-sock baseline, so compare it against moq-sock 0.2.0 by hand.
 - Since this audit, `release` published kio 0.7.0 (2026-11-30) with its own `0.6 -> 0.7` `MIGRATE.md` section, and npm got `@moq/qmux` 0.3.6 from web-transport (2026-11-22). Recheck the `rs/kio` section against what 0.7.0 shipped, recording only what changed since, and the `js/qmux` section against 0.3.6 (or the last version web-transport publishes before its freeze).
 - kio-macros 0.1.0 is published and its source is identical to HEAD's `rs/kio/macros`, so it needs no section.
-- Candidate versions follow BREAKING.md section 4 (`0.22` shared-minor, `0.7` kio, `0.8` qmux, `0.4` @moq/qmux). moq-sock (0.2.0), moq-auth (0.2.4), @moq/auth (0.2.3), and moq-stats (0.2.26) are assumed to join `0.22`; check at the cut.
+- Candidate versions follow BREAKING.md section 4 (`0.22` shared-minor, `0.7` kio, `0.8` qmux, `0.4` @moq/qmux). moq-auth (0.2.4), @moq/auth (0.2.3), and moq-stats (0.2.26) are assumed to join `0.22`; kuic-sock is exempt and first publishes at `0.1.0`; check at the cut.
 - [#9996](https://github.com/moq-dev/moq/pull/9996): any surviving entry that says `moq-quic`/`moq_quic` or `moq-congestion` must say `kuic` or `kongest`. The corrections above already do.
 - CLI changes found here belong in moq-cli's guide, not these: `moq auth verify` prints JSON ([#9919](https://github.com/moq-dev/moq/pull/9919)), `moq auth sign` writes an hour's `exp` by default, and `moq auth serve --listen-public` needs `--listen-secret` ([#8205](https://github.com/moq-dev/moq/pull/8205)); `--connect-once` and the `--quic-keep-alive` and `loss`/`delay` spellings ([#6529](https://github.com/moq-dev/moq/pull/6529), [#9876](https://github.com/moq-dev/moq/pull/9876), [#8944](https://github.com/moq-dev/moq/pull/8944)).
 - Rollout order belongs in moq-relay's guide: auth servers upgrade before relays, since 0.2.4's `moq auth serve` refuses the `attach` event and reads `"tls"` as unknown ([#7211](https://github.com/moq-dev/moq/pull/7211), [#8928](https://github.com/moq-dev/moq/pull/8928)), and grants keep `"peer": true` beside `link` until no pre-0.22 relay runs ([#8933](https://github.com/moq-dev/moq/pull/8933)).

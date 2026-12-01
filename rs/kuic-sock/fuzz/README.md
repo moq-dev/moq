@@ -1,4 +1,4 @@
-# Fuzzing moq-sock
+# Fuzzing kuic-sock
 
 Coverage-guided fuzzing of the receive control-message walk: the unsafe code that steps
 through the kernel's control buffer (`udp::cmsg::Iter`) by the lengths written in it, and
@@ -16,7 +16,7 @@ Linux.
 
 ## How it fits together
 
-The target body is not in `fuzz_targets/`; it is in `moq-sock`'s `udp::fuzz` module
+The target body is not in `fuzz_targets/`; it is in `kuic-sock`'s `udp::fuzz` module
 (`src/udp/fuzz.rs`), because the walk is private, and so `just check` replays it on the
 pinned stable toolchain and `just rs miri` runs its seeds under Miri. moq-uring's
 `uring_cmsg` target reads the same input format through `udp::fuzz::Control`. See
@@ -51,8 +51,8 @@ libFuzzer writes the input to `artifacts/sock_cmsg/crash-<hash>` and prints the 
 command to reproduce it. Fix the bug, then commit the input:
 
 ```bash
-mkdir -p rs/moq-sock/fuzz/regressions/sock_cmsg
-cp rs/moq-sock/fuzz/artifacts/sock_cmsg/crash-<hash> rs/moq-sock/fuzz/regressions/sock_cmsg/
+mkdir -p rs/kuic-sock/fuzz/regressions/sock_cmsg
+cp rs/kuic-sock/fuzz/artifacts/sock_cmsg/crash-<hash> rs/kuic-sock/fuzz/regressions/sock_cmsg/
 ```
 
 `udp::fuzz::tests::regressions` replays everything under `regressions/<target>/` as part
