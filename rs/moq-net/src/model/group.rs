@@ -3129,11 +3129,11 @@ impl Handle {
 		self.abort_unfinished(err);
 	}
 
-	/// [`abort_open`](Self::abort_open) for a drop the publisher reported, as
-	/// [`Abort::Received`]: a code it names is the publisher's word on the group, not this
-	/// node's cache policy, so the copy lends its frames on.
-	pub(super) fn abort_dropped(&self, err: Error) {
-		self.abort_unfinished(Abort::Received(err));
+	/// Give up this copy for now, as [`Producer::abort`] does, for a drop the subscription
+	/// delivering it reported: received rather than this node's cache policy, so the copy
+	/// lends its frames on.
+	pub(super) fn abort_dropped(&self) {
+		self.abort_unfinished(Abort::Received(Error::Stream(StreamError::Cancel)));
 	}
 
 	fn abort_unfinished(&self, abort: impl Into<Abort>) {
@@ -6228,7 +6228,6 @@ impl Producer {
 mod test {
 	use super::*;
 	use crate::frame::Frame;
-	use crate::test_tracing::count_drop_warnings;
 	use bytes::Bytes;
 	#[cfg(feature = "async")]
 	use futures::FutureExt;
@@ -6413,6 +6412,7 @@ mod test {
 
 		drop((objects, mixed));
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(group);
 		assert_eq!(pool.used(), 0);
 	}
 
@@ -6469,6 +6469,7 @@ mod test {
 		}
 		drop(objects);
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(group);
 		assert_eq!(pool.used(), 0);
 	}
 
@@ -6494,6 +6495,7 @@ mod test {
 		let group = group.finish().unwrap();
 		let consumer = group.consume();
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(group);
 		assert_eq!(consumer.end_object().unwrap().id, 4);
 		assert_eq!(pool.used(), charged);
 		drop(consumer);
@@ -6549,7 +6551,7 @@ mod test {
 		assert!(!demand.wanted());
 		assert!(matches!(
 			demand.poll_wanted_changed(&waiter),
-			Poll::Ready(Err(Error::Dropped))
+			Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 		));
 	}
 
@@ -6601,6 +6603,7 @@ mod test {
 			let consumer = group.consume();
 			let before = consumer.cursor.state.read().log.heap();
 			group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+			drop(group);
 			assert!(
 				consumer.cursor.state.read().log.heap() < before,
 				"the segments are freed"
@@ -6795,6 +6798,7 @@ mod test {
 			.unwrap();
 		let handoff = donor.consume().handoff();
 		donor.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(donor);
 		let head = handoff.head().expect("salvaged head");
 
 		let mut successor = Info { start: 0 }.produce();
@@ -7180,6 +7184,7 @@ mod test {
 				.unwrap();
 			let handoff = producer.consume().handoff();
 			producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+			drop(producer);
 			handoff
 		};
 
@@ -7212,6 +7217,7 @@ mod test {
 			.unwrap();
 		let handoff = producer.consume().handoff();
 		producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(producer);
 		assert!(handoff.head().is_none());
 		assert_eq!(pool.used(), 0);
 	}
@@ -7428,38 +7434,7 @@ mod test {
 		drop(producer);
 
 		let result = consumer.next_frame().now_or_never().unwrap();
-		assert!(matches!(result, Err(crate::Error::Dropped)));
-	}
-
-	#[test]
-	fn drop_after_abort_does_not_warn() {
-		let warns = count_drop_warnings("group::Producer dropped without finish", || {
-			let mut writer = Info { start: 0 }.produce();
-			let keep = writer.handle();
-			let producer = writer.handle();
-			writer
-				.write_frame(Frame::new(writer.key_time(), Bytes::from_static(b"data")))
-				.unwrap();
-			let _consumer = producer.consume();
-			writer.handle().abort(crate::Error::Stream(crate::StreamError::Cancel)).unwrap();
-			drop(keep);
-		});
-		assert_eq!(warns, 0, "abort-then-drop must not emit unfinished-producer WARN");
-	}
-
-	#[test]
-	fn drop_unfinished_warns() {
-		let warns = count_drop_warnings("group::Producer dropped without finish", || {
-			let mut writer = Info { start: 0 }.produce();
-			let producer = writer.handle();
-			writer
-				.write_frame(Frame::new(writer.key_time(), Bytes::from_static(b"data")))
-				.unwrap();
-			let _consumer = producer.consume();
-			drop(writer);
-			drop(producer);
-		});
-		assert_eq!(warns, 1, "unfinished drop must emit one unfinished-producer WARN");
+		assert!(matches!(result, Err(crate::Error::Stream(crate::StreamError::Cancel))));
 	}
 
 	#[test]
@@ -7721,6 +7696,7 @@ mod test {
 		assert!(producer.handle.cache_accessed() > before);
 		assert_eq!(pool.average(), Some(producer.handle.cache_accessed()));
 		producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(producer);
 		assert_eq!(
 			pool.average(),
 			None,
@@ -7804,6 +7780,7 @@ mod test {
 		frame(&mut aborted, 1000);
 		let handle = aborted.handle();
 		aborted.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(aborted);
 		assert_eq!(handle.unplaced_from(), Some(1000), "aborted");
 
 		let mut finished = Info { start: 1000 }.produce();
@@ -7832,6 +7809,7 @@ mod test {
 		assert_eq!(frame.payload, Bytes::from_static(b"hello"));
 
 		producer.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+		drop(producer);
 
 		// Drained everything before the abort: nothing is missing.
 		assert!(drained.read_frame().now_or_never().unwrap().unwrap().is_none());
@@ -7866,6 +7844,7 @@ mod test {
 		behind.read_frame().now_or_never().unwrap().unwrap().unwrap();
 
 		producer.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+		drop(producer);
 
 		assert_eq!(drained.finished().now_or_never().unwrap().unwrap(), 2);
 		assert!(matches!(
@@ -7950,6 +7929,7 @@ mod test {
 		// Abort clears the cached frames but leaves the consumer's index (2) past them, so the
 		// refill's `local` (2) exceeds `frames.len()` (0).
 		producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(producer);
 
 		let result = consumer.read_frame().now_or_never().unwrap();
 		assert!(
@@ -8376,6 +8356,7 @@ mod test {
 		assert!(matches!(consumer.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 
 		producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(producer);
 		assert!(matches!(handle.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(demand.poll_closed(&waiter), Poll::Ready(Ok(()))));
 		assert!(matches!(
@@ -8393,6 +8374,7 @@ mod test {
 		let handle = producer.handle();
 		let demand = producer.demand();
 		producer.handle().abort(Error::Timeout).unwrap();
+		drop(producer);
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(handle.poll_closed(&waiter), Poll::Ready(Err(Error::Timeout))));
 		assert!(matches!(demand.poll_closed(&waiter), Poll::Ready(Err(Error::Timeout))));
@@ -8847,6 +8829,7 @@ mod test {
 		assert_eq!(read_plain(&mut reader).unwrap().unwrap(), verbose(0));
 		assert_eq!(read_plain(&mut reader).unwrap().unwrap(), verbose(1));
 		concurrent.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(concurrent);
 		drop(reader);
 		assert_eq!(pool.used(), flate::ENCODER_HEAP, "the spare survives a sibling's abort");
 		drop(account);
@@ -9046,6 +9029,7 @@ mod test {
 		let group = write();
 		let late = take_slices(&group.handle, 1);
 		group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
+		drop(group);
 		let used = pool.used();
 		late.run(&meter);
 		assert!(matches!(late.get(0), Err(Error::Stream(StreamError::Evicted))));
@@ -9074,6 +9058,7 @@ mod test {
 		let survivor = survivor.finish().unwrap();
 		let late = take_slices(&released.handle, 1);
 		released.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
+		drop(released);
 		let used = pool.used();
 		late.run(&stats::Meter::default());
 		assert!(
@@ -9529,6 +9514,7 @@ mod test {
 		}
 
 		producer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		drop(producer);
 		assert!(matches!(capped.poll_finished(&waiter), Poll::Ready(Ok(1))));
 		assert!(matches!(
 			whole.poll_finished(&waiter),
@@ -9612,6 +9598,7 @@ mod test {
 		let job = take_slices(&group.handle, 0);
 		let retained = job.release.clone();
 		group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
+		drop(group);
 		assert_eq!(
 			pool.used(),
 			Flate::RELEASE_HEAP + flate::ENCODER_HEAP,

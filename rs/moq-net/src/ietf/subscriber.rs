@@ -17341,18 +17341,9 @@ mod stitch_tests {
 
 		let mut stream = read_draft18(&h.session).await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		assert_eq!(group.start, KEY);
-		// The group fails, but the track stays open for the groups after it.
-		assert!(matches!(
-			group.read_frame().now_or_never().unwrap(),
-			Err(Error::TimestampMismatch)
-		));
+		// The group is aborted like an evicted copy, never handed out, and the track stays
+		// open for the groups after it.
+		assert!(consumer.recv_group().now_or_never().is_none());
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17430,14 +17421,7 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		let read = group.read_frame().now_or_never();
-		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
+		assert!(consumer.recv_group().now_or_never().is_none(), "{res:?}");
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 

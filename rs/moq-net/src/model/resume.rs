@@ -3902,6 +3902,10 @@ impl Reader {
 					false => sub.poll_queued_drop(waiter),
 				};
 				let Poll::Ready((run, hole)) = polled else { break };
+				// A drop from a copy whose route failed is the route's, not the group's.
+				if hole == track::Hole::Drop && sub.route_failed() {
+					continue;
+				}
 				// A stale run the copy holds came from its upstream, which a new upstream
 				// subscription may supersede.
 				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
@@ -3912,13 +3916,11 @@ impl Reader {
 			self.remove_drop(run);
 		}
 		for (run, hole, received) in given_up {
-			if !Error::Stream(hole.error()).retryable() {
-				match received {
-					true => self.received.insert(run.clone()),
-					false => self.received.remove(run.clone()),
-				}
-				self.drops.insert(run, hole);
+			match received {
+				true => self.received.insert(run.clone()),
+				false => self.received.remove(run.clone()),
 			}
+			self.drops.insert(run, hole);
 		}
 	}
 
@@ -3953,16 +3955,19 @@ impl Reader {
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
+			let route_failed = sub.route_failed();
 			for (run, hole) in sub.take_queued_drops(below) {
-				if !Error::Stream(hole.error()).retryable() {
-					// As in `collect_drops`: a stale run the copy holds may be superseded later.
-					let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-					match received {
-						true => self.received.insert(run.clone()),
-						false => self.received.remove(run.clone()),
-					}
-					self.drops.insert(run, hole);
+				// As in `collect_drops`.
+				if hole == track::Hole::Drop && route_failed {
+					continue;
 				}
+				// As in `collect_drops`: a stale run the copy holds may be superseded later.
+				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+				match received {
+					true => self.received.insert(run.clone()),
+					false => self.received.remove(run.clone()),
+				}
+				self.drops.insert(run, hole);
 			}
 		}
 		let feeding = self.feeding();
@@ -7717,14 +7722,20 @@ mod test {
 			assert!(reading.read_frame().now_or_never().is_none(), "fails={fails}");
 			let _pending = dynamic.requested_fill().now_or_never().unwrap().unwrap();
 
-			if abort {
-				b.abort(Error::Stream(StreamError::App(5))).unwrap();
-			} else {
-				b.drop_groups(0..1);
-			}
+			// A track keeps its abort's code; a group dropped is simply not found.
+			let want = match abort {
+				true => {
+					b.abort(Error::Stream(StreamError::App(5))).unwrap();
+					StreamError::App(5)
+				}
+				false => {
+					b.drop_groups(0..1);
+					StreamError::NotFound
+				}
+			};
 			let res = reading.read_frame().now_or_never();
 			assert!(
-				matches!(res, Some(Err(Error::Stream(StreamError::App(5))))),
+				matches!(&res, Some(Err(Error::Stream(err))) if *err == want),
 				"fails={fails}, abort={abort}: {res:?}"
 			);
 		}
@@ -8831,7 +8842,10 @@ mod test {
 		assert_eq!(drain(&mut sub, false), [0]);
 		assert_eq!(dropped(&mut sub), []);
 
-		a.drop_groups(1..2);
+		// The upstream subscription feeding the copy dropped it for itself alone: the copy's
+		// handler is asked for it again.
+		let _handler = a.requests();
+		a.drop_received(1..2);
 		assert_eq!(dropped(&mut sub), []);
 		a.drop_groups(2..4);
 		assert_eq!(dropped(&mut sub), [(2..4, StreamError::NotFound)]);
@@ -8860,10 +8874,7 @@ mod test {
 		assert_eq!(held.start, 0);
 		assert_eq!(
 			dropped(&mut sub),
-			[
-				(2..3, StreamError::DeliveryTimeout),
-				(6..7, StreamError::DeliveryTimeout)
-			]
+			[(2..3, StreamError::NotFound), (6..7, StreamError::NotFound)]
 		);
 
 		let b = copy();
@@ -9055,7 +9066,7 @@ mod test {
 		let start = sub.delivery_start(track::Opening {
 			first: 5,
 			source: None,
-			given_up: &rangemap::RangeMap::new(),
+			given_up: &rangemap::RangeMap::<u64, track::Hole>::new(),
 			serves: &|group| group.fetches_from(0),
 		});
 		assert_eq!(start, 3);
@@ -12484,13 +12495,13 @@ mod test {
 		drop(partial);
 	}
 
-	/// A group the serving copy failed continues from a replaced copy that holds it whole,
-	/// in either read order, whether it failed before or after it was handed out, and even
-	/// once the reader read on past it.
+	/// A group the serving copy failed after handing it out continues from a replaced copy
+	/// that holds it whole, in either read order, even once the reader read on past it. One
+	/// that failed before is never handed out, as an evicted group is not.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_group_the_serving_copy_failed_continues_from_a_replaced_copy() {
-		for (ordered, early) in [(false, true), (true, true), (false, false), (true, false)] {
+		for ordered in [false, true] {
 			let routes = Producer::new();
 			let logical = logical(&routes);
 			let a = copy();
@@ -12508,14 +12519,6 @@ mod test {
 			whole.finish().unwrap();
 			let mut failing = b.create_empty(group::Info { start: 1 }).unwrap();
 			failing.write_frame(Frame::new(ts(1), b"a".as_ref())).unwrap();
-			let mut failing = Some(failing);
-			if early {
-				failing
-					.take()
-					.unwrap()
-					.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-					.unwrap();
-			}
 			let noop = kio::Waiter::noop();
 			let res = match ordered {
 				true => sub.poll_next_group(&noop),
@@ -12527,11 +12530,7 @@ mod test {
 			assert_eq!(reading.start, 1);
 			// Reading on must not let go of the replaced copy while the group still needs it.
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new());
-			if let Some(failing) = failing {
-				failing
-					.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
-					.unwrap();
-			}
+			failing.abort();
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 			assert_eq!(read(&mut reading), Some(b"b".to_vec()));
 			assert_eq!(read(&mut reading), None);
@@ -12690,7 +12689,7 @@ mod test {
 			let Poll::Ready(Err(err)) = reading.poll_read_frame(&kio::Waiter::noop()) else {
 				panic!("the group fails");
 			};
-			assert_eq!(StreamError::from(&err), StreamError::DeliveryTimeout, "{err:?}");
+			assert_eq!(StreamError::from(&err), StreamError::NotFound, "{err:?}");
 		}
 		drop(first);
 	}

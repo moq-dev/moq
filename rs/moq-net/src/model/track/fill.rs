@@ -2098,6 +2098,28 @@ impl GroupFill {
 		self.inner.reject(self.key..self.key + 1, err);
 	}
 
+	/// Answer the source's drop of `groups`, which this group's one-shot request named: its
+	/// word that this request will not deliver them, for the readers waiting now. Recorded
+	/// nowhere, since a drop speaks for its subscription alone: a later reader asks again. One
+	/// asking the frames of a slice says nothing of the rest of that group, so only this
+	/// request is refused for it.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn drop_groups(self, groups: ops::Range<u64>) {
+		let mut whole = self.inner.owed(groups);
+		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {
+			let bounds = self.inner.bounds(key);
+			if (bounds.start > 0 || bounds.end.is_some())
+				&& let Some(next) = key.checked_add(1)
+			{
+				whole.remove(key..next);
+			}
+		}
+		let error = Error::Stream(StreamError::NotFound);
+		self.inner.answer(&whole, error.clone(), Some(super::Hole::Drop));
+		let slice = self.inner.unresolved(self.key..self.key + 1);
+		self.inner.refuse(&slice, error);
+	}
+
 	/// Declare the group never produced (SUBSCRIBE_DROP with SKIP), so waiting readers pass
 	/// over it without recording a loss.
 	pub(crate) fn skip(self) {

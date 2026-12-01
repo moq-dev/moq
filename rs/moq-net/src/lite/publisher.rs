@@ -5616,6 +5616,38 @@ impl GroupContext {
 	}
 }
 
+/// Why groups this subscription gave up are named on the control stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Failed {
+	/// A verdict on the group itself, as the track would give it.
+	Hole(Hole),
+	/// Delivery of a group stream on this subscription failed with the reset's code, which
+	/// says nothing of the group: the subscriber holds it against this subscription alone, and
+	/// a fill asking through it may ask again.
+	Reset(StreamError),
+}
+
+impl From<Hole> for Failed {
+	fn from(hole: Hole) -> Self {
+		Self::Hole(hole)
+	}
+}
+
+impl Failed {
+	/// The budget a staleness verdict was judged under, if this is one.
+	fn stale_budget(&self) -> Option<Duration> {
+		match self {
+			Self::Hole(hole) => hole.stale_budget(),
+			Self::Reset(_) => None,
+		}
+	}
+
+	/// Whether it names only the keys given up, not the rest of their spans.
+	fn is_skip(&self) -> bool {
+		matches!(self, Self::Hole(Hole::Skip))
+	}
+}
+
 /// Group outcomes the subscription must report even if no header reached the peer.
 #[derive(Default)]
 struct GroupOutcomes {
@@ -5624,7 +5656,7 @@ struct GroupOutcomes {
 	unencodable: Mutex<Option<Error>>,
 	/// Groups whose stream failed, with why, for the control stream to name: each one's span
 	/// (see [`span`]).
-	dropped: Mutex<Vec<(Range<u64>, Hole)>>,
+	dropped: Mutex<Vec<(Range<u64>, Failed)>>,
 	/// The spans of the groups whose GROUP_END went out, which their stream accounts for.
 	whole: Mutex<Vec<Range<u64>>>,
 	/// Lite-07: the starts strictly inside a whole group's span whose GROUP_END a reset may
@@ -5730,7 +5762,7 @@ enum Single {
 		/// START is the first message, and names where delivery starts for good.
 		first: Option<group::Consumer>,
 		/// Groups given up meanwhile, with why, named once the start is.
-		skipped: RangeMap<u64, Hole>,
+		skipped: RangeMap<u64, Failed>,
 		/// The track's end, declared meanwhile. A SUBSCRIBE_END ahead of the START says no group
 		/// was served, so it waits for the start, or goes out alone once none can arrive.
 		held_end: Option<lite::SubscribeEnd>,
@@ -5771,11 +5803,11 @@ enum Delivery {
 		/// The lowest group served so far, which delivery starts at or below.
 		served: Option<u64>,
 		/// Groups given up meanwhile, with why, named once delivery resolves.
-		skipped: RangeMap<u64, Hole>,
+		skipped: RangeMap<u64, Failed>,
 	},
 	/// Delivery starts at `from`, but no range is answered yet, as one following an edge this
 	/// hop does not know leaves it: the drops given up since, sent after the first START.
-	Withheld { from: u64, held: RangeMap<u64, Hole> },
+	Withheld { from: u64, held: RangeMap<u64, Failed> },
 	/// A range is answered, so drops go out as they are given up.
 	Answered { from: u64 },
 }
@@ -5849,7 +5881,7 @@ impl Answer {
 
 	/// The groups held back for the start.
 	#[cfg(any(test, feature = "fuzz"))]
-	fn skipped(&self) -> Option<&RangeMap<u64, Hole>> {
+	fn skipped(&self) -> Option<&RangeMap<u64, Failed>> {
 		match self {
 			Self::Single(Single::Waiting { skipped, .. })
 			| Self::Ranges(Ranges {
@@ -6668,14 +6700,14 @@ impl TrackRun {
 			// Each was served, so its record says so already, and the drop is final: nothing
 			// is served or dropped over it again. The rest of its span is told with it, so the
 			// end of the track names none of those starts again.
-			for (span, hole) in dropped {
+			for (span, failed) in dropped {
 				if self.answer.emits_range() {
 					let record = self.track.record_mut();
 					for gap in record.untold(span.clone()).iter() {
 						record.tell(gap.clone(), Report::Final);
 					}
 				}
-				self.buffer_hole(span, hole, writer)?;
+				self.buffer_hole(span, failed, writer)?;
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
@@ -6991,6 +7023,7 @@ impl TrackRun {
 
 	/// Hold `groups` given up as `hole` until delivery resolves, which names them then.
 	fn hold_hole(&mut self, groups: Range<u64>, hole: Hole) {
+		let hole = Failed::Hole(hole);
 		let asked = self.track.subscription().narrowest();
 		match &mut self.answer {
 			Answer::Single(Single::Waiting { skipped, .. }) => skipped.insert(groups, hole),
@@ -7030,7 +7063,7 @@ impl TrackRun {
 		match self.answer.is_unresolved() {
 			true => self.hold_hole(range, hole),
 			false => {
-				self.forward_range(range, &hole, writer)?;
+				self.forward_range(range, hole, writer)?;
 			}
 		}
 		Ok(true)
@@ -7050,18 +7083,19 @@ impl TrackRun {
 	fn forward_range(
 		&mut self,
 		range: Range<u64>,
-		hole: &Hole,
+		hole: impl Into<Failed>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<bool, Error> {
 		if !self.answer.emits_range() || range.is_empty() {
 			return Ok(false);
 		}
-		let range = match hole {
-			Hole::Skip => range,
-			Hole::Drop | Hole::Old { .. } => range.start..self.track.span_end(range.end),
+		let hole = hole.into();
+		let range = match hole.is_skip() {
+			true => range,
+			false => range.start..self.track.span_end(range.end),
 		};
 		self.track.record_mut().tell(range.clone(), Report::Final);
-		self.buffer_hole(range, hole.clone(), writer)?;
+		self.buffer_hole(range, hole, writer)?;
 		Ok(true)
 	}
 
@@ -7089,7 +7123,13 @@ impl TrackRun {
 	/// the `Max Age` it was judged under, no limit being the publisher's own, and an `OLD` drop
 	/// with no verdict of its own the narrowest its live ranges ask, and ask while it was held
 	/// (see [`Ranges::held_narrowest`]), so only a reader no wider settles on it.
-	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
+	fn hole(&self, groups: std::ops::Range<u64>, hole: &Failed) -> lite::SubscribeResponse {
+		let hole = match hole {
+			Failed::Hole(hole) => hole,
+			Failed::Reset(code) => {
+				return lite::SubscribeResponse::Drop(lite::SubscribeDrop::new(groups, code, self.ctx.version));
+			}
+		};
 		let held = match &self.answer {
 			Answer::Ranges(ranges) => ranges.held_narrowest,
 			_ => Duration::MAX,
@@ -7103,9 +7143,10 @@ impl TrackRun {
 	fn buffer_hole(
 		&mut self,
 		groups: Range<u64>,
-		hole: Hole,
+		hole: impl Into<Failed>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
+		let hole = hole.into();
 		let asked = self.track.subscription().narrowest();
 		match &mut self.answer {
 			// A group served before delivery resolved, whose stream failed: the start names it.
@@ -7528,7 +7569,7 @@ impl TrackRun {
 	fn name_skipped(
 		&mut self,
 		start: u64,
-		skipped: &RangeMap<u64, Hole>,
+		skipped: &RangeMap<u64, Failed>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
 		let bound = self
@@ -7570,7 +7611,7 @@ impl TrackRun {
 			}
 			for part in send.overlapping(range) {
 				let part = part.start.max(range.start)..part.end.min(range.end);
-				self.forward_range(part, hole, writer)?;
+				self.forward_range(part, hole.clone(), writer)?;
 			}
 		}
 		Ok(())
@@ -8709,24 +8750,28 @@ impl GroupServe {
 	}
 
 	/// Account for a group that failed with `err`: one that never got a stream, or whose
-	/// header a reset may lose, is named on the control stream, superseded when it went stale
-	/// and dropped otherwise.
+	/// header a reset may lose, is named on the control stream, superseded when it went stale,
+	/// skipped when its producer skipped it, and otherwise with the reset's own code.
 	fn settle_failed(&mut self, err: &Error) {
 		self.settle(match StreamError::from(err) {
-			StreamError::Old => Hole::superseded(),
-			_ => Hole::Drop,
+			StreamError::Old => Failed::Hole(Hole::superseded()),
+			StreamError::Skip => Failed::Hole(Hole::Skip),
+			code => Failed::Reset(code),
 		});
 	}
 
-	/// Name the group in a drop as `hole` says, unless it went stale, which names the budget it
-	/// was judged under.
-	fn settle(&mut self, hole: Hole) {
+	/// Name the group in a drop as `failed` says, unless it went stale, which names the budget
+	/// it was judged under.
+	fn settle(&mut self, failed: Failed) {
 		if !self.ctx.version.has_track_stream() || matches!(self.state, GroupState::Accounted) {
 			return;
 		}
 		let span = span(self.key, self.group.end());
-		let hole = self.group.expired_under().map_or(hole, Hole::stale);
-		self.ctx.outcomes.dropped.lock().unwrap().push((span, hole));
+		let failed = self
+			.group
+			.expired_under()
+			.map_or(failed, |budget| Failed::Hole(Hole::stale(budget)));
+		self.ctx.outcomes.dropped.lock().unwrap().push((span, failed));
 	}
 }
 
@@ -10439,7 +10484,7 @@ mod serve_group_test {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) {
 		while let Some(gap) = run.track.record_mut().report(range.clone(), hole, false) {
-			run.forward_range(gap, hole, writer).unwrap();
+			run.forward_range(gap, hole.clone(), writer).unwrap();
 		}
 	}
 
@@ -11990,7 +12035,7 @@ mod serve_group_test {
 		track.request_start(Some(0)).unwrap();
 		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
 		write_group(&mut track, 0, 0);
-		track.drop_groups(1..2);
+		track.give_up(1..2, crate::track::Hole::superseded());
 		track.start_resolved(0).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(starts(&responses(&mut writer, &log).await), [], "the edge is unknown");
@@ -12030,7 +12075,7 @@ mod serve_group_test {
 			};
 			let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(100)]);
 			write_group(&mut track, 0, 0);
-			track.drop_groups(1..2);
+			track.give_up(1..2, crate::track::Hole::superseded());
 			// Resolved, the drop waits for the first START, which the unknown edge holds back;
 			// unresolved, it waits for delivery to resolve.
 			if resolved {
@@ -12493,7 +12538,7 @@ mod serve_group_test {
 			kio::clock::sim::advance(Duration::from_secs(2)).await;
 			*gate.write().ok().unwrap() = credit;
 			if upstream_drop {
-				track.drop_groups(3..4);
+				track.give_up(3..4, crate::track::Hole::superseded());
 			}
 			while run.poll_step(&mut writer, &waiter).is_ready() {}
 			let first = log.orders().first().map(|(_, order)| *order);
@@ -13525,7 +13570,7 @@ mod serve_group_test {
 			.dropped
 			.lock()
 			.unwrap()
-			.push((0..4, Hole::Drop));
+			.push((0..4, Failed::Hole(Hole::Drop)));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		write_group(&mut track, 6, 6);
 		let _track = track.finish().unwrap();
@@ -13797,7 +13842,7 @@ mod serve_group_test {
 					.dropped
 					.lock()
 					.unwrap()
-					.push((3..4, Hole::Drop));
+					.push((3..4, Failed::Hole(Hole::Drop)));
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				let case = format!("{version:?}, widen={widen}");
 				assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");
@@ -15716,7 +15761,7 @@ mod serve_group_test {
 		);
 		let mut relay = RelayRun::new(&mut track, 4);
 
-		track.drop_groups(4..5);
+		track.give_up(4..5, crate::track::Hole::superseded());
 		// Group 5's first frame is gone.
 		let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
 		headless.start_at(1).unwrap();
