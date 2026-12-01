@@ -6160,8 +6160,7 @@ impl Producer {
 	/// checks it: the broadcast remembers nothing of an earlier producer of the name. A
 	/// recreated track, or a restarted publisher keeping its identity, keeps its starts moving
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
-	/// only corrupts this broadcast for its readers. Datagram sequences name no cached content
-	/// and are exempt.
+	/// only corrupts this broadcast for its readers.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
 		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
 		let group = self.append_key(frame.timestamp.value())?;

@@ -8145,7 +8145,7 @@ impl Consumer {
 	/// serve a path in scope, not just those whose literal name matches it.
 	///
 	/// A route is a prefix that serves every path beneath it, so a route at `room` can
-	/// serve `room/lobby.chat` under a `**/*.chat` scope, and one above the root covers
+	/// serve `room/lobby/chat` under a `room/lobby` scope, and one above the root covers
 	/// all of it. Code that routes requests or forwards announcements needs those
 	/// routes; a session serving its peer always uses this view. Listing broadcasts does
 	/// not. Requests resolve through covering routes either way.
