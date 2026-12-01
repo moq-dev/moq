@@ -4,9 +4,10 @@
 
 A stats tick's bucket encoding (serializing the bucket body and diffing it into a merge patch)
 costs in proportion to the rows that changed on this tick, not to every row the bucket holds,
-while the bucket track's JSON stays byte-for-byte what readers get today. The rest of the tick
-(`Registry::report` reading every held `(path, tier)`, rebuilding the bucket's rows) still scales
-with held entries and is out of scope.
+while the bucket track's JSON stays byte-for-byte what readers get today. A tick that opens a
+group, such as for a joiner's refresh, still writes the full snapshot and so every row. The rest
+of the tick (`Registry::report` reading every held `(path, tier)`, rebuilding the bucket's rows)
+still scales with held entries and is out of scope.
 
 ## Plan
 
