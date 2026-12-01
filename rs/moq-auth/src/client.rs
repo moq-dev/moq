@@ -23,14 +23,21 @@ const MAX_REPLY: usize = 1 << 20;
 /// behind it sends `revalidate` on the grant's cadence, applies each reply, revokes
 /// when the server refuses, answers a grant it cannot read or accept, or the grant
 /// expires, and sends `end` when the session closes.
-#[derive(Clone)]
 pub struct Client<T = Http> {
 	identity: Arc<()>,
-	transport: T,
+	transport: Arc<T>,
+}
+
+impl<T> Clone for Client<T> {
+	fn clone(&self) -> Self {
+		Self {
+			identity: self.identity.clone(),
+			transport: self.transport.clone(),
+		}
+	}
 }
 
 /// Sends the client's authorization requests as JSON over HTTP.
-#[derive(Clone)]
 pub struct Http {
 	http: reqwest::Client,
 	url: Url,
@@ -86,12 +93,12 @@ impl Client<Http> {
 	}
 }
 
-impl<T: Transport> Client<T> {
-	/// Drive leases over a custom transport, such as an in-process auth server.
+impl<T: Server> Client<T> {
+	/// Drive leases over a custom transport, shared by the client and all its leases.
 	pub fn with_transport(transport: T) -> Self {
 		Self {
 			identity: Arc::new(()),
-			transport,
+			transport: Arc::new(transport),
 		}
 	}
 
@@ -104,8 +111,9 @@ impl<T: Transport> Client<T> {
 	/// request for the session ([`attach`](Self::attach), revalidate, end) is bounded
 	/// on its own, since nothing else bounds it.
 	///
-	/// The driver runs on the current Tokio runtime; await
-	/// [`reported`](lease::Consumer::reported) after closing or dropping the lease to wait for its end report.
+	/// The driver runs on the current Tokio runtime or on the active simulator
+	/// with `test-support`. The simulator only supports in-process transports.
+	/// Await [`reported`](lease::Consumer::reported) after closing the lease to wait for its end report.
 	pub async fn connect(&self, request: Request) -> crate::Result<lease::Consumer> {
 		let context = Context::new(request.clone(), self.identity.clone());
 		admit(self.transport.clone(), request, context).await
@@ -284,20 +292,21 @@ impl Context {
 }
 
 /// Exchanges authorization events with a server. The client validates grants and manages lease timing.
-pub trait Transport: Clone + Send + Sync + 'static {
+pub trait Server: Send + Sync + 'static {
 	/// Send a `connect`, `attach`, or `revalidate`: the grant as answered, not yet validated,
-	/// a refusal ([`Error::Refused`]), or a transient outage ([`Error::Unavailable`]).
-	fn post(&self, request: &Request) -> impl Future<Output = crate::Result<Grant>> + Send;
+	/// a refusal ([`Error::Refused`]), an unreadable grant ([`Error::InvalidGrant`]), or
+	/// a transient outage ([`Error::Unavailable`]). Only outages are retried.
+	fn request(&self, request: &Request) -> impl Future<Output = crate::Result<Grant>> + Send;
 
 	/// Send the `end`.
-	fn post_end(&self, request: &Request) -> impl Future<Output = crate::Result<()>> + Send;
+	fn end(&self, request: &Request) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
-impl Transport for Http {
+impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
 	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
 	/// verified attribution; legacy bodies refuse without attribution.
-	async fn post(&self, request: &Request) -> crate::Result<Grant> {
+	async fn request(&self, request: &Request) -> crate::Result<Grant> {
 		let response = self.http.post(self.url.clone()).json(request).send().await?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -321,7 +330,7 @@ impl Transport for Http {
 		serde_json::from_slice(&body).map_err(|err| invalid(err.to_string()))
 	}
 
-	async fn post_end(&self, request: &Request) -> crate::Result<()> {
+	async fn end(&self, request: &Request) -> crate::Result<()> {
 		let response = self.http.post(self.url.clone()).json(request).send().await?;
 		check(response.status())
 	}
@@ -357,7 +366,7 @@ async fn reply(mut response: reqwest::Response) -> crate::Result<Option<Vec<u8>>
 ///
 /// The connection's own `connect` runs under the caller's deadline; an attached
 /// credential arrives after the handshake, so its request is bounded here.
-async fn admit<S: Transport>(server: S, mut request: Request, context: Context) -> crate::Result<lease::Consumer> {
+async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context) -> crate::Result<lease::Consumer> {
 	request.event = match context.auth() {
 		Some(auth) => Event::Attach { auth },
 		None => Event::Connect,
@@ -365,8 +374,8 @@ async fn admit<S: Transport>(server: S, mut request: Request, context: Context) 
 	let admission = context.admitting()?;
 
 	let grant = match context.owner {
-		true => ask(&server, &request).await?,
-		false => bounded(ask(&server, &request)).await?,
+		true => ask(server.as_ref(), &request).await?,
+		false => bounded(ask(server.as_ref(), &request)).await?,
 	};
 	if context.connection.lifecycle.read().ended.is_some() {
 		return Err(Error::Refused(Default::default()));
@@ -383,8 +392,7 @@ async fn admit<S: Transport>(server: S, mut request: Request, context: Context) 
 		producer: Some(producer),
 		started: Instant::now(),
 	};
-	// Spawned rather than returned: reqwest already needs a tokio runtime, and the driver must
-	// outlive the session to report its end.
+	// The driver must outlive the session to report its end.
 	#[cfg(any(test, feature = "test-support"))]
 	if kio::clock::sim::is_running() {
 		drop(kio::clock::sim::spawn(driver.run()));
@@ -397,8 +405,8 @@ async fn admit<S: Transport>(server: S, mut request: Request, context: Context) 
 
 /// One `connect` or `revalidate`: a valid grant admits, and one that fails
 /// validation is that error.
-async fn ask<S: Transport>(server: &S, request: &Request) -> crate::Result<Grant> {
-	let grant = server.post(request).await?;
+async fn ask<S: Server>(server: &S, request: &Request) -> crate::Result<Grant> {
+	let grant = server.request(request).await?;
 	grant.validate().map_err(|err| match err {
 		// An empty grant is a refusal, not a malformed answer.
 		Error::UselessGrant => Error::Refused(Default::default()),
@@ -434,13 +442,13 @@ struct Driver<S> {
 	context: Context,
 	/// Held by an attached credential's driver, so the connection's End waits for it.
 	_admission: Option<Admission>,
-	server: S,
+	server: Arc<S>,
 	request: Request,
 	producer: Option<lease::Producer>,
 	started: Instant,
 }
 
-impl<S: Transport> Driver<S> {
+impl<S: Server> Driver<S> {
 	async fn run(mut self) {
 		self.drive().await;
 		let (reason, bytes, ended) = self.context.end().await;
@@ -453,7 +461,7 @@ impl<S: Transport> Driver<S> {
 			bytes,
 		};
 		// The session is already gone; nothing to do with a failure but say so.
-		if let Err(err) = bounded(self.server.post_end(&request)).await {
+		if let Err(err) = bounded(self.server.end(&request)).await {
 			tracing::warn!(id = %request.id, %err, "failed to report the session end");
 		}
 	}
@@ -497,13 +505,13 @@ impl<S: Transport> Driver<S> {
 							};
 							break producer.finish(reason, Bytes::default());
 						},
-						// The server answered a grant that can never admit: asking again gets the same.
-						Err(err) if err.is_final_grant() => {
-							break producer.finish(Reason::Invalid, Bytes::default());
-						},
-						Err(err) => {
+						Err(err @ Error::Unavailable(_)) => {
 							let delay = producer.failed();
 							tracing::warn!(id = %self.request.id, %err, ?delay, "auth revalidation failed; retrying");
+						},
+						Err(err) => {
+							tracing::warn!(id = %self.request.id, %err, "invalid auth revalidation reply; refusing");
+							break producer.finish(Reason::Invalid, Bytes::default());
 						},
 					}
 					if pending {
@@ -537,7 +545,7 @@ impl<S: Transport> Driver<S> {
 		request.event = Event::Revalidate {
 			auth: self.context.auth(),
 		};
-		Box::pin(async move { bounded(ask(&server, &request)).await })
+		Box::pin(async move { bounded(ask(server.as_ref(), &request)).await })
 	}
 }
 
@@ -616,7 +624,7 @@ mod tests {
 		server
 	}
 
-	/// An in-process auth server for tests on Tokio's paused clock: it logs each
+	/// An in-process auth server for controlled clocks. It logs each
 	/// request and answers with `respond`, never when that returns `None`. With no
 	/// socket, the clock only advances once every answer has landed.
 	#[derive(Clone)]
@@ -640,19 +648,24 @@ mod tests {
 		}
 
 		async fn connect(&self) -> crate::Result<lease::Consumer> {
-			admit(self.clone(), request(), Context::new(request(), self.identity.clone())).await
+			admit(
+				Arc::new(self.clone()),
+				request(),
+				Context::new(request(), self.identity.clone()),
+			)
+			.await
 		}
 		async fn attach(&self, owner: &lease::Consumer, token: Token) -> crate::Result<lease::Consumer> {
 			let (context, request) = owner
 				.context()
 				.ok_or(Error::Refused(Default::default()))?
 				.attach(token, &self.identity)?;
-			admit(self.clone(), request, context).await
+			admit(Arc::new(self.clone()), request, context).await
 		}
 	}
 
-	impl Transport for Script {
-		async fn post(&self, request: &Request) -> crate::Result<Grant> {
+	impl Server for Script {
+		async fn request(&self, request: &Request) -> crate::Result<Grant> {
 			self.log.0.lock().push(request.clone());
 			let answer = (self.respond)(request);
 			match answer {
@@ -661,7 +674,7 @@ mod tests {
 			}
 		}
 
-		async fn post_end(&self, request: &Request) -> crate::Result<()> {
+		async fn end(&self, request: &Request) -> crate::Result<()> {
 			self.log.0.lock().push(request.clone());
 			Ok(())
 		}
@@ -709,34 +722,28 @@ mod tests {
 	/// exiting on it never drops the decider's last word.
 	#[tokio::test(start_paused = true)]
 	async fn reported_waits_for_the_end_post() {
-		#[derive(Clone)]
 		struct HeldEnd {
 			script: Script,
 			release: Arc<tokio::sync::Semaphore>,
 		}
-		impl Transport for HeldEnd {
-			async fn post(&self, request: &Request) -> crate::Result<Grant> {
-				self.script.post(request).await
+		impl Server for HeldEnd {
+			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+				self.script.request(request).await
 			}
-			async fn post_end(&self, request: &Request) -> crate::Result<()> {
-				self.script.post_end(request).await?;
+			async fn end(&self, request: &Request) -> crate::Result<()> {
+				self.script.end(request).await?;
 				drop(self.release.acquire().await);
 				Ok(())
 			}
 		}
 		let log = Log::default();
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
-		let server = HeldEnd {
-			script: script.clone(),
-			release: Arc::new(tokio::sync::Semaphore::new(0)),
-		};
-		let owner = admit(
-			server.clone(),
-			request(),
-			Context::new(request(), script.identity.clone()),
-		)
-		.await
-		.unwrap();
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		let client = Client::with_transport(HeldEnd {
+			script,
+			release: release.clone(),
+		});
+		let owner = client.clone().connect(request()).await.unwrap();
 		let mut reported = std::pin::pin!(owner.reported());
 		tokio::task::yield_now().await;
 		assert!(pending(reported.as_mut()), "reported while still open");
@@ -744,7 +751,7 @@ mod tests {
 		owner.close(Reason::Shutdown, Bytes::default());
 		log.end().await;
 		assert!(pending(reported.as_mut()), "reported before the end POST returned");
-		server.release.add_permits(1);
+		release.add_permits(1);
 		reported.await;
 	}
 
@@ -753,17 +760,17 @@ mod tests {
 	async fn a_failed_end_post_is_still_reported() {
 		#[derive(Clone)]
 		struct FailedEnd(Script);
-		impl Transport for FailedEnd {
-			async fn post(&self, request: &Request) -> crate::Result<Grant> {
-				self.0.post(request).await
+		impl Server for FailedEnd {
+			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+				self.0.request(request).await
 			}
-			async fn post_end(&self, _: &Request) -> crate::Result<()> {
+			async fn end(&self, _: &Request) -> crate::Result<()> {
 				Err(Error::Unavailable("down".into()))
 			}
 		}
 		let script = Script::new(Log::default(), |_| Some(Ok(grant(None, None))));
 		let owner = admit(
-			FailedEnd(script.clone()),
+			Arc::new(FailedEnd(script.clone())),
 			request(),
 			Context::new(request(), script.identity.clone()),
 		)
@@ -867,17 +874,17 @@ mod tests {
 	async fn connect_waits_for_a_slow_server_but_attach_does_not() {
 		#[derive(Clone)]
 		struct Slow(Script);
-		impl Transport for Slow {
-			async fn post(&self, request: &Request) -> crate::Result<Grant> {
+		impl Server for Slow {
+			async fn request(&self, request: &Request) -> crate::Result<Grant> {
 				kio::clock::sleep(TIMEOUT + Duration::from_secs(1)).await;
-				self.0.post(request).await
+				self.0.request(request).await
 			}
-			async fn post_end(&self, request: &Request) -> crate::Result<()> {
-				self.0.post_end(request).await
+			async fn end(&self, request: &Request) -> crate::Result<()> {
+				self.0.end(request).await
 			}
 		}
 		let script = Script::new(Log::default(), |_| Some(Ok(grant(None, None))));
-		let server = Slow(script.clone());
+		let server = Arc::new(Slow(script.clone()));
 
 		let start = kio::clock::now();
 		let owner = match admit(
@@ -913,26 +920,26 @@ mod tests {
 			arrived: Arc<tokio::sync::Notify>,
 			release: Arc<tokio::sync::Notify>,
 		}
-		impl Transport for HeldRevalidate {
-			async fn post(&self, request: &Request) -> crate::Result<Grant> {
+		impl Server for HeldRevalidate {
+			async fn request(&self, request: &Request) -> crate::Result<Grant> {
 				if matches!(request.event, Event::Revalidate { .. }) {
 					self.arrived.notify_one();
 					self.release.notified().await;
 				}
-				self.script.post(request).await
+				self.script.request(request).await
 			}
-			async fn post_end(&self, request: &Request) -> crate::Result<()> {
-				self.script.post_end(request).await
+			async fn end(&self, request: &Request) -> crate::Result<()> {
+				self.script.end(request).await
 			}
 		}
 		let log = Log::default();
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
 		let owner = script.connect().await.unwrap();
-		let server = HeldRevalidate {
+		let server = Arc::new(HeldRevalidate {
 			script: script.clone(),
 			arrived: Arc::default(),
 			release: Arc::default(),
-		};
+		});
 		let (context, request) = owner
 			.context()
 			.unwrap()
@@ -998,24 +1005,24 @@ mod tests {
 			arrived: Arc<tokio::sync::Notify>,
 			release: Arc<tokio::sync::Notify>,
 		}
-		impl Transport for HeldPost {
-			async fn post(&self, request: &Request) -> crate::Result<Grant> {
+		impl Server for HeldPost {
+			async fn request(&self, request: &Request) -> crate::Result<Grant> {
 				self.arrived.notify_one();
 				self.release.notified().await;
-				self.script.post(request).await
+				self.script.request(request).await
 			}
-			async fn post_end(&self, request: &Request) -> crate::Result<()> {
-				self.script.post_end(request).await
+			async fn end(&self, request: &Request) -> crate::Result<()> {
+				self.script.end(request).await
 			}
 		}
 		let log = Log::default();
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
 		let owner = script.connect().await.unwrap();
-		let server = HeldPost {
+		let server = Arc::new(HeldPost {
 			script: script.clone(),
 			arrived: Arc::default(),
 			release: Arc::default(),
-		};
+		});
 		let (context, request) = owner
 			.context()
 			.unwrap()
@@ -1269,8 +1276,12 @@ mod tests {
 				);
 			};
 			refused(client.connect(request()).await.unwrap_err());
-			refused(Transport::post(&client.transport, &request()).await.unwrap_err());
-			refused(Transport::post_end(&client.transport, &request()).await.unwrap_err());
+			refused(
+				Server::request(client.transport.as_ref(), &request())
+					.await
+					.unwrap_err(),
+			);
+			refused(Server::end(client.transport.as_ref(), &request()).await.unwrap_err());
 			assert_eq!(auth.received_requests().await.unwrap().len(), 3);
 		}
 		assert!(
@@ -1336,20 +1347,26 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn an_invalid_grant_on_recheck_revokes() {
-		let script = Script::new(Log::default(), |request| {
-			Some(Ok(match request.event {
-				Event::Connect | Event::Attach { .. } => {
-					grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1)))
-				}
-				_ => grant(None, Some(Duration::from_secs(1))),
-			}))
-		});
-
-		let consumer = script.connect().await.unwrap();
-		let reason = kio::clock::timeout(Duration::from_secs(3), consumer.closed())
-			.await
-			.expect("revoked within the cadence");
-		assert_eq!(reason, Reason::Invalid);
+		let replies: [fn() -> crate::Result<Grant>; 2] = [
+			|| Ok(grant(None, Some(Duration::from_secs(1)))),
+			|| Err(serde_json::from_str::<Grant>("{").unwrap_err().into()),
+		];
+		for revalidate in replies {
+			let server = Script::new(Log::default(), move |request| {
+				Some(match request.event {
+					Event::Connect | Event::Attach { .. } => {
+						Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))))
+					}
+					_ => revalidate(),
+				})
+			});
+			let client = Client::with_transport(server);
+			let consumer = client.connect(request()).await.unwrap();
+			let reason = kio::clock::timeout(Duration::from_secs(3), consumer.closed())
+				.await
+				.expect("revoked within the cadence");
+			assert_eq!(reason, Reason::Invalid);
+		}
 	}
 
 	#[tokio::test]
