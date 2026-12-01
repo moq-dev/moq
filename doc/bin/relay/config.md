@@ -136,13 +136,15 @@ sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
 QUIC uses the smaller of the two endpoints' values, so this also bounds the
 other end.
 
-Leave `ping_interval` unset to derive it from the idle timeout both ends settle
-on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
-advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
-matching change here. If neither end sets an idle timeout, pings still run every
-9s. Set it only for a NAT binding that expires sooner than
-the idle timeout. A value no shorter than the negotiated idle timeout could
-never keep the connection up, so it is capped at the derived interval.
+Leave `ping_interval` unset to derive it from the effective idle timeout: the
+one both ends settle on, but never less than three probe timeouts. It is 3/10
+of that, so 3s against the 10s default, and shorter against a peer that
+advertises a shorter `max_idle_timeout`, down to about one probe timeout.
+Changing `idle_timeout` then needs no matching change here. If neither end sets
+an idle timeout, pings still run every 9s. Set it only for a NAT binding that
+expires sooner than the idle timeout. A value no shorter than the effective idle
+timeout could never keep the connection up, so it is capped at the derived
+interval.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB

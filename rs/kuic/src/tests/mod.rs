@@ -2841,6 +2841,28 @@ fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
 	assert!(gaps.iter().all(|&gap| gap * 3 < PEER), "{gaps:?}");
 }
 
+/// A peer advertising the smallest idle timeout the wire carries still idles on three probe
+/// timeouts, so it draws PINGs no faster than those allow, and the connection stays up.
+#[test]
+fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
+	let _guard = subscribe();
+	let mut server = server_config();
+	server.transport.idle_timeout = Some(Duration::from_millis(1));
+	let mut pair = Pair::new(Default::default(), server);
+	let (client_ch, server_ch) = pair.connect_with(client_config());
+	const IDLE: Duration = Duration::from_millis(50);
+	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
+	assert!(gaps.len() >= 10, "{gaps:?}");
+	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay.
+	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
+	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10;
+	assert!(
+		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
+		"{floor:?}: {gaps:?}"
+	);
+}
+
 /// The derived interval follows the local idle timeout whenever it is the smaller one.
 #[test]
 fn keep_alive_follows_the_local_idle_timeout() {

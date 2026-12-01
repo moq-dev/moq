@@ -215,13 +215,13 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub idle_timeout: Option<crate::cli::Bound>,
 
-	/// PING interval. Defaults to under a third of
-	/// the idle timeout both ends settle on (3s against the 10s default), so changing
-	/// the idle timeout needs no matching change here.
+	/// PING interval. Defaults to under a third of the effective idle timeout: the one
+	/// both ends settle on, but never less than three probe timeouts (3s against the 10s
+	/// default), so changing the idle timeout needs no matching change here.
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout. A value no
-	/// shorter than the negotiated idle timeout could never keep the connection up,
-	/// so it is capped at the derived interval. Zero is refused.
+	/// shorter than the effective idle timeout could never keep the connection up, so it
+	/// is capped at the derived interval. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
 		long = "quic-ping-interval",
@@ -687,7 +687,7 @@ pub struct Resolved {
 	pub gso: Option<bool>,
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
-	/// PING interval, or `None` to derive it from the negotiated idle timeout with
+	/// PING interval, or `None` to derive it from the effective idle timeout with
 	/// [`kuic::transport::ping_interval`].
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
