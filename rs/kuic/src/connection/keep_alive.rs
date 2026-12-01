@@ -22,4 +22,3 @@ pub(crate) const MUX_MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) fn stale_after(interval: Duration) -> Duration {
 	interval.saturating_mul(STALE_INTERVALS)
 }
-

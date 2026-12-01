@@ -2822,8 +2822,16 @@ fn idle_keep_alive_gaps(
 		}
 		assert!(!pair.client_conn_mut(client_ch).is_closed());
 		assert!(!pair.server_conn_mut(server_ch).is_closed());
-		assert!(!pair.client_conn_mut(client_ch).is_stale(), "client stale at {:?}", pair.time);
-		assert!(!pair.server_conn_mut(server_ch).is_stale(), "server stale at {:?}", pair.time);
+		assert!(
+			!pair.client_conn_mut(client_ch).is_stale(),
+			"client stale at {:?}",
+			pair.time
+		);
+		assert!(
+			!pair.server_conn_mut(server_ch).is_stale(),
+			"server stale at {:?}",
+			pair.time
+		);
 		let now = sent(pair);
 		if now != last_sent {
 			last_sent = now;

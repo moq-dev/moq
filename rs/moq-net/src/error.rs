@@ -758,10 +758,9 @@ impl From<&Error> for StreamError {
 			// request of a live-only track.
 			Error::Unsupported => Self::NotSupported,
 			// No stream code says so: a fault on our own side.
-			Error::UnsupportedExtension
-			| Error::InvalidRange
-			| Error::InvalidJoiningRequestId
-			| Error::Encode(_) => Self::Internal,
+			Error::UnsupportedExtension | Error::InvalidRange | Error::InvalidJoiningRequestId | Error::Encode(_) => {
+				Self::Internal
+			}
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}

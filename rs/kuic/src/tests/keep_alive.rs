@@ -103,7 +103,10 @@ fn stale_within_two_intervals_and_live_once_healed() {
 		}
 	});
 	let after = live.expect("live again") - healed;
-	assert!(after <= PROBE + Duration::from_millis(100), "live {after:?} after healing");
+	assert!(
+		after <= PROBE + Duration::from_millis(100),
+		"live {after:?} after healing"
+	);
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
@@ -667,8 +670,14 @@ fn idle_peers_probing_each_other_stay_live() {
 		pair.drive();
 		let end = pair.time.saturating_add(Duration::from_secs(60));
 		run(&mut pair, end, |pair, at| {
-			assert!(!pair.client_conn_mut(client_ch).is_stale(), "client stale at {at:?}, {latency:?}");
-			assert!(!pair.server_conn_mut(server_ch).is_stale(), "server stale at {at:?}, {latency:?}");
+			assert!(
+				!pair.client_conn_mut(client_ch).is_stale(),
+				"client stale at {at:?}, {latency:?}"
+			);
+			assert!(
+				!pair.server_conn_mut(server_ch).is_stale(),
+				"server stale at {at:?}, {latency:?}"
+			);
 		});
 	}
 }
