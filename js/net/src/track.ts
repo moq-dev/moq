@@ -2675,7 +2675,9 @@ export class Producer {
 	// source is written and keeps its own read cursor; frame bytes are shared by
 	// reference. Tracked on the entry so eviction can drop it from the sink.
 	#mirror(entry: CachedGroup, sink: TrackState): void {
-		if (entry.fetched && entry.group.closed.peek() instanceof Error) return;
+		// A failed copy, a fill answer or an aborted live group, is no new reader's: like an evicted
+		// group it holds nothing to read, so the reader misses the key and asks a fill for it.
+		if (entry.group.closed.peek() instanceof Error) return;
 		const dst = entry.group.mirror();
 		hooks.arriveGroup(dst, entry.arrived);
 		if (entry.unverified) hooks.unverifyGroup(dst);

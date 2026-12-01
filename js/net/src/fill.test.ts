@@ -612,6 +612,19 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	broadcast.close();
 });
 
+test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {
+	const { broadcast, track } = resumed(5n);
+	const requests = track.requests();
+	const aborted = hooks.createEmpty(track, 2n);
+	aborted.writeFrame({ payload: enc.encode("lost"), timestamp: Timestamp.unscaled(aborted.start) });
+	aborted.abort();
+	const fills = respond(requests, new Map([[2n, ["again"]]]));
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["again"]);
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+	requests.close();
+	broadcast.close();
+});
+
 test("fill: a refusal fails the readers waiting now, and a later reader asks again", async () => {
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
