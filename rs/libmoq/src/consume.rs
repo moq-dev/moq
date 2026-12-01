@@ -1353,7 +1353,7 @@ impl Consume {
 		}
 	}
 
-	/// Fill `dst` with a datagram's payload, timestamp, and sequence. The pointer is
+	/// Fill `dst` with a datagram's payload and timestamp. The pointer is
 	/// valid until the datagram is released with [`Self::datagram_close`].
 	pub fn datagram(&self, datagram: Id, dst: &mut moq_datagram) -> Result<(), Error> {
 		let value = self.datagram.get(datagram).ok_or(Error::FrameNotFound)?;
@@ -1362,7 +1362,6 @@ impl Consume {
 			payload: value.item.payload.as_ptr(),
 			payload_size: value.item.payload.len(),
 			timestamp: value.timestamp(),
-			sequence: value.item.sequence,
 		};
 
 		Ok(())
@@ -1712,7 +1711,9 @@ fn legacy_group(
 	hang::container::Frame { timestamp: at, payload }
 		.encode(&mut encoded)
 		.unwrap();
-	track.create_group(at, encoded.freeze()).unwrap()
+	track
+		.create_group(moq_net::frame::Frame::new(at, encoded.freeze()))
+		.unwrap()
 }
 
 #[cfg(test)]

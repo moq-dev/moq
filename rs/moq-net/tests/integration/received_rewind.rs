@@ -1,10 +1,11 @@
 #![cfg(feature = "async")]
 
-//! A relay passes on the timestamps it receives over lite-06 and moq-transport, with their
+//! A relay passes on the timestamps it receives over lite-07 and moq-transport, with their
 //! values, even for a group that arrives after a later one.
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 
 /// A group starting at `key` milliseconds.
 fn write_group(track: &moq_net::track::Producer, key: u64) {
-	let group = track.create_group(millis(key), &b"x"[..]).unwrap();
+	let group = track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
 	group.finish().unwrap();
 }
 
@@ -122,23 +123,33 @@ async fn relay(upstream: &str, downstream: &str) -> (Option<moq_net::Timescale>,
 	got
 }
 
-/// A timed track's timestamps cross a lite-06 or moq-transport hop between two origins with
-/// their values, and the relay serves them on over every version. A moq-transport subscriber
-/// fetches the late, older group by key, which a lite-06 copy refuses.
+/// A timed track's timestamps cross a moq-transport hop between two origins with their
+/// values, and the relay serves them on over lite-07 and moq-transport. Lite-06 drops them on
+/// receipt, so its subscriber reads each group's key with no timescale. A moq-transport
+/// subscriber fetches the late, older group by key, which a lite-06 copy cannot hold.
 #[kio::test]
 async fn a_timed_track_keeps_its_timestamps_through_a_relay() {
 	let mut failures = Vec::new();
-	for upstream in ["moq-lite-06", "moq-transport-22", "moq-transport-23"] {
+	for upstream in ["moq-transport-22", "moq-transport-23"] {
 		for downstream in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
-			if upstream == "moq-lite-06" && downstream.starts_with("moq-transport") {
-				continue;
-			}
 			let (timescale, got) = relay(upstream, downstream).await;
-			let ok = timescale == Some(moq_net::Timescale::MILLI)
-				&& matches!(
-					got.as_slice(),
-					[(1000, Ok(one)), (0, Ok(zero))] if *one == millis(1000) && *zero == millis(0)
-				);
+			let ok = match downstream {
+				"moq-lite-06" => {
+					timescale.is_none()
+						&& matches!(
+							got.as_slice(),
+							[(1000, Ok(one)), (0, Ok(zero))]
+								if *one == moq_net::Timestamp::unscaled(1000) && *zero == moq_net::Timestamp::unscaled(0)
+						)
+				}
+				_ => {
+					timescale == Some(moq_net::Timescale::MILLI)
+						&& matches!(
+							got.as_slice(),
+							[(1000, Ok(one)), (0, Ok(zero))] if *one == millis(1000) && *zero == millis(0)
+						)
+				}
+			};
 			if !ok {
 				failures.push(format!("{upstream} -> {downstream}: {timescale:?} {got:?}"));
 			}

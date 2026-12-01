@@ -11,7 +11,7 @@ use super::{Container, Frame, Read, TimestampRewind, time};
 /// Media and group boundaries in delivery order.
 pub(crate) enum Event {
 	/// A media frame, with when the wire frame carrying it landed in this node's cache
-	/// ([`moq_net::frame::Frame::arrived`]).
+	/// ([`moq_net::frame::Frame::created`]).
 	Frame { frame: Frame, arrived: Instant },
 	/// An endpoint marker. `opens` when no media precedes it in its group: a declared stop
 	/// (a marker group or an audio terminal) rather than the previous frame's duration.
@@ -648,7 +648,7 @@ impl<F: Container> Consumer<F> {
 	}
 
 	/// When the wire frame behind the latest frame read landed in this node's cache
-	/// ([`moq_net::frame::Frame::arrived`]), or `None` before the first frame.
+	/// ([`moq_net::frame::Frame::created`]), or `None` before the first frame.
 	///
 	/// A gap or an end leaves it at the frame before. A frame from cache, such as a join on a
 	/// track that already holds groups, reports when it landed, not when it was read. Frames
@@ -1332,7 +1332,7 @@ impl<F: Container> Consumer<F> {
 	// subscription's start reached it. One above was produced since, such as an outage's.
 	fn skip(joined: Option<u64>, backlog: &mut Option<Instant>, group: &GroupBuffer<F>) {
 		if joined.is_some_and(|joined| group.start <= joined) {
-			*backlog = (*backlog).max(Some(group.group.arrived()));
+			*backlog = (*backlog).max(Some(group.group.created()));
 		}
 	}
 
@@ -1650,7 +1650,7 @@ impl<F: Container> GroupBuffer<F> {
 		if matches!(self.content, Content::Empty) {
 			self.content = Content::Marker;
 		}
-		let arrived = wire.arrived();
+		let arrived = wire.created;
 		let size = wire.payload.len();
 		let frames = format.decode(wire).map_err(Failure::Decode)?;
 		if format.kind() == super::Kind::Data {

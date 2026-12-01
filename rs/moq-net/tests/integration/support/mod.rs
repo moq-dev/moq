@@ -4,6 +4,7 @@ pub mod harness;
 pub mod mock;
 pub mod schedule;
 
+use moq_net::frame::Frame;
 use std::ops::{Bound, RangeBounds};
 
 use futures::channel::mpsc;
@@ -26,7 +27,7 @@ pub trait AppendNext {
 
 impl AppendNext for track::Producer {
 	fn append_next(&self, data: impl moq_net::IntoBytes) -> moq_net::Result<group::Producer> {
-		self.append_group(self.next_start(), data)
+		self.append_group(Frame::new(self.next_start(), data))
 	}
 
 	fn next_start(&self) -> Timestamp {
@@ -82,11 +83,11 @@ impl LazyGroup {
 	/// Write a frame at `timestamp`, the first of which opens the group there.
 	pub fn write_frame(&mut self, timestamp: Timestamp, data: impl moq_net::IntoBytes) -> moq_net::Result<()> {
 		match &mut self.group {
-			Some(group) => group.write_frame(timestamp, data),
+			Some(group) => group.write_frame(Frame::new(timestamp, data)),
 			None => {
 				let group = match self.append {
-					true => self.track.append_group(timestamp, data)?,
-					false => self.track.create_group(timestamp, data)?,
+					true => self.track.append_group(Frame::new(timestamp, data))?,
+					false => self.track.create_group(Frame::new(timestamp, data))?,
 				};
 				self.start = self.track.key_time(group.start);
 				self.group = Some(group);
@@ -318,19 +319,6 @@ impl Draining for goaway::Consumer {
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()
-}
-
-/// Whether a copy received over `version` can be asked for a group by key: lite-05/06 number
-/// groups by sequence, so a copy over them answers only requests naming none.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-pub fn keyed(version: &moq_net::Version) -> bool {
-	!matches!(version.alpn(), "moq-lite-05" | "moq-lite-06")
-}
-
-/// [`every_version`] whose copies can be asked for a group by key; see [`keyed`].
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-pub fn keyed_versions() -> Vec<moq_net::Version> {
-	every_version().into_iter().filter(keyed).collect()
 }
 
 /// splitmix64, so every platform builds the same seeded cases.

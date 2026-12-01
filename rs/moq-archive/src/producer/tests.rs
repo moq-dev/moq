@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
@@ -43,9 +44,9 @@ fn ms(ms: u64) -> Timestamp {
 /// Write a whole group of `(pts, payload)` frames, which starts at its first frame's pts.
 fn group(track: &track::Producer, frames: &[(u64, &str)]) {
 	let ((pts, payload), rest) = frames.split_first().expect("a group holds a frame");
-	let mut group = track.create_group(ms(*pts), payload.to_string()).unwrap();
+	let mut group = track.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	for (pts, payload) in rest {
-		group.write_frame(ms(*pts), payload.to_string()).unwrap();
+		group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	}
 	group.finish().unwrap();
 }
@@ -273,13 +274,16 @@ async fn an_open_untimed_group_is_cut_at_each_flush() {
 	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
 	subscribed(&data).await;
 
-	let mut open = data.create_group(moq_net::Timestamp::unscaled(0), "a").unwrap();
+	let mut open = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	let head = key(0, 0);
 	let first = get(&store, &format!("data/{head}")).await.unwrap();
 
-	open.write_frame(moq_net::Timestamp::unscaled(0), "b").unwrap();
+	open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	assert_eq!(get(&store, &format!("data/{head}")).await.unwrap(), first);
@@ -309,18 +313,21 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&data).await;
 
-	let mut open = data.create_group(moq_net::Timestamp::unscaled(0), "a").unwrap();
+	let mut open = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
 	for payload in ["b", "c", "d", "e"] {
 		settle().await;
 		sleep(SECOND / 2).await;
-		open.write_frame(moq_net::Timestamp::unscaled(0), payload).unwrap();
+		open.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), payload))
+			.unwrap();
 	}
 	settle().await;
 	sleep(SECOND / 2).await;
 	open.finish().unwrap();
 	settle().await;
 	sleep(2 * SECOND).await;
-	data.create_group(moq_net::Timestamp::unscaled(1), "f")
+	data.create_group(Frame::new(moq_net::Timestamp::unscaled(1), "f"))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -353,7 +360,7 @@ async fn an_idle_track_is_flushed_within_the_bound() {
 	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
 	subscribed(&video).await;
 
-	let mut open = video.create_group(ms(0), "a").unwrap();
+	let mut open = video.create_group(Frame::new(ms(0), "a")).unwrap();
 	settle().await;
 	sleep(SECOND / 2).await;
 	assert!(objects(&store, "video", true).await.is_empty());
@@ -364,7 +371,7 @@ async fn an_idle_track_is_flushed_within_the_bound() {
 	);
 
 	// The open group continues in the next object.
-	open.write_frame(ms(100), "b").unwrap();
+	open.write_frame(Frame::new(ms(100), "b")).unwrap();
 	open.finish().unwrap();
 	settle().await;
 	let _video = video.finish().unwrap();
@@ -387,22 +394,30 @@ async fn a_restart_mid_group_loses_and_duplicates_nothing() {
 	subscribed(&video).await;
 	subscribed(&data).await;
 
-	let mut timed_group = video.create_group(ms(0), "a").unwrap();
-	let mut untimed_group = data.create_group(moq_net::Timestamp::unscaled(0), "a").unwrap();
-	timed_group.write_frame(ms(100), "b").unwrap();
-	untimed_group.write_frame(moq_net::Timestamp::unscaled(0), "b").unwrap();
+	let mut timed_group = video.create_group(Frame::new(ms(0), "a")).unwrap();
+	let mut untimed_group = data
+		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.unwrap();
+	timed_group.write_frame(Frame::new(ms(100), "b")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b"))
+		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
 	task.abort();
 	assert!(task.await.unwrap_err().is_cancelled());
 
 	// Both groups grow while nothing records them.
-	timed_group.write_frame(ms(200), "c").unwrap();
-	untimed_group.write_frame(moq_net::Timestamp::unscaled(0), "c").unwrap();
+	timed_group.write_frame(Frame::new(ms(200), "c")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "c"))
+		.unwrap();
 	let task = spawn(&store, &broadcast, config);
 	settle().await;
-	timed_group.write_frame(ms(300), "d").unwrap();
-	untimed_group.write_frame(moq_net::Timestamp::unscaled(0), "d").unwrap();
+	timed_group.write_frame(Frame::new(ms(300), "d")).unwrap();
+	untimed_group
+		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "d"))
+		.unwrap();
 	timed_group.finish().unwrap();
 	untimed_group.finish().unwrap();
 	settle().await;
@@ -512,7 +527,7 @@ async fn track_names_stay_one_segment_through_a_resume() {
 	for track in &tracks {
 		subscribed(track).await;
 		track
-			.create_group(moq_net::Timestamp::unscaled(0), "x")
+			.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "x"))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -615,7 +630,9 @@ async fn a_datagram_track_is_not_recorded() {
 		.unwrap();
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&video).await;
-	datagrams.append(ms(0), "datagram").unwrap();
+	datagrams
+		.write(moq_net::datagram::Datagram::new(ms(0), "datagram"))
+		.unwrap();
 	group(&video, &[(0, "a")]);
 	settle().await;
 	datagrams.finish();
@@ -639,8 +656,8 @@ async fn markers_wait_for_the_listing_to_end() {
 	subscribed(&audio).await;
 
 	group(&video, &[(0, "a")]);
-	let mut last = video.create_group(ms(1000), "b").unwrap();
-	last.write_frame(ms(1100), "c").unwrap();
+	let mut last = video.create_group(Frame::new(ms(1000), "b")).unwrap();
+	last.write_frame(Frame::new(ms(1100), "c")).unwrap();
 	// A mid-group end: frames 0 and 1 of group 1000.
 	video.finish_at(Position::new(1000, 2)).unwrap();
 	last.finish().unwrap();

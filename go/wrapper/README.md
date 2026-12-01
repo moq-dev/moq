@@ -183,8 +183,8 @@ See the package doc for details.
 ## Raw datagrams
 
 Create a separate live track with `BroadcastProducer.CreateDatagrams(name, info)` and
-subscribe with `BroadcastConsumer.Datagrams(name)`. `DatagramProducer.Append(timestamp, payload)`
-assigns a sequence (on a scale-less track, the one `moq.Unscaled(sequence)` names), `Insert(Datagram)` preserves one, and `DatagramConsumer.Recv(ctx)` or
+subscribe with `BroadcastConsumer.Datagrams(name)`. `DatagramProducer.Write(Datagram)`
+keys each datagram by its timestamp (on a scale-less track, a bare `moq.Unscaled(key)`), and `DatagramConsumer.Recv(ctx)` or
 `All(ctx)` reads in arrival order. Stream tracks of the same name are independent.
 Watch aggregate subscriber demand with `Priority()` / `PriorityChanged(ctx, last)`, and
 serve on-demand datagram tracks with `BroadcastRequests.Datagrams()`.

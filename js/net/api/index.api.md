@@ -311,7 +311,6 @@ export namespace Datagram {
 	}
 	export interface Datagram {
 		payload: Uint8Array;
-		sequence: bigint;
 		timestamp: Time.Timestamp;
 	}
 	export interface Info {
@@ -322,14 +321,13 @@ export namespace Datagram {
 		constructor(name: string);
 		abort(error: Error): void;
 		accept(properties?: Partial<Datagram.Info>): this;
-		append(timestamp: Time.Timestamp, payload: Uint8Array): bigint;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Datagram.Consumer;
 		finish(): void;
 		info(): Promise<Datagram.Info>;
-		insert(datagram: Datagram.Datagram): void;
 		readonly name: string;
 		get priority(): Signals.Getter<number | undefined>;
+		write(datagram: Datagram.Datagram): void;
 	}
 }
 
@@ -404,7 +402,7 @@ export namespace Error {
 
 export namespace Frame {
 	export class Consumer {
-		get arrived(): Clock.Instant | undefined;
+		get created(): Clock.Instant | undefined;
 		readonly index: number;
 		readAll(): Promise<Uint8Array>;
 		readChunk(): Promise<Uint8Array | undefined>;
@@ -427,9 +425,9 @@ export namespace Frame {
 
 export namespace Group {
 	export class Consumer {
-		get arrived(): Clock.Instant;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
+		get created(): Clock.Instant;
 		get done(): boolean;
 		get end(): bigint | undefined;
 		get frameCount(): number;
@@ -453,7 +451,7 @@ export namespace Group {
 		readonly start: bigint;
 	}
 	export interface Frame {
-		arrived?: Clock.Instant;
+		created?: Clock.Instant;
 		payload: Uint8Array;
 		timestamp: Time.Timestamp;
 	}

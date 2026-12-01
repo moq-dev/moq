@@ -9,8 +9,10 @@ parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
 crates.io version, nothing in this repository vendors their code anymore,
 and each retired published name points at its replacement.
 
-Non-goals: moving the QUIC stack (renamed in place by
-[k-renames](/quest/m2/k-renames.md)), moq-audio's DSP (echo cancellation,
+Non-goals: moving the QUIC stack (renamed in place to `kuic` and
+`kongest`, and kept in this repository: decided 2026-11-30, maintainer,
+since most kuic changes also change moq-tokio, moq-uring, or moq-relay),
+moq-audio's DSP (echo cancellation,
 resampling, time stretch), or moq-mux's container parsers (TS, MKV, FLV),
 which are still too entangled with MoQ types to extract (in 2026-11, 122 of
 moq-mux's 150 source files used MoQ crates). `moq-msf` keeps its name: MSF is
@@ -34,7 +36,8 @@ Decided 2026-11-29 (maintainer, /quest-plan):
 - ✅ This repository consumes kodecs by crates.io version (rejected: a git
   submodule with path dependencies, which complicates worktrees, Nix, and mbx;
   a Nix flake input, which breaks cargo users outside Nix). kodecs publishes
-  on every landing, and an automated PR bumps this repository. A change
+  on every landing (held for now, see below), and an automated PR bumps this
+  repository. A change
   spanning both repositories lands in kodecs first; develop it locally with a
   `[patch.crates-io]` override that never lands.
 - ✅ The existing kixelated/k264 repository (licenses and a README only)
@@ -61,23 +64,45 @@ Agent decisions:
   configuration: `release-rs.yml`'s crate list,
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md), and
   `version.json`.
+- Once the maintainer lifts the publish hold below, kodecs's `Release`
+  first-publishes each new crate name with kodecs's `CARGO_REGISTRY_TOKEN`
+  (trusted publishing can only be configured once the crate exists); the
+  move's quest then adds that crate's crates.io trusted publisher for kodecs's
+  release workflow. No agent publishes by hand.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The
   pointer patch keeps the last working code and API unchanged, since Cargo
   picks it for every released `moq-video` that depends on the old name; only
   the README and package description change.
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ kodecs's merge queue uses
+  `MERGE` only while the crate moves land, so each keeps the history it
+  carries (rejected: `MERGE` for good; landing the moves squashed). The
+  `main` ruleset (id 28369443) was switched through the API; dotfiles'
+  `repo-settings` does not manage a queue's merge method, so nothing flags
+  it until the restore below.
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ publish no kodecs crate
+  yet: kodecs's `Release` workflow is disabled (`gh workflow disable Release
+  -R moq-dev/kodecs`), so a landing there publishes nothing. ✅ Each move
+  still lands its kodecs PR; its moq-dev/moq PR, which switches this
+  repository to the crates.io version and deletes the in-tree crate, stays a
+  draft with a `Maintainer:` wait to re-enable `Release` (rejected: pausing
+  the moves). Never publish by hand or re-enable `Release` without the
+  maintainer. Since this epic is in m2, the hold also holds the `0.22.0` cut
+  until it lifts or the moq-side halves move out of m2.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
   tree (or that tree's next run), and this repository's vendor sync drops it.
 
 This README's own work, once every child has merged: confirm `rs/` vendors
 none of these crates' code (`rg -l 'cros-codecs|unsafe-libopus|rml_rtmp|libv4l-rs|nvidia-video-codec-sdk' rs`),
-and that [the vendor sync](/quest/m3/vendor-sync/README.md) lists kodecs's
-crates as out of scope.
+that [the vendor sync](/quest/m3/vendor-sync/README.md) lists kodecs's
+crates as out of scope, and that kodecs's `main` ruleset's merge queue is back
+to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
+'.rules[] | select(.type == "merge_queue") | .parameters.merge_method'`).
 
 ## Related
 
-- [k-renames](/quest/m2/k-renames.md) - renames moq-opus to kopus before the cut
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with nvenk
+- [SRT fork](/quest/m3/srt-fork.md) - adds `kodecs-srt` to kodecs after the cut's moves

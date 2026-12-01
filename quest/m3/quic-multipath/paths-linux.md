@@ -27,10 +27,9 @@ Recommended:
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
   platform cannot honor stops startup.
-- The session handle follows moq-quic's path lifecycle (`path::State`,
-  `Connection::poll_path_event`), and per-path stats
-  (`Connection::path_stats`) join the session's stats beside the totals,
-  which `Stats::path` already sums over the paths.
+- The session handle follows the path lifecycle enum from the
+  [protocol quest](/quest/m3/quic-multipath/core.md), and per-path stats
+  join the session's stats beside the totals.
 - Every path reaches the relay that holds the connection, as the epic's
   Plan lays out. An extra path goes to the address the handshake reached,
   never to a fresh DNS answer. An interface of the other address family
@@ -60,6 +59,16 @@ an io_uring relay; two relays behind one address with `[listen.lb.forward]`
 keep a path that lands on the wrong one; an IPv6-only second link gets its
 path through the preferred address. Report the gap.
 
+This is the first quest whose binaries can negotiate multipath, so it owns
+the relay half of [the epic's baseline](/quest/m3/quic-multipath/README.md),
+in two runs that answer different questions. The regression check is a
+workload of one-path connections alone on both sides,
+`just bench-relay <merge-base> quic`, within noise: a mixed run would hide
+a one-path regression in the workload's total, and the merge-base cannot
+negotiate the mix anyway. Then add a `bench/` relay workload that mixes
+one-path and negotiated publishers on one relay and report it for the head
+alone, as what a deployment pays.
+
 Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags.
 Wire: none beyond the protocol quest's.
 
@@ -67,3 +76,6 @@ Wire: none beyond the protocol quest's.
 
 - linux - interface selection and the namespace tests are Linux-only
 
+## Required
+
+- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes

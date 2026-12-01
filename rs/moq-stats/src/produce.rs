@@ -397,6 +397,11 @@ fn since_epoch(at: Instant) -> Duration {
 	}
 }
 
+/// Unix milliseconds at `at`.
+fn unix_millis(at: kio::clock::Wall) -> u64 {
+	at.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_millis() as u64
+}
+
 impl Drain {
 	/// Announce the node's broadcast, which lives for the producer's life;
 	/// `None` if the origin refused it.
@@ -661,8 +666,12 @@ impl<T: Serialize> Snapshot<T> {
 			// Appending the first group skips every start below it, which only a fresh name may
 			// claim; otherwise it is created, and later appends skip from it.
 			let group = match self.fresh || self.largest.is_some() {
-				true => self.track.append_group(timestamp, frame.payload.clone())?,
-				false => self.track.create_group(timestamp, frame.payload.clone())?,
+				true => self
+					.track
+					.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
+				false => self
+					.track
+					.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
 			};
 			self.group = Some(group);
 			self.largest = Some(start);
@@ -673,7 +682,7 @@ impl<T: Serialize> Snapshot<T> {
 			}
 		} else {
 			let group = self.group.as_mut().expect("a delta follows a snapshot");
-			if let Err(err) = group.write_frame(timestamp, frame.payload.clone()) {
+			if let Err(err) = group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone())) {
 				let _ = self.group.take().unwrap().finish();
 				return Err(err.into());
 			}
@@ -1004,6 +1013,7 @@ impl PrefixTrack {
 		let usage = Usage {
 			publisher: entry.publisher,
 			subscriber: entry.subscriber,
+			announced: crate::Announced::default(),
 		};
 		let add = |sum: &mut Usage| sum.add(usage);
 		let sums = tier_entry(&mut self.tiers, &entry.tier);
@@ -1096,6 +1106,8 @@ struct PathUsage {
 	publisher: Option<Traffic>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	subscriber: Option<Traffic>,
+	#[serde(skip_serializing_if = "crate::Announced::is_empty")]
+	announced: crate::Announced,
 }
 
 impl BucketTrack {
@@ -1160,6 +1172,10 @@ impl BucketTrack {
 				PathUsage {
 					publisher: publisher.then_some(entry.publisher),
 					subscriber: subscriber.then_some(entry.subscriber),
+					announced: crate::Announced {
+						publisher: entry.announced.publisher.map(unix_millis),
+						subscriber: entry.announced.subscriber.map(unix_millis),
+					},
 				},
 			));
 		}
@@ -1933,7 +1949,9 @@ mod tests {
 				link(&middle, &edge, version).await,
 			];
 			let at = |secs| Timestamp::from_secs(secs).unwrap();
-			let mut first = track.append_group(at(1), b"{}".to_vec()).unwrap();
+			let mut first = track
+				.append_group(moq_net::frame::Frame::new(at(1), b"{}".to_vec()))
+				.unwrap();
 
 			let consumer = edge.consume().with_hidden(true);
 			let remote = consumer.request(".stats/node", None).await.unwrap();
@@ -1951,13 +1969,17 @@ mod tests {
 			// Keys below where the subscription began were never this reader's.
 			let mut reading = ordered.next_group().await.unwrap().unwrap();
 			assert_eq!(reading.read_frame().await.unwrap().unwrap().payload, b"{}".as_slice());
-			first.write_frame(at(2), b"{\"a\":1}".to_vec()).unwrap();
+			first
+				.write_frame(moq_net::frame::Frame::new(at(2), b"{\"a\":1}".to_vec()))
+				.unwrap();
 			assert_eq!(
 				reading.read_frame().await.unwrap().unwrap().payload,
 				b"{\"a\":1}".as_slice()
 			);
 
-			let second = track.append_group(at(3), b"{\"a\":1}".to_vec()).unwrap();
+			let second = track
+				.append_group(moq_net::frame::Frame::new(at(3), b"{\"a\":1}".to_vec()))
+				.unwrap();
 			// A latest-only reader at the edge sees the next group arrive there.
 			let mut latest = remote.track("t.json").unwrap().subscribe(None).await.unwrap();
 			while latest.recv_group().await.unwrap().unwrap().start != second.start {}
@@ -2119,11 +2141,11 @@ mod tests {
 
 			if frames > 0 {
 				let mut group = producer
-					.append_group(Timestamp::ZERO, vec![0u8; frame_size])
+					.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
 					.expect("group");
 				for _ in 1..frames {
 					group
-						.write_frame(Timestamp::ZERO, vec![0u8; frame_size])
+						.write_frame(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; frame_size]))
 						.expect("write");
 				}
 				group.finish().expect("close");
@@ -2507,6 +2529,27 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn bucket_paths_carry_when_they_were_announced() {
+		let (producer, origin) = test_producer(Some("sjc"));
+		let before = unix_millis(kio::clock::wall());
+		let _f = feed(producer.registry(), Tier::default(), "foo/bar", false, 0, 0).await;
+		let after = unix_millis(kio::clock::wall());
+
+		let (_, broadcast) = announced(&origin).await;
+		let mut first = None;
+		for _ in 0..3 {
+			drive_tick().await;
+			let mut frame = read_bucket(&broadcast, "").await;
+			let usage = frame.tiers.remove("").unwrap_or_default().paths.remove("foo/bar");
+			let announced = usage.expect("foo/bar entry").announced;
+			let at = announced.publisher.expect("the egress announce is held");
+			assert!((before..=after).contains(&at), "{at} outside {before}..={after}");
+			assert_eq!(*first.get_or_insert(at), at, "the start holds across drains");
+			assert_eq!(announced.subscriber, None, "the local source is untagged");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn announced_decouples_from_broadcasts() {
 		// An announce with no subscription should bump announces_started but NOT broadcasts_started
 		// (which only counts sessions with an active sub).
@@ -2582,10 +2625,10 @@ mod tests {
 				.await
 				.expect("subscribe");
 			let group = video
-				.append_group(
+				.append_group(moq_net::frame::Frame::new(
 					Timestamp::from_millis(video.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 					vec![0u8; size],
-				)
+				))
 				.expect("group");
 			group.finish().expect("close");
 			let mut group = sub.recv_group().await.expect("recv").expect("group");
@@ -3175,7 +3218,9 @@ mod tests {
 			subs.push(track.subscribe(None).await.expect("subscribe"));
 		}
 		{
-			let group = video.append_group(Timestamp::ZERO, vec![0u8; 10]).expect("group");
+			let group = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; 10]))
+				.expect("group");
 			group.finish().expect("close");
 		}
 		drive_tick().await;
@@ -3389,9 +3434,11 @@ mod tests {
 		tier.folded.publisher.bytes = 99;
 		tier.totals.publisher.bytes = 7;
 		tier.totals.sessions.sessions_started = 2;
+		usage.announced.subscriber = Some(1_735_689_600_000);
 		let side = PathUsage {
 			publisher: None,
 			subscriber: Some(usage.subscriber),
+			announced: usage.announced,
 		};
 		tier.paths.entries.push((Path::from_static("acme/live"), side));
 		tier.labels.entries.push((Path::from_static("acme"), presence));

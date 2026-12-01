@@ -9,6 +9,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -54,9 +55,9 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 /// below the one after it.
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let at = |frame: u64| Timestamp::from_millis(key * 1000 + frame).unwrap();
-	let mut group = track.create_group(at(0), &b"x"[..]).unwrap();
+	let mut group = track.create_group(Frame::new(at(0), &b"x"[..])).unwrap();
 	for frame in 1..4 {
-		group.write_frame(at(frame), &b"x"[..]).unwrap();
+		group.write_frame(Frame::new(at(frame), &b"x"[..])).unwrap();
 	}
 	group.finish().unwrap();
 }

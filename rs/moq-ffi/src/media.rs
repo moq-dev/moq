@@ -219,7 +219,7 @@ pub struct MoqAudio {
 /// republish exactly. Writing one past the bounds below is refused with [`MoqError::TimeOverflow`].
 ///
 /// A scale-less track has no time, so there `scale` is null and `value` is the frame's group
-/// key (a datagram's sequence), as [`moq_net::Timestamp::unscaled`].
+/// key (a datagram's key), as [`moq_net::Timestamp::unscaled`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct MoqTimestamp {
 	/// The time in `scale` units, at most `2^61 - 1`, or the group key when unscaled.
@@ -294,14 +294,12 @@ pub struct MoqMediaFrame {
 	pub keyframe: bool,
 }
 
-/// A datagram payload with its own sequence and timestamp.
+/// A datagram payload keyed by its timestamp.
 #[derive(uniffi::Record)]
 pub struct MoqDatagram {
-	/// The datagram track's own sequence number.
-	#[uniffi(default = 0)]
-	pub sequence: u64,
-	/// Presentation timestamp, or the [unscaled](MoqTimestamp::unscaled) sequence on a
-	/// scale-less track, on both publish and receive.
+	/// The datagram's key: its presentation timestamp, or a bare
+	/// [unscaled](MoqTimestamp::unscaled) key on a scale-less track, on both publish and
+	/// receive. The same key always carries the same payload.
 	pub timestamp: MoqTimestamp,
 	/// Datagram payload; keep it well below the path MTU so each hop can carry it.
 	pub payload: Vec<u8>,
@@ -1661,6 +1659,7 @@ pub struct MoqMediaTrackConsumer {
 #[cfg(test)]
 mod read_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 	use std::time::Duration;
 
 	/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
@@ -1676,7 +1675,7 @@ mod read_tests {
 		}
 		.encode(&mut encoded)
 		.unwrap();
-		track.create_group(at, encoded.freeze()).unwrap()
+		track.create_group(Frame::new(at, encoded.freeze())).unwrap()
 	}
 
 	const WARMUP: Duration = Duration::from_millis(300);
@@ -2055,6 +2054,7 @@ impl MoqMediaGroupConsumer {
 #[cfg(test)]
 mod catalog_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn catalog_handle_keeps_no_broadcast_open() {
@@ -2140,7 +2140,9 @@ mod catalog_tests {
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();
-				let group = track.append_group(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+				let group = track
+					.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+					.unwrap();
 				group.finish().unwrap();
 			}
 			drop(track.finish().unwrap());

@@ -18,7 +18,7 @@ YIELDED resets sent within 5 ms of the stream's data reached the page as
 
 Where the code is lost is not yet known: neqo (Rust, a pull request on
 GitHub) or Gecko's WebTransport glue (Phabricator). Find it first with the
-minimal repro: a WebTransport server (`moq-quic` can serve it) that opens a
+minimal repro: a WebTransport server (`kuic` can serve it) that opens a
 unidirectional stream, writes a few bytes, and resets it with a code about a
 millisecond later, and a page that reads it. Search bugzilla.mozilla.org for
 an existing report first.

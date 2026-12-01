@@ -1,4 +1,5 @@
 //! Finite media finish case in the existing interop runner.
+use moq_net::frame::Frame;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -72,7 +73,6 @@ async fn main() -> anyhow::Result<()> {
 		.with_publisher(&origin)
 		.with_subscriber(origin.clone())
 		.connect(args.url)
-		.established()
 		.await?;
 	let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
 	if args.role == "publish" {
@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
 			.create_track("live", moq_net::track::Info::default())
 			.context("the track already exists")?;
 		let start = moq_net::Timestamp::unscaled(0);
-		let group = track.append_group(start, b"session-alive".to_vec())?;
+		let group = track.append_group(Frame::new(start, b"session-alive".to_vec()))?;
 		group.finish()?;
 		let _track = track.finish()?;
 		health.announce()?;
@@ -182,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
 			let mut track = health.track("live")?.subscribe(None).await?;
 			let mut group = track.recv_group().await?.context("no health group")?;
 			let frame = group.read_frame().await?.context("no health frame")?;
-			// Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+			// Its timestamp is not checked: lite-05/06 carry no media time.
 			ensure!(frame.payload.as_ref() == b"session-alive", "health payload");
 			ensure!(
 				group.read_frame().await?.is_none() && track.recv_group().await?.is_none(),

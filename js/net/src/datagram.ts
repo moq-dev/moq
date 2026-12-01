@@ -1,23 +1,24 @@
 /**
- * Datagram tracks: live, unreliable payloads with their own sequence counter.
+ * Datagram tracks: live, unreliable payloads keyed by their timestamp.
  *
  * @module
  */
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
-import { rescaleIn } from "./rescale.ts";
+import { rescale } from "./rescale.ts";
 import { Timescale, type Timestamp } from "./time.ts";
-import { checkKey, max } from "./util/key.ts";
+import { max } from "./util/key.ts";
 import { checkName } from "./util/utf8.ts";
 
-/** A single unreliable payload, addressed within its datagram track. */
+/**
+ * A single unreliable payload, keyed by its timestamp as a group is by its start: the same key
+ * always carries the same payload, and new content takes a fresh key.
+ */
 export interface Datagram {
-	/** The datagram track's own sequence number. */
-	sequence: bigint;
 	/**
-	 * Presentation timestamp in the track's timescale, or on a scale-less track
-	 * {@link Timestamp.unscaled} at its sequence.
+	 * The datagram's key: its presentation timestamp in the track's timescale, or on a
+	 * scale-less track a bare {@link Timestamp.unscaled} key.
 	 */
 	timestamp: Timestamp;
 	/** The datagram payload. */
@@ -28,7 +29,7 @@ export interface Datagram {
 export interface Info {
 	/**
 	 * Timestamp units per second, or `null` for a scale-less (untimed) track, whose datagrams'
-	 * timestamps are {@link Timestamp.unscaled} at their sequence.
+	 * timestamps are bare {@link Timestamp.unscaled} keys.
 	 */
 	timescale: Timescale | null;
 	/** Publisher priority, higher first, breaking ties between subscriber priorities. */
@@ -45,16 +46,22 @@ function priority(value: number): number {
 	return value;
 }
 
+/** A buffered datagram with the key it carried on a legacy hop, which a hop to the same kind of peer sends again. */
+interface Stored {
+	datagram: Datagram;
+	/** A moq-lite 05/06 sequence or a moq-transport Group ID; `undefined` from a producer. */
+	wire?: bigint;
+}
+
 class State {
 	info = new Signal<Info | undefined>(undefined);
 	closed = new Once<Error | null>();
 	changed = new Signal(0);
 	priority = new Signal<number | undefined>(undefined);
 	consumers = new Map<object, number | undefined>();
-	buffer: Datagram[] = [];
+	buffer: Stored[] = [];
 	bytes = 0;
 	offset = 0n;
-	next = 0n;
 
 	release(): void {
 		this.offset += BigInt(this.buffer.length);
@@ -95,6 +102,7 @@ async function info(state: State, local?: GetPromise<Error | null>): Promise<Inf
 }
 
 let consume: (name: string, state: State, cursor?: bigint, priority?: number | null) => Consumer;
+let push: (state: State, datagram: Datagram, wire?: bigint) => void;
 
 /** Writes a live datagram track, independently of any stream track of the same name. */
 export class Producer {
@@ -108,6 +116,25 @@ export class Producer {
 	}
 
 	static {
+		push = (state, datagram, wire) => {
+			const closed = state.closed.peek();
+			if (closed !== undefined) throw closed ?? new Error("datagram track is closed");
+			const properties = state.info.peek();
+			if (!properties) throw new Error("datagram track has not been accepted");
+			if (datagram.payload.byteLength > MAX_PAYLOAD) throw new Error("datagram payload too large");
+			const timestamp = rescale(properties, datagram.timestamp);
+			// A small view must not pin a peer's larger receive buffer.
+			const payload = new Uint8Array(datagram.payload);
+			state.bytes += payload.byteLength;
+			while (state.buffer.length >= MAX_BUFFERED || (state.buffer.length > 0 && state.bytes > MAX_BYTES)) {
+				state.bytes -= state.buffer[0].datagram.payload.byteLength;
+				state.buffer.shift();
+				state.offset++;
+			}
+			state.buffer.push({ datagram: { timestamp, payload }, wire });
+			state.changed.update((revision) => revision + 1);
+		};
+		hooks.writeDatagramWire = (producer, datagram, wire) => push(producer.#state, datagram, wire);
 		hooks.observeDatagrams = (producer) => consume(producer.name, producer.#state, undefined, null);
 		hooks.datagramInfo = (producer) => producer.#state.info.peek();
 		hooks.closeUnusedDatagrams = (producer) => {
@@ -153,40 +180,15 @@ export class Producer {
 	}
 
 	/**
-	 * Append a payload with the next sequence, returning that sequence.
+	 * Write a datagram, keyed by its timestamp.
 	 *
-	 * A scale-less track has no time, so its datagram's {@link Timestamp.unscaled} names the
-	 * sequence instead, as its key names a group. A timestamp that doesn't match the track
-	 * throws a `TimestampMismatch`.
+	 * The same timestamp must always carry the same payload, and new content takes a fresh one;
+	 * the track doesn't check, and delivers a repeat or an older key, since datagrams are
+	 * unordered. A timestamp that doesn't match the track's timescale throws a
+	 * `TimestampMismatch`.
 	 */
-	append(timestamp: Timestamp, payload: Uint8Array): bigint {
-		const sequence = timestamp.key ?? this.#state.next;
-		this.insert({ sequence, timestamp, payload });
-		return sequence;
-	}
-
-	/** Forward a datagram without renumbering; repeats and older sequences are delivered too. */
-	insert(datagram: Datagram): void {
-		const state = this.#state;
-		const closed = state.closed.peek();
-		if (closed !== undefined) throw closed ?? new Error("datagram track is closed");
-		const properties = state.info.peek();
-		if (!properties) throw new Error("datagram track has not been accepted");
-		const sequence = checkKey(datagram.sequence);
-		if (datagram.payload.byteLength > MAX_PAYLOAD) throw new Error("datagram payload too large");
-		// A scale-less datagram's timestamp is its sequence.
-		const timestamp = rescaleIn(properties, datagram.timestamp, sequence);
-		// A small view must not pin a peer's larger receive buffer.
-		const payload = new Uint8Array(datagram.payload);
-		state.next = max(state.next, sequence + 1n);
-		state.bytes += payload.byteLength;
-		while (state.buffer.length >= MAX_BUFFERED || (state.buffer.length > 0 && state.bytes > MAX_BYTES)) {
-			state.bytes -= state.buffer[0].payload.byteLength;
-			state.buffer.shift();
-			state.offset++;
-		}
-		state.buffer.push({ sequence, timestamp, payload });
-		state.changed.update((revision) => revision + 1);
+	write(datagram: Datagram): void {
+		push(this.#state, datagram);
 	}
 
 	/** End cleanly; existing consumers first read their buffered datagrams. */
@@ -260,6 +262,7 @@ export class Consumer {
 	}
 	static {
 		consume = (name, state, cursor, priority) => new Consumer(name, state, cursor, priority);
+		hooks.recvDatagramWire = (consumer) => consumer.#next();
 		hooks.datagramPriority = (consumer) => consumer.#priority;
 		hooks.datagramClosed = (consumer) => consumer.#closed;
 		hooks.datagramSameTrack = (a, b) => a.#state === b.#state;
@@ -296,6 +299,10 @@ export class Consumer {
 
 	/** Read the next datagram as a copy this consumer owns, skipping any dropped by the bounded shared buffer. */
 	async recv(): Promise<Datagram | undefined> {
+		return (await this.#next())?.datagram;
+	}
+
+	async #next(): Promise<Stored | undefined> {
 		for (;;) {
 			const local = this.#closed.peek();
 			if (local !== undefined) {
@@ -306,13 +313,13 @@ export class Consumer {
 			const closed = state.closed.peek();
 			if (closed instanceof Error) throw closed;
 			this.#cursor = max(this.#cursor, state.offset);
-			const datagram = state.buffer[Number(this.#cursor - state.offset)];
-			if (datagram) {
+			const stored = state.buffer[Number(this.#cursor - state.offset)];
+			if (stored) {
 				this.#cursor++;
 				// The buffered entry is shared by every reader and charged to the byte bound, so
 				// each reader gets its own envelope and payload to change as it likes.
-				const { sequence, timestamp, payload } = datagram;
-				return { sequence, timestamp, payload: payload.slice() };
+				const { timestamp, payload } = stored.datagram;
+				return { datagram: { timestamp, payload: payload.slice() }, wire: stored.wire };
 			}
 			if (closed !== undefined) return;
 			await Signal.race(state.changed, state.closed, this.#closed);

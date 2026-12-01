@@ -136,7 +136,7 @@ types, and the vectors regenerate once):
 - Per-group keys: add the group's wire ID (its start, after
   [lite-07 addresses groups by start](https://github.com/moq-dev/moq/pull/8908))
   to `key_info`. For datagram tracks recommend the timestamp identity's high bits
-  (after [dropping datagram sequences](/quest/m2/datagram-drop-sequence.md)) as
+  (datagrams are now keyed by timestamp alone) as
   the key index, so one HKDF-Expand covers a run of datagrams; settle the
   split in the PR and bench it with `benches/protect.rs`. Then delete
   `Exhausted`, both counters, failed-open accounting, and the consuming

@@ -1,5 +1,6 @@
 //! Publishing a JSON value over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -527,7 +528,7 @@ impl Track {
 	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_snapshot(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self.inner.append_group(timestamp, payload)?;
+		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -556,7 +557,7 @@ impl Track {
 			.group
 			.as_mut()
 			.expect("the encoder only emits a delta after a snapshot opened a group");
-		group.write_frame(crate::frame_time(group, timestamp), payload)?;
+		group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload))?;
 		Ok(())
 	}
 
@@ -606,7 +607,7 @@ mod tests {
 			.create_track("other", moq_net::track::Info::default())
 			.unwrap();
 		let aborted = other
-			.append_group(moq_net::Timestamp::unscaled(1), b"{}".as_slice())
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
 		other.abort(moq_net::Error::GroupTooLarge).unwrap();
 		let open = inner.track.group.replace(aborted).expect("an open group");

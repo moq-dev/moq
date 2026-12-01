@@ -319,7 +319,7 @@ from [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 Nightly on 2026-11-28. Owned by open
 PRs or quests: Windows' CRLF crate names
 ([moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24),
-quic-interop's moq-quic client against quic-go `handshakeloss`, a runner miscount
+quic-interop's kuic client against quic-go `handshakeloss`, a runner miscount
 ([moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which now conflicts with `main`),
 and Chromium lite-06 stream credit
 ([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864) fixes it). Dropped as
@@ -335,7 +335,7 @@ and 7.4 KB is `@moq/hang` (`health.js`, `util/aac.js`, the `cts` and `raw` conta
 single culprit; the failed report is the next baseline. The trend (`js/hang` +20% since 11-18)
 went to the [cost audit](/quest/m3/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
-next triage; it already shows `moq-quic/wire` `wire_decode/padded/packets_64` +11.4% and a
+next triage; it already shows `kuic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
 
 Triaged 2026-11-29 (maintainer, /quest-plan), from Nightly
@@ -355,8 +355,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 - RUSTSEC-2026-0620 (curve25519-dalek 5.1.0)
 
 New children:
-- [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
-- [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
+- the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); its remaining 1-in-8 stall, a first Initial counted without its AEAD tag, fixed in [moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017)
 - [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md)
 
 Owned elsewhere:
@@ -374,7 +373,7 @@ Fixed on `main` since:
 
 Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
 
-Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
+Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `kuic/sent_packets pto_probe_holes` +12.9%.
 
 Accepted 2026-11-29 (agent recommendation, for review): `moq-archive/producer`'s six cases
 +21 to 30% against `f101d7908e`. Counted in user instructions on one pinned core, for one track
@@ -395,12 +394,10 @@ group's many frames dilute it; a one-frame group, such as a catalog track's, pay
 10,000 instructions per group per reader. The bench's comment now says so. Nightly's next base carries the cost,
 so it will not flag it again.
 
-Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
-
-Bisected 2026-11-29 (agent, run unattended; recommendation for review): `moq-quic/wire`
+Bisected 2026-11-29 (agent, run unattended; recommendation for review): `kuic/wire`
 `wire_ack/packets_2048/ranges_16` and `ranges_128`, which came out slower three nights running.
 Counted user instructions across the timed `deliver` call on one pinned core at every commit in
-`4fba5df..3be969a376` that touched moq-quic, kio, the workspace-hack, or `Cargo.lock`, and user
+`4fba5df..3be969a376` that touched kuic, kio, the workspace-hack, or `Cargo.lock`, and user
 cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` rose 1,080,975 to
 1,149,049 instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Night by night:
 
@@ -413,13 +410,46 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   packet. [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712) adds 0.8%. Both are
   correctness fixes worth the cost.
 - 11-28 (`f101d7908e`, +5% and +6.5%, unconfirmed screen): instructions and cycles here match
-  the night before exactly, though moq-quic changed in between
+  the night before exactly, though kuic changed in between
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
 - 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
   [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md): it does not reproduce on x86_64.
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
-this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only moq-quic
+this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic
 change was a test, moved `ranges_16` +1.2%. Weigh a step that small against the diff before
 blaming it.
+
+Triaged 2026-11-30 (maintainer, /quest-plan), from the remaining jobs of Nightly
+[46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323) (`3be969a376`) and the scheduled
+Interop [46285860190](https://github.com/moq-dev/moq/actions/runs/46285860190) and Smoke
+[46285975818](https://github.com/moq-dev/moq/actions/runs/46285975818) at the same commit. No scheduled
+Nightly had run on 11-30 yet. No new child.
+
+Fixed on `main` since:
+- `Tests (rs tsan)`, whose kio test binary segfaulted at startup on the ARM runner ([moq-dev/moq#9993](https://github.com/moq-dev/moq/pull/9993) runs the lane on x86)
+- `Tests (test drill-sensitivity)`'s `fetch-never-sent` mutation ([moq-dev/moq#9982](https://github.com/moq-dev/moq/pull/9982))
+- `Tests (test drill impaired)`'s `bursts_cross_a_flapping_peer` losing group 29 as `not found` ([moq-dev/moq#9984](https://github.com/moq-dev/moq/pull/9984))
+- the resume model's `TimestampMismatch`, both session fuzzers, miri, the audit, the JS `drift` and `publisher-update` benches (the browser benchmark smoke runs `drift` too), and the session benches' lite-06 fetch cells ([moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951))
+- mutants, retired from Nightly ([moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913))
+- Interop's `Stream credit in browsers`, `Released wire compatibility`, and the lite-05 case that failed `Relay fills` ([moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953))
+
+Owned elsewhere:
+- the lite-07 race `Relay fills` reaches once lite-05 is gone, by the relay fill fix ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
+- quinn `handshakeloss`, by the later-PTO stall ([moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017))
+- Smoke's upstream Docker interop, by [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
+- the paired bench regressions, every one triaged on 11-29 above
+- Windows' CRLF crate names, by [moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24 because its fix never ran on a Windows runner. Decided (maintainer): `/quest-iterate` it next, dispatching `platform.yml` on its branch to prove the shim (rejected: leave it waiting).
+
+Accepted (maintainer): `Shipping sizes`' moq-relay archives grew past the 5% day-over-day bound on
+Linux and Windows: the x86_64 Linux tarball from 11,943,564 to 12,778,679 bytes, the Windows zip
+from 11,447,884 to 12,205,663, and the aarch64 Linux tarball from 10,976,675 to 11,680,411. macOS
+grew 0.2%. The cause is rind 0.4, from [moq-dev/moq#8432](https://github.com/moq-dev/moq/pull/8432).
+Built unstripped on x86_64 at #8432 and at its parent, moq-relay's `.text` grew 1.84 MB and
+`.rodata` 481 KB. rind's symbols went from 1.52 MB to 3.85 MB, and no other crate moved more than
+20 KB. Of that, 2.25 MB is rind's new `low::x86_64::vg` module: whole RSA, ECDSA P-256/P-384,
+ML-KEM-768, and ChaCha20 operations, one copy per CPU feature level (ADX, AVX2, AVX-512, IFMA)
+chosen at runtime, plus a 330 KB P-384 comb table. rind 0.4 has no feature that leaves them out.
+The aarch64 growth was not broken down. The failed report is the next baseline (rejected: a
+kixel-ai/rind follow-up to let embedders drop variants; a moq-side size budget).

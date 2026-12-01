@@ -163,14 +163,17 @@ impl Live {
 					drop(moq_net::Error::TimestampMismatch)?;
 					open.feed = Feed::Refused;
 				}
-				Feed::Unopened => open.feed = Feed::Open(producer.create_group(timestamp, frame.payload.clone())?),
+				Feed::Unopened => {
+					open.feed =
+						Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+				}
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					if let Some(group) = open.feed.take() {
 						let _ = group.abort(moq_net::Error::TimestampMismatch);
 					}
 				}
-				Feed::Open(group) => group.write_frame(timestamp, frame.payload.clone())?,
+				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
 			}
 		}
 		Ok(())
@@ -497,7 +500,7 @@ async fn serve_group<S: ObjectStore>(
 		}
 		let written = timestamp(stored.timestamp, timescale, sequence)
 			.map_err(|_| moq_net::Error::ProtocolViolation)
-			.and_then(|timestamp| producer.write_frame(timestamp, stored.payload.clone()));
+			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
 			let _ = producer.abort(err);
@@ -518,7 +521,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive
-/// recorded before groups refused that, or from an unchecked lite-05/06 copy, may hold one;
+/// recorded before groups refused that, or from an older lite-05/06 copy, may hold one;
 /// its group is refused rather than replayed with times the transport cannot carry.
 fn decreases(timestamp: Timestamp, latest: Option<Timestamp>) -> bool {
 	latest.is_some_and(|latest| timestamp < latest)

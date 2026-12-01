@@ -420,23 +420,34 @@ impl Client {
 		})
 	}
 
-	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
+	/// Start a connection's first dial, with the origins its session will serve.
+	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
 		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
 
-		let connection = self
+		let connecting = self
 			.client
 			.clone()
 			.with_publisher(&publish.inner)
 			.with_subscriber(subscribe.inner.clone())
 			.connect(url);
-
-		Ok(Arc::new(MoqSession::connected(connection, publish, subscribe)))
+		Dialing {
+			connecting,
+			publish,
+			subscribe,
+		}
 	}
 }
 
-/// The terminal error of a connection that had already established a session.
+/// A first dial in flight, and the origins its session will serve.
+struct Dialing {
+	connecting: moq_tokio::Connecting,
+	publish: crate::origin::Origin,
+	subscribe: crate::origin::Origin,
+}
+
+/// The error of a client connection: its first dial's, or the terminal error once established.
 ///
 /// A session that ended carries
 /// a [`moq_net::Error`], and stringifying that into `Connect` would both lose the
@@ -580,14 +591,26 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn setting_tokens_refuses_an_empty_token() {
-		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
-		let session = client.connect("moqt://localhost:1/".into()).await.unwrap();
-		let tokens = session.tokens().expect("a client session has tokens");
+	#[test]
+	fn setting_tokens_refuses_an_empty_token() {
+		let tokens = MoqTokens {
+			inner: moq_net::auth::Tokens::new(Vec::new()),
+		};
 		tokens.set(vec!["a".into(), "b".into()]).unwrap();
 		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
-		session.cancel(0);
+	}
+
+	/// The first connect resolves to the dial's error rather than a session that later closes.
+	#[tokio::test]
+	async fn connect_returns_the_first_dial_error() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		// Port 1 needs root to bind, so nothing listens and TCP refuses at once.
+		let err = client
+			.connect("tcp://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing listens on port 1");
+		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
 	}
 
 	#[test]
@@ -629,26 +652,36 @@ impl MoqClient {
 		}))
 	}
 
-	/// Start a connection without waiting for its first dial to succeed.
+	/// Connect, resolving once the first session is established.
 	///
-	/// Once a session has been established, it automatically reconnects with backoff when
-	/// the transport drops (unless [`MoqClientConfig::once`] is set), and broadcasts
-	/// consumed through it ride out the gap. Until the peer has accepted a session's credential or drained
-	/// a session with a GOAWAY
-	/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s) it fails fast instead: if none of the peer's addresses yields a session, or the peer closes the
-	/// one it accepted, as a relay refusing a credential does, [`MoqSession::closed`] resolves
-	/// with that error, so an app started before its relay is reachable must start the session
-	/// again.
-	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for
-	/// reconnects; [`MoqSession::closed`] waits for the terminal result.
+	/// The first connect fails fast: it returns the error if none of the peer's addresses yields
+	/// a session, or the peer closes the one it accepted before establishing it (accepting its
+	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
+	/// started before its relay is reachable calls this again.
+	///
+	/// Once established, the session reconnects with backoff when the transport drops (unless
+	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
+	/// [`MoqSession::closed`] waits for the terminal result.
 	///
 	/// Both origin sides are always accessible via [`MoqSession::publish`] and
 	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`].
 	///
-	/// Cancel the returned session to stop its dial; cancelling the client stops future calls.
+	/// Cancelling this call, or the client, stops the dial.
 	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
-		self.task.run(|state| async move { state.connect(url).await }).await
+		let dialing = self.task.run(|state| async move { Ok(state.dial(url)) }).await?;
+		// Awaited outside the client's lock, so connects on one client dial side by side.
+		let connection = self
+			.task
+			.unlocked(async { dialing.connecting.await.map_err(map_closed_error) })
+			.await?;
+		Ok(Arc::new(MoqSession::connected(
+			connection,
+			dialing.publish,
+			dialing.subscribe,
+		)))
 	}
 
 	/// Cancel all current and future `connect()` calls.
@@ -891,11 +924,23 @@ impl Shutdown {
 	}
 }
 
+/// How this handle ended the session, which decides what a requested drain reports.
+enum Ending {
+	Open,
+	/// [`MoqSession::cancel`] aborted the session; `drain` records a later [`MoqSession::shutdown`],
+	/// which reports `err` rather than racing the abort.
+	Cancelled {
+		err: MoqError,
+		drain: bool,
+	},
+	Draining(Shutdown),
+}
+
 /// A connection that exchanges broadcasts with a peer.
 #[derive(uniffi::Object)]
 pub struct MoqSession {
 	inner: Inner,
-	shutdown: std::sync::Mutex<Option<Shutdown>>,
+	ending: std::sync::Mutex<Ending>,
 	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
@@ -943,7 +988,7 @@ impl MoqSession {
 		let allocator = Arc::new(MoqAllocator::new(Self::mint_allocator(&inner)));
 		Self {
 			inner: inner.clone(),
-			shutdown: Default::default(),
+			ending: std::sync::Mutex::new(Ending::Open),
 			closed: Task::new(inner.clone()),
 			publisher,
 			consumer,
@@ -975,7 +1020,7 @@ impl Drop for MoqSession {
 		// lingering CLOSE task, which panics if no reactor is in context. We can't leave this to the last `Session` clone's drop: clones
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
-		if self.shutdown.get_mut().unwrap().is_none() {
+		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
 			self.teardown(moq_net::Error::Cancel);
 		}
 	}
@@ -988,7 +1033,8 @@ impl MoqSession {
 	/// A client session resolves when its connection stops for good: `Err` with the
 	/// terminal error when it gave up (retries exhausted, or the session's close reason
 	/// with reconnecting disabled), `Ok` after a local [`shutdown`](Self::shutdown) /
-	/// [`cancel`](Self::cancel), or the drain error if shutdown failed. Transient drops the reconnect loop rides out do not
+	/// [`cancel`](Self::cancel), or the drain error if shutdown failed. A shutdown requested after
+	/// `cancel` reports the cancel's error. Transient drops the reconnect loop rides out do not
 	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
 	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
@@ -1003,11 +1049,21 @@ impl MoqSession {
 			.await;
 		// The client loop can stop as soon as the drain starts. Serialize this read
 		// with publication so an existing waiter cannot miss the drain's result.
-		let shutdown = self.shutdown.lock().unwrap().clone();
-		match shutdown {
-			Some(shutdown) => shutdown.finished().await,
-			None => terminal,
-		}
+		let shutdown = match &*self.ending.lock().unwrap() {
+			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
+			// A driver panic still outranks the cancel, as it would a drain's result.
+			Ending::Cancelled { err, drain: true } => {
+				return self
+					.publisher
+					.inner()
+					.driver
+					.check()
+					.and(self.consumer.driver.check())
+					.and(Err(err.clone()));
+			}
+			Ending::Draining(shutdown) => shutdown.clone(),
+		};
+		shutdown.finished().await
 	}
 
 	/// Read the connection lifecycle fields together without advancing any watcher.
@@ -1052,7 +1108,20 @@ impl MoqSession {
 	/// Close the session with the given error code, stopping any reconnect loop.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		self.teardown(moq_net::SessionError::from_code(code).into());
+		// Code 0 is a clean close, which the session itself reports as `Cancel`.
+		let err = match moq_net::SessionError::from_code(code) {
+			moq_net::SessionError::Cancel => moq_net::Error::Cancel,
+			code => code.into(),
+		};
+		let mut ending = self.ending.lock().unwrap();
+		if matches!(*ending, Ending::Open) {
+			*ending = Ending::Cancelled {
+				err: err.clone().into(),
+				drain: false,
+			};
+		}
+		drop(ending);
+		self.teardown(err);
 		// NOTE: we don't abort the closed Task; the teardown above resolves it
 		// (with the close reason, or Ok once the connection loop stops).
 	}
@@ -1061,16 +1130,22 @@ impl MoqSession {
 	///
 	/// Finish or abort live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
-	/// `cancel` stays immediate. The name avoids Kotlin's generated
-	/// `AutoCloseable.close()`, which releases the handle.
+	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
+	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases
+	/// the handle.
 	/// `moq-lite-05` and newer wait for the peer to receive the tail; older Lite
 	/// versions and IETF wait only for transport ACKs.
 	/// A drain that takes longer than one second ends with a delivery timeout.
 	pub fn shutdown(&self) {
 		let _guard = crate::ffi::enter();
-		let mut shutdown = self.shutdown.lock().unwrap();
-		if shutdown.is_some() {
-			return;
+		let mut ending = self.ending.lock().unwrap();
+		match &mut *ending {
+			Ending::Open => {}
+			Ending::Cancelled { drain, .. } => {
+				*drain = true;
+				return;
+			}
+			Ending::Draining(_) => return,
 		}
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
@@ -1093,7 +1168,7 @@ impl MoqSession {
 				.write()
 				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
 		});
-		*shutdown = Some(Shutdown { result: receiver, task });
+		*ending = Ending::Draining(Shutdown { result: receiver, task });
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised

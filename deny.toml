@@ -44,7 +44,7 @@ ignore = [
 
     # humantime is unmaintained only because chrono's maintainers stewarded it;
     # it has no dependencies and no known vulnerability. object_store and qlog
-    # (moq-quic) still use it at their newest releases, so replacing our own
+    # (kuic) still use it at their newest releases, so replacing our own
     # duration parsing with jiff would not remove it. Drop with chrono's above.
     "RUSTSEC-2026-0542",
 

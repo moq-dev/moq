@@ -1,4 +1,5 @@
 use super::*;
+use moq_net::frame::Frame;
 
 use crate::ffi::ReturnCode;
 use std::ffi::{c_char, c_void};
@@ -2283,15 +2284,7 @@ fn timestamps_round_trip_exactly() {
 		// The datagram consumer is live once its subscription is answered.
 		wait_datagram_reader(datagram_track);
 		assert_eq!(
-			unsafe {
-				moq_publish_datagrams_append(
-					datagram_track,
-					payload.as_ptr(),
-					payload.len(),
-					timestamp,
-					std::ptr::null_mut(),
-				)
-			},
+			unsafe { moq_publish_datagrams_write(datagram_track, payload.as_ptr(), payload.len(), timestamp) },
 			0
 		);
 		let datagram_id = id(datagrams.recv());
@@ -2299,7 +2292,6 @@ fn timestamps_round_trip_exactly() {
 			payload: std::ptr::null(),
 			payload_size: 0,
 			timestamp: &tick,
-			sequence: 0,
 		};
 		assert_eq!(unsafe { moq_consume_datagram(datagram_id, &mut datagram) }, 0);
 		assert_eq!(read_timestamp(datagram.timestamp), written, "{name} datagram");
@@ -2567,9 +2559,7 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	assert_eq!(priority, 12);
 	let payload = b"on demand";
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(7), std::ptr::null_mut())
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(7)) },
 		0
 	);
 	let dg_id = id(dg_cb.recv());
@@ -2577,14 +2567,13 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) },
 		payload
 	);
-	assert_eq!(datagram.sequence, 0);
+	assert_eq!(read_timestamp(datagram.timestamp), micros(7));
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	// The reader leaving is the demand leaving.
@@ -2636,16 +2625,17 @@ fn a_datagram_only_track_is_read() {
 		.block_on(async { kio::clock::timeout(TIMEOUT, reader).await })
 		.expect("no datagram reader arrived");
 
-	assert_eq!(
-		datagrams.append(moq_net::Timestamp::unscaled(0), &b"only"[..]).unwrap(),
-		0
-	);
+	datagrams
+		.write(moq_net::datagram::Datagram::new(
+			moq_net::Timestamp::unscaled(0),
+			&b"only"[..],
+		))
+		.unwrap();
 	let dg_id = id(dg_cb.recv());
 	let mut datagram = moq_datagram {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
@@ -2694,11 +2684,8 @@ fn raw_track_datagram_publish_consume() {
 
 	wait_datagram_reader(track);
 	let payload = b"hello datagram";
-	let mut sequence: u64 = u64::MAX;
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(120_000), &mut sequence)
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(120_000)) },
 		0
 	);
 
@@ -2707,13 +2694,11 @@ fn raw_track_datagram_publish_consume() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: 0,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) };
 	assert_eq!(received, payload);
 	assert_eq!(read_timestamp(datagram.timestamp), micros(120_000));
-	assert_eq!(datagram.sequence, sequence);
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	assert_eq!(moq_consume_datagrams_cancel(consumer), 0);
@@ -3964,7 +3949,7 @@ fn a_lost_catalog_track_is_a_transport_error() {
 		)
 		.unwrap();
 	let at = moq_net::Timestamp::from_millis(1_000).unwrap();
-	track.append_group(at, "{}").unwrap().finish().unwrap();
+	track.append_group(Frame::new(at, "{}")).unwrap().finish().unwrap();
 	let consume = i32::from(State::lock().consume.start(broadcast.consume(), None).unwrap()) as u32;
 
 	let cb = Callback::new();
@@ -4012,7 +3997,9 @@ fn a_holding_reader_reads_every_update_within_its_delay() {
 			.unwrap();
 		for ms in [1_000, 2_000, 3_000] {
 			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let group = track.append_group(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+			let group = track
+				.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		// Kept alive, so the reader subscribing later still finds the finished track.
@@ -5698,7 +5685,7 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 		let reader = producer.subscribe(ascending(7, None));
 		producer.start_at(10).unwrap();
 		let group = producer
-			.create_group(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		reader
@@ -5764,7 +5751,7 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 			producer.start_at(held[0]).unwrap();
 			for &key in held {
 				let group = producer
-					.create_group(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..])
+					.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -5869,7 +5856,7 @@ fn a_rejected_group_request_binds_only_its_readers() {
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		producer.start_at(10).unwrap();
 		let group = producer
-			.create_group(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		drop(producer.clone().finish().unwrap());
@@ -9230,7 +9217,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 			.block_on(requests.requested_track())
 			.unwrap()
 			.accept(info());
-		let open = first.append_group(at(0), b"held".as_slice()).unwrap();
+		let open = first.append_group(Frame::new(at(0), b"held".as_slice())).unwrap();
 		assert_eq!(payload(id(frame_cb.recv())), b"held", "{version}");
 		{
 			let _runtime = crate::ffi::RUNTIME.enter();
@@ -9241,7 +9228,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 			.block_on(requests.requested_track())
 			.unwrap()
 			.accept(info());
-		let group = next.append_group(at(100), b"next".as_slice()).unwrap();
+		let group = next.append_group(Frame::new(at(100), b"next".as_slice())).unwrap();
 		group.finish().unwrap();
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the held group ended the track with {code}");

@@ -61,27 +61,24 @@ void main() {
     final producer = request.accept(info: null);
     expect(producer.priority(), 12);
     expect(stream.demand().wanted(), isFalse);
-    producer.insert(
+    producer.write(
       datagram: Datagram(
-        sequence: 7,
         timestamp: Timestamp.unscaled(7),
         payload: utf8.encode('seven'),
       ),
     );
     final datagram = await consumer.recv().timeout(timeout);
-    expect(datagram?.sequence, 7);
     expect(datagram?.timestamp.scale, isNull);
     expect(datagram?.timestamp.value, 7);
     expect(datagram?.payload, utf8.encode('seven'));
-    // An unscaled timestamp names the sequence an append writes at.
-    expect(
-      producer.append(
+    // A scale-less datagram's key is its bare unscaled timestamp.
+    producer.write(
+      datagram: Datagram(
         timestamp: Timestamp.unscaled(9),
         payload: utf8.encode('nine'),
       ),
-      9,
     );
-    expect((await consumer.recv().timeout(timeout))?.sequence, 9);
+    expect((await consumer.recv().timeout(timeout))?.timestamp.value, 9);
     consumer.cancel();
     expect(await producer.priorityChanged(last: 12).timeout(timeout), isNull);
     producer.finish();
@@ -713,9 +710,11 @@ void main() {
 
   test('a server without origins isolates its sessions', () async {
     final server = await listen();
+    // Connect returns only once the server accepts, so accept alongside it.
+    final aliceAccepted = accept(server);
     final alice = await connect(server);
     final aliceRoute = alice.route('alice');
-    final aliceSession = await accept(server);
+    final aliceSession = await aliceAccepted;
     final aliceListing = aliceSession.consume().announced(
       config: AnnounceConfig(),
     );
@@ -723,9 +722,10 @@ void main() {
     expect(present.announce.prefix, 'alice');
 
     // A shared origin would list alice first: it sorts first and is already there.
+    final bobAccepted = accept(server);
     final bob = await connect(server);
     final bobRoute = bob.route('bob');
-    final bobSession = await accept(server);
+    final bobSession = await bobAccepted;
     final bobListing = bobSession.consume().announced(config: AnnounceConfig());
     final first = await nextRoute(bobListing) as AnnounceEventPresent;
     expect(first.announce.prefix, 'bob');

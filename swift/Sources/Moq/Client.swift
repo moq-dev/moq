@@ -73,10 +73,14 @@ public final class Client: Sendable {
             ))
     }
 
-    /// Start a connection and return its session without waiting for the native first dial to succeed.
-    /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
-    /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed
-    /// session, such as a refused credential, closes the session with its error rather than retrying.
+    /// Connect, returning once the first session is established: the peer accepted its
+    /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+    /// it stayed up 1s.
+    ///
+    /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
+    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
+    /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
+    /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {
         Session(try await ffi.connect(url: url))
     }
@@ -94,7 +98,7 @@ public func versions() -> [String] {
     moqVersions()
 }
 
-/// A MoQ session, including its initial native dial.
+/// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession
 
@@ -116,7 +120,8 @@ public final class Session: Sendable {
 
     /// Suspend until the session is over: an error when the connection gave up for
     /// good, a normal return after a local `cancel()`. After `shutdown()`, wait for
-    /// the drain and throw on delivery failure. Transient drops
+    /// the drain and throw on delivery failure, or throw the cancel's error if
+    /// `cancel()` came first. Transient drops
     /// the reconnect loop rides out don't resolve this; watch `stateChanged(after:)` for those.
     public func closed() async throws {
         try await ffi.closed()
@@ -138,7 +143,8 @@ public final class Session: Sendable {
         ffi.cancel(code: code)
     }
 
-    /// Request a draining close now; await `closed()` for its result.
+    /// Request a draining close now; await `closed()` for its result. After `cancel()`
+    /// there is nothing to drain, and `closed()` throws the cancel's error.
     /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
     /// Lite versions and IETF wait only for transport ACKs.
     public func shutdown() {

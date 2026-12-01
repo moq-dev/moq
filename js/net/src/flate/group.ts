@@ -18,11 +18,11 @@ export interface Stored {
 // Class identity keeps reactive equality from reading the lazy payload getter.
 class SliceFrame implements Frame {
 	readonly timestamp: Timestamp;
-	readonly arrived: Instant | undefined;
+	readonly created: Instant | undefined;
 	#read: () => Uint8Array;
-	constructor(timestamp: Timestamp, arrived: Instant | undefined, read: () => Uint8Array) {
+	constructor(timestamp: Timestamp, created: Instant | undefined, read: () => Uint8Array) {
 		this.timestamp = timestamp;
-		this.arrived = arrived;
+		this.created = created;
 		this.#read = read;
 	}
 	get payload(): Uint8Array {
@@ -83,7 +83,7 @@ export class Compression {
 		const entry: Entry = { index: this.#next++, slice };
 		this.#frames.push(entry);
 		this.#pending.push(entry);
-		const result = new SliceFrame(frame.timestamp, frame.arrived, () => this.#inflate(entry));
+		const result = new SliceFrame(frame.timestamp, frame.created, () => this.#inflate(entry));
 		slices.set(result, slice);
 		return result;
 	}

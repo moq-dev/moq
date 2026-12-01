@@ -183,8 +183,11 @@ for (const version of [Lite.DRAFT_06, Lite.DRAFT_07]) {
 		await expect(TrackInfo.decode(await framed(fields(version, 0, 0, UNSAFE)), version)).rejects.toThrow(
 			RangeError,
 		);
-		const decode = frameDecoder({ scale: Timescale.NANO });
-		expect(() => decode(new Cursor(fields(version, UNSAFE << 1n, 0), version))).toThrow(RangeError);
+		// Lite-06's deltas are dropped unread, so only lite-07's reach a timestamp.
+		if (version === Lite.DRAFT_07) {
+			const decode = frameDecoder({ scale: Timescale.NANO, lengthFirst: true, frameStart: 1 });
+			expect(() => decode(new Cursor(fields(version, 1, UNSAFE), version))).toThrow(RangeError);
+		}
 	});
 }
 

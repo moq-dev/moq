@@ -540,7 +540,7 @@ async fn the_same_identity_within_the_follow_continues() {
 		.with_publisher(origin.consume())
 		.with_reconnect(false);
 	let url: url::Url = relay.url.parse().unwrap();
-	let connection = client.connect(url.clone()).established().await.unwrap();
+	let connection = client.connect(url.clone()).await.unwrap();
 	let mut export = export_with(&relay, &lite07, &["--follow", "4s"]);
 	let output = export.output.clone();
 
@@ -572,7 +572,7 @@ async fn the_same_identity_within_the_follow_continues() {
 		.await
 		.expect("the relay observes the lost publication");
 	let mark = output.lock().unwrap().len().next_multiple_of(188);
-	let connection = client.connect(url).established().await.unwrap();
+	let connection = client.connect(url).await.unwrap();
 	let back = kio::clock::timeout(TIMEOUT, relay.origin.follow("demo", None).unwrap().available())
 		.await
 		.expect("the relay observes the returning publication")

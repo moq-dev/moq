@@ -719,6 +719,13 @@ export interface ResumeSource {
 	 */
 	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * The next skip any copy of the track declared, one the front served before too, that `report`
+	 * has yet to report, as it reports it.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined;
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
@@ -892,6 +899,12 @@ export const hooks: {
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
+	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
+	/** The next datagram with the key a legacy hop delivered it under, if one did. */
+	recvDatagramWire: (
+		consumer: datagram.Consumer,
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
@@ -1037,10 +1050,17 @@ export const hooks: {
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
 	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
 	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
 		producer: Producer,
-		served: { start?: bigint | null; requested?: bigint; resolved?: boolean; restated?: boolean },
+		served: {
+			start?: bigint | null;
+			requested?: bigint;
+			resolved?: boolean;
+			restated?: boolean;
+			feed?: readonly Run[];
+		},
 	) => void;
 	/**
 	 * Mark the start a pre-07 copy's wire subscription declared as placed afresh by an update since:
@@ -1338,6 +1358,12 @@ export const hooks: {
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */
 	reportedRuns: (subscriber: Subscriber) => number;
+	/**
+	 * Record `key` as final in `reported` when `subscriber` is already tracking drops, so a front's
+	 * copy coalesces each handed-out group with the skipped runs between them. Mirrors the Rust
+	 * `Subscriber::settle_if_dropping`.
+	 */
+	settleIfDropping: (subscriber: Subscriber, key: bigint) => void;
 	/** Whether the subscriber already handed out group `key`, or no longer expects it. */
 	handedOut: (subscriber: Subscriber, key: bigint) => boolean;
 	/**
@@ -1695,6 +1721,12 @@ export const hooks: {
 	datagramInfo: () => {
 		throw new Error("datagram module not loaded");
 	},
+	writeDatagramWire: () => {
+		throw new Error("datagram module not loaded");
+	},
+	recvDatagramWire: () => {
+		throw new Error("datagram module not loaded");
+	},
 	observeDatagrams: () => {
 		throw new Error("datagram module not loaded");
 	},
@@ -1963,6 +1995,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	reportedRuns: () => {
+		throw new Error("track.ts not loaded");
+	},
+	settleIfDropping: () => {
 		throw new Error("track.ts not loaded");
 	},
 	handedOut: () => {

@@ -12,10 +12,10 @@ async function measure(tracks: number, readers: number): Promise<{ join: number;
 	const start = performance.now();
 	for (let i = 0; i < 256; i++) {
 		for (const [index, producer] of producers.entries()) {
-			// A scale-less datagram's timestamp is its sequence.
-			producer.append(Timestamp.unscaled(i), payload);
+			// A scale-less datagram's timestamp is its bare key.
+			producer.write({ timestamp: Timestamp.unscaled(i), payload });
 			for (const consumer of consumers[index]) {
-				if ((await consumer.recv())?.sequence !== BigInt(i)) throw new Error("missing datagram");
+				if ((await consumer.recv())?.timestamp.key !== BigInt(i)) throw new Error("missing datagram");
 			}
 		}
 	}

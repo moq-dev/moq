@@ -51,8 +51,10 @@ m1 quest on 2026-10-22.
   over moq-transport stays unchecked, which
   [moq-dev/moq#9028](https://github.com/moq-dev/moq/pull/9028) overturned:
   a group received over moq-transport is checked too, since its time is its
-  Group ID, and only a moq-lite-05/06 copy keeps its timestamps unchecked,
-  so "serves both on" becomes "serves it on".
+  Group ID, and since [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
+  a moq-lite-05/06 copy carries no timestamps at all, arriving untimed with
+  timed tracks included, so the unchecked sentence and "serves both on" go,
+  replaced by that.
   And [moq-dev/moq#8432](https://github.com/moq-dev/moq/pull/8432) (rind 0.4)
   deleted `UnsupportedCpu` and `cpu::check`, and made `provider()` return
   `Provider` and `install_default()` return `()`, none of which any release

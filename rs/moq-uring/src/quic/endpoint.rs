@@ -18,7 +18,7 @@
 //! adopted as a member of a steered `SO_REUSEPORT` group (one worker per core
 //! on one port; see [`udp::Bound`](crate::udp::Bound)) brings its slot along,
 //! and every id the endpoint issues then names that shard
-//! (`moq_quic::RandomConnectionIdGenerator::set_shard`), so the kernel keeps
+//! (`kuic::RandomConnectionIdGenerator::set_shard`), so the kernel keeps
 //! delivering a connection's packets to the worker that owns it. Dials
 //! through the endpoint carry it too, which is what steers a cluster peer's
 //! responses back to the dialing worker.
@@ -56,6 +56,14 @@ pub struct Config {
 	/// endpoints sharing it reset each other's, so only share it behind one
 	/// address that routes by connection ID.
 	pub reset_secret: Option<[u8; 32]>,
+
+	/// The provider the endpoint's reset and connection ID keys run on, or `None` for the
+	/// [`server`](Self::server) config's, else the process default, which rind becomes when
+	/// none is installed.
+	///
+	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
+	/// endpoint's dials use.
+	pub provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -67,6 +75,7 @@ impl std::fmt::Debug for Config {
 			.field("backlog", &self.backlog)
 			.field("handshake", &self.handshake)
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
+			.field("provider", &self.provider)
 			.finish()
 	}
 }
@@ -79,6 +88,7 @@ impl Default for Config {
 			backlog: 1024,
 			handshake: Default::default(),
 			reset_secret: None,
+			provider: None,
 		}
 	}
 }

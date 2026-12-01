@@ -118,16 +118,17 @@ export class ObjectDatagram {
 
 /**
  * Encode a datagram the way a publisher sends it: Object 0 of a group that has no other, so it
- * ends its group, without properties.
+ * ends its group, without properties. The Group ID is `wire`, the key the datagram carried on a
+ * legacy hop, else its timestamp's value, as a group is keyed by its start.
  */
 export async function encodeDatagram(
 	datagram: Datagram,
-	options: { trackAlias: bigint; publisherPriority: number },
+	options: { trackAlias: bigint; publisherPriority: number; wire?: bigint },
 	version: IetfVersion,
 ): Promise<Uint8Array> {
 	return new ObjectDatagram({
 		trackAlias: options.trackAlias,
-		groupId: datagram.sequence,
+		groupId: options.wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value),
 		publisherPriority: options.publisherPriority,
 		endOfGroup: true,
 		body: { payload: datagram.payload },

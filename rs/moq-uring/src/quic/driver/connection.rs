@@ -7,8 +7,8 @@ use std::rc::{Rc, Weak};
 use std::task::{Poll, ready};
 
 use bytes::{Buf, Bytes};
-use moq_quic::endpoint::ConnectionHandle;
-use moq_quic::stream::Dir;
+use kuic::endpoint::ConnectionHandle;
+use kuic::stream::Dir;
 
 use super::super::{Error, VarInt};
 use super::{endpoint, recv, send};
@@ -33,11 +33,11 @@ const TRAINS_PER_TURN: usize = 4;
 ///
 /// The connection and the bookkeeping live in separate `RefCell`s so a stream
 /// operation can mutate the connection, drop that borrow, and then read the
-/// terminal error without ever holding both. moq-quic owns every handle's wait
+/// terminal error without ever holding both. kuic owns every handle's wait
 /// and the driver's transmit wait; the bookkeeping is the driver's ingress wake
 /// and the close.
 pub(crate) struct Inner {
-	pub(crate) conn: RefCell<moq_quic::connection::Connection>,
+	pub(crate) conn: RefCell<kuic::connection::Connection>,
 	/// Updated by packet ingress and egress, so readers never wake the worker to sample.
 	pub(crate) wire: moq_net::transport::Wire,
 	/// The session's probe target, read before every egress, or `None` when the congestion
@@ -62,9 +62,9 @@ pub(crate) struct State {
 
 	/// How far the connection's end has reached the handles' `poll_closed`.
 	///
-	/// A latch of its own rather than moq-quic's `poll_closed`, which resolves a
+	/// A latch of its own rather than kuic's `poll_closed`, which resolves a
 	/// close before its CONNECTION_CLOSE is sent. Only the driver knows when the
-	/// CONNECTION_CLOSE is staged on the socket, which moq-quic cannot see, and
+	/// CONNECTION_CLOSE is staged on the socket, which kuic cannot see, and
 	/// a caller may stop driving the worker the moment `poll_closed` resolves,
 	/// so publishing earlier would leave the packet unsent.
 	end: End,
@@ -76,11 +76,11 @@ enum End {
 	/// `poll_closed` pends: the connection is open, or it owes the peer a
 	/// CONNECTION_CLOSE the driver has yet to stage (see `Driver::publish_close`).
 	Open,
-	/// moq-quic's reason, published by the driver, which runs out the drain.
+	/// kuic's reason, published by the driver, which runs out the drain.
 	Closed(Error),
 	/// Failed from outside (the socket died, or the worker dropped the driver): the
 	/// driver stops where it stands rather than wait out a drain it could never
-	/// transmit. Its reason wins over moq-quic's, which cannot take it, unless one
+	/// transmit. Its reason wins over kuic's, which cannot take it, unless one
 	/// was already published.
 	Dead(Error),
 }
@@ -133,10 +133,10 @@ impl State {
 
 impl Inner {
 	/// The terminal error, if the connection has one: the driver's own failure,
-	/// which wins, or why moq-quic lost it.
+	/// which wins, or why kuic lost it.
 	///
 	/// Unlike the handle's `poll_closed`, a local close counts from the moment it
-	/// was asked for, as moq-quic's stream waits already fail by then.
+	/// was asked for, as kuic's stream waits already fail by then.
 	pub(crate) fn closed(&self) -> Option<Error> {
 		if let Some(err) = self.state.borrow().published() {
 			return Some(err.clone());
@@ -144,9 +144,9 @@ impl Inner {
 		self.conn.borrow().error().cloned().map(Error::from)
 	}
 
-	/// The terminal error, for a wait moq-quic failed with `ConnectionLost`.
+	/// The terminal error, for a wait kuic failed with `ConnectionLost`.
 	pub(crate) fn lost(&self) -> Error {
-		self.closed().expect("moq-quic reported the connection lost")
+		self.closed().expect("kuic reported the connection lost")
 	}
 
 	/// Count a new connection or stream handle.
@@ -173,7 +173,7 @@ impl Inner {
 	/// Terminate from outside (the socket died): everything fails with `err`,
 	/// and the driver exits on its next poll.
 	///
-	/// moq-quic takes no foreign error, so it is closed as well, which wakes
+	/// kuic takes no foreign error, so it is closed as well, which wakes
 	/// every handle parked in it; they then report `err`, which wins.
 	pub(crate) fn fail(&self, err: Error) {
 		let reason = err.to_string();
@@ -250,7 +250,7 @@ impl Connection {
 	/// or among the ungrouped streams without a group.
 	///
 	/// Never blocks: a full buffer drops the oldest datagram of the lowest-priority group,
-	/// see [`moq_quic::connection::Datagrams::send`]. A [`Bytes`] payload, or a chain of them, is queued
+	/// see [`kuic::connection::Datagrams::send`]. A [`Bytes`] payload, or a chain of them, is queued
 	/// without copying.
 	///
 	/// # Panics
@@ -262,7 +262,7 @@ impl Connection {
 		let sent = self.shared.conn.borrow_mut().datagrams().send(data, options.to_quic());
 		match sent {
 			Ok(()) => {}
-			Err(moq_quic::send::Error::TooLarge) => return Err(send::Error::TooLarge),
+			Err(kuic::send::Error::TooLarge) => return Err(send::Error::TooLarge),
 			Err(_) => return Err(send::Error::Unsupported),
 		}
 		Ok(())
@@ -288,7 +288,7 @@ impl Connection {
 	}
 
 	/// The connection's statistics.
-	pub fn stats(&self) -> moq_quic::connection::Stats {
+	pub fn stats(&self) -> kuic::connection::Stats {
 		self.shared.conn.borrow().stats()
 	}
 
@@ -330,7 +330,7 @@ impl Connection {
 	}
 
 	/// Start `keep_alive`, replacing any running; see
-	/// [`moq_quic::connection::Connection::set_keep_alive`].
+	/// [`kuic::connection::Connection::set_keep_alive`].
 	pub fn set_keep_alive(&self, keep_alive: crate::quic::KeepAlive) -> Result<(), crate::quic::KeepAliveError> {
 		self.shared
 			.conn
@@ -339,7 +339,7 @@ impl Connection {
 	}
 
 	/// Wait until the keep-alive's stale signal differs from `stale`; see
-	/// [`moq_quic::connection::Connection::poll_stale`].
+	/// [`kuic::connection::Connection::poll_stale`].
 	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> std::task::Poll<bool> {
 		self.shared.conn.borrow_mut().poll_stale(waiter, stale)
 	}
@@ -382,7 +382,7 @@ impl Clone for Connection {
 /// Build a connection's shared state and its driver.
 ///
 /// The driver future does timers, the close, and egress; ingress arrives
-/// from the endpoint's demux task, which feeds moq-quic directly and
+/// from the endpoint's demux task, which feeds kuic directly and
 /// [kicks](Inner::kick) the driver. The caller spawns the future and reclaims
 /// the connection's bookkeeping once it resolves.
 pub(crate) fn launch(
@@ -390,7 +390,7 @@ pub(crate) fn launch(
 	socket: Rc<udp::Socket>,
 	endpoint: Weak<endpoint::Inner>,
 	key: ConnectionHandle,
-	conn: moq_quic::connection::Connection,
+	conn: kuic::connection::Connection,
 ) -> (Shared, impl Future<Output = ()> + use<>) {
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
@@ -530,7 +530,7 @@ impl Connection {
 	}
 
 	/// Ask the peer to end every stream it may still send on, except `keep`, and wait until it
-	/// has, as [`moq_quic::connection::Connection::poll_quiesce`] does.
+	/// has, as [`kuic::connection::Connection::poll_quiesce`] does.
 	pub(crate) fn poll_quiesce(
 		&self,
 		waiter: &kio::Waiter,
@@ -545,7 +545,7 @@ impl Connection {
 	}
 
 	/// Give up a quiesce that is not ready, as
-	/// [`moq_quic::connection::Connection::abandon_quiesce`] does.
+	/// [`kuic::connection::Connection::abandon_quiesce`] does.
 	pub(crate) fn abandon_quiesce(&self, code: VarInt, keep: &[crate::quic::stream::Id]) {
 		self.shared.conn.borrow_mut().abandon_quiesce(code, keep);
 	}
@@ -647,7 +647,7 @@ impl std::fmt::Debug for Connection {
 	}
 }
 
-/// A snapshot of moq-quic's metrics for moq-net.
+/// A snapshot of kuic's metrics for moq-net.
 struct Stats {
 	bytes_lost: u64,
 	streams_evicted: u64,
@@ -698,7 +698,7 @@ impl moq_net::transport::Metrics for Stats {
 
 /// The per-connection task: endpoint events, the connection's loss, timers,
 /// and packets out. Packets in come from the endpoint's demux task, which feeds
-/// moq-quic directly and kicks this driver; what the handles queue wakes it
+/// kuic directly and kicks this driver; what the handles queue wakes it
 /// through `poll_transmit`.
 struct Driver {
 	shared: Shared,
@@ -719,7 +719,7 @@ struct Driver {
 /// drive the connection again, so every handle fails rather than pending.
 /// After a normal end the terminal error is already set, and this keeps it.
 ///
-/// Failing from outside closes moq-quic too, which wakes every handle parked
+/// Failing from outside closes kuic too, which wakes every handle parked
 /// in its waits.
 impl Drop for Driver {
 	fn drop(&mut self) {
@@ -756,9 +756,9 @@ impl Driver {
 			}
 			// A closed connection still owes the peer its CONNECTION_CLOSE
 			// (and a retransmit for each packet that arrives after), so the
-			// driver runs until moq-quic says the drain is over.
+			// driver runs until kuic says the drain is over.
 			if self.shared.conn.borrow().is_drained() {
-				// A close moq-quic never managed to send (the server's
+				// A close kuic never managed to send (the server's
 				// anti-amplification limit can withhold it) ends here too.
 				self.publish_close();
 				return Poll::Ready(());
@@ -804,7 +804,7 @@ impl Driver {
 		}
 	}
 
-	/// Learn whether moq-quic lost the connection, and publish why.
+	/// Learn whether kuic lost the connection, and publish why.
 	///
 	/// A loss that owes the peer a CONNECTION_CLOSE is published once the
 	/// driver has staged it, so a caller that stops driving the worker the
@@ -848,7 +848,7 @@ impl Driver {
 				Err(err) => return Poll::Ready(err),
 			}
 			// The budget is spent: requeue behind the next reap, once per turn.
-			// If moq-quic is drained by then, that poll costs one empty acquire
+			// If kuic is drained by then, that poll costs one empty acquire
 			// and then parks normally.
 			if self.trains == TRAINS_PER_TURN {
 				self.shared.owner.yield_turn(waiter.waker());
@@ -873,7 +873,7 @@ impl Driver {
 
 		let (transmit, closing) = {
 			let mut conn = self.shared.conn.borrow_mut();
-			// moq-quic packs every full datagram at the current MTU, which
+			// kuic packs every full datagram at the current MTU, which
 			// discovery can raise, so a train sized for any smaller one would
 			// outgrow the buffer.
 			let mtu = usize::from(conn.current_mtu());
@@ -889,7 +889,7 @@ impl Driver {
 			if let Some(probe) = &self.shared.probe {
 				conn.set_probe_target(probe.target().as_bps() / 8);
 			}
-			// moq-quic encrypts the train straight into the socket's buffer.
+			// kuic encrypts the train straight into the socket's buffer.
 			// Nothing to send registers us until the application queues
 			// something; paced, the timer re-polls us. Either way the buffer
 			// returns to the pool on drop.
@@ -905,7 +905,7 @@ impl Driver {
 		debug_assert_eq!(transmit.size, tx.len());
 
 		// A lone datagram is its own segment size, and the socket's GSO
-		// stride has to match what moq-quic actually packed.
+		// stride has to match what kuic actually packed.
 		let transmit = udp::Transmit {
 			to: transmit.remote,
 			segment: transmit.segment_size.unwrap_or(transmit.size),
@@ -915,7 +915,7 @@ impl Driver {
 		if let Err(err) = tx.send(transmit) {
 			return Poll::Ready(Err(Error::Io(err.to_string())));
 		}
-		// Staged, not implied by a flush that came back empty: moq-quic paces the close like
+		// Staged, not implied by a flush that came back empty: kuic paces the close like
 		// any other packet, so it can sit behind a pacing timer after it was asked for.
 		if closing {
 			self.publish_close();
@@ -925,7 +925,7 @@ impl Driver {
 }
 
 /// Copy the connection's cumulative counters to its wire, which stats read without polling it.
-pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &moq_quic::connection::Stats) {
+pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &kuic::connection::Stats) {
 	wire.set_sent_bytes(stats.udp_tx.bytes);
 	wire.set_received_bytes(stats.udp_rx.bytes);
 	wire.set_lost_bytes(stats.path.lost_bytes);

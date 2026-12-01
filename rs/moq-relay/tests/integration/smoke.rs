@@ -7,6 +7,7 @@
 //! "axum-only-advertises-bare-`webtransport`" bug that silently downgraded
 //! relay clients to moq-lite-02.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
@@ -155,10 +156,10 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -302,10 +303,10 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 		.expect("create hidden");
 	let track = hidden.broadcast().create_track("video", timed()).expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hidden".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 	// The relay's announce request carries the opt-in only on lite-07, so the publisher
@@ -410,7 +411,10 @@ async fn an_escaped_separator_crosses_the_relay_as_one_segment() {
 			.expect("create broadcast");
 		let track = route.broadcast().create_track("video", timed()).expect("create track");
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"escaped".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(0).unwrap(),
+				b"escaped".as_ref(),
+			))
 			.expect("append group");
 		group.finish().expect("finish group");
 		let (_pub_client, pub_connection) = kio::clock::timeout(
@@ -481,18 +485,15 @@ async fn relay_websocket_honors_server_version() {
 	let (port, web_handle) = spawn_versioned_relay(vec![allowed]).await;
 	let url: url::Url = format!("ws://127.0.0.1:{port}/smoke").parse().expect("parse url");
 
-	let excluded_result = kio::clock::timeout(
-		TIMEOUT,
-		client_version(Some(excluded)).connect(url.clone()).established(),
-	)
-	.await
-	.expect("excluded client connect timeout");
+	let excluded_result = kio::clock::timeout(TIMEOUT, client_version(Some(excluded)).connect(url.clone()))
+		.await
+		.expect("excluded client connect timeout");
 	assert!(
 		excluded_result.is_err(),
 		"WebSocket accepted excluded version {excluded} despite --server-version {allowed}"
 	);
 
-	let session = kio::clock::timeout(TIMEOUT, client_version(Some(allowed)).connect(url).established())
+	let session = kio::clock::timeout(TIMEOUT, client_version(Some(allowed)).connect(url))
 		.await
 		.expect("allowed client connect timeout")
 		.expect("allowed client connect failed");
@@ -605,10 +606,10 @@ async fn relay_websocket_root_path_upgrades() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -744,10 +745,10 @@ async fn internal_tcp_round_trip() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -853,10 +854,10 @@ async fn internal_unix_round_trip() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -940,10 +941,10 @@ async fn path_round_trip(version: moq_net::Version, pub_url: url::Url, sub_url: 
 		.expect("create broadcast");
 	let track = bc.broadcast().create_track("video", timed()).expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -1089,7 +1090,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 

@@ -5,6 +5,7 @@
 
 use crate::WithMax as _;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::{Version, origin, track};
@@ -223,7 +224,9 @@ async fn a_reset_group_is_fetched_whole() {
 		);
 
 		// Written after the reset: no stream carries them, but a FETCH does.
-		older.write_frame(older.at_start(), b"b".as_slice()).unwrap();
+		older
+			.write_frame(Frame::new(older.at_start(), b"b".as_slice()))
+			.unwrap();
 		older.finish().unwrap();
 		let mut fetched = kio::clock::timeout(Duration::from_secs(5), remote.fetch_group(0, None))
 			.await
@@ -434,14 +437,20 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 		}
 
 		// Unfinished, so its stream holds the only credit.
-		let held = track.create_group(track.key_time(2), b"held".as_slice()).unwrap();
+		let held = track
+			.create_group(Frame::new(track.key_time(2), b"held".as_slice()))
+			.unwrap();
 		assert_eq!(next!("the held group arrives").start, 2, "{version}");
 
 		// Late and below the held stream: it waits for credit it cannot make room for.
-		let late = track.create_group(track.key_time(0), b"late".as_slice()).unwrap();
+		let late = track
+			.create_group(Frame::new(track.key_time(0), b"late".as_slice()))
+			.unwrap();
 		late.finish().unwrap();
 
-		let newer = track.create_group(track.key_time(3), b"new".as_slice()).unwrap();
+		let newer = track
+			.create_group(Frame::new(track.key_time(3), b"new".as_slice()))
+			.unwrap();
 		newer.finish().unwrap();
 		// Lite-07 drops the late group as OLD when the newer one takes its place, and this
 		// reader, whose budget still covers it, asks for it again on a request of its own. That
@@ -503,16 +512,22 @@ async fn a_shed_late_group_lets_a_newer_group_through() {
 		}
 
 		// Unfinished, so its stream holds the only credit.
-		let held = track.create_group(track.key_time(3), b"held".as_slice()).unwrap();
+		let held = track
+			.create_group(Frame::new(track.key_time(3), b"held".as_slice()))
+			.unwrap();
 		assert_eq!(next!("the held group arrives").start, 3, "{version}");
 
 		// Group 1 waits for credit it cannot make room for, and group 0 ranks below it.
 		for key in [1, 0] {
-			let late = track.create_group(track.key_time(key), b"late".as_slice()).unwrap();
+			let late = track
+				.create_group(Frame::new(track.key_time(key), b"late".as_slice()))
+				.unwrap();
 			late.finish().unwrap();
 		}
 
-		let newer = track.create_group(track.key_time(4), b"new".as_slice()).unwrap();
+		let newer = track
+			.create_group(Frame::new(track.key_time(4), b"new".as_slice()))
+			.unwrap();
 		newer.finish().unwrap();
 		assert_eq!(
 			next!("the newer group waits behind the late ones").start,
@@ -632,17 +647,25 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 		let mut subscriber = remote.track("0").unwrap().subscribe(prefs).await.unwrap();
 
 		// Group 7 finishes, so its stream waits for the acknowledgement; group 10 holds the other.
-		let closing = track.create_group(track.key_time(7), b"closing".as_slice()).unwrap();
+		let closing = track
+			.create_group(Frame::new(track.key_time(7), b"closing".as_slice()))
+			.unwrap();
 		closing.finish().unwrap();
-		let held = track.create_group(track.key_time(10), b"held".as_slice()).unwrap();
+		let held = track
+			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
+			.unwrap();
 		kio::clock::sleep(SETTLE).await;
 
 		// Ranked above group 7 but below group 10: it can only wait for group 7's credit.
-		let late = track.create_group(track.key_time(8), b"late".as_slice()).unwrap();
+		let late = track
+			.create_group(Frame::new(track.key_time(8), b"late".as_slice()))
+			.unwrap();
 		late.finish().unwrap();
 		kio::clock::sleep(SETTLE).await;
 
-		let newer = track.create_group(track.key_time(11), b"new".as_slice()).unwrap();
+		let newer = track
+			.create_group(Frame::new(track.key_time(11), b"new".as_slice()))
+			.unwrap();
 		newer.finish().unwrap();
 
 		loop {

@@ -113,8 +113,8 @@ for f in "$SOURCE_DIR"/moq/*.go; do
 done
 
 # Dual-license files lifted from the workspace root, plus the BSD notice of the
-# vendored Opus (rs/moq-opus) that moq-ffi links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/moq-opus/LICENSE:LICENSE-OPUS; do
+# vendored Opus (rs/kopus) that moq-ffi links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/kopus/LICENSE:LICENSE-OPUS; do
     src="$WORKSPACE_DIR/${license%%:*}"
     [[ -f "$src" ]] || {
         echo "Error: missing $src" >&2

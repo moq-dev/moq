@@ -39,10 +39,11 @@
 //! - **Live position**: largest group / live edge comes only from an open upstream
 //!   subscription (`SUBSCRIBE_OK`); a copy with none open waits, and a partial group hit still
 //!   asks upstream for missing frames.
-//! - **Group expiry**: groups never overlap in time (frames within a group may reorder for
-//!   B-frames). Expire a group by timestamp (from `GROUP_END` once whole, else lowest timestamp
-//!   known in any higher group) and by wall clock once its successor arrived longer ago than
-//!   the budget; the latest group never expires.
+//! - **Group expiry**: groups never overlap in time. Transport timestamps within a group never
+//!   decrease. Payload formats can carry presentation offsets for B-frames. Expire a group by
+//!   timestamp (from `GROUP_END` once whole, else lowest timestamp known in any higher group)
+//!   and by wall clock once its successor arrived longer ago than the budget. The latest group
+//!   never expires.
 //! - **Route switch**: for the same identity, split at one boundary (largest group any copy
 //!   holds, past its contiguous frames): the new subscription starts there while the old caps
 //!   there and drains below within budget, delivering each frame once from whichever arrives
@@ -87,7 +88,7 @@
 //! Standalone caches expose [`cache::Pool::poll`]. Frame read/write methods
 //! clear their expiration timestamp for the next cleanup pass. Datagram tracks keep a
 //! short buffer and no cache; model read/write APIs take no time argument, though a frame write stamps
-//! its arrival from the ambient clock ([`frame::Frame::arrived`]).
+//! its arrival from the ambient clock ([`frame::Frame::created`]).
 //!
 //! Both drivers implement [`time::Driver`]. `moq-uring` drives thread-local
 //! transports on its own timer heap. Tests advance time by supplying a later

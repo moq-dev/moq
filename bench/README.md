@@ -326,7 +326,7 @@ leaf under the user stack that entered it, so `sendmsg` and `recvmsg` cost
 lands on its caller; kernel frames themselves are discarded. A frameless libc
 leaf (`memcpy`, the syscall wrappers) hides only its direct caller.
 `cpu/cpu.folded` holds the stacks in flamegraph folded format, each rooted at
-the thread's role (`moq-quic-0..N` fold into `moq-quic`). `cpu/cpu.json`
+the thread's role (`kuic-0..N` fold into `kuic`). `cpu/cpu.json`
 counts samples per thread; its `sampled_cores` should track the host sampler's
 relay CPU, which shows the capture saw the whole process. A capture without
 resolved MoQ frames is refused.
@@ -453,7 +453,8 @@ run by default:
   report unsupported; historical frame-batch counts remain in the bisect report.
 
 Each `bench/fanout/<scenario>` crate builds against each base's and the current
-tree's own crates and lock, `BENCH_BUILD_JOBS` at a time, into
+tree's own crates and lock, with a feature selecting the group-write API that
+revision's moq-net has, `BENCH_BUILD_JOBS` at a time, into
 `target/bench/fanout/`, or
 `BENCH_FANOUT_TARGET` where a build cache might evict that during a long sweep. Each
 count pins the harness to one CPU (`BENCH_FANOUT_CPU`, by default the last
@@ -834,7 +835,7 @@ re-running its job in place deploys that attempt's upload.
 The table includes these measurements:
 
 - Rust Criterion mean ns per iteration; the history also keeps the confidence interval.
-  The `net-cpu` source and the moq-quic targets time thread CPU; the others
+  The `net-cpu` source and the kuic targets time thread CPU; the others
   time elapsed time. The Rust bench target jobs measure them with a short warmup
   and Criterion's quick mode. Per-group benchmark settings can override the default warmup. Quick estimates
   trade precision for nightly runtime; the paired comparison below assesses a change.
@@ -847,7 +848,7 @@ The table includes these measurements:
   (`just gh nightly rust-test` and `rust-test-apps`) run in release builds, one at a time, under
   nextest's `bench` profile, which keeps each test's output in a JUnit report;
   their series are named by package and test path, such as
-  `rust-test/moq-congestion/gcc/bench/benchmark_per_packet`. A test with no runnable
+  `rust-test/kongest/gcc/bench/benchmark_per_packet`. A test with no runnable
   path prints only `# benchmark skipped: REASON`; the report omits that capability
   skip while rejecting an empty table or missing measurements.
 - Shipping sizes, in bytes: the release artifacts and JS
@@ -988,6 +989,20 @@ swole sets. swole cannot see a CodSpeed bench's threads, so it counts each
 five times and records the median, with the least and most beside it; once the
 benches move to swole's own harness ([quest](/quest/m5/bench-harness.md)), one
 that runs alone counts once. Nothing gates on it.
+
+Instruction builds bypass the `mbx` Cargo shim, including both sides of a
+comparison and in the nightly workflow. They build into `target/instructions`
+(under `CARGO_TARGET_DIR` if set) to keep earlier shim-built objects out. The
+shim's learned incremental builds could change a count by up to 0.7% after a
+comment-only edit. Existing nightly instruction series rebaseline at the switch
+to plain Cargo, so a one-time shift at that commit can come from the build
+change alone.
+
+kuic's counted receive and send rows batch operations on warmed connections.
+The endpoint handshake row starts 64 fresh client/server pairs with plaintext
+crypto, with pair teardown outside the count. Compare the full counted
+`endpoint`, `receive`, `sent_packets`, and `streams` targets, including
+`connection_blocked`, against the PR's merge-base with `main`.
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's

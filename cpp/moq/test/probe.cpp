@@ -128,10 +128,10 @@ void datagram_tracks()
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
 	CHECK(!ok(stream->demand(), "stream demand")->wanted());
-	// A scale-less datagram track has no time: its timestamp is the unscaled sequence.
-	ok(producer->insert({7, moq::Timestamp{7, std::nullopt}, bytes("seven")}), "insert datagram");
+	// A scale-less datagram track has no time: its key is the bare unscaled timestamp.
+	ok(producer->write({moq::Timestamp{7, std::nullopt}, bytes("seven")}), "write datagram");
 	auto received = ok(consumer->recv().get(), "receive datagram");
-	CHECK(received && received->sequence == 7 && received->payload == bytes("seven"));
+	CHECK(received && received->payload == bytes("seven"));
 	CHECK(received->timestamp.value == 7 && !received->timestamp.scale);
 	consumer->cancel();
 	CHECK(!ok(producer->priority_changed(12).get(), "released demand"));
@@ -324,8 +324,10 @@ void minted_identity()
 	auto connecting = client->connect("https://" + addr);
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "lite-06 connect");
-	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
+	auto served = ok(serving.get(), "lite-06 request accept");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -440,8 +442,10 @@ int main()
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
-	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
+	auto served = ok(serving.get(), "request accept");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");

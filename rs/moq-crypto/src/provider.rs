@@ -1,41 +1,166 @@
-//! rind's rustls cryptography provider.
+//! The rustls cryptography provider the native transports run on.
 
 use std::sync::{Arc, LazyLock};
 
-/// A shared rustls crypto provider.
-pub type Provider = Arc<rustls::crypto::CryptoProvider>;
+use rustls::crypto::{
+	CryptoProvider,
+	hash::{Hash, HashAlgorithm},
+	tls13::{Hkdf, HkdfExpander, OkmBlock},
+};
 
-/// Return rind's rustls provider.
+/// A shared rustls crypto provider.
+pub type Provider = Arc<CryptoProvider>;
+
+/// Return rustls' process-default provider, first installing rind's when none is installed.
 ///
-/// The process default is not consulted, so TLS works whether or not one was installed.
+/// Every config the transports build reads this one handle, so a dial always runs on its
+/// endpoint's provider. Install yours with [`CryptoProvider::install_default`] before anything
+/// calls this, as rustls' own builders require: afterwards, rustls refuses another install.
 pub fn provider() -> Provider {
-	static PROVIDER: LazyLock<Provider> = LazyLock::new(|| {
-		let mut provider = rind_rustls::default_provider();
-		// Multipath QUIC needs each packet key to seal per path (RFC 10069 section 2.4)
-		for suite in &mut provider.cipher_suites {
-			*suite = crate::multipath::suite(*suite);
-		}
-		Arc::new(provider)
-	});
-	PROVIDER.clone()
+	if let Some(installed) = CryptoProvider::get_default() {
+		return installed.clone();
+	}
+	// Another thread may install first, which leaves the default set all the same.
+	let _ = per_path(rind_rustls::default_provider()).install_default();
+	CryptoProvider::get_default()
+		.expect("a default was just installed")
+		.clone()
+}
+
+/// Rebuild `provider`'s TLS 1.3 suites with QUIC packet keys that also seal per path, as multipath
+/// QUIC needs (RFC 10069 section 2.4), keeping its header protection and everything else.
+///
+/// [`provider`] installs rind's this way. Apply it to a rind-based provider you install yourself
+/// for multipath to stay available.
+pub fn per_path(mut provider: CryptoProvider) -> CryptoProvider {
+	for suite in &mut provider.cipher_suites {
+		*suite = crate::multipath::suite(*suite);
+	}
+	provider
+}
+
+/// Return a rind rustls provider, whatever the process installed.
+///
+/// For crypto that stays on rind. It is not the handle [`provider`] installs, so the transports
+/// never build on it.
+pub fn rind() -> Provider {
+	static RIND: LazyLock<Provider> = LazyLock::new(|| Arc::new(rind_rustls::default_provider()));
+	RIND.clone()
 }
 
 /// Install rind as rustls' process default, for consumers such as reqwest that read it.
 ///
 /// Keeps a provider the process already installed, which it is entitled to.
 pub fn install_default() {
-	let _ = Arc::unwrap_or_clone(provider()).install_default();
+	provider();
+}
+
+/// SHA-256, HMAC-SHA256, and HKDF-SHA256 from one of a provider's TLS 1.3 SHA-256 suites.
+///
+/// QUIC needs TLS13_AES_128_GCM_SHA256 for its Initial packets, so every provider a QUIC endpoint
+/// can run on has one.
+#[derive(Clone, Copy)]
+pub struct Sha256 {
+	hash: &'static dyn Hash,
+	hkdf: &'static dyn Hkdf,
+}
+
+impl Sha256 {
+	/// The primitives, or `None` when `provider` has no TLS 1.3 SHA-256 suite.
+	pub fn new(provider: &CryptoProvider) -> Option<Self> {
+		let suite = provider
+			.cipher_suites
+			.iter()
+			.filter_map(|suite| suite.tls13())
+			.find(|suite| suite.common.hash_provider.algorithm() == HashAlgorithm::SHA256)?;
+		Some(Self {
+			hash: suite.common.hash_provider,
+			hkdf: suite.hkdf_provider,
+		})
+	}
+
+	/// The SHA-256 digest of `data`.
+	pub fn hash(&self, data: &[u8]) -> [u8; 32] {
+		let mut out = [0; 32];
+		out.copy_from_slice(self.hash.hash(data).as_ref());
+		out
+	}
+
+	/// The HMAC-SHA256 of `data` under `key`.
+	///
+	/// A key longer than SHA-256's 64-byte block is hashed first, as RFC 2104 specifies.
+	pub fn hmac(&self, key: &[u8], data: &[u8]) -> [u8; 32] {
+		let key = match key.len() {
+			0..=64 => OkmBlock::new(key),
+			_ => OkmBlock::new(&self.hash(key)),
+		};
+		let mut out = [0; 32];
+		out.copy_from_slice(self.hkdf.hmac_sign(&key, data).as_ref());
+		out
+	}
+
+	/// HKDF-Extract of `secret` with an empty salt, ready to expand.
+	pub fn extract(&self, secret: &[u8]) -> Box<dyn HkdfExpander> {
+		self.hkdf.extract_from_secret(None, secret)
+	}
+}
+
+impl std::fmt::Debug for Sha256 {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Sha256").finish_non_exhaustive()
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use rustls::CipherSuite;
 
 	#[test]
-	fn provider_is_shared() {
-		assert!(Arc::ptr_eq(&provider(), &provider()));
+	fn rind_is_shared() {
+		assert!(Arc::ptr_eq(&rind(), &rind()));
+		// The first read installs rind, and every later read and install keeps that handle.
+		let first = provider();
+		assert!(CryptoProvider::get_default().is_some_and(|installed| Arc::ptr_eq(installed, &first)));
 		install_default();
-		// A second install keeps the first provider.
-		install_default();
+		assert!(Arc::ptr_eq(&provider(), &first));
+	}
+
+	/// The provider's primitives match rind's own, so keys and tokens derived from an unchanged
+	/// secret stay the same.
+	#[test]
+	fn sha256_matches_rind() {
+		use rind::{digest, hkdf, hmac};
+
+		let sha = Sha256::new(&rind()).unwrap();
+		let data = b"moq";
+		assert_eq!(sha.hash(data), digest::digest(&digest::SHA256, data).as_ref());
+
+		for key in [&[7u8; 32][..], &[9; 64], &[3; 100], &[]] {
+			let expected = hmac::sign(&hmac::Key::new(&hmac::HMAC_SHA256, key), b"onetwo");
+			assert_eq!(sha.hmac(key, b"onetwo"), expected.as_ref());
+		}
+
+		let secret = [5; 32];
+		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[]).extract(&secret).unwrap();
+		let mut expected = [0; 8];
+		prk.fill(&[b"label"], &mut expected).unwrap();
+		let mut actual = [0; 8];
+		sha.extract(&secret).expand_slice(&[b"label"], &mut actual).unwrap();
+		assert_eq!(actual, expected);
+	}
+
+	#[test]
+	fn sha256_needs_a_sha256_suite() {
+		let mut provider = (*rind()).clone();
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256);
+		// Any other SHA-256 suite serves.
+		assert!(Sha256::new(&provider).is_some());
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+		assert!(Sha256::new(&provider).is_none());
 	}
 }

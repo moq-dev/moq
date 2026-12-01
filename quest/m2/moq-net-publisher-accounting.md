@@ -11,7 +11,7 @@ Non-goals: removing or restricting `Producer::create_group` (public API stays no
 Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes):
 
 - ✅ Keep `Producer::create_group` and make `handlers == 0` (no `Requests` handle grabbed) immediately return `NotFound` for any key the live feed cannot fill (evicted groups, gaps past `finish()`), while leaving undeclared gaps on an open `create_group` producer pending until delivered, skipped, dropped, passed by `append_group`, or finished, and making `append_group` skip from `0` on the first append even if `create_group` ran earlier (rejected: breaking API restricting `Producer` to monotonic `append_group`/`write_frame` only and moving out-of-order creation onto `FillGroups`).
-- ✅ Place in `m2` gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md) and [lite07-finalize](/quest/m2/lite07-finalize.md) so formal verification checks the fixed state machine before `lite-07` freezes (rejected: parallel in `m2`; `m3`).
+- ✅ Place in `m2` gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md) and [lite07-finalize](/quest/m2/lite07-finalize.md) so formal verification checks the fixed state machine before `lite-07` freezes (rejected: parallel in `m2`; `m3`). Narrowed 2026-11-30 to the epic's cache and proven-gap soundness and per-range accounting children.
 - ✅ Absorb and replace `quest/m1/created-first-group-relay-parity.md` and `quest/m1/relayed-refused-fill-gap.md`, and close [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) (which left the no-handler case hanging and added legacy `lite-06` `Owed` workarounds).
 
 Caused by:
@@ -40,5 +40,3 @@ Public API: none (behavior fix making `handlers == 0` immediately report `NotFou
 ## Related
 
 - [A front's ordered reader reports a drop that lands with the group above it](/quest/m2/front-drop-with-next-group.md) - unblocked once direct and relayed readers report the same gaps
-- [Enforce proven lite-07 accounting, unified non-07 wait timer, and sound idle and live-join completion](/quest/m2/moq-net-proven-tail-and-idle.md) - sibling `TrackState` root-cause fix
-- [Test an oldest reader behind a relay copy a latest reader filled first](/quest/m4/time-keyed-warmed-relay-test.md) - appended-group parity test

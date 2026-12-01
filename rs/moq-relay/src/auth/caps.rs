@@ -1,8 +1,9 @@
-//! The bitrate caps a grant puts on a session, and the QUIC connection that holds it to them.
+//! The bitrate caps a grant puts on a session, and the transport that holds it to them.
 
 use std::{num::NonZeroU64, sync::Arc};
 
 use moq_auth::{Access, Grant, Rate};
+use moq_net::bandwidth::{Cap, Limit};
 
 /// Why a capped grant is refused: nothing under the session would hold it to the cap.
 pub(crate) const UNENFORCED: &str = "this transport cannot enforce bitrate caps";
@@ -52,14 +53,14 @@ impl Caps {
 
 	/// The QUIC limits that hold a connection to these caps: the relay receives what the
 	/// session publishes and sends what it subscribes to, in bytes rather than bits.
-	pub fn limits(&self) -> moq_quic::Limits {
+	pub fn limits(&self) -> kuic::Limits {
 		let rate = |cap: Option<Rate>| match cap {
-			None => moq_quic::Rate::Unlimited,
+			None => kuic::Rate::Unlimited,
 			Some(rate) => {
-				moq_quic::Rate::BytesPerSecond(NonZeroU64::new(rate.as_bps().div_ceil(8)).expect("a positive rate"))
+				kuic::Rate::BytesPerSecond(NonZeroU64::new(rate.as_bps().div_ceil(8)).expect("a positive rate"))
 			}
 		};
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.receive_rate = Some(rate(self.publish));
 		limits.send_rate = Some(rate(self.subscribe));
 		limits
@@ -73,23 +74,55 @@ impl std::fmt::Display for Caps {
 	}
 }
 
-/// Applies a session's caps to the QUIC connection carrying it, on whichever runtime
-/// drives that connection.
-///
-/// Only a transport that can hold a session to its caps has one, so a session without
-/// one refuses a capped grant at admission, in band, and at revalidation.
+/// The bitrate limits a gateway enforces on a session.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Limits {
+	/// The receive limit driven by an ingest gateway, or `None` if unsupported.
+	pub publish: Option<Limit>,
+	/// The send limit driven by an egress gateway, or `None` if unsupported.
+	pub subscribe: Option<Limit>,
+}
+
+/// Applies a session's caps to the transport carrying it.
 #[derive(Clone)]
-pub struct Pacer(Arc<dyn Fn(Caps) + Send + Sync>);
+pub(crate) enum Pacer {
+	Native(Arc<dyn Fn(Caps) + Send + Sync>),
+	Gateway(Limits),
+}
 
 impl Pacer {
 	/// Pace a live connection by calling `apply` with each new set of caps.
 	pub(crate) fn new(apply: impl Fn(Caps) + Send + Sync + 'static) -> Self {
-		Self(Arc::new(apply))
+		Self::Native(Arc::new(apply))
+	}
+
+	/// Whether every cap named by the grant has an enforcer.
+	pub(crate) fn supports(pacer: Option<&Self>, caps: Caps) -> bool {
+		match pacer {
+			None => !caps.is_capped(),
+			Some(Self::Native(_)) => true,
+			Some(Self::Gateway(limits)) => {
+				(caps.publish.is_none() || limits.publish.is_some())
+					&& (caps.subscribe.is_none() || limits.subscribe.is_some())
+			}
+		}
 	}
 
 	/// Hold the connection to `caps` from now on.
 	pub(crate) fn pace(&self, caps: Caps) {
-		(self.0)(caps)
+		let cap = |rate: Rate| Cap::new(moq_net::bandwidth::Rate::from_bps(rate.as_bps()));
+		match self {
+			Self::Native(apply) => apply(caps),
+			Self::Gateway(limits) => {
+				if let Some(limit) = &limits.publish {
+					limit.set(caps.publish.map(cap));
+				}
+				if let Some(limit) = &limits.subscribe {
+					limit.set(caps.subscribe.map(cap));
+				}
+			}
+		}
 	}
 }
 
@@ -158,14 +191,14 @@ mod tests {
 		let limits = caps.limits();
 		assert_eq!(
 			limits.receive_rate,
-			Some(moq_quic::Rate::BytesPerSecond(NonZeroU64::new(1_000_001).unwrap()))
+			Some(kuic::Rate::BytesPerSecond(NonZeroU64::new(1_000_001).unwrap()))
 		);
-		assert_eq!(limits.send_rate, Some(moq_quic::Rate::Unlimited));
+		assert_eq!(limits.send_rate, Some(kuic::Rate::Unlimited));
 		let one = Caps {
 			publish: None,
 			subscribe: rate(1),
 		}
 		.limits();
-		assert_eq!(one.send_rate, Some(moq_quic::Rate::BytesPerSecond(NonZeroU64::MIN)));
+		assert_eq!(one.send_rate, Some(kuic::Rate::BytesPerSecond(NonZeroU64::MIN)));
 	}
 }

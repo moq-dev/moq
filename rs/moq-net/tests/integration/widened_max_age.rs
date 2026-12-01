@@ -8,6 +8,7 @@
 //! fills below the start the publisher resolved from the budget.
 
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -98,7 +99,7 @@ impl Chain {
 		for key in 0..GROUPS {
 			let group = self
 				.source
-				.create_group(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..])
+				.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -259,10 +260,20 @@ async fn a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would() {
 		let mut wide = kio::clock::timeout(TIMEOUT, warm.subscribe(WIDE)).await.unwrap();
 		let got = kio::clock::timeout(TIMEOUT, received(&mut wide)).await.unwrap();
 		assert_eq!(got, want, "{version}: warm");
-		// The copy keeps the publisher's media time, lite-06's included, so the narrow
-		// reader finds the re-offered groups stale and takes none of them.
+		// Lite-07's copy keeps the publisher's media time, so the narrow reader finds the
+		// re-offered groups stale and takes none of them. A lite-06 copy carries none and ages a
+		// group by when it arrived, which was just now.
 		let late = kio::clock::timeout(TIMEOUT, received(&mut narrow)).await.unwrap();
-		assert_eq!(late, BTreeSet::new(), "{version}: what the narrow reader takes late");
+		let expected = match version {
+			VERSION => BTreeSet::new(),
+			_ => (2..6).collect(),
+		};
+		assert_eq!(late, expected, "{version}: what the narrow reader takes late");
+
+		// A newcomer after the re-offer landed reads what a cold relay gives it too.
+		let mut after = kio::clock::timeout(TIMEOUT, warm.subscribe(WIDE)).await.unwrap();
+		let got = kio::clock::timeout(TIMEOUT, received(&mut after)).await.unwrap();
+		assert_eq!(got, want, "{version}: a later newcomer");
 	}
 }
 
@@ -321,7 +332,7 @@ async fn wider_newcomers_after_the_first_pull_nothing_upstream() {
 	let source = broadcast.broadcast().create_track("video", timed()).unwrap();
 	for key in 0..GROUPS {
 		let group = source
-			.create_group(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..])
+			.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -379,7 +390,7 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 		route.announce().unwrap();
 		for key in 0..GROUPS {
 			let group = source
-				.create_group(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..])
+				.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}

@@ -26,14 +26,14 @@ if (!address || !protocol || !["publish", "subscribe"].includes(mode))
 
 // The subscriber's priority on `audio`, which the publisher waits to see before writing.
 const PRIORITY = 17;
-// Past 2^53, so a lossy number conversion anywhere on the path shows.
+// The largest timestamp a JavaScript number holds, so a lossy conversion anywhere on the path shows.
 const AUDIO = [
-	{ sequence: 1n, micros: 1_234_567, payload: [1, 2, 3] },
-	{ sequence: (1n << 53n) + 1n, micros: 2_000_000, payload: [4, 5] },
+	{ micros: 1_234_567, payload: [1, 2, 3] },
+	{ micros: Number.MAX_SAFE_INTEGER, payload: [4, 5] },
 ];
 const EVENTS = [
-	{ sequence: 0n, payload: [...new TextEncoder().encode("hello")] },
-	{ sequence: 7n, payload: [] },
+	{ key: 0n, payload: [...new TextEncoder().encode("hello")] },
+	{ key: 7n, payload: [] },
 ];
 const FRAME = { millis: 5, payload: [9] };
 
@@ -59,7 +59,7 @@ const lines = (async function* () {
 	}
 })();
 
-/** `count` datagrams from `track`, sorted by sequence. */
+/** `count` datagrams from `track`, sorted by timestamp. */
 async function recvAll(track: Moq.Datagram.Consumer, count: number): Promise<Moq.Datagram.Datagram[]> {
 	const got = [];
 	while (got.length < count) {
@@ -67,7 +67,7 @@ async function recvAll(track: Moq.Datagram.Consumer, count: number): Promise<Moq
 		assert(datagram, `${track.name} ended early`);
 		got.push(datagram);
 	}
-	return got.sort((a, b) => (a.sequence < b.sequence ? -1 : 1));
+	return got.sort((a, b) => a.timestamp.value - b.timestamp.value);
 }
 
 async function expectLine(want: string) {
@@ -89,18 +89,10 @@ try {
 
 		await expectLine("send");
 		while (audio.priority.peek() !== PRIORITY) await audio.priority.changed();
-		for (const { sequence, micros, payload } of AUDIO)
-			audio.insert({
-				sequence,
-				timestamp: Moq.Time.Timestamp.fromMicros(micros),
-				payload: new Uint8Array(payload),
-			});
-		for (const { sequence, payload } of EVENTS)
-			events.insert({
-				sequence,
-				timestamp: Moq.Time.Timestamp.unscaled(sequence),
-				payload: new Uint8Array(payload),
-			});
+		for (const { micros, payload } of AUDIO)
+			audio.write({ timestamp: Moq.Time.Timestamp.fromMicros(micros), payload: new Uint8Array(payload) });
+		for (const { key, payload } of EVENTS)
+			events.write({ timestamp: Moq.Time.Timestamp.unscaled(key), payload: new Uint8Array(payload) });
 		track.writeFrame({
 			timestamp: Moq.Time.Timestamp.fromMillis(FRAME.millis),
 			payload: new Uint8Array(FRAME.payload),
@@ -142,16 +134,14 @@ try {
 		const audioGot = await recvAll(audio, AUDIO.length);
 		for (const [i, want] of AUDIO.entries()) {
 			const got = audioGot[i];
-			assert.equal(got.sequence, want.sequence, "audio sequence");
 			assert.equal(got.timestamp?.asMicros(), want.micros, "audio timestamp");
 			assert.deepEqual([...got.payload], want.payload, "audio payload");
 		}
 		const eventsGot = await recvAll(events, EVENTS.length);
 		for (const [i, want] of EVENTS.entries()) {
 			const got = eventsGot[i];
-			assert.equal(got.sequence, want.sequence, "events sequence");
 			assert.equal(got.timestamp.scale, undefined, "an untimed datagram's timestamp is unscaled");
-			assert.equal(got.timestamp.value, Number(want.sequence), "an unscaled timestamp is its sequence");
+			assert.equal(got.timestamp.key, want.key, "an unscaled timestamp is its bare key");
 			assert.deepEqual([...got.payload], want.payload, "events payload");
 		}
 		const group = await track.recvGroup();
