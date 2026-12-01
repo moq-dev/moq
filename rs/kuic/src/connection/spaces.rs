@@ -359,9 +359,6 @@ pub(super) struct LostPacket {
 	pub(super) ecn_path: Option<u64>,
 	/// The generation of the path whose controller answered its loss, if one did
 	pub(super) congestion_path: Option<u64>,
-	/// The largest packet acknowledged when it was declared lost, which measures how far it was
-	/// overtaken if it arrives after all
-	pub(super) largest_acked: u64,
 }
 
 /// Retransmittable data queue

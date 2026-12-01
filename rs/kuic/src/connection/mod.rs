@@ -1998,6 +1998,7 @@ impl<R: Route> Conn<R> {
 		// Whether the largest acknowledged packet is new, and whether we still know when it was
 		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
 		// no RTT sample.
+		let largest_before = self.spaces[space].largest_acked_packet;
 		let (new_largest, largest_tracked) = {
 			let space = &mut self.spaces[space];
 			if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -2012,7 +2013,7 @@ impl<R: Route> Conn<R> {
 			}
 		};
 
-		if self.detect_spurious_loss(&ack, space) {
+		if self.detect_spurious_loss(&ack, space, largest_before) {
 			self.stats.path.spurious_congestion_events += 1;
 			self.path.congestion.on_spurious_loss();
 		}
@@ -2139,7 +2140,9 @@ impl<R: Route> Conn<R> {
 		Ok(())
 	}
 
-	fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId) -> bool {
+	/// `largest_before` is the largest packet acknowledged before this ACK, so how far past a
+	/// late packet the peer's ACKs had reached.
+	fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
 		let generation = self.path.generation();
 		let space = &mut self.spaces[space];
 
@@ -2161,7 +2164,8 @@ impl<R: Route> Conn<R> {
 					answered = true;
 					// The path delivered it this far behind a later packet, so a gap that deep is
 					// reordering there, not loss. The time threshold still bounds detection.
-					let overtaken = u32::try_from(lost.largest_acked - pn + 1).unwrap_or(u32::MAX);
+					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+					let overtaken = u32::try_from(overtaken).unwrap_or(u32::MAX);
 					self.path.reordering = cmp::max(self.path.reordering, overtaken);
 				}
 			}
@@ -2521,7 +2525,6 @@ impl<R: Route> Conn<R> {
 						time_sent: info.time_sent,
 						ecn_path: info.ecn.then_some(info.path_generation),
 						congestion_path: state.is_some().then_some(generation),
-						largest_acked: largest_acked_packet,
 					},
 				);
 			}

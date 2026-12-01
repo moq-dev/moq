@@ -5159,14 +5159,18 @@ fn reordering_a_late_ack_showed_is_no_loss_again() {
 	pair.latency = Duration::from_millis(10);
 	let (client_ch, server_ch) = pair.connect();
 	pair.drive();
-	// A PING that arrives just after the five sent behind it, once the server acknowledged them
+	// A PING overtaken by the five sent behind it, which the server acknowledges three and then
+	// two at a time, so the farthest reordering shows only after the loss is declared
 	let overtaken = |pair: &mut Pair| {
 		pair.client_conn_mut(client_ch).ping();
 		pair.drive_client();
 		let (_, ecn, held) = pair.server.inbound.pop_back().expect("the PING is in flight");
-		for _ in 0..5 {
-			pair.client_conn_mut(client_ch).ping();
-			pair.drive_client();
+		for burst in [3, 2] {
+			for _ in 0..burst {
+				pair.client_conn_mut(client_ch).ping();
+				pair.drive_client();
+			}
+			pair.time = pair.time.saturating_add(Duration::from_millis(1));
 		}
 		let (arrival, ..) = *pair.server.inbound.back().expect("the later PINGs are in flight");
 		pair.server
@@ -5183,7 +5187,7 @@ fn reordering_a_late_ack_showed_is_no_loss_again() {
 	let first = pair.client_conn_mut(client_ch).stats().path;
 	assert_eq!(
 		first.lost_packets, 1,
-		"five later packets acknowledged first declare it lost"
+		"three later packets acknowledged first declare it lost"
 	);
 	assert_eq!(first.spurious_congestion_events, 1, "it arrived after all");
 
