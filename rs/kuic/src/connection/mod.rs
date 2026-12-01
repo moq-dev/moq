@@ -2157,7 +2157,13 @@ impl<R: Route> Conn<R> {
 				if lost.ecn_path.is_some_and(|path| path != generation) {
 					space.on_prior_path_acked(ack.ecn);
 				}
-				answered |= lost.congestion_path == Some(generation);
+				if lost.congestion_path == Some(generation) {
+					answered = true;
+					// The path delivered it this far behind a later packet, so a gap that deep is
+					// reordering there, not loss. The time threshold still bounds detection.
+					let overtaken = u32::try_from(lost.largest_acked - pn + 1).unwrap_or(u32::MAX);
+					self.path.reordering = cmp::max(self.path.reordering, overtaken);
+				}
 			}
 		}
 
@@ -2403,7 +2409,7 @@ impl<R: Route> Conn<R> {
 		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
 		let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = self.config.packet_threshold as u64;
+		let packet_threshold = u64::from(self.path.reordering);
 		let mut size_of_lost_packets = 0u64;
 
 		// InPersistentCongestion: Determine if all packets in the time period before the newest
@@ -2515,6 +2521,7 @@ impl<R: Route> Conn<R> {
 						time_sent: info.time_sent,
 						ecn_path: info.ecn.then_some(info.path_generation),
 						congestion_path: state.is_some().then_some(generation),
+						largest_acked: largest_acked_packet,
 					},
 				);
 			}

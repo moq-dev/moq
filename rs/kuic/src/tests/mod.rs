@@ -5147,6 +5147,57 @@ fn late_ack_only_packet_is_no_spurious_loss() {
 	);
 }
 
+/// A packet overtaken by more than the packet threshold is declared lost, until its late ACK
+/// shows the path reorders that far: the same reordering again is no loss (RFC 9002 section
+/// 6.1.1), so a path that reorders stops reading as a lossy one
+#[test]
+fn reordering_a_late_ack_showed_is_no_loss_again() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	// The PING arrives a millisecond late, inside the time threshold of 9/8 RTT, which with no
+	// delay would bottom out at that millisecond
+	pair.latency = Duration::from_millis(10);
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	// A PING that arrives just after the five sent behind it, once the server acknowledged them
+	let overtaken = |pair: &mut Pair| {
+		pair.client_conn_mut(client_ch).ping();
+		pair.drive_client();
+		let (_, ecn, held) = pair.server.inbound.pop_back().expect("the PING is in flight");
+		for _ in 0..5 {
+			pair.client_conn_mut(client_ch).ping();
+			pair.drive_client();
+		}
+		let (arrival, ..) = *pair.server.inbound.back().expect("the later PINGs are in flight");
+		pair.server
+			.inbound
+			.push_back((arrival.saturating_add(Duration::from_millis(1)), ecn, held));
+		// The pair idles once no timer runs, with the ACK of the late PING still in flight; one
+		// more PING waits behind it
+		pair.drive();
+		pair.client_conn_mut(client_ch).ping();
+		pair.drive();
+	};
+
+	overtaken(&mut pair);
+	let first = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		first.lost_packets, 1,
+		"five later packets acknowledged first declare it lost"
+	);
+	assert_eq!(first.spurious_congestion_events, 1, "it arrived after all");
+
+	overtaken(&mut pair);
+	let second = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		second.lost_packets, first.lost_packets,
+		"the same reordering was declared lost again"
+	);
+	assert_eq!(second.congestion_events, first.congestion_events);
+	// The server never saw a gap it had to fill twice
+	assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
 #[test]
 fn connect_detects_mtu() {
 	let _guard = subscribe();

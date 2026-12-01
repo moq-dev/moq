@@ -58,6 +58,10 @@ pub(super) struct PathData {
 	/// Used in persistent congestion determination.
 	pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
 	pub(super) in_flight: InFlight,
+	/// How far past a packet an acknowledgement may reach before the packet counts as lost: the
+	/// configured packet threshold, raised to the farthest reordering a late ACK showed here
+	/// (RFC 9002 section 6.1.1)
+	pub(super) reordering: u32,
 	/// Number of the first packet sent on this path
 	///
 	/// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -114,6 +118,7 @@ impl PathData {
 			mtud,
 			first_packet_after_rtt_sample: None,
 			in_flight: InFlight::new(),
+			reordering: config.packet_threshold,
 			first_packet: None,
 			recovery_metrics: RecoveryMetrics::default(),
 			generation,
@@ -133,18 +138,20 @@ impl PathData {
 			mtud: prev.mtud.fork(),
 			first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
 			in_flight: InFlight::new(),
+			reordering: prev.reordering,
 			first_packet: None,
 			recovery_metrics: prev.recovery_metrics.clone(),
 			generation,
 		}
 	}
 
-	/// Resets RTT, congestion control, pacing and MTU states.
+	/// Resets RTT, reordering, congestion control, pacing and MTU states.
 	///
 	/// This is useful when it is known the underlying path has changed.
 	#[cfg(test)]
 	pub(super) fn reset(&mut self, now: Instant, seed: u64, config: &transport::Config) {
 		self.rtt = RttEstimator::new(config.initial_rtt);
+		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
 	}
