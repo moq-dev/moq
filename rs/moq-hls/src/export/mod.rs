@@ -2308,6 +2308,58 @@ mod tests {
 		drop((media, catalog, broadcast));
 	}
 
+	/// A request for a segment another request is still fetching, under either of its names,
+	/// shares that fetch: a metered source counts them once, while a later request fetches again.
+	#[tokio::test(start_paused = true)]
+	async fn concurrent_requests_share_one_segment_fetch() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let (catalog, media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
+
+		let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+		let consumer = origin.consume().with_stats(
+			registry
+				.tier(moq_net::stats::Tier::default())
+				.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer"))),
+		);
+		let bytes = || -> u64 {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.map(|(_, _, traffic)| traffic.bytes)
+				.sum()
+		};
+		let resolved = consumer.request("live", None).await.expect("the broadcast resolves");
+		let broadcaster = Broadcaster::spawned(moq_mux::Source::new(consumer, resolved), Config::default());
+		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
+		until_listed(&rendition, 2).await;
+		let id = |at| segments::Id {
+			generation: None,
+			tag: rendition.tag().to_string(),
+			at,
+		};
+		let (by_number, by_time) = (id(segments::At::Sequence(1)), id(segments::At::Pts(2_000)));
+
+		let before = bytes();
+		let alone = rendition.segment(&by_number).await.unwrap().expect("segment 1");
+		let once = bytes() - before;
+		assert!(once > 0, "a fetch counts");
+
+		let before = bytes();
+		let pending = rendition.start_segment(&by_number).unwrap().expect("listed");
+		let shared = rendition.segment(&by_time).await.unwrap().expect("segment 1");
+		assert_eq!(shared, alone);
+		assert_eq!(pending.await.unwrap().expect("segment 1"), alone);
+		assert_eq!(bytes() - before, once, "two overlapping requests fetched twice");
+
+		drop((media, catalog, broadcast));
+	}
+
 	// A fetched segment's last sample runs to where the next group starts, as its row says,
 	// rather than to a guess from the framerate.
 	#[tokio::test]

@@ -182,6 +182,9 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
+	// A cold server may have yet to index a segment another server listed, so give its index a
+	// moment rather than answering a spurious 404.
+	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
 	let response = media_result(rendition.segment(id).await, server, "segment not available");
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -693,6 +696,45 @@ mod tests {
 		}
 		assert_eq!(added, 1);
 		assert!(!replaced.is_closed(), "its publisher is still sending");
+	}
+
+	/// A server that has yet to index a segment another server listed waits for its index rather
+	/// than answering a spurious 404, while a listed segment answers at once.
+	#[tokio::test(start_paused = true)]
+	async fn a_segment_not_yet_indexed_waits_for_the_index() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
+		write_three_gops(&mut media);
+
+		let app = Server::new(origin.consume(), Default::default()).router();
+		wait_listed(
+			&app,
+			&format!("/live/@{AT}/video/video0/media.m3u8"),
+			"seg/c913b6a2.1.m4s",
+		)
+		.await;
+
+		// Segment 2 lists once the keyframe after it arrives.
+		let uri = format!("/live/@{AT}/video/video0/seg/c913b6a2.2.m4s");
+		let next = tokio::spawn({
+			let app = app.clone();
+			async move { oneshot(app, &uri).await }
+		});
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!next.is_finished(), "answered before the index reached it");
+		media.write(vp8_frame(6_000_000, true)).unwrap();
+		let response = next.await.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+
+		// A listed segment answers without waiting.
+		let start = kio::clock::now();
+		assert_eq!(
+			status(&app, &format!("/live/@{AT}/video/video0/seg/c913b6a2.1.m4s")).await,
+			StatusCode::OK
+		);
+		assert_eq!(start.elapsed(), Duration::ZERO, "a listed segment waited");
 	}
 
 	/// A failed media track answers every listing with an uncacheable error rather than ending it

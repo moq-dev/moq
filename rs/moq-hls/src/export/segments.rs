@@ -434,6 +434,25 @@ impl Producer {
 		}
 	}
 
+	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists
+	/// a later segment of that track, or stops listing.
+	#[cfg(feature = "server")]
+	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		let reached = |row: &Row| match at {
+			At::Sequence(segment) => row.segment >= segment,
+			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
+		};
+		match self.state.poll_ref(waiter, |state| {
+			match !state.live() || state.rows.iter().any(|row| &*row.tag == tag && reached(row)) {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}) {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
 	/// Poll until the window lists a row, even after it closed: a predecessor whose rows its
 	/// replacement still lists (see [`Rendition::after`]).
 	pub fn poll_rows(&self, waiter: &kio::Waiter) -> Poll<()> {
