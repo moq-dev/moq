@@ -996,6 +996,12 @@ pub(crate) struct TrackState {
 	// One past the last `append_group`, or the end of the last `skip_to`: every key below it
 	// arrived, was given up, or was skipped.
 	appended: Option<u64>,
+	// The span of keys at or above `appended` this track's own publisher dropped through a fill,
+	// kept as one span rather than per run, so readers asking disjoint keys cost no state. The
+	// cache may forget those drops, so settling the head or a released handle reports what in
+	// it nothing produced or gave up not found rather than skipped: whether it existed is not
+	// known.
+	dropped_span: Option<ops::Range<u64>>,
 	// Bumped on every insert into `drops`, so a cursor rescans it only after a change.
 	drops_revision: u64,
 	// Bumped whenever a stale run leaves `drops` or another verdict replaces it, so a front's
@@ -2345,7 +2351,7 @@ impl TrackState {
 		}
 		let skips = state.unproduced(fills.taken(ending));
 		for run in skips.iter() {
-			state.skip_groups(run.clone());
+			state.settle_run(run.clone(), &Hole::Skip);
 		}
 		!skips.is_empty()
 	}
@@ -2401,17 +2407,64 @@ impl TrackState {
 			left.remove(run.clone());
 		}
 		for run in left.iter().cloned().collect::<Vec<_>>() {
-			match &hole {
-				Hole::Skip => {
-					self.skip_groups(run);
-				}
-				_ => {
-					self.drop_groups(run, hole.clone());
-				}
-			}
+			self.settle_run(run, &hole);
 		}
 		self.produced.remove(0..end);
 		self.appended = Some(end);
+		if let Some(span) = &mut self.dropped_span {
+			span.start = span.start.max(end);
+			if span.is_empty() {
+				self.dropped_span = None;
+			}
+		}
+	}
+
+	/// Give up `run`, which this track's own publisher never produced, skipped, or dropped, with
+	/// `hole`, except that a skip is a not-found drop inside `dropped_span`.
+	fn settle_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
+		let lost = match (hole, &self.dropped_span) {
+			(Hole::Skip, Some(span)) => span.start.max(run.start)..span.end.min(run.end),
+			_ => run.end..run.end,
+		};
+		if lost.is_empty() {
+			self.give_up_run(run, hole);
+			return;
+		}
+		self.give_up_run(run.start..lost.start, hole);
+		self.give_up_run(lost.clone(), &Hole::drop(StreamError::NotFound));
+		self.give_up_run(lost.end..run.end, hole);
+	}
+
+	fn give_up_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
+		if run.is_empty() {
+			return;
+		}
+		match hole {
+			Hole::Skip => {
+				self.skip_groups(run);
+			}
+			_ => {
+				self.drop_groups(run, hole.clone());
+			}
+		}
+	}
+
+	/// Record that this track's own publisher dropped `groups` through a fill, widening
+	/// `dropped_span` over them.
+	fn record_lost(&mut self, groups: ops::Range<u64>) {
+		if self.anchors.received() {
+			return;
+		}
+		let start = self
+			.appended
+			.map_or(groups.start, |appended| groups.start.max(appended));
+		if start >= groups.end {
+			return;
+		}
+		self.dropped_span = Some(match self.dropped_span.take() {
+			Some(span) => span.start.min(start)..span.end.max(groups.end),
+			None => start..groups.end,
+		});
 	}
 
 	/// Forget every run held as stale; see [`Producer::supersede_stale`].
@@ -40309,8 +40362,8 @@ mod test {
 		assert_eq!(producer.state.read().drops.get(&7), Some(&Hole::Skip));
 	}
 
-	/// A drop the publisher's own fill gave stays settled once the cache forgets it, as one a
-	/// `Requests` handle gave does.
+	/// A drop the publisher's own fill gave is never later called a skip, even once the cache
+	/// forgets it: what it spanned is reported not found.
 	#[test]
 	#[cfg(feature = "async")]
 	fn an_append_keeps_a_fill_drop_the_cache_forgot() {
@@ -40339,7 +40392,7 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(drops, [(6..8, Hole::Skip)]);
+		assert_eq!(drops, [(0..5, Hole::drop(StreamError::NotFound)), (6..8, Hole::Skip)]);
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`

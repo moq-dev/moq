@@ -1594,6 +1594,10 @@ export class Producer {
 	#produced: Run[] = [];
 	// One past the last append: every key below it arrived, was given up, or was skipped.
 	#appended?: bigint;
+	// The span of keys at or above `#appended` this track's own publisher dropped through a fill,
+	// kept as one span so readers asking disjoint keys cost no state: settling reports what in it
+	// nothing produced or gave up not found rather than skipped. Mirrors the Rust `dropped_span`.
+	#droppedSpan?: Run;
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
 	#meta = false;
@@ -1619,9 +1623,10 @@ export class Producer {
 				return this.#createGroup(key, 0, { fetched: true });
 			},
 			drop: (start, end, hole) => {
-				// A drop the publisher's own fill gave stays settled once the cache forgets it.
+				// A drop the publisher's own fill gave is never later called a skip, even once the
+				// cache forgets it.
 				for (const run of this.#drop(start, end, hole)) {
-					if (hole.stale === undefined) this.#keepSettled(run.start, run.end);
+					if (hole.stale === undefined) this.#recordLost(run.start, run.end);
 				}
 			},
 			holds: (key) => {
@@ -3207,9 +3212,35 @@ export class Producer {
 		if (from === undefined || from >= end) return;
 		const kept = this.#kept(from, end);
 		for (const run of this.#state.drops.overlapping(from, end)) insertRun(kept, run.start, run.end);
-		for (const gap of runGaps(kept, from, end)) this.#drop(gap.start, gap.end, hole);
+		for (const gap of runGaps(kept, from, end)) this.#settleRun(gap.start, gap.end, hole);
 		this.#produced = removeRun(this.#produced, 0n, end);
 		this.#appended = end;
+		const span = this.#droppedSpan;
+		if (span) this.#droppedSpan = span.end > end ? { start: max(span.start, end), end: span.end } : undefined;
+	}
+
+	// Give up `[start, end)` with `hole`, except that a skip is a not-found drop inside
+	// `#droppedSpan`. Mirrors the Rust `TrackState::settle_run`.
+	#settleRun(start: bigint, end: bigint, hole: Hole): void {
+		const span = this.#droppedSpan;
+		const lost = hole.skip && span ? { start: max(span.start, start), end: min(span.end, end) } : undefined;
+		if (lost === undefined || lost.start >= lost.end) {
+			this.#drop(start, end, hole);
+			return;
+		}
+		this.#drop(start, lost.start, hole);
+		this.#drop(lost.start, lost.end, { error: new StreamError(StreamCode.NotFound, { message: "group dropped" }) });
+		this.#drop(lost.end, end, hole);
+	}
+
+	// Widen `#droppedSpan` over `[start, end)`, which this track's own publisher dropped through a
+	// fill. Mirrors the Rust `TrackState::record_lost`.
+	#recordLost(start: bigint, end: bigint): void {
+		if (this.#wire) return;
+		const from = this.#appended !== undefined && start < this.#appended ? this.#appended : start;
+		if (from >= end) return;
+		const span = this.#droppedSpan;
+		this.#droppedSpan = span ? { start: min(span.start, from), end: max(span.end, end) } : { start: from, end };
 	}
 
 	// The keys of `[from, end)` this track's own publisher produced, or still caches.
@@ -3234,7 +3265,7 @@ export class Producer {
 		const kept = this.#kept(from, newest);
 		for (const run of taken) insertRun(kept, run.start, run.end);
 		for (const run of this.#state.drops.overlapping(from, newest)) insertRun(kept, run.start, run.end);
-		for (const gap of runGaps(kept, from, newest)) this.#drop(gap.start, gap.end, skipHole());
+		for (const gap of runGaps(kept, from, newest)) this.#settleRun(gap.start, gap.end, skipHole());
 	}
 
 	// Refuse a key the publisher declared skipped: a skip is final.

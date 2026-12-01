@@ -171,8 +171,8 @@ impl Config {
 	///
 	/// Returns a no-op producer when [`Self::enabled`] is false, so
 	/// [`Cluster::new`](crate::cluster::Cluster::new) can build one unconditionally,
-	/// keep the producer, and run the publisher on its driver. Fails on a zero
-	/// interval.
+	/// keep the producer, and run the publisher on its driver. Fails on an interval
+	/// under 1 ms.
 	pub(crate) fn build(
 		&self,
 		origin: origin::Producer,

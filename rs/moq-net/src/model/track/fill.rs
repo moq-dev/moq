@@ -1832,9 +1832,10 @@ impl TrackState {
 			}
 		}
 		for groups in dropped.iter() {
-			// A drop the publisher's own fill gave stays settled once the cache forgets it.
+			// A drop the publisher's own fill gave is never later called a skip, even once the
+			// cache forgets it.
 			if hole.stale_budget().is_none() {
-				self.record_settled(groups.clone());
+				self.record_lost(groups.clone());
 			}
 			self.drop_groups(groups.clone(), hole.clone());
 		}
