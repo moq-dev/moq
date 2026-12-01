@@ -43431,6 +43431,51 @@ mod test {
 		}
 	}
 
+	/// A fetch on a received copy that reached nothing yet, such as a cold relay's, asks no
+	/// fill though nothing feeds it so far: no group is history there, so the subscription the
+	/// read asks for delivers it, whether or not that subscription's start is still pending.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
+		for pending in [false, true] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			if pending {
+				producer.request_start(None).unwrap();
+			}
+			producer.set_fed(Fed::none());
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 0)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(0),
+					end: Some(0),
+					..Default::default()
+				}])
+			});
+			assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}");
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: nothing is history yet"
+			);
+			if pending {
+				producer.start_at(None).unwrap();
+			}
+			producer.set_fed(Fed::All);
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
+				.unwrap();
+			group.finish().unwrap();
+			assert_eq!(read_now(&mut fetch, false), Some(Some(0)), "pending: {pending}");
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: the subscription delivered it"
+			);
+		}
+	}
+
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its
 	/// window, idle or not, while an open read still waits for a feed to answer.
 	#[test]

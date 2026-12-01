@@ -2099,10 +2099,11 @@ impl TrackState {
 	/// the feed got, and the groups below it a subscription still feeds above the newest
 	/// group, awaited instead. A copy's holes in the history it reached that no subscription
 	/// feeds are such misses; a key past that history may yet be produced, which the
-	/// subscription the read asks for delivers (see [`TrackState::reached`]). While a
-	/// subscription feeds the copy, only a fetch judges by its ranges: a subscriber's own
-	/// ranges feed it once the upstream catches up. A track's own publisher whose fills serve
-	/// history answers a fetch's every hole, past its live edge too.
+	/// subscription the read asks for delivers (see [`TrackState::reached`]). A received copy
+	/// that reached nothing yet, such as a cold relay's, holds no such history until it ends.
+	/// While a subscription feeds the copy, only a fetch judges by its ranges: a
+	/// subscriber's own ranges feed it once the upstream catches up. A track's own publisher
+	/// whose fills serve history answers a fetch's every hole, past its live edge too.
 	pub(super) fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, RangeSet<u64>) {
 		let mut awaited = RangeSet::new();
 		let Some(bound) = bound else {
@@ -2114,7 +2115,19 @@ impl TrackState {
 			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
 			super::Fed::Groups(_) => return (None, awaited),
 		};
-		let end = self.reached_end().map_or(bound.end, |reached| bound.end.min(reached));
+		// Unlike `immediate_misses`, an unfed copy still waits: its session subscribes for a read
+		// of what it did not reach, as `reached` says.
+		let reached = match self.reached_end() {
+			Some(reached) => reached,
+			None if self.outcome.aborted().is_some()
+				|| self.is_complete()
+				|| !self.anchors.received() && self.fills.read().has_handlers() =>
+			{
+				bound.end
+			}
+			None => 0,
+		};
+		let end = bound.end.min(reached);
 		let from = self.newest_produced.map_or(0, |newest| newest.saturating_add(1));
 		if from < end {
 			for run in fed.overlapping(&(from..end)) {
