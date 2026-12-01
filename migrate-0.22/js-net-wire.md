@@ -460,7 +460,7 @@ A released node collapsed malformed paths; a 0.22 node refuses them:
 
 #### New close and reset codes ([#6612](https://github.com/moq-dev/moq/pull/6612), [#9848](https://github.com/moq-dev/moq/pull/9848), [#6828](https://github.com/moq-dev/moq/pull/6828))
 
-- A relay refusing an expired token closes the session with `EXPIRED_AUTH_TOKEN` (`0x18`), and an unparseable one with `MALFORMED_AUTH_TOKEN` (`0x16`), where it used `UNAUTHORIZED` (`0x2`). Released Rust and JS clients stop redialing only on `UNAUTHORIZED`, so they keep redialing on their backoff with the refused token until upgraded: upgrade clients to stop it (decided 2026-12-01, keeping the new codes; the upgrade guide says so).
+- A relay refusing an expired token closes the session with `EXPIRED_AUTH_TOKEN` (`0x18`), and an unparseable one with `MALFORMED_AUTH_TOKEN` (`0x16`), where it used `UNAUTHORIZED` (`0x2`). Released Rust and JS clients stop redialing only on `UNAUTHORIZED`, so they keep redialing on their backoff with the refused token. Upgraded clients read no close code: they stop when a client's first session is refused, before any was established, and redial on their backoff after any close of a session that was, such as a token expiring mid-session (`rs/moq-net/src/reconnect.rs`, `js/net/src/connection/reload.ts`). Upgrading stops the redials only for a token refused on the first dial; otherwise replace the refused credential (Rust `with_tokens` or `Dials`, JS a `tokens` signal or `Dials`) so the next dial presents a valid one (decided 2026-12-01, keeping the new codes; the upgrade guide says so).
 - A request a 0.22 publisher cannot serve resets its stream with `NOT_SUPPORTED` (`0x30`) instead of `INTERNAL`. A released `@moq/net` reads `0x30` as `NoCapacity`; released Rust reads it as an unknown code.
 - A protocol-less session (no version ALPN) now also negotiates moq-lite-03 to 07 in SETUP. A released `@moq/net` `accept` server stalls a new protocol-less client that offers them until the connect timeout; list only `moq-lite-02` and older on such a client, or upgrade the server.
 
@@ -484,7 +484,7 @@ A released node collapsed malformed paths; a 0.22 node refuses them:
 
 Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- Keep `EXPIRED_AUTH_TOKEN` (`0x18`) and `MALFORMED_AUTH_TOKEN` (`0x16`) on every version, and document that clients must upgrade to stop redialing on a refused token: the "New close and reset codes" note and [the upgrade guide](/doc/setup/upgrade.md). Rejected: sending `UNAUTHORIZED` (`0x2`) to older clients.
+- Keep `EXPIRED_AUTH_TOKEN` (`0x18`) and `MALFORMED_AUTH_TOKEN` (`0x16`) on every version, and document when clients keep redialing on a refused token and that replacing the credential stops it: the "New close and reset codes" note and [the upgrade guide](/doc/setup/upgrade.md). Rejected: sending `UNAUTHORIZED` (`0x2`) to older clients.
 
 ## Notes for the cut
 
