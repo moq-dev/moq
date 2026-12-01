@@ -4125,19 +4125,21 @@ export class Subscriber {
 		return from;
 	}
 
-	// The drops of `[start, end)` this track holds that settle this reader, with why, which a start
-	// lowered to them owes once untold: a stale one only under the budget and coverage its drop scan
-	// judges by. A front's reader reads its serving copy's, less what another copy may still
-	// deliver. Mirrors the Rust `Subscriber::settled_drops`.
-	#settledDrops(start: bigint, end: bigint): DropRun[] {
-		if (this.#resume) return this.#resume.settledDrops(start, end);
+	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
+	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
+	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
+	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
+	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined {
+		if (this.#resume) return this.#resume.nextSettledDrop(start, end);
 		// The budget alone: the drift's live edge plays no part in whether a verdict settles.
 		const budget = this.#window.budget().clamped(this.#state.info.peek()?.maxAge?.asMillis());
 		const coverage = this.#coverage();
-		return this.#state.drops
-			.overlapping(start, end)
-			.map((run) => ({ ...run, start: max(run.start, start), end: min(run.end, end) }))
-			.filter((run) => settles(run, budget, coverage));
+		for (const held of this.#state.drops.walk(start, end)) {
+			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
+			if (settles(run, budget, coverage)) return run;
+		}
+		return undefined;
 	}
 
 	// The cached group starting at `key`, failed or not.
@@ -5961,7 +5963,7 @@ export class Subscriber {
 		};
 		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
-		hooks.settledDrops = (subscriber, start, end) => subscriber.#settledDrops(start, end);
+		hooks.nextSettledDrop = (subscriber, start, end) => subscriber.#nextSettledDrop(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);
 			if (resumed) return resumed;

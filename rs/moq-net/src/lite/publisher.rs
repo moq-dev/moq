@@ -5915,6 +5915,9 @@ struct TrackRun {
 	/// Before lite-07: the history an update named, told already, to go out as drops one per
 	/// step; see [`Self::name_history`].
 	history: VecDeque<(Range<u64>, Hole)>,
+	/// Before lite-07: the keys a lowered start owes the drops of, looked up one per step; see
+	/// [`Self::lower_from`].
+	owed: rangemap::RangeSet<u64>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6079,6 +6082,7 @@ impl TrackRun {
 			groups,
 			answer,
 			history: VecDeque::new(),
+			owed: rangemap::RangeSet::new(),
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6309,7 +6313,8 @@ impl TrackRun {
 
 	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
 	/// below the old start from there up that settle the reader, within the ranges, which the
-	/// scan left untold.
+	/// scan left untold. Only the keys are kept: [`Self::name_owed`] looks the drops up as they
+	/// go out, so a start lowered over a long history holds none of it.
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
@@ -6319,20 +6324,37 @@ impl TrackRun {
 		}
 		let owed = group..(*from).min(self.requested.end().unwrap_or(u64::MAX));
 		*from = group;
-		if owed.is_empty() {
-			return;
+		if !owed.is_empty() {
+			self.owed.insert(owed);
 		}
-		for (range, hole) in self.track.settled_drops(owed) {
-			let range = match hole {
-				Hole::Skip => range,
-				Hole::Drop { .. } => range.start..self.track.span_end(range.end),
-			};
-			let record = self.track.record_mut();
-			for gap in record.untold(range).iter() {
-				record.tell(gap.clone(), Report::Final);
-				self.history.push_back((gap.clone(), hole.clone()));
-			}
+	}
+
+	/// Before lite-07: send the next drop a lowered start owes, within the ranges' end now,
+	/// returning whether any keys were owed.
+	fn name_owed(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) -> Result<bool, Error> {
+		let Some(owed) = self.owed.iter().next().cloned() else {
+			return Ok(false);
+		};
+		let end = owed.end.min(self.requested.end().unwrap_or(u64::MAX));
+		let Some((range, hole)) = (owed.start < end)
+			.then(|| self.track.next_settled_drop(owed.start..end))
+			.flatten()
+		else {
+			self.owed.remove(owed);
+			return Ok(true);
+		};
+		let range = match hole {
+			Hole::Skip => range,
+			Hole::Drop { .. } => range.start..self.track.span_end(range.end),
+		};
+		self.owed.remove(owed.start..range.end);
+		let record = self.track.record_mut();
+		let untold: Vec<_> = record.untold(range).iter().cloned().collect();
+		for gap in untold {
+			self.track.record_mut().tell(gap.clone(), Report::Final);
+			self.buffer_hole(gap, hole.clone(), writer)?;
 		}
+		Ok(true)
 	}
 
 	/// Lite-07: retire the ranges with Range IDs `retired`, add `added`, and give each range in
@@ -6720,6 +6742,9 @@ impl TrackRun {
 			self.buffer_hole(range, hole, writer)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
+		if self.name_owed(writer)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		let dropped = std::mem::take(&mut *self.ctx.outcomes.dropped.lock().unwrap());
 		if !dropped.is_empty() {
 			// Each was served, so its record says so already, and the drop is final: nothing
@@ -7067,15 +7092,16 @@ impl TrackRun {
 		let Poll::Ready((mut range, hole)) = polled else {
 			return Ok(false);
 		};
-		// Below where delivery starts, only a run reaching up to it is named, as [`Self::name_skipped`]
-		// names it at the join: one learned after the start resolved still tells the subscriber the
-		// start's group has nothing before it. The rest stays untold until a start lowered to it
-		// owes it.
+		// Below where delivery starts, only a final run reaching up to it is named, as
+		// [`Self::name_skipped`] names it at the join: one learned after the start resolved still
+		// tells the subscriber the start's group has nothing before it. The rest stays untold until
+		// a start lowered to it owes it, a stale one too, which a wider budget may still serve.
 		if let Some(floor) = self.drop_floor()
-			&& range.end < floor
+			&& range.start < floor
+			&& (range.end < floor || hole.stale_budget().is_some())
 		{
-			self.track.untell(range.clone());
-			range.end = range.start;
+			self.track.untell(range.start..range.end.min(floor));
+			range.start = floor.min(range.end);
 		}
 		match self.answer.is_unresolved() {
 			_ if range.is_empty() => {}
@@ -14255,9 +14281,16 @@ mod serve_group_test {
 	}
 
 	/// A drop learned after the start resolved, reaching up to it, is named as the join names
-	/// that run: the start's group has nothing before it there. One further below is not.
+	/// that run: the start's group has nothing before it there. One further below is not, nor a
+	/// stale one, which a wider budget may still serve.
 	#[kio::test]
 	async fn a_drop_reaching_the_start_after_it_resolved_is_named() {
+		for stale in [false, true] {
+			a_drop_reaching_the_start(stale).await;
+		}
+	}
+
+	async fn a_drop_reaching_the_start(stale: bool) {
 		let version = Version::Lite06;
 		let mut track = track::Producer::new(
 			Arc::new(broadcast::Info::default()),
@@ -14285,10 +14318,20 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let named = drops(&mut writer, &log, version).await.len();
 		track.drop_groups(821..840, crate::StreamError::NotFound);
-		track.drop_groups(861..880, crate::StreamError::NotFound);
+		match stale {
+			true => {
+				track.give_up(861..880, Hole::stale(Duration::from_millis(100)));
+			}
+			false => track.drop_groups(861..880, crate::StreamError::NotFound),
+		}
+		track.drop_groups(1001..1020, crate::StreamError::NotFound);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let late = drops(&mut writer, &log, version).await.split_off(named);
-		assert_eq!(late, [(861, 879)]);
+		let expected: &[(u64, u64)] = match stale {
+			true => &[(1001, 1019)],
+			false => &[(861, 879), (1001, 1019)],
+		};
+		assert_eq!(late, expected, "stale {stale}");
 	}
 
 	/// A start lowered by an update that also ends the subscription owes only the drops up to

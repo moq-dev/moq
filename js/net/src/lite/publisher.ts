@@ -36,6 +36,7 @@ import {
 	NO_MAX_DELAY,
 	presented,
 	type Run,
+	removeRun,
 	runGaps,
 	sameHole,
 	staleHole,
@@ -1840,9 +1841,9 @@ export class Publisher {
 		// replaces the runs it covers, as a skip may go out over a drop, so they stay sorted and
 		// disjoint. Where delivery resolved is lowered by an update that asks for groups below it.
 		let answer = startAnswer(this.version);
-		// Before lite-07: the drops a start lowered to them owes, to go out. Mirrors the Rust
-		// `TrackRun::history`.
-		const released: DropRun[] = [];
+		// Before lite-07: the keys a lowered start owes the drops of, sorted and disjoint, looked up one
+		// at a time as they go out. Mirrors the Rust `TrackRun::owed`.
+		let owed: Run[] = [];
 		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
 		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
 		// so the scan judges the whole history again, or after a change that landed before the
@@ -1856,19 +1857,33 @@ export class Publisher {
 				: undefined;
 		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
 		// the old start from there up that settle the reader, within the last group `last` the ranges
-		// name (`undefined` for none), which the scan left untold. Mirrors the Rust
-		// `TrackRun::lower_from`.
+		// name (`undefined` for none), which the scan left untold. Only the keys are kept: `nameOwed`
+		// looks the drops up as they go out. Mirrors the Rust `TrackRun::lower_from`.
 		const lowerFrom = (start: bigint, last: bigint | undefined) => {
 			if (record && answer.kind === "started" && start < answer.from) {
 				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
-				for (const run of start < end ? hooks.settledDrops(track, start, end) : [])
-					for (const gap of record.untold(run.start, run.skip ? run.end : reach(run.end))) {
-						record.tell(gap.start, gap.end);
-						released.push({ ...run, ...gap });
-					}
+				insertRun(owed, start, end);
 			}
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
+		};
+		// The next drop a lowered start owes, within the ranges' end now, told already: its untold
+		// runs, or none when nothing settled what was left; undefined once nothing is owed. Mirrors the
+		// Rust `TrackRun::name_owed`.
+		const nameOwed = (): DropRun[] | undefined => {
+			const first = owed[0];
+			if (!first) return undefined;
+			const end = bounds.endGroup === undefined ? first.end : min(first.end, bounds.endGroup + 1n);
+			const run = first.start < end ? hooks.nextSettledDrop(track, first.start, end) : undefined;
+			if (!run) {
+				owed.shift();
+				return [];
+			}
+			const until = run.skip ? run.end : reach(run.end);
+			owed = removeRun(owed, first.start, until);
+			const gaps = record?.untold(run.start, until) ?? [];
+			for (const gap of gaps) record?.tell(gap.start, gap.end);
+			return gaps.map((gap) => ({ ...run, ...gap }));
 		};
 		// What this hop knows of the largest position, `position` the newest it saw: nothing on a
 		// relay's copy its upstream has yet to answer, whatever its cache holds. Mirrors the Rust
@@ -2322,7 +2337,8 @@ export class Publisher {
 		});
 		try {
 			for (;;) {
-				for (const run of released.splice(0)) if (!(await sendHole(run.start, run.end, run))) return false;
+				for (let runs = nameOwed(); runs; runs = nameOwed())
+					for (const run of runs) if (!(await sendHole(run.start, run.end, run))) return false;
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
@@ -2475,16 +2491,18 @@ export class Publisher {
 					case "error":
 						throw recv.error;
 					case "drop": {
-						// Below where delivery starts, only a run reaching up to it is named, as at the join: one
-						// learned after the start resolved still tells the subscriber the start's group has
-						// nothing before it. The rest stays untold until a start lowered to it owes it. Mirrors the
-						// Rust `TrackRun::poll_forward_drop`.
+						// Below where delivery starts, only a final run reaching up to it is named, as at the
+						// join: one learned after the start resolved still tells the subscriber the start's
+						// group has nothing before it. The rest stays untold until a start lowered to it owes
+						// it, a stale one too, which a wider budget may still serve. Mirrors the Rust
+						// `TrackRun::poll_forward_drop`.
 						const floor = dropFloor();
-						if (floor !== undefined && recv.end < floor) {
-							record?.untell(recv.start, recv.end);
-							continue;
+						let start = recv.start;
+						if (floor !== undefined && start < floor && (recv.end < floor || recv.stale !== undefined)) {
+							record?.untell(start, min(recv.end, floor));
+							start = min(floor, recv.end);
 						}
-						const start = recv.start;
+						if (start >= recv.end) continue;
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
 							holdSkipped(answer.skipped, start, recv.end, recv);
 						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, recv))) return false;

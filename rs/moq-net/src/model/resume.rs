@@ -1831,15 +1831,15 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
-	/// The drops of `run` the serving copy holds that settle it and no copy may still deliver; see
-	/// [`track::Subscriber::settled_drops`].
+	/// The first drop of `run` that settles the reader and no copy may still deliver; see
+	/// [`track::Subscriber::next_settled_drop`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn settled_drops(
+	pub(super) fn next_settled_drop(
 		&self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
-	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().settled_drops(run, delivered)
+	) -> Option<(std::ops::Range<u64>, track::Hole)> {
+		self.reader().next_settled_drop(run, delivered)
 	}
 
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
@@ -3981,53 +3981,59 @@ impl Reader {
 		feeding
 	}
 
-	/// The drops of `run` the serving copy holds that settle it, that no copy may still deliver
-	/// and the reader has not been handed, as [`Self::poll_drop`] would report them.
+	/// The first run of `run` that settles the reader, that no copy may still deliver and the
+	/// reader has not been handed, as [`Self::poll_skip`] and [`Self::poll_drop`] would report
+	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn settled_drops(
+	fn next_settled_drop(
 		&mut self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
-	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+	) -> Option<(std::ops::Range<u64>, track::Hole)> {
 		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy
 		// again, so it feeds. The poll that follows waits on whatever this parks.
 		self.let_go(delivered, &kio::Waiter::noop());
-		let Some(copy) = self
-			.copies
-			.last()
-			.filter(|copy| Some(copy.generation) == self.generation)
-		else {
-			return Vec::new();
-		};
+		let copy = (self.copies.last()).filter(|copy| Some(copy.generation) == self.generation)?;
 		let Sub::Ready(sub) = &copy.sub else {
-			return Vec::new();
+			return None;
 		};
 		let (start, end) = self.groups;
-		let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
-		if run.is_empty() {
-			return Vec::new();
-		}
+		let mut run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
 		let feeding = self.feeding();
-		let mut owed = Vec::new();
-		// The skips this reader keeps from copies it let go, as its skip poll reports them first
-		// and within its window: the serving copy may never have learned them.
-		for skip in self.route.skips.clipped(&run).iter() {
-			let mut rest = skip.clone();
-			while let Some(clipped) = self.window.clip(rest.clone()) {
-				owed.extend(delivered.gaps(clipped.clone()).map(|gap| (gap, track::Hole::Skip)));
-				rest = clipped.end..rest.end;
+		while !run.is_empty() {
+			// The serving copy may never have learned a skip this reader kept, which goes first
+			// where both start, as the skip poll reports it first.
+			let skip = self.route.skips.clipped(&run).iter().next().cloned();
+			let drop = sub.next_settled_drop(run.clone());
+			let (held, hole) = match (skip, drop) {
+				(None, None) => return None,
+				(Some(skip), Some(drop)) if drop.0.start < skip.start => drop,
+				(Some(skip), _) => (skip, track::Hole::Skip),
+				(None, Some(drop)) => drop,
+			};
+			let open = match &hole {
+				// Within the reader's window, as the skip poll clips it.
+				track::Hole::Skip => {
+					let mut rest = held.clone();
+					let mut open = None;
+					while open.is_none()
+						&& let Some(clipped) = self.window.clip(rest.clone())
+					{
+						open = delivered.gaps(clipped.clone()).next();
+						rest = clipped.end..rest.end;
+					}
+					open
+				}
+				// A route failing is no verdict, as the drop poll judges it: another route may deliver.
+				_ if Error::Stream(hole.error()).retryable() => None,
+				_ => delivered.gaps(held.clone()).find_map(|gap| feeding.gaps(&gap).next()),
+			};
+			if let Some(open) = open {
+				return Some((open, hole));
 			}
+			run.start = held.end;
 		}
-		for (held, hole) in sub.settled_drops(run) {
-			// A route failing is no verdict, as the drop poll judges it: another route may deliver.
-			if Error::Stream(hole.error()).retryable() {
-				continue;
-			}
-			for gap in delivered.gaps(held) {
-				owed.extend(feeding.gaps(&gap).map(|open| (open, hole.clone())));
-			}
-		}
-		owed
+		None
 	}
 
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask
@@ -8966,6 +8972,20 @@ mod test {
 		assert_eq!(dropped(&mut sub), []);
 	}
 
+	/// Every drop of `run` that settles `sub`, looked up one at a time as a lowered start walks them.
+	#[cfg(feature = "async")]
+	fn settled_drops(
+		sub: &track::Subscriber,
+		mut run: std::ops::Range<u64>,
+	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		let mut settled = Vec::new();
+		while let Some((open, hole)) = sub.next_settled_drop(run.clone()) {
+			run.start = open.end;
+			settled.push((open, hole));
+		}
+		settled
+	}
+
 	/// A lowered start owes a front's reader none of the serving copy's route failures: as the
 	/// drop poll judges them, another route may still deliver those groups.
 	#[test]
@@ -8982,7 +9002,7 @@ mod test {
 		assert!(Error::Stream(failed.clone()).retryable());
 		a.drop_groups(1..2, StreamError::NotFound);
 		a.drop_groups(2..3, failed);
-		let settled: Vec<_> = (sub.settled_drops(1..3).into_iter())
+		let settled: Vec<_> = (settled_drops(&sub, 1..3).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();
 		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
@@ -9004,7 +9024,7 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 3);
 		assert_eq!(drain(&mut sub, false), [3]);
-		let skipped: Vec<_> = (sub.settled_drops(0..3).into_iter())
+		let skipped: Vec<_> = (settled_drops(&sub, 0..3).into_iter())
 			.filter(|(_, hole)| matches!(hole, track::Hole::Skip))
 			.map(|(run, _)| run)
 			.collect();

@@ -3285,20 +3285,19 @@ impl TrackState {
 		from
 	}
 
-	/// The drops of `run` this track holds that settle a reader within `budget` reading
+	/// The first drop of `run` this track holds that settles a reader within `budget` reading
 	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
 	/// scan does.
-	fn settled_drops(
+	fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
 		budget: &Budget,
 		coverage: &Coverage,
-	) -> Vec<(ops::Range<u64>, Hole)> {
+	) -> Option<(ops::Range<u64>, Hole)> {
 		(self.drops.overlapping(&run))
 			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
-			.filter(|(held, hole)| settles(budget, coverage, held.start, hole))
+			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
 			.map(|(held, hole)| (held, hole.clone()))
-			.collect()
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
@@ -15183,20 +15182,21 @@ impl Subscriber {
 		}
 	}
 
-	/// The drops of `run` this subscriber's track holds that settle it, with why, which a start
-	/// lowered to them owes once [`Self::untell`] forgot them: a stale one only under the
-	/// budget and coverage its drop scan judges by. A front's reader reads its serving copy's,
-	/// less what another copy may still deliver, as its drop poll reports them.
+	/// The first drop of `run` this subscriber's track holds that settles it, with why, which a
+	/// start lowered to it owes once [`Self::untell`] forgot it: a stale one only under the
+	/// budget and coverage its drop scan judges by. A front's reader reads its retained skips and
+	/// its serving copy's drops, less what another copy may still deliver, as its polls report
+	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn settled_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+	pub(crate) fn next_settled_drop(&self, run: ops::Range<u64>) -> Option<(ops::Range<u64>, Hole)> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
 				let coverage = cursor.coverage();
 				let state = cursor.state.read();
 				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-				state.settled_drops(run, &budget, &coverage)
+				state.next_settled_drop(run, &budget, &coverage)
 			}
-			Inner::Resume(resume, logical) => resume.settled_drops(run, &logical.record.delivered),
+			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered),
 		}
 	}
 

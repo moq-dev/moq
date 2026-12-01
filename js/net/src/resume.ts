@@ -1855,36 +1855,50 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * The drops of `[start, end)` the serving copy holds that settle it, that no copy may still
-	 * deliver and the reader has not been handed, as `#tryDrop` would report them. Mirrors the
-	 * Rust `Reader::settled_drops`.
+	 * The first run of `[start, end)` that settles the reader, that no copy may still deliver and
+	 * the reader has not been handed, as `trySkip` and `#tryDrop` would report it: a skip this
+	 * reader kept from a copy it let go, or the serving copy's drop. Mirrors the Rust
+	 * `Reader::next_settled_drop`.
 	 */
-	settledDrops(start: bigint, end: bigint): DropRun[] {
+	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined {
 		this.sync();
 		const delivered = this.#delivered;
-		if (!delivered) return [];
 		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy again, so
 		// it feeds.
 		this.#letGo(delivered);
 		const serving = this.#serving();
-		if (!serving) return [];
+		if (!serving) return undefined;
 		const cursor = this.#shell.cursor.peek();
 		start = max(start, cursor.start);
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
-		const owed: DropRun[] = [];
-		// The skips this reader keeps from copies it let go, as #trySkip reports them first and within
-		// its window: the serving copy may never have learned them.
 		const window = this.#window();
-		for (const skip of start < end ? this.route.skips.skippedIn(start, end) : [])
-			for (const clipped of window.runs(skip.start, skip.end))
-				for (const gap of delivered.gaps(clipped.start, clipped.end)) owed.push({ ...skipHole(), ...gap });
-		// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
-		for (const run of start < end ? hooks.settledDrops(serving.sub, start, end) : [])
-			if (!routeFailed(run.error))
-				for (const gap of delivered.gaps(run.start, run.end))
-					for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
-		return owed;
+		while (start < end) {
+			// The serving copy may never have learned a skip this reader kept, which goes first where
+			// both start, as trySkip reports it first.
+			const skip = this.route.skips.held({ start, end });
+			const drop = hooks.nextSettledDrop(serving.sub, start, end);
+			const held: DropRun | undefined =
+				skip && !(drop && drop.start < skip.start) ? { ...skipHole(), ...skip } : drop;
+			if (!held) return undefined;
+			let open: Run | undefined;
+			// Within the reader's window, as trySkip clips it.
+			if (held.skip) {
+				for (const clipped of window.runs(held.start, held.end)) {
+					open = delivered.gaps(clipped.start, clipped.end).next().value;
+					if (open) break;
+				}
+			} else if (!routeFailed(held.error)) {
+				// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
+				for (const gap of delivered.gaps(held.start, held.end)) {
+					open = runGaps(feeding, gap.start, gap.end)[0];
+					if (open) break;
+				}
+			}
+			if (open) return { ...held, start: open.start, end: open.end };
+			start = held.end;
+		}
+		return undefined;
 	}
 
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.

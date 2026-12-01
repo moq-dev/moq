@@ -4323,36 +4323,43 @@ for (const routed of [false, true, "nested"] as const) {
 // A drop learned after the start resolved, reaching up to it, is named as the join names that run:
 // the start's group has nothing before it there. One further below is not. Mirrors the Rust
 // `a_drop_reaching_the_start_after_it_resolved_is_named`.
-test("lite draft-06: a drop reaching the start after it resolved is named", async () => {
-	// Frozen, so no group goes stale by its arrival while the test runs.
-	const installed = new Manual().install();
-	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		prefill: keys,
-		dropped: keys.filter((key) => key !== 820n && key !== 860n).map((key) => [key + 1n, key + 20n]),
-		maxDelay: 100,
-	});
-	try {
-		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
-		expect(response.start.start).toBe(880n);
-		const drop = async () => {
+for (const stale of [false, true]) {
+	test(`lite draft-06: a drop reaching the start after it resolved is named${stale ? " unless stale" : ""}`, async () => {
+		// Frozen, so no group goes stale by its arrival while the test runs.
+		const installed = new Manual().install();
+		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+		const sub = await servedSubscription({
+			version: Version.DRAFT_06,
+			prefill: keys,
+			dropped: keys.filter((key) => key !== 820n && key !== 860n).map((key) => [key + 1n, key + 20n]),
+			maxDelay: 100,
+		});
+		try {
 			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
-			return [response.drop.start, response.drop.end];
-		};
-		for (let key = 880n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
-		hooks.dropTrackGroups(sub.track, 821n, 840n, { error: new StreamError(StreamCode.NotFound) });
-		hooks.dropTrackGroups(sub.track, 861n, 880n, { error: new StreamError(StreamCode.NotFound) });
-		hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
-		expect(await drop()).toEqual([861n, 880n]);
-		expect(await drop()).toEqual([1001n, 1020n]);
-	} finally {
-		await sub.close();
-		installed.close();
-	}
-});
+			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+			expect(response.start.start).toBe(880n);
+			const drop = async () => {
+				const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+				if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+				return [response.drop.start, response.drop.end];
+			};
+			for (let key = 880n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
+			hooks.dropTrackGroups(sub.track, 821n, 840n, { error: new StreamError(StreamCode.NotFound) });
+			hooks.dropTrackGroups(
+				sub.track,
+				861n,
+				880n,
+				stale ? staleHole(100) : { error: new StreamError(StreamCode.NotFound) },
+			);
+			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+			if (!stale) expect(await drop()).toEqual([861n, 880n]);
+			expect(await drop()).toEqual([1001n, 1020n]);
+		} finally {
+			await sub.close();
+			installed.close();
+		}
+	});
+}
 
 // A start lowered by an update that also ends the subscription owes only the drops up to that end,
 // not every one held below where delivery started. Mirrors the Rust

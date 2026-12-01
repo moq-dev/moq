@@ -13,7 +13,7 @@ import * as Identity from "./identity.ts";
 import type { Session as IetfSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
-import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
+import { type DropRun, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -5231,6 +5231,16 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 	c.close();
 });
 
+// Every drop of `[start, end)` that settles `sub`, looked up one at a time as a lowered start walks them.
+function settledDrops(sub: track.Subscriber, start: bigint, end: bigint): DropRun[] {
+	const settled: DropRun[] = [];
+	for (let run = hooks.nextSettledDrop(sub, start, end); run; run = hooks.nextSettledDrop(sub, start, end)) {
+		start = run.end;
+		settled.push(run);
+	}
+	return settled;
+}
+
 // A lowered start owes a front's reader none of the serving copy's route failures: as the drop poll
 // judges them, another route may still deliver those groups. Mirrors the Rust
 // `a_lowered_start_owes_no_route_failure`.
@@ -5246,7 +5256,7 @@ test("a lowered start owes no route failure", async () => {
 	expect(routeFailed(failed)).toBe(true);
 	hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
 	hooks.dropTrackGroups(ta.producer, 2n, 3n, { error: failed });
-	const settled = hooks.settledDrops(sub, 1n, 3n).map(({ start, end }) => [start, end]);
+	const settled = settledDrops(sub, 1n, 3n).map(({ start, end }) => [start, end]);
 	expect(settled).toEqual([[1n, 2n]]);
 
 	sub.close();
@@ -8371,8 +8381,7 @@ test("a lowered start owes a let-go copy's skips", async () => {
 		tb.write(3n);
 		await settle();
 		expect(drain(sub)).toEqual([3n]);
-		const skipped = hooks
-			.settledDrops(sub, 0n, 3n)
+		const skipped = settledDrops(sub, 0n, 3n)
 			.filter((run) => run.skip)
 			.map(({ start, end }) => [start, end]);
 		expect(skipped).toEqual([[0n, 3n]]);
