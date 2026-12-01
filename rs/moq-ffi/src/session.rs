@@ -108,7 +108,8 @@ pub struct MoqClientTls {
 	pub host_name: Option<String>,
 }
 
-/// QUIC transport tuning, mirroring moq-tokio's QUIC config. Ignored by the WebSocket fallback.
+/// QUIC transport tuning, mirroring moq-tokio's QUIC config. The WebSocket fallback takes only
+/// `max_streams`, `idle_timeout`, `idle_timeout_unlimited`, and `ping_interval`.
 ///
 /// Null fields use the library default, which [`moq_client_defaults`] reports where there is
 /// one; `gso` and `mtu_discovery` leave the choice to the backend.
@@ -120,7 +121,8 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s.
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s,
+	/// or 30s on the WebSocket fallback.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
 	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused

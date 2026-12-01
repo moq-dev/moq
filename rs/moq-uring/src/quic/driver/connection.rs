@@ -329,16 +329,7 @@ impl Connection {
 		self.shared.conn.borrow_mut().set_limits(limits)
 	}
 
-	/// Start `keep_alive`, replacing any running; see
-	/// [`kuic::connection::Connection::set_keep_alive`].
-	pub fn set_keep_alive(&self, keep_alive: crate::quic::KeepAlive) -> Result<(), crate::quic::KeepAliveError> {
-		self.shared
-			.conn
-			.borrow_mut()
-			.set_keep_alive(self.shared.owner.now(), keep_alive)
-	}
-
-	/// Wait until the keep-alive's stale signal differs from `stale`; see
+	/// Wait until the peer's stale signal differs from `stale`; see
 	/// [`kuic::connection::Connection::poll_stale`].
 	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> std::task::Poll<bool> {
 		self.shared.conn.borrow_mut().poll_stale(waiter, stale)

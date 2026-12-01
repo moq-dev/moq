@@ -674,13 +674,13 @@ mod tests {
 	}
 
 	/// Regression: a WebSocket peer that goes silent without closing must be
-	/// reaped by the WebSocket Ping timeout, not held open forever.
+	/// reaped by the session's idle timeout, not held open forever.
 	///
-	/// Without `with_ping` on the server's upgrade, nothing in the stack
+	/// Without an idle timeout on the server's session, nothing in the stack
 	/// bounds this: qmux's handshake timeout has already passed, WebSocket has no
-	/// idle timeout of its own, and the OS won't probe for hours. The session --
-	/// and every broadcast announced through it -- would live until the process
-	/// restarts. Time is paused, so the 5s ping / 30s deadline elapse instantly.
+	/// idle timeout of its own, and the OS won't probe for hours. The session,
+	/// and every broadcast announced through it, would live until the process
+	/// restarts. Time is paused, so the 30s default elapses instantly.
 	#[tokio::test(start_paused = true)]
 	async fn ping_reaps_a_silent_peer() {
 		let alpn = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
@@ -716,7 +716,7 @@ mod tests {
 		// Generous versus the 30s deadline: this asserts termination, not timing.
 		kio::clock::timeout(Duration::from_secs(300), server)
 			.await
-			.expect("a silent WebSocket peer must be reaped by the keep-alive")
+			.expect("a silent WebSocket peer must be reaped by the idle timeout")
 			.expect("server task panicked")
 			.err()
 			.expect("the session ends on the keep-alive timeout, never cleanly");

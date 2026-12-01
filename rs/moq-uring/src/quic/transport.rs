@@ -36,10 +36,6 @@ pub struct Config {
 	pub limits: Limits,
 	/// The congestion controller each connection runs, BBRv3 by default.
 	pub congestion: std::sync::Arc<dyn kongest::Factory + Send + Sync>,
-	/// How often to send a PING on an otherwise idle connection, or `None` (the
-	/// default) to derive it from the negotiated idle timeout. Zero is refused. See
-	/// [`kuic::transport::Config::ping_interval`].
-	pub ping_interval: Option<std::time::Duration>,
 	/// Probe for a path MTU above the 1200-byte floor every QUIC path carries,
 	/// off by default. A probe the path drops costs only itself, and a path
 	/// that later shrinks falls back to the floor.
@@ -59,7 +55,6 @@ impl Default for Config {
 			handshake_timeout: kuic::transport::Config::default().handshake_timeout,
 			limits: Limits::default(),
 			congestion: std::sync::Arc::new(kongest::bbr3::Config::default()),
-			ping_interval: None,
 			mtu_discovery: false,
 			qlog: None,
 		}
@@ -75,7 +70,6 @@ impl std::fmt::Debug for Config {
 			.field("handshake_timeout", &self.handshake_timeout)
 			.field("limits", &self.limits)
 			.field("congestion", &format_args!(".."))
-			.field("ping_interval", &self.ping_interval)
 			.field("mtu_discovery", &self.mtu_discovery);
 		debug.field("qlog", &self.qlog);
 		debug.finish()

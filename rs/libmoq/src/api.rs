@@ -1685,11 +1685,13 @@ pub struct moq_client_config {
 	/// Whether `backoff_timeout_us` is present.
 	pub has_backoff_timeout: bool,
 
-	/// QUIC transport tuning, all ignored by the WebSocket fallback.
+	/// QUIC transport tuning. The WebSocket fallback takes only the stream cap, idle
+	/// timeout, and PING interval.
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is present.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds.
+	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
+	/// WebSocket fallback.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
@@ -2040,7 +2042,8 @@ pub struct moq_server_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is set.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds.
+	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
+	/// WebSocket fallback.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,

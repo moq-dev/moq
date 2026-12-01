@@ -321,75 +321,24 @@ pub enum LimitsError {
 	Refused(String),
 }
 
-/// How long a session may go without hearing from its peer: [`Stale`](Liveness::Stale) after
-/// `soft`, closed as [`Error::IdleTimeout`](crate::Error::IdleTimeout) after `hard`.
+/// Whether a session heard from its peer lately, on a transport that probes a quiet peer.
 ///
-/// The transport probes a peer that stays quiet for half of `soft`, and any packet the peer
-/// sends counts as hearing it, so a busy session pays nothing. Set it with
-/// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
-/// Native QUIC and qmux (draft-01 and newer) can probe; any other transport refuses it when the
-/// session opens, as does a `hard` longer than the transport's idle timeout, which stays in
-/// force as a backstop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct KeepAlive {
-	soft: std::time::Duration,
-	hard: std::time::Duration,
-}
-
-impl KeepAlive {
-	/// Stale after `soft` unheard, closed after `hard`.
-	///
-	/// Refuses a `soft` too short to halve into a probe interval (under 2 ns) or longer than
-	/// `hard`.
-	pub fn new(soft: std::time::Duration, hard: std::time::Duration) -> Result<Self, KeepAliveError> {
-		// Half of `soft` is the probe interval, which must not round to zero and rearm at once.
-		if (soft / 2).is_zero() || soft > hard {
-			return Err(KeepAliveError::Order);
-		}
-		Ok(Self { soft, hard })
-	}
-
-	/// How long the peer may go unheard before it counts as stale.
-	pub fn soft(&self) -> std::time::Duration {
-		self.soft
-	}
-
-	/// How long the peer may go unheard before the session closes.
-	pub fn hard(&self) -> std::time::Duration {
-		self.hard
-	}
-}
-
-/// Whether a session heard from its peer within its [`KeepAlive`]'s `soft` limit.
+/// The transport probes once the peer has been unheard for its PING interval, the configured
+/// one if it is shorter than the idle timeout, else 3/10 of that timeout, and reports the peer
+/// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
+/// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
 ///
 /// Evidence about the whole session, never one track: a quiet track on a live session stays
 /// live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Liveness {
-	/// The peer was heard within `soft`.
+	/// The peer was heard within twice the probe interval.
 	#[default]
 	Live,
-	/// `soft` passed without hearing from the peer; the session closes if `hard` does too.
+	/// Twice the probe interval passed without hearing from the peer; the session closes if its
+	/// idle timeout does too.
 	Stale,
-}
-
-/// Why a [`KeepAlive`] cannot run: [`KeepAlive::new`] refused its limits ([`Self::Order`]),
-/// or a transport refused it.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum KeepAliveError {
-	/// `soft` is too short to halve into a probe interval, or longer than `hard`.
-	#[error("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit")]
-	Order,
-	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
-	#[error("the transport cannot probe its peer")]
-	Unsupported,
-	/// The transport refused the values, with its reason, such as a hard limit past its idle
-	/// timeout.
-	#[error("keep-alive refused: {0}")]
-	Refused(String),
 }
 
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB
@@ -613,22 +562,15 @@ pub mod poll {
 			Err(super::LimitsError::Unsupported)
 		}
 
-		/// Start `keep_alive`: probe the peer once half of its `soft` passes unheard, report it
-		/// [`Stale`](super::Liveness::Stale) through [`poll_liveness`](Self::poll_liveness)
-		/// once all of `soft` does, and close as an idle timeout once `hard` does. Any packet the
-		/// peer sends counts as hearing it, so a busy session sends no probe. A peer already
-		/// unheard for `soft` when this is called is reported stale at once.
-		///
-		/// Errors with [`KeepAliveError::Unsupported`](super::KeepAliveError::Unsupported) when
-		/// the transport cannot probe its peer, which is the default, so the option never passes
-		/// silently.
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
-			let _ = keep_alive;
-			Err(super::KeepAliveError::Unsupported)
+		/// Whether the transport probes a quiet peer and reports its [`Liveness`](super::Liveness)
+		/// through [`poll_liveness`](Self::poll_liveness), such as native QUIC and qmux draft-01
+		/// and newer. The default is `false`: browser WebTransport and qmux draft-00 have no ping.
+		fn probes(&self) -> bool {
+			false
 		}
 
-		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever
-		/// without a keep-alive.
+		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever on a
+		/// transport that doesn't [`probe`](Self::probes).
 		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
 			let _ = (waiter, last);
 			Poll::Pending
@@ -847,8 +789,8 @@ pub mod poll {
 			(**self).set_limits(limits)
 		}
 
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
-			(**self).set_keep_alive(keep_alive)
+		fn probes(&self) -> bool {
+			(**self).probes()
 		}
 
 		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
