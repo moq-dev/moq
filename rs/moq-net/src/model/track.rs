@@ -8957,9 +8957,9 @@ impl Consumer {
 	/// (past the final key, or no [`Requests`] on the track), the handler's
 	/// rejection (a relay's upstream miss is [`StreamError::NotFound`](StreamError::NotFound)),
 	/// or the track's abort error if it's already closed. A miss queues a one-group [`FillGroups`],
-	/// which concurrent fetches of the same key join. A key past the live edge of a track fed
-	/// over lite-07 waits for the group, as a subscription would; the track's own publisher
-	/// asks its [`Requests`] for it at once.
+	/// which concurrent fetches of the same key from the same frame join. A key past the live
+	/// edge of a track fed over lite-07 waits for the group, as a subscription would; the
+	/// track's own publisher asks its [`Requests`] for it at once.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
 		self.fetching(
 			key,
@@ -31299,7 +31299,15 @@ mod test {
 			asked.gaps(&(0..3)).next().is_none(),
 			"the rest asks every group of the history"
 		);
-		let wholes = rest.iter().filter(|fill| (fill.start().group..fill.end()).contains(&1));
+		let wholes: Vec<_> = rest
+			.iter()
+			.filter(|fill| (fill.start().group..fill.end()).contains(&1))
+			.collect();
+		assert_eq!(
+			wholes.len(),
+			1,
+			"the whole-group fetch joins the fill asking group 1 whole"
+		);
 
 		// The source holds only group 1's frames from 2 on.
 		for fill in wholes {
@@ -31448,6 +31456,8 @@ mod test {
 		assert!(futures::poll!(whole.as_mut()).is_pending());
 		let mut again = std::pin::pin!(consumer.fetch_group(0, from(0)));
 		assert!(futures::poll!(again.as_mut()).is_pending());
+		let mut twin = std::pin::pin!(consumer.fetch_group(0, from(5)));
+		assert!(futures::poll!(twin.as_mut()).is_pending());
 		let head = dynamic.requested_fill_group().await.unwrap();
 		assert_eq!((head.key(), head.frame_start()), (0, 0), "the earlier frames are asked");
 		assert!(
@@ -31466,6 +31476,7 @@ mod test {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from5")))
 			.unwrap();
 		assert_eq!(narrow.await.unwrap().index(), 5);
+		assert_eq!(twin.await.unwrap().index(), 5);
 		assert!(futures::poll!(wider.as_mut()).is_pending());
 		group.finish().unwrap();
 

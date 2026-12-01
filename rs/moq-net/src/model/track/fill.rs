@@ -539,26 +539,33 @@ impl FillState {
 			return (joins, unfillable);
 		}
 		let alone = span.end - span.start == 1;
-		let covered: Vec<(ops::Range<u64>, u64)> = self
+		let mut covered: Vec<(ops::Range<u64>, u64)> = self
 			.covers
 			.overlapping(&span)
 			.map(|(groups, id)| (groups.start.max(span.start)..groups.end.min(span.end), *id))
 			.collect();
-		let mut gaps: Vec<ops::Range<u64>> = self.covers.gaps(&span).collect();
-		for (mut groups, id) in covered {
-			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
+		// Each run with whether the fill queued for it takes its route: a group split off a
+		// covering fill leaves the route with that fill.
+		let mut gaps: Vec<(ops::Range<u64>, bool)> = self.covers.gaps(&span).map(|gap| (gap, true)).collect();
+		while let Some((mut groups, id)) = covered.pop() {
 			// Only the first covered group can start at a frame, for the reader or the fill. A
-			// reader asking other frames of it than the fill asks its source gets a fill of its
-			// own: a source may hold a group's later frames and not its earlier ones, so neither
-			// may move the other's start, queued or taken.
+			// reader asking other frames of it than the fill asks its source joins another fill
+			// asking those, or queues its own: a source may hold a group's later frames and not
+			// its earlier ones, so neither may move the other's start, queued or taken.
 			let frame = match ask.start.group == groups.start {
 				true => ask.start.frame,
 				false => 0,
 			};
-			if frame != pending.frame_start(groups.start) {
-				gaps.push(groups.start..groups.start + 1);
+			if frame != self.pending[&id].frame_start(groups.start) {
+				let split = groups.start..groups.start + 1;
+				let end = if split.end == ask.end { ask.frame_end } else { None };
+				match self.asking_from(split.start, frame, end) {
+					Some(other) => covered.push((split, other)),
+					None => gaps.push((split, false)),
+				}
 				groups.start += 1;
 			}
+			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
 			if !groups.is_empty() && groups.end == pending.end {
 				let end = if groups.end == ask.end { ask.frame_end } else { None };
 				if pending.frame_end.is_some_and(|cap| end.is_none_or(|end| end > cap)) {
@@ -566,7 +573,7 @@ impl FillState {
 						pending.frame_end = end;
 					} else {
 						// The source already saw the cap: the missing suffix asks for its own copy.
-						gaps.push(groups.end - 1..groups.end);
+						gaps.push((groups.end - 1..groups.end, true));
 						groups.end -= 1;
 					}
 				}
@@ -593,12 +600,12 @@ impl FillState {
 			});
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
-		gaps.sort_unstable_by_key(|gap| gap.start);
+		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
 		if ask.asking.order == Order::Descending {
 			gaps.reverse();
 		}
 		let takes = self.has_handlers();
-		for groups in gaps {
+		for (groups, routes) in gaps {
 			if !takes {
 				unfillable.push(groups);
 				continue;
@@ -625,8 +632,9 @@ impl FillState {
 				front: false,
 				alone,
 			});
-			// A group split off above was routed to the fill it split from; it routes here now.
-			self.covers.insert(groups.clone(), id);
+			if routes {
+				self.covers.insert(groups.clone(), id);
+			}
 			self.pending.insert(
 				id,
 				Pending {
@@ -648,6 +656,27 @@ impl FillState {
 			self.queue.push_back(id);
 		}
 		(joins, unfillable)
+	}
+
+	/// A fill a reader asking `key` from `frame`, through `frame_end` in it, may join though no
+	/// route leads there: one that still owes `key` from that frame, split off the fill
+	/// routed for it. A taken fill must also reach `frame_end`, since its source already saw
+	/// its cap.
+	fn asking_from(&self, key: u64, frame: u64, frame_end: Option<u64>) -> Option<u64> {
+		self.pending.iter().find_map(|(id, pending)| {
+			let fits = !pending.flight
+				&& pending.floor.is_none()
+				&& (pending.start.group..pending.end).contains(&key)
+				&& pending.frame_start(key) == frame
+				&& pending.wants.contains_key(&key)
+				&& (pending.queued
+					|| key + 1 != pending.end
+					|| pending
+						.frame_end
+						.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
+				&& !pending.result.read().resolved.contains(&key);
+			fits.then_some(*id)
+		})
 	}
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
