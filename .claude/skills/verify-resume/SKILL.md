@@ -27,7 +27,7 @@ quest gate just rs tla moq-net/verify/recover/StaleRecover.tla
 | `SkipThree.cfg` | too large to exhaust (past 180M unfinished); 200k simulated behaviors, 3 minutes |
 | `StaleRecover.cfg` | under a second |
 
-No open findings. Mutations that must fail: `Evict.cfg` with `ReArm = FALSE` fails `CleanEndIsComplete`; dropping the union in `Known` fails `QuietIsSettled`; StaleRecover with `Rule = "stand"` or `Recorded = "current"` fails `AnswersAsUpstream`, and `Rule = "ask"` fails `AsksOnlyWhenWider`. A mutant that ignores the cap in `Copy::skipped_in` passes both skip configs, so check that clip by reading.
+No open findings. Mutations that must fail: `Evict.cfg` with `ReArm = FALSE` fails `CleanEndIsComplete`; dropping the cross-copy skip union from `Retains`' wait fails `QuietIsSettled`; StaleRecover with `Rule = "stand"` or `Recorded = "current"` fails `AnswersAsUpstream`, and `Rule = "ask"` fails `AsksOnlyWhenWider`. A mutant that ignores the cap in `Copy::skipped_in` passes both skip configs, so check that clip by reading.
 
 ## Reading a failure
 
@@ -35,7 +35,7 @@ Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume.rs`'s `m
 
 ## Coverage
 
-Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and StaleRecover alike. Run `git log 8d3c0ab006.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since.
+Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and StaleRecover alike. Run `git log 8d3c0ab006.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

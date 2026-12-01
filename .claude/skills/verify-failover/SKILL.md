@@ -21,7 +21,7 @@ quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-
 | `FailoverChain.cfg` | about 7.5M, 3 to 5 minutes |
 | `Leave.cfg` | about 8.0M, 3 to 5 minutes |
 | `Deaths.cfg` | about 11.6M, 3 to 5 minutes |
-| `Mesh.cfg` | samples 800k behaviors, about 10 minutes |
+| `Mesh.cfg` | samples per its `Simulate:` line, about 10 minutes |
 
 A passing `Mesh.cfg` sample is weak evidence: check a change at the middle hop by running it without `-simulate`.
 
@@ -31,7 +31,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/te
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since.
+Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

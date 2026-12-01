@@ -5,7 +5,7 @@ description: Model-check lite-07 subscription group accounting and a relay's N-t
 
 # Verify subscription accounting
 
-`rs/moq-net/verify/subscribe/SubscribeAccounting.tla` checks that one answered lite-07 subscription accounts for every start exactly once (a Group Stream, a GROUP_END, or a drop or skip), and `SubscribeDedup.tla` checks that a relay folding N readers' ranges into one upstream subscription sends each group once at the right priority and settles no reader on a stale drop too narrow for it. Each header states the model and scope; each rule and `.cfg` carries its own comment.
+`rs/moq-net/verify/subscribe/SubscribeAccounting.tla` checks that one answered lite-07 subscription settles every start (a Group Stream, a GROUP_END, or a drop or skip) and names none twice, and `SubscribeDedup.tla` checks that a relay folding N readers' ranges into one upstream subscription sends each group once at the right priority and settles no reader on a stale drop too narrow for it. Each header states the model and scope; each rule and `.cfg` carries its own comment.
 
 ## Run
 
@@ -37,7 +37,7 @@ Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher
 
 ### SubscribeAccounting.tla
 
-Sync commit: `e4e0c660ad7cb52c5b9fb6c00a2956014f2d010b`. Run `git log e4e0c660ad.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/record.rs` to see what changed since.
+Sync commit: `e4e0c660ad7cb52c5b9fb6c00a2956014f2d010b`. Run `git log e4e0c660ad.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/record.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -59,13 +59,13 @@ TLC broke a rule when the code lacked any of these:
 - `forward_range`, `settle_failed`: a drop of a group held whole names its span (`QuietIsSettled`).
 - `GroupOutcomes::whole`: a buffered GROUP_END records its span's starts as told (`NamedOnce`).
 - Starts inside a span whose stream dropped before the group finished whole are skipped where untold (`QuietIsSettled`).
-- `GroupOutcomes::cut`: a reset or stop after a GROUP_END skips its starts again, since it may cut the GROUP_END (`QuietIsSettled`, `SubscribeAccountingCutGroupEnd.cfg`); `NamedOnce` exempts those starts.
+- `GroupOutcomes::cut`: a reset or stop after a GROUP_END that still accounts for the group skips its starts again, since it may cut the GROUP_END (`QuietIsSettled`, `SubscribeAccountingCutGroupEnd.cfg`); `NamedOnce` exempts those starts.
 - `accounts`: a reset before the transport took the header is named in a drop (`QuietIsSettled`).
 - `GroupContext::reliable_reset`: without RESET_STREAM_AT, or over WebTransport, every reset group is named in a drop (`QuietIsSettled`, `SubscribeAccountingPlainReset.cfg`).
 
 ### SubscribeDedup.tla
 
-Sync commit: `e4e0c660ad7cb52c5b9fb6c00a2956014f2d010b`. Run `git log e4e0c660ad.. -- rs/moq-net/src/model/track/demand rs/moq-net/src/model/track/demand.rs rs/moq-net/src/lite/subscribe.rs rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/lite/subscriber/fills.rs rs/moq-net/src/model/subscription.rs rs/moq-net/src/model/subscription/window.rs rs/moq-net/src/model/group.rs` to see what changed since.
+Sync commit: `e4e0c660ad7cb52c5b9fb6c00a2956014f2d010b`. Run `git log e4e0c660ad.. -- rs/moq-net/src/model/track/demand rs/moq-net/src/model/track/demand.rs rs/moq-net/src/lite/subscribe.rs rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/lite/subscriber/fills.rs rs/moq-net/src/model/subscription.rs rs/moq-net/src/model/subscription/window.rs rs/moq-net/src/model/group.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

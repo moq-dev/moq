@@ -29,7 +29,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the policy with the helpers in `
 
 ## Coverage
 
-Sync commit: `686f74241399b7ca9d13471a8e973c918915ae81`. Run `git log 686f742413.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since.
+Sync commit: `686f74241399b7ca9d13471a8e973c918915ae81`. Run `git log 686f742413.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

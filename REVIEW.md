@@ -18,7 +18,7 @@ Flag new or changed lifecycle code that breaks these (make bad combinations unre
 
 # Tests
 
-Flag unit tests waiting on the real clock in any language, including `kio::clock` or `@moq/clock` before a paused, simulated, or `Manual` clock is installed; fix every language's sibling test. Only tests driving real sockets, devices, or processes may opt out via `host_time()` / `hostTime()`.
+Flag unit tests waiting on the real clock in any language, including `kio::clock` or `@moq/clock` before a paused, simulated, or `Manual` clock is installed; fix with a mocked clock or awaited event in every language's sibling test. Only tests driving real sockets, devices, or processes may opt out via `host_time()` / `hostTime()`.
 
 # Models
 

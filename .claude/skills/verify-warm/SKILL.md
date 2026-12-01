@@ -24,11 +24,11 @@ quest gate just rs tla moq-net/verify/warm/WarmSettle.tla -config rs/moq-net/ver
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/warmth.rs`: `WarmSim::link`, `publish`, `read`, `close`, and one `deliver` per model step, under the arm the config's `Rule` names (`ORDER_ROUTE`, `ORDER_HASH`, `REROUTE_UNQUERIED`, `NOT_DOWN_QUERY`). `ranked_pulls_settle_random_case_503` replays case 503.
+Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/warmth.rs`: `WarmSim::link`, `publish`, `read`, `close`, and `deliver` at each of the trace's `Deliver` steps in order, under the arm the config's `Rule` names (`ORDER_ROUTE`, `ORDER_HASH`, `REROUTE_UNQUERIED`, `NOT_DOWN_QUERY`). `ranked_pulls_settle_random_case_503` replays case 503.
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`. Run `git log 7cab21e65b.. -- rs/moq-net/src/route/tests/warm.rs` to see what changed since. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
+Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`. Run `git log 7cab21e65b.. -- rs/moq-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
 
 | Code | Model |
 | --- | --- |
