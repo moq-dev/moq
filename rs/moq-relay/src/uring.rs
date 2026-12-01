@@ -1256,7 +1256,10 @@ mod tests {
 		kio::clock::timeout(window + std::time::Duration::from_secs(1), second.abandoned())
 			.await
 			.expect("the admission outlived the pause deadline");
-		kio::clock::timeout(std::time::Duration::from_secs(1), drained)
+		// The refused connection holds its admission until the worker, on real time, has
+		// closed it; a watchdog only.
+		tokio::time::resume();
+		kio::clock::timeout(std::time::Duration::from_secs(10), drained)
 			.await
 			.expect("the pause drain outlived its last admission")
 			.unwrap();
