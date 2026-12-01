@@ -6,7 +6,7 @@ A `moq-lite-07` publisher in `rs/moq-net` applies a SUBSCRIBE_UPDATE with work l
 
 ## Plan
 
-Found by [wire bounds](/quest/m2/lite07-wire-invariants/wire-bounds.md), which made `LiveRanges::apply` and `Applied::then` (`src/lite/subscribe.rs`) linear but left the publisher's side alone because [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) rewrites it.
+Found by the lite-07 wire bounds audit ([moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074)), which made `LiveRanges::apply` and `Applied::then` (`src/lite/subscribe.rs`) linear but left the publisher's side alone because [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) rewrites it.
 
 - `TrackRun::update` (`src/lite/publisher.rs`) recomputes `inflight` on every edit by calling `track.covering(key)` per in-flight group, and the `covering` it reaches in `src/model/subscription/window.rs` walks every span and pending range, so each edit costs in-flight groups times live ranges.
 - `TrackRun::edit` rebuilds the pinned ranges and `Bounds` for each range the edit names; check it stays linear in the edit.
