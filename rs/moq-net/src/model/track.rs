@@ -6162,8 +6162,7 @@ impl Producer {
 	/// checks it: the broadcast remembers nothing of an earlier producer of the name. A
 	/// recreated track, or a restarted publisher keeping its identity, keeps its starts moving
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
-	/// only corrupts this broadcast for its readers. Datagram sequences name no cached content
-	/// and are exempt.
+	/// only corrupts this broadcast for its readers.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
 		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
 		let group = self.append_key(frame.timestamp.value())?;
@@ -8959,9 +8958,9 @@ impl Consumer {
 	/// (past the final key, or no [`Requests`] on the track), the handler's
 	/// rejection (a relay's upstream miss is [`StreamError::NotFound`](StreamError::NotFound)),
 	/// or the track's abort error if it's already closed. A miss queues a one-group [`FillGroups`],
-	/// which concurrent fetches of the same key join. A key past the live edge of a track fed
-	/// over lite-07 waits for the group, as a subscription would; the track's own publisher
-	/// asks its [`Requests`] for it at once.
+	/// which concurrent fetches of the same key from the same frame join. A key past the live
+	/// edge of a track fed over lite-07 waits for the group, as a subscription would; the
+	/// track's own publisher asks its [`Requests`] for it at once.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
 		self.fetching(
 			key,
@@ -31323,11 +31322,200 @@ mod test {
 		assert!(pressure_evicts_a_headed_slot(false).await);
 	}
 
-	/// Joining a queued fetch widens its range. A caller that arrives once the range is
-	/// already on the wire asks for its own frames rather than being handed the narrower group.
+	/// A fetch of a group's later frames reads what it would alone though a wider fill
+	/// already asks for that group from its first frame, whichever arrives first: the source
+	/// may hold only the later frames, so the fetch asks for them on its own, and a fill
+	/// asking more of the group never widens it.
+	#[cfg(feature = "async")]
+	fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.start_at(3).unwrap();
+		write_group(&producer, 3);
+		let waiter = kio::Waiter::noop();
+		let subscribe = || {
+			let mut subscriber = producer.subscribe(replay().with_range(0..));
+			assert_eq!(drain_groups(&mut subscriber), [3]);
+			subscriber
+		};
+		let suffix = || {
+			consumer.fetch_group(
+				1,
+				group::Fetch {
+					frame_start: 2,
+					..Default::default()
+				},
+			)
+		};
+
+		let _subscriber;
+		let mut fetch;
+		match fetch_first {
+			true => {
+				fetch = suffix();
+				_subscriber = subscribe();
+			}
+			false => {
+				_subscriber = subscribe();
+				fetch = suffix();
+			}
+		}
+		assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+		// A whole-group fetch arriving later leaves the suffix's start alone too.
+		let _whole = consumer.fetch_group(1, None);
+
+		let mut fills = Vec::new();
+		while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		let (own, rest): (Vec<_>, Vec<_>) = fills
+			.into_iter()
+			.partition(|fill| fill.start() == Position { group: 1, frame: 2 });
+		let [own] = <[_; 1]>::try_from(own).ok().expect("the suffix asks once");
+		assert_eq!(own.end(), 2);
+		let asked: RangeSet<u64> = rest.iter().map(|fill| fill.start().group..fill.end()).collect();
+		assert!(
+			asked.gaps(&(0..3)).next().is_none(),
+			"the rest asks every group of the history"
+		);
+		let wholes: Vec<_> = rest
+			.iter()
+			.filter(|fill| (fill.start().group..fill.end()).contains(&1))
+			.collect();
+		assert_eq!(
+			wholes.len(),
+			1,
+			"the whole-group fetch joins the fill asking group 1 whole"
+		);
+
+		// The source holds only group 1's frames from 2 on.
+		for fill in wholes {
+			assert_eq!(fill.frame_start(1), 0);
+			fill.refuse_groups(1..2, Error::Stream(StreamError::NotFound));
+		}
+		assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+		let mut group = own.accept(1, None).unwrap().expect("a fresh group");
+		group.start_at(2).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *fetch, &waiter) else {
+			panic!("the fetch reads the suffix");
+		};
+		assert_eq!(group.index(), 2);
+	}
+
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_suffix_fetch_joining_a_wider_fill_keeps_its_start() {
+		a_suffix_fetch_keeps_its_start(false);
+	}
+
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_wider_fill_joining_a_suffix_fetch_keeps_its_start() {
+		a_suffix_fetch_keeps_its_start(true);
+	}
+
+	/// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
+	/// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
+	#[cfg(feature = "async")]
+	fn answer_from(fill: &FillGroups, held: &[u64; 4]) {
+		for key in fill.start().group..fill.end().min(4) {
+			let from = fill.frame_start(key);
+			if from < held[key as usize] {
+				fill.refuse_groups(key..key + 1, Error::Stream(StreamError::NotFound));
+				continue;
+			}
+			let Ok(Some(mut group)) = fill.accept(key, None) else {
+				continue;
+			};
+			group.start_at(from).unwrap();
+			for _ in from..4 {
+				group
+					.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
+					.unwrap();
+			}
+			group.finish().unwrap();
+		}
+	}
+
+	#[cfg(feature = "async")]
+	proptest::proptest! {
+		/// Fetches from any frame, a history reader, and a source taking and answering fills
+		/// in any interleaving: every fetch reads what it would alone, its group from its start
+		/// frame when the source holds that much of it, and nothing otherwise.
+		#[test]
+		fn a_fetch_reads_what_it_would_alone(
+			held in proptest::array::uniform4(0u64..4),
+			ops in proptest::collection::vec((0u8..4, 0u64..4, 0u64..4), 1..12),
+		) {
+			let mut producer = track_producer("test", Info::timed());
+			producer.received();
+			let dynamic = producer.requests();
+			let consumer = producer.consume();
+			producer.start_at(4).unwrap();
+			write_group(&producer, 4);
+			let waiter = kio::Waiter::noop();
+			let mut fetches = Vec::new();
+			let mut readers = Vec::new();
+			let mut taken = Vec::new();
+			for (op, key, frame_start) in ops {
+				match op {
+					0 | 1 => {
+						let mut fetch = consumer.fetch_group(key, group::Fetch { frame_start, ..Default::default() });
+						let _ = kio::Task::poll(&mut *fetch, &waiter);
+						fetches.push((key, frame_start, fetch));
+					}
+					2 => {
+						let mut reader = producer.subscribe(replay().with_range(0..));
+						let _ = drain_groups(&mut reader);
+						readers.push(reader);
+					}
+					_ => {
+						// Take what is queued, answering only what was taken before: a fill
+						// stays on the wire while later readers arrive.
+						for fill in taken.drain(..) {
+							answer_from(&fill, &held);
+						}
+						while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+							taken.push(fill);
+						}
+					}
+				}
+			}
+			loop {
+				for fill in taken.drain(..) {
+					answer_from(&fill, &held);
+				}
+				while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+					taken.push(fill);
+				}
+				if taken.is_empty() {
+					break;
+				}
+			}
+			for (key, frame_start, mut fetch) in fetches {
+				let Poll::Ready(result) = kio::Task::poll(&mut *fetch, &waiter) else {
+					panic!("fetch of {key} from {frame_start} never answered");
+				};
+				match frame_start >= held[key as usize] {
+					true => proptest::prop_assert_eq!(result.map(|group| group.index()).ok(), Some(frame_start), "fetch of {} from {}", key, frame_start),
+					false => proptest::prop_assert!(result.is_err(), "fetch of {} from {}", key, frame_start),
+				}
+			}
+		}
+	}
+
+	/// A fetch from another frame of a group already asked, queued or taken, asks for its
+	/// own: a source may hold the group's later frames and not its earlier ones, so no fetch
+	/// moves another's start. One from the same frame joins.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn fetch_widens_or_asks_afresh() {
+	async fn a_fetch_from_another_frame_asks_its_own() {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let consumer = producer.consume();
@@ -31338,24 +31526,24 @@ mod test {
 
 		let mut narrow = std::pin::pin!(consumer.fetch_group(0, from(5)));
 		assert!(futures::poll!(narrow.as_mut()).is_pending());
-
-		// Still queued: widening is honored, because nothing has read the range yet.
 		let mut wider = std::pin::pin!(consumer.fetch_group(0, from(2)));
 		assert!(futures::poll!(wider.as_mut()).is_pending());
-
 		let request = dynamic.requested_fill_group().await.unwrap();
-		assert_eq!(request.frame_start(), 2, "widened while queued");
+		let wide = dynamic.requested_fill_group().await.unwrap();
+		assert_eq!((request.frame_start(), wide.frame_start()), (5, 2), "neither widened");
 
-		// Handed off now: the handler holds its own copy of the range, so a later wider
-		// caller cannot move what is already being served. It asks for its own.
-		let mut widest = std::pin::pin!(consumer.fetch_group(0, from(0)));
-		assert!(futures::poll!(widest.as_mut()).is_pending());
-		assert_eq!(request.frame_start(), 2, "the in-flight range is already on the wire");
-		let whole = dynamic.requested_fill_group().await.unwrap();
-		assert_eq!(
-			(whole.key(), whole.frame_start()),
-			(0, 0),
-			"the earlier frames are asked"
+		// Taken now, and the same once on the wire.
+		let mut whole = std::pin::pin!(consumer.fetch_group(0, from(0)));
+		assert!(futures::poll!(whole.as_mut()).is_pending());
+		let mut again = std::pin::pin!(consumer.fetch_group(0, from(0)));
+		assert!(futures::poll!(again.as_mut()).is_pending());
+		let mut twin = std::pin::pin!(consumer.fetch_group(0, from(5)));
+		assert!(futures::poll!(twin.as_mut()).is_pending());
+		let head = dynamic.requested_fill_group().await.unwrap();
+		assert_eq!((head.key(), head.frame_start()), (0, 0), "the earlier frames are asked");
+		assert!(
+			dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
+			"a fetch from the same frame joins"
 		);
 
 		// A handler may keep tracking the group's readers past the accept, as the lite
@@ -31363,25 +31551,31 @@ mod test {
 		let _readers = request.readers();
 		let mut group = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		// A handler numbers the frames from where it was asked to start, as `serve_fetch`
-		// does; that offset is what makes the cached group too narrow for `widest`.
-		group.start_at(2).unwrap();
+		// does; that offset is what makes the cached group too narrow for the wider fetches.
+		group.start_at(5).unwrap();
 		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from5")))
 			.unwrap();
-
-		// The two callers it covers resolve; the one it doesn't waits on its own fill
-		// rather than being handed a group that starts above what it asked for.
 		assert_eq!(narrow.await.unwrap().index(), 5);
-		assert_eq!(wider.await.unwrap().index(), 2);
-		assert!(futures::poll!(widest.as_mut()).is_pending());
+		assert_eq!(twin.await.unwrap().index(), 5);
+		assert!(futures::poll!(wider.as_mut()).is_pending());
 		group.finish().unwrap();
+		// The fill routed for the group answered, and one from frame 2 still owes it.
+		let mut late = std::pin::pin!(consumer.fetch_group(0, from(2)));
+		assert!(futures::poll!(late.as_mut()).is_pending());
+		assert!(
+			dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
+			"a fetch from frame 2 joins the fill asking it"
+		);
 
-		let mut group = whole.accept(None).unwrap().expect("a fresh group");
+		let mut group = head.accept(None).unwrap().expect("a fresh group");
 		group
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from0")))
 			.unwrap();
-		assert_eq!(widest.await.unwrap().index(), 0);
+		assert_eq!(whole.await.unwrap().index(), 0);
+		assert_eq!(again.await.unwrap().index(), 0);
 		group.finish().unwrap();
+		drop(wide);
 	}
 
 	#[kio::test]

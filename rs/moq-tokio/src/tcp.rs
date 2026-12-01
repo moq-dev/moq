@@ -610,6 +610,9 @@ mod tests {
 		cert: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 		remove: bool,
 	) -> Option<(crate::Listener, Option<crate::tls::PeerIdentity>, Option<String>)> {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
 		let mut config = crate::connect::Config::default();
@@ -647,6 +650,9 @@ mod tests {
 	}
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();

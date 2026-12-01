@@ -20353,6 +20353,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "model"
               "runtime"
               "sim"
             ];
