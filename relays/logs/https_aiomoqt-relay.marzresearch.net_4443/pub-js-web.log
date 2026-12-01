@@ -1,4 +1,4 @@
-publishing smoke-js-web-4050-17131.hang (fake camera, vite) to https://aiomoqt-relay.marzresearch.net:4443/
+publishing smoke-js-web-4260-10834.hang (fake camera, vite) to https://aiomoqt-relay.marzresearch.net:4443/
 [page] negotiated protocol: moqt-22
 [page] subscribe_namespace written: requestId=0
 [page] announced: broadcast=openmoq/aiomoqt/mtt_00/clock/loc/h264/720/30/aac/2 active=true
@@ -10,6 +10,8 @@ publishing smoke-js-web-4050-17131.hang (fake camera, vite) to https://aiomoqt-r
 [page] announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4 active=true
 [page] announced: broadcast=openmoq/moq2ts/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=true
 [page] announced: broadcast=openmoq/ffmpeg/artemis active=true
-[page] announced: broadcast=smoke-js-web-4050-17131.hang active=true
-[page] publish ok: broadcast=smoke-js-web-4050-17131.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4050-17131.hang track=video
+[page] announced: broadcast=smoke-js-web-4260-10834.hang active=true
+[page] publish ok: broadcast=smoke-js-web-4260-10834.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4260-10834.hang track=video
+[page] announced: broadcast=moq-test/interop/10409e0c80bc017a4d630fb0de122883/moq-test-00/2/0/0/2/6/6/64/32/2/1/1/1/-1/-1/0 active=true
+[page] announced: broadcast=moq-test/interop/a7232b51dfd0a7030d4e0e5b41a3634e/moq-test-00/2/0/0/2/6/6/64/32/2/1/1/0/-1/-1/0 active=true

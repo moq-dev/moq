@@ -11,14 +11,14 @@ announced: broadcast=openmoq/aiomoqt/mtt_00/clock/cmaf/h264/1080/30/aac/2 active
 announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4 active=true
 announced: broadcast=openmoq/moq2ts/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=true
 announced: broadcast=openmoq/ffmpeg/artemis active=true
-announced: broadcast=smoke-rust-4050-25474.hang active=true
-subscribe start: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-subscribe start: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-subscribe written: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-subscribe ok: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-received 6709 bytes from smoke-rust-4050-25474.hang
+announced: broadcast=smoke-rust-4260-32358.hang active=true
+subscribe start: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+subscribe start: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+subscribe written: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+subscribe ok: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+received 6709 bytes from smoke-rust-4260-32358.hang
 subscribe_namespace error: connection error: closed (source=session)
 announced: broadcast=openmoq/aiomoqt/mtt_00/clock/loc/h264/720/30/aac/2 active=false
 announced: broadcast=openmoq/aiomoqt/mtt_00/clock/loc/h264/720/30/opus/2/msf/catalog/2000/dgram active=false
@@ -29,7 +29,7 @@ announced: broadcast=openmoq/aiomoqt/mtt_00/clock/cmaf/h264/1080/30/aac/2 active
 announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4 active=false
 announced: broadcast=openmoq/moq2ts/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=false
 announced: broadcast=openmoq/ffmpeg/artemis active=false
-announced: broadcast=smoke-rust-4050-25474.hang active=false
+announced: broadcast=smoke-rust-4260-32358.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -63,5 +63,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json error=remote error: 0 (connection error: closed)
-subscribe error: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3 error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3 error=remote error: 0 (connection error: closed)

@@ -9,12 +9,12 @@
 [page] announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4 active=true
 [page] announced: broadcast=openmoq/moq2ts/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=true
 [page] announced: broadcast=openmoq/ffmpeg/artemis active=true
-[page] announced: broadcast=smoke-rust-4050-25474.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4050-25474.hang track=catalog.json
-[page] received catalog hang smoke-rust-4050-25474.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4050-25474.hang track=0.avc3
-decoded 37 frames from smoke-rust-4050-25474.hang (vite)
+[page] announced: broadcast=smoke-rust-4260-32358.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4260-32358.hang track=catalog.json
+[page] received catalog hang smoke-rust-4260-32358.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+[page] subscribe written: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4260-32358.hang track=0.avc3
+decoded 6 frames from smoke-rust-4260-32358.hang (vite)

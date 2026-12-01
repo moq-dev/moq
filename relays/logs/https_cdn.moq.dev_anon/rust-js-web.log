@@ -2,12 +2,13 @@
 [page] announced: prefix=
 [page] announce: prefix=
 [page] announced: broadcast=moq-radio/test/ibomb active=true
-[page] announced: broadcast=smoke-rust-4050-5574.hang active=true
-[page] subscribe start: id=0 broadcast=smoke-rust-4050-5574.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4260-3490.hang active=true
+[page] subscribe start: id=0 broadcast=smoke-rust-4260-3490.hang track=catalog.json
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] announced: broadcast=vs-631764f638c60b7d71aad2cffef65644 active=true
-[page] subscribe ok: id=0 broadcast=smoke-rust-4050-5574.hang track=catalog.json
-[page] received catalog hang smoke-rust-4050-5574.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=1 broadcast=smoke-rust-4050-5574.hang track=0.avc3
-[page] subscribe ok: id=1 broadcast=smoke-rust-4050-5574.hang track=0.avc3
-decoded 19 frames from smoke-rust-4050-5574.hang (vite)
+[page] announced: broadcast=vs-b0db6a25407d10eeb4cf7956d40cac23 active=true
+[page] announced: broadcast=vs-db66c701ce6fc42e0104445db5c7f533 active=true
+[page] subscribe ok: id=0 broadcast=smoke-rust-4260-3490.hang track=catalog.json
+[page] received catalog hang smoke-rust-4260-3490.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=1 broadcast=smoke-rust-4260-3490.hang track=0.avc3
+[page] subscribe ok: id=1 broadcast=smoke-rust-4260-3490.hang track=0.avc3
+decoded 26 frames from smoke-rust-4260-3490.hang (vite)
