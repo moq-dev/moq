@@ -74,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
 		"replacement route did not arrive"
 	);
 	// Only the replacement can deliver the next group after this transport is cut.
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let _ = session.closed().await;
 	write(&mut track, 2)?;
 	ensure!(
@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
 		"JS subscription did not restart"
 	);
 	ensure!(child.wait().await?.success(), "JS client failed");
-	replacement.abort(moq_net::Error::Cancel);
+	replacement.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let _ = replacement.closed().await;
 	eprintln!("goaway redirect restarted {version}");
 	Ok(())

@@ -44,7 +44,7 @@ fn ms(ms: u64) -> Timestamp {
 /// Write a whole group of `(pts, payload)` frames, which starts at its first frame's pts.
 fn group(track: &track::Producer, frames: &[(u64, &str)]) {
 	let ((pts, payload), rest) = frames.split_first().expect("a group holds a frame");
-	let mut group = track.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+	let mut group = track.append_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	for (pts, payload) in rest {
 		group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
 	}
@@ -190,19 +190,36 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 }
 
 /// A group created below one already stored is a gap, and never stalls the groups after it: the
-/// recorder reads in key order, and a local track owes nothing between the groups it holds.
+/// recorder reads in key order, and the publisher's handler names what it lacks between the
+/// groups it holds dropped.
 #[tokio::test(start_paused = true)]
 async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
+	// Held, so a group below the newest may still be created; it answers every miss as dropped.
+	let writer = video.requests();
+	let handler = writer.clone();
+	tokio::spawn(async move {
+		while let Ok(fill) = handler.requested_fill().await {
+			fill.drop_groups(fill.start().group..fill.end());
+		}
+	});
+	let group = |frames: &[(u64, &str)]| {
+		let ((pts, payload), rest) = frames.split_first().unwrap();
+		let mut group = writer.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		for (pts, payload) in rest {
+			group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		}
+		group.finish().unwrap();
+	};
 	let config = config().with_flush(SECOND);
 	let task = spawn(&store, &broadcast, config);
 	subscribed(&video).await;
 
-	group(&video, &[(0, "a")]);
-	group(&video, &[(2000, "c")]);
-	group(&video, &[(3000, "d")]);
+	group(&[(0, "a")]);
+	group(&[(2000, "c")]);
+	group(&[(3000, "d")]);
 	settle().await;
 	// Nothing waits on 1000, so every group is stored within the flush.
 	sleep(SECOND + SECOND / 2).await;
@@ -214,7 +231,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	);
 
 	// A group below the stored ones arrives too late and stays a gap.
-	group(&video, &[(1000, "b")]);
+	group(&[(1000, "b")]);
 	let _video = video.finish().unwrap();
 	broadcast.close();
 	finished(task).await;
@@ -275,7 +292,7 @@ async fn an_open_untimed_group_is_cut_at_each_flush() {
 	subscribed(&data).await;
 
 	let mut open = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	settle().await;
 	sleep(SECOND).await;
@@ -314,7 +331,7 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	subscribed(&data).await;
 
 	let mut open = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	for payload in ["b", "c", "d", "e"] {
 		settle().await;
@@ -327,7 +344,7 @@ async fn an_untimed_group_splits_by_wall_clock() {
 	open.finish().unwrap();
 	settle().await;
 	sleep(2 * SECOND).await;
-	data.create_group(Frame::new(moq_net::Timestamp::unscaled(1), "f"))
+	data.append_group(Frame::new(moq_net::Timestamp::unscaled(1), "f"))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -360,7 +377,7 @@ async fn an_idle_track_is_flushed_within_the_bound() {
 	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
 	subscribed(&video).await;
 
-	let mut open = video.create_group(Frame::new(ms(0), "a")).unwrap();
+	let mut open = video.append_group(Frame::new(ms(0), "a")).unwrap();
 	settle().await;
 	sleep(SECOND / 2).await;
 	assert!(objects(&store, "video", true).await.is_empty());
@@ -394,9 +411,9 @@ async fn a_restart_mid_group_loses_and_duplicates_nothing() {
 	subscribed(&video).await;
 	subscribed(&data).await;
 
-	let mut timed_group = video.create_group(Frame::new(ms(0), "a")).unwrap();
+	let mut timed_group = video.append_group(Frame::new(ms(0), "a")).unwrap();
 	let mut untimed_group = data
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap();
 	timed_group.write_frame(Frame::new(ms(100), "b")).unwrap();
 	untimed_group
@@ -527,7 +544,7 @@ async fn track_names_stay_one_segment_through_a_resume() {
 	for track in &tracks {
 		subscribed(track).await;
 		track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(0), "x"))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "x"))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -656,7 +673,7 @@ async fn markers_wait_for_the_listing_to_end() {
 	subscribed(&audio).await;
 
 	group(&video, &[(0, "a")]);
-	let mut last = video.create_group(Frame::new(ms(1000), "b")).unwrap();
+	let mut last = video.append_group(Frame::new(ms(1000), "b")).unwrap();
 	last.write_frame(Frame::new(ms(1100), "c")).unwrap();
 	// A mid-group end: frames 0 and 1 of group 1000.
 	video.finish_at(Position::new(1000, 2)).unwrap();

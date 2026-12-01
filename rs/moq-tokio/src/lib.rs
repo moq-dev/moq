@@ -20,7 +20,7 @@
 
 mod abort;
 pub mod accept;
-pub use moq_sock::bind;
+pub use kuic_sock::bind;
 pub mod cli;
 pub mod client;
 pub mod connect;

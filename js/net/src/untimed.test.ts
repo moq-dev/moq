@@ -60,7 +60,9 @@ async function roundTrip(wire: Wire, timescale: Timescale | undefined, timestamp
 			if (!request) break;
 			const track = request.accept({ timescale });
 			const [first, ...rest] = timestamps.map((timestamp, i) => ({ payload: new Uint8Array([i]), timestamp }));
-			const group = key === undefined ? track.appendGroup(first) : track.createGroup(first);
+			const writer = key === undefined ? undefined : track.requests();
+			const group = writer ? writer.createGroup(first) : track.appendGroup(first);
+			writer?.close();
 			for (const frame of rest) group.writeFrame(frame);
 			group.finish();
 		}
@@ -93,7 +95,7 @@ async function republish(input: BroadcastConsumer): Promise<BroadcastProducer> {
 				// The same group, so a scale-less frame's key still names it.
 				const first = await group.readFrame();
 				if (!first) continue;
-				const out = video.createGroup(first);
+				const out = video.appendGroup(first);
 				for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) out.writeFrame(frame);
 				out.finish();
 			}

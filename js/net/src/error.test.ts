@@ -129,8 +129,8 @@ test("retry separates a failed delivery from a verdict", () => {
 test("the code types reject the other registry", () => {
 	new StreamError(StreamCode.DeliveryTimeout);
 	new SessionError(SessionCode.Unauthorized);
-	new StreamError(StreamCode(64));
-	new SessionError(SessionCode(64));
+	new StreamError(StreamCode.app(0));
+	new SessionError(SessionCode.app(0));
 
 	// @ts-expect-error A session error cannot carry a stream code.
 	new SessionError(StreamCode.DeliveryTimeout);
@@ -141,28 +141,28 @@ test("the code types reject the other registry", () => {
 
 	const mutateRegistry = () => {
 		// @ts-expect-error Registry constants are readonly.
-		SessionCode.Cancel = SessionCode(64);
+		SessionCode.Cancel = SessionCode.app(0);
 		// @ts-expect-error Registry constants are readonly.
-		StreamCode.Cancel = StreamCode(64);
+		StreamCode.Cancel = StreamCode.app(0);
 	};
 	expect(mutateRegistry).toBeDefined();
 });
 
-test("application code constructors validate the application range", () => {
-	expect(Number(StreamCode(64))).toBe(64);
-	expect(Number(SessionCode(0xffffffff))).toBe(0xffffffff);
+test("application codes are 0-based and sent past the library's range", () => {
+	expect(Number(StreamCode.app(0))).toBe(64);
+	expect(Number(SessionCode.app(0xffff))).toBe(0xffff + 64);
 
-	for (const code of [63, 1.5, -1, 0x100000000, Number.NaN]) {
-		expect(() => StreamCode(code)).toThrow(RangeError);
-		expect(() => SessionCode(code)).toThrow(RangeError);
+	for (const code of [0x10000, 1.5, -1, Number.NaN]) {
+		expect(() => StreamCode.app(code)).toThrow(RangeError);
+		expect(() => SessionCode.app(code)).toThrow(RangeError);
 	}
 });
 
 test("code registries cannot be mutated at runtime", () => {
 	expect(Object.isFrozen(SessionCode)).toBe(true);
 	expect(Object.isFrozen(StreamCode)).toBe(true);
-	expect(() => Object.assign(SessionCode, { Cancel: SessionCode(64) })).toThrow(TypeError);
-	expect(() => Object.assign(StreamCode, { Cancel: StreamCode(64) })).toThrow(TypeError);
+	expect(() => Object.assign(SessionCode, { Cancel: SessionCode.app(0) })).toThrow(TypeError);
+	expect(() => Object.assign(StreamCode, { Cancel: StreamCode.app(0) })).toThrow(TypeError);
 });
 
 test("fromTransport: code 0 is a code like any other", () => {
@@ -238,7 +238,8 @@ test("fromClose: a clean close is null, a coded close keeps its code", () => {
 // The two registries are wire contracts (draft-lcurley-moq-lite, Error Codes). Encoder and
 // decoder share these constants, so only a spec table catches a renumbering.
 test("session codes match the draft's Session Error Codes table", () => {
-	expect({ ...SessionCode } as Record<string, number>).toEqual({
+	const { app: _session, ...sessionCodes } = SessionCode;
+	expect(sessionCodes as Record<string, number>).toEqual({
 		Cancel: 0x0,
 		Internal: 0x1,
 		Unauthorized: 0x2,
@@ -254,7 +255,8 @@ test("session codes match the draft's Session Error Codes table", () => {
 });
 
 test("stream codes match the draft's Stream Error Codes table", () => {
-	expect({ ...StreamCode } as Record<string, number>).toEqual({
+	const { app: _stream, ...streamCodes } = StreamCode;
+	expect(streamCodes as Record<string, number>).toEqual({
 		Internal: 0x0,
 		Cancel: 0x1,
 		DeliveryTimeout: 0x2,
@@ -279,6 +281,7 @@ test("stream codes match the draft's Stream Error Codes table", () => {
 test("the code tables keep their registry ranges", () => {
 	// Session codes retain moq-transport assignments below 32; Lite owns 48-63.
 	for (const code of Object.values(SessionCode)) {
+		if (typeof code !== "number") continue;
 		if (code === SessionCode.Unsupported) {
 			expect(code).toBeGreaterThanOrEqual(48);
 			expect(code).toBeLessThan(64);
@@ -303,6 +306,7 @@ test("the code tables keep their registry ranges", () => {
 		StreamCode.Unauthorized,
 	];
 	for (const code of Object.values(StreamCode)) {
+		if (typeof code !== "number") continue;
 		if (assignedLite.includes(code)) {
 			expect(code).toBeGreaterThanOrEqual(48);
 			expect(code).toBeLessThan(64);
@@ -374,7 +378,7 @@ test("toStreamCode: a local condition maps to the code the peer can act on", () 
 
 	// A peer's code is forwarded verbatim, which is what keeps a relay from flattening it.
 	expect(toStreamCode(new StreamError(StreamCode.GoingAway))).toBe(StreamCode.GoingAway);
-	expect(toStreamCode(new StreamError(StreamCode(70)))).toBe(StreamCode(70));
+	expect(toStreamCode(new StreamError(StreamCode.app(6)))).toBe(StreamCode.app(6));
 
 	// Anything else already means 0.
 	expect(toStreamCode(new Error("boom"))).toBe(StreamCode.Internal);
@@ -382,7 +386,7 @@ test("toStreamCode: a local condition maps to the code the peer can act on", () 
 	// not forwarded: the registries are disjoint (session 0x4 is a stream GOING_AWAY).
 	expect(toStreamCode(new SessionError(SessionCode.GoawayTimeout))).toBe(StreamCode.Unroutable);
 	// An application code means the same in both registries, so the source's own error survives.
-	expect(toStreamCode(new SessionError(SessionCode(70)))).toBe(StreamCode(70));
+	expect(toStreamCode(new SessionError(SessionCode.app(6)))).toBe(StreamCode.app(6));
 	// So is a session that failed at the transport, with no close code: its route is gone.
 	expect(toStreamCode(Object.assign(new Error("connection lost"), { source: "session" }))).toBe(
 		StreamCode.Unroutable,
@@ -428,7 +432,7 @@ test("toStreamCode and fromTransport agree on what a code means", () => {
 		StreamCode.Unroutable,
 		StreamCode.FrameTooLarge,
 		StreamCode.Unauthorized,
-		StreamCode(70),
+		StreamCode.app(6),
 	]) {
 		expect(toStreamCode(fromTransport(toTransport(code, "reset")))).toBe(code);
 	}

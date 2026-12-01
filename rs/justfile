@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude moq-rtmp-fuzz --exclude moq-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude moq-rtmp-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
 
 default:
     just check
@@ -137,7 +137,7 @@ windows-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock -p moq-relay
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
     finish
 
@@ -161,7 +161,7 @@ uring *args:
     # Needs a second IPv6 address on lo, which the io_uring CI lanes add.
     bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring --test integration --run-ignored only -E 'test(=local_addr::a_v6_wildcard_answers_from_the_address_reached)' "$@"
 
-# The Apple-gated code in moq-video, moq-audio, and moq-sock, which
+# The Apple-gated code in moq-video, moq-audio, and kuic-sock, which
 # platform.yml compiles on a Mac runner alongside `windows`.
 
 # Compile what the branch changed since BASE on a macOS host, or everything with `--all`.
@@ -174,7 +174,7 @@ macos-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'

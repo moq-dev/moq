@@ -47,7 +47,7 @@ Guidance:
 - `kodecs-srt` ships only the sans-io state machines; the small `tokio`
   driver below stays in `moq-srt`, so
   [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) points it at
-  moq-sock's demux without kodecs depending on moq's socket crates.
+  kuic-sock's demux without kodecs depending on moq's socket crates.
 
 - Keep the sans-io split. srt-protocol's state machines take `now` as input,
   which lets tests mock time. Replace `srt-tokio`'s socket layer with the

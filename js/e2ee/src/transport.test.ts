@@ -158,7 +158,7 @@ for (const [name, protocol] of [
 		// sender's key, stands in as the timestamp.
 		if (name === "moq-lite-05") {
 			expect(event.datagram.timestamp?.scale).toBeUndefined();
-			expect(event.datagram.timestamp?.key).toBe(20n);
+			expect(event.datagram.timestamp?.value).toBe(20);
 		} else expect(event.datagram.timestamp?.as(Time.Timescale.MILLI)).toBe(20);
 		expect(decoder.decode(event.datagram.plaintext)).toBe("opus");
 

@@ -93,7 +93,7 @@ fn write_backlog(track: &moq_net::track::Producer) -> Vec<moq_net::group::Produc
 		.iter()
 		.map(|&key| {
 			track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
 				.unwrap()
 		})
 		.collect()

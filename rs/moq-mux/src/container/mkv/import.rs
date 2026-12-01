@@ -2370,7 +2370,7 @@ mod tests {
 			let mut frame = first_frame(&catalog, &consumer).await;
 			match drop {
 				true => std::mem::drop(import),
-				false => import.abort(moq_net::Error::Cancel),
+				false => import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 			}
 			let read = kio::clock::timeout(WAIT, frame.read_all()).await.unwrap();
 			assert!(read.is_err(), "a frame cut short must not read as complete: {read:?}");

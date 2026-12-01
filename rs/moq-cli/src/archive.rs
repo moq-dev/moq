@@ -436,7 +436,7 @@ mod tests {
 			let broadcast = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
 			let track = broadcast.broadcast().create_track("video", info.clone()).unwrap();
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
 				.unwrap();
 			group.finish().unwrap();
 			broadcast.announce().unwrap();
@@ -494,7 +494,7 @@ mod tests {
 		let broadcast = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
 		let track = broadcast.broadcast().create_track("video", info).unwrap();
 		let group = track
-			.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), path))
 			.unwrap();
 		group.finish().unwrap();
 		broadcast.announce().unwrap();
@@ -585,7 +585,7 @@ mod tests {
 			.await
 			.expect("the export follows the listed path")
 			.unwrap();
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 
 		let good = publish(&origin, "live/b", Timescale::MILLI);
 		let good_end = format!("live/b/@{}/.end", moq_hls::export::token(&good.0.identity()));
@@ -614,7 +614,9 @@ mod tests {
 			.await
 			.expect("the export subscribes")
 			.unwrap();
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		drop(gone);
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!recording.is_finished(), "a dropped publisher ended the export");
@@ -644,7 +646,7 @@ mod tests {
 		for sequence in 0..2 {
 			let pts = Timestamp::from_millis(sequence * 1000).unwrap();
 			video
-				.create_group(Frame::new(pts, format!("frame {sequence}")))
+				.append_group(Frame::new(pts, format!("frame {sequence}")))
 				.unwrap()
 				.finish()
 				.unwrap();

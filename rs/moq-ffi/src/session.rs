@@ -336,7 +336,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 /// Work-in-progress versions are omitted, since they are only offered when pinned by name.
 #[uniffi::export]
 pub fn moq_versions() -> Vec<String> {
-	moq_net::Versions::all().iter().map(ToString::to_string).collect()
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
 }
 
 /// Parse protocol version names, as `MoqClientConfig::versions` and
@@ -508,9 +508,14 @@ mod tests {
 			}
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
+		// A clean close is the session's own cancel, a shutdown; a stream's CANCELLED is a
+		// peer's code like any other.
+		let clean = map_closed_error(moq_net::Error::Session(moq_net::SessionError::Cancel).into());
+		assert!(matches!(clean, MoqError::Closed), "got {clean:?}");
+		assert!(clean.is_shutdown());
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
-			MoqError::Cancelled
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
+			MoqError::Protocol { .. }
 		));
 
 		// A local stop is an expected teardown, not a failed connection: the bindings'
@@ -933,7 +938,12 @@ enum Ending {
 		err: MoqError,
 		drain: bool,
 	},
-	Draining(Shutdown),
+	/// [`MoqSession::shutdown`] started a drain; `cancelled` records a later
+	/// [`MoqSession::cancel`], which interrupts it once.
+	Draining {
+		shutdown: Shutdown,
+		cancelled: bool,
+	},
 }
 
 /// A connection that exchanges broadcasts with a peer.
@@ -1021,7 +1031,7 @@ impl Drop for MoqSession {
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
 		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
-			self.teardown(moq_net::Error::Cancel);
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -1061,7 +1071,7 @@ impl MoqSession {
 					.and(self.consumer.driver.check())
 					.and(Err(err.clone()));
 			}
-			Ending::Draining(shutdown) => shutdown.clone(),
+			Ending::Draining { shutdown, .. } => shutdown.clone(),
 		};
 		shutdown.finished().await
 	}
@@ -1105,20 +1115,24 @@ impl MoqSession {
 		.await
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		// Code 0 is a clean close, which the session itself reports as `Cancel`.
-		let err = match moq_net::SessionError::from_code(code) {
-			moq_net::SessionError::Cancel => moq_net::Error::Cancel,
-			code => code.into(),
-		};
+		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
+		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
 		let mut ending = self.ending.lock().unwrap();
-		if matches!(*ending, Ending::Open) {
-			*ending = Ending::Cancelled {
-				err: err.clone().into(),
-				drain: false,
-			};
+		match &mut *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: err.clone().into(),
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } | Ending::Draining { cancelled: true, .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining { cancelled, .. } => *cancelled = true,
 		}
 		drop(ending);
 		self.teardown(err);
@@ -1145,7 +1159,7 @@ impl MoqSession {
 				*drain = true;
 				return;
 			}
-			Ending::Draining(_) => return,
+			Ending::Draining { .. } => return,
 		}
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
@@ -1168,7 +1182,10 @@ impl MoqSession {
 				.write()
 				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
 		});
-		*ending = Ending::Draining(Shutdown { result: receiver, task });
+		*ending = Ending::Draining {
+			shutdown: Shutdown { result: receiver, task },
+			cancelled: false,
+		};
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised

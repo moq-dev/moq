@@ -10,7 +10,7 @@ import { Stream } from "../stream.ts";
 import { untilAborted } from "../util/abort.ts";
 import { after } from "../util/timer.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, DEFAULT_TIMEOUT, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
+import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
 import * as KeepAlive from "./keep_alive.ts";
 import type { Session } from "./session.ts";
 
@@ -21,8 +21,8 @@ export interface AcceptProps {
 	/** The request URL associated with the transport. */
 	url: URL;
 
-	/** Bound SETUP in milliseconds (default: 30000; zero waits until aborted). Throws ConnectTimeout. */
-	timeout?: Duration;
+	/** Bound SETUP (default: 30 s; `null` waits until aborted). Throws ConnectTimeout. */
+	timeout?: Duration | null;
 	/** Abort the handshake and release the transport; ignored after acceptance completes. */
 	signal?: AbortSignal;
 
@@ -74,10 +74,10 @@ export async function accept({ transport, url, ...props }: AcceptProps): Promise
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	props.signal?.throwIfAborted();
 	checkCost(props.cost);
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
+	const limit = connectTimeout(props.timeout);
 	const deadline = new AbortController();
 	const signal = props.signal ? AbortSignal.any([props.signal, deadline.signal]) : deadline.signal;
-	const disarm = limit.isZero() ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
+	const disarm = limit === null ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
 	const pending = acceptInner(transport, url, props);
 	// As on connect, a dead transport must end a SETUP whose peer sends nothing more.
 	const terminal = transport.closed.then(fromClose, error).then((cause) => {

@@ -217,8 +217,6 @@ test("a lite-07 GROUP_END still waiting for its FIN stops once the group closes"
 // stream from it is malformed. A malformed FRAME ends only its stream, so it is a stream error rather
 // than a session's protocol violation.
 test.each([
-	// Scale-less, since a timed frame 0 there would sit past what a number holds.
-	["an End past 2^64-1", lite07(2, 7, 0, 2), RESERVED - 1n, 0],
 	["a byte after GROUP_END", lite07(2, 7, 0, 9, 0), 5n, SCALE],
 	["a frame after GROUP_END", lite07(2, 7, 0, 9, 2, 0, 7), 5n, SCALE],
 	["no frame before it", lite07(0, 9), 5n, SCALE],
@@ -226,6 +224,17 @@ test.each([
 	const err = await readLite07(bytes, start, scale);
 	expect(err).toBeInstanceOf(StreamError);
 	expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
+});
+
+// A scale-less group past 2^53-1 is valid, but no timestamp here holds its frames' key, so it
+// fails only its own stream, as unsupported rather than malformed.
+test("a scale-less frame past the safe key range is unsupported", async () => {
+	const err = await readLite07(lite07(2, 7), RESERVED - 1n, 0);
+	expect(err).toBeInstanceOf(StreamError);
+	expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	expect(await readLite07(lite07(2, 7, 0, 2), BigInt(Number.MAX_SAFE_INTEGER), 0)).toBe(
+		BigInt(Number.MAX_SAFE_INTEGER) + 2n,
+	);
 });
 
 // A lite-07 GROUP_END's End is a delta from the last timestamp the stream carried: 0 ends the

@@ -1702,10 +1702,11 @@ mod rendition_tests {
 	}
 }
 
-/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
+/// A group created through `track`, whose first frame is `payload` at `at`, in the hang
+/// `legacy` container.
 #[cfg(test)]
 fn legacy_group(
-	track: &moq_net::track::Producer,
+	track: &moq_net::track::Requests,
 	at: moq_net::Timestamp,
 	payload: bytes::Bytes,
 ) -> moq_net::group::Producer {
@@ -1746,7 +1747,9 @@ mod read_tests {
 			format(),
 		);
 		let timestamp = |us| moq_net::Timestamp::from_micros(us).unwrap();
-		let write = |us, payload: bytes::Bytes| legacy_group(&track, timestamp(us), payload).finish().unwrap();
+		// Created, so the keys between the groups stay owed: a break, not a skip.
+		let requests = track.requests();
+		let write = |us, payload: bytes::Bytes| legacy_group(&requests, timestamp(us), payload).finish().unwrap();
 		let mut ids = Vec::<i32>::new();
 		let callback = unsafe { OnStatus::new((&mut ids as *mut Vec<i32>).cast(), Some(received)) }.unwrap();
 		let (_close, closed) = oneshot::channel();
@@ -1813,6 +1816,8 @@ mod tests {
 	struct MediaConsumer {
 		_broadcast: moq_net::broadcast::Producer,
 		track: moq_net::track::Producer,
+		/// Writes groups out of order, as a publisher replaying history does, until released.
+		requests: Option<moq_net::track::Requests>,
 		task: Id,
 		initial: moq_net::track::Subscription,
 		reads: Box<kio::Queue<i32>>,
@@ -1863,6 +1868,7 @@ mod tests {
 			let track = request.accept(hang::container::track_info(hang::catalog::PRIORITY.audio));
 			Self {
 				_broadcast: broadcast,
+				requests: Some(track.requests()),
 				track,
 				task,
 				initial,
@@ -1872,7 +1878,7 @@ mod tests {
 
 		fn write(&mut self, micros: u64) {
 			let at = moq_net::Timestamp::from_micros(micros).unwrap();
-			legacy_group(&self.track, at, bytes::Bytes::from_static(b"frame"))
+			legacy_group(self.requests.as_ref().unwrap(), at, bytes::Bytes::from_static(b"frame"))
 				.finish()
 				.unwrap();
 		}
@@ -1945,6 +1951,8 @@ mod tests {
 			consumer.write(5_000_000);
 			consumer.write(4_700_000);
 			consumer.write(4_400_000);
+			// Released, so the keys between the groups are skipped rather than awaited.
+			consumer.requests = None;
 			drop(consumer.track.clone().finish().unwrap());
 			let warming = warmup.is_some_and(|warmup| !warmup.is_zero());
 			let mut stamps = Vec::new();

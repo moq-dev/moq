@@ -235,7 +235,13 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 			kio::clock::now() - started
 		);
 		match by_protocol {
-			true => assert!(!matches!(err, Error::GoawayTimeout | Error::Cancel), "{err:?}"),
+			true => assert!(
+				!matches!(
+					err,
+					Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)
+				),
+				"{err:?}"
+			),
 			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),
 		}
 	}
@@ -261,7 +267,7 @@ async fn abort_cuts_a_drain_short_for(version: &str) {
 	let started = kio::clock::now();
 	let close = kio::clock::sim::spawn(pair.client.close());
 	kio::clock::sleep(Duration::from_millis(100)).await;
-	other.abort(Error::Cancel);
+	other.abort(Error::Stream(moq_net::StreamError::Cancel));
 
 	let res = kio::clock::timeout(TIMEOUT, close)
 		.await
@@ -575,19 +581,28 @@ async fn ended(version: &str, close: impl FnOnce(&MockPair)) -> (Error, moq_net:
 	(err, presence.sessions_failed)
 }
 
-/// A clean close is `Error::Cancel` and no failure, whichever side closed. Anything else
+/// A clean close is `Error::Session(SessionError::Cancel)` and no failure, whichever side closed. Anything else
 /// counts by its kind, without the caller recording it.
 #[kio::test]
 async fn a_session_records_how_it_ended() {
 	use moq_net::stats::Failures;
 	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
-		let (err, failed) = ended(version, |pair| pair.client.abort(Error::Cancel)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+		let (err, failed) = ended(version, |pair| {
+			pair.client.abort(Error::Stream(moq_net::StreamError::Cancel))
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		// A drain that gave up is still this side ending the session on purpose.
 		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
-		assert!(matches!(err, Error::Cancel), "{version}: {err:?}");
+		assert!(
+			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
+			"{version}: {err:?}"
+		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		let (_, failed) = ended(version, |pair| pair.client.abort(Error::App(7))).await;

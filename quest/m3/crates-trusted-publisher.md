@@ -25,14 +25,17 @@ and `moq-dev/moq`'s `release-rs.yml` no longer publishes them; seven crates
 remain. Corrected 2026-11-27: `kio` and `kio-macros` moved back into `rs/kio`,
 so `release-rs.yml` publishes them again. Done 2026-11-27 (maintainer):
 `kio` and `kio-macros` trust `moq-dev/moq`, `release-rs.yml`, environment
-`publish`, and no longer `kixel-ai/kio`; seven crates remain. Corrected
+`publish`, and no longer `kixel-ai/kio`; seven crates remain.
+Updated 2026-11-30 ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)): `moq-sock` is renamed
+to `kuic-sock`, a first publish by token, so eight crates remain; `moq-sock`'s
+existing trusted publisher stays for its pointer release. Corrected
 2026-11-30: `kopus` moved to moq-dev/kodecs (as `kodecs-opus`), which owns its trusted
-publisher; six crates remain.
+publisher; seven crates remain.
 
 ## Waiting
 
 - Maintainer: after [the cut](/quest/m3/release/cut.md) publishes
-  kongest, moq-crypto, kuic, moq-rtsp, moq-vaapi, and moq-webrtc by
+  kongest, moq-crypto, kuic, kuic-sock, moq-rtsp, moq-vaapi, and moq-webrtc by
   token, add their trusted publishers the same way. Settings pages need a
   crates.io login, so check with a `release-rs.yml` run that publishes through
   OIDC.
