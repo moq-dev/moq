@@ -1,3 +1,7 @@
+//! **Renamed to [`kodecs-v4l`](https://crates.io/crates/kodecs-v4l)**, published
+//! from [moq-dev/kodecs](https://github.com/moq-dev/kodecs); this is `moq-v4l`'s
+//! final release.
+//!
 //! Safe bindings for the kernel's Video4Linux 2 (v4l2) API, forked from the
 //! `v4l` crate with the `videodev2.h` bindings checked in, so a build needs
 //! neither libclang nor the kernel headers. Only the `v4l2` backend survived
