@@ -5,6 +5,8 @@
 //! suites are rebuilt here with packet keys that implement it on rind's AEAD; header protection
 //! stays rind-rustls's own. Drop this module once rind-rustls implements the path nonce.
 
+use std::sync::{Mutex, PoisonError};
+
 use rustls::{
 	CipherSuite, Error, SupportedCipherSuite, Tls13CipherSuite,
 	crypto::{
@@ -16,10 +18,25 @@ use rustls::{
 
 /// `suite` with packet keys that also seal per path, or `suite` itself when rind has no AEAD
 /// for it
+///
+/// Built once per process for each suite it is given, since rustls needs it `'static`: the
+/// suites are statics, so the built ones are as many.
 pub(crate) fn suite(suite: SupportedCipherSuite) -> SupportedCipherSuite {
+	static BUILT: Mutex<Vec<(usize, SupportedCipherSuite)>> = Mutex::new(Vec::new());
 	let SupportedCipherSuite::Tls13(tls13) = suite else {
 		return suite;
 	};
+	let key = std::ptr::from_ref(tls13) as usize;
+	let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+	if let Some(&(_, suite)) = built.iter().find(|&&(built, _)| built == key) {
+		return suite;
+	}
+	let per_path = build(suite, tls13);
+	built.push((key, per_path));
+	per_path
+}
+
+fn build(suite: SupportedCipherSuite, tls13: &'static Tls13CipherSuite) -> SupportedCipherSuite {
 	let Some(inner) = tls13.quic else {
 		return suite;
 	};
@@ -30,7 +47,7 @@ pub(crate) fn suite(suite: SupportedCipherSuite) -> SupportedCipherSuite {
 		CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => (&rind::aead::CHACHA20_POLY1305, u64::MAX, 1 << 36),
 		_ => return suite,
 	};
-	// Built once per process by the provider's cache, so leaking gives the `'static` rustls needs
+	// Built once per suite by the cache above, so leaking gives the `'static` rustls needs
 	let quic: &'static Algorithm = Box::leak(Box::new(Algorithm {
 		inner,
 		aead,
@@ -226,5 +243,21 @@ mod tests {
 			let plain_tag = send.encrypt_in_place(9, b"hdr", &mut plain).unwrap();
 			assert_eq!((zero, zero_tag.as_ref()), (plain, plain_tag.as_ref()));
 		}
+	}
+
+	/// Rebuilding a provider's suites for paths reuses what an earlier call built, so a process that
+	/// builds a config per connection leaks nothing per call
+	#[test]
+	fn builds_each_suite_once() {
+		let suites = |provider: rustls::crypto::CryptoProvider| {
+			crate::provider::per_path(provider)
+				.cipher_suites
+				.iter()
+				.filter_map(|suite| suite.tls13().map(std::ptr::from_ref))
+				.collect::<Vec<_>>()
+		};
+		let first = suites(rind_rustls::default_provider());
+		assert_eq!(first.len(), 3);
+		assert_eq!(suites(rind_rustls::default_provider()), first);
 	}
 }

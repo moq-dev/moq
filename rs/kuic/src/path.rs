@@ -151,6 +151,9 @@ pub enum StatusError {
 	/// handshake has not finished, so the peer could not hear it
 	#[error("multipath was not negotiated")]
 	NotNegotiated,
+	/// The connection is closed
+	#[error("the connection is closed")]
+	Closed,
 }
 
 /// Why [`Connection::abandon_path`](crate::connection::Connection::abandon_path) abandoned nothing
@@ -163,4 +166,7 @@ pub enum AbandonError {
 	/// No other path is live to carry the connection; close it instead
 	#[error("no other live path")]
 	Last,
+	/// The connection is closed
+	#[error("the connection is closed")]
+	Closed,
 }

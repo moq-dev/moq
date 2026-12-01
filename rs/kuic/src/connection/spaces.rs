@@ -422,12 +422,13 @@ impl Spaces {
 		}
 	}
 
-	/// Path 0's, taken from a one-path connection's as it moves to the many-path route
-	pub(super) fn from_one(spaces: [NumberSpace; 3]) -> Self {
-		let [initial, handshake, data] = spaces;
+	/// Path 0's, taken from a one-path connection's as it moves to the many-path route, with the
+	/// handshake's while its keys are still kept
+	pub(super) fn from_one(spaces: [NumberSpace; 3], handshake: bool) -> Self {
+		let [initial, handshake_space, data] = spaces;
 		Self {
 			data,
-			handshake: Some(Box::new([initial, handshake])),
+			handshake: handshake.then(|| Box::new([initial, handshake_space])),
 		}
 	}
 }
@@ -594,10 +595,13 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
-	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>) -> Result<(), TransportError> {
+	/// Queue the retirement of the peer's `cids` on `path`, for a connection that may keep `paths`
+	/// paths, each with the peer's connection IDs
+	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>, paths: u64) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		let num = cids.end.saturating_sub(cids.start);
-		if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
+		let max = Self::MAX_PENDING_RETIRED_CIDS.saturating_mul(paths);
+		if (self.retire_cids.len() as u64).saturating_add(num) > max {
 			return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
 				"queued too many retired CIDs",
 			));
@@ -636,7 +640,8 @@ impl Retransmits {
 			&& self.new_tokens.is_empty()
 	}
 
-	/// Ensure `pending_retired` cannot grow without bound
+	/// Ensure `pending_retired` cannot grow without bound, per path the connection may keep: the
+	/// peer may retire the connection IDs of every path ID at once
 	///
 	/// Limit is somewhat arbitrary but very permissive.
 	const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
@@ -680,6 +685,11 @@ impl PathFrames {
 		if !self.cids_blocked.contains(&path) {
 			self.cids_blocked.push(path);
 		}
+	}
+
+	/// Drop `path`'s PATH_CIDS_BLOCKED, now that it has a connection ID of the peer's
+	pub(super) fn cids_unblocked(&mut self, path: PathId) {
+		self.cids_blocked.retain(|&p| p != path);
 	}
 
 	pub(super) fn is_empty(&self) -> bool {

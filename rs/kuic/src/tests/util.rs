@@ -499,7 +499,7 @@ impl TestEndpoint {
 	}
 
 	/// Queues a datagram from `from` that arrives at `at`, behind any that arrive no later
-	fn receive_from(&mut self, at: Instant, ecn: Option<EcnCodepoint>, datagram: &[u8], from: SocketAddr) {
+	pub(super) fn receive_from(&mut self, at: Instant, ecn: Option<EcnCodepoint>, datagram: &[u8], from: SocketAddr) {
 		let index = self.inbound_from.partition_point(|(arrival, ..)| *arrival <= at);
 		self.inbound_from.insert(index, (at, ecn, datagram.into(), from));
 	}

@@ -201,6 +201,12 @@ impl CidState {
 		Ok(limit > self.active_seq.len() as u64)
 	}
 
+	/// How many of the connection IDs it issued the peer has not retired
+	#[cfg(test)]
+	pub(crate) fn active(&self) -> u64 {
+		self.active_seq.len() as u64
+	}
+
 	/// The length of the connection IDs it issues
 	pub(crate) fn cid_len(&self) -> usize {
 		self.cid_len

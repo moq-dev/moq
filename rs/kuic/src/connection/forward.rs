@@ -310,17 +310,19 @@ impl Connection {
 	pub fn set_path_status(&mut self, id: PathId, status: crate::path::Status) -> Result<(), crate::path::StatusError> {
 		match &mut self.inner {
 			Inner::Many(c) => c.set_path_status(id, status),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::StatusError::Closed),
 			_ => Err(crate::path::StatusError::NotNegotiated),
 		}
 	}
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
 	///
-	/// Errors on a path already abandoned or freed, or when no other path is live to carry the
-	/// connection, which [`Self::close`] ends instead.
+	/// Errors on a path already abandoned or freed, when no other path is live to carry the
+	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
 	pub fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), crate::path::AbandonError> {
 		match &mut self.inner {
 			Inner::Many(c) => c.abandon_path(now, id),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::AbandonError::Closed),
 			// The only path is the connection's, which `close` ends
 			Inner::One(_) if id == PathId::ZERO => Err(crate::path::AbandonError::Last),
 			_ => Err(crate::path::AbandonError::Unknown),
@@ -756,6 +758,58 @@ impl Connection {
 			Inner::One(c) => c,
 			_ => panic!("the connection runs the many-path route"),
 		}
+	}
+}
+
+/// What the multipath tests read and nudge; see [`Conn`]'s methods of the same names
+#[cfg(test)]
+impl Connection {
+	pub(crate) fn local_cids(&self, id: PathId) -> Option<u64> {
+		route!(&self.inner, c => c.local_cids(id))
+	}
+
+	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
+		route!(&self.inner, c => c.has_remote_cid(id))
+	}
+
+	pub(crate) fn peer_initial_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.peer_initial_max_path_id())
+	}
+
+	pub(crate) fn path_frames_in_flight(&self, id: PathId) -> usize {
+		route!(&self.inner, c => c.path_frames_in_flight(id))
+	}
+
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		route!(&self.inner, c => c.path_frames_pending())
+	}
+
+	pub(crate) fn reordering(&self, id: PathId) -> Option<u32> {
+		route!(&self.inner, c => c.reordering(id))
+	}
+
+	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.remote_max_path_id())
+	}
+
+	pub(crate) fn path_remote(&self, id: PathId) -> Option<std::net::SocketAddr> {
+		route!(&self.inner, c => c.path_remote(id))
+	}
+
+	pub(crate) fn holds_handshake_spaces(&self) -> bool {
+		route!(&self.inner, c => c.holds_handshake_spaces())
+	}
+
+	pub(crate) fn requeue_lost_status(&mut self, id: PathId) {
+		route!(&mut self.inner, c => c.requeue_lost_status(id))
+	}
+
+	pub(crate) fn force_key_update_early(&mut self) {
+		route!(&mut self.inner, c => c.force_key_update_early())
+	}
+
+	pub(crate) fn key_phase(&self) -> bool {
+		route!(&self.inner, c => c.key_phase())
 	}
 }
 

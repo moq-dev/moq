@@ -31,7 +31,8 @@ pub fn provider() -> Provider {
 /// QUIC needs (RFC 10069 section 2.4), keeping its header protection and everything else.
 ///
 /// [`provider`] installs rind's this way. Apply it to a rind-based provider you install yourself
-/// for multipath to stay available.
+/// for multipath to stay available. Each suite is rebuilt once per process, however often this
+/// is called.
 pub fn per_path(mut provider: CryptoProvider) -> CryptoProvider {
 	for suite in &mut provider.cipher_suites {
 		*suite = crate::multipath::suite(*suite);

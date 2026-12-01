@@ -818,6 +818,11 @@ impl Endpoint {
 			&mut self.rng,
 		);
 		params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
+		// A path limit needs connection IDs both ways, and this client sends zero-length ones,
+		// which RFC 10069 section 2.1 has it refuse alongside the limit
+		if src_cid.is_empty() {
+			params.initial_max_path_id = None;
+		}
 		params.original_dst_cid = Some(incoming.token.orig_dst_cid);
 		params.retry_src_cid = incoming.token.retry_src_cid;
 		let mut pref_addr_cid = None;

@@ -106,20 +106,46 @@ impl ManyState {
 	}
 }
 
-/// The stage of a path's life, which RFC 10069 section 3 leaves to each end
-#[derive(Debug, Clone, Copy)]
+/// The stage of a path's life, which RFC 10069 section 3 leaves to each end, with the timer that
+/// stage runs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lifecycle {
 	/// It may carry packets, once its address validates
-	Open,
+	Open { idle: Idle },
 	/// One end sent PATH_ABANDON, so nothing more is sent on it; it stays only to acknowledge the
-	/// peer's late packets, and is freed once both of these hold (section 3.4)
+	/// peer's late packets, and is freed once the peer's PATH_ABANDON arrived and they had their
+	/// time (section 3.4)
 	Abandoned {
 		reason: Reason,
 		/// Whether the peer's own PATH_ABANDON arrived, which ours must answer if it came first
 		answered: bool,
-		/// Whether the discard timer ran out the wait for late packets
-		waited: bool,
+		discard: Discard,
 	},
+}
+
+/// An open path's idle timer, after which it is abandoned
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Idle {
+	/// Not running: no idle timeout was negotiated, the extension has not started, or the
+	/// connection closed
+	Off,
+	/// Abandon it then, unless the peer is heard on it first
+	At(Instant),
+	/// It ran out while no other path was live to take over, so it is abandoned once one is
+	Expired,
+}
+
+/// When an abandoned path is freed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Discard {
+	/// Once its late packets have had until then to arrive, if the peer abandoned it too
+	Waiting(Instant),
+	/// Its late packets had their time, so it is freed once the peer's PATH_ABANDON arrives
+	Waited,
+	/// Then, the peer's PATH_ABANDON having arrived, once the packet in hand is handled
+	Ready(Instant),
+	/// Never: the connection closed
+	Stopped,
 }
 
 /// What a path of a many-path connection keeps beyond what every path does
@@ -138,10 +164,9 @@ pub(crate) struct ManyPath {
 	pub(super) status: (Status, u64),
 	/// Whether its state changed since [`Conn::poll_path_event`] last reported it
 	pub(super) unreported: bool,
-	/// When to abandon it, having heard nothing on it for the idle timeout
-	pub(super) idle: Option<Instant>,
-	/// When to free it, once abandoned, for the peer's late packets have had time to arrive
-	pub(super) discard: Option<Instant>,
+	/// The first packet number it received in the current key phase, while the previous phase's
+	/// keys are kept
+	pub(super) phase_start: Option<u64>,
 	/// The multipath frames its Data-space packets in flight carry, by packet number, which go
 	/// again if the packet is lost
 	pub(super) sent: BTreeMap<u64, PathFrames>,
@@ -150,14 +175,13 @@ pub(crate) struct ManyPath {
 impl ManyPath {
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
-			lifecycle: Lifecycle::Open,
+			lifecycle: Lifecycle::Open { idle: Idle::Off },
 			local: None,
 			local_ip: None,
 			heard: now,
 			status: (Status::Available, 0),
 			unreported: false,
-			idle: None,
-			discard: None,
+			phase_start: None,
 			sent: BTreeMap::new(),
 		}
 	}
@@ -171,7 +195,7 @@ impl PathState for ManyPath {
 
 	#[inline]
 	fn is_open(&self) -> bool {
-		matches!(self.lifecycle, Lifecycle::Open)
+		matches!(self.lifecycle, Lifecycle::Open { .. })
 	}
 
 	#[inline]
@@ -195,15 +219,30 @@ impl PathState for ManyPath {
 
 	#[inline]
 	fn next_timeout(&self) -> Option<Instant> {
-		match (self.idle, self.discard) {
-			(Some(a), Some(b)) => Some(a.min(b)),
-			(a, b) => a.or(b),
+		match self.lifecycle {
+			Lifecycle::Open { idle: Idle::At(at) } => Some(at),
+			_ => self.discard_at(),
 		}
 	}
 
 	fn stop_timers(&mut self) {
-		self.idle = None;
-		self.discard = None;
+		match &mut self.lifecycle {
+			Lifecycle::Open { idle } => *idle = Idle::Off,
+			Lifecycle::Abandoned { discard, .. } => *discard = Discard::Stopped,
+		}
+	}
+}
+
+impl ManyPath {
+	/// When it is freed, once abandoned
+	pub(super) fn discard_at(&self) -> Option<Instant> {
+		match self.lifecycle {
+			Lifecycle::Abandoned {
+				discard: Discard::Waiting(at) | Discard::Ready(at),
+				..
+			} => Some(at),
+			_ => None,
+		}
 	}
 }
 
@@ -218,16 +257,8 @@ impl Path<Many> {
 	pub(super) fn state(&self) -> State {
 		match self.route.lifecycle {
 			Lifecycle::Abandoned { reason, .. } => State::Abandoned(reason),
-			Lifecycle::Open if self.data.validated && self.data.challenge.is_none() => State::Live,
-			Lifecycle::Open => State::Validating,
-		}
-	}
-
-	/// Queue again the multipath frames its packets in flight carry, which go out on another
-	/// path, as [`super::spaces::NumberSpace::resend_in_flight`] does the rest
-	fn resend_frames(&mut self, pending: &mut PathFrames) {
-		for (_, frames) in mem::take(&mut self.route.sent) {
-			*pending |= frames;
+			Lifecycle::Open { .. } if self.data.validated && self.data.challenge.is_none() => State::Live,
+			Lifecycle::Open { .. } => State::Validating,
 		}
 	}
 }
@@ -292,6 +323,30 @@ impl Multipath {
 	fn common_max(&self) -> PathId {
 		self.local_max.min(self.remote_max)
 	}
+
+	/// The path IDs from `from` through `through` that are not retired, in order
+	///
+	/// Each retired range is skipped at once, so walking them costs what the unretired IDs and
+	/// the ranges number, both bounded by the path limit, not the IDs ever spent, which a peer
+	/// abandoning unused path IDs could run up.
+	fn unretired(&self, from: u32, through: PathId) -> impl Iterator<Item = PathId> + '_ {
+		let end = u64::from(through.0) + 1;
+		let mut next = u64::from(from);
+		let mut retired = self.retired.iter().peekable();
+		std::iter::from_fn(move || {
+			while next < end {
+				match retired.peek().cloned() {
+					Some(range) if range.end <= next => _ = retired.next(),
+					Some(range) if range.start <= next => next = range.end,
+					_ => {
+						next += 1;
+						return Some(PathId((next - 1) as u32));
+					}
+				}
+			}
+			None
+		})
+	}
 }
 
 impl Conn<Many> {
@@ -318,9 +373,7 @@ impl Conn<Many> {
 			return Err(path::OpenError::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1)
-		let id = (1..=mp.common_max().0)
-			.map(PathId)
-			.find(|&id| !self.paths.contains(id) && !mp.is_retired(id));
+		let id = mp.unretired(1, mp.common_max()).find(|&id| !self.paths.contains(id));
 		let Some(id) = id else {
 			if mp.remote_max <= mp.local_max {
 				self.route.pending.paths_blocked = true;
@@ -353,6 +406,9 @@ impl Conn<Many> {
 
 	/// Change how this end wants path `id` used, telling the peer
 	pub fn set_path_status(&mut self, id: PathId, status: Status) -> Result<(), path::StatusError> {
+		if self.state.is_closed() {
+			return Err(path::StatusError::Closed);
+		}
 		if self.route.multipath.is_none() {
 			return Err(path::StatusError::NotNegotiated);
 		}
@@ -371,9 +427,12 @@ impl Conn<Many> {
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
 	///
-	/// Errors on a path already abandoned or freed, or when no other path is live to carry the
-	/// connection, which [`Self::close`] ends instead.
+	/// Errors on a path already abandoned or freed, when no other path is live to carry the
+	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
 	pub fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), path::AbandonError> {
+		if self.state.is_closed() {
+			return Err(path::AbandonError::Closed);
+		}
 		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
 			return Err(path::AbandonError::Unknown);
 		}
@@ -480,7 +539,7 @@ impl Conn<Many> {
 			{
 				let pending = &mut self.spaces[SpaceId::Data].pending;
 				p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
-				p.resend_frames(&mut self.route.pending);
+				self.resend_path_frames(current);
 			}
 			// The new path may carry smaller datagrams than were queued for the old one
 			self.datagrams().drop_oversized();
@@ -585,11 +644,6 @@ impl Conn<Many> {
 			return;
 		};
 		debug!(%path, ?reason, "abandoning path");
-		p.route.lifecycle = Lifecycle::Abandoned {
-			reason,
-			answered: matches!(reason, Reason::Remote(_)),
-			waited: false,
-		};
 		p.data.challenge = None;
 		p.prev = None;
 		p.keep_alive_probe = false;
@@ -599,11 +653,15 @@ impl Conn<Many> {
 		if let Some(at) = max_ack_delay {
 			p.timers.set(PathTimer::MaxAckDelay, at);
 		}
-		p.route.discard = Some(discard);
+		p.route.lifecycle = Lifecycle::Abandoned {
+			reason,
+			answered: matches!(reason, Reason::Remote(_)),
+			discard: Discard::Waiting(discard),
+		};
 		let pending = &mut self.spaces[SpaceId::Data].pending;
 		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
-		p.resend_frames(&mut self.route.pending);
 		pending.forget_path(path);
+		self.resend_path_frames(path);
 		self.route.pending.forget_path(path);
 		self.route.pending.abandon(path, VarInt::from(code));
 		if let Some(cids) = self.cids.get_mut(path) {
@@ -635,10 +693,23 @@ impl Conn<Many> {
 	}
 
 	/// Abandon `path`, which heard nothing for the idle timeout, unless no other path is live to
-	/// take over, when the connection's own idle timer decides
+	/// take over: then it waits for one to be, while the connection's own idle timer decides
 	pub(super) fn on_path_idle(&mut self, now: Instant, path: PathId) {
 		if !self.last_live(path) {
 			self.abandon(now, path, Reason::TimedOut, TransportErrorCode::PATH_UNSTABLE_OR_POOR);
+		}
+	}
+
+	/// Abandon the paths whose idle timeout ran out while no other path was live, now one is
+	fn abandon_expired(&mut self, now: Instant) {
+		let expired = self
+			.paths
+			.iter()
+			.filter(|(_, p)| p.route.lifecycle == Lifecycle::Open { idle: Idle::Expired })
+			.map(|(id, _)| id)
+			.collect::<tinyvec::TinyVec<[PathId; 4]>>();
+		for path in expired {
+			self.on_path_idle(now, path);
 		}
 	}
 
@@ -652,13 +723,12 @@ impl Conn<Many> {
 	/// The path keeps its ID meanwhile, so the path limit bounds what it holds.
 	pub(super) fn discard_path(&mut self, now: Instant, path: PathId) {
 		if let Some(p) = self.paths.get_mut(path)
-			&& let Lifecycle::Abandoned { answered, waited, .. } = &mut p.route.lifecycle
+			&& let Lifecycle::Abandoned { answered, discard, .. } = &mut p.route.lifecycle
+			&& !*answered
 		{
-			*waited = true;
-			if !*answered {
-				trace!(%path, "path waits for the peer's PATH_ABANDON to be freed");
-				return;
-			}
+			*discard = Discard::Waited;
+			trace!(%path, "path waits for the peer's PATH_ABANDON to be freed");
+			return;
 		}
 		let Some(p) = self.paths.remove(path) else {
 			return;
@@ -737,22 +807,12 @@ impl Conn<Many> {
 			return;
 		}
 		// Each ID once, above the last handled: one whose entry the peer's own connection IDs
-		// created first still needs this end's. The retired ones are skipped a range at a time,
-		// so the IDs walked are the unretired ones, which the path limit bounds.
-		let (from, max) = (u64::from(mp.cids_through.0) + 1, mp.common_max());
-		let end = u64::from(max.0) + 1;
-		let mut ids = tinyvec::TinyVec::<[PathId; 4]>::new();
-		let mut next = from;
-		for retired in mp.retired.iter().chain(std::iter::once(end..end)) {
-			while next < retired.start.min(end) {
-				ids.push(PathId(next as u32));
-				next += 1;
-			}
-			next = next.max(retired.end);
-			if next >= end {
-				break;
-			}
-		}
+		// created first still needs this end's
+		let max = mp.common_max();
+		let ids: tinyvec::TinyVec<[PathId; 4]> = match mp.cids_through.next() {
+			Some(PathId(from)) => mp.unretired(from, max).collect(),
+			None => tinyvec::TinyVec::new(),
+		};
 		for id in ids {
 			if !self.cids.contains(id) {
 				self.cids.insert(
@@ -801,30 +861,30 @@ impl Conn<Many> {
 			return;
 		};
 		let pto = self.pto(path, SpaceId::Data);
-		let p = &mut self.paths[path];
-		if !p.is_open() {
-			return;
+		if let Lifecycle::Open { idle } = &mut self.paths[path].route.lifecycle {
+			*idle = now.checked_add(cmp::max(timeout, 3 * pto)).map_or(Idle::Off, Idle::At);
 		}
-		p.route.idle = now.checked_add(cmp::max(timeout, 3 * pto));
 	}
 
-	/// Process `path`'s expired timers that only this route has
+	/// Process `path`'s expired timer that only this route has
 	pub(super) fn handle_route_timeout(&mut self, now: Instant, path: PathId) {
 		let Some(p) = self.paths.get_mut(path) else {
 			return;
 		};
-		if p.route.idle.is_some_and(|at| at <= now) {
-			p.route.idle = None;
-			trace!(%path, "path idle");
-			self.on_path_idle(now, path);
-		}
-		let Some(p) = self.paths.get_mut(path) else {
-			return;
-		};
-		if p.route.discard.is_some_and(|at| at <= now) {
-			p.route.discard = None;
-			trace!(%path, "path discard");
-			self.discard_path(now, path);
+		match &mut p.route.lifecycle {
+			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
+				*idle = Idle::Expired;
+				trace!(%path, "path idle");
+				self.on_path_idle(now, path);
+			}
+			Lifecycle::Abandoned {
+				discard: Discard::Waiting(at) | Discard::Ready(at),
+				..
+			} if *at <= now => {
+				trace!(%path, "path discard");
+				self.discard_path(now, path);
+			}
+			_ => {}
 		}
 	}
 
@@ -893,6 +953,8 @@ impl<R: Route> Conn<R> {
 				p.prev = None;
 				if let Some(conn) = R::many(self) {
 					conn.report(R::id(path));
+					// A path that idled out while none other was live gives way to this one
+					conn.abandon_expired(now);
 				}
 			}
 		} else if let Some((_, prev_path)) = p.prev.as_deref_mut()
@@ -944,17 +1006,23 @@ impl<R: Route> Conn<R> {
 			cids.remote = Some(CidQueue::new_path(&frame));
 			let reset_token = frame.reset_token;
 			self.set_reset_token(path, reset_token);
-			// A path that waited for it may send now
+			// A path that waited for it may send now, and need not ask for one any more
+			if let Some(conn) = R::many(self) {
+				conn.route.pending.cids_unblocked(R::id(path));
+			}
 			self.streams.waits.wake_transmit();
 			return Ok(true);
 		};
 		let inserted = queue
 			.insert(frame)
 			.map_err(|_| TransportError::CONNECTION_ID_LIMIT_ERROR(""))?;
+		let paths = R::many_ref(self).and_then(Conn::max_paths).map_or(1, u64::from);
 		match inserted {
 			Inserted::Queued => {}
 			Inserted::Advanced { retired, reset_token } => {
-				self.spaces[SpaceId::Data].pending.retire_cids(R::id(path), retired)?;
+				self.spaces[SpaceId::Data]
+					.pending
+					.retire_cids(R::id(path), retired, paths)?;
 				self.set_reset_token(path, reset_token);
 			}
 			Inserted::Stale => {
@@ -962,9 +1030,11 @@ impl<R: Route> Conn<R> {
 				// RETIRE_CONNECTION_ID might not have been previously sent if e.g. a
 				// range of connection IDs larger than the active connection ID limit
 				// was retired all at once via retire_prior_to.
-				self.spaces[SpaceId::Data]
-					.pending
-					.retire_cids(R::id(path), frame.sequence..frame.sequence.saturating_add(1))?;
+				self.spaces[SpaceId::Data].pending.retire_cids(
+					R::id(path),
+					frame.sequence..frame.sequence.saturating_add(1),
+					paths,
+				)?;
 				return Ok(false);
 			}
 		};
@@ -995,12 +1065,16 @@ impl<R: Route> Conn<R> {
 		sequence: u64,
 	) -> Result<(), TransportError> {
 		// A freed path's CIDs are gone already
+		// An unopened path ID keeps the one connection ID it was issued, as rotation replaces it,
+		// and gets the rest when its path opens
+		let limit = match self.paths.get(path) {
+			Some(_) => self.peer_params.issue_cids_limit(),
+			None => 1,
+		};
 		let Some(cids) = self.cids.get_mut(path) else {
 			return Ok(());
 		};
-		let allow_more_cids = cids
-			.local
-			.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?
+		let allow_more_cids = cids.local.on_cid_retirement(sequence, limit)?
 			// An abandoned path needs no replacement
 			&& self.paths.get(path).is_none_or(Path::is_open);
 		self.endpoint_events
@@ -1034,13 +1108,13 @@ impl Conn<Many> {
 		match self.paths.get_mut(path) {
 			Some(p) => match &mut p.route.lifecycle {
 				// Answered with a PATH_ABANDON of our own (RFC 10069 section 3.4)
-				Lifecycle::Open => self.abandon(now, path, Reason::Remote(code), TransportErrorCode::NO_ERROR),
-				Lifecycle::Abandoned { answered, waited, .. } => {
+				Lifecycle::Open { .. } => self.abandon(now, path, Reason::Remote(code), TransportErrorCode::NO_ERROR),
+				Lifecycle::Abandoned { answered, discard, .. } => {
 					*answered = true;
 					// A path whose late packets had their time already waited only for this. It is
 					// freed once this packet is handled, which may still be one of its own.
-					if *waited {
-						p.route.discard = Some(now);
+					if *discard == Discard::Waited {
+						*discard = Discard::Ready(now);
 					}
 				}
 			},
@@ -1099,10 +1173,13 @@ impl Conn<Many> {
 	/// Handle the peer's PATH_CIDS_BLOCKED for `path`, which asks for nothing (RFC 10069
 	/// section 4.7)
 	pub(super) fn received_path_cids_blocked(&mut self, path: PathId, next: VarInt) -> Result<(), TransportError> {
-		let Some(cids) = self.cids.get(path) else {
-			return Ok(());
+		// A path ID this end issued none for yet may ask only for the first; a freed one's are gone
+		let issued = match self.cids.get(path) {
+			Some(cids) => cids.local.issued(),
+			None if self.is_retired(path) => return Ok(()),
+			None => 0,
 		};
-		if next.into_inner() > cids.local.issued() {
+		if next.into_inner() > issued {
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"PATH_CIDS_BLOCKED past the CIDs issued",
 			));
@@ -1206,6 +1283,50 @@ impl Conn<Many> {
 		}
 		paths[path].route.sent.insert(pn, sent);
 		true
+	}
+
+	/// Queue again the multipath frames `path`'s packets in flight carry, which go out on another
+	/// path, as [`super::spaces::NumberSpace::resend_in_flight`] does the rest
+	pub(super) fn resend_path_frames(&mut self, path: PathId) {
+		let Some(p) = self.paths.get_mut(path) else {
+			return;
+		};
+		for (_, frames) in mem::take(&mut p.route.sent) {
+			self.requeue_path_frames(frames);
+		}
+	}
+
+	/// Queue again the multipath frames a lost packet carried, but what no longer applies: a
+	/// status of a path since abandoned, or a request for connection IDs a path since got
+	///
+	/// Each would be skipped when its packet is built, which would then carry nothing it counted
+	/// on as ack-eliciting.
+	pub(super) fn requeue_path_frames(&mut self, frames: PathFrames) {
+		let PathFrames {
+			abandon,
+			status,
+			max_path_id,
+			paths_blocked,
+			cids_blocked,
+		} = frames;
+		let pending = &mut self.route.pending;
+		for (path, code) in abandon {
+			pending.abandon(path, code);
+		}
+		for path in status {
+			if self.paths.get(path).is_some_and(Path::is_open) {
+				pending.status(path);
+			}
+		}
+		pending.max_path_id |= max_path_id;
+		pending.paths_blocked |= paths_blocked;
+		for path in cids_blocked {
+			if self.paths.get(path).is_some_and(Path::is_open)
+				&& self.cids.get(path).is_some_and(|cids| cids.remote.is_none())
+			{
+				pending.cids_blocked(path);
+			}
+		}
 	}
 
 	/// Start the extension, which both ends negotiated, as the handshake completes
@@ -1312,7 +1433,8 @@ impl Conn<One> {
 		let path = Path {
 			data,
 			prev,
-			spaces: Spaces::from_one(numbers),
+			// A server discarded its handshake keys before it got here
+			spaces: Spaces::from_one(numbers, spaces[SpaceId::Handshake].crypto.is_some()),
 			timers: path_timers,
 			packet_number_filter,
 			responses,
@@ -1388,5 +1510,103 @@ impl Conn<One> {
 		};
 		conn.start_multipath(now);
 		conn
+	}
+}
+
+/// What the multipath tests read and nudge
+#[cfg(test)]
+impl<R: Route> Conn<R> {
+	/// How many of path `id`'s connection IDs of this end's the peer holds
+	pub(crate) fn local_cids(&self, id: PathId) -> Option<u64> {
+		Some(self.cids.get(R::path(id)?)?.local.active())
+	}
+
+	/// Whether path `id` holds a connection ID of the peer's
+	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
+		R::path(id)
+			.and_then(|path| self.cids.get(path))
+			.is_some_and(|cids| cids.remote.is_some())
+	}
+
+	/// The largest path ID the peer's transport parameters allowed
+	pub(crate) fn peer_initial_max_path_id(&self) -> Option<PathId> {
+		self.peer_params.initial_max_path_id
+	}
+
+	/// How many of path `id`'s packets in flight carry multipath frames
+	pub(crate) fn path_frames_in_flight(&self, id: PathId) -> usize {
+		R::many_ref(self)
+			.and_then(|conn| conn.paths.get(id))
+			.map_or(0, |p| p.route.sent.len())
+	}
+
+	/// Whether multipath frames wait to be sent
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		R::many_ref(self).is_some_and(|conn| !conn.route.pending.is_empty())
+	}
+
+	/// The largest path ID the peer lets this end use
+	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
+		Some(R::many_ref(self)?.route.multipath.as_ref()?.remote_max)
+	}
+
+	/// The address path `id` sends to
+	pub(crate) fn path_remote(&self, id: PathId) -> Option<SocketAddr> {
+		Some(self.paths.get(R::path(id)?)?.data.remote)
+	}
+
+	/// Path `id`'s packet threshold
+	pub(crate) fn reordering(&self, id: PathId) -> Option<u32> {
+		Some(self.paths.get(R::path(id)?)?.data.reordering)
+	}
+
+	/// Whether path 0 still holds the handshake's packet number spaces
+	pub(crate) fn holds_handshake_spaces(&self) -> bool {
+		use super::spaces::NumberSpaces;
+		self.paths[R::ZERO].spaces.has(SpaceId::Initial)
+	}
+
+	/// Take back a PATH_STATUS for `id` as lost, as loss detection does
+	pub(crate) fn requeue_lost_status(&mut self, id: PathId) {
+		if let Some(conn) = R::many(self) {
+			let mut frames = PathFrames::default();
+			frames.status(id);
+			conn.requeue_path_frames(frames);
+		}
+	}
+
+	/// Start a key update without waiting out the previous one's old keys, as a peer may
+	pub(crate) fn force_key_update_early(&mut self) {
+		self.prev_crypto = None;
+		self.force_key_update();
+	}
+
+	/// The current key phase
+	pub(crate) fn key_phase(&self) -> bool {
+		self.key_phase
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The walk past retired path IDs yields what checking every ID would, from any start
+	#[test]
+	fn unretired_skips_retired_ranges() {
+		let mut rng = rand::rng();
+		for _ in 0..1000 {
+			let mut mp = Multipath::new(NonZeroU8::new(4).unwrap(), PathId(64), "[::1]:1".parse().unwrap(), None);
+			for _ in 0..rng.random_range(0..8) {
+				let start = rng.random_range(0..64);
+				mp.retired.insert(start..start + rng.random_range(1..12));
+			}
+			let (from, through) = (rng.random_range(0..70), PathId(rng.random_range(0..70)));
+			let naive: Vec<_> = (u64::from(from)..=u64::from(through.0))
+				.map(|id| PathId(id as u32))
+				.filter(|&id| !mp.is_retired(id))
+				.collect();
+			assert_eq!(mp.unretired(from, through).collect::<Vec<_>>(), naive);
+		}
 	}
 }

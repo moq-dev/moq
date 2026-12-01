@@ -870,6 +870,499 @@ fn silent_path_idles_out() {
 	assert!(!pair.server_conn_mut(server_ch).is_closed());
 }
 
+/// A pair whose ends both keep up to `paths` paths and retire each connection ID they issue after
+/// `lifetime`, and the client config to dial it
+fn rotating(paths: u8, lifetime: Duration) -> (Pair, client::Config) {
+	let generator: crate::endpoint::CidGenerator =
+		Arc::new(move || Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(lifetime)));
+	let endpoint = endpoint::Config {
+		cid_generator: Some(generator),
+		..endpoint::Config::default()
+	};
+	let mut server_config = server_config();
+	server_config.transport = with_paths(server_config.transport, Some(paths));
+	let pair = Pair::new(endpoint, server_config);
+	let mut client_config = client_config();
+	client_config.transport = with_paths(client_config.transport, Some(paths));
+	(pair, client_config)
+}
+
+/// Keep the client pinging on whatever path carries its data every 100 ms for `span`, stepping
+/// both ends through their timers but never past its end
+fn keep_busy(pair: &mut Pair, client_ch: ConnectionHandle, span: Duration) {
+	let end = pair.time.saturating_add(span);
+	let mut ping = pair.time;
+	loop {
+		if pair.time >= ping {
+			pair.client_conn_mut(client_ch).ping();
+			ping = pair.time.saturating_add(Duration::from_millis(100));
+		}
+		pair.drive_client();
+		pair.drive_server();
+		if pair.time >= end {
+			return;
+		}
+		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(ping, |next| next.min(ping));
+		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1))).min(end);
+	}
+}
+
+/// An unopened path's connection ID that its lifetime retires is replaced one for one, so the path
+/// still holds one when it opens and gets no more than the peer's limit then
+#[test]
+fn rotated_cids_then_open_path() {
+	let _guard = subscribe();
+	const LIFETIME: Duration = Duration::from_secs(2);
+	let (mut pair, config) = rotating(2, LIFETIME);
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	keep_busy(&mut pair, client_ch, 3 * LIFETIME);
+	for conn in [&mut pair.client, &mut pair.server].map(|end| end.connections.values_mut().next().unwrap()) {
+		assert_eq!(conn.local_cids(PathId(1)), Some(1), "one per unopened path");
+	}
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	keep_busy(&mut pair, client_ch, LIFETIME);
+	for conn in [&mut pair.client, &mut pair.server].map(|end| end.connections.values_mut().next().unwrap()) {
+		assert!(!conn.is_closed(), "{:?}", conn.error());
+		let limit = conn.peer_params_cids_limit();
+		assert!(conn.local_cids(id).unwrap() <= limit);
+	}
+}
+
+/// Rotating the connection IDs of every path ID at once queues a retirement for each, which a high
+/// path limit allows
+#[test]
+fn retirement_burst_across_many_path_ids() {
+	let _guard = subscribe();
+	const LIFETIME: Duration = Duration::from_secs(2);
+	let (mut pair, config) = rotating(64, LIFETIME);
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	keep_busy(&mut pair, client_ch, 3 * LIFETIME);
+	assert!(
+		!pair.server_conn_mut(server_ch).is_closed(),
+		"{:?}",
+		pair.server_conn_mut(server_ch).error()
+	);
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+/// A server that keeps several paths sends a client using zero-length connection IDs no path limit,
+/// which RFC 10069 section 2.1 has that client refuse
+#[test]
+fn zero_length_cid_client_hears_no_path_limit() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	server_config.transport = with_paths(server_config.transport, Some(2));
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_config),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let generator: crate::endpoint::CidGenerator = Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)));
+	let client = Endpoint::new(
+		endpoint::Config {
+			cid_generator: Some(generator),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	// The client keeps one path, as zero-length connection IDs require
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
+	assert_eq!(pair.client_conn_mut(client_ch).peer_initial_max_path_id(), None);
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+	assert!(!pair.server_conn_mut(server_ch).is_closed());
+}
+
+/// A path whose idle timeout runs out while the only other path still validates is abandoned once
+/// that one validates, rather than kept open for good
+#[test]
+fn idle_path_waits_for_a_validating_one() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.latency = Duration::from_millis(20);
+	let mut config = config;
+	config.transport.idle_timeout = Some(Duration::from_secs(5));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let extra = pair.add_path(SECOND);
+	let start = pair.time;
+	// Path 0 stops reaching the server, and the server's packets on the new path are lost until it
+	// validates there
+	pair.to_server.loss = 1.0;
+	pair.extra[extra].to_client.loss = 1.0;
+	keep_busy(&mut pair, client_ch, Duration::from_millis(4500));
+	let open = path::Open {
+		local: SECOND,
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	// The server's path 0 runs out its idle timeout, 5 s after it last heard, while path 1 validates
+	let span = start.saturating_add(Duration::from_millis(5200)) - pair.time;
+	keep_busy(&mut pair, client_ch, span);
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_state(id), Some(State::Validating));
+	assert_eq!(server.path_state(PathId::ZERO), Some(State::Live));
+	pair.extra[extra].to_client.loss = 0.0;
+	keep_busy(&mut pair, client_ch, Duration::from_secs(3));
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.is_closed(), "{:?}", server.error());
+	assert_eq!(server.path_state(id), Some(State::Live));
+	assert_ne!(
+		server.path_state(PathId::ZERO),
+		Some(State::Live),
+		"the silent path is abandoned"
+	);
+}
+
+/// A path the client opens as soon as the server raises its path limit, before the server's
+/// connection ID for it arrives, asks for one only if the ID still has not arrived when it next
+/// sends: one that arrives first leaves it nothing to send for it
+#[test]
+fn open_path_before_its_connection_id() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	open_second(&mut pair, client_ch, server_ch, Status::Available);
+	pair.add_path(Local(2));
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, PathId::ZERO).unwrap();
+	// Freeing path 0 lets either end use path ID 2; the server's MAX_PATH_ID can reach the client
+	// before the server, which issues its IDs for path 2 once it hears the client's, sends them
+	loop {
+		let conn = pair.client_conn_mut(client_ch);
+		if conn.remote_max_path_id() >= Some(PathId(2)) && conn.path_state(PathId::ZERO).is_none() {
+			break;
+		}
+		assert!(pair.step(), "path ID 2 never opened up");
+	}
+	let open = path::Open {
+		local: Local(2),
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	assert!(!conn.has_remote_cid(PathId(2)), "the IDs arrived with the limit");
+	assert_eq!(conn.open_path(now, open), Ok(PathId(2)));
+	// The IDs arrive before the client sends again, as when its driver reads before it writes
+	let server_addr = pair.server.addr;
+	for _ in 0..100 {
+		if pair.client_conn_mut(client_ch).has_remote_cid(PathId(2)) {
+			break;
+		}
+		match pair.client.inbound.front() {
+			Some(&(at, ..)) => pair.time = pair.time.max(at),
+			None => {
+				pair.time = pair.server.next_wakeup().expect("the server sends its IDs");
+				pair.drive_server();
+				continue;
+			}
+		}
+		let now = pair.time;
+		pair.client.receive_only(now, server_addr);
+	}
+	assert!(pair.client_conn_mut(client_ch).has_remote_cid(PathId(2)));
+	assert!(
+		!pair.client_conn_mut(client_ch).path_frames_pending(),
+		"nothing left to ask for"
+	);
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(PathId(2)), Some(State::Live));
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(PathId(2)), Some(State::Live));
+}
+
+/// A lost PATH_STATUS of a path abandoned since is dropped, not sent: the connection builds no
+/// packet for it
+#[test]
+fn lost_frames_of_an_abandoned_path_send_nothing() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	pair.drive();
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	conn.requeue_lost_status(id);
+	assert!(!conn.path_frames_pending());
+	let mut buf = Vec::new();
+	assert!(
+		conn.transmit(now, 1, &mut buf).is_none(),
+		"a packet with nothing to send"
+	);
+}
+
+/// Once the connection is closed, its paths change no more
+#[test]
+fn path_changes_after_close_are_refused() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	conn.close(now, VarInt(0), String::new());
+	assert_eq!(conn.abandon_path(now, id), Err(path::AbandonError::Closed));
+	assert_eq!(conn.set_path_status(id, Status::Backup), Err(path::StatusError::Closed));
+	pair.drive();
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	assert_eq!(conn.poll_timeout(), None, "drained");
+	assert_eq!(conn.abandon_path(now, id), Err(path::AbandonError::Closed));
+	assert_eq!(conn.poll_timeout(), None, "no path timer starts again");
+}
+
+/// Each end's path 0 drops the handshake's packet number spaces once the handshake is confirmed,
+/// including a server's, which discarded them before it changed routes
+#[test]
+fn route_change_keeps_no_discarded_handshake_spaces() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	assert!(!pair.server_conn_mut(server_ch).holds_handshake_spaces());
+	assert!(!pair.client_conn_mut(client_ch).holds_handshake_spaces());
+}
+
+/// The datagram that completes the handshake counts its bytes once when packets follow the one
+/// that changes routes, as a peer that coalesces an Initial, its Finished, and 1-RTT data sends
+#[test]
+fn route_change_counts_its_datagram_once() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	// The client takes the server's flight without answering yet, so it still holds its Initial
+	// keys, then sends its Finished
+	let now = pair.time;
+	pair.client.receive_only(now, server_addr);
+	let initial = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Initial, &[0x01]);
+	pair.drive_client();
+	let (at, ecn, finished) = pair.server.inbound.pop_front().unwrap();
+	let one_rtt = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &[0; 1200]);
+	let mut datagram = initial;
+	datagram.extend_from_slice(&finished);
+	datagram.extend_from_slice(&one_rtt);
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let before = pair.server_conn_mut(server_ch).stats().udp_rx.bytes;
+	pair.server.inbound.push_front((at, ecn, datagram.as_slice().into()));
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_many(), "the Finished changed routes");
+	assert_eq!(server.stats().udp_rx.bytes - before, datagram.len() as u64);
+}
+
+/// A PATH_CIDS_BLOCKED for a path ID this end issued no connection IDs for may only ask for the first
+#[test]
+fn path_cids_blocked_past_what_was_issued_is_refused() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(4), Some(2));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let mut frame = Vec::new();
+	// The server allows path ID 3 but issued none for it, since the client allows only 1
+	frame::encode_path_cids_blocked(VarInt(3), VarInt(1), &mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::PROTOCOL_VIOLATION,
+			..
+		}))
+	);
+}
+
+/// A key update the client starts on its second path while the server still keeps the keys from
+/// before the last one, which ended on path 0, reads with the new keys: that path already carried
+/// the current key phase, so its later packets in the other phase can only be the next
+#[test]
+fn key_update_on_another_path_while_old_keys_kept() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let send = |pair: &mut Pair| {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.client_send(client_ch, s).write(&mut &[0xab; 4000][..]).unwrap();
+		pair.client_send(client_ch, s).finish().unwrap();
+		pair.drive();
+	};
+	// The first update ends on path 0, which carries the data
+	pair.client_conn_mut(client_ch).force_key_update();
+	send(&mut pair);
+	let phase = pair.server_conn_mut(server_ch).key_phase();
+	// Then the data moves to path 1, which carries the current phase
+	let now = pair.time;
+	pair.client_conn_mut(client_ch)
+		.set_path_status(PathId::ZERO, Status::Backup)
+		.unwrap();
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+	let _ = now;
+	assert!(pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets > 1);
+	// The client starts the next update there at once, sooner than RFC 10069 section 2.5 asks
+	pair.client_conn_mut(client_ch).force_key_update_early();
+	let lost = pair.client_conn_mut(client_ch).path_stats(id).unwrap().lost_packets;
+	send(&mut pair);
+	assert_ne!(pair.server_conn_mut(server_ch).key_phase(), phase);
+	assert_eq!(
+		pair.client_conn_mut(client_ch).path_stats(id).unwrap().lost_packets,
+		lost,
+		"the server read every packet of the next phase"
+	);
+}
+
+/// A path that fails to validate is abandoned, and the connection carries on over the others
+#[test]
+fn failed_validation_abandons_only_that_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, _) = connected(2, Link::default());
+	pair.extra[0].to_server.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let open = path::Open {
+		local: SECOND,
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	keep_busy(&mut pair, client_ch, Duration::from_secs(5));
+	let conn = pair.client_conn_mut(client_ch);
+	assert!(!conn.is_closed());
+	assert!(events(conn).contains(&path::Event {
+		id,
+		state: State::Abandoned(path::Reason::ValidationFailed),
+	}));
+}
+
+/// A peer that abandons the last open path closes the connection with NO_VIABLE_PATH
+#[test]
+fn peer_abandoning_the_last_path_closes() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let mut frame = Vec::new();
+	frame::PathAbandon {
+		path: VarInt(0),
+		error_code: VarInt(0),
+	}
+	.encode(&mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::NO_VIABLE_PATH,
+			..
+		}))
+	);
+}
+
+/// A server that disables active migration takes no new path to the address the handshake reached
+#[test]
+fn no_path_to_the_handshake_address_without_migration() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	server_config.transport = with_paths(server_config.transport, Some(2));
+	server_config.migration = false;
+	let mut pair = Pair::new(Default::default(), server_config);
+	let mut config = client_config();
+	config.transport = with_paths(config.transport, Some(2));
+	let (client_ch, _) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let open = path::Open {
+		local: SECOND,
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	assert_eq!(
+		pair.client_conn_mut(client_ch).open_path(now, open),
+		Err(path::OpenError::Forbidden)
+	);
+}
+
+/// Reordering on the path carrying the data raises that path's packet threshold alone
+#[test]
+fn reordering_raises_only_its_own_paths_threshold() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	pair.client_conn_mut(client_ch)
+		.set_path_status(PathId::ZERO, Status::Backup)
+		.unwrap();
+	pair.drive();
+	pair.extra[0].to_server.reorder = 0.05;
+	pair.extra[0].to_server.reorder_delay = Duration::from_millis(5);
+	transfer(&mut pair, client_ch, server_ch, 500_000, None);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(client.reordering(id).unwrap() > 3, "{:?}", client.reordering(id));
+	assert_eq!(client.reordering(PathId::ZERO), Some(3));
+}
+
+/// The server's multipath frames sent to an address a forwarded copy of a packet moved it to, which
+/// it then left, go again once it returns to the client's own
+#[test]
+fn frames_sent_to_a_spurious_address_go_again() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	// A copy of the client's next packet, a full one so the server may answer the address it came
+	// from with more than a challenge, reaches the server first from another address
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[0xab; 1100][..]).unwrap();
+	pair.drive_client();
+	let (at, ecn, datagram) = pair.server.inbound.pop_back().unwrap();
+	assert!(datagram.len() > 1100);
+	let spurious = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.server.receive_from(at, ecn, &datagram, spurious);
+	pair.time = at;
+	pair.drive_server();
+	assert_eq!(
+		pair.server_conn_mut(server_ch).path_remote(PathId::ZERO),
+		Some(spurious)
+	);
+	// The server, on its one path, tells the client how it wants that path used, sending to the
+	// spurious address
+	pair.server_conn_mut(server_ch)
+		.set_path_status(PathId::ZERO, Status::Backup)
+		.unwrap();
+	pair.drive_server();
+	assert!(pair.server_conn_mut(server_ch).path_frames_in_flight(PathId::ZERO) > 0);
+	assert_eq!(
+		pair.server_conn_mut(server_ch).path_remote(PathId::ZERO),
+		Some(spurious)
+	);
+	// The client's own next packet returns the server to its address
+	pair.client.inbound.clear();
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+	let client_addr = pair.client.addr;
+	assert_eq!(
+		pair.server_conn_mut(server_ch).path_remote(PathId::ZERO),
+		Some(client_addr)
+	);
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.path_status, 1);
+	assert_eq!(pair.server_conn_mut(server_ch).path_frames_in_flight(PathId::ZERO), 0);
+}
+
 mod schedules {
 	//! Random schedules of opens, abandons, cuts, and reordering, asserting what must hold on any:
 	//! every stream arrives whole and in order, the connection never deadlocks, and neither end

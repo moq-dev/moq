@@ -1747,7 +1747,12 @@ impl<R: Route> Conn<R> {
 			Step::Promote => Some(remaining),
 			Step::Next => remaining.and_then(|data| {
 				self.stats.udp_rx.bytes += data.len() as u64;
-				self.handle_coalesced(now, path, remote, ecn, data)
+				let rest = self.handle_coalesced(now, path, remote, ecn, data);
+				// What follows the packet that changed routes counts once the new route reads it
+				if let Some(Some(tail)) = &rest {
+					self.stats.udp_rx.bytes -= tail.len() as u64;
+				}
+				rest
 			}),
 		};
 		self.arrival = None;
@@ -2357,7 +2362,10 @@ impl<R: Route> Conn<R> {
 				.ok()
 				.map(|i| Duration::from_micros(received[i].1));
 			acked.extend(p.on_acked(&info, received));
-			if let Some(frames) = p.route.take_sent(packet) {
+			// Only 1-RTT packets carry them, numbered apart from the handshake's
+			if space == SpaceId::Data
+				&& let Some(frames) = p.route.take_sent(packet)
+			{
 				abandons_heard.extend(frames.abandon.iter().map(|&(path, _)| path));
 			}
 			Self::on_frames_acked(&mut self.streams, &mut self.spaces[SpaceId::Data].pending, info);
@@ -2541,6 +2549,9 @@ impl<R: Route> Conn<R> {
 				debug!(%path, "path stopped answering, resending its data on another");
 				let pending = &mut self.spaces[SpaceId::Data].pending;
 				self.paths[path].spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+				if let Some(conn) = R::many(self) {
+					conn.resend_path_frames(R::id(path));
+				}
 			}
 		}
 		self.set_loss_detection_timer(now, path);
@@ -2729,10 +2740,11 @@ impl<R: Route> Conn<R> {
 					self.ack_frequency.on_lost(R::id(path), packet);
 				}
 				self.spaces[pn_space].pending |= info.retransmits;
-				if let Some(frames) = self.paths[path].route.take_sent(packet)
+				if pn_space == SpaceId::Data
+					&& let Some(frames) = self.paths[path].route.take_sent(packet)
 					&& let Some(conn) = R::many(self)
 				{
-					conn.route.pending |= frames;
+					conn.requeue_path_frames(frames);
 				}
 
 				self.paths[path].spaces[pn_space].lost_packets.insert(
@@ -3391,6 +3403,12 @@ impl<R: Route> Conn<R> {
 				Ok((partial_decode, rest)) => {
 					remaining = rest;
 					if let Step::Promote = self.handle_decode(now, path, remote, ecn, partial_decode) {
+						// What follows counts once the new route reads it
+						if let Some(tail) = &remaining
+							&& let Some(p) = self.paths.get_mut(path)
+						{
+							p.data.total_recvd = p.data.total_recvd.saturating_sub(tail.len() as u64);
+						}
 						return Some(remaining);
 					}
 				}
@@ -4444,6 +4462,11 @@ impl<R: Route> Conn<R> {
 			}
 			self.ack_frequency.on_lost(R::id(path), packet);
 			self.spaces[SpaceId::Data].pending |= info.retransmits;
+			if let Some(frames) = self.paths[path].route.take_sent(packet)
+				&& let Some(conn) = R::many(self)
+			{
+				conn.requeue_path_frames(frames);
+			}
 		}
 
 		self.datagrams().drop_oversized();
@@ -5127,6 +5150,7 @@ impl<R: Route> Conn<R> {
 		path: R::Path,
 		packet: &mut Packet,
 	) -> Result<Option<u64>, Option<TransportError>> {
+		let phase_start = R::many_ref(self).and_then(|conn| conn.paths.get(R::id(path))?.route.phase_start);
 		let result = packet_crypto::decrypt_packet_body(
 			packet,
 			path,
@@ -5136,11 +5160,25 @@ impl<R: Route> Conn<R> {
 			self.key_phase,
 			self.prev_crypto.as_ref(),
 			self.next_crypto.as_ref(),
+			phase_start,
 		)?;
 
 		let Some(result) = result else {
 			return Ok(None);
 		};
+		// While the previous keys are kept, where each path began the current phase tells its
+		// later packets of the other phase apart from its earlier ones
+		if result.current
+			&& self.prev_crypto.is_some()
+			&& let Some(conn) = R::many(self)
+			&& let Some(p) = conn.paths.get_mut(R::id(path))
+		{
+			let start = p
+				.route
+				.phase_start
+				.map_or(result.number, |start| start.min(result.number));
+			p.route.phase_start = Some(start);
+		}
 
 		if result.outgoing_key_update_acked
 			&& let Some(prev) = self.prev_crypto.as_mut()
@@ -5180,6 +5218,11 @@ impl<R: Route> Conn<R> {
 			update_unacked: remote,
 		});
 		self.key_phase = !self.key_phase;
+		if let Some(conn) = R::many(self) {
+			for p in conn.paths.values_mut() {
+				p.route.phase_start = None;
+			}
+		}
 	}
 
 	fn peer_supports_ack_frequency(&self) -> bool {
@@ -5237,6 +5280,7 @@ impl<R: Route> Conn<R> {
 			self.key_phase,
 			self.prev_crypto.as_ref(),
 			self.next_crypto.as_ref(),
+			None,
 		)
 		.ok()?;
 
@@ -5340,9 +5384,11 @@ impl<R: Route> Conn<R> {
 				.filter_map(|&t| Some((None, path.timers.get(t)?)))
 		});
 		// A many-path route's path waits on freeing once abandoned, not on its own idle timer
-		let discards = R::many_ref(self)
-			.into_iter()
-			.flat_map(|conn| conn.paths.values().filter_map(|path| Some((None, path.route.discard?))));
+		let discards = R::many_ref(self).into_iter().flat_map(|conn| {
+			conn.paths
+				.values()
+				.filter_map(|path| Some((None, path.route.discard_at()?)))
+		});
 		connection
 			.chain(paths)
 			.chain(discards)
