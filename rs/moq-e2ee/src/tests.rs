@@ -493,12 +493,12 @@ fn datagram_roundtrip() {
 fn group_starts_only_rise() {
 	let mut pair = pair("video");
 	assert_eq!(pair.producer.append_group(ms(0), b"").unwrap().start(), 0);
-	assert_eq!(pair.producer.create_group(ms(5), b"").unwrap().start(), 5);
+	assert_eq!(pair.producer.append_group(ms(5), b"").unwrap().start(), 5);
 	assert_eq!(pair.producer.append_group(ms(6), b"").unwrap().start(), 6);
 	for start in [6, 3] {
 		assert_eq!(
 			pair.producer
-				.create_group(ms(start), b"")
+				.append_group(ms(start), b"")
 				.map(|_| ())
 				.unwrap_err()
 				.to_string(),
@@ -507,7 +507,7 @@ fn group_starts_only_rise() {
 	}
 	assert_eq!(
 		pair.producer
-			.create_group(ms(MAX_U53 + 1), b"")
+			.append_group(ms(MAX_U53 + 1), b"")
 			.map(|_| ())
 			.unwrap_err()
 			.to_string(),
@@ -627,7 +627,7 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 	let forged = net_track(&name);
 	let mut reader = consuming.consume(forged.subscribe(subscribe_all()), "audio").unwrap();
 	forged
-		.create_group(Frame::new(ms(0), sealed))
+		.append_group(Frame::new(ms(0), sealed))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -651,14 +651,14 @@ fn reproduced_track_resumes_above_its_marks() {
 	let net = net_track(&name);
 	let mut producer = generation.produce(net.clone(), "video").unwrap();
 	assert_eq!(producer.name(), name.as_str());
-	producer.create_group(ms(4), b"").unwrap();
+	producer.append_group(ms(4), b"").unwrap();
 	drop(producer);
 
 	// A clone of the generation reopening the name, on any output, resumes above its marks.
 	let mut again = generation.clone().produce(net_track(&name), "video").unwrap();
 	for start in [0, 4] {
 		assert_eq!(
-			again.create_group(ms(start), b"").map(|_| ()).unwrap_err().to_string(),
+			again.append_group(ms(start), b"").map(|_| ()).unwrap_err().to_string(),
 			"reuse"
 		);
 	}
@@ -796,7 +796,7 @@ fn broadcast_claims_span_outputs() {
 	let generation = test_generation();
 	let first = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation.clone());
 	let mut video = first.create_track("video", timed()).unwrap().expect("a free name");
-	video.create_group(ms(2), b"").unwrap();
+	video.append_group(ms(2), b"").unwrap();
 	let mut audio = first
 		.reserve_track("audio")
 		.unwrap()
@@ -961,7 +961,7 @@ fn requests_claim_only_accepted_names() {
 		.create_track("video", timed())
 		.unwrap()
 		.expect("a free name")
-		.create_group(ms(5), b"")
+		.append_group(ms(5), b"")
 		.unwrap();
 	let mut video = request.accept(timed());
 	assert_eq!(generation.claims(), 1);
@@ -981,7 +981,7 @@ fn requests_serve_a_dropped_name_above_its_marks() {
 	let _ = subscribing.poll_ok(&kio::Waiter::noop());
 	let mut track = requested(&mut requests).accept(timed());
 	let reader = resolve(&subscribing).unwrap();
-	track.create_group(ms(3), b"").unwrap();
+	track.append_group(ms(3), b"").unwrap();
 	// The handler drops the idle track.
 	drop(reader);
 	drop(subscribing);
@@ -993,7 +993,7 @@ fn requests_serve_a_dropped_name_above_its_marks() {
 	assert_eq!(request.name(), "presence");
 	let mut track = request.accept(timed());
 	assert_eq!(
-		track.create_group(ms(3), b"").map(|_| ()).unwrap_err().to_string(),
+		track.append_group(ms(3), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
 	assert_eq!(track.append_group(ms(4), b"").unwrap().start(), 4);
@@ -1186,7 +1186,7 @@ fn grouped_authentication_ends_track() {
 	let mut payload = key.protect(1, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap().to_vec();
 	payload[0] ^= 1;
 	pair.net
-		.create_group(Frame::new(ms(1), payload))
+		.append_group(Frame::new(ms(1), payload))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -1256,7 +1256,7 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 	let mut key = pair.generation.key(semantic, Domain::Group).unwrap();
 	let open = pair
 		.net
-		.create_group(Frame::new(
+		.append_group(Frame::new(
 			ms(0),
 			key.protect(0, 0, b"ok", MAX_GROUPED_PAYLOAD).unwrap(),
 		))
@@ -1265,7 +1265,7 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 
 	let mut payload = key.protect(1, 0, b"nope", MAX_GROUPED_PAYLOAD).unwrap().to_vec();
 	payload[0] ^= 1;
-	let bad = pair.net.create_group(Frame::new(ms(1), payload)).unwrap();
+	let bad = pair.net.append_group(Frame::new(ms(1), payload)).unwrap();
 	let bad_demand = bad.demand();
 
 	let mut good = recv_group(&mut pair.consumer);

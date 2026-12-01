@@ -118,8 +118,9 @@ export function presented(
 	const out = new Map<Path.Valid, Advertised>();
 	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
 	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
+	// The wire also counts escaped `/`s while the previous release lives, which a request checks.
 	const at = Path.tryJoin(root, prefix);
-	if (at === undefined) return out;
+	if (at === undefined || Path.check(at) !== undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific
 	// tier, ranked across the prefixes its claims are filed at, each by its absolute filing.
 	const covering: Filed<Advertised>[] = [];
@@ -365,6 +366,15 @@ export interface Hole {
 /** A key never produced; see {@link Hole.skip}. */
 export function skipHole(): Hole {
 	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
+}
+
+/**
+ * The verdict a publisher gives with `error`: a drop, except that the reserved
+ * `StreamCode.Skip` code is a skip, as a lite-07 relay forwards it. Mirrors the Rust
+ * `Hole::given`.
+ */
+export function givenHole(error: Error): Hole {
+	return error instanceof StreamError && error.code === StreamCode.Skip ? skipHole() : { error };
 }
 
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
@@ -974,7 +984,7 @@ export const hooks: {
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Producer.skipGroups`, returning the cached keys it left alone, which a skip naming a
+	 * `Requests.skipGroups`, returning the cached keys it left alone, which a skip naming a
 	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
@@ -988,6 +998,12 @@ export const hooks: {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
+	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
+	 * owed nor skipped. Mirrors the Rust test-only `Producer::create_group`.
+	 */
+	createGroup: (producer: Producer, frame: Frame) => GroupProducer;
 	/**
 	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
 	 * that write its frames themselves. Mirrors the Rust `append_empty`.
@@ -1790,6 +1806,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createGroup: () => {
 		throw new Error("track.ts not loaded");
 	},
 	appendEmpty: () => {

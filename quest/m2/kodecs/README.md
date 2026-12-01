@@ -3,9 +3,9 @@
 ## Goal
 
 moq-dev/kodecs holds and publishes on crates.io the media crates that are
-useful without MoQ: `kopus` (Opus), `kaapi` (VA-API), `nvenk` (NVENC), `k4l`
-(Video4Linux), `ktmp` (RTMP), and `k264` and `k265` (H.264 and H.265 bitstream
-parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
+useful without MoQ: `kodecs-opus` (Opus), `kodecs-vaapi` (VA-API),
+`kodecs-nvenc` (NVENC), `kodecs-v4l` (Video4Linux), `kodecs-rtmp` (RTMP), and
+`kodecs-h264` and `kodecs-h265` (H.264 and H.265 bitstream parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
 crates.io version, nothing in this repository vendors their code anymore,
 and each retired published name points at its replacement.
 
@@ -19,6 +19,32 @@ moq-mux's 150 source files used MoQ crates). `moq-msf` keeps its name: MSF is
 a MoQ format, and `msf` is taken on crates.io by an unrelated crate.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
+every kodecs crate to `kodecs-<codec>` before it is published, then lift the
+publish hold (rejected: keeping `kopus`'s published name; other naming
+schemes). The new crates start at 0.1.0 under their new names. Each move still
+lands by admin merge with a merge commit. The hold lasts until the renamed
+crates are ready; publish nothing before then. The decisions below predate the
+rename and keep the old names; each child quest keeps its file and branch name.
+
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10050#issuecomment-7299794740): ✅ no
+`kopus` pointer release: `kopus` was never published (crates.io has no
+`kopus`), so Opus ships first as `kodecs-opus`. This supersedes the pointer
+part of the rename decision above (rejected: publishing a `kopus`
+placeholder to reserve the name).
+
+| Old name | New name | Child |
+|---|---|---|
+| `k264` | `kodecs-h264` | [k264](/quest/m2/kodecs/k264.md) |
+| `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
+| `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
+| `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
+| `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
+| `ktmp` | `kodecs-rtmp` | [ktmp](/quest/m2/kodecs/ktmp.md) |
+| `kopus` | `kodecs-opus` | [kopus](/quest/m2/kodecs/kopus.md) |
 
 Decided 2026-11-29 (maintainer, /quest-plan):
 
@@ -56,8 +82,9 @@ Agent decisions:
   k265 go first, since they replace three duplicate parsers, and kaapi waits
   on them because its vendored cros-codecs parser is one of the three.
 - Each moved crate keeps its git history (`git filter-repo` on its path) and
-  restarts at `0.1.0` under its new name, except kopus, which continues the
-  version line it first published from this repository. Like `kio`, every
+  restarts at `0.1.0` under its new name, `kodecs-opus` included (the
+  2026-12-01 rename supersedes the earlier exception that kopus continue its
+  own version line). Like `kio`, every
   kodecs crate keeps its own version line, off MoQ's shared minor
   (maintainer, 2026-11-29).
 - Each move also drops its crate from this repository's release
@@ -68,7 +95,10 @@ Agent decisions:
   first-publishes each new crate name with kodecs's `CARGO_REGISTRY_TOKEN`
   (trusted publishing can only be configured once the crate exists); the
   move's quest then adds that crate's crates.io trusted publisher for kodecs's
-  release workflow. No agent publishes by hand.
+  release workflow. No agent publishes by hand. `Release` runs only on a push
+  to kodecs's `main` (no manual trigger), and re-enabling it does not replay
+  earlier pushes, so lifting the hold means re-enabling `Release` before the
+  next kodecs landing, which then publishes every crate crates.io lacks.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The
@@ -88,7 +118,9 @@ Agent decisions:
   repository to the crates.io version and deletes the in-tree crate, stays a
   draft with a `Maintainer:` wait to re-enable `Release` (rejected: pausing
   the moves). Never publish by hand or re-enable `Release` without the
-  maintainer. Since this epic is in m2, the hold also holds the `0.22.0` cut
+  maintainer. Once the maintainer re-enables it, this epic's agent lands the
+  next ready kodecs PR (a pending move, or else release-plz's or the quest
+  bump's), whose push to `main` runs the first publish. Since this epic is in m2, the hold also holds the `0.22.0` cut
   until it lifts or the moq-side halves move out of m2.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
@@ -104,5 +136,5 @@ to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
 ## Related
 
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
-- [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with nvenk
+- [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with kodecs-nvenc
 - [SRT fork](/quest/m3/srt-fork.md) - adds `kodecs-srt` to kodecs after the cut's moves

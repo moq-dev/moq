@@ -3253,6 +3253,24 @@ test("a prefix too deep under the root presents nothing", () => {
 	expect(presented(deep, new Map(), () => true, { root: Path.from("src") }).size).toBe(0);
 });
 
+// The wire still counts an escaped `/` while the previous release lives, so a prefix that fits
+// the parts under the root but not the wire count presents nothing under a covering claim either.
+test("a prefix too deep on the wire under the root presents nothing", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.empty());
+	await settle();
+	const table = wireOf(origin.consume()).advertised.peek();
+	if (!table) throw new Error("expected a table");
+	const parts = Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `p${i}`);
+	const fits = Path.from(["a", ...parts].join("/"));
+	const escaped = Path.from(["a\\/b", ...parts].join("/"));
+	const root = Path.from("src");
+	expect(presented(fits, table, () => true, { root }).size).toBe(1);
+	expect(presented(escaped, table, () => true, { root }).size).toBe(0);
+	claim.close();
+	origin.close();
+});
+
 test("supersession only counts routes the reader can see", async () => {
 	const origin = new Producer();
 	const identity = Identity.random();
@@ -3793,6 +3811,24 @@ test("an exact listing reports only what could serve its path, and waits only on
 	expect(listed).toBe(false);
 	for (const route of held) route.broadcast.close();
 	origin.close();
+});
+
+test("a peer's route that overflows once rooted is skipped, not thrown", () => {
+	const origin = new Producer();
+	try {
+		const scoped = origin.scope(Path.from("room"), Path.Prefixes.all());
+		// Fits the wire alone; one part too many once joined under `room`.
+		const deep = Path.from(Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}`).join("/"));
+		expect(wireOf(scoped).accepts(deep)).toBe(false);
+		const fits = Path.from(Array.from({ length: Path.MAX_PARTS - 1 }, (_, i) => `${i}`).join("/"));
+		expect(wireOf(scoped).accepts(fits)).toBe(true);
+		// One escaped `/` fits the parts alone, but the wire counts it while the previous release lives.
+		const escaped = Path.from(["a\\/b", ...Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `${i}`)].join("/"));
+		expect(wireOf(scoped).accepts(escaped)).toBe(false);
+		expect(() => wireOf(scoped).receive(escaped, WireRoute.default)).toThrow();
+	} finally {
+		origin.close();
+	}
 });
 
 test("a `*` is refused everywhere a path is named", async () => {

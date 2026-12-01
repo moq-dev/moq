@@ -11,8 +11,8 @@ peer learns. Traffic rides the best available path and moves to another
 when that path stops answering, so a transfer survives a silent cut of its
 path with no new handshake; a backup path carries traffic only while no
 available path is alive. A connection that did not negotiate multipath
-sends the same bytes as today and runs
-[the route](/quest/m3/quic-multipath/routes.md) with no multipath compiled
+sends the same bytes as today and runs the one-path route
+([moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049)) with no multipath compiled
 in, within [the epic's baseline](/quest/m3/quic-multipath/README.md) of this
 PR's merge-base: no counted row more than 1% over in instructions, and
 cycles, instruction-cache refills, and timings within noise.
@@ -59,7 +59,7 @@ it rejected. The ones this quest builds:
 and carries over; what changes is where it lives. Its branch predates
 [moq-dev/moq#9996](https://github.com/moq-dev/moq/pull/9996), which renamed
 `rs/moq-quic` to `rs/kuic`, so the merge below also carries that rename.
-Once [the route seam](/quest/m3/quic-multipath/routes.md) is on `main`,
+Once [the route seam](https://github.com/moq-dev/moq/pull/10049) is on `main`,
 merge `main` into the PR's branch (no rebase) and:
 
 - **Reused as written**: `connection/multipath.rs`, `path.rs`, the frames
@@ -128,8 +128,10 @@ event is the two-variant enum `main` has. `DatagramEvent` is public and not
 `non_exhaustive`, so a new variant there is an API break to report. The
 prototype's second connection ID index, read only on a miss, brought
 `endpoint_route` at 16 connections from 3.5% over to 2.5%, and left the
-256-connection rows 12% over for a reason nobody has looked at: count all
-six rows before keeping it.
+256-connection rows 12% over: count all six rows before keeping it. The
+seam's PR found where most of that 12% likely came from: boxing each
+connection alone moved those two rows 9.6%, all of it in glibc's heap
+trimming (`systrim`, `sbrk`), with no connection code involved.
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one gates it, with
@@ -150,6 +152,23 @@ The seam's PR cannot show this cost, so this one gates it, with
   562 KB (15%).
 - `connection_blocked` and the 64-byte write rows are where the public
   forwards show: 1% to 2.3% for the second route in the prototype.
+- ✅ `Conn<One>` stays inline in `Connection`, and this PR measures it
+  beside a boxed `Many` (rejected: boxing `One`, as the seam's plan
+  sketched; decided on
+  [moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049#issuecomment-7297240401)).
+  With one route, `Box<Conn<One>>` cut the handshake 2.95% but put seven
+  rows over 1%, each in glibc's allocator: `endpoint_route` at 256
+  connections 9.6%, and `connection_blocked` at churn 16 3.3%. Count the
+  boxed `Many` against an inline one too, on both routes' rows.
+- Attribute a hardware row before tuning it, against an A/A copy of each
+  side. On the seam, the send rows read 9% to 11% more cycles per
+  instruction than the merge-base with 0.6% more instructions, yet a
+  byte-identical copy of the head's binary read 9% fewer than the head
+  itself, and the refills had moved into code the seam never touched
+  (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
+  9% here, not the 1.5% the baseline assumes, so compare several copies a
+  side until [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021)'s
+  rule says how ([its finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
 - Run the relay over QUIC against the merge-base (`just bench-relay
   <merge-base> quic`): its instruction footprint is many times a kuic
   bench's, so it is where a larger hot path would cost cycles first.
@@ -253,10 +272,6 @@ moq-lite change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam the one-path and many-path copies compile from
 
 ## Related
 

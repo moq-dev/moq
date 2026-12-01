@@ -71,9 +71,13 @@ pass() {
     esac
 }
 
+# Each moq-net test process recompiles moq-net under Miri first, about 45 seconds on the
+# Nightly runner before the test itself runs, so select only the modules holding the
+# unsafe: `path::tests` for `Path`'s inline buffer, not the safe `path::parts` and
+# `path::prefix` built on it.
 # kuic-sock and moq-uring: the receive control-message walks, which the fuzz seeds drive
 # through every message kind and malformed end.
-pass '(package(kio) & not test(/^log::/)) | (package(moq-net) & (test(/^model::frame::/) | test(/^path::/)))
+pass '(package(kio) & not test(/^log::/)) | (package(moq-net) & (test(/^model::frame::/) | test(/^path::tests::/)))
     | (package(kuic-sock) & (test(/^udp::cmsg::/) | test(/^udp::fuzz::/) | test(/^udp::linux::tests::decode_/)))
     | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))'
 

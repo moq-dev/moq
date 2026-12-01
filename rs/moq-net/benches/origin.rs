@@ -1170,7 +1170,7 @@ fn bench_handoff(c: &mut Criterion) {
 							.route("room/live", moq_net::origin::RouteOptions::hidden())
 							.unwrap();
 						let track = standby.broadcast().create_track("video", timed()).unwrap();
-						let second = track.create_group(Frame::new(at(1), b"two".as_ref())).unwrap();
+						let second = track.append_group(Frame::new(at(1), b"two".as_ref())).unwrap();
 						second.finish().unwrap();
 						// Announcing is what makes the standby a route the front can take.
 						standby.announce().unwrap();
@@ -1782,8 +1782,10 @@ async fn resume_overlap(shape: ResumeShape, ordered: bool) -> ResumeOverlap {
 			)
 			.unwrap();
 		let track = broadcast.broadcast().create_track("0", timed()).unwrap();
+		// Some generations write newest first, so they create out of order.
+		let writer = track.requests();
 		for key in order {
-			let group = track.create_group(Frame::new(at(key as u64), b"f".as_ref())).unwrap();
+			let group = writer.create_group(Frame::new(at(key as u64), b"f".as_ref())).unwrap();
 			group.finish().unwrap();
 		}
 		broadcast.announce().unwrap();

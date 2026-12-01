@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
 		.broadcast()
 		.create_track("video", moq_net::track::Info::default().with_priority(2))
 		.context("the track already exists")?;
-	let mut group = track.create_group(Frame::new(moq_net::Timestamp::unscaled(4), vec![1]))?;
+	let mut group = track.append_group(Frame::new(moq_net::Timestamp::unscaled(4), vec![1]))?;
 	group.write_frame(Frame::new(moq_net::Timestamp::unscaled(group.start), vec![2]))?;
 	group.finish()?;
 	route.announce()?;

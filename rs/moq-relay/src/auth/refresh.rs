@@ -232,7 +232,7 @@ impl Refresh {
 
 	/// Whether `grant` caps a bitrate this connection cannot be held to.
 	fn unenforced(&self, grant: &Grant) -> bool {
-		self.pacer.is_none() && Caps::of(grant).is_capped()
+		!Pacer::supports(self.pacer.as_ref(), Caps::of(grant))
 	}
 
 	fn valid(&self, grant: &Grant) -> bool {

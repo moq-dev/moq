@@ -142,7 +142,7 @@ test.each([false, true])("Consumer still waits for a gap after media (playhead r
 
 	// Supply the missing, timestamp-contiguous bridge and prove the queued frame survives. The key
 	// below it was never produced, as an appending publisher declares.
-	track.skipGroups(sequence - 2n, sequence - 1n);
+	hooks.skipTrackGroups(track, sequence - 2n, sequence - 1n);
 	const bridge = hooks.createEmpty(track, sequence - 1n);
 	write(bridge, 0);
 	bridge.finish();

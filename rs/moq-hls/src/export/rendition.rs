@@ -3528,7 +3528,7 @@ mod tests {
 		] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
 			let track = broadcast.create_track("video", None).expect("a new track");
-			track.drop_groups(0..1, error.clone());
+			track.requests().drop_groups(0..1, error.clone());
 			let source = GroupTrack {
 				broadcast: broadcast.consume(),
 				track: track.consume(),

@@ -85,7 +85,7 @@ class Session:
         """Request a draining close now; await :meth:`closed` for its result.
 
         After :meth:`cancel` there is nothing to drain, and :meth:`closed` raises the
-        cancel's error (``Error.Cancelled`` for code 0).
+        cancel's error (``Error.Closed`` for code 0, a clean close).
 
         ``moq-lite-05`` and newer wait for the peer to receive finished tails; older
         Lite versions and IETF wait only for transport ACKs.

@@ -1795,8 +1795,7 @@ impl Play {
 				return;
 			};
 			match read {
-				Ok(Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. })) => {}
-				Ok(Some(moq_mux::container::Read::Frame { frame, group })) => {
+				Ok(Some(moq_mux::container::Read::Frame { frame, group, .. })) => {
 					// A frame yields to a cancel, so a backlog never keeps a stopped reader playing.
 					if cancel.has_changed().unwrap_or(true) {
 						return;
@@ -1870,6 +1869,8 @@ impl Play {
 						Err(_) => return,
 					}
 				}
+				// Gaps, ends, and read kinds added later carry no buffer.
+				Ok(Some(_)) => {}
 				// Recorded before the actor takes the next play, so a reshape on this identity
 				// does not replay it, even when the identity closed before the end was read: the
 				// same identity announced again would hand a new subscription its last group.

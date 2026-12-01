@@ -472,7 +472,7 @@ impl Consumer {
 			}
 
 			let (mux_frame, track_start) = match self.next().await? {
-				Some(Encoded::Frame { group, frame }) => {
+				Some(Encoded::Frame { group, frame, .. }) => {
 					let first = !std::mem::replace(&mut self.started, true);
 					// A later group after a declared end comes from a fresh encoder; the end's
 					// own group carries the stopped encoder's final packets, trimmed below.
@@ -488,7 +488,9 @@ impl Consumer {
 					(frame, first && self.track.is_skipped(0..group))
 				}
 				// Behind whatever the resampler held from before the loss.
-				Some(Encoded::Gap { timestamp, duration }) => {
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
 					self.started = true;
 					let resume = resume(timestamp, duration)?;
 					// Groups lost past a declared end were the fresh encoder's, so the packet
@@ -520,7 +522,7 @@ impl Consumer {
 				// the marker's group and continue its media. What it still holds comes out
 				// after the end, starting before it, once a fresh encoder or the track's end
 				// drains it.
-				Some(Encoded::End { group, end }) => {
+				Some(Encoded::End { group, end, .. }) => {
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;
@@ -529,6 +531,8 @@ impl Consumer {
 					self.ready.push_back(Read::End { end });
 					continue;
 				}
+				// A read kind added later carries nothing this decoder plays.
+				Some(_) => continue,
 				None => return Ok(self.flush()?.map(Read::Frame)),
 			};
 
@@ -1444,7 +1448,7 @@ mod tests {
 		let payload = Bytes::from(vec![0; 960 * size_of::<f32>()]);
 		// Joined during a pause: the reader's first group is the end marker of what came before.
 		if first == 0 {
-			create_packet(&track, Timestamp::from_micros(1_000_000).unwrap(), Bytes::new());
+			create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), Bytes::new());
 		}
 		for epoch in 1..3 {
 			// Created rather than appended, so nothing declares the starts below it skipped: the
@@ -1464,7 +1468,7 @@ mod tests {
 			for packet in 0..if epoch == 1 { first } else { 6 } {
 				let timestamp = Timestamp::from_micros(epoch * 1_000_000 + packet * 20_000).unwrap();
 				if std::mem::take(&mut created) {
-					create_packet(&track, timestamp, payload.clone());
+					create_after_loss(&track, timestamp, payload.clone());
 					continue;
 				}
 				producer
@@ -1503,26 +1507,54 @@ mod tests {
 		(stamps, frames)
 	}
 
-	/// Publish one Legacy audio packet as its own group, created rather than appended so the
-	/// starts below it stay unproduced: a reader joins it mid-stream, or reads what lies between
-	/// as lost. An empty `payload` is an end marker.
+	/// Publish one Legacy audio packet as its own group, naming the starts since the track's
+	/// newest group lost: a reader joins it mid-stream, or reads what lies between as lost. An
+	/// empty `payload` is an end marker.
 	fn create_packet(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
-		let mut buf = bytes::BytesMut::new();
-		hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
-		track
-			.create_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+		let from = track.largest().map_or(0, |largest| largest.group + 1);
+		let writer = track.requests();
+		let group = writer.create_group(legacy(timestamp, payload)).unwrap();
+		writer.drop_groups(from..group.start, moq_net::StreamError::NotFound);
+		group.finish().unwrap();
+	}
+
+	/// [`create_packet`] for a track that appends after it: the source loses a group produced
+	/// just past the newest one.
+	fn create_after_loss(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
+		let from = track.largest().map_or(0, |largest| largest.group + 1);
+		let writer = track.requests();
+		let lost = Timestamp::from_micros(from).unwrap();
+		let lost = writer
+			.create_group(moq_net::frame::Frame::new(lost, Bytes::new()))
+			.unwrap();
+		writer.drop_groups(lost.start..lost.start + 1, moq_net::StreamError::NotFound);
+		writer
+			.create_group(legacy(timestamp, payload))
 			.unwrap()
 			.finish()
 			.unwrap();
 	}
 
-	/// [`create_packet`] of a 20 ms packet at `micros`, saying no group starts between it and the
-	/// packet before it when `follows`, so only a packet that never arrives is a hole.
-	fn create_spaced(track: &moq_net::track::Producer, micros: u64, follows: bool, payload: Bytes) {
+	/// `payload` at `timestamp` in the hang `legacy` container.
+	fn legacy(timestamp: Timestamp, payload: Bytes) -> moq_net::frame::Frame {
+		let mut buf = bytes::BytesMut::new();
+		hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
+		moq_net::frame::Frame::new(timestamp, buf.freeze())
+	}
+
+	/// A 20 ms packet at `micros`, created through `writer`, saying no group starts between it
+	/// and the packet before it when `follows`, so only a packet that never arrives is a hole,
+	/// owed while `writer` lives.
+	fn create_spaced(writer: &moq_net::track::Requests, micros: u64, follows: bool, payload: Bytes) {
 		if follows {
-			track.skip_groups(micros - 19_999..micros);
+			writer.skip_groups(micros - 19_999..micros);
 		}
-		create_packet(track, Timestamp::from_micros(micros).unwrap(), payload);
+		let timestamp = Timestamp::from_micros(micros).unwrap();
+		writer
+			.create_group(legacy(timestamp, payload))
+			.unwrap()
+			.finish()
+			.unwrap();
 	}
 
 	/// An origin, its driver spawned.
@@ -1755,7 +1787,7 @@ mod tests {
 		let ceiling = moq_mux::container::DELAY_MAX.as_micros() as u64;
 		let payload = Bytes::from(vec![0; 960 * size_of::<f32>()]);
 		// Joined mid-stream, a second in, then contiguous, so no gap re-arms the warmup.
-		create_packet(&track, Timestamp::from_micros(1_000_000).unwrap(), payload.clone());
+		create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), payload.clone());
 		for micros in (20_000..=ceiling).step_by(20_000) {
 			producer
 				.write(moq_mux::container::Frame {
@@ -1960,11 +1992,17 @@ mod tests {
 				None => {
 					let mut buf = bytes::BytesMut::new();
 					frame.encode(&mut buf).unwrap();
-					// Appending declares nothing below it, the track's start; a join is created.
+					// Appending skips the starts below it, the track's start; a join names them lost.
 					group = Some(match joined {
-						true => track
-							.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
-							.unwrap(),
+						true => {
+							// The history below a join is lost to this reader.
+							let writer = track.requests();
+							let group = writer
+								.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+								.unwrap();
+							writer.drop_groups(0..group.start, moq_net::StreamError::NotFound);
+							group
+						}
 						false => track
 							.append_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
 							.unwrap(),
@@ -3571,10 +3609,18 @@ mod tests {
 	async fn play(events: &[(u64, u64, u64)], read: impl Fn(u64) -> bool) -> (f64, bool) {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 8_000, 1);
 		let broadcast = moq_net::broadcast::Info::new().produce();
-		let mut track = broadcast
+		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		track.start_at(events[0].1).unwrap();
+		// Held, so the late groups below the newest may still be created. Nothing serves one
+		// before it lands, so a reader that reaches it first passes it as lost.
+		let writer = track.requests();
+		let handler = writer.clone();
+		tokio::spawn(async move {
+			while let Ok(fill) = handler.requested_fill().await {
+				fill.drop_groups(fill.start().group..fill.end());
+			}
+		});
 		let subscriber = broadcast.consume();
 		// The estimate's 2 s ceiling past the delay, as `moq play` subscribes.
 		let options = Options {
@@ -3592,7 +3638,7 @@ mod tests {
 		let first = events.iter().map(|&(_, _, media)| media).min();
 		for &(at, sequence, media) in events {
 			tokio::time::advance(Duration::from_millis(at).saturating_sub(start.elapsed())).await;
-			create_spaced(&track, media * 1000, Some(media) != first, payload.clone());
+			create_spaced(&writer, media * 1000, Some(media) != first, payload.clone());
 			if read(sequence) {
 				next_frame(&mut consumer).await.unwrap().expect("one frame per packet");
 			}
@@ -3652,9 +3698,11 @@ mod tests {
 			.broadcast()
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
+		// Held, so a packet that never arrives stays owed: a hole waited out to the max delay.
+		let writer = track.requests();
 		route.announce().unwrap();
 		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
-		let write = |sequence: u64| create_spaced(&track, sequence * 20_000, sequence > 0, payload.clone());
+		let write = |sequence: u64| create_spaced(&writer, sequence * 20_000, sequence > 0, payload.clone());
 
 		// A received copy: its feed owes the missing group, so the reader waits for it.
 		let relay = origin();

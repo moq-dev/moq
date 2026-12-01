@@ -168,7 +168,7 @@ async fn an_unfed_fetch_is_a_miss() {
 		// The publisher skips group 2, so the feed goes past it.
 		let skipped = relay
 			.track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(3), &b"3"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(3), &b"3"[..]))
 			.unwrap();
 		skipped.finish().unwrap();
 		let mut subscriber = kio::clock::timeout(TIMEOUT, relay.remote.track("video").unwrap().subscribe(None))

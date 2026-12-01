@@ -105,10 +105,11 @@ function serveHistory(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	const timestamp = Moq.Time.Timestamp.unscaled(BigInt(GROUPS - 1));
 	const [first, ...rest] = frames(GROUPS - 1);
-	const live = track.createGroup({ payload: first, timestamp });
+	// Opened first, so the groups below the live one stay owed to it rather than skipped.
+	const requests = track.requests();
+	const live = requests.createGroup({ payload: first, timestamp });
 	for (const payload of rest) live.writeFrame({ payload, timestamp });
 	live.finish();
-	const requests = track.requests();
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			for (let sequence = fill.wanted(); sequence !== undefined; sequence = fill.wanted()) {

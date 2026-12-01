@@ -60,8 +60,8 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # Runs the group log's deferred frees before the backing bench reads the live heap.
 crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
-# The tests' executor, with simulated time.
-kio = { path = "../kio", features = ["runtime", "sim"] }
+# The tests' executor, with simulated time, and the exhaustive model checker.
+kio = { path = "../kio", features = ["model", "runtime", "sim"] }
 # This crate's own doors, for its integration tests and benches.
 moq-net = { path = ".", default-features = false, features = ["relay", "test-support"] }
 proptest = { workspace = true }
@@ -251,5 +251,11 @@ name = "edges"
 harness = false
 required-features = ["fuzz"]
 
-[lints]
-workspace = true
+# Not the workspace's lints: Verus sets the cfgs below when it proves the timestamp
+# arithmetic (see verify-verus/). The clippy lints repeat the workspace's.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+
+[lints.clippy]
+# Every suppression says why, so the next lint audit can judge it.
+allow_attributes_without_reason = "warn"

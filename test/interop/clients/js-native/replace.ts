@@ -35,11 +35,14 @@ function replacement(): Moq.Track.Producer {
 	return created;
 }
 
-function write(sequence: bigint): void {
-	const group = track.createGroup({
+// Through `requests` when a handle is open, so the keys below stay owed to it; otherwise
+// appended, skipping them.
+function write(sequence: bigint, requests?: Moq.Track.Requests): void {
+	const frame = {
 		payload: new TextEncoder().encode(String(sequence)),
 		timestamp: Moq.Time.Timestamp.unscaled(sequence),
-	});
+	};
+	const group = requests ? requests.createGroup(frame) : track.appendGroup(frame);
 	group.finish();
 }
 
@@ -102,7 +105,7 @@ try {
 		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
 		track = replacement();
 		const requests = track.requests();
-		write(sequence);
+		write(sequence, requests);
 		const future = sequence + 1n;
 		// Turn down every fill: a relay moving its range below the replacement's first group asks
 		// for history the replacement no longer holds, and an unanswered fill holds back the
@@ -137,7 +140,7 @@ try {
 			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
 			check(resumed, sequence);
 			assert(!settled, "a fetch past the live edge waits for its group");
-			write(future);
+			write(future, requests);
 			const fetched = await fetching;
 			try {
 				assert.equal(fetched.start, future);

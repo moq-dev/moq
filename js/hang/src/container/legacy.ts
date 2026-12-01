@@ -271,12 +271,9 @@ export class Producer {
 		const payload = encodeFrame(data, Duration.micros(timestamp));
 		if (opens) {
 			this.#close(timestamp);
-			// A track's first group says nothing came before it, so a reader can tell it is the first.
-			if (this.#track.largest() === undefined) {
-				const start = keyOf(this.#track, timestamp);
-				if (start > 0n) this.#track.skipGroups(0n, start);
-			}
-			// It starts past every frame written, so its transport time is its own.
+			// It starts past every frame written, so its transport time is its own. Appended, it skips
+			// every start below it never produced: the first group says nothing came before it, so a
+			// reader can tell it is the first.
 			this.#group = this.#track.appendGroup({ payload, timestamp: Time.Timestamp.fromMicros(timestamp) });
 			this.#floor = this.#start;
 			this.#ceiling = this.#newest;

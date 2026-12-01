@@ -555,6 +555,12 @@ pub fn received(track: &track::Producer) {
 	track.received();
 }
 
+/// Declare the first group `track`'s live feed serves, as a subscriber session does on a
+/// SUBSCRIBE_START, for the tail and ranges benches.
+pub fn start_at(track: &mut track::Producer, key: u64) -> crate::Result<()> {
+	track.start_at(key)
+}
+
 /// `origin` as a session connected to the peer with hop id `peer` serves it, for the
 /// viewers bench.
 pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::Consumer {

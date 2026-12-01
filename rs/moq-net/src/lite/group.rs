@@ -1,4 +1,6 @@
 use crate::coding::*;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use super::{Message, Version};
 
@@ -62,11 +64,7 @@ impl Clock {
 		let delta = match (self.implicit, self.unsigned) {
 			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
 			(true, _) => None,
-			(false, true) => Some(
-				timestamp
-					.checked_sub(self.prev)
-					.ok_or(crate::Error::TimestampMismatch)?,
-			),
+			(false, true) => Some(since(self.prev, timestamp).ok_or(crate::Error::TimestampMismatch)?),
 			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()
@@ -101,7 +99,7 @@ impl Clock {
 	/// when it falls outside 64 bits.
 	pub fn decode_delta(&mut self, delta: u64) -> Option<u64> {
 		let timestamp = match self.unsigned {
-			true => self.prev.checked_add(delta)?,
+			true => advance(self.prev, delta)?,
 			false => {
 				let delta = crate::coding::varint::unzigzag(delta);
 				(self.prev as i128 + delta as i128).try_into().ok()?
@@ -115,12 +113,44 @@ impl Clock {
 	/// GROUP_END's delta for a group ending at `end`; `None` when `end` is below the last
 	/// timestamp, which a group never is (see [`crate::group::Producer::finish_at`]).
 	pub fn end_delta(&self, end: u64) -> Option<u64> {
-		end.checked_sub(self.prev)
+		since(self.prev, end)
 	}
 
 	/// Where a group ends whose GROUP_END carries `delta`; `None` past 64 bits.
 	pub fn end(&self, delta: u64) -> Option<u64> {
-		self.prev.checked_add(delta)
+		advance(self.prev, delta)
+	}
+}
+
+/// `prev` advanced by an unsigned lite-07 `delta`: never below `prev`, and `None` past 64
+/// bits. Proved with Verus, as [`since`] is.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r == (if prev + delta <= u64::MAX { Some((prev + delta) as u64) } else { None::<u64> }),
+		r matches Some(next) ==> next >= prev,
+))]
+const fn advance(prev: u64, delta: u64) -> Option<u64> {
+	if delta <= u64::MAX - prev {
+		Some(prev + delta)
+	} else {
+		None
+	}
+}
+
+/// The unsigned lite-07 delta from `prev` to `timestamp`, `None` below `prev`, which
+/// [`advance`] maps back to `timestamp`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r == (if timestamp >= prev { Some((timestamp - prev) as u64) } else { None::<u64> }),
+		r matches Some(delta) ==> prev + delta == timestamp,
+))]
+const fn since(prev: u64, timestamp: u64) -> Option<u64> {
+	if timestamp >= prev {
+		Some(timestamp - prev)
+	} else {
+		None
 	}
 }
 
