@@ -128,6 +128,8 @@ struct Paused {
 	group: moq_net::group::Producer,
 	relay: moq_net::origin::Producer,
 	viewer: moq_net::group::Consumer,
+	// Dropping the last route retracts the broadcast.
+	_route: moq_net::origin::Route,
 	_sessions: [support::harness::MockPair; 2],
 }
 
@@ -185,6 +187,7 @@ impl Paused {
 			group,
 			relay,
 			viewer,
+			_route: route,
 			_sessions: [upstream, downstream],
 		}
 	}
