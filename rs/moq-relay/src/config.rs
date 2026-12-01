@@ -386,6 +386,18 @@ impl Config {
 		let mut peer = self.quic.clone();
 		self.limits.peer.quic.dial(&mut peer);
 		peer.validate().context("invalid [limits.peer.quic]")?;
+		// An accepted QMux session's idle timeout is fixed from `[quic]` alone, before its peer
+		// grant is known, so a peer link accepted that way must fit it too, or it closes early.
+		if let (Some(keep_alive), Some(idle)) = (
+			self.limits.peer.quic.keep_alive()?,
+			self.quic.resolve().qmux_idle_timeout(),
+		) {
+			anyhow::ensure!(
+				keep_alive.hard() <= idle,
+				"invalid [limits.peer.quic]: keep_alive_hard {:?} exceeds the {idle:?} idle timeout of accepted QMux sessions (WebSocket, TCP); lower it, or raise [quic] keep_alive_hard to match",
+				keep_alive.hard(),
+			);
+		}
 		self.check_runtime()?;
 		self.check_handoff()?;
 		self.stats.check(&self.cluster)?;
@@ -726,6 +738,20 @@ mod tests {
 		.unwrap();
 		past_idle.limits.peer.quic.validate().unwrap();
 		assert!(past_idle.resolve().is_err(), "a peer hard past [quic]'s idle timeout");
+
+		// QUIC's idle timeout fits a 40s peer hard limit, but an accepted QMux session runs QMux's
+		// 30s unless `[quic]`'s own keep-alive raises it.
+		let peer = "[limits.peer.quic]\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n";
+		let past_qmux: Config = toml::from_str(&format!("[quic]\nidle_timeout = \"60s\"\n{peer}")).unwrap();
+		let err = format!("{:#}", past_qmux.resolve().expect_err("past QMux's idle timeout"));
+		assert!(err.contains("accepted QMux sessions"), "{err}");
+		let raised: Config = toml::from_str(&format!(
+			"[quic]\nidle_timeout = \"60s\"\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n{peer}"
+		))
+		.unwrap();
+		raised
+			.resolve()
+			.expect("[quic]'s keep-alive raises QMux's idle timeout");
 	}
 
 	/// A zero peer stream limit or window would wedge the connection, so it never parses.

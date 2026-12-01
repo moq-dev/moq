@@ -103,8 +103,9 @@ impl Client {
 	/// Probe a quiet peer and report it [`Stale`](crate::transport::Liveness::Stale) through
 	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
 	///
-	/// Each session's connect fails with [`Error::KeepAlive`] on a transport that refuses it.
-	/// Without one, a session keeps the transport's own keep-alive and never reports staleness.
+	/// A session on a transport that cannot probe, such as qmux draft-00, runs without it,
+	/// logging a warning, and never reports staleness; so does a session without one, which
+	/// keeps the transport's own keep-alive.
 	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
 		self.keep_alive = Some(keep_alive);
 		self
@@ -426,8 +427,12 @@ impl Client {
 	/// Start the session the transport's ALPN picks, or begin negotiating moq-lite on a bidi
 	/// SETUP when it picks none.
 	fn start(&self, runtime: Deadlines, session: Transport) -> Result<Connect, Error> {
-		if let Some(keep_alive) = self.keep_alive {
-			session.set_keep_alive(keep_alive).map_err(Error::KeepAlive)?;
+		// Only a previous release's peer negotiates a transport that cannot probe (qmux
+		// draft-00), so serve it unprobed rather than refuse a session it would otherwise run.
+		if let Some(keep_alive) = self.keep_alive
+			&& let Err(err) = session.set_keep_alive(keep_alive)
+		{
+			tracing::warn!(%err, "session runs without a keep-alive");
 		}
 		let peer_node = self.assigned_hop();
 		let (publish, subscribe) = self.origins(peer_node);
@@ -1355,6 +1360,25 @@ mod tests {
 			futures::executor::block_on(session.closed()),
 			Error::Transport(_)
 		));
+	}
+
+	/// Only a previous release's peer negotiates a transport that cannot probe, so the session
+	/// runs unprobed rather than failing the connect, and never reports stale.
+	#[kio::test]
+	async fn connects_unprobed_on_a_transport_that_cannot_probe() {
+		let keep_alive =
+			crate::transport::KeepAlive::new(std::time::Duration::from_secs(1), std::time::Duration::from_secs(2))
+				.unwrap();
+		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
+		let client = Client::new()
+			.with_versions(Version::lite(lite::Version::Lite04).into())
+			.with_keep_alive(keep_alive);
+		let (session, driver) = client
+			.connect(kio::clock::now(), fake.clone())
+			.await
+			.expect("an unprobed session connects");
+		kio::clock::sim::spawn(crate::clock::run(driver));
+		assert_eq!(session.liveness(), None);
 	}
 
 	// `stats()` reads the machine's latest sample and primes the sampler, so a

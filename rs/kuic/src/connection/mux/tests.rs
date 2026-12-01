@@ -878,7 +878,8 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 	assert!(pair.now - start > ms(10_000));
 }
 
-/// Draft-00 has no QX_PING, and a `hard` past the idle timeout would never be reached
+/// Draft-00 has no QX_PING, so it refuses a keep-alive; a `hard` past the idle timeout runs,
+/// capped at it
 #[test]
 fn keep_alive_refusals() {
 	let secs = Duration::from_secs;
@@ -888,12 +889,8 @@ fn keep_alive_refusals() {
 		Err(KeepAliveError::Unsupported)
 	);
 	let mut pair = Pair::new(config(Version::QMux02));
-	assert!(matches!(
-		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31))),
-		Err(KeepAliveError::IdleTimeout { .. })
-	));
 	pair.client
-		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30)))
+		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31)))
 		.unwrap();
 }
 

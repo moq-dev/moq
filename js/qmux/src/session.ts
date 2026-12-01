@@ -1244,9 +1244,10 @@ export class Session implements WebTransport {
 	 * all of `soft` passes, and the session closes once `hard` does. Any frame the peer sends counts
 	 * as hearing it, so a busy session sends no probe. Replaces any keep-alive already running.
 	 *
-	 * Throws before {@link ready} resolves, on qmux-00, which has no QX_PING, on a `soft` under
-	 * 2 ns or longer than `hard`, and on a `hard` longer than the negotiated idle timeout, which
-	 * stays in force as a backstop.
+	 * Limits past the negotiated idle timeout, which stays in force as a backstop, are capped at
+	 * it: the peer's can be the shorter, and closing earlier than asked is harmless. Throws before
+	 * {@link ready} resolves, on qmux-00, which has no QX_PING, and on a `soft` under 2 ns or
+	 * longer than `hard`.
 	 */
 	keepAlive(config: KeepAlive): void {
 		if (this.#closed) throw this.#closed;
@@ -1257,8 +1258,9 @@ export class Session implements WebTransport {
 			throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
 		}
 		const idle = this.#effectiveIdleTimeoutMs();
-		if (idle !== 0n && config.hard.gt(Duration.millis(Number(idle)))) {
-			throw new RangeError(`keep-alive hard limit ${config.hard} is longer than the idle timeout ${idle}ms`);
+		if (idle !== 0n) {
+			const cap = Duration.millis(Number(idle));
+			config = { soft: config.soft.min(cap), hard: config.hard.min(cap) };
 		}
 		const previous = this.#liveness;
 		previous?.stop.abort();

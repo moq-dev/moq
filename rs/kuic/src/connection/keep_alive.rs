@@ -32,14 +32,6 @@ pub enum KeepAliveError {
 	/// `soft` is too short to halve into a probe interval, or longer than `hard`
 	#[error("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit")]
 	Order,
-	/// `hard` is longer than the negotiated idle timeout, which would close the connection first
-	#[error("keep-alive hard limit {hard:?} is longer than the idle timeout {idle:?}")]
-	IdleTimeout {
-		/// The hard limit asked for
-		hard: Duration,
-		/// The negotiated idle timeout
-		idle: Duration,
-	},
 	/// The wire format carries no ping, so a quiet peer cannot be probed
 	#[error("the wire format cannot probe the peer")]
 	Unsupported,
@@ -56,8 +48,12 @@ pub(crate) struct Liveness {
 impl Liveness {
 	/// Start `config` at `now` on a connection whose idle timeout is `idle`, last hearing from the
 	/// peer at `heard`; already stale if `soft` passed since
+	///
+	/// Both limits are capped at `idle`, which closes the connection by then anyway: the
+	/// negotiated idle timeout is the shorter of both ends', so a caller choosing `hard` cannot
+	/// know it, and closing earlier than asked is harmless.
 	pub(crate) fn new(
-		config: KeepAlive,
+		mut config: KeepAlive,
 		idle: Option<Duration>,
 		heard: Instant,
 		now: Instant,
@@ -66,13 +62,9 @@ impl Liveness {
 		if (config.soft / 2).is_zero() || config.soft > config.hard {
 			return Err(KeepAliveError::Order);
 		}
-		if let Some(idle) = idle
-			&& config.hard > idle
-		{
-			return Err(KeepAliveError::IdleTimeout {
-				hard: config.hard,
-				idle,
-			});
+		if let Some(idle) = idle {
+			config.hard = config.hard.min(idle);
+			config.soft = config.soft.min(idle);
 		}
 		let mut liveness = Self {
 			config,
@@ -133,7 +125,7 @@ mod tests {
 	}
 
 	#[test]
-	fn refuses_an_unordered_or_too_long_keep_alive() {
+	fn refuses_an_unordered_keep_alive() {
 		let ms = Duration::from_millis;
 		let idle = Some(ms(10_000));
 		// Half of a 1 ns soft limit rounds to a zero probe interval.
@@ -148,16 +140,21 @@ mod tests {
 			Liveness::new(KeepAlive::new(ms(3), ms(2)), idle, at(0), at(0)).unwrap_err(),
 			KeepAliveError::Order
 		);
-		assert_eq!(
-			Liveness::new(KeepAlive::new(ms(2_000), ms(10_001)), idle, at(0), at(0)).unwrap_err(),
-			KeepAliveError::IdleTimeout {
-				hard: ms(10_001),
-				idle: ms(10_000)
-			}
-		);
-		// A hard limit equal to the idle timeout, or no idle timeout at all, is fine.
-		Liveness::new(KeepAlive::new(ms(2_000), ms(10_000)), idle, at(0), at(0)).unwrap();
-		Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), None, at(0), at(0)).unwrap();
+	}
+
+	/// Limits past the idle timeout are capped at it, `soft` included, rather than refused.
+	#[test]
+	fn caps_limits_at_the_idle_timeout() {
+		let ms = Duration::from_millis;
+		let idle = Some(ms(10_000));
+		let capped = Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), idle, at(0), at(0)).unwrap();
+		assert_eq!((capped.stale_at(), capped.silent_at()), (Some(at(2_000)), at(10_000)));
+		let both = Liveness::new(KeepAlive::new(ms(20_000), ms(60_000)), idle, at(0), at(0)).unwrap();
+		assert_eq!((both.stale_at(), both.silent_at()), (Some(at(10_000)), at(10_000)));
+		assert_eq!(both.probe_after(), ms(5_000));
+		// No idle timeout caps nothing.
+		let uncapped = Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), None, at(0), at(0)).unwrap();
+		assert_eq!(uncapped.silent_at(), at(60_000));
 	}
 
 	#[test]

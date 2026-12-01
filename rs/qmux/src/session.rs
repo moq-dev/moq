@@ -443,7 +443,9 @@ impl poll::Session for Session {
 		inner
 			.conn
 			.set_keep_alive(kio::clock::now(), keep_alive)
-			.map_err(|err| net::KeepAliveError::Refused(err.to_string()))
+			// Draft-00 is refused above and kuic caps limits past the idle timeout, so it refuses
+			// only an order that `KeepAlive::new` already did.
+			.map_err(|_| net::KeepAliveError::Order)
 	}
 
 	fn poll_liveness(

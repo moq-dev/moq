@@ -243,9 +243,9 @@ pub struct Config {
 	/// staleness.
 	///
 	/// Every session built from this section probes, so a relay sets it on its peer links
-	/// (`[limits.peer.quic]`) rather than here, which would probe every local client too. An
-	/// accepted session that cannot be probed (qmux draft-00, a shorter idle timeout) runs
-	/// unprobed.
+	/// (`[limits.peer.quic]`) rather than here, which would probe every local client too. A
+	/// session that cannot be probed (qmux draft-00) runs unprobed with a warning, and a peer's
+	/// shorter idle timeout caps both limits.
 	#[usage(
 		name = "quic-keep-alive-soft",
 		long = "quic-keep-alive-soft",
@@ -784,6 +784,19 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
+	/// The idle timeout a QMux session (WebSocket, TCP, Unix) built from this section runs:
+	/// QMux's default, raised to the keep-alive's `hard` so the keep-alive closes a quiet peer.
+	pub fn qmux_idle_timeout(&self) -> Option<Duration> {
+		let idle = qmux::Config::default().idle_timeout;
+		let Some(keep_alive) = self.liveness else {
+			return idle;
+		};
+		// QMux carries the idle timeout in whole milliseconds, truncating, so round `hard` up to fit.
+		let millis = keep_alive.hard().as_nanos().div_ceil(1_000_000);
+		let hard = Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX));
+		idle.map(|idle| idle.max(hard))
+	}
+
 	/// The flow-control limits as kuic and qmux spell them.
 	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
@@ -1032,7 +1045,7 @@ mod tests {
 	}
 
 	/// A session keep-alive is off by default, and a `hard` past the idle timeout, which the
-	/// transport would refuse as each session opens, is refused at startup instead.
+	/// transport would cap at it, is refused at startup, so the configured limit is the one run.
 	#[test]
 	fn keep_alive_hard_fits_the_idle_timeout() {
 		let keep_alive = |soft: u64, hard: u64| Config {

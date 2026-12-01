@@ -1,4 +1,4 @@
-import type { Duration } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import { type Getter, Signal } from "@moq/signals";
 import { webTransportDialed } from "./browser.ts";
 
@@ -9,8 +9,9 @@ import { webTransportDialed } from "./browser.ts";
  * The transport probes a peer that stays quiet for half of `soft`, and anything the peer sends
  * counts as hearing it, so a busy session pays nothing. Only qmux-01 and newer (the WebSocket
  * transport) can probe: WebTransport has no ping, so a connect that would use it refuses the
- * keep-alive, as does a supplied WebTransport. A `hard` longer than the negotiated idle timeout
- * is refused too, since the idle timeout stays in force as a backstop.
+ * keep-alive, as does a supplied WebTransport. A session that negotiates qmux-00, which only a
+ * previous release's peer does, runs without it, logging a warning. Limits past the negotiated
+ * idle timeout, which stays in force as a backstop, are capped at it.
  */
 export interface KeepAlive {
 	/** How long the peer may go unheard before the session turns `stale`. */
@@ -53,19 +54,30 @@ export function check(props: {
 
 /**
  * Start `config` on `quic` once the peer's transport parameters arrive, returning the peer's
- * liveness.
+ * liveness, or undefined on a qmux session that cannot probe (qmux-00), which runs without it.
  *
- * @throws On a transport that cannot probe its peer, as WebTransport cannot, or values the
- * transport refuses.
+ * @throws On a `soft` under 2 ns or longer than `hard`, or a transport that cannot probe its
+ * peer, as WebTransport cannot.
  */
-export async function start(quic: WebTransport, config: KeepAlive): Promise<Getter<Liveness>> {
+export async function start(quic: WebTransport, config: KeepAlive): Promise<Getter<Liveness> | undefined> {
+	// Mirrors Rust, where half of a 1 ns `soft` rounds to a zero probe interval.
+	if (config.soft.lt(Duration.nanos(2)) || config.soft.gt(config.hard)) {
+		throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
+	}
 	if (!("keepAlive" in quic)) {
 		throw new Error("keep-alive needs a transport that can probe its peer, which WebTransport cannot");
 	}
 	const probing = quic as unknown as Probing;
 	// A qmux session refuses a keep-alive until it knows the negotiated idle timeout.
 	await probing.ready;
-	probing.keepAlive(config);
+	try {
+		probing.keepAlive(config);
+	} catch (err) {
+		// The limits are checked above, so only a previous release's peer gets here, by
+		// negotiating qmux-00, which has no ping: serve it rather than refuse the session.
+		console.warn("session runs without a keep-alive:", err);
+		return undefined;
+	}
 
 	// An already-open session may have gone quiet past `soft`, which `keepAlive` reports at once.
 	const liveness = new Signal<Liveness>(probing.stale ? "stale" : "live");

@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 use super::*;
-use crate::connection::{KeepAlive, KeepAliveError};
+use crate::connection::KeepAlive;
 use crate::entropy;
 use crate::sim::{Bottleneck, Link};
 use crate::{Limits, Rate};
@@ -639,17 +639,41 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
-/// A `hard` past the negotiated idle timeout would never be reached, so it is refused
+/// A `hard` past the negotiated idle timeout runs capped at it: the peer still turns stale after
+/// `soft`, and a dead path closes as timed out at the 30 s idle timeout, not the 60 s asked for
 #[test]
-fn refuses_hard_past_the_idle_timeout() {
+fn caps_hard_at_the_idle_timeout() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, _) = pair.connect();
 	let now = pair.time;
-	let conn = pair.client_conn_mut(client_ch);
-	assert_matches!(
-		conn.set_keep_alive(now, KeepAlive::new(SOFT, Duration::from_secs(31))),
-		Err(KeepAliveError::IdleTimeout { .. })
+	pair.client_conn_mut(client_ch)
+		.set_keep_alive(now, KeepAlive::new(SOFT, Duration::from_secs(60)))
+		.unwrap();
+	pair.drive();
+
+	pair.to_server = collapsed();
+	pair.to_client = collapsed();
+	let blackholed = pair.time;
+	let (mut stale, mut closed) = (None, None);
+	run(
+		&mut pair,
+		blackholed.saturating_add(Duration::from_secs(40)),
+		|pair, at| {
+			let conn = pair.client_conn_mut(client_ch);
+			if stale.is_none() && conn.is_stale() {
+				stale = Some(at);
+			}
+			if closed.is_none() && conn.is_closed() {
+				closed = Some(at);
+			}
+		},
 	);
-	assert!(!conn.is_stale());
+	assert!(stale.expect("turned stale") - blackholed <= SOFT);
+	let after = closed.expect("closed") - blackholed;
+	assert!(after <= Duration::from_secs(30), "closed {after:?} after the blackhole");
+	assert_matches!(
+		pair.client_conn_mut(client_ch).poll_closed(&kio::Waiter::noop()),
+		Poll::Ready(ConnectionError::TimedOut)
+	);
 }

@@ -57,6 +57,7 @@ const turn = yieldNow;
 test("liveness follows the transport's stale signal until it closes", async () => {
 	const probing = new FakeProbing();
 	const liveness = await start(probing as unknown as WebTransport, CONFIG);
+	if (!liveness) throw new Error("no liveness");
 	expect(probing.config).toBe(CONFIG);
 	expect(liveness.peek()).toBe("live");
 
@@ -81,7 +82,7 @@ test("a session already quiet past soft starts stale", async () => {
 		probing.config = config;
 		probing.stale = true;
 	};
-	expect((await start(probing as unknown as WebTransport, CONFIG)).peek()).toBe("stale");
+	expect((await start(probing as unknown as WebTransport, CONFIG))?.peek()).toBe("stale");
 });
 
 test("a keep-alive started before the peer's parameters arrive waits for them", async () => {
@@ -90,11 +91,27 @@ test("a keep-alive started before the peer's parameters arrive waits for them", 
 	await turn();
 	expect(probing.config).toBeUndefined();
 	probing.params();
-	expect((await started).peek()).toBe("live");
+	expect((await started)?.peek()).toBe("live");
 	expect(probing.config).toBe(CONFIG);
 });
 
 test("a transport that cannot probe its peer refuses the keep-alive", async () => {
 	const webtransport = { closed: new Promise(() => {}) } as unknown as WebTransport;
 	await expect(start(webtransport, CONFIG)).rejects.toThrow("WebTransport cannot");
+});
+
+test("a qmux session that cannot probe runs without the keep-alive", async () => {
+	const probing = new FakeProbing();
+	probing.keepAlive = () => {
+		throw new Error("qmux-00 has no QX_PING to probe the peer with");
+	};
+	expect(await start(probing as unknown as WebTransport, CONFIG)).toBeUndefined();
+});
+
+test("unordered limits are refused before the transport sees them", async () => {
+	const probing = new FakeProbing();
+	await expect(
+		start(probing as unknown as WebTransport, { soft: Duration.secs(3), hard: Duration.secs(2) }),
+	).rejects.toThrow(RangeError);
+	expect(probing.config).toBeUndefined();
 });

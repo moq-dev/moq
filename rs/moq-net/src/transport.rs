@@ -327,9 +327,10 @@ pub enum LimitsError {
 /// The transport probes a peer that stays quiet for half of `soft`, and any packet the peer
 /// sends counts as hearing it, so a busy session pays nothing. Set it with
 /// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
-/// Native QUIC and qmux (draft-01 and newer) can probe; any other transport refuses it when the
-/// session opens, as does a `hard` longer than the transport's idle timeout, which stays in
-/// force as a backstop.
+/// Native QUIC and qmux (draft-01 and newer) can probe; on any other transport the session runs
+/// without it, logging a warning. Limits past the transport's negotiated idle timeout, which
+/// stays in force as a backstop, are capped at it: the peer's idle timeout can be the shorter,
+/// and closing earlier than asked is harmless.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeepAlive {
@@ -376,7 +377,7 @@ pub enum Liveness {
 }
 
 /// Why a [`KeepAlive`] cannot run: [`KeepAlive::new`] refused its limits ([`Self::Order`]),
-/// or a transport refused it.
+/// or the transport cannot probe ([`Self::Unsupported`]).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeepAliveError {
@@ -386,10 +387,6 @@ pub enum KeepAliveError {
 	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
 	#[error("the transport cannot probe its peer")]
 	Unsupported,
-	/// The transport refused the values, with its reason, such as a hard limit past its idle
-	/// timeout.
-	#[error("keep-alive refused: {0}")]
-	Refused(String),
 }
 
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB

@@ -449,9 +449,9 @@ impl Connection {
 	///
 	/// A QX_PING goes out every half of `soft` while the peer stays unheard, the peer turns stale
 	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`ConnectionError::TimedOut`] once `hard` does. Errors, changing
-	/// nothing, on draft-00, which has no QX_PING, or a `hard` longer than the negotiated idle
-	/// timeout.
+	/// connection closes as [`ConnectionError::TimedOut`] once `hard` does. Limits past the
+	/// negotiated idle timeout are capped at it. Errors, changing nothing, on draft-00, which has
+	/// no QX_PING, or a `soft` too short to halve or longer than `hard`.
 	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
 		if !self.config.version.uses_records() {
 			return Err(KeepAliveError::Unsupported);

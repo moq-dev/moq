@@ -970,6 +970,28 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
+	test("keep-alive past the idle timeout runs capped at it", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = connect({ idleTimeout: Duration.secs(5) });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(60) });
+
+			// It still probes and turns stale at soft, and the session ends by the idle timeout.
+			await clock.advance(Duration.secs(2));
+			await settle();
+			expect(session.stale).toBe(true);
+			await clock.advance(Duration.millis(3_100));
+			await expectSessionFailure(session);
+		} finally {
+			installed.close();
+		}
+	});
+
 	test("keep-alive owns the QX_PINGs, so the idle timeout's probe never doubles one", async () => {
 		const clock = new Manual();
 		const installed = clock.install();
@@ -994,7 +1016,7 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("keep-alive is refused before ready, out of order, and past the idle timeout", async () => {
+	test("keep-alive is refused before ready and out of order, and capped at the idle timeout", async () => {
 		const { session, peer } = connect({ idleTimeout: Duration.secs(30) });
 		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
 		expect(() => session.keepAlive(keepAlive)).toThrow("await ready");
@@ -1003,7 +1025,7 @@ describe("Session integration (scripted peer)", () => {
 		await session.ready;
 		expect(() => session.keepAlive({ soft: Duration.secs(3), hard: Duration.secs(2) })).toThrow(RangeError);
 		expect(() => session.keepAlive({ soft: Duration.nanos(1), hard: Duration.secs(2) })).toThrow(RangeError);
-		expect(() => session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(31) })).toThrow(RangeError);
+		session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(31) });
 		session.keepAlive(keepAlive);
 		session.close();
 	});

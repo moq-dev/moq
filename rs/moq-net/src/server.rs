@@ -180,8 +180,8 @@ impl Server {
 	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
 	///
 	/// Started once the caller admits the session ([`Handshake::ok`]). A session whose transport
-	/// cannot run it, such as qmux draft-00 or a client's shorter idle timeout, runs unprobed and
-	/// never reports stale. A [`Handshake`] can set its own with [`Handshake::with_keep_alive`].
+	/// cannot probe, such as qmux draft-00, runs unprobed with a warning and never reports
+	/// stale. A [`Handshake`] can set its own with [`Handshake::with_keep_alive`].
 	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
 		self.keep_alive = Some(keep_alive);
 		self
@@ -1384,15 +1384,14 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 
 /// Start the keep-alive before anything answers SETUP.
 ///
-/// The client picked the transport and negotiated its idle timeout, so one that cannot run the
-/// keep-alive (qmux draft-00, or an idle timeout shorter than `hard`) runs unprobed instead of
-/// being refused: its routes simply never turn stale.
+/// Only a previous release's client picks a transport that cannot probe (qmux draft-00), so it
+/// runs unprobed, with a warning, instead of being refused: its routes simply never turn stale.
 fn start_keep_alive(server: &Server, paused: &PausedHandshake) {
 	let Some(keep_alive) = server.keep_alive else {
 		return;
 	};
 	if let Err(err) = paused.transport().0.set_keep_alive(keep_alive) {
-		tracing::debug!(%err, "session runs without a keep-alive");
+		tracing::warn!(%err, "session runs without a keep-alive");
 	}
 }
 

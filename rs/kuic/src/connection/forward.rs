@@ -381,8 +381,9 @@ impl Connection {
 	/// It replaces the PING [`transport::Config::ping_interval`] derives: a PING goes out each
 	/// half of `soft` the peer stays unheard and nothing else ack-eliciting went out, the peer turns stale
 	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`Error::TimedOut`] once `hard` does. Errors, changing nothing, on a
-	/// `hard` longer than the negotiated idle timeout, which stays in force as a backstop.
+	/// connection closes as [`Error::TimedOut`] once `hard` does. Limits past the negotiated idle
+	/// timeout, which stays in force as a backstop, are capped at it. Errors, changing nothing, on
+	/// a `soft` too short to halve or longer than `hard`.
 	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
 		route!(&mut self.inner, c => c.set_keep_alive(now, keep_alive))
 	}
