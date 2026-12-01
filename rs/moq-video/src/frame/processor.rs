@@ -13,7 +13,19 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+	/// Scales NV12 from `source` to `target`, keeping `color`.
+	///
+	/// Refuses a resize that changes one axis and keeps the other. An NVIDIA RTX
+	/// 500 (driver 32.0.15.9713) corrupts those: 1920x1080 to 640x1080 doubles
+	/// the first luma row, and 1920x1080 to 1920x360 gets the whole picture
+	/// wrong, while any change to both axes, even by 2 pixels, comes out right.
+	/// The caller scales such a picture some other way.
 	pub fn resize(source: Size, target: Size, color: Option<Color>) -> Result<Self, Error> {
+		if (source.width == target.width) != (source.height == target.height) {
+			return Err(Error::Unsupported(format!(
+				"D3D11 cannot scale NV12 along one axis only, {source:?} to {target:?}"
+			)));
+		}
 		Ok(Self {
 			source,
 			picture: source,
@@ -111,6 +123,18 @@ mod tests {
 			..Color::BT709
 		};
 		assert!(Plan::resize(Size::new(640, 480), Size::new(320, 240), Some(hdr)).is_err());
+	}
+
+	#[test]
+	fn resizing_refuses_a_single_axis() {
+		let source = Size::new(1920, 1080);
+		for target in [Size::new(640, 1080), Size::new(1920, 360)] {
+			assert!(Plan::resize(source, target, Some(Color::BT709)).is_err());
+		}
+		// Both axes, even by 2 pixels, or neither.
+		for target in [Size::new(640, 360), Size::new(1918, 1078), source] {
+			assert!(Plan::resize(source, target, Some(Color::BT709)).is_ok());
+		}
 	}
 
 	#[test]

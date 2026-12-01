@@ -632,8 +632,8 @@ impl Surface {
 			Surface::Texture(texture) => match texture.resize(size.width, size.height) {
 				Ok(scaled) => Surface::Texture(scaled),
 				// A driver that won't render to NV12 has no video-processor path
-				// at all: degrade to a CPU resize (download once) instead of
-				// killing the stream.
+				// at all, and none scales one axis alone here: degrade to a CPU
+				// resize (download once) instead of killing the stream.
 				Err(err) => {
 					static WARN_ONCE: std::sync::Once = std::sync::Once::new();
 					WARN_ONCE.call_once(|| tracing::warn!(%err, "GPU resize failed; falling back to the CPU"));
@@ -2393,7 +2393,9 @@ pub mod d3d11 {
 		/// driver can refuse: rendering to NV12 at all (no output view, so no
 		/// scale), and an input view over a texture bound only for shader
 		/// sampling. [`bind_flags`] asks for render-target and video-encoder
-		/// support up front, so both come down to what the driver granted.
+		/// support up front, so both come down to what the driver granted. It
+		/// also refuses a resize that keeps one axis, which a video processor
+		/// can corrupt ([`Plan::resize`]).
 		pub(crate) fn resize(&self, width: u32, height: u32) -> Result<Self, Error> {
 			let source = Size::new(self.width, self.height);
 			let target = Size::new(width, height);
@@ -2869,6 +2871,29 @@ pub mod d3d11 {
 				let scaled = output.resize(320, 240).expect("NV12 GPU resize");
 				assert_eq!(scaled.color, Some(color));
 				assert_red(&scaled.download_i420().unwrap(), color);
+			}
+		}
+
+		#[test]
+		#[ignore = "requires a Windows GPU with NV12 video processing"]
+		fn a_resize_along_one_axis_keeps_the_picture() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let size = Size::new(1920, 1080);
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			let surface = crate::Surface::Texture(Texture::capture(&device, &source, size).expect("BGRA to NV12"));
+			let color = Color::infer(size);
+			// One axis takes the CPU, both stay on the GPU; all keep the color.
+			for (target, gpu) in [
+				(Size::new(640, 1080), false),
+				(Size::new(1920, 360), false),
+				(Size::new(640, 360), true),
+			] {
+				let scaled = surface
+					.resize(target, &crate::resize::Config::default())
+					.expect("resize");
+				assert_eq!(matches!(scaled, crate::Surface::Texture(_)), gpu, "{target:?}");
+				assert_eq!(Size::new(scaled.width(), scaled.height()), target);
+				assert_red(&scaled.to_i420().unwrap(), color);
 			}
 		}
 
