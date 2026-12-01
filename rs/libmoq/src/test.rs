@@ -2780,6 +2780,7 @@ fn raw_track_skips_are_final() {
 	assert_eq!(moq_publish_group_finish(group), 0);
 
 	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(group_cb.recv_terminal(), 0);
 	assert!(create_group(dynamic, 9) < 0, "a cancelled handler creates nothing");
 	assert_eq!(moq_publish_track_finish(track), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
@@ -2825,7 +2826,7 @@ fn raw_track_drops_are_not_found_gaps() {
 	let group_cb = Callback::new();
 
 	let dropped_cb = Callback::new();
-	let (dropped, _dropped_reader) = publish(b"dropped", &dropped_cb);
+	let (dropped, dropped_reader) = publish(b"dropped", &dropped_cb);
 	assert_eq!(moq_publish_track_drop_to(dropped, 3), 0);
 	assert_eq!(moq_publish_group_finish(id(append_group(dropped, 3))), 0);
 	let not_found = moq_protocol_kind::MOQ_PROTOCOL_KIND_NOT_FOUND as u32;
@@ -2842,13 +2843,14 @@ fn raw_track_drops_are_not_found_gaps() {
 	assert_eq!(moq_publish_requests_drop(dynamic, 4, 6), 0);
 	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 5))), 0);
 	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(group_cb.recv_terminal(), 0);
 	assert!(
 		moq_publish_requests_drop(dynamic, 6, 7) < 0,
 		"a cancelled handler drops nothing"
 	);
 
 	let skipped_cb = Callback::new();
-	let (skipped, _skipped_reader) = publish(b"skipped", &skipped_cb);
+	let (skipped, skipped_reader) = publish(b"skipped", &skipped_cb);
 	assert_eq!(moq_publish_track_skip_to(skipped, 3), 0);
 	assert_eq!(moq_publish_group_finish(id(append_group(skipped, 3))), 0);
 	// The skipped groups never existed, so the reader's first read is group 3.
@@ -2860,6 +2862,17 @@ fn raw_track_drops_are_not_found_gaps() {
 
 	assert_eq!(moq_publish_track_finish(dropped), 0);
 	assert_eq!(moq_publish_track_finish(skipped), 0);
+	// Each reader's user data outlives its terminal callback: free the reads still queued.
+	for (reader, cb) in [(dropped_reader, &dropped_cb), (skipped_reader, &skipped_cb)] {
+		let _ = moq_consume_track_cancel(reader);
+		loop {
+			let code = cb.recv();
+			if code <= 0 {
+				break;
+			}
+			assert_eq!(moq_consume_track_read_free(id(code)), 0);
+		}
+	}
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_origin_close(origin), 0);
