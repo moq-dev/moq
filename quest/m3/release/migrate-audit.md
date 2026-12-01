@@ -59,9 +59,10 @@ The delta pass, once m2 has landed:
   open m2 work will touch, notably
   [net-and-clock](/quest/m2/api-audit/net-and-clock.md) (`moq_net::time` to
   `clock`, `Versions`, `Error` variants, `@moq/clock` `until()`), the
-  `moq-sock` to `kuic-sock` rename, the kodecs crate moves (`kopus`,
-  `moq-v4l`, `moq-nvenc`, the RTMP module), and kio: if kio 0.7.0 publishes
-  before the cut, kio's baseline becomes 0.7.0.
+  `moq-sock` to `kuic-sock` rename, the kodecs crate moves to
+  `kodecs-<codec>` names (`kopus`, `moq-v4l`, `moq-nvenc`, the RTMP module;
+  [kodecs](/quest/m2/kodecs/README.md) maps old to new), and kio: if kio 0.7.0
+  publishes before the cut, kio's baseline becomes 0.7.0.
 - Write each package's transition section from its `## Unreleased` entries,
   the ledger's corrections and missing notes, and the Impact text its
   Disposition marks as covered by Impact, then delete `## Unreleased`. The

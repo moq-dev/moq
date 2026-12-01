@@ -36,7 +36,6 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Related
 
-- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam: count every route, and count again any forced-inline attribute this leaves standing
 - [Eliminate per-packet and per-ACK hot-path allocations and copies in kuic](/quest/m4/perf/quic-hot-path-allocs.md) - narrower allocation fixes that overlap items 1 and 2
 - [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - earlier `m5` boundary redesign coordinated with item 3
 - [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - `moq-tokio` driver contention profile
