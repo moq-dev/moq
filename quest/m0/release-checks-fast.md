@@ -29,7 +29,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `moq-cli / release / Build Windows zip` | `windows-latest` | 25 | the Windows PC, with `mbx` |
 | `libmoq / Build (aarch64-apple-darwin)` | `macos-latest` | 24 | `mbx` |
 | `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; see [ffi-build-once](/quest/m3/ci/ffi-build-once.md) for the Python and Dart repeats |
-| `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted with x86_64 macOS |
+| `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | `x86_64-apple-darwin` is deleted with x86_64 macOS; `x86_64-apple-ios` only if [drop x86_64 macOS](/quest/m0/drop-x86-macos.md)'s Waiting item drops it |
 
 Moved out of the release checks to the weekly signal tier ([nightly batch](/quest/m0/nightly-batch.md)): TLA+ (72, 46), Audio quality (61), miri (55, 31), the benches (Rust supplemental 49, shared 47, targets 44, application tests 38, benchmark tests 25, relay session 21, io_uring 20; browser and binding runners 42 each; JS 13), `Tests (test route-bench)` (35), `Tests (test steady)` (34, a heap-growth soak of one broadcast), Rust coverage (27), fuzz (up to 29 a target), the mesh replays (22, 19), `Tests (test drill-sensitivity)` (19, a mutation sweep), and the time-based audits. Interop, quic-interop (53 to 65), ietf-conformance (30), and Smoke (27) are batch signal and never gate. Mutants already left Nightly in [moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913), so there is no sweep left to move.
 
@@ -43,8 +43,8 @@ Emulated legs, and where each goes:
 
 Caching:
 
-- `mbx`: the self-hosted shards and every dry-run build read and write it. The tag publishers keep compiling shipped binaries from source, as `release-ffi.yml`'s comment requires, since the release checks already ran on that commit.
-- Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a tag cut from an already-checked `release` commit costs almost nothing.
+- `mbx`: the self-hosted shards and every dry-run build read and write it. The publish wrappers keep compiling shipped binaries from source without `mbx`, as `release-ffi.yml`'s comment requires; only the release checks' dry-run builds read it, through an input of the shared build workflow that the publish wrapper leaves off.
+- Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a release candidate whose tree matches one already checked (a promotion right after a batch, or a rerun) costs little. A tag on a commit the `release` queue already checked does not rerun the checks at all: its publish wrapper reads the queue's evidence ([release checks](/quest/m0/release-checks.md)).
 - Nix: the dev shell comes from `nix.moq.dev` ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)). A release check that misses it builds the shell once per runner and keeps it in the host's store.
 
 Measure the release checks' wall time on three candidates after each step lands, and record it here.

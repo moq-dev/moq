@@ -5,9 +5,9 @@
 Every scheduled suite on `main` passes every run, so a red run, and the alert
 it raises, means a new break instead of noise: Nightly and the suites
 [its batches](/quest/m0/nightly-batch.md) call (TS, Smoke, Instructions, Cache),
-and the weekly GStreamer CI image and Smoke toolchain update. Interop and
-Video belong to [interop green](/quest/m0/interop-green/README.md) until it
-closes on its first passing run, then return here. Since 2026-12-01 this is
+Video, and the weekly GStreamer CI image and Smoke toolchain update. Interop
+belongs to [interop green](/quest/m0/interop-green/README.md) until it
+closes on its first passing run, then returns here. Since 2026-12-01 this is
 signal: no release reads a scheduled run, and every release candidate runs
 [moq's release checks](/quest/m0/release-checks.md) itself instead. Nightly
 is the backstop for what the PR gate skips on purpose (benches, examples,

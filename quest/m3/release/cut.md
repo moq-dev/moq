@@ -317,9 +317,10 @@ candidate:
 - Widen the two-relay smoke above: keep a reader attached through each roll, in both directions
   (last published relay to candidate and back), and check it keeps receiving the same frames
   after the roll and after a withdrawal and return.
-- The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
-  compatibility in its Release gate, which a backport PR still skips (planned by the audit's
-  PR). Read both results on the cut PR rather than repeating them by hand.
+- The cut's candidate runs Released wire compatibility in moq's release checks
+  ([release checks](/quest/m0/release-checks.md)), which backports run too; the moq-transport
+  matrix is Interop, signal only since 2026-12-01. Read both results on the candidate rather
+  than repeating them by hand.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
