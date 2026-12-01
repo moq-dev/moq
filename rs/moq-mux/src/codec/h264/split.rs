@@ -291,7 +291,9 @@ impl Split {
 fn sei_has_recovery_point(nal: &[u8]) -> bool {
 	const SEI_RECOVERY_POINT: u32 = 6;
 
-	let rbsp = crate::codec::annexb::rbsp_bytes(nal, 1);
+	let Some(rbsp) = crate::codec::annexb::rbsp_bytes(nal, 1) else {
+		return false;
+	};
 	crate::codec::annexb::sei_messages(&rbsp)
 		.filter(|&(kind, _)| kind == SEI_RECOVERY_POINT)
 		.any(|(_, payload)| {

@@ -202,7 +202,7 @@ impl Clock {
 							.insert(u32::from(sps.head.id), Arc::new(sps));
 					}
 					34 => {
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2);
+						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC PPS")?;
 						let pps = HevcPps::parse(&rbsp)?;
 						Arc::make_mut(&mut ctx).pictures.insert(pps.id, pps);
 					}
@@ -211,7 +211,7 @@ impl Clock {
 						if bytes[0] & 1 != 0 || second & 0xf8 != 0 {
 							return Err("multilayer HEVC timing is unsupported".to_owned());
 						}
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2);
+						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC slice")?;
 						let (lsb, width, rate) = hevc_prefix(&rbsp, kind, &ctx.pictures, &ctx.sets)?;
 						let idr = matches!(kind, 19 | 20);
 						let reset = idr || matches!(kind, 16..=18) || (kind == 21 && self.hevc.is_none());
