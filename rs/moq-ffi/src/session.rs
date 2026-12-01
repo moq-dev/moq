@@ -1110,7 +1110,8 @@ impl MoqSession {
 		.await
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
 		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.

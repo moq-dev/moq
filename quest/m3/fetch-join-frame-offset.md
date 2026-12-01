@@ -4,7 +4,7 @@
 
 A reader that fetches a group from a later frame, and joins a history fill
 that already covers that group from an earlier group, gets the same answer as
-the same fetch run alone. Today `FillGroups::join`
+the same fetch run alone. Today `FillState::join`
 (`rs/moq-net/src/model/track/fill.rs`) honors the reader's starting frame only
 when its group is the fill's first group; for any later group it records the
 join without the offset, so the fill asks the source for that group from frame

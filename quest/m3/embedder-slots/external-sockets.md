@@ -40,7 +40,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     for single-socket QUIC when set (including for `--cluster-listen`).
   - Keep `moq_tokio::worker::Workers` and `Group` (and their existing
     infallible `sockets(&self) -> &kuic_sock::shard::Bound` accessors at
-    `rs/moq-tokio/src/worker/group.rs:168,315`) unchanged for relay-managed
+    `rs/moq-tokio/src/worker/group.rs`) unchanged for relay-managed
     `kuic-sock::shard` groups. Add a distinct additive worker group type
     (for example `ExternalWorkers` / `ExternalGroup` on Linux) sharing the
     internal `Worker` / `Member` / `Spawner` serving machinery to accept
@@ -94,7 +94,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     semantics rather than requiring an explicit bind field:
     - **QUIC worker vector** (`Role::Quic` with `Vec<UdpSocket>`): enabled
       under the effective worker configuration (both tokio workers, where
-      `materialize_bind` in `rs/moq-tokio/src/worker/group.rs:249` serves QUIC
+      `materialize_bind` in `rs/moq-tokio/src/worker/group.rs` serves QUIC
       even when `listen.bind == None` alongside a TCP or Unix bind, and
       `io_uring` workers, where the supplied sockets supply the local address
       even when `listen.bind == None`).
