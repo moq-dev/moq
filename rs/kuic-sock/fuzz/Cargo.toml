@@ -28,8 +28,8 @@ doc = false
 bench = false
 
 [dependencies]
-libfuzzer-sys = "0.4"
 kuic-sock = { workspace = true, features = ["fuzz"] }
+libfuzzer-sys = "0.4"
 
 [lints]
 workspace = true

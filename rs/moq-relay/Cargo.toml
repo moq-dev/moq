@@ -97,10 +97,10 @@ moq-uring = { workspace = true, features = ["quic"] }
 web-transport-proto = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# `geteuid`, so a handoff only trusts a relay of the same user.
-libc = { workspace = true }
 # The reuseport group and descriptor passing a handoff carries the sockets with.
 kuic-sock = { workspace = true }
+# `geteuid`, so a handoff only trusts a relay of the same user.
+libc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 sd-notify = { workspace = true }

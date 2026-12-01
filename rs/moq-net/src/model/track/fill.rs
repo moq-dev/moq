@@ -1769,7 +1769,7 @@ impl Inner {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
 		// A stale verdict under the publisher's max age binds a group asked alone too.
-		if matches!(err, Error::Old) && self.state.read().max_age_bound().is_some() {
+		if matches!(err, Error::Stream(StreamError::Old)) && self.state.read().max_age_bound().is_some() {
 			self.reject(run, err);
 			return false;
 		}

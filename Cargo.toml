@@ -4,8 +4,8 @@
 members = [
     "rs/*",
     "rs/kio/macros",
-    "rs/kuic/fuzz",
     "rs/kuic-sock/fuzz",
+    "rs/kuic/fuzz",
     "rs/moq-auth/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
