@@ -812,22 +812,29 @@ fn backpressure_defers_the_idle_timeout_once() {
 	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
 }
 
-/// Under a keep-alive, a silent peer turns stale after `soft` and live again on its next record,
-/// and the session closes once `hard` passes unheard
+/// Probe every `interval` on `conn`
+fn probe_every(conn: &mut Connection, interval: Duration) {
+	conn.set_limits(Limits {
+		ping_interval: Some(interval),
+		..Limits::default()
+	})
+	.unwrap();
+}
+
+/// A silent peer turns stale after two probe intervals and live again on its next record, and
+/// only the idle timeout closes the session
 #[test]
-fn keep_alive_turns_stale_then_live_then_closes() {
+fn a_silent_peer_turns_stale_then_live_and_only_idles_out() {
 	let ms = Duration::from_millis;
 	// Without RTT probes, every QX_PING is the keep-alive's.
 	let mut pair = Pair::new(Config {
 		rtt_interval: None,
 		..config(Version::QMux02)
 	});
-	pair.server
-		.set_keep_alive(pair.now, KeepAlive::new(ms(2_000), ms(10_000)))
-		.unwrap();
-	let start = pair.now;
+	assert!(pair.server.probes());
+	probe_every(&mut pair.server, ms(1_000));
 
-	// An idle, answering peer stays live, drawing one QX_PING per half of `soft`.
+	// An idle, answering peer stays live, drawing one QX_PING per interval.
 	let before = pair.server.next_ping;
 	for _ in 0..40 {
 		pair.advance(ms(250));
@@ -854,7 +861,7 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 	assert_eq!(woken.wakes(), 1);
 	assert!(pair.server.poll_stale(&kio::Waiter::noop(), true).is_pending());
 
-	// It heals before `hard`: the server's next QX_PING draws a response, turning it live again.
+	// It heals: the server's next QX_PING draws a response, turning it live again.
 	let healed = pair.now;
 	while pair.server.is_stale() {
 		pair.advance(ms(50));
@@ -866,35 +873,87 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 		Poll::Ready(false)
 	));
 
-	// Then it goes silent for good: the server closes once `hard` passes unheard.
+	// Then it goes silent for good: only the 30 s idle timeout closes the session, which the first
+	// send after the last record restarted, at most one interval later.
 	let silent = pair.now;
 	while !pair.server.is_closed() {
 		pair.advance(ms(50));
 		while pair.server.transmit(pair.now).is_some() {}
-		assert!(pair.now - silent <= ms(10_050), "still open past hard");
+		assert!(pair.now - silent <= ms(31_050), "still open past the idle timeout");
 	}
-	assert!(pair.now - silent >= ms(10_000));
+	assert!(pair.now - silent >= ms(30_000));
 	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
-	assert!(pair.now - start > ms(10_000));
 }
 
-/// Draft-00 has no QX_PING, and a `hard` past the idle timeout would never be reached
+/// A probe answered late, as a retransmitted TCP segment is, but within the next interval leaves
+/// the peer live
 #[test]
-fn keep_alive_refusals() {
-	let secs = Duration::from_secs;
+fn a_late_probe_answer_leaves_the_peer_live() {
+	let ms = Duration::from_millis;
+	let mut pair = Pair::new(Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	});
+	probe_every(&mut pair.server, ms(1_000));
+	pair.drive();
+
+	// The first probe goes out after an interval unheard, and its answer is held back.
+	let before = pair.server.next_ping;
+	pair.advance(ms(1_000));
+	let held: Vec<_> = std::iter::from_fn(|| pair.server.transmit(pair.now)).collect();
+	assert_eq!(pair.server.next_ping, before + 1);
+	// It arrives most of an interval later, with the answer straight back.
+	pair.advance(ms(900));
+	assert!(!pair.server.is_stale());
+	for record in held {
+		pair.client.handle_record(record, pair.now);
+	}
+	pair.drive();
+	for _ in 0..40 {
+		pair.advance(ms(100));
+		pair.drive();
+		assert!(!pair.server.is_stale());
+	}
+}
+
+/// A peer advertising a 1 ms idle timeout can't drive our probe rate: QMux floors the idle timeout
+/// the probe interval derives from at `MUX_MIN_IDLE_TIMEOUT`
+#[test]
+fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
+	let ms = Duration::from_millis;
+	let quiet = Config {
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let tiny = Config {
+		idle_timeout: Some(ms(1)),
+		..quiet.clone()
+	};
+	let mut pair = Pair::with(tiny, quiet);
+	let before = pair.server.next_ping;
+	for _ in 0..1_000 {
+		pair.advance(ms(10));
+		pair.drive();
+		assert!(!pair.server.is_closed(), "{:?}", lost(&mut pair.server));
+		assert!(!pair.server.is_stale());
+	}
+	// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+	let pings = pair.server.next_ping - before;
+	assert!(pings <= 34, "{pings} pings in 10 s");
+}
+
+/// Draft-00 has no QX_PING, so it never probes or reports a peer stale
+#[test]
+fn draft00_never_probes() {
 	let mut pair = Pair::new(config(Version::QMux00));
-	assert_eq!(
-		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(10))),
-		Err(KeepAliveError::Unsupported)
-	);
-	let mut pair = Pair::new(config(Version::QMux02));
-	assert!(matches!(
-		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31))),
-		Err(KeepAliveError::IdleTimeout { .. })
-	));
-	pair.client
-		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30)))
-		.unwrap();
+	assert!(!pair.client.probes());
+	probe_every(&mut pair.client, Duration::from_millis(100));
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(1));
+		while pair.client.transmit(pair.now).is_some() {}
+	}
+	assert!(!pair.client.is_stale());
+	assert!(!pair.client.is_closed());
 }
 
 #[test]

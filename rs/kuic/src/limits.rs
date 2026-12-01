@@ -2,17 +2,18 @@ use std::num::NonZeroU64;
 
 use thiserror::Error;
 
-use crate::{MAX_STREAM_COUNT, VarInt};
+use crate::{Duration, MAX_STREAM_COUNT, VarInt};
 
-/// Flow-control windows, stream counts, and bitrate caps, at construction in
+/// Flow-control windows, stream counts, bitrate caps, and the PING interval, at construction in
 /// [`transport::Config::limits`](crate::transport::Config::limits) or on a live connection through
 /// [`Connection::set_limits`](crate::connection::Connection::set_limits), such as a relay widening
 /// them once it knows the peer is another relay, or capping its bitrate once it knows the peer's
-/// grant
+/// grant, or probing a peer link faster
 ///
 /// Each limit is `None` to take the default at construction, or to leave it as it is on a live
 /// connection. Each is non-zero because zero streams or a zero window credits nothing and wedges
-/// the connection. Build one from [`Limits::default`] and set the fields to change.
+/// the connection, and a zero PING interval would probe without pause. Build one from
+/// [`Limits::default`] and set the fields to change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -41,6 +42,14 @@ pub struct Limits {
 	///
 	/// Set at construction, it counts the handshake too. A QMux connection ignores it.
 	pub send_rate: Option<Rate>,
+	/// How long the peer may go unheard before a probe goes out, by default derived from the
+	/// negotiated idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
+	///
+	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
+	/// a peer went quiet: the peer counts as stale once unheard for twice it. One no shorter than
+	/// the negotiated idle timeout could never keep the connection up, so the derived interval
+	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
+	pub ping_interval: Option<Duration>,
 }
 
 /// A bitrate cap in one direction of a connection, averaged with one second of it as a burst
@@ -66,6 +75,9 @@ impl Limits {
 		if varint(self.stream_receive_window) {
 			return Err(LimitsError::StreamReceiveWindow);
 		}
+		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
+			return Err(LimitsError::PingInterval);
+		}
 		Ok(())
 	}
 }
@@ -83,6 +95,9 @@ pub enum LimitsError {
 	/// The stream receive window does not fit a QUIC varint
 	#[error("stream_receive_window must fit a QUIC varint")]
 	StreamReceiveWindow,
+	/// The PING interval is zero
+	#[error("ping_interval must be non-zero")]
+	PingInterval,
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ pub(crate) enum Timer {
 	KeyDiscard = 3,
 	/// When to give up on validating a new path to the peer
 	PathValidation = 4,
-	/// When to send a `PING` frame to keep the connection alive
+	/// When to probe the unheard peer with a `PING`
 	KeepAlive = 5,
 	/// When pacing will allow us to send a packet
 	Pacing = 6,
@@ -23,17 +23,15 @@ pub(crate) enum Timer {
 	PushNewCid = 7,
 	/// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
 	MaxAckDelay = 8,
-	/// When a [`KeepAlive`](super::KeepAlive) marks the unheard peer stale
+	/// When the unheard peer turns stale
 	Stale = 9,
-	/// When a [`KeepAlive`](super::KeepAlive) closes on the unheard peer
-	Silent = 10,
 	/// When the send rate cap allows the keep-alive probe it held back, apart from
 	/// [`Self::Pacing`], which a later send in the same transmit would move
-	KeepAliveProbe = 11,
+	KeepAliveProbe = 10,
 }
 
 impl Timer {
-	pub(crate) const VALUES: [Self; 12] = [
+	pub(crate) const VALUES: [Self; 11] = [
 		Self::Idle,
 		Self::LossDetection,
 		Self::Close,
@@ -44,7 +42,6 @@ impl Timer {
 		Self::PushNewCid,
 		Self::MaxAckDelay,
 		Self::Stale,
-		Self::Silent,
 		Self::KeepAliveProbe,
 	];
 }
