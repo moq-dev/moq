@@ -6,9 +6,9 @@
 //! has, [`FillGroups::drop_groups`] for the rest.
 //!
 //! A fill serves under what its readers ask now: a reader changing its priority or
-//! order moves every fill it waits on, queued or taken. Only the first group's start frame
-//! stays as the handler took it, since a handler may have asked its source for it already;
-//! a reader wanting earlier frames of that group asks a fill of its own.
+//! order moves every fill it waits on, queued or taken. Its first group's start frame never
+//! moves, since a source may hold that group's later frames and not its earlier ones; a
+//! reader wanting other frames of a group asks a fill of its own.
 
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
@@ -72,6 +72,14 @@ struct Pending {
 }
 
 impl Pending {
+	/// The frame it asks its source for group `key` from.
+	fn frame_start(&self, key: u64) -> u64 {
+		match key == self.start.group {
+			true => self.start.frame,
+			false => 0,
+		}
+	}
+
 	/// Count out a join that asked for `key` alone and no longer reads it.
 	fn unalone(&mut self, key: u64) {
 		if let btree_map::Entry::Occupied(mut entry) = self.alone.entry(key) {
@@ -539,23 +547,17 @@ impl FillState {
 		let mut gaps: Vec<ops::Range<u64>> = self.covers.gaps(&span).collect();
 		for (mut groups, id) in covered {
 			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
-			if groups.start == pending.start.group {
-				// A reader starting in an earlier group wants this one whole.
-				let frame = match ask.start.group == groups.start {
-					true => ask.start.frame,
-					false => 0,
-				};
-				if frame < pending.start.frame {
-					match pending.queued {
-						true => pending.start.frame = frame,
-						// Taken: its handler may have asked its source from the later frame
-						// already, so the earlier frames are a fill of their own.
-						false => {
-							gaps.push(groups.start..groups.start + 1);
-							groups.start += 1;
-						}
-					}
-				}
+			// Only the first covered group can start at a frame, for the reader or the fill. A
+			// reader asking other frames of it than the fill asks its source gets a fill of its
+			// own: a source may hold a group's later frames and not its earlier ones, so neither
+			// may move the other's start, queued or taken.
+			let frame = match ask.start.group == groups.start {
+				true => ask.start.frame,
+				false => 0,
+			};
+			if frame != pending.frame_start(groups.start) {
+				gaps.push(groups.start..groups.start + 1);
+				groups.start += 1;
 			}
 			if !groups.is_empty() && groups.end == pending.end {
 				let end = if groups.end == ask.end { ask.frame_end } else { None };
@@ -623,7 +625,7 @@ impl FillState {
 				front: false,
 				alone,
 			});
-			// A taken fill's first group split off above keeps that fill, routed here instead.
+			// A group split off above was routed to the fill it split from; it routes here now.
 			self.covers.insert(groups.clone(), id);
 			self.pending.insert(
 				id,
