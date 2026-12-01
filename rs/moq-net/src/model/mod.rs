@@ -42,7 +42,7 @@ mod resume;
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
 // Group spans and frame timestamps checked exhaustively.
-#[cfg(test)]
+#[cfg(all(test, feature = "async"))]
 mod spans_model;
 mod subscription;
 mod time;

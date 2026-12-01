@@ -8,7 +8,7 @@ Non-goals: wire changes (the draft already states the rule; only enforcement is 
 
 ## Plan
 
-Found by [group-spans](https://github.com/moq-dev/moq/pull/10075)'s `kio::model` check, which replays every history of up to three producer calls on a timed track through the real `track::Producer` and `group::Producer`. Today's shortest counterexamples (`spans_model::spans_overlap` pins them):
+Found by [group-spans](https://github.com/moq-dev/moq/pull/10075)'s `kio::model` check, which replays every history of up to four producer calls on a timed track through the real `track::Producer` and `group::Producer`. Today's shortest counterexamples, each within three calls (`spans_model::spans_overlap` pins them):
 
 - `append_group(1)`, `finish_at(3)` on it, then `append_group(2)` (or `create_group(2)`): group 2 starts inside `[1, 3)`. `track::Neighbors::admit` compares only starts.
 - `append_group(1)`, `append_group(2)`, then `finish_at(3)` on group 1: `group::Producer::check_end` checks only the group's own start and frames, not the next group's start.
@@ -16,7 +16,7 @@ Found by [group-spans](https://github.com/moq-dev/moq/pull/10075)'s `kio::model`
 
 Fix shape: the track's `bounds` map records the earliest start each bound group allows its successor, `max(finish_at end, latest frame + 1)` (an end equal to the last frame must still keep a successor off that frame's time, while adjacent spans stay valid), beside its start; `Neighbors` carries the floor's, `admit` refuses a start below it, and `check_frame` and `check_end` check every frame and the end against the ceiling, not only frame 0. Then flip `spans_overlap` to `model::check(Spans::new(4, true))` passing. This edits `src/model/track.rs`, which [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) is rewriting, so it waits for that to land.
 
-The model also opens groups as a session does for a received GROUP header (`track::Producer::create_empty`, then frame 0), and a peer's groups overlap the same way; every reachable history replays without a panic. The model does not cover the session's stream accounting around a refused group (drops, resets), which the per-range accounting child of [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md) owns.
+The model also opens whole groups as a lite session does for a received GROUP header from frame 0 (`track::Producer::create_group_at`, then frame 0, and a GROUP_END that skips the starts its span covers). That skip refuses a later group inside a received span, but a group that arrived first is kept (`Receive(1)`, `Receive(2)`, then group 1's GROUP_END at 3), and frames still pass a later start; every reachable history replays without a panic. Copies that start mid-group (`Frame Start > 0`, never checked against neighbors) are not modeled. The model does not cover the session's stream accounting around a refused group (drops, resets), which the per-range accounting child of [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md) owns.
 
 ## Waiting
 

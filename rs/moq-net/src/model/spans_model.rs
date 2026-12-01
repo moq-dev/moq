@@ -3,8 +3,8 @@
 //! A state is the history of producer calls a timed track accepted. Each step replays that
 //! history on a fresh track through the real [`track::Producer`] and [`group::Producer`] and
 //! adds one more call, which is disabled when the producer refuses it. Groups are opened as a
-//! publisher does and as a session opens a received group, so a peer's overlapping spans are
-//! explored too: every reachable history replays without a panic. A refused call may
+//! publisher does and as a lite session opens a whole received group, so a peer's
+//! overlapping spans are explored too: every reachable history replays without a panic. A refused call may
 //! abort its group, which only removes a span; the model drops that side effect. The rules
 //! then read the spans the accepted history produced.
 //!
@@ -30,8 +30,9 @@ enum Op {
 	Append(u64),
 	/// [`track::Producer::create_group`] with frame 0 at the time, in any key order.
 	Create(u64),
-	/// A group a session received: [`track::Producer::create_empty`] at the time, as a
-	/// GROUP header opens it, then frame 0 at the time.
+	/// A group a lite session received from frame 0: admitted as its GROUP header is, then
+	/// frame 0 at the time. Its [`Op::Finish`] is a GROUP_END, which also skips the starts
+	/// its span covers, as the session does.
 	Receive(u64),
 	/// [`group::Producer::write_frame`] at the time.
 	Frame(usize, u64),
@@ -45,6 +46,7 @@ struct Span {
 	frames: Vec<u64>,
 	end: Option<u64>,
 	producer: Option<group::Producer>,
+	received: bool,
 }
 
 /// Replay `ops` on a fresh timed track, or `None` if the producer refuses any of them.
@@ -59,17 +61,21 @@ fn replay(ops: &[Op]) -> Option<Vec<Span>> {
 				let producer = match op {
 					Op::Append(_) => track.append_group(frame(time)).ok()?,
 					Op::Create(_) => track.create_group(frame(time)).ok()?,
-					_ => {
-						let mut producer = track.create_empty(group::Info { start: time }).ok()?;
-						producer.write_frame(frame(time)).ok()?;
-						producer
-					}
+					_ => match track.create_group_at(group::Info { start: time }, 0, 0..0).ok()? {
+						track::Received::Group(mut producer) => {
+							producer.write_frame(frame(time)).ok()?;
+							producer
+						}
+						// Another copy of the key is still arriving: this one waits on it.
+						track::Received::Held(_) => return None,
+					},
 				};
 				spans.push(Span {
 					start: producer.start,
 					frames: vec![time],
 					end: None,
 					producer: Some(producer),
+					received: matches!(op, Op::Receive(_)),
 				});
 			}
 			Op::Frame(index, time) => {
@@ -81,6 +87,9 @@ fn replay(ops: &[Op]) -> Option<Vec<Span>> {
 				let span = spans.get_mut(index)?;
 				span.producer.take()?.finish_at(end).ok()?;
 				span.end = Some(end);
+				if span.received {
+					track.skip_groups(span.start.saturating_add(1)..end);
+				}
 			}
 		}
 	}
@@ -114,7 +123,10 @@ impl Machine for Spans {
 		self.ops.push(op);
 		match replay(&self.ops) {
 			Some(_) => Ok(()),
-			None => Err(Disabled),
+			None => {
+				self.ops.pop();
+				Err(Disabled)
+			}
 		}
 	}
 
@@ -201,7 +213,14 @@ fn spans_overlap() {
 	let frames = Err("FramesBeforeSuccessor");
 	assert_eq!(broken(&[Op::Append(1), Op::Append(2), Op::Frame(0, 2)]), frames);
 
-	// A peer's groups overlap the same way, and the track takes them without panicking.
-	assert_eq!(broken(&[Op::Receive(1), Op::Finish(0, 3), Op::Receive(2)]), start);
+	// A peer's GROUP_END skips the starts its span covers, so no later group lands inside
+	// it, but one that arrived first is kept, and frames still pass a later start. The
+	// track takes both without panicking.
+	let mut state = Spans::new(3, true);
+	for op in [Op::Receive(1), Op::Finish(0, 3)] {
+		state.step(op, &mut Vec::new()).unwrap();
+	}
+	assert_eq!(state.step(Op::Receive(2), &mut Vec::new()), Err(Disabled));
+	assert_eq!(broken(&[Op::Receive(1), Op::Receive(2), Op::Finish(0, 3)]), start);
 	assert_eq!(broken(&[Op::Receive(1), Op::Receive(2), Op::Frame(0, 2)]), frames);
 }
