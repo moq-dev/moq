@@ -10,8 +10,10 @@
 //! successor process, which serves a handed-off group beside its predecessor.
 //! Both `moq-tokio` and `moq-uring` build their worker groups on this crate, so
 //! the group-formation invariants live here once, in the group itself rather
-//! than in each caller.
+//! than in each caller. [`admission`] holds a listener open until the connections it
+//! admitted have left.
 
+pub mod admission;
 pub mod bind;
 pub mod cpu;
 pub mod demux;

@@ -284,7 +284,7 @@ async function guardedPlayback(
 		if (feeds) return feeds.next(this);
 		const read = reads.shift() as Read | Error | undefined;
 		if (read instanceof Error) throw read;
-		if (read === undefined) throw new Moq.Error.Stream(Moq.StreamCode.Cancel);
+		if (read === undefined) throw new Moq.Errors.Stream(Moq.StreamCode.Cancel);
 		return read;
 	});
 	if (live) next.mockRestore();

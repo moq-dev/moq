@@ -173,6 +173,13 @@ impl Group {
 	/// Abort with the receive error instead of cancellation.
 	pub fn abort(mut self, err: Error) -> Result<(), Error> {
 		self.armed = false;
+		self.handle.abort_received(err)
+	}
+
+	/// Abort with an error this side decided rather than the peer's, such as the transport
+	/// evicting the stream under receive pressure.
+	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+		self.armed = false;
 		self.handle.abort(err)
 	}
 }
@@ -194,7 +201,7 @@ impl DerefMut for Group {
 impl Drop for Group {
 	fn drop(&mut self) {
 		if self.armed {
-			let _ = self.handle.abort(Error::Cancel);
+			let _ = self.handle.abort(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
@@ -221,7 +228,7 @@ mod tests {
 		drop(receiving);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::Cancel))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 	}
 	#[test]

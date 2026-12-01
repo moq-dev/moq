@@ -95,8 +95,8 @@ pub(super) fn withdrawn(seen: &Seen) -> bool {
 
 /// Close a session at both ends, as a dropped connection does.
 pub(super) fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// Publish `path` on `node`.

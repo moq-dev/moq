@@ -64,6 +64,10 @@ pub(super) struct PathData {
 	/// Used in persistent congestion determination.
 	pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
 	pub(super) in_flight: InFlight,
+	/// How far past a packet an acknowledgement may reach before the packet counts as lost: the
+	/// configured packet threshold, raised to the farthest reordering a late ACK showed here, up
+	/// to `MAX_REORDERING` (RFC 9002 section 6.1.1)
+	pub(super) reordering: u32,
 	/// Number of the first packet sent on this path
 	///
 	/// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -120,6 +124,7 @@ impl PathData {
 			mtud,
 			first_packet_after_rtt_sample: None,
 			in_flight: InFlight::new(),
+			reordering: config.packet_threshold,
 			first_packet: None,
 			recovery_metrics: RecoveryMetrics::default(),
 			generation,
@@ -139,18 +144,20 @@ impl PathData {
 			mtud: prev.mtud.fork(),
 			first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
 			in_flight: InFlight::new(),
+			reordering: prev.reordering,
 			first_packet: None,
 			recovery_metrics: prev.recovery_metrics.clone(),
 			generation,
 		}
 	}
 
-	/// Resets RTT, congestion control, pacing and MTU states.
+	/// Resets RTT, reordering, congestion control, pacing and MTU states.
 	///
 	/// This is useful when it is known the underlying path has changed.
 	#[cfg(test)]
 	pub(super) fn reset(&mut self, now: Instant, seed: u64, config: &transport::Config) {
 		self.rtt = RttEstimator::new(config.initial_rtt);
+		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
 	}
@@ -415,8 +422,8 @@ impl<R: Route> Path<R> {
 	}
 
 	/// Forget the losses in `space` that `ack` shows were not, returning whether that undoes this
-	/// path's congestion response
-	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId) -> bool {
+	/// path's congestion response; `largest_before` is the largest packet acknowledged before `ack`
+	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
 		let generation = self.data.generation();
 		let space = &mut self.spaces[space];
 		if space.lost_packets.is_empty() {
@@ -433,7 +440,14 @@ impl<R: Route> Path<R> {
 				if lost.ecn_path.is_some_and(|path| path != generation) {
 					space.on_prior_path_acked(ack.ecn);
 				}
-				answered |= lost.congestion_path == Some(generation);
+				if lost.congestion_path == Some(generation) {
+					answered = true;
+					// The path delivered it this far behind a later packet, so a gap that deep is
+					// reordering there, not loss. The time threshold still bounds detection.
+					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+					let overtaken = overtaken.min(u64::from(super::MAX_REORDERING)) as u32;
+					self.data.reordering = cmp::max(self.data.reordering, overtaken);
+				}
 			}
 		}
 

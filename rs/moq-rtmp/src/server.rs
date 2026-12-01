@@ -765,7 +765,12 @@ impl<S: Stream> Play<S> {
 			Ok(Some(broadcast)) => broadcast,
 			Ok(None) => {
 				tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
-				return self.refuse("stream not found", moq_net::Error::NotFound.into()).await;
+				return self
+					.refuse(
+						"stream not found",
+						moq_net::Error::Stream(moq_net::StreamError::NotFound).into(),
+					)
+					.await;
 			}
 			Err(err) => {
 				tracing::debug!(peer = %self.peer, %path, %err, "play broadcast unavailable");
@@ -790,7 +795,7 @@ impl<S: Stream> Play<S> {
 					Ok(Ok(Some(catalog))) => catalog.value,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
-						return self.refuse("stream not available", moq_net::Error::NotFound.into()).await;
+						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
 					Ok(Err(e)) => return Err(anyhow::anyhow!("play catalog: {e}").into()),
 					Err(_) => {
@@ -838,7 +843,7 @@ impl<S: Stream> Play<S> {
 					Ok(Ok(Some(chunk))) => chunk,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play broadcast ended before FLV header");
-						return self.refuse("stream not available", moq_net::Error::NotFound.into()).await;
+						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
 					Ok(Err(e)) => return Err(e.into()),
 					Err(_) => {
@@ -1617,7 +1622,7 @@ mod tests {
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
-		publisher.abort(moq_net::Error::Cancel);
+		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
@@ -1742,7 +1747,7 @@ mod tests {
 			"127.0.0.1:1935".parse().unwrap(),
 		)
 		.await;
-		publisher.abort(moq_net::Error::Cancel);
+		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		assert!(result.is_err(), "a restarted timestamp domain kept publishing");
 	}
 

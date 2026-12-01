@@ -436,7 +436,7 @@ impl Lease {
 
 	pub(crate) fn close_session(self, error: &moq_net::Error, bytes: Bytes) {
 		let reason = match error {
-			moq_net::Error::Cancel => "closed".to_string(),
+			moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),
 			error => error.to_string(),
 		};
 		self.close(reason, bytes);
@@ -622,7 +622,7 @@ pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
 		lease::Reason::Shutdown => moq_net::Error::GoingAway,
-		_ => moq_net::Error::Unauthorized,
+		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
 

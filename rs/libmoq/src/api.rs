@@ -1525,7 +1525,7 @@ pub extern "C" fn moq_error_retry() -> i32 {
 /// [moq_client_config]'s `versions` expects. Built once; the slices are valid for the life of
 /// the process.
 static VERSION_NAMES: std::sync::LazyLock<Vec<String>> =
-	std::sync::LazyLock::new(|| moq_net::Versions::all().iter().map(|v| v.to_string()).collect());
+	std::sync::LazyLock::new(|| moq_net::Versions::default().iter().map(|v| v.to_string()).collect());
 
 /// List the protocol versions offered during the handshake by default.
 ///
@@ -3768,43 +3768,38 @@ pub unsafe extern "C" fn moq_publish_track_group(
 	})
 }
 
-/// Create a raw group whose first frame is `payload` at `timestamp`, where the group starts.
+/// Declare that a raw track will never produce a group below `end` it has not already: a gap
+/// appended at the head, as [moq_publish_track_group] at `end` would leave below its group.
 ///
-/// Unlike [moq_publish_track_group], this declares nothing below the start skipped, so groups may
-/// be created out of order; settle empty gaps with [moq_publish_group_finish_at] or
-/// [moq_publish_track_skip]. NULL fails with `MOQ_ERROR_INVALID_POINTER`.
-///
-/// Returns a non-zero group handle on success, or a negative code on failure.
-///
-/// # Safety
-/// - The caller must ensure that payload is a valid pointer to payload_size bytes of data.
-/// - `timestamp` must be a valid pointer to a [moq_timestamp].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_publish_track_create_group(
-	track: u32,
-	payload: *const u8,
-	payload_size: usize,
-	timestamp: *const moq_timestamp,
-) -> i32 {
-	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
-		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
-		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
-		State::lock().publish.track_create_group(track, timestamp, payload)
-	})
-}
-
-/// Declare that a raw track will never produce groups `start` up to the exclusive `end`.
-///
-/// Readers waiting on them move past without ending. The skip is final: creating a group
-/// there with [moq_publish_track_create_group] then fails, though a group already written stays.
+/// Readers waiting on those groups move past without ending. The skip is final: creating a group
+/// there with [moq_publish_requests_create_group] then fails, though a group already written
+/// stays. An `end` at or below an earlier group or skip skips nothing.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_skip(track: u32, start: u64, end: u64) -> i32 {
+pub extern "C" fn moq_publish_track_skip_to(track: u32, end: u64) -> i32 {
 	ffi::enter(move || {
 		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_skip(track, start, end)
+		State::lock().publish.track_skip_to(track, end)
+	})
+}
+
+/// Declare that a raw track has no group below `end` it has not already produced: each drops as
+/// not found at the head, the counterpart of [moq_publish_track_skip_to].
+///
+/// Readers waiting on those groups move past without ending, and a raw reader reports them as a
+/// not-found gap. Unlike a skip it says nothing of whether a group ever existed, so a relay still
+/// caching one keeps serving it: a publisher re-created under a name an earlier one wrote drops
+/// below its first group this way. The drop is not final: [moq_publish_requests_create_group]
+/// may create one again. Groups then skip only from `end`. A group already skipped or dropped
+/// keeps its verdict, and an `end` at or below an earlier group, skip, or drop drops nothing.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_track_drop_to(track: u32, end: u64) -> i32 {
+	ffi::enter(move || {
+		let track = ffi::parse_id(track)?;
+		State::lock().publish.track_drop_to(track, end)
 	})
 }
 
@@ -4031,6 +4026,68 @@ pub extern "C" fn moq_publish_requests_cancel(dynamic: u32) -> i32 {
 	ffi::enter(move || {
 		let dynamic = ffi::parse_id(dynamic)?;
 		State::lock().publish.dynamic_close(dynamic)
+	})
+}
+
+/// Create a raw group through a handler from [moq_publish_track_requests] or
+/// [moq_track_request_requests], whose first frame is `payload` at `timestamp`, where the group
+/// starts, below the track's newest group or not: for out-of-order or replayed tracks.
+///
+/// A group below it the track never produced stays owed while a handler lives, so a reader waits
+/// on it; once the last handler is cancelled or ends, those groups are skipped. A group already
+/// skipped fails. A handler of another kind, or one that ended, fails with `MOQ_ERROR_NOT_FOUND`.
+/// NULL fails with `MOQ_ERROR_INVALID_POINTER`.
+///
+/// Returns a non-zero group handle on success, or a negative code on failure.
+///
+/// # Safety
+/// - The caller must ensure that payload is a valid pointer to payload_size bytes of data.
+/// - `timestamp` must be a valid pointer to a [moq_timestamp].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_publish_requests_create_group(
+	dynamic: u32,
+	payload: *const u8,
+	payload_size: usize,
+	timestamp: *const moq_timestamp,
+) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
+		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
+		State::lock().publish.requests_create_group(dynamic, timestamp, payload)
+	})
+}
+
+/// Declare through a handler from [moq_publish_track_requests] or [moq_track_request_requests]
+/// that its track will never produce groups `start` up to the exclusive `end`, below the newest
+/// group or not.
+///
+/// Readers waiting on them move past without ending. The skip is final: creating a group there
+/// with [moq_publish_requests_create_group] then fails, though a group already written stays.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		State::lock().publish.requests_skip(dynamic, start, end)
+	})
+}
+
+/// Declare through a handler from [moq_publish_track_requests] or [moq_track_request_requests]
+/// that its track will not produce groups `start` up to the exclusive `end`, below the newest
+/// group or not: each drops as not found.
+///
+/// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
+/// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
+/// one again. A group already written stays.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_requests_drop(dynamic: u32, start: u64, end: u64) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		State::lock().publish.requests_drop(dynamic, start, end)
 	})
 }
 

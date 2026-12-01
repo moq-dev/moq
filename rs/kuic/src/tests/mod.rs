@@ -5159,6 +5159,97 @@ fn late_ack_only_packet_is_no_spurious_loss() {
 	);
 }
 
+/// A pair whose client overtakes PINGs on demand with [`overtake`], 10 ms apart
+///
+/// Packet numbers are consecutive, so a skipped one never widens a gap.
+fn reordering_pair() -> (Pair, ConnectionHandle) {
+	let mut pair = Pair::default();
+	// A PING arrives a millisecond or two late, inside the time threshold of 9/8 RTT, which with
+	// no delay would bottom out at a millisecond
+	pair.latency = Duration::from_millis(10);
+	let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+	pair.drive();
+	(pair, client_ch)
+}
+
+/// Delivers a client PING behind the later ones `bursts` adds up to, which the server
+/// acknowledges a burst at a time, then the late PING's ACK behind one more PING
+fn overtake(pair: &mut Pair, client_ch: ConnectionHandle, bursts: &[usize]) {
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	let (_, ecn, held) = pair.server.inbound.pop_back().expect("the PING is in flight");
+	for &burst in bursts {
+		for _ in 0..burst {
+			pair.client_conn_mut(client_ch).ping();
+			pair.drive_client();
+		}
+		pair.time = pair.time.saturating_add(Duration::from_millis(1));
+	}
+	let (arrival, ..) = *pair.server.inbound.back().expect("the later PINGs are in flight");
+	pair.server
+		.inbound
+		.push_back((arrival.saturating_add(Duration::from_millis(1)), ecn, held));
+	// The pair idles once no timer runs, with the ACK of the late PING still in flight; one more
+	// PING waits behind it
+	pair.drive();
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+}
+
+/// A packet overtaken by more than the packet threshold is declared lost, until its late ACK
+/// shows the path reorders that far: the same reordering again is no loss (RFC 9002 section
+/// 6.1.1), so a path that reorders stops reading as a lossy one
+#[test]
+fn reordering_a_late_ack_showed_is_no_loss_again() {
+	let _guard = subscribe();
+	let (mut pair, client_ch) = reordering_pair();
+	// Acknowledged three and then two at a time, so the farthest reordering shows only after the
+	// loss is declared
+	overtake(&mut pair, client_ch, &[3, 2]);
+	let first = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		first.lost_packets, 1,
+		"three later packets acknowledged first declare it lost"
+	);
+	assert_eq!(first.spurious_congestion_events, 1, "it arrived after all");
+
+	overtake(&mut pair, client_ch, &[3, 2]);
+	let second = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		second.lost_packets, first.lost_packets,
+		"the same reordering was declared lost again"
+	);
+	assert_eq!(second.congestion_events, first.congestion_events);
+}
+
+/// Reordering deeper than the cap raises the packet threshold only to the cap, 20: a packet 19
+/// later ones overtake is no loss, and one 20 overtake is lost again
+#[test]
+fn reordering_beyond_the_cap_raises_the_threshold_to_the_cap() {
+	let _guard = subscribe();
+	let (mut pair, client_ch) = reordering_pair();
+	overtake(&mut pair, client_ch, &[3, 27]);
+	let first = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(first.lost_packets, 1);
+	assert_eq!(first.spurious_congestion_events, 1);
+
+	overtake(&mut pair, client_ch, &[19]);
+	let below = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		below.lost_packets, first.lost_packets,
+		"the threshold stayed under the cap"
+	);
+
+	overtake(&mut pair, client_ch, &[20]);
+	let at = pair.client_conn_mut(client_ch).stats().path;
+	assert_eq!(
+		at.lost_packets,
+		below.lost_packets + 1,
+		"the threshold rose past the cap"
+	);
+	assert_eq!(at.spurious_congestion_events, first.spurious_congestion_events + 1);
+}
+
 #[test]
 fn connect_detects_mtu() {
 	let _guard = subscribe();

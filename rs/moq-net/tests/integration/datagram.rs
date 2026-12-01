@@ -262,10 +262,7 @@ async fn a_lite07_stream_subscription_never_takes_datagrams() {
 	let Err(err) = result else {
 		panic!("subscribed to a stream track that does not exist");
 	};
-	assert!(
-		matches!(err, Error::NotFound | Error::Stream(StreamError::NotFound)),
-		"{err:?}"
-	);
+	assert!(matches!(err, Error::Stream(StreamError::NotFound)), "{err:?}");
 }
 
 /// Lite-05/06 and moq-transport carry a datagram track as a SUBSCRIBE of its name, keeping only the group
@@ -582,7 +579,7 @@ async fn lite06_asks_a_late_datagram_handler_once_the_stream_track_is_not_found(
 		.expect("the stream lookup never reached the publisher")
 		.unwrap();
 	let mut handler = requests.datagrams();
-	stream.reject(Error::NotFound);
+	stream.reject(Error::Stream(StreamError::NotFound));
 	let request = kio::clock::timeout(TIMEOUT, handler.requested())
 		.await
 		.expect("the datagram handler was never asked")

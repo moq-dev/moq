@@ -323,7 +323,7 @@ impl Origin {
 		// An unreachable path and a closed origin both mean no broadcast can ever arrive here.
 		let mut announced = match consumer.follow(path.as_str(), identity) {
 			Ok(announced) => announced,
-			Err(moq_net::Error::Unauthorized) => return Err(Error::BroadcastNotFound),
+			Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => return Err(Error::BroadcastNotFound),
 			Err(err) => return Err(err.into()),
 		};
 		let mut delivered = false;

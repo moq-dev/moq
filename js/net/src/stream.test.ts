@@ -912,7 +912,7 @@ for (const [version, tooFarBehind] of [
 		);
 		const err = await reader.closed.catch((err: unknown) => err);
 		expect(err).toBeInstanceOf(StreamError);
-		expect((err as StreamError).code).toBe(version === QUIC ? StreamCode(70) : StreamCode.Internal);
+		expect((err as StreamError).code).toBe(version === QUIC ? StreamCode.app(6) : StreamCode.Internal);
 		if (version !== QUIC) expect((err as StreamError).message).toContain("70");
 	});
 }

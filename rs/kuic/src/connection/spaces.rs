@@ -103,7 +103,7 @@ pub(crate) struct NumberSpace {
 	/// Transmitted but not acked
 	pub(super) sent_packets: SentPackets,
 	/// Packets that were deemed lost
-	// Older packets are regularly removed in `Connection::drain_lost_packets`.
+	// Older packets are regularly removed in `Path::drain_lost`.
 	pub(super) lost_packets: Slots<LostPacket>,
 	/// Number of explicit congestion notification codepoints seen on incoming packets
 	pub(super) ecn_counters: frame::EcnCounts,

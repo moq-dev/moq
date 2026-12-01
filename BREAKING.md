@@ -1,6 +1,6 @@
 # Breaking API Audit (`release` -> `0.22.0`)
 
-Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the unstarted `m2` audit quests (`net-and-clock.md`, `binding-zero-timeouts.md`), the follow-up relitigation quest (`frame-writes.md`, now `#9967`), and `#9956`.
+Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the `m2` audit work (`#9969`, `binding-zero-timeouts.md`), the follow-up relitigation quest (`frame-writes.md`, now `#9967`), and `#9956`.
 
 Generated from a live `just api-diff` across all 72 tracked surfaces (31 Rust crates, 39 JS entrypoints, `moq.h`, `moq-ffi` UniFFI), manual inspection of non-diffed surfaces (CLI flags, NixOS options, GStreamer properties, hand-written wrappers, wire/catalog/archive formats), and a source audit of downstream consumers (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`).
 
@@ -26,7 +26,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 | `#9922` (merged) | `libmoq` callback arg swap and `moq_session_request_reject` break | **Drop ABI breaks; keep all 5 additive/bugfix items** | [moq-dev/moq#9922](https://github.com/moq-dev/moq/pull/9922) |
 | `#9923` (open) | Media crates (`Demuxer`, `Wire`, `Duration`, `NonZeroU32`, `Frame::new` order, `Backend`, transcode config) | **Keep** | [quest/m2/api-audit/media-and-mux.md](/quest/m2/api-audit/media-and-mux.md) |
 | `#9930` (open) | `moq-relay`: `internal` -> `ops`; `moq-cli`: `--<proto>-*` gateway flags and `--max-delay` -> `--delay` | **Revise -> keep `moq-relay::internal`, keep `--max-delay` separate from `--delay`, and keep bare `--listen`/`--connect` on gateways** | [moq-dev/moq#9930](https://github.com/moq-dev/moq/pull/9930) |
-| `net-and-clock.md` (unstarted) | `@moq/clock`: remove or reshape `until()` / `Unsettled` | **Revise -> keep `until()` in `@moq/clock`, rejecting with `Unsettled` or returning a discriminated result** | [quest/m2/api-audit/net-and-clock.md](/quest/m2/api-audit/net-and-clock.md) |
+| `#9969` | `@moq/clock`: remove or reshape `until()` / `Unsettled` | **Revise -> keep `until()` in `@moq/clock`, rejecting with `Unsettled` or returning a discriminated result** | [#9969](https://github.com/moq-dev/moq/pull/9969) |
 | `binding-zero-timeouts.md` ([moq-dev/moq#9970](https://github.com/moq-dev/moq/pull/9970)) | Remove zero timeout sentinels in `moq-ffi`, `libmoq`, `moq-gst` | **Revise -> take `moq-ffi` (+ delete dead `MoqError::Reject`) and `moq-gst` in `m2`; skip `libmoq`** | [moq-dev/moq#9970](https://github.com/moq-dev/moq/pull/9970) |
 
 ### Detailed Rationale for Settled Revisions
@@ -76,14 +76,14 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 ## 2. Downstream Consumer Audit
 
-Checked all five active first-party consumer repositories (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`) against `main`, the six open audit PRs, and `net-and-clock.md`.
+Checked all five active first-party consumer repositories (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`) against `main`, the six open audit PRs, and `#9969`.
 
 ### Non-Rename Impacts to Track When Bumping Submodules
 
 1. **`moq.pro` -> `moq-pattern` and `@moq/pattern` removed (`#9800`):**
    - `moq.pro` Rust (`rs/common/src/{config,agent}.rs` using `moq_pattern::{Pattern, Specificity}`) and TypeScript (`api/`, `app/` using `@moq/pattern`) rely on wildcard matching and specificity to evaluate stored rule selectors. Switching those selectors to `Prefix` would change which rules apply.
    - Required migration: move both wildcard matchers into `moq.pro` before bumping the `moq` submodule past `#9800`.
-2. **`moq.pro` -> `@moq/clock` `until()` / `Unsettled` (`net-and-clock.md`):**
+2. **`moq.pro` -> `@moq/clock` `until()` / `Unsettled` (`#9969`):**
    - Both `moq.pro` `cdn/relay/soak.ts` (lines 93, 536, 559) and `dev/smoke.ts` (lines 100, 2390-2393) call `until()` and expect a resolved `Unsettled` value on timeout (to run publisher cleanup and emit watchdog diagnostics with the last observed value).
    - Keeping `until()` exported from `@moq/clock` avoids deleting the helper, but changing timeout from resolving `Unsettled` to rejecting or returning a discriminated result still breaks both callers.
    - Required migration: update both `cdn/relay/soak.ts` and `dev/smoke.ts` when bumping the `moq` pin (catch `Unsettled` on rejection or unwrap the discriminated result) so last observed values, publisher cleanup, and watchdog diagnostics are preserved.
@@ -139,22 +139,24 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 | `moq-lite-05/06` | A copy keys each group by its wire sequence and drops frame and datagram timestamps (`#9954`): a track received over them arrives untimed (`timescale: None`), timed ones included, and its groups age by arrival; a scale-less track goes out stamped 0. Keyed requests go upstream by sequence like any other copy. Containers that read the transport timestamp (hang `raw`, `cts`) need moq-lite-07 end to end. | Restores wire Group IDs, which `#9848`'s re-keying replaced with wall-clock keys, and stops trusting legacy timestamps that may be send times; moq-lite-07 carries media time. |
 | `hang-04` catalog | `sync` section holds `clock` and `join.interval` (`#8977`); `identity` removed from catalog (`#9807`, lives on wire route); video `warmup` removed (`#8960`); `mpegts` passthrough section added (`#8951`); catalog updates stamped with effective timestamp (`#8907`, `#9281`); strict JSON parsing (reject duplicate keys / unknown future versions). | One timeline and identity model across MoQ, Hang, HLS, and archives; eliminates duplicate route identity and unmaintained browser warmup heuristics. |
 | `moq-archive` | Recording format v2 replaces v1 (`#8932`, incompatible with v1 and intermediate main v2-v4); `Info` non-exhaustive with `Option<Timescale>` (`#9924`). | Single self-describing segment format without dead datagram mode; v1 readers stay on release builds for old archives. |
-| `moq-stats` | Stats buckets published as per-root tracks with typed `Epoch` (`#7769`, `#9384`); `routes_refused` migrating to `routes.refused` (`net-and-clock.md`). | Stops per-bucket stats from churning cluster-wide announces and removes wall-clock group seed hacks. |
+| `moq-stats` | Stats buckets published as per-root tracks with typed `Epoch` (`#7769`, `#9384`); `routes_refused` migrating to `routes.refused` (`#9969`). | Stops per-bucket stats from churning cluster-wide announces and removes wall-clock group seed hacks. |
 
 ### 3.3 Core Networking & Runtime (`moq-net`, `@moq/net`, `kio`, `qmux`, `kuic`, `moq-tokio`, `moq-uring`, `moq-sock`, `@moq/clock`)
 
 - **`moq-net` (`0.3.24` -> `0.22.0`, 29 semver-checks lints)**:
   - *Poll-first `async` opt-in (`#7607`)*: `async` feature is off by default; core model exposes `poll_*` + explicit-time `origin::Driver` / `Driver`. **Justification**: enables deterministic simulation (`kio::sim`), `io_uring`, and zero-overhead non-Tokio embedding.
   - *Groups keyed by frame 0 (`#9848` + `#9967` + `#9965`)*: `append_group(Frame)`, `create_group(Frame)`, `claim_group(Frame)`, `Finished::create_group(Frame)`, `write_frame(Frame)`, `datagram::Producer::write(Datagram)`, `Frame::created` / `group::Consumer::created()`; `append_frame`/`create_frame` for streaming; `drop_groups` public; no empty groups. **Justification**: guarantees every group has a real timestamp anchor and gives full Rust/JS/FFI symmetry.
+  - *Append-only `track::Producer` (`#9961`)*: `create_group`, `create_frame`, `claim_group` and out-of-order `skip_groups`/`drop_groups` move to `track::Requests`; the producer keeps `append_*`, `write_frame`, `skip_to(end)` and `finish`, gains `drop_to(end, err)`, and `Finished::create_group` is gone. `start_at` is crate-internal: a publisher drops what it no longer has below its first group with `drop_to`, and a store replaying history holds a `Requests` handle, which keeps keys owed. An append or `skip_to` no longer replaces a drop below it with a skip. Keys below a created group stay owed while a `Requests` handle lives and are skipped once the last one drops. **Justification**: a reader can tell an owed gap from a skipped one only if the producer that may still fill it is the one holding the handle, so every hop answers the same ([moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md)).
   - *Subscriptions, ranges, delay, ordering (`#7597`, `#9130`, `#9196`, `#9529`, `#9719`)*: `Delay { min, max }`, per-range `Priority` and `Order` (default flipped to newest-first in `#9529`), `Ordered::next_group` yields groups and explicit gaps (`#9847`), `BroadcastConsumer::meta()`. **Justification**: unifies live, DVR, ABR, and HLS reads behind one subscription model without timers.
   - *Announcements & routing (`#7678`, `#7476`, `#9053`, `#9151`, `#9386`, `#9720`)*: `announce::Event::{Present, Absent}` (no `Start`/`Update`/`End`/`Restart`/`Takeover`), `origin.follow()` returns `Following`, `Route` handle owns publish/claim lifecycle, `Identity` replaces `Instance`, `origin::Config` owns forwarding, `Path` / `Prefix` / `Prefixes` live in `moq-net`. **Justification**: eliminates racy announce-driven reconnects and unifies static + dynamic publishing.
   - *Errors & cleanup (`#8931`, `#8955`, `#9029`, `#9362`)*: Socket endpoints moved to `kixel.ai`; unused exports pruned; returned event/item types `#[non_exhaustive]`; errors self-classify (`retry()`, `is_auth()`, `protocol()`). **Justification**: shrinks frozen public API and stops callers from matching on error variants.
-  - *Pending (`net-and-clock.md`)*: collapse flat duplicate `Error` variants, `Grant::expires` -> `Option<Wall>`, `moq_net::time` -> `moq_net::clock`, `Versions::all()` -> `default()`/`stable()`, `MAX_PARTS` enforcement, `Admission` moved out to `moq-tokio`. **Justification**: resolves the last Rust/JS inversions before freeze.
+  - *API audit (`#9969`)*: `Error::{Cancel, NotFound, Unauthorized, Old, Evicted}` folded into `Error::Stream` (`Lagged` stays local), `Grant::expires` -> `Option<Wall>`, `moq_net::time` -> `moq_net::clock`, `Versions::all()` -> `default()`, `MAX_PARTS` enforcement, `Admission` moved out to `moq-sock` (re-exported by `moq-tokio`), `Session::closed()` / `close()` report a clean close as `Error::Session(SessionError::Cancel)` (tracks and auth handles still read `Error::Stream(StreamError::Cancel)`). **Justification**: resolves the last Rust/JS inversions before freeze.
 - **`@moq/net` (`0.4.8` -> `0.22.0`)**:
   - Mirrors `moq-net` across all of the above: `appendGroup(frame)` / `createGroup(frame)`, `dropGroups`, ranges + `Delay`, `Announce` `Present`/`Absent`, `Identity`, `Prefix`/`Prefixes` (`@moq/net/prefix`), awaitable requests (`#8953`), `bigint` group IDs (`#7681`), time types moved to `@moq/clock`, unused internals pruned (`#8929`).
-  - *Pending (`net-and-clock.md`)*: 0-based `SessionCode.app`/`StreamCode.app`, rename root `Error` namespace so it stops shadowing global `Error`, `Duration | null` timeouts, hide `@internal` exports.
+  - From `#9961`: `TrackProducer` is append-only (`appendGroup`, `appendFrame`, `writeFrame`, `skipTo`, `dropTo`, `finish`); `createGroup`, `createFrame`, `skipGroups` and `dropGroups` move to `track.requests()`. An append or `skipTo` no longer replaces a drop below it with a skip.
+  - *API audit (`#9969`)*: 0-based `SessionCode.app`/`StreamCode.app`, rename root `Error` namespace so it stops shadowing global `Error`, `Duration | null` timeouts, hide `@internal` exports, an unscaled `Time.Timestamp` mirrors Rust's `Timestamp::unscaled(key)`: its `value` is the group key, there is no separate `key` field, and a key past `Number.MAX_SAFE_INTEGER` throws `RangeError`.
 - **`@moq/clock` (new)**:
-  - Keep `until()` exported, fixing timeout handling to reject with `Unsettled` or return a discriminated result (`net-and-clock.md`).
+  - Keep `until()` exported, fixing timeout handling to reject with `Unsettled` or return a discriminated result (`#9969`).
 - **`kio` (`0.6.4` -> `0.7.0`, exempt)**:
   - Moved back into `rs/kio` (`#9770`), opt-in `async` feature (`#7506`), `same_channel` -> `is_clone`, `Producer::close() -> Result<(), Closed>`, `ProducerWeak`/`ConsumerWeak` -> `ProducerPassive`/`ConsumerPassive` (`passive()`, `consume_passive()`, `#9931` + `#9964`).
 - **`qmux` (`0.7.0` -> `0.8.0`, exempt) & `@moq/qmux` (`0.4.0`, exempt)**:
@@ -169,6 +171,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - From `#9919`: `Client::attach(&conn, Token)`, `Request::auth` moved into `Event` variants, `with_secret` returns `Result` (refuses empty secret), `Key::to_base64` / `KeySet::to_json`, `RsaAdditionalPrime` removed, `moq auth verify` prints JSON, JS `Key.generate` leaves `kid` unset, `ClaimsInput` optional `root`, JS CLI writes base64url keys only. **Justification**: fixes real foot-guns (empty secret, silent attach failure, invalid event/auth combos, Rust/JS CLI divergence).
 - **`moq-stats` (`0.2.26` -> `0.22.0`)**:
   - Typed `Epoch` (`#7769`), per-root publication (`#9384`), fallible constructors (`#9874`); from `#9919`: `Config::prefix` is `moq_net::Prefix` (no panic on `*`), empty `consume::Config` dropped, `totals_track() -> &'static str`. **Justification**: eliminates panics and aligns Rust with `@moq/stats`.
+  - From `#9961`: `Error::ZeroInterval` becomes `Error::ShortInterval`, refusing any publish interval under 1 ms (relay `stats.interval` likewise). Presence and prefix tracks keep their plain names, keyed by wall-clock milliseconds, and drop the keys below each hold's first group. **Justification**: group keys are wall-clock milliseconds, so a shorter interval could reuse a key.
 
 ### 3.5 Formats & Containers (`hang`, `@moq/hang`, `moq-loc`, `@moq/loc`, `moq-msf`, `@moq/msf`, `moq-json`, `@moq/json`, `moq-mux`, `moq-archive`)
 
@@ -232,11 +235,14 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`moq-ffi` (`0.4.28` -> `0.22.0`) & Python / Kotlin / Swift / Go / Dart / C++ / OBS**:
   - Exact `{value, scale}` timestamps (`#6946`), `Time` anchor (`#9190`), groups keyed by frame 0 (`#9848`), `Delay { min, max }` (`#7697`), datagram tracks (`#7847`), byte-stream simulcast ladders (`#7699`), extensible enums + selector objects (`#9359`), Android API 26 + MediaCodec + static `libc++` (`#9908`), Kotlin published to `maven.moq.dev` (`#9905`), stripped local symbols + TLS read-once + `Targets` `RUST_LOG` (`#9900`).
   - From `#9920` (revised): optional EOF returns on request handlers, `reject_unauthorized()` replacing `401/403` sentinel, `Dropped` + 4 protocol kinds + `Retry` everywhere, async video encode/producer with 1-in-flight `Busy` bound (removes `pollster::block_on` stalls), `MoqClient::connect` stays `async`, `MoqMediaCatalogConsumer::subscribe` stays `async` resolving track info after starting the consumer, default server session isolation (`Server.route()` removed), `audio`/`video` codec namespaces, Kotlin/Dart `Moq.close()` handle release, Go drops `ffi.*` leaks.
+  - From `#9961`: `MoqTrackProducer.create_group` and `skip_groups` move to `MoqTrackRequests`, which also gains `drop_groups(start, end)`; the producer gains `skip_to(end)` and `drop_to(end)`, which drops as not found.
   - From `#9923`: `MoqVideoEncoderKind` -> `MoqVideoEncoderBackend`.
+  - From `#9969`: a peer's stream `CANCELLED` is `MoqError::Protocol` (scope `Stream`, kind `Cancel`) rather than `Cancelled`, which now only means this side cancelled a handle; a clean session close stays `Closed`, so `is_shutdown` still holds for it.
   - From `binding-zero-timeouts.md`: remove zero timeout sentinels in `moq-ffi` + delete dead `MoqError::Reject`.
   - **Justification**: `0.22.0` is the last UniFFI minor before `rust2-ffi`; fixing semantic bugs (server cross-session leak, UI-thread blocking video encode, `401/403` sentinel, missing `Retry`, catalog subscribe error propagation) now ensures hand-written wrapper APIs stay stable across the exporter switch.
 - **`libmoq` (`0.6.27` -> `0.22.0`, final hand-written release)**:
   - Already breaks `0.6.27` for core protocol/model changes (`moq_publish_track_group(track, payload, size, &ts)`, routes, datagrams, `moq_delay`, `moq_state_callback`, signed priorities, `moq_decode_*_read`).
+  - From `#9961` (no released ABI break: both were added after `0.6.27`): `moq_publish_track_create_group` and `moq_publish_track_skip` become `moq_publish_requests_create_group` and `moq_publish_requests_skip` on a track request handler, and `moq_publish_track_skip_to(track, end)`, `moq_publish_track_drop_to(track, end)` and `moq_publish_requests_drop(dynamic, start, end)` are added.
   - **Policy**: Additive-only from here until `moq-c` replaces it (`#9922` drops callback swap and `reject` break; `binding-zero-timeouts.md` skips `libmoq`).
 
 ### 3.10 Auto-Trait Regressions (`just api-diff`)
@@ -246,22 +252,24 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`Send` lost**:
   - `kio::waiter::Hold` (`Send` + `Sync`): intentional (holds `!Send` thread-local waiter registration).
   - `moq-nvenc`: `RegisteredResource`, `Buffer`, `Submission`, `Bitstream` (`#9363` CUDA context soundness fix; intentional).
-  - `moq-vaapi`: `_VAImage`, `_VAImageFormat` (`#9367` soundness fix; intentional).
-- **`Sync` lost** (verify at cut in `migrate-audit.md`, restoring accidental losses or documenting in `MIGRATE.md`):
+  - `moq-vaapi`: `_VAImage`, `_VAImageFormat` (a cargo-semver-checks false positive: `#8921` hid the underscore names behind aliases).
+- **`Sync` lost** (verified 2026-11-30: [restore-sync](/quest/m3/release/restore-sync.md) restores the accidental moq-json, moq-mux, moq-hls, and moq-video losses; the moq-relay losses and the `UnwindSafe` losses below are documented, not restored (maintainer, 2026-12-01)):
   - `moq-json`: `window::{Group, Consumer, Decoder}`, `stream::{Consumer, Decoder}`.
   - `moq-mux`: `container::fmp4::Import`.
   - `moq-hls`: `Import`.
   - `moq-video`: `decode::Consumer`.
   - `moq-relay`: `Cache`, `cluster::Options`, `auth::Lease`.
-- **`UnwindSafe` / `RefUnwindSafe` lost**: `moq-mux` exports, `moq-tokio::Connection`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
+- **`UnwindSafe` / `RefUnwindSafe` lost**: `moq-mux` exports and `container::fmp4::Import`, `moq-tokio::{Connection, mdns::Discovery}`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
 
 ---
 
 ## 4. `MIGRATE.md` Cut Generation Checklist
 
+The landed-so-far pass (2026-11-30) audited every break through `18ec1af051`, by then including `#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`, `#9956`, `#9967`, and `#9970`, and wrote its corrections and missing notes per package in [`/migrate-0.22/`](/migrate-0.22/README.md), which resolves the drift listed below. The cut's delta pass starts there; see [the audit quest](/quest/m3/release/migrate-audit.md).
+
 When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `## <prev> -> <next>` section in each changed package's `MIGRATE.md` (58 files total), using each package's actual candidate version (`0.22` for shared-minor packages, `0.7` for `kio`, `0.8` for `qmux`, `0.4` for `@moq/qmux`, and the experimental version for `moq-archive` and `dart/moq`), from:
 
-1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `net-and-clock.md`, `binding-zero-timeouts.md`, `#9967`, and `#9956` settle.
+1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `#9969`, `binding-zero-timeouts.md`, `#9967`, and `#9956` settle.
 2. **Known `MIGRATE.md` drift to clean up** (tracked in `quest/m3/release/migrate-audit.md` and `quest/m3/release/cut.md`):
    - Collapse overturned `## Unreleased` entries (`used` -> `wanted` in `rs/moq-json` and `js/net`; drop dead `moq_auth::mesh`/`moq_crypto::sign` in `rs/moq-auth`; drop `route_key`/`export_keying_material` in `rs/moq-net`; update `#5803` moq-transport timestamp check; drop rind 0.3 `UnsupportedCpu` entries across 7 crates).
    - Add unmarked breaks: `#9529` (default `recv_group`/`recvGroup` order flipped to newest-first), `#6522` (`moq-cli`/`moq-gst` renames), `#7343`/`#8924` (NixOS `cluster.rootUrl` -> `cluster.connect`), removed `moq-transport` drafts (`14`-`17`, `19`, `21`), `moq-gst` removed `encoder` pad property, `moq-relay` removed `moq_relay_stale_datagrams_total`, `moq-cli` `--connect-once` removal & `MOQ_LISTEN_TLS_*` -> `MOQ_HLS_TLS_*`, `moq-webrtc` title/dead `wire::Source`, `moq-archive` v2 format (`#8932`), `rs/libmoq` & `c/moq` stale `moq_origin_route_prefix` names.

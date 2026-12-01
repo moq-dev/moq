@@ -66,10 +66,10 @@ async fn the_relay_and_client_exchange_implementations() {
 		let (session, driver) = moq_net::Client::new()
 			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().expect("lite-07").into())
 			.with_implementation("app/1 moq-net-rs/9")
-			.connect(moq_net::time::Instant::now(), transport)
+			.connect(moq_net::clock::Instant::now(), transport)
 			.await
 			.expect("client handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 
 		assert_eq!(
 			admit_next(&mut admissions).await.as_deref(),
