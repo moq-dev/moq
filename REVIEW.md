@@ -12,13 +12,13 @@ Repository-specific review rules for `moq` (extends Quest's shared review rules,
 
 Flag new or changed lifecycle code that breaks these (make bad combinations unrepresentable rather than checking them at runtime):
 
-- **One enum per lifecycle**: phases are one enum/union whose variants carry their data (like `PresentState` in `rs/moq-net/src/lite/session.rs` and `State` in `js/net/src/ietf/join.ts`). Flag flags/`Option`/errors beside an enum, duplicated terminal state, `.expect()`/call-order-dependent data, and one-shot handles taken before validation.
+- **One enum per lifecycle**: phases are one enum/union whose variants carry their data. Flag flags/`Option`/errors beside an enum, duplicated terminal state, `.expect()`/call-order-dependent data, and one-shot handles taken before validation.
 - **Terminal after the work**: mark finished/closed/answered only after fallible work (or record failure as terminal state). Use consuming methods like `finish(self)`. Flag "done" set before a fallible flush/write.
-- **One lock per value**: never guard one value with two locks or split across atomics (`CompletionState` in `rs/moq-gst/src/sink/session.rs`). Where a lock-free atomic mirrors locked state to avoid lock nesting (such as `Alive` in `rs/moq-net/src/model/group.rs`), publish it with `Release` before dropping the write guard that wakes waiters, and have paired `poll_*` checks read the same predicate.
+- **One lock per value**: never guard one value with two locks or split it across atomics. Where a lock-free atomic mirrors locked state to avoid lock nesting, publish it with `Release` before dropping the write guard that wakes waiters, and have paired `poll_*` checks read the same predicate.
 
 # Tests
 
-Flag unit tests waiting on the real clock in any language, even via `kio::clock` or `@moq/clock` (they still wait in real time until a paused/simulated/`Manual` clock is installed). Fix with a mocked clock or awaited event in every language's sibling test. Only tests driving real sockets, devices, or processes may opt out via `host_time()` / `hostTime()`.
+Flag unit tests waiting on the real clock in any language, including `kio::clock` or `@moq/clock` before a paused, simulated, or `Manual` clock is installed; fix every language's sibling test. Only tests driving real sockets, devices, or processes may opt out via `host_time()` / `hostTime()`.
 
 # Models
 
