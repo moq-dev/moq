@@ -49,7 +49,7 @@ binaries at `835737985`:
   (`crypto/provider.rs`), then `memcpy` +0.98M and the extra connection
   IDs' allocations and hash map growth.
 - The budget's tightest row is
-  `receive_lease_negotiated::paths_4/read/streams_1[packets_2]`: +7.40%
+  `receive_lease_negotiated::paths_4/read/streams_1[packets_2]`: +7.47%
   in the counted series as PR 9897 landed, and +8.10% in a symbolized
   build of an earlier head.
 
@@ -75,7 +75,7 @@ Recommended, open to review:
 
 ## Waiting
 
-- Maintainer: What should this pass bring a negotiated connection on one path down to? PR 9897 landed a first-pass budget against a one-path connection at the same commit, 8% more instructions per packet and per handshake 8% more at a path limit of 1 and 35% more at 4, and measured +4.3% to +7.4% per packet, +6.5% per handshake at limit 1, and +31% at 4. The Plan names where that goes.
+- Maintainer: What should this pass bring a negotiated connection on one path down to? PR 9897 landed a first-pass budget against a one-path connection at the same commit, 8% more instructions per packet and per handshake 8% more at a path limit of 1 and 35% more at 4, and measured +4.5% to +7.5% per packet, +6.7% per handshake at limit 1, and +32% at 4. The Plan names where that goes.
   - 4% per packet; per handshake 4% at limit 1 and 20% at 4 (Recommended) - half the first budget: promotion's copies and the reset tokens' HMACs are most of the handshake's cost, and the packet assembly, the sent-frame map, and the idle deadline most of the per-packet cost, each with a fix named above
   - 2% per packet; per handshake 2% at limit 1 and 10% at 4 - close to a connection that did not negotiate, likely needing the many-path packet assembly restructured rather than trimmed
   - No figure up front - the pass cuts what the attribution names and proposes the budget it reaches, as PR 9897 did
