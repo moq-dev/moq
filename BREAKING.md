@@ -117,7 +117,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 ### 3.1 Package Lifecycle & Versioning
 
-- **Shared minor `0.22.0`** (`RELEASE.md`): Every eligible published Rust, JS, Python, Kotlin, Swift, Go, C, C++, and OBS package aligns on `0.22.0`. Exempt / separate version lines: `kio` (`0.7.0`), `kio-macros`, `qmux` (`0.8.0` or next minor above `0.7.0`), `kuic` and `kongest` (first publish at `0.1.0`), `@moq/qmux` (`0.4.0` above `web-transport`'s `0.3.5`), `dart/moq` (experimental), `kopus` (pre-`opus-safe`), and `moq-archive` (stays on its `0.0.x` experimental line per `RELEASE.md`).
+- **Shared minor `0.22.0`** (`RELEASE.md`): Every eligible published Rust, JS, Python, Kotlin, Swift, Go, C, C++, and OBS package aligns on `0.22.0`. Exempt / separate version lines: `kio` (`0.7.0`), `kio-macros`, `qmux` (`0.8.0` or next minor above `0.7.0`), `kuic`, `kuic-sock`, and `kongest` (first publish at `0.1.0`), `@moq/qmux` (`0.4.0` above `web-transport`'s `0.3.5`), `dart/moq` (experimental), `kopus` (pre-`opus-safe`), and `moq-archive` (stays on its `0.0.x` experimental line per `RELEASE.md`).
 - **Retired / removed packages** (justified: folded into core or moved out of scope):
   - `moq-pattern` / `@moq/pattern` (`#9800`): Wildcards never crossed the wire; grants use `Prefix`/`Prefixes` directly inside `moq-net` and `@moq/net/prefix`.
   - `moq-flate` / `@moq/flate` (`#7046`): Compression moved onto `track::Info::compression` so every track (including JSON) shares one implementation.
@@ -125,9 +125,10 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-native`: Renamed to `moq-tokio` before this window; removed from workspace.
   - `moq-room` (Rust), `moq-wasm` / `@moq/wasm`: Unmaintained / replaced by native SDKs and pure-JS `@moq/net`.
   - `@moq/boy` (`#8446`): Moved to `demo/boy` (application demo, not a library).
+  - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
   - `moq-e2ee`: Now `publish = false` until the finished E2EE format lands in `m3`.
 - **Newly published packages** (free shape until `0.22.0` ships):
-  - Rust: `kongest`, `moq-crypto`, `kuic`, `kopus`, `moq-rtsp`, `moq-webrtc`.
+  - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kopus`, `moq-rtsp`, `moq-webrtc`.
   - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/stats`, `@moq/video`, `@moq/hang/cmaf`, `@moq/net/prefix`.
 
 ### 3.2 Wire Protocol, Catalog (`hang-04`), Stats & Archive Formats
@@ -141,7 +142,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 | `moq-archive` | Recording format v2 replaces v1 (`#8932`, incompatible with v1 and intermediate main v2-v4); `Info` non-exhaustive with `Option<Timescale>` (`#9924`). | Single self-describing segment format without dead datagram mode; v1 readers stay on release builds for old archives. |
 | `moq-stats` | Stats buckets published as per-root tracks with typed `Epoch` (`#7769`, `#9384`); `routes_refused` migrating to `routes.refused` (`#9969`). | Stops per-bucket stats from churning cluster-wide announces and removes wall-clock group seed hacks. |
 
-### 3.3 Core Networking & Runtime (`moq-net`, `@moq/net`, `kio`, `qmux`, `kuic`, `moq-tokio`, `moq-uring`, `moq-sock`, `@moq/clock`)
+### 3.3 Core Networking & Runtime (`moq-net`, `@moq/net`, `kio`, `qmux`, `kuic`, `moq-tokio`, `moq-uring`, `kuic-sock`, `@moq/clock`)
 
 - **`moq-net` (`0.3.24` -> `0.22.0`, 29 semver-checks lints)**:
   - *Poll-first `async` opt-in (`#7607`)*: `async` feature is off by default; core model exposes `poll_*` + explicit-time `origin::Driver` / `Driver`. **Justification**: enables deterministic simulation (`kio::sim`), `io_uring`, and zero-overhead non-Tokio embedding.
@@ -149,7 +150,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - *Subscriptions, ranges, delay, ordering (`#7597`, `#9130`, `#9196`, `#9529`, `#9719`)*: `Delay { min, max }`, per-range `Priority` and `Order` (default flipped to newest-first in `#9529`), `Ordered::next_group` yields groups and explicit gaps (`#9847`), `BroadcastConsumer::meta()`. **Justification**: unifies live, DVR, ABR, and HLS reads behind one subscription model without timers.
   - *Announcements & routing (`#7678`, `#7476`, `#9053`, `#9151`, `#9386`, `#9720`)*: `announce::Event::{Present, Absent}` (no `Start`/`Update`/`End`/`Restart`/`Takeover`), `origin.follow()` returns `Following`, `Route` handle owns publish/claim lifecycle, `Identity` replaces `Instance`, `origin::Config` owns forwarding, `Path` / `Prefix` / `Prefixes` live in `moq-net`. **Justification**: eliminates racy announce-driven reconnects and unifies static + dynamic publishing.
   - *Errors & cleanup (`#8931`, `#8955`, `#9029`, `#9362`)*: Socket endpoints moved to `kixel.ai`; unused exports pruned; returned event/item types `#[non_exhaustive]`; errors self-classify (`retry()`, `is_auth()`, `protocol()`). **Justification**: shrinks frozen public API and stops callers from matching on error variants.
-  - *API audit (`#9969`)*: `Error::{Cancel, NotFound, Unauthorized, Old, Evicted}` folded into `Error::Stream` (`Lagged` stays local), `Grant::expires` -> `Option<Wall>`, `moq_net::time` -> `moq_net::clock`, `Versions::all()` -> `default()`, `MAX_PARTS` enforcement, `Admission` moved out to `moq-sock` (re-exported by `moq-tokio`). **Justification**: resolves the last Rust/JS inversions before freeze.
+  - *API audit (`#9969`)*: `Error::{Cancel, NotFound, Unauthorized, Old, Evicted}` folded into `Error::Stream` (`Lagged` stays local), `Grant::expires` -> `Option<Wall>`, `moq_net::time` -> `moq_net::clock`, `Versions::all()` -> `default()`, `MAX_PARTS` enforcement, `Admission` moved out to `kuic-sock` (re-exported by `moq-tokio`). **Justification**: resolves the last Rust/JS inversions before freeze.
 - **`@moq/net` (`0.4.8` -> `0.22.0`)**:
   - Mirrors `moq-net` across all of the above: `appendGroup(frame)` / `createGroup(frame)`, `dropGroups`, ranges + `Delay`, `Announce` `Present`/`Absent`, `Identity`, `Prefix`/`Prefixes` (`@moq/net/prefix`), awaitable requests (`#8953`), `bigint` group IDs (`#7681`), time types moved to `@moq/clock`, unused internals pruned (`#8929`).
   - *API audit (`#9969`)*: 0-based `SessionCode.app`/`StreamCode.app`, rename root `Error` namespace so it stops shadowing global `Error`, `Duration | null` timeouts, hide `@internal` exports, an unscaled `Time.Timestamp`'s `value` is `0` (its exact key is `key`).
@@ -159,8 +160,9 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - Moved back into `rs/kio` (`#9770`), opt-in `async` feature (`#7506`), `same_channel` -> `is_clone`, `Producer::close() -> Result<(), Closed>`, `ProducerWeak`/`ConsumerWeak` -> `ProducerPassive`/`ConsumerPassive` (`passive()`, `consume_passive()`, `#9931` + `#9964`).
 - **`qmux` (`0.7.0` -> `0.8.0`, exempt) & `@moq/qmux` (`0.4.0`, exempt)**:
   - Caller-spawned session driver (`#7494`), credit leasing & flow control (`#7624`), `uds` -> `unix`, `tls::Server` ALPN builders, `Error::ConnectionClosed` -> `ApplicationClosed`, `handshake_timeout: Some(ZERO)` refused (`#9931`). **Justification**: aligns transport error vocabulary with `kuic` and eliminates hidden spawned tasks.
-- **`moq-tokio` (`0.19.38` -> `0.22.0`) & `moq-uring` (`0.0.26` -> `0.22.0`) & `moq-sock` (`0.2.0` -> `0.22.0`)**:
-  - Switched cryptography from `aws-lc-rs` to pure-Rust `rind` (`#7873`, `#8432`); dropped `iroh` (`#7345`); always compiles network stack + `qlog` (`#8852`, `#8853`); added default features `env-filter`, `watch`, `toml` for FFI size trimming (`#9900`); timeouts become `Option<cli::Bound>` refusing `0s` (`#9931`); `Request::reject` sync (`#9931`); `qmux` leaks hidden (`websocket::SocketStats`, `tcp::Listener` private); `moq-sock` ICMP error queue removed (`#8957`). **Justification**: smaller native SDKs, pure-Rust TLS, explicit `none` vs zero timeouts, zero transport leaks.
+- **`moq-tokio` (`0.19.38` -> `0.22.0`) & `moq-uring` (`0.0.26` -> `0.22.0`) & `moq-sock` `0.2.0` -> `kuic-sock` `0.1.0` (exempt)**:
+  - Switched cryptography from `aws-lc-rs` to pure-Rust `rind` (`#7873`, `#8432`); dropped `iroh` (`#7345`); always compiles network stack + `qlog` (`#8852`, `#8853`); added default features `env-filter`, `watch`, `toml` for FFI size trimming (`#9900`); timeouts become `Option<cli::Bound>` refusing `0s` (`#9931`); `Request::reject` sync (`#9931`); `qmux` leaks hidden (`websocket::SocketStats`, `tcp::Listener` private); `kuic-sock` ICMP error queue removed (`#8957`). **Justification**: smaller native SDKs, pure-Rust TLS, explicit `none` vs zero timeouts, zero transport leaks.
+  - `moq-sock` is renamed in place to `kuic-sock` (`kuic_sock`), kuic's socket layer on its own version line; `moq-tokio`'s `Workers::from_group` and `Workers::sockets` name `kuic_sock::shard::Bound`. `just api-diff` looks up baselines by crate name, so the cut compares `kuic-sock` against `moq-sock` `0.2.0` by hand. **Justification**: groups the crate with `kuic` and never publishes a `moq-sock` `0.22.0`; `moq-sock` gets a pointer release instead.
 
 ### 3.4 Auth & Stats (`moq-auth`, `@moq/auth`, `moq-stats`, `@moq/stats`)
 

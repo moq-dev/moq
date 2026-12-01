@@ -4059,7 +4059,7 @@
 						"seconds": 0.11
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": " build-script",
 						"features": [],
@@ -4349,7 +4349,7 @@
 						"seconds": 0.16
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": " build-script (run)",
 						"features": [],
@@ -4783,7 +4783,7 @@
 						"seconds": 4.1
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": "",
 						"features": [],
@@ -7731,7 +7731,7 @@
 						"seconds": 0.12
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": " build-script",
 						"features": [],
@@ -8021,7 +8021,7 @@
 						"seconds": 0.15
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": " build-script (run)",
 						"features": [],
@@ -8455,7 +8455,7 @@
 						"seconds": 3.6
 					},
 					{
-						"name": "moq-sock",
+						"name": "kuic-sock",
 						"version": "0.2.0",
 						"target": "",
 						"features": [],

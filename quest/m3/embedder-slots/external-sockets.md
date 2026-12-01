@@ -39,23 +39,23 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `quic: crate::quic::Config` settings field), serving the caller's socket
     for single-socket QUIC when set (including for `--cluster-listen`).
   - Keep `moq_tokio::worker::Workers` and `Group` (and their existing
-    infallible `sockets(&self) -> &moq_sock::shard::Bound` accessors at
+    infallible `sockets(&self) -> &kuic_sock::shard::Bound` accessors at
     `rs/moq-tokio/src/worker/group.rs:168,315`) unchanged for relay-managed
-    `moq-sock::shard` groups. Add a distinct additive worker group type
+    `kuic-sock::shard` groups. Add a distinct additive worker group type
     (for example `ExternalWorkers` / `ExternalGroup` on Linux) sharing the
     internal `Worker` / `Member` / `Spawner` serving machinery to accept
     caller-supplied `Vec<std::net::UdpSocket>` paired with the per-worker
     `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback from
     `cid-generator.md` (invoked with `(worker_index, None)`; fail loud if the
     vector is empty, if sockets do not share one local address, or if no
-    generator is supplied) in place of calling `moq_sock::shard::bind`.
+    generator is supplied) in place of calling `kuic_sock::shard::bind`.
 - **`moq-uring` and `rs/moq-relay/src/uring.rs`**:
   - Allow `io_uring` relay workers to accept caller-supplied
     `Vec<std::net::UdpSocket>` from the shared socket source paired with the
     same per-worker `CidGenerator` callback (invoked with `(worker_index, None)`;
     fail loud if empty, if sockets do not share one local address, or if no
     generator is supplied, and set `grease_quic_bit = false`) in place of
-    binding a `moq_sock::shard` group itself.
+    binding a `kuic_sock::shard` group itself.
   - When external `io_uring` worker sockets are supplied, resolve the group's
     local address from those pre-bound sockets before checking `listen.bind`,
     so both `Config::check_runtime` (`rs/moq-relay/src/config.rs:416`) and
@@ -82,7 +82,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
       `config.handoff.socket.is_some()` while any external socket is supplied,
       fail loud before opening the handoff socket).
     - Unlike predecessor handoff (which is Linux-only, exports cloned fds for a
-      successor, attaches `moq-sock::shard` steering, and silently drops
+      successor, attaches `kuic-sock::shard` steering, and silently drops
       unconsumed predecessor sockets across config changes), the external
       source works cross-platform for single-socket UDP, TCP, and Unix
       listeners (with worker vectors Linux-only), skips fd exports and shard

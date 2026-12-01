@@ -62,7 +62,7 @@ mdns-sd = { workspace = true }
 # Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
-moq-sock = { workspace = true }
+kuic-sock = { workspace = true }
 notify = { version = "9", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"

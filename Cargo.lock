@@ -3799,6 +3799,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuic-sock"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bench-harness",
+ "cfg_aliases",
+ "core_affinity",
+ "futures",
+ "kio",
+ "libc",
+ "nix 0.32.0",
+ "rand 0.10.4",
+ "socket2 0.6.5",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-test",
+ "windows-sys 0.61.2",
+ "workspace-hack",
+]
+
+[[package]]
+name = "kuic-sock-fuzz"
+version = "0.0.0"
+dependencies = [
+ "kuic-sock",
+ "libfuzzer-sys",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4672,11 +4701,11 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "moq-auth",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-stats",
  "moq-tokio",
  "moq-uring",
@@ -4788,35 +4817,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-sock"
-version = "0.2.0"
-dependencies = [
- "arc-swap",
- "bench-harness",
- "cfg_aliases",
- "core_affinity",
- "futures",
- "kio",
- "libc",
- "nix 0.32.0",
- "rand 0.10.4",
- "socket2 0.6.5",
- "thiserror 2.0.21",
- "tracing",
- "tracing-test",
- "windows-sys 0.61.2",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-sock-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-sock",
-]
-
-[[package]]
 name = "moq-srt"
 version = "0.3.11"
 dependencies = [
@@ -4875,12 +4875,12 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "mdns-sd",
  "moq-crypto",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-tokio",
  "notify",
  "pem",
@@ -4958,11 +4958,11 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "moq-crypto",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-tokio",
  "moq-uring",
  "nix 0.32.0",

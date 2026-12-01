@@ -1,4 +1,4 @@
-# The libFuzzer harness for moq-sock's receive control-message walk. `just rs fuzz sock_cmsg`
+# The libFuzzer harness for kuic-sock's receive control-message walk. `just rs fuzz sock_cmsg`
 # drives it, and nightly.yml runs it for five minutes.
 #
 # A workspace member so it shares the root lockfile, which is the only thing that
@@ -6,11 +6,11 @@
 # excluded from every gate that means "all of it" instead: libFuzzer needs a nightly
 # toolchain and sanitizer flags, so nothing in `check` or `test` may compile it.
 #
-# The target body lives in `moq-sock`'s `udp::fuzz` module, not here: the walk is
+# The target body lives in `kuic-sock`'s `udp::fuzz` module, not here: the walk is
 # private, and sharing the body is what lets the crate's own tests replay the corpus
 # on stable and under Miri.
 [package]
-name = "moq-sock-fuzz"
+name = "kuic-sock-fuzz"
 version = "0.0.0"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -29,7 +29,7 @@ bench = false
 
 [dependencies]
 libfuzzer-sys = "0.4"
-moq-sock = { workspace = true, features = ["fuzz"] }
+kuic-sock = { workspace = true, features = ["fuzz"] }
 
 [lints]
 workspace = true

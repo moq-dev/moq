@@ -20,7 +20,7 @@ doing nothing).
   keeping the last working code so released `moq-video` versions still
   build; confirm all three are on crates.io here.
 - Pointer patch for `moq-sock`, renamed in place to `kuic-sock` before the
-  cut ([kuic-sock](/quest/m2/kuic-sock.md)): start from the latest published
+  cut ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)): start from the latest published
   `moq-sock` tag (0.2.0), not the pre-rename checkout, and change only the
   patch version, README, and package description, so a fresh resolution for
   released `moq-tokio` still finds the API it calls.

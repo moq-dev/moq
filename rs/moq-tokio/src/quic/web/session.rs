@@ -1189,12 +1189,12 @@ mod tests {
 			&self,
 			cx: &mut Context<'_>,
 			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [moq_sock::udp::RecvMeta],
+			meta: &mut [kuic_sock::udp::RecvMeta],
 		) -> Poll<io::Result<usize>> {
 			self.inner.poll_recv(cx, bufs, meta)
 		}
 
-		fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 			if self.gate.blocked.load(Ordering::SeqCst) {
 				self.gate.attempted.notify_one();
 				return Err(io::ErrorKind::WouldBlock.into());
