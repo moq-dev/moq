@@ -14158,10 +14158,10 @@ mod serve_group_test {
 				let (msg, size) = lite::SubscribeResponse::decode_slice(buf, version).unwrap();
 				buf = &buf[size..];
 				if let lite::SubscribeResponse::Drop(drop) = msg {
-					dropped.push(drop.groups);
+					dropped.push((drop.groups.start, drop.groups.end));
 				}
 			}
-			assert_eq!(dropped, [0..1], "{version:?}");
+			assert_eq!(dropped, [(0, 1)], "{version:?}");
 		}
 	}
 
