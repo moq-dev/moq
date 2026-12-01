@@ -2213,7 +2213,9 @@ mod tests {
 			stats,
 			nodes: None,
 			refusals: Some(refusals),
-			pool: Some(moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024))),
+			pool: Some(moq_net::cache::Pool::new(
+				moq_net::cache::Config::default().with_capacity(1024),
+			)),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
 			#[cfg(uring)]
