@@ -550,14 +550,14 @@ interface Presented extends Advertised {
 	readonly lost?: () => boolean;
 }
 
-/** A table mutation invalidates the shared route snapshot before its async notification. */
-class VersionedSignal<T> extends Signal<T> {
-	version = 0;
-
-	override set(value: T, force?: true): void {
-		this.version++;
-		super.set(value, force);
-	}
+/** What one announcement listing presents of the candidate table. */
+interface ListingView {
+	/** Where the absolute `path` presents, relative to the listing's root; undefined if nowhere. */
+	key(path: Path.Valid): Path.Valid | undefined;
+	/** Every path the listing presents, in the table's order. */
+	all(): Map<Path.Valid, Presented>;
+	/** What the listing presents now where the absolute `path` {@link key}s, undefined if nothing. */
+	at(path: Path.Valid): Presented | undefined;
 }
 
 // Which routes a listing reports relative to each listed prefix: those at or beneath it, those
@@ -608,20 +608,49 @@ class OriginState {
 	// received entry back to a peer, which is what makes an origin shared by both
 	// directions echo-free.
 	created = new Map<Path.Valid, Created>();
-	local = new VersionedSignal(new Map<Path.Valid, broadcast.Consumer>());
-	advertisedLocal = new VersionedSignal(new Map<Path.Valid, WireRoute>());
-	routes = new VersionedSignal(new Map<Path.Valid, RouteEntry[]>());
+	local = new Signal(new Map<Path.Valid, broadcast.Consumer>());
+	advertisedLocal = new Signal(new Map<Path.Valid, WireRoute>());
+	routes = new Signal(new Map<Path.Valid, RouteEntry[]>());
 
-	#snapshotVersion = "";
-	#snapshot: ReadonlyMap<Path.Valid, readonly Candidate[]> = new Map();
+	// The candidate table announcement listings share, rebuilt only at the paths a write
+	// {@link changed}, so an announce costs its own path however many routes the origin holds.
+	#snapshot = new Map<Path.Valid, readonly Candidate[]>();
+	#stale = new Set<Path.Valid>();
+	// Each open listing's changed paths it has yet to present.
+	#listings = new Set<Set<Path.Valid>>();
 
-	/** Build one candidate table per mutation, shared by announcement watchers. */
-	snapshot(): ReadonlyMap<Path.Valid, readonly Candidate[]> {
-		const version = `${this.local.version}/${this.advertisedLocal.version}/${this.routes.version}`;
-		if (version !== this.#snapshotVersion) {
-			this.#snapshot = this.candidates();
-			this.#snapshotVersion = version;
+	/**
+	 * Record that the candidates at `paths` changed. Every write to `local`, `advertisedLocal`,
+	 * `routes`, or a filed entry's route calls this before its notification lands.
+	 */
+	changed(...paths: Path.Valid[]): void {
+		for (const path of paths) {
+			this.#stale.add(path);
+			for (const pending of this.#listings) pending.add(path);
 		}
+	}
+
+	/** Collect the paths {@link changed} from now on, for one listing, until the returned dispose. */
+	listen(): [Set<Path.Valid>, Dispose] {
+		const pending = new Set<Path.Valid>();
+		this.#listings.add(pending);
+		return [pending, () => this.#listings.delete(pending)];
+	}
+
+	/** Drop the candidate table along with the tables it reads, once the origin closes. */
+	clearSnapshot(): void {
+		this.#snapshot.clear();
+		this.#stale.clear();
+	}
+
+	/** The candidate table, shared by announcement listings, current as of every {@link changed} write. */
+	snapshot(): ReadonlyMap<Path.Valid, readonly Candidate[]> {
+		for (const path of this.#stale) {
+			const list = this.#candidatesAt(path);
+			if (list.length > 0) this.#snapshot.set(path, list);
+			else this.#snapshot.delete(path);
+		}
+		this.#stale.clear();
 		return this.#snapshot;
 	}
 
@@ -633,35 +662,39 @@ class OriginState {
 	 */
 	candidates(skip?: (entry: RouteEntry) => boolean): Map<Path.Valid, Candidate[]> {
 		const out = new Map<Path.Valid, Candidate[]>();
-		for (const [path, entries] of this.routes.peek()) {
-			const list: Candidate[] = [];
-			for (const entry of entries) {
-				if (skip?.(entry)) continue;
-				list.push({
-					ref: entry.ref,
-					route: entry.route.peek(),
-					exact: false,
-					lost: () => entry.lost,
-				});
-			}
+		const routes = this.routes.peek();
+		for (const path of routes.keys()) {
+			const list = this.#candidatesAt(path, skip);
 			if (list.length > 0) out.set(path, list);
 		}
-		const advertised = this.advertisedLocal.peek();
-		for (const [path, front] of this.local.peek()) {
-			const local = {
-				ref: front,
-				route: advertised.get(path) ?? WireRoute.default,
-				exact: true,
-			};
-			const list = out.get(path);
-			if (list) list.push(local);
-			else out.set(path, [local]);
-		}
-		for (const list of out.values()) {
-			// Stable, so equal routes keep the table's newest-first order.
-			if (list.length > 1) list.sort(compareCandidates);
+		for (const path of this.local.peek().keys()) {
+			if (!routes.has(path)) out.set(path, this.#candidatesAt(path));
 		}
 		return out;
+	}
+
+	#candidatesAt(path: Path.Valid, skip?: (entry: RouteEntry) => boolean): Candidate[] {
+		const list: Candidate[] = [];
+		for (const entry of this.routes.peek().get(path) ?? []) {
+			if (skip?.(entry)) continue;
+			list.push({
+				ref: entry.ref,
+				route: entry.route.peek(),
+				exact: false,
+				lost: () => entry.lost,
+			});
+		}
+		const front = this.local.peek().get(path);
+		if (front) {
+			list.push({
+				ref: front,
+				route: this.advertisedLocal.peek().get(path) ?? WireRoute.default,
+				exact: true,
+			});
+		}
+		// Stable, so equal routes keep the table's newest-first order.
+		if (list.length > 1) list.sort(compareCandidates);
+		return list;
 	}
 
 	// Originated advertisements sessions should forward: exact-path announces plus
@@ -1728,6 +1761,7 @@ export class Producer implements Table {
 		this.#state.advertisedLocal.mutate((advertised) => {
 			advertised.set(path, route);
 		});
+		this.#state.changed(path);
 		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
@@ -1740,6 +1774,7 @@ export class Producer implements Table {
 		this.#state.advertisedLocal.mutate((advertised) => {
 			advertised.delete(path);
 		});
+		this.#state.changed(path);
 		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
@@ -1836,6 +1871,7 @@ export class Producer implements Table {
 					else routes.set(at, [entry]);
 				}
 			});
+			this.#state.changed(...filed.map(({ at }) => at));
 			// Newest at each filing, so newest across them too, as Rust files a new entry each time.
 			receive(ref);
 			inserted = true;
@@ -1856,6 +1892,7 @@ export class Producer implements Table {
 						if (entries.length === 0) routes.delete(at);
 					}
 				});
+				this.#state.changed(...filed.map(({ at }) => at));
 			}
 			server();
 			refresh();
@@ -1910,6 +1947,7 @@ export class Producer implements Table {
 					entries.unshift(entry);
 				}
 			});
+			this.#state.changed(...filed.map(({ at }) => at));
 			refresh();
 		};
 
@@ -2110,6 +2148,7 @@ export class Producer implements Table {
 			}
 			return new Map();
 		});
+		this.#state.clearSnapshot();
 		// A hidden or withdrawn prefix route is out of the table but its handler still waits.
 		for (const server of this.#state.servers) server.close(abort);
 		this.#state.servers.clear();
@@ -2766,14 +2805,21 @@ export class Consumer implements Reader {
 		return consumer;
 	}
 
-	/** The routes visible to one announcement watcher. */
-	#listed(listed: Path.Prefixes, hidden: boolean, reach: Reach): Map<Path.Valid, Presented> {
-		const next = new Map<Path.Valid, Presented>();
+	/** What one announcement listing presents of the table, by path or in full. */
+	#view(listed: Path.Prefixes, hidden: boolean, reach: Reach): ListingView {
 		const root = this.#scope.root;
 		const heads = listed.toArray().map((member) => member.text as Path.Valid);
-		// Every prefix at or above the root presents as the empty path, where the claims covering the
-		// root compete as one tier, as a request beneath the root resolves.
-		const atRoot: Filed<Candidate>[] = [];
+		// Every candidate is a claim on the subtree it is filed at, a broadcast included, so a
+		// covering reader sees each one whose subtree overlaps its scope, as Rust's cursor does.
+		// The sorted members turn away a path nowhere near them before the scan.
+		const seen = (path: Path.Valid) =>
+			listed.overlaps(path) &&
+			heads.some(
+				(head) =>
+					((reach !== "above" && Path.hasPrefix(head, path)) ||
+						(reach !== "beneath" && Path.hasPrefix(path, head))) &&
+					(hidden || !hiddenBelow(head, path)),
+			);
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			// Draining is this node's selection state: readers, and the peers a relay forwards to, see
@@ -2781,45 +2827,74 @@ export class Consumer implements Reader {
 			route: entry.route.draining === undefined ? entry.route : { ...entry.route, draining: undefined },
 			lost: entry.lost,
 		});
-		for (const [path, candidates] of this.#state.snapshot()) {
-			// Every candidate is a claim on the subtree it is filed at, a broadcast included, so a
-			// covering reader sees each one whose subtree overlaps its scope, as Rust's cursor does.
-			const seen = heads.some(
-				(head) =>
-					((reach !== "above" && Path.hasPrefix(head, path)) ||
-						(reach !== "beneath" && Path.hasPrefix(path, head))) &&
-					(hidden || !hiddenBelow(head, path)),
-			);
-			if (!seen) continue;
-			const relative = Path.stripPrefix(root, path);
-			if (relative === null || relative === Path.empty()) {
-				if (relative === null && !Path.hasPrefix(path, root)) continue;
-				const depth = Path.parts(path).length;
-				candidates.forEach((candidate, order) => {
-					// Hold the empty path's place in the order the snapshot lists its first claim.
-					if (atRoot.length === 0) next.set(Path.empty(), present(candidate));
-					atRoot.push({
-						prefix: path,
-						depth,
-						order,
-						arrival: arrival(candidate.ref),
-						candidate,
-						route: candidate.route,
-					});
+		// Every prefix at or above the root presents as the empty path, where the claims covering the
+		// root compete as one tier, as a request beneath the root resolves.
+		const file = (atRoot: Filed<Candidate>[], path: Path.Valid, candidates: readonly Candidate[]) => {
+			const depth = Path.parts(path).length;
+			candidates.forEach((candidate, order) => {
+				atRoot.push({
+					prefix: path,
+					depth,
+					order,
+					arrival: arrival(candidate.ref),
+					candidate,
+					route: candidate.route,
 				});
-				continue;
-			}
-			// The preferred candidate wins, unless a higher epoch of its identity supersedes it.
-			const entry = firstEligible(candidates, () => true);
-			if (entry) next.set(relative, present(entry));
-		}
+			});
+		};
 		// Hashed on the root, as a request for it resolves. A broadcast above the root serves only
 		// its own path, so a tier-mate that serves the root ranks ahead of it, as `presented` ranks them.
-		const best = bestOfTier(root, atRoot, {
-			serves: (entry) => !entry.candidate.exact || entry.prefix === root,
-		});
-		if (best) next.set(Path.empty(), present(best.candidate));
-		return next;
+		const best = (atRoot: Filed<Candidate>[]) => {
+			const best = bestOfTier(root, atRoot, {
+				serves: (entry) => !entry.candidate.exact || entry.prefix === root,
+			});
+			return best && present(best.candidate);
+		};
+		// Where an absolute path presents: beneath the root by its relative path, at or above it as
+		// the empty path, and anywhere else not at all.
+		const key = (path: Path.Valid): Path.Valid | undefined => {
+			const relative = Path.stripPrefix(root, path);
+			if (relative !== null) return relative;
+			return Path.hasPrefix(path, root) ? Path.empty() : undefined;
+		};
+		return {
+			key,
+			all: () => {
+				const next = new Map<Path.Valid, Presented>();
+				const atRoot: Filed<Candidate>[] = [];
+				for (const [path, candidates] of this.#state.snapshot()) {
+					if (!seen(path)) continue;
+					const relative = key(path);
+					if (relative === undefined) continue;
+					if (relative === Path.empty()) {
+						// Hold the empty path's place in the order the snapshot lists its first claim.
+						if (atRoot.length === 0) next.set(Path.empty(), present(candidates[0]));
+						file(atRoot, path, candidates);
+						continue;
+					}
+					// The preferred candidate wins, unless a higher epoch of its identity supersedes it.
+					const entry = firstEligible(candidates, () => true);
+					if (entry) next.set(relative, present(entry));
+				}
+				const root = best(atRoot);
+				if (root) next.set(Path.empty(), root);
+				return next;
+			},
+			at: (path) => {
+				const snapshot = this.#state.snapshot();
+				if (key(path) !== Path.empty()) {
+					const candidates = snapshot.get(path);
+					const entry = candidates && seen(path) ? firstEligible(candidates, () => true) : undefined;
+					return entry && present(entry);
+				}
+				const atRoot: Filed<Candidate>[] = [];
+				for (const prefix of coveringPrefixes(root)) {
+					const candidates = snapshot.get(prefix);
+					if (candidates && seen(prefix)) file(atRoot, prefix, candidates);
+				}
+				return best(atRoot);
+			},
+		};
 	}
 
 	async #runAnnounced(
@@ -2828,27 +2903,47 @@ export class Consumer implements Reader {
 		hidden: boolean,
 		reach: Reach,
 	): Promise<void> {
+		const view = this.#view(listed, hidden, reach);
+		// The paths written since the last wake: only those can change what this listing presents.
+		const [pending, unlisten] = this.#state.listen();
 		// Keyed by the presented path (from the origin, not the scope), valued by ref
 		// plus route. Diffing the identity rather than mere presence means a republish emits a
 		// restart; a re-price of the same identity emits an update.
-		let active = new Map<Path.Valid, Presented>();
+		let active: Map<Path.Valid, Presented> | undefined;
 
 		try {
 			for (;;) {
 				if (this.#state.closed.peek() !== undefined) break;
 
-				const next = this.#listed(listed, hidden, reach);
+				// The whole table once, then each changed path as presented now, or undefined once gone.
+				let next: Map<Path.Valid, Presented | undefined>;
+				if (active === undefined) {
+					active = new Map();
+					next = view.all();
+				} else {
+					next = new Map();
+					for (const path of pending) {
+						const relative = view.key(path);
+						if (relative !== undefined && !next.has(relative)) next.set(relative, view.at(path));
+					}
+				}
+				pending.clear();
 
-				for (const [path, snap] of active) {
-					if (!next.has(path))
+				for (const [path, snap] of next) {
+					const prev = active.get(path);
+					if (prev && !snap)
 						producer.append({
 							prefix: path,
-							kind: snap.lost?.() ? "offline" : "end",
-							route: snap.route,
+							kind: prev.lost?.() ? "offline" : "end",
+							route: prev.route,
 						});
 				}
 				for (const [path, snap] of next) {
 					const prev = active.get(path);
+					if (!snap) {
+						active.delete(path);
+						continue;
+					}
 					if (!prev) {
 						producer.append({ prefix: path, kind: "start", route: snap.route });
 					} else if (!sameIdentity(prev, snap)) {
@@ -2856,8 +2951,8 @@ export class Consumer implements Reader {
 					} else if (!routesEqual(prev.route, snap.route)) {
 						producer.append({ prefix: path, kind: "update", route: snap.route });
 					}
+					active.set(path, snap);
 				}
-				active = next;
 
 				// Synced once no session is still delivering an initial set this stream could
 				// list: one under a hidden segment holds only a reader that opts in.
@@ -2888,6 +2983,8 @@ export class Consumer implements Reader {
 			}
 		} catch {
 			// The reader closed between the check and an append; nothing left to do.
+		} finally {
+			unlisten();
 		}
 		producer.close();
 	}
