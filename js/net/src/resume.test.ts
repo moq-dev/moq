@@ -3345,7 +3345,7 @@ test("a replacement that answers and then aborts before its first group leaves t
 	expect(drain(sub)).toEqual([0n]);
 
 	await swap();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -3369,7 +3369,7 @@ test("a replacement that aborts before any group was held leaves the incumbent s
 	await settle();
 
 	await swap();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -3424,7 +3424,7 @@ test("a replacement that aborts before its first group after the incumbent finis
 	await swap();
 	ta.write(1n);
 	ta.producer.finish();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	const groups: bigint[] = [];
 	for (let group = await sub.recvGroup(); group; group = await sub.recvGroup()) {
@@ -3451,7 +3451,7 @@ test("readers owed nothing below the incumbent's end end cleanly when the replac
 	const joiner = active.track("seq").subscribe();
 	await settle();
 	ta.producer.finish();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 
 	// Time 3 falls in group 1, the incumbent's latest, so the later reader takes it as the Rust does.
@@ -3481,7 +3481,7 @@ test("a reader joining before the replacement delivers keeps the incumbent when 
 	await swap();
 	const joiner = active.track("seq").subscribe();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3509,8 +3509,8 @@ test("a reader joining after two undelivered replacements keeps the incumbent wh
 	await settle();
 	const joiner = active.track("seq").subscribe();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode(64)));
-	tc.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
+	tc.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3534,7 +3534,7 @@ test("a fork made before the replacement delivers keeps the incumbent when the r
 	await swap();
 	const fork = sub.fork();
 	await settle();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.write(1n);
 	await settle();
@@ -3555,7 +3555,7 @@ test("a serving copy that declares an end and then aborts short of it keeps the 
 	ta.producer.finishAt({ group: 1n, frame: 0 });
 	const group = await sub.recvGroup();
 	group?.close();
-	ta.producer.abort(new StreamError(StreamCode(64)));
+	ta.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	await expect(sub.recvGroup()).rejects.toThrow("64");
 
@@ -3575,7 +3575,7 @@ test("waiting for the end of a track whose replacement aborts before its first g
 	await swap();
 	const finished = sub.finished();
 	finished.catch(() => {});
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	ta.producer.finish();
 	await expect(finished).resolves.toEqual({ group: 1n, frame: 0 });
@@ -3604,7 +3604,7 @@ test("a replacement that delivered is not undone by a reader whose window skippe
 	tb.write(1n);
 	await settle();
 	expect(drain(first)).toEqual([1n]);
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(() => drain(later)).toThrow("64");
 	ta.write(2n);
@@ -3631,7 +3631,7 @@ test("a replacement that aborts before its first group after the front concludes
 	await settle();
 	// No front is left to replace the replacement, but the incumbent still feeds the track.
 	front.conclude();
-	tb.producer.abort(new StreamError(StreamCode(64)));
+	tb.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	expect(sub.closed.peek()).toBeUndefined();
 
@@ -4976,7 +4976,7 @@ for (const fails of [true, false]) {
 			expect(await isPending(read)).toBe(true);
 			expect(tb.producer.demand().wanted.peek()).not.toBeUndefined();
 
-			const cut = new StreamError(StreamCode(70), { message: "cut" });
+			const cut = new StreamError(StreamCode.app(6), { message: "cut" });
 			if (terminal === "drop") hooks.dropTrackGroups(tb.producer, 0n, 1n, { error: cut });
 			else tb.producer.abort(cut);
 			expect(await isPending(read)).toBe(false);
@@ -5013,7 +5013,7 @@ test("a resumed reader reports a drop once and still serves a late group", async
 	// A route failing is no verdict: another route may still deliver the group.
 	hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.SessionClosed) });
 	expect(recvDisposition(sub)).toBe("idle");
-	hooks.dropTrackGroups(ta.producer, 2n, 4n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+	hooks.dropTrackGroups(ta.producer, 2n, 4n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 	expect(recvDisposition(sub)).toEqual([2n, 4n, 70]);
 	expect(recvDisposition(sub)).toBe("idle");
 	// Re-created under a run already reported dropped.
@@ -5048,7 +5048,7 @@ test("a route copy's record folds while the reader returns only gaps", () => {
 	try {
 		ta.write(0n);
 		expect(ordered.tryNextItem()).toMatchObject({ kind: "group" });
-		const cut = new StreamError(StreamCode(70), { message: "cut" });
+		const cut = new StreamError(StreamCode.app(6), { message: "cut" });
 		for (let i = 1n; i <= 1000n; i++) {
 			// A drop and a skip apart, so each would be a run of its own in the copy's record.
 			hooks.dropTrackGroups(ta.producer, 2n * i - 1n, 2n * i, { error: cut });
@@ -5139,7 +5139,7 @@ test("a drop of the boundary group a replaced copy holds is no verdict", async (
 		front.serve(b.consume());
 		await settle();
 		// Only the new route gave group 1 up; the old one holds it.
-		hooks.dropTrackGroups(tb.producer, 1n, 2n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+		hooks.dropTrackGroups(tb.producer, 1n, 2n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 		expect(recvDisposition(sub)).toBe(1n);
 		expect(recvDisposition(sub)).toBe("idle");
 		tb.write(2n);
@@ -5213,7 +5213,7 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 	await settle();
 	expect(recvDisposition(sub)).toBe(2n);
 	// No verdict: the copy b replaced may still deliver group 1.
-	hooks.dropTrackGroups(tb.producer, 1n, 2n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+	hooks.dropTrackGroups(tb.producer, 1n, 2n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 	expect(recvDisposition(sub)).toBe("idle");
 	front.serve(c.consume());
 	await settle();
@@ -5241,7 +5241,7 @@ test("a front serving another front reports the inner serving route's drop", asy
 	const sub = outer.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 	ta.write(0n);
 	expect(recvDisposition(sub)).toBe(0n);
-	hooks.dropTrackGroups(ta.producer, 1n, 3n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+	hooks.dropTrackGroups(ta.producer, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 	expect(recvDisposition(sub)).toEqual([1n, 3n, 70]);
 	expect(recvDisposition(sub)).toBe("idle");
 	// Re-created under a run already reported dropped.
@@ -5934,7 +5934,7 @@ test("a replacement after a park that aborts before any group leaves the parked 
 		front.park();
 		front.serve(sources[1].consume());
 		await settle();
-		tb.producer.abort(new StreamError(StreamCode(64)));
+		tb.producer.abort(new StreamError(StreamCode.app(0)));
 		await settle();
 		expect(sub.closed.peek()).toBeUndefined();
 		ta.write(1n);
@@ -6963,7 +6963,7 @@ test("a routed track's errored end outlives the copy that declared it", async ()
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe();
 	ta.write(0n);
-	const failed = new StreamError(StreamCode(71));
+	const failed = new StreamError(StreamCode.app(7));
 	ta.producer.fail(failed);
 	const group = await sub.recvGroup();
 	expect(group?.start).toBe(0n);
@@ -7018,7 +7018,7 @@ test("an end a replaced copy declared holds across a swap", async () => {
 
 	// A copy declaring another end leaves the first one, and its error with it.
 	// Past its live edge, which only a received copy declares with an error.
-	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode(70), { message: "other" }));
+	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
 	await settle();
 	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
@@ -7755,7 +7755,7 @@ test("a fetch its route already answered continues the group past that route's a
 		rest.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(rest.start) });
 	rest.finish();
 	answer(rest.consume());
-	queueMicrotask(() => ta.producer.abort(new StreamError(StreamCode(70), { message: "cut" })));
+	queueMicrotask(() => ta.producer.abort(new StreamError(StreamCode.app(6), { message: "cut" })));
 	expect(dec.decode((await read)?.payload)).toBe("0.1");
 	expect(await group.readFrame()).toBeUndefined();
 
@@ -8000,7 +8000,7 @@ test("a group an inner front hands out already failed still continues on the out
 	// The outer front switches routes before the reader takes the group: the inner front has
 	// no other route, so only the outer one may continue it.
 	outer.serve(b.consume());
-	failed.abort(new StreamError(StreamCode(70), { message: "cut" }));
+	failed.abort(new StreamError(StreamCode.app(6), { message: "cut" }));
 	await settle();
 	const group = sub.tryRecvGroup();
 	if (!group) throw new Error("expected group 0");

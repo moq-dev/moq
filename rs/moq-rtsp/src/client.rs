@@ -877,7 +877,7 @@ impl Ingest {
 
 		// A host whose wall clock is unset has no wall to place on: the timebase then anchors on the
 		// first frame's arrival, as any importer's does.
-		if kio::clock::wall() >= moq_net::time::EPOCH {
+		if kio::clock::wall() >= moq_net::clock::EPOCH {
 			let wall = u64::try_from(reference)
 				.ok()
 				.and_then(|micros| kio::clock::Wall::UNIX_EPOCH.checked_add(std::time::Duration::from_micros(micros)))
@@ -1380,7 +1380,7 @@ mod tests {
 	#[tokio::test]
 	async fn two_sessions_restart_together_on_a_jump() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let sd = Server::bind(vec![Media::H264 { sprop: true }]).await;
 		let hd = Server::bind(vec![Media::H265]).await;
 		let sd_client = client(sd.url());

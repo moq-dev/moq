@@ -21,7 +21,7 @@
 //! (32 MiB) is refused, with
 //! [`moq_net::Error::FrameTooLarge`], before it is written. moq-net holds only the group's newest
 //! 32 MiB and sheds older records from its front, so a consumer that falls further behind, or
-//! joins after the front is shed, gets [`moq_net::Error::Evicted`].
+//! joins after the front is shed, gets `moq_net::Error::Stream(StreamError::Evicted)`.
 //!
 //! # Choosing a layer
 //!

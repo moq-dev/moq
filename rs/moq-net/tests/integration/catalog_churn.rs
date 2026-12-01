@@ -255,8 +255,8 @@ impl Topology {
 		if let Some(pair) = self.routes[index].take() {
 			match self.routes.iter().any(Option::is_some) {
 				true => {
-					pair.server.abort(Error::Cancel);
-					pair.client.abort(Error::Cancel);
+					pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+					pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 				}
 				false => self.routes[index] = Some(pair),
 			}

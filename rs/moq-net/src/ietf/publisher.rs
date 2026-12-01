@@ -133,7 +133,7 @@ fn track_properties(
 fn rendezvous_error(error: &Error, requested: bool, resolved: bool) -> Option<Error> {
 	let missing = match error {
 		Error::Unroutable | Error::Stream(crate::StreamError::Unroutable) => true,
-		Error::NotFound | Error::Stream(crate::StreamError::NotFound) => !resolved,
+		Error::Stream(StreamError::NotFound) => !resolved,
 		_ => false,
 	};
 	(requested && missing).then_some(Error::Timeout)
@@ -345,7 +345,7 @@ impl PrepareFetch {
 					.is_some_and(|end| !track.cached_groups(range.start.group..end).is_empty());
 				return Err(match held {
 					true => (Error::InvalidRange, "start past Largest Object".into()),
-					false => with_reason(Error::NotFound),
+					false => with_reason(Error::Stream(StreamError::NotFound)),
 				});
 			}
 		}
@@ -618,7 +618,7 @@ enum Refused {
 	#[default]
 	No,
 	/// Refused with a minimum wait before re-offering.
-	Until(crate::time::Instant),
+	Until(crate::clock::Instant),
 	/// Refused with an interval of 0: the peer does not want this offered again.
 	Never,
 }
@@ -629,7 +629,7 @@ impl Refused {
 	/// The single gate, consulted on every reconciliation rather than only on the retry
 	/// sweep: a route change re-prices an advertisement but does not excuse us from a
 	/// wait the peer asked for, nor make a refused namespace a different one.
-	fn offerable(&self, now: crate::time::Instant) -> bool {
+	fn offerable(&self, now: crate::clock::Instant) -> bool {
 		match self {
 			Self::No => true,
 			Self::Until(at) => now >= *at,
@@ -657,7 +657,7 @@ impl Watched {
 
 	/// The peer ended an advertisement it had accepted. The wait doubles each time, so a
 	/// peer that ends every one it accepts sees them on a backoff rather than in a loop.
-	fn lapsed(&mut self, now: crate::time::Instant) -> Refused {
+	fn lapsed(&mut self, now: crate::clock::Instant) -> Refused {
 		let wait = self.lapse;
 		self.lapse = (wait * 2).min(RETRY_MAX);
 		Refused::Until(now.saturating_add(wait))
@@ -786,7 +786,7 @@ struct Namespaces {
 	/// Advertisements and updates in flight, each answered on its own stream, by when each
 	/// gives up. Sent in order with one timeout, so the front is the earliest; an entry
 	/// whose request moved on is skipped when it reaches the front.
-	inflight: VecDeque<(crate::time::Instant, crate::Path)>,
+	inflight: VecDeque<(crate::clock::Instant, crate::Path)>,
 	/// Requests whose stream woke the loop, so a wake polls those rather than every
 	/// update in flight.
 	woken: Arc<Woken>,
@@ -905,9 +905,7 @@ impl Served {
 		match self {
 			Self::Track(Ok(())) => (ietf::PublishDoneStatus::TrackEnded, "track ended"),
 			Self::Track(Err(
-				Error::Unauthorized
-				| Error::Session(crate::SessionError::Unauthorized)
-				| Error::Stream(crate::StreamError::Unauthorized),
+				Error::Session(crate::SessionError::Unauthorized) | Error::Stream(StreamError::Unauthorized),
 			)) => (ietf::PublishDoneStatus::Unauthorized, "not granted"),
 			// Draft-23 registers EXPIRED_AUTH_TOKEN for this. Before it PUBLISH_DONE registers
 			// no token expiry, and its EXPIRED means the subscription's own lifetime ran out,
@@ -1001,7 +999,7 @@ impl std::task::Wake for RequestWaker {
 pub(super) struct Publisher {
 	pub(super) withdrawal: crate::session::Withdrawal,
 	// Arms the advertise, retry, and linger timers.
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	// Traffic stats are attributed through this tagged origin handle.
 	origin: origin::Consumer,
@@ -1391,7 +1389,7 @@ impl SubscribeRequest {
 			_ => None,
 		};
 		if token.is_none() && !gate.allows() {
-			return self.refuse(&Error::Unauthorized, "not granted", None);
+			return self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None);
 		}
 		// Legal requests we can't honor are refused one at a time, never by closing the
 		// session. Serving a Range Filter unfiltered would deliver objects the subscriber
@@ -1462,7 +1460,7 @@ impl SubscribeRequest {
 		}
 		if self.gate.poll_denied(waiter).is_ready() {
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, "subscription no longer authorized");
-			return Poll::Ready(Error::Unauthorized.into());
+			return Poll::Ready(Error::Stream(StreamError::Unauthorized).into());
 		}
 		Poll::Pending
 	}
@@ -1913,7 +1911,7 @@ impl Serving {
 								&mut request.goaways,
 								waiter,
 							));
-							Err(Error::Cancel)
+							Err(Error::Stream(StreamError::Cancel))
 						}
 					};
 					// A failure only costs the subscriber the early boundary.
@@ -2810,7 +2808,7 @@ impl RunFill {
 		}
 		// Or until the group expires: stale bytes must not hold the connection.
 		let closed = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		match closed {
@@ -2866,7 +2864,7 @@ fn deliver_refusal(
 
 impl Publisher {
 	pub fn new(
-		runtime: crate::time::Deadlines,
+		runtime: crate::clock::Deadlines,
 		session: Transport,
 		origin: origin::Consumer,
 		control: Control,
@@ -4019,9 +4017,9 @@ impl Publisher {
 	/// Flush writes and read answers, polling only the requests that woke.
 	fn poll_answer(
 		requests: &mut HashMap<crate::Path, NamespaceRequest>,
-		inflight: &mut VecDeque<(crate::time::Instant, crate::Path)>,
+		inflight: &mut VecDeque<(crate::clock::Instant, crate::Path)>,
 		woken: &Arc<Woken>,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		waiter: &kio::Waiter,
 	) -> Poll<(crate::Path, Result<Answer, Error>)> {
 		// Registered before the take, so a wake landing between them is not lost.
@@ -4669,14 +4667,14 @@ type JoinAnswer = Result<JoinedFetch, (Error, &'static str)>;
 struct Joining {
 	/// The subscription registered and is still resolving.
 	pending: bool,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 }
 
 impl Joining {
-	fn new(runtime: &crate::time::Deadlines) -> Self {
+	fn new(runtime: &crate::clock::Deadlines) -> Self {
 		Self {
 			pending: false,
-			deadline: crate::time::Deadline::after(runtime, Duration::from_secs(10)),
+			deadline: crate::clock::Deadline::after(runtime, Duration::from_secs(10)),
 		}
 	}
 
@@ -4700,7 +4698,7 @@ impl Joining {
 			)
 			.is_ready()
 			{
-				break 'joined Err(Error::Cancel);
+				break 'joined Err(Error::Stream(StreamError::Cancel));
 			}
 			let pending = &mut self.pending;
 			let joins = publisher.joins.poll(waiter, |joins| match joins.get(&subscribe_id) {
@@ -4733,7 +4731,7 @@ impl Joining {
 			Ok(None) => (
 				match publisher.version {
 					Version::Draft18 => Error::InvalidJoiningRequestId,
-					_ => Error::NotFound,
+					_ => Error::Stream(StreamError::NotFound),
 				},
 				"no such subscription",
 			),
@@ -5092,7 +5090,7 @@ impl FetchOpen {
 				end,
 			} => {
 				let FetchGate::Standalone(gate) = admission else {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(StreamError::Unauthorized));
 				};
 				let admit = Admit::new(&self.publisher, &gate, msg.authorization_token, self.fin_cancels());
 				FetchState::Admit {
@@ -5114,7 +5112,7 @@ impl FetchOpen {
 				subscriber_request_id, ..
 			} => {
 				let FetchGate::Joining { id, auth } = admission else {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(StreamError::Unauthorized));
 				};
 				debug_assert_eq!(id, subscriber_request_id);
 				FetchState::Join {
@@ -5134,7 +5132,7 @@ impl FetchOpen {
 	/// resolved like a SUBSCRIBE, since the peer must have seen the announcement to name it.
 	fn admitted(&mut self, gate: crate::auth::Gate, request: FetchRequest) -> Result<(), Error> {
 		if !gate.allows() {
-			return self.reject(&Error::Unauthorized, "not granted");
+			return self.reject(&Error::Stream(StreamError::Unauthorized), "not granted");
 		}
 		let FetchRequest {
 			start,
@@ -5206,7 +5204,7 @@ impl FetchOpen {
 				&& group.end_object().is_some_and(|status| status.id == stop)
 				&& stop.checked_add(1) == Some(range.end.object);
 			if stop != range.end.object && !ends_at_status {
-				return self.reject(&Error::NotFound, "joining prefix unavailable");
+				return self.reject(&Error::Stream(StreamError::NotFound), "joining prefix unavailable");
 			}
 			range.end
 		} else if draft20 {
@@ -5450,7 +5448,7 @@ impl FetchOpen {
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
-							let err = Error::Unauthorized;
+							let err = Error::Stream(StreamError::Unauthorized);
 							let reason = err.to_string();
 							break 'prepared Err((err, reason));
 						}
@@ -5478,7 +5476,7 @@ impl FetchOpen {
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
-							break 'ok Err(Error::Unauthorized);
+							break 'ok Err(Error::Stream(StreamError::Unauthorized));
 						}
 						if let Some(ok) = ok.take()
 							&& let Err(err) = stream
@@ -5528,7 +5526,7 @@ impl FetchOpen {
 							break 'respond Err(refusal.error);
 						}
 						if admitted.gate.poll_denied(waiter).is_ready() {
-							break 'respond Err(Error::Unauthorized);
+							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
 						ready!(respond.poll(waiter))
 					};
@@ -5606,7 +5604,7 @@ impl FetchRespond {
 		})?;
 		// Parked on flow control, a group gone stale resets its stream rather than pin it.
 		let header = wait!(Header => match writer.poll_flush(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			flushed => flushed,
 		});
 		if let Err(err) = header {
@@ -5622,7 +5620,7 @@ impl FetchRespond {
 		// until the group expires, which resets it.
 		writer.finish()?;
 		let settled = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		if let Err(err) = &settled {
@@ -5789,7 +5787,7 @@ impl TrackStatusOpen {
 						}
 					}
 					if !self.gate.allows() {
-						self.reject(&Error::Unauthorized)?;
+						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
 					let resolve = Resolve::new(self.publisher.session.clone(), self.namespace.clone(), fin_cancels);
@@ -5835,7 +5833,7 @@ impl TrackStatusOpen {
 						return Poll::Ready(Ok(TrackStatusEnd::Done));
 					}
 					if self.gate.poll_denied(waiter).is_ready() {
-						self.reject(&Error::Unauthorized)?;
+						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
 					let info = ready!(query.poll_ok(waiter));
@@ -5877,7 +5875,7 @@ impl TrackStatusOpen {
 				} => {
 					let res = 'respond: {
 						if self.gate.poll_denied(waiter).is_ready() {
-							break 'respond Err(Error::Unauthorized);
+							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
 						if let Some(properties) = properties.take() {
 							let ok = ietf::TrackStatusOk {
@@ -5934,7 +5932,7 @@ struct Advertise {
 struct Opening {
 	advertise: Advertise,
 	open: crate::transport::open::Open,
-	timeout: crate::time::Deadline,
+	timeout: crate::clock::Deadline,
 }
 
 impl Opening {
@@ -5942,7 +5940,7 @@ impl Opening {
 		Self {
 			advertise,
 			open: Default::default(),
-			timeout: crate::time::Deadline::after(&publisher.runtime, ADVERTISE_TIMEOUT),
+			timeout: crate::clock::Deadline::after(&publisher.runtime, ADVERTISE_TIMEOUT),
 		}
 	}
 
@@ -5984,11 +5982,11 @@ struct ForwardNamespaces {
 	/// When to re-offer whatever the peer should hold and doesn't, and how long to wait the
 	/// next time that fails. Jittered so a relay's namespaces don't all come back on the same
 	/// tick.
-	retry: crate::time::Deadline,
-	retry_at: Option<crate::time::Instant>,
+	retry: crate::clock::Deadline,
+	retry_at: Option<crate::clock::Instant>,
 	retry_delay: Duration,
 	/// When the earliest update in flight gives up on its answer.
-	answer_by: crate::time::Deadline,
+	answer_by: crate::clock::Deadline,
 	/// A peer streaming REQUEST_UPDATEs must not hold the session's other tasks.
 	budget: kio::coop::Budget,
 	/// Whether this turn already yielded to the budget and armed the retry.
@@ -6031,10 +6029,10 @@ impl ForwardNamespaces {
 			finished: false,
 			goaways: super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client()),
 			withdrawing: None,
-			retry: crate::time::Deadline::new(&publisher.runtime),
+			retry: crate::clock::Deadline::new(&publisher.runtime),
 			retry_at: None,
 			retry_delay: RETRY_BASE,
-			answer_by: crate::time::Deadline::new(&publisher.runtime),
+			answer_by: crate::clock::Deadline::new(&publisher.runtime),
 			budget: kio::coop::Budget::new(32),
 			yielded: false,
 			session: publisher.session.clone(),
@@ -7701,7 +7699,7 @@ impl FetchGroupWrite {
 		};
 		let cap = self.slice.until.filter(|until| end_id.is_none_or(|end| *until <= end));
 		match cap.is_some_and(|until| self.index < until) {
-			true => Err(Error::NotFound),
+			true => Err(Error::Stream(StreamError::NotFound)),
 			false => Ok(()),
 		}
 	}
@@ -7754,7 +7752,7 @@ impl FetchGroupWrite {
 				// Parked on flow control with only the tail left, a group gone stale resets its
 				// stream rather than pin its credit and rank.
 				match self.poll_tail(waiter, stream) {
-					Poll::Pending if self.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+					Poll::Pending if self.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 					tail => tail,
 				}
 			}
@@ -7816,7 +7814,7 @@ impl FetchGroupWrite {
 				}
 				FetchGroupState::Read => {
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let step = match self.group.poll_read_objects(waiter, &mut self.buf) {
 						Poll::Pending => match ready!(self.group.poll_next_frame(waiter))? {
@@ -7906,7 +7904,7 @@ impl FetchGroupWrite {
 				}
 				FetchGroupState::Skip(frame) => {
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					if ready!(frame.poll_read_chunk(waiter))?.is_none() {
 						self.index += 1;
@@ -7926,7 +7924,7 @@ impl FetchGroupWrite {
 						*chunk = None;
 					}
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					match ready!(frame.poll_read_chunk(waiter))? {
 						Some(bytes) => *chunk = Some(bytes),
@@ -8106,7 +8104,7 @@ impl Queued {
 /// edge already pays: each of its pending reads judges the budget too.
 fn poll_given_up(group: &mut group::Consumer, waiter: &kio::Waiter) -> Option<Error> {
 	if group.poll_expired(waiter) {
-		return Some(Error::Old);
+		return Some(Error::Stream(StreamError::Old));
 	}
 	match group.poll_finished(waiter) {
 		Poll::Ready(Err(err)) => Some(err),
@@ -8410,7 +8408,7 @@ impl GroupServe {
 	fn poll_open(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if self.poll_excluded(waiter) {
 			self.state = GroupState::Done;
-			return Poll::Ready(Err(Error::Cancel));
+			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 		}
 		if !matches!(self.state, GroupState::Open) {
 			return Poll::Ready(Ok(()));
@@ -8456,7 +8454,7 @@ impl GroupServe {
 	fn poll_serving(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if self.poll_excluded(waiter) {
 			self.state = GroupState::Done;
-			return Poll::Ready(Err(Error::Cancel));
+			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 		}
 		// A REQUEST_UPDATE can move the subscriber priority while this stream is open, and
 		// the session's other group streams can move its rank. Serve and Closed, the only
@@ -8477,7 +8475,7 @@ impl GroupServe {
 					// The peer closing first cancels the group.
 					if writer.poll_closed(waiter).is_ready() {
 						self.state = GroupState::Done;
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let wire = match ready!(self.group.poll_wire(waiter)) {
 						Ok(wire) => wire,
@@ -8513,7 +8511,7 @@ impl GroupServe {
 					// The peer closing first cancels the group.
 					if writer.poll_closed(waiter).is_ready() {
 						self.state = GroupState::Done;
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let res = 'serve: {
 						loop {
@@ -8770,7 +8768,7 @@ impl GroupServe {
 						// dropping the writer resets the stream.
 						Poll::Pending if self.group.poll_expired(waiter) => {
 							self.state = GroupState::Done;
-							return Poll::Ready(Err(Error::Old));
+							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}
 						Poll::Pending => return Poll::Pending,
 					};
@@ -8831,8 +8829,8 @@ fn object_delta(prior: Option<u64>, id: u64) -> Result<u64, Error> {
 /// the peer may already be gone. A FIN is only allowed to end SUBSCRIBE_NAMESPACE and
 /// SUBSCRIBE_TRACKS.
 fn end_request(mut stream: Stream<Transport, Version>) {
-	stream.reader.abort(&Error::Cancel);
-	stream.writer.abort(&Error::Cancel);
+	stream.reader.abort(&Error::Stream(StreamError::Cancel));
+	stream.writer.abort(&Error::Stream(StreamError::Cancel));
 }
 
 /// A status object's fields, without properties, which it may not carry.
@@ -8900,7 +8898,7 @@ enum NamespacePending {
 	Writing {
 		_auth: Option<crate::auth::Credential>,
 	},
-	Answer(crate::time::Instant),
+	Answer(crate::clock::Instant),
 }
 
 #[cfg(test)]
@@ -9129,7 +9127,10 @@ mod group_priority_test {
 			))
 			.unwrap();
 			edge.finish().unwrap();
-			assert!(matches!(futures::poll!(serving.as_mut()), Poll::Ready(Err(Error::Old))));
+			assert!(matches!(
+				futures::poll!(serving.as_mut()),
+				Poll::Ready(Err(Error::Stream(StreamError::Old)))
+			));
 			assert!(
 				!terminal.sent.load(Ordering::Relaxed),
 				"a reset marker leaves the fallback"
@@ -9634,7 +9635,7 @@ mod group_priority_test {
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 1, "group 0 waits for credit");
 
-		group.abort(Error::Evicted).unwrap();
+		group.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 0, "the evicted group leaves without credit");
 
@@ -9778,7 +9779,7 @@ mod group_priority_test {
 		.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 
 	/// A group whose stream opened but whose relay state never settled still expires once a
@@ -9820,7 +9821,7 @@ mod group_priority_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 
 	/// A local group that never held the requested prefix fails rather than serving its
@@ -9908,7 +9909,10 @@ mod group_priority_test {
 		.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(futures::poll!(serving.as_mut()), Poll::Ready(Err(Error::Old))));
+		assert!(matches!(
+			futures::poll!(serving.as_mut()),
+			Poll::Ready(Err(Error::Stream(StreamError::Old)))
+		));
 		assert_eq!(log.resets(), vec![crate::StreamError::Cancel.to_code()]);
 	}
 
@@ -10023,7 +10027,7 @@ mod group_priority_test {
 		.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 }
 
@@ -10110,7 +10114,7 @@ mod serve_tests {
 		let woken = Arc::new(Woken::default());
 		woken.suffixes.lock().unwrap().push(suffix.clone());
 		let mut inflight = VecDeque::new();
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let waiter = &kio::Waiter::noop();
 		assert!(Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter).is_pending());
 		assert!(session.log.closes().is_empty());
@@ -10244,7 +10248,7 @@ mod serve_tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -10852,7 +10856,7 @@ mod serve_tests {
 		);
 		// A revocation bridged from upstream, however it was received, is still one.
 		for err in [
-			Error::Unauthorized,
+			Error::Stream(StreamError::Unauthorized),
 			Error::Session(crate::SessionError::Unauthorized),
 			Error::Stream(crate::StreamError::Unauthorized),
 		] {
@@ -11841,7 +11845,7 @@ mod serve_tests {
 		let mut running: Running = Box::pin(h.publisher.clone().run_subscribe_namespace_stream(stream, msg));
 		let request = taken_token(&mut running, &mut requests).await;
 		let issued = request.accept(crate::auth::Grant {
-			expires: expires.map(|after| h.publisher.runtime.now().saturating_add(after)),
+			expires: expires.map(|after| kio::clock::wall().saturating_add(after)),
 			..crate::auth::Grant::all()
 		});
 		assert!(futures::poll!(running.as_mut()).is_pending());
@@ -12472,7 +12476,13 @@ mod serve_tests {
 			subscribe: Default::default(),
 			expires: None,
 		};
-		let unauthorized = |version| request::to_code(&Error::Unauthorized, request::Kind::TrackStatus, version);
+		let unauthorized = |version| {
+			request::to_code(
+				&Error::Stream(StreamError::Unauthorized),
+				request::Kind::TrackStatus,
+				version,
+			)
+		};
 
 		for version in ALL_VERSIONS {
 			let mut h = serve(version);
@@ -12543,8 +12553,12 @@ mod serve_tests {
 				requests.next().await.unwrap().accept(crate::auth::Grant::all())
 			});
 			assert_eq!(code, None);
-			assert!(matches!(issued.closed().await, Error::Cancel));
-			let unauthorized = request::to_code(&Error::Unauthorized, request::Kind::TrackStatus, version);
+			assert!(matches!(issued.closed().await, Error::Stream(StreamError::Cancel)));
+			let unauthorized = request::to_code(
+				&Error::Stream(StreamError::Unauthorized),
+				request::Kind::TrackStatus,
+				version,
+			);
 			assert_eq!(
 				answer_code(&h, track_status("room", true, version), version).await,
 				Some(unauthorized)
@@ -12568,7 +12582,7 @@ mod serve_tests {
 			peer_setup.set(peer::Peer::default());
 			let auth = crate::auth::Link::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -12616,7 +12630,10 @@ mod serve_tests {
 			let res = kio::clock::timeout(std::time::Duration::from_secs(1), answer)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: still answering after the grant narrowed"));
-			assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
 			// The sink logs a write only once its gate lets it through, so even the parked
 			// first write never landed.
 			assert!(
@@ -12869,7 +12886,7 @@ mod serve_tests {
 			let peer_setup = peer::PeerSetup::default();
 			peer_setup.set(peer::Peer::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(h.session.clone()),
 				scoped,
 				Control::new(false),
@@ -13654,7 +13671,7 @@ mod serve_tests {
 				peer_setup.set(peer::Peer::default());
 				let mut h = Serve {
 					publisher: Publisher::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						relay.consume(),
 						Control::new(false),
@@ -14432,7 +14449,7 @@ mod serve_tests {
 				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None)),
 		);
 		registered(&h, serving.as_mut()).await;
-		prefix.abort(Error::Evicted).unwrap();
+		prefix.abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 		let mark = h.log.writes.lock().unwrap().len();
 		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -14656,7 +14673,7 @@ mod serve_tests {
 			// A limit of nothing, so only the token admits the subscription.
 			auth.handle().authorize(&crate::auth::Grant::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -14792,7 +14809,6 @@ mod serve_tests {
 		for end in [GrantEnd::Expired, GrantEnd::Revoked] {
 			let (auth, mut requests, _cred) = auth_covering_other();
 			let mut h = serve_with_auth(VERSION, auth, Vec::new());
-			let rt = h.publisher.runtime.clone();
 			publish_groups(&mut h, 5);
 			settle().await;
 
@@ -14805,7 +14821,7 @@ mod serve_tests {
 				futures::future::Either::Left((request, _)) => request,
 				futures::future::Either::Right((res, _)) => panic!("{end:?}: ended unverified: {res:?}"),
 			};
-			let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+			let enforced = request.accept(grant_all_expiring(Some(60)));
 			registered(&h, serving.as_mut()).await;
 			finish_and_retain(&h, serving.as_mut()).await;
 
@@ -14850,7 +14866,6 @@ mod serve_tests {
 			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
 				let (auth, mut requests, _cred) = auth_covering_other();
 				let h = serve_with_auth(version, auth, Vec::new());
-				let rt = h.publisher.runtime.clone();
 
 				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 					.await
@@ -14861,7 +14876,7 @@ mod serve_tests {
 					futures::future::Either::Left((request, _)) => request,
 					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
 				};
-				let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+				let enforced = request.accept(grant_all_expiring(Some(60)));
 				serve_until(serving.as_mut(), "SUBSCRIBE_OK was sent", || !h.log.trail().is_empty()).await;
 
 				// A group left open, so its stream is still serving when the grant ends.
@@ -15311,7 +15326,6 @@ mod serve_tests {
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let session = ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_uni_fins(1);
 		let mut h = serve_on(version, auth, session);
-		let rt = h.publisher.runtime.clone();
 		publish_pairs(&mut h, 1, None);
 		settle().await;
 
@@ -15353,7 +15367,7 @@ mod serve_tests {
 				panic!("{version} {parked:?} {end:?}: ended unverified: {res:?}")
 			}
 		};
-		let enforced = request.accept(grant_all_expiring(&rt, Some(60)));
+		let enforced = request.accept(grant_all_expiring(Some(60)));
 		match parked {
 			FetchParked::Resolving => {
 				for _ in 0..50 {
@@ -15399,7 +15413,7 @@ mod serve_tests {
 			FetchParked::Resolving => {
 				let err = match expired {
 					true => Error::Expired,
-					false => Error::Unauthorized,
+					false => Error::Stream(StreamError::Unauthorized),
 				};
 				let wire = h.log.writes.lock().unwrap().clone();
 				assert_eq!(
@@ -15468,7 +15482,7 @@ mod serve_tests {
 			let wire = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
 			let (_, objects) = fetch_answer(wire, version);
 			assert_eq!(objects, pairs([0]));
-			assert!(matches!(issued.closed().await, Error::Cancel));
+			assert!(matches!(issued.closed().await, Error::Stream(StreamError::Cancel)));
 			let mut unnamed = msg;
 			unnamed.authorization_token = None;
 			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -15478,7 +15492,11 @@ mod serve_tests {
 			h.publisher.clone().run_fetch_stream(stream, unnamed).await.unwrap();
 			assert_eq!(
 				refusal_code(&h.log.writes.lock().unwrap()[mark..], version),
-				Some(request::to_code(&Error::Unauthorized, request::Kind::Fetch, version))
+				Some(request::to_code(
+					&Error::Stream(StreamError::Unauthorized),
+					request::Kind::Fetch,
+					version
+				))
 			);
 		}
 	}
@@ -16253,7 +16271,7 @@ mod serve_tests {
 				newer
 					.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
 					.unwrap();
-				newer.abort(Error::Cancel).unwrap();
+				newer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				None
 			}
 		}
@@ -16728,7 +16746,7 @@ mod serve_tests {
 	async fn a_standalone_fetch_outside_the_grant_is_refused() {
 		let unauthorized = |version| {
 			crate::ietf::error::request::to_code(
-				&Error::Unauthorized,
+				&Error::Stream(StreamError::Unauthorized),
 				crate::ietf::error::request::Kind::Fetch,
 				version,
 			)
@@ -16813,7 +16831,7 @@ mod serve_tests {
 			peer_setup.set(peer::Peer::default());
 			let auth = crate::auth::Link::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -16870,7 +16888,10 @@ mod serve_tests {
 			let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
-			assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
 			drop(credit);
 		}
 	}
@@ -16913,7 +16934,7 @@ mod serve_tests {
 				peer_setup.set(peer::Peer::default());
 				let auth = crate::auth::Link::new(false);
 				let publisher = Publisher::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					origin.consume(),
 					Control::new(false),
@@ -16981,7 +17002,10 @@ mod serve_tests {
 				let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 					.await
 					.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
-				assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+				assert!(
+					matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+					"{version}: {res:?}"
+				);
 
 				let Ok(mut open) = credit.write() else {
 					panic!("credit gate closed");
@@ -17054,7 +17078,7 @@ mod serve_tests {
 				false => crate::auth::Grant::all(),
 			});
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -17168,7 +17192,8 @@ mod serve_tests {
 				false => assert!(
 					matches!(
 						res,
-						Err(Error::Unauthorized | Error::Session(crate::SessionError::Unauthorized))
+						Err(Error::Stream(StreamError::Unauthorized)
+							| Error::Session(crate::SessionError::Unauthorized))
 					),
 					"{version} {end:?}: {res:?}"
 				),
@@ -17211,7 +17236,6 @@ mod serve_tests {
 		let session = ScriptedSession::per_stream(vec![subscribe_update_with_token(VERSION, true).await])
 			.with_open_uni_gate(credit.consume());
 		let h = serve_on(VERSION, auth, session);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -17230,7 +17254,7 @@ mod serve_tests {
 			futures::future::Either::Left((request, _)) => request,
 			futures::future::Either::Right((res, _)) => panic!("subscription ended: {res:?}"),
 		};
-		let first = first.accept(grant_all_expiring(&rt, Some(60)));
+		let first = first.accept(grant_all_expiring(Some(60)));
 		let renewal = async { requests.next().await.expect("a renewal") };
 		let renewal = match futures::future::select(std::pin::pin!(renewal), serving.as_mut()).await {
 			futures::future::Either::Left((request, _)) => request,
@@ -17324,10 +17348,9 @@ mod serve_tests {
 	#[kio::test]
 	async fn an_abandoned_renewal_leaves_an_answered_joining_fetch_the_old_expiry() {
 		let join = answered_join().await;
-		let rt = join.h.publisher.runtime.clone();
 
 		// Granted, and the grant kept, but the subscription ends before it reads the verdict.
-		let _renewed = join.renewal.accept(grant_all_expiring(&rt, None));
+		let _renewed = join.renewal.accept(grant_all_expiring(None));
 		drop(join.serving);
 
 		let res = kio::clock::timeout(Duration::from_secs(61), join.fetch)
@@ -17408,7 +17431,7 @@ mod serve_tests {
 		// A limit of nothing, so only the token admits the subscription.
 		auth.handle().authorize(&crate::auth::Grant::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -17543,7 +17566,7 @@ mod serve_tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -17703,7 +17726,7 @@ mod serve_tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin.consume(),
 			Control::new(false),
@@ -17810,8 +17833,8 @@ mod serve_tests {
 			] {
 				for (err, expected) in [
 					(Error::GoingAway, (0x6, retry)),
-					(Error::NotFound, (0x10, 0)),
-					(Error::Unauthorized, (0x1, 0)),
+					(Error::Stream(StreamError::NotFound), (0x10, 0)),
+					(Error::Stream(StreamError::Unauthorized), (0x1, 0)),
 				] {
 					let case = format!("{version} {kind:?} {err:?}");
 					assert_eq!(
@@ -17854,7 +17877,7 @@ mod serve_tests {
 			let session = ScriptedSession::new(Vec::new());
 			let log = session.log.clone();
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -17883,7 +17906,7 @@ mod serve_tests {
 			serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !log.trail().is_empty()).await;
 			session.push(&forward_update(version, 4, false));
 			serve_until(serve.as_mut(), "the pause", || track.subscription().is_none()).await;
-			track.abort(Error::Cancel).unwrap();
+			track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			settle().await;
 
 			// The resume asks for the track again, which the upstream refuses.
@@ -17895,7 +17918,10 @@ mod serve_tests {
 					futures::future::Either::Right((res, _)) => panic!("{version}: ended before the resume: {res:?}"),
 				}
 			};
-			request.refuse(Error::NotFound, std::time::Duration::from_millis(5000));
+			request.refuse(
+				Error::Stream(StreamError::NotFound),
+				std::time::Duration::from_millis(5000),
+			);
 			let _ = kio::clock::timeout(std::time::Duration::from_secs(1), serve)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: outlived its refusal"));
@@ -18399,7 +18425,7 @@ mod serve_tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -18420,11 +18446,11 @@ mod serve_tests {
 	}
 
 	/// A grant to subscribe to everything, lapsing in `secs` (or never), on the publisher's clock.
-	fn grant_all_expiring(runtime: &crate::time::Deadlines, secs: Option<u64>) -> crate::auth::Grant {
+	fn grant_all_expiring(secs: Option<u64>) -> crate::auth::Grant {
 		crate::auth::Grant {
 			publish: crate::Prefixes::new(),
 			subscribe: crate::Prefixes::all(),
-			expires: secs.map(|s| runtime.now().checked_add(Duration::from_secs(s)).unwrap()),
+			expires: secs.map(|s| kio::clock::wall().checked_add(Duration::from_secs(s)).unwrap()),
 		}
 	}
 
@@ -18500,7 +18526,7 @@ mod serve_tests {
 	}
 
 	/// The REQUEST_ERROR a refused renewal writes before the subscription ends, matching
-	/// `buffer_subscribe_error(.., &Error::Unauthorized, reason)`.
+	/// `buffer_subscribe_error(.., &Error::Stream(StreamError::Unauthorized), reason)`.
 	async fn request_error_bytes(version: Version, reason: &str) -> Vec<u8> {
 		let log = crate::lite::test_transport::Log::default();
 		let mut writer = crate::coding::Writer::new(
@@ -18510,7 +18536,11 @@ mod serve_tests {
 		writer.varint(ietf::RequestError::ID).await.unwrap();
 		writer
 			.encode(&ietf::RequestError {
-				error_code: request::to_code(&Error::Unauthorized, request::Kind::Subscribe, version),
+				error_code: request::to_code(
+					&Error::Stream(StreamError::Unauthorized),
+					request::Kind::Subscribe,
+					version,
+				),
 				reason_phrase: reason.into(),
 				retry_interval: 0,
 			})
@@ -18538,7 +18568,6 @@ mod serve_tests {
 
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18558,10 +18587,10 @@ mod serve_tests {
 				let mut held = Vec::new();
 				// The first grant lapses in 60s; the renewal never expires.
 				let first = requests.next().await.unwrap();
-				held.push(first.accept(grant_all_expiring(&rt, Some(60))));
+				held.push(first.accept(grant_all_expiring(Some(60))));
 				answered.fetch_add(1, Ordering::Relaxed);
 				let renewal = requests.next().await.unwrap();
-				held.push(renewal.accept(grant_all_expiring(&rt, None)));
+				held.push(renewal.accept(grant_all_expiring(None)));
 				answered.fetch_add(1, Ordering::Relaxed);
 				std::future::pending::<()>().await
 			}
@@ -18618,13 +18647,12 @@ mod serve_tests {
 					script.extend(subscribe_update_token_rid(version, 0x42).await);
 				}
 				let h = serve_with_auth(version, auth, script);
-				let rt = h.publisher.runtime.clone();
 				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 					.await
 					.unwrap();
 				let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
 				assert!(futures::poll!(serving.as_mut()).is_pending());
-				let first = requests.next().await.unwrap().accept(grant_all_expiring(&rt, Some(60)));
+				let first = requests.next().await.unwrap().accept(grant_all_expiring(Some(60)));
 				for _ in 0..50 {
 					assert!(futures::poll!(serving.as_mut()).is_pending());
 					settle().await;
@@ -18634,7 +18662,7 @@ mod serve_tests {
 					_ => panic!("token update reached verifier"),
 				};
 				assert!(Wire::read(&h.log, version).sent(ietf::RequestOk::ID).is_none());
-				let mut issued = next.accept(grant_all_expiring(&rt, None));
+				let mut issued = next.accept(grant_all_expiring(None));
 				for _ in 0..50 {
 					assert!(futures::poll!(serving.as_mut()).is_pending());
 					settle().await;
@@ -18650,7 +18678,7 @@ mod serve_tests {
 						Poll::Ready(Some(request)) => request,
 						_ => panic!("queued resume token never reached verifier"),
 					};
-					let resumed = request.accept(grant_all_expiring(&rt, None));
+					let resumed = request.accept(grant_all_expiring(None));
 					for _ in 0..50 {
 						assert!(futures::poll!(serving.as_mut()).is_pending());
 						settle().await;
@@ -18739,7 +18767,6 @@ mod serve_tests {
 		script.extend(subscribe_update_token_rid(VERSION, 0x42).await);
 		script.extend(subscribe_update_token_rid(VERSION, 0x44).await);
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18761,16 +18788,16 @@ mod serve_tests {
 			let release = release.clone();
 			async move {
 				let first = requests.next().await.unwrap();
-				let mut held = vec![first.accept(grant_all_expiring(&rt, None))];
+				let mut held = vec![first.accept(grant_all_expiring(None))];
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				let a = requests.next().await.unwrap();
 				release.notified().await;
-				held.push(a.accept(grant_all_expiring(&rt, None)));
+				held.push(a.accept(grant_all_expiring(None)));
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				// 0x42 then 0x44: reached only if neither was dropped from the buffer.
 				loop {
 					let renewal = requests.next().await.unwrap();
-					held.push(renewal.accept(grant_all_expiring(&rt, None)));
+					held.push(renewal.accept(grant_all_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				}
 			}
@@ -18816,7 +18843,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18832,7 +18858,7 @@ mod serve_tests {
 		// Accept the initial token, then never answer a renewal, so the buffer only grows.
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18873,7 +18899,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18888,7 +18913,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18922,7 +18947,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18937,7 +18961,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -18971,7 +18995,6 @@ mod serve_tests {
 			script.extend(subscribe_update_bare_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -18986,7 +19009,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -19044,7 +19067,6 @@ mod serve_tests {
 			let mut script = subscribe_update_token_rid(version, 0x40).await;
 			script.extend(subscribe_update_bare_rid(version, 0x42).await);
 			let h = serve_with_auth(version, auth, script);
-			let rt = h.publisher.runtime.clone();
 
 			let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 			group
@@ -19061,7 +19083,7 @@ mod serve_tests {
 				let release = release.clone();
 				async move {
 					let first = requests.next().await.unwrap();
-					let _held = first.accept(grant_all_expiring(&rt, None));
+					let _held = first.accept(grant_all_expiring(None));
 					let renewal = requests.next().await.unwrap();
 					release.notified().await;
 					renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -19115,7 +19137,6 @@ mod serve_tests {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
 		}
 		let h = serve_with_auth(VERSION, auth, script);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -19130,7 +19151,7 @@ mod serve_tests {
 
 		let acceptor = async move {
 			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(&rt, None));
+			let _held = first.accept(grant_all_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -19249,7 +19270,6 @@ mod serve_tests {
 
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -19268,7 +19288,7 @@ mod serve_tests {
 			async move {
 				// The first grant lasts 60s; the renewal is refused.
 				let first = requests.next().await.unwrap();
-				let _issued = first.accept(grant_all_expiring(&rt, Some(60)));
+				let _issued = first.accept(grant_all_expiring(Some(60)));
 				answered.fetch_add(1, Ordering::Relaxed);
 				let renewal = requests.next().await.unwrap();
 				renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -19325,7 +19345,6 @@ mod serve_tests {
 		const VERSION: Version = Version::Draft18;
 		let (auth, mut requests, _cred) = auth_covering_other();
 		let h = serve_with_auth(VERSION, auth, subscribe_update_with_token(VERSION, true).await);
-		let rt = h.publisher.runtime.clone();
 
 		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -19345,7 +19364,7 @@ mod serve_tests {
 				let mut held = Vec::new();
 				// The first grant lapses in 60s.
 				let first = requests.next().await.expect("a request");
-				held.push(first.accept(grant_all_expiring(&rt, Some(60))));
+				held.push(first.accept(grant_all_expiring(Some(60))));
 				popped.fetch_add(1, Ordering::Relaxed);
 				// The renewal is popped but never answered: a slow or hung acceptor.
 				let _slow = requests.next().await.expect("a renewal");
@@ -19817,7 +19836,7 @@ mod serve_tests {
 		);
 		let ended = late.closed().await;
 		assert!(
-			matches!(ended, Error::Cancel),
+			matches!(ended, Error::Stream(StreamError::Cancel)),
 			"the late answer lands nowhere: {ended:?}"
 		);
 	}
@@ -19857,7 +19876,7 @@ mod serve_tests {
 		}
 		let ended = taken.closed().await;
 		assert!(
-			matches!(ended, Error::Cancel),
+			matches!(ended, Error::Stream(StreamError::Cancel)),
 			"the application sees the cancel: {ended:?}"
 		);
 
@@ -20034,7 +20053,7 @@ mod tests {
 
 		let session = crate::lite::test_transport::SinkSession::new(Default::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20092,7 +20111,7 @@ mod tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let consumer = origin.consume();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
@@ -20163,7 +20182,7 @@ mod tests {
 		let consumer = origin.consume();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
@@ -20211,7 +20230,7 @@ mod tests {
 			..Default::default()
 		});
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20282,7 +20301,7 @@ mod tests {
 		let session = SinkSession::gated_bi(gate.consume());
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20404,7 +20423,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20477,7 +20496,7 @@ mod tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20518,7 +20537,7 @@ mod tests {
 			let peer_setup = peer::PeerSetup::default();
 			peer_setup.set(peer::Peer::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -20599,7 +20618,7 @@ mod tests {
 			..Default::default()
 		});
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20690,7 +20709,7 @@ mod tests {
 			false => origin.consume(),
 		};
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			consume,
 			Control::new(false),
@@ -20821,7 +20840,7 @@ mod tests {
 			peer_setup.set(peer::Peer::default());
 
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -20912,7 +20931,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20991,7 +21010,7 @@ mod tests {
 
 		let session = crate::lite::test_transport::SinkSession::new(Default::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21042,7 +21061,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21146,7 +21165,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21237,7 +21256,7 @@ mod tests {
 		let peer = session.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21304,7 +21323,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21377,7 +21396,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21448,7 +21467,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(scripts);
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21670,7 +21689,7 @@ mod tests {
 
 			let (session, peer) = memory::pair(memory::Config::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -21701,7 +21720,7 @@ mod tests {
 				kio::clock::sleep(Duration::from_millis(1)).await;
 				match fin {
 					true => stream.writer.finish().unwrap(),
-					false => stream.writer.abort(&Error::Cancel),
+					false => stream.writer.abort(&Error::Stream(StreamError::Cancel)),
 				}
 				let ended = kio::clock::Instant::now();
 				stream = offered().await;
@@ -21739,7 +21758,7 @@ mod tests {
 
 		let (session, peer) = memory::pair(memory::Config::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21770,7 +21789,7 @@ mod tests {
 		let (mut failed, first) = offered().await;
 		match fin {
 			true => failed.writer.finish().unwrap(),
-			false => failed.writer.abort(&Error::Cancel),
+			false => failed.writer.abort(&Error::Stream(StreamError::Cancel)),
 		}
 		let ended = kio::clock::Instant::now();
 
@@ -21824,7 +21843,7 @@ mod tests {
 
 			let (session, peer) = memory::pair(memory::Config::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -21874,7 +21893,7 @@ mod tests {
 		let log = session.log.clone();
 		let peer = session.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21967,7 +21986,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -22031,7 +22050,7 @@ mod tests {
 		let peer = session.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -22097,7 +22116,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -22180,7 +22199,7 @@ mod tests {
 						let log = session.log.clone();
 						let peer = session.clone();
 						let publisher = Publisher::new(
-							crate::time::sim(),
+							crate::clock::sim(),
 							crate::driver::Transport::new(session),
 							origin.consume(),
 							Control::new(false),
@@ -22229,7 +22248,7 @@ mod tests {
 						if matches!(end, End::Local) || matches!(stage, Stage::UpdateWrite) {
 							assert!(matches!(
 								first_grant.poll_changed(&kio::Waiter::noop()),
-								Poll::Ready(Err(Error::Cancel))
+								Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 							));
 						}
 						assert!(!log.trail().iter().any(|(_, sent)| matches!(sent, Sent::Finish)));
@@ -22252,7 +22271,7 @@ mod tests {
 			let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 			let log = session.log.clone();
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -22292,7 +22311,7 @@ mod tests {
 			let log = session.log.clone();
 			let control = Control::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				control.clone(),
@@ -22345,7 +22364,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -22408,7 +22427,7 @@ mod tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -23345,7 +23364,7 @@ mod range_tests {
 		)
 		.unwrap();
 		write.index = 1;
-		assert!(matches!(write.finish(), Err(Error::NotFound)));
+		assert!(matches!(write.finish(), Err(Error::Stream(StreamError::NotFound))));
 	}
 
 	/// Anything received past the upstream's last reported Largest Object outdates it, a
@@ -23375,7 +23394,7 @@ mod range_tests {
 			if !reported_first {
 				track.report_object(3, 4);
 			}
-			newer.abort(Error::Evicted).unwrap();
+			newer.abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 			let edge = live_edge(&track.consume());
 			assert_eq!(edge.latest, Some(key));
@@ -23467,7 +23486,7 @@ mod range_tests {
 		newest
 			.write_frame(Frame::new(newest.key_time(), b"frame".as_slice()))
 			.unwrap();
-		newest.abort(Error::Cancel).unwrap();
+		newest.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		let edge = live_edge(&track.consume());
 		assert_eq!(edge.latest, Some(1));

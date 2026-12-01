@@ -46,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
 	let session = listener.accept().await.context("accept")?.ok().await?;
 	ensure!(session.version() == version, "wrong negotiated version");
 	ensure!(child.wait().await?.success(), "JS peer failed");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let _ = session.closed().await;
 	drop(track);
 	eprintln!("status interop passed {version}");

@@ -165,7 +165,7 @@ impl Transcoder {
 		// wait on their own.
 		let (source_name, source_config, scale, mut snapshot) = tokio::select! {
 			result = prologue => result?,
-			() = source.closed() => return Err(moq_net::Error::Cancel.into()),
+			() = source.closed() => return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 		};
 		// The ladder, the shared decode behind it, and the rungs serving off it.
 		// Resolved again on every source catalog snapshot, so a source that resizes
@@ -209,7 +209,7 @@ impl Transcoder {
 					};
 					match rung {
 						Some(rung) => { tasks.spawn(rung::serve(rung, request)); }
-						None => request.reject(moq_net::Error::NotFound),
+						None => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 					}
 				},
 				update = catalogs.next(), if !ended => match update {
@@ -293,7 +293,7 @@ impl Drop for Transcoder {
 	fn drop(&mut self) {
 		// The owner exists before `run` is polled. A cancelled prologue must end the
 		// already registered catalog too. Abort preserves an earlier clean finish or error.
-		self.derived.abort(moq_net::Error::Cancel);
+		self.derived.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 }
 
@@ -320,7 +320,10 @@ mod tests {
 			.await
 			.unwrap();
 		drop(transcoder.run());
-		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			catalog.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 		assert!(
 			!consumer.is_closed(),
 			"the caller's handle decides the output's lifetime"
@@ -587,7 +590,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(name) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("track {name}: {err}"),
 			}
 		};
@@ -877,7 +880,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -957,7 +960,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -1005,7 +1008,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1062,7 +1065,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1119,7 +1122,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1181,7 +1184,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1252,7 +1255,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1391,7 +1394,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1506,7 +1509,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1640,7 +1643,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1677,7 +1680,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -1724,7 +1727,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1778,7 +1781,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -1832,7 +1835,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1905,7 +1908,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1983,7 +1986,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2074,7 +2077,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2174,7 +2177,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2250,7 +2253,7 @@ mod tests {
 			let catalog = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2331,7 +2334,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2380,7 +2383,7 @@ mod tests {
 		// The group is lost before its end. The rung aborts its copy right away
 		// rather than at a next group that may never come, and never finishes it
 		// short: a group name always means the same content.
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 		let partial = async {
 			let mut partial = rung.fetch_group(0, None).await?;
 			while partial.read_frame().await?.is_some() {}
@@ -2436,7 +2439,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2461,7 +2464,7 @@ mod tests {
 		reach(0).await;
 		let lost = media_group(&source._track, Open::Append, frames(60, 2));
 		reach(60 * FRAME).await;
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 		let last = media_group(&source._track, Open::Append, frames(150, 2));
 		last.finish().unwrap();
 		reach(150 * FRAME).await;
@@ -2522,7 +2525,7 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2575,7 +2578,7 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2653,7 +2656,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2771,7 +2774,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2808,7 +2811,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -2896,7 +2899,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2982,7 +2985,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -3020,7 +3023,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -3065,7 +3068,11 @@ mod tests {
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),
-				false => source._track.clone().abort(moq_net::Error::Cancel).unwrap(),
+				false => source
+					._track
+					.clone()
+					.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+					.unwrap(),
 			}
 
 			let ended = loop {
@@ -3077,7 +3084,7 @@ mod tests {
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
 				false => assert!(
-					matches!(ended, Err(moq_net::Error::Cancel)),
+					matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 					"an aborted source aborts the rung"
 				),
 			}

@@ -474,7 +474,7 @@ impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
 impl<E: CatalogExt> Drop for Driver<E> {
 	fn drop(&mut self) {
 		// Dropped before `run` finished: say so rather than `Dropped`.
-		std::mem::replace(&mut self.owned, Owned::Done).abort(moq_net::Error::Cancel);
+		std::mem::replace(&mut self.owned, Owned::Done).abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_status(&self.state, Status::Cancelled);
 	}

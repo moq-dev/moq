@@ -7,7 +7,7 @@
 //!
 //! ## Features
 //! The `async` feature, off by default, enables the generated async wrappers for the `poll_*`
-//! methods, the announcement `Stream` adapter, `time::run`, and the Lite/IETF sessions
+//! methods, the announcement `Stream` adapter, `clock::run`, and the Lite/IETF sessions
 //! (`Client`, `Server`, `Session`, and the session `Driver`). Without it, use the model's
 //! `poll_*` methods and [`origin::Driver`] with explicit time. Origin serving stays available
 //! without a native runtime; no executor or clock is chosen by the model.
@@ -75,12 +75,13 @@
 //! last producer signals consumers that no more updates are coming.
 //!
 //! ## Driving and time
-//! Session and origin drivers never spawn tasks or read the clock.
+//! Session and origin drivers never spawn tasks or read the monotonic clock; the
+//! wall clock is read only to turn an auth grant's wall-clock expiry into a deadline.
 //! Minting an [`Identity`] uses secure randomness. `Client::connect` and
-//! `Server::accept` take an initial [`time::Instant`] and return
+//! `Server::accept` take an initial [`clock::Instant`] and return
 //! `(Session, Driver)`. Poll the `Driver` with the current instant and a
 //! [`kio::Waiter`], then wake on external activity or at the deadline it
-//! returns; `time::run` does exactly that on tokio or the browser. The last
+//! returns; `clock::run` does exactly that on tokio or the browser. The last
 //! `Session` drop requests closure; dropping the driver cancels it.
 //!
 //! [`origin::Producer::new`] also returns a producer and driver. Its driver runs
@@ -90,7 +91,7 @@
 //! short buffer and no cache; model read/write APIs take no time argument, though a frame write stamps
 //! its arrival from the ambient clock ([`frame::Frame::created`]).
 //!
-//! Both drivers implement [`time::Driver`]. `moq-uring` drives thread-local
+//! Both drivers implement [`clock::Driver`]. `moq-uring` drives thread-local
 //! transports on its own timer heap. Tests advance time by supplying a later
 //! instant.
 
@@ -153,6 +154,7 @@ mod test_tracing;
 mod util;
 mod version;
 
+pub mod clock;
 #[cfg(feature = "async")]
 pub mod reconnect;
 #[cfg(feature = "async")]
@@ -160,7 +162,6 @@ pub mod server;
 #[cfg(feature = "async")]
 pub mod session;
 pub mod stats;
-pub mod time;
 pub mod transport;
 
 #[cfg(feature = "async")]

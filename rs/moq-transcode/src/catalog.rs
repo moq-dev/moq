@@ -1249,10 +1249,10 @@ mod tests {
 
 		// A minute in, the source's mapping is far from the one a fresh clock would advertise.
 		let ago = Duration::from_secs(60);
-		let _ = moq_net::time::Instant::now();
+		let _ = moq_net::clock::Instant::now();
 		tokio::time::advance(ago).await;
 		let clock = moq_mux::Clock::at(
-			moq_net::time::Instant::now().saturating_sub(ago),
+			moq_net::clock::Instant::now().saturating_sub(ago),
 			kio::clock::wall() - ago,
 		)
 		.unwrap();

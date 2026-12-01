@@ -113,7 +113,7 @@ window.runRecovery = async (packets) => {
 			group?.finish();
 			const start = BigInt(packet.timestamp);
 			if (recorded === undefined || packet.group !== recorded + 1)
-				track.dropTo(start, new Moq.Error.NotFound("recorded gap"));
+				track.dropTo(start, new Moq.Errors.NotFound("recorded gap"));
 			group = track.appendGroup(frame);
 			if (group.start !== start) throw new Error(`group ${packet.group} starts at ${group.start}, not ${start}`);
 			recorded = packet.group;
