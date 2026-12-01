@@ -54,7 +54,7 @@ impl Ping {
 	}
 }
 
-/// A WebSocket carrying a session, with its [`Ping`].
+/// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
 pub struct WsTransport<T> {
 	ws: T,
 	ping_config: Option<Ping>,

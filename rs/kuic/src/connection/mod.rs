@@ -5025,9 +5025,8 @@ pub enum Error {
 	Reset,
 	/// Communication with the peer has lapsed for longer than the negotiated idle timeout
 	///
-	/// If neither side is sending keep-alives, a connection will time out after a long enough idle
-	/// period even if the peer is still reachable. See also [`transport::Config::idle_timeout`]
-	/// and [`transport::Config::ping_interval`].
+	/// A reachable peer answers our PINGs, so this means the path or the peer went away. See also
+	/// [`transport::Config::idle_timeout`] and [`Limits::ping_interval`](crate::Limits::ping_interval).
 	#[error("timed out")]
 	TimedOut,
 	/// The handshake did not finish within [`transport::Config::handshake_timeout`]
