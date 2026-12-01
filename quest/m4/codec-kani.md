@@ -24,6 +24,14 @@ the way a model can.
   cap checks, and the 2^61 - 1 timestamp bound. Add other integer arithmetic
   a peer's numbers reach, such as stream credit and byte accounting, only
   where a proof finishes in minutes.
+- The decoder bounds the lite-07 wire bounds audit
+  ([moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074)) checked
+  site by site, as decided 2026-12-01: every length or count a peer sends is
+  checked against the bytes present or the message cap before it allocates or
+  loops. Prove the `Decoder` primitives (`slice`, `bytes`, `sub`) and the lite
+  size prefix (`decode_size`) never read past their input or past the cap, and
+  each count guard (ANNOUNCE_REQUEST removes and adds, hop chains, claims,
+  range lists) on bounded bodies where the proof finishes in minutes.
 - Whole message decoders stay with the fuzzers: Kani scales badly through
   `Bytes`, `Vec`, and `HashMap`.
 - ✅ Plain `#[kani::proof]` harnesses that call the existing `fuzz` module
