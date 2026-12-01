@@ -42,14 +42,14 @@ capture still pulls in `libav*`. This proposal replaces encode **and** capture.
 | Backend | Crate | Role | Linking model |
 |---|---|---|---|
 | VideoToolbox (macOS, iOS) | [`objc2-video-toolbox`](https://docs.rs/objc2-video-toolbox/) + `objc2-core-media` / `objc2-core-video` | Raw FFI. We hand-write the `VTCompressionSession` glue. | System frameworks, always present. Zero external runtime deps. |
-| NVENC (NVIDIA) | `nvenk` (moq-dev/kodecs; fork of [`nvidia-video-codec-sdk`](https://crates.io/crates/nvidia-video-codec-sdk) 0.4 trimmed to dlopen-only) | Safe `Encoder` wrapper. | NVENC API lives in the driver (`libnvidia-encode.so`), `dlopen`'d at runtime. No build-time SDK linking. |
+| NVENC (NVIDIA) | `kodecs-nvenc` (moq-dev/kodecs; fork of [`nvidia-video-codec-sdk`](https://crates.io/crates/nvidia-video-codec-sdk) 0.4 trimmed to dlopen-only) | Safe `Encoder` wrapper. | NVENC API lives in the driver (`libnvidia-encode.so`), `dlopen`'d at runtime. No build-time SDK linking. |
 | VAAPI (Intel/AMD) | `moq-vaapi` (in-tree `rs/moq-vaapi`; fork of cros-libva + discord/cros-codecs) | VAAPI H.264/H.265 encoder and decoder (Google/ChromeOS, ships in crosvm). | libva `dlopen`'d at runtime, bindings checked in: no libva-dev or libclang at build, no `NEEDED libva.so.2`. |
 | Software fallback | [`openh264`](https://crates.io/crates/openh264) | Pure fallback when no GPU. | Vendored build -> static, zero runtime deps. |
 
 Decisions and rationale:
 
 - **NVENC: buy, then vendor.** `nvidia-video-codec-sdk` is an independently-maintained
-  safe wrapper; don't roll our own. We maintain a fork as `nvenk`
+  safe wrapper; don't roll our own. We maintain a fork as `kodecs-nvenc`
   (in [moq-dev/kodecs](https://github.com/moq-dev/kodecs)), trimmed to always dlopen `libnvidia-encode` instead of linking
   it, so a driverless / GPU-less build still compiles and starts.
 - **VAAPI: buy `cros-codecs`, but expect the heaviest integration.** It is the
@@ -226,7 +226,7 @@ objc2-core-video = "..."
 [target.'cfg(target_os = "linux")'.dependencies]
 # NVENC rides the default-on `nvidia` feature and VAAPI the default-on `vaapi`
 # feature. Both dlopen their drivers at runtime, so they link on a GPU-less builder.
-nvenk = { workspace = true, optional = true }  # kodecs fork, dlopen-only
+kodecs-nvenc = { workspace = true, optional = true }  # kodecs fork, dlopen-only
 moq-vaapi = { path = "../moq-vaapi", optional = true }  # in-tree fork of cros-libva + cros-codecs
 
 [dependencies]
@@ -365,7 +365,7 @@ Where the implementation differs from the plan above:
 - **Verified on macOS** (real hardware, `just check`): openh264 and VideoToolbox
   encode synthetic frames; a VideoToolbox test asserts the AVCC -> Annex-B IDR
   carries SPS+PPS+slice. moq-cli `--features capture` and moq-boy still build.
-- **NVENC compiles everywhere but its runtime is UNVERIFIED.** The `nvenk`
+- **NVENC compiles everywhere but its runtime is UNVERIFIED.** The `kodecs-nvenc`
   crate (nvidia-video-codec-sdk 0.4 fork, dlopen-only)
   compile-checks on the dev Mac (nothing links; NVENC is only loaded on Linux).
   Actually encoding still needs a Linux+GPU (or CI) pass to confirm: (1) the flat
@@ -442,7 +442,7 @@ So `nvenc` dlopens everything at runtime, like `cudarc` does for CUDA:
 
 - `cudarc/fallback-dynamic-loading` dlopens `libcuda`; `cudarc/cuda-12020` pins the
   CUDA API version so the build needs no CUDA toolkit.
-- `nvenk` dlopens `libnvidia-encode`. Our fork (moq-dev/kodecs's `nvenk`) is
+- `kodecs-nvenc` dlopens `libnvidia-encode`. Our fork (moq-dev/kodecs's `kodecs-nvenc`) is
   trimmed to this one mode: the SDK already routes every call through a function
   table built from two entry points (`NvEncodeAPICreateInstance` /
   `GetMaxSupportedVersion`), and the fork resolves those two via `dlopen` instead

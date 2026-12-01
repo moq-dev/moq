@@ -778,7 +778,7 @@ if [[ $1 == tree ]]; then
  echo 'root v1'
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
-  *'--features nvidia'*) echo 'nvenk v1' ;;
+  *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;

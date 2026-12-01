@@ -4,7 +4,7 @@
 
 Shrink the checked-in bindgen bindings in `rs/moq-vaapi/src/bindings/libva.rs` (22.4k lines, only 24.4% of 1,556 pub items used) by regenerating it with explicit `bindgen` `--allowlist-*` filters covering only the symbols `moq-vaapi` uses and its 12 explicit `pub use bindings::{...}` re-exports in `rs/moq-vaapi/src/lib.rs`, keeping runtime `dlopen`, requiring no libva SDK headers at build time, and preserving `moq-vaapi`'s public API unchanged.
 
-Non-goals: moving any crate between repositories ([kaapi](/quest/m2/kodecs/kaapi.md) moves moq-vaapi to moq-dev/kodecs and carries this quest with it, if it is still open); adding build-time C header or GPU driver dependencies; trimming `nvenk::sys` (moq-dev/kodecs, formerly `moq-nvenc`) or `rs/moq-v4l::sys` (both crates publicly re-export `pub mod sys`, so allowlisting their raw bindings is a breaking public API change and would need a separate breaking quest if ever pursued).
+Non-goals: moving any crate between repositories ([kaapi](/quest/m2/kodecs/kaapi.md) moves moq-vaapi to moq-dev/kodecs and carries this quest with it, if it is still open); adding build-time C header or GPU driver dependencies; trimming `kodecs_nvenc::sys` (moq-dev/kodecs, formerly `moq-nvenc`) or `rs/moq-v4l::sys` (both crates publicly re-export `pub mod sys`, so allowlisting their raw bindings is a breaking public API change and would need a separate breaking quest if ever pursued).
 
 ## Plan
 

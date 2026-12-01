@@ -125,6 +125,9 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
+# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
+kodecs-nvenc = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
 # default-features off so each consumer picks its crypto provider.
@@ -181,9 +184,6 @@ moq-webrtc = { version = "0.3.12", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
-# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
-# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
-nvenk = "0.1.0"
 objc2 = "0.6.4"
 objc2-av-foundation = "0.3.2"
 objc2-core-media = "0.3.2"

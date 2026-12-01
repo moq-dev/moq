@@ -10,7 +10,7 @@ skipping inside the Nix shell.
 ## Plan
 
 - Why they skip: the driver libraries are loaded at runtime (`libcuda` by
-  cudarc, `libnvidia-encode` and `libnvcuvid` by nvenk, a crates.io
+  cudarc, `libnvidia-encode` and `libnvcuvid` by kodecs-nvenc, a crates.io
   dependency from moq-dev/kodecs), and the tests return early when they are
   missing (`hw_available` in `rs/moq-video/src/decode/backend/nvdec.rs`). The
   Nix shell's loader path lacks Ubuntu's `/usr/lib/x86_64-linux-gnu`.
@@ -62,16 +62,16 @@ skipping inside the Nix shell.
   sandboxing over a VM).
 - Decided 2026-11-30 (maintainer, /quest-run,
   https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): kaapi,
-  nvenk, and k4l move to moq-dev/kodecs in m2 with their hardware tests
+  kodecs-nvenc, and k4l move to moq-dev/kodecs in m2 with their hardware tests
   marked `#[ignore = "requires ..."]`. This runner then registers for
   moq-dev/kodecs too, approval still required for external contributors,
-  and kodecs's merge queue un-ignores and runs nvenk's NVENC tests on it.
+  and kodecs's merge queue un-ignores and runs kodecs-nvenc's NVENC tests on it.
   Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
   or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
   need no GPU: they run on kodecs's hosted nightly against the kernel's
   `vivid` camera ([k4l](/quest/m2/kodecs/k4l.md)).
-- Moved 2026-11-30 ([nvenk](https://github.com/moq-dev/kodecs/pull/12)):
-  moq-nvenc's three NVENC session tests left with it for kodecs as nvenk's
+- Moved 2026-11-30 ([kodecs-nvenc](https://github.com/moq-dev/kodecs/pull/12)):
+  moq-nvenc's three NVENC session tests left with it for kodecs as kodecs-nvenc's
   `safe::session::tests::{start_session_refuses_held_frames,
   failed_submission_releases_the_session,
   pictures_after_end_of_stream_are_rejected_with_their_buffers}`, ignored
