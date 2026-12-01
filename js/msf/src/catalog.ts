@@ -169,11 +169,28 @@ export function encode(catalog: Catalog): Uint8Array {
 	return new TextEncoder().encode(JSON.stringify(wire));
 }
 
-// Mirrors `moq-msf`: a catalog is peer input, so refuse an oversized one before parsing any of it.
+// Mirrors `moq-msf`: the most serialized catalog bytes, and the most initData bytes summed across
+// resolved tracks, that `decode` accepts.
 const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
 
-/** Parse and validate a catalog from its JSON wire representation. Throws if invalid or over 32 MiB. */
+// UTF-8 bytes of a well-formed string (the JSON decoder refuses lone surrogates), counted like Rust's `str::len`.
+function utf8Length(value: string): number {
+	let bytes = value.length;
+	for (let i = 0; i < value.length; i++) {
+		const unit = value.charCodeAt(i);
+		if (unit < 0x80) continue;
+		// Two bytes; a surrogate pair is two units of four bytes; the rest of the BMP is three.
+		bytes += unit < 0x800 || (unit >= 0xd800 && unit <= 0xdfff) ? 1 : 2;
+	}
+	return bytes;
+}
+
+/**
+ * Parse and validate a catalog from its JSON wire representation.
+ * Throws if invalid, over 32 MiB, or resolving to over 32 MiB of initData summed across tracks.
+ */
 export function decode(raw: Uint8Array): Catalog {
+	// A catalog is peer input: refuse an oversized one before parsing any of it.
 	if (raw.byteLength > MAX_CATALOG_BYTES) {
 		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
 	}
@@ -192,9 +209,28 @@ export function decode(raw: Uint8Array): Catalog {
 	// of tracks rather than tracks x entries. A repeated id is refused: readers
 	// that kept different entries would disagree on a track's init bytes.
 	const byId = new Map<string, z.infer<typeof InitDataSchema>>();
+	// Each entry's UTF-8 size, measured once so tracks sharing it cost nothing more to count.
+	const entryBytes = new Map<string, number>();
 	for (const entry of wire.initDataList ?? []) {
 		if (byId.has(entry.id)) throw new Error(`MSF catalog has duplicate initData id "${entry.id}"`);
 		byId.set(entry.id, entry);
+		entryBytes.set(entry.id, utf8Length(entry.data));
+	}
+
+	// Bound the initData callers see summed across tracks, as `moq-msf` does: a caller that
+	// decodes each track's payload must not multiply one shared entry past the limit. A track's
+	// inline data counts once even when it also carries a matching initRef. Checked before
+	// resolving, so an oversized catalog fails here rather than on a later missing reference.
+	let resolved = 0;
+	for (const track of wire.tracks ?? []) {
+		if (track.initData !== undefined) {
+			resolved += utf8Length(track.initData);
+		} else if (track.initRef !== undefined) {
+			resolved += entryBytes.get(track.initRef) ?? 0;
+		}
+		if (resolved > MAX_CATALOG_BYTES) {
+			throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+		}
 	}
 
 	const tracks = (wire.tracks ?? []).map(({ initRef, ...track }) => {

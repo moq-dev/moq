@@ -356,3 +356,58 @@ test("refuses a catalog over 32 MiB before parsing it", () => {
 	raw[limit] = 0x21;
 	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${limit} serialized bytes`);
 });
+
+const LIMIT = 32 * 1024 * 1024;
+
+function track(name: string, fields: Record<string, unknown> = {}): Record<string, unknown> {
+	return { name, packaging: "loc", ...fields };
+}
+
+test("refuses resolved initData over 32 MiB before resolving references", () => {
+	// A missing reference first proves the size check precedes resolution.
+	const tracks = [track("missing", { initRef: "absent" })];
+	for (let i = 0; i < 17; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
+	const raw = encodeJson({
+		version: "draft-01",
+		tracks,
+		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(2 * 1024 * 1024) }],
+	});
+	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
+});
+
+test("counts inline and referenced initData toward the resolved limit", () => {
+	const tracks = [track("inline", { initData: "B".repeat(1024 * 1024) })];
+	for (let i = 0; i < 16; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
+	const raw = encodeJson({
+		version: "draft-01",
+		tracks,
+		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(2 * 1024 * 1024) }],
+	});
+	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
+});
+
+test("accepts resolved initData of exactly 32 MiB, counting matching inline data once", () => {
+	const payload = "A".repeat(LIMIT / 64);
+	const tracks = Array.from({ length: 64 }, (_, i) => track(`v${i}`, { initRef: "shared" }));
+	tracks[0].initData = payload;
+	const catalog = decode(
+		encodeJson({ version: "draft-01", tracks, initDataList: [{ id: "shared", type: "inline", data: payload }] }),
+	);
+	expect(catalog.tracks).toHaveLength(64);
+	expect(catalog.tracks.every((t) => t.initData === payload)).toBe(true);
+	// One UTF-8 byte more, from a two-byte character, crosses the limit: UTF-16 units would not.
+	tracks[0] = track("v0", { initData: `${"A".repeat(LIMIT / 64 - 1)}\u00e9` });
+	expect(() =>
+		decode(
+			encodeJson({ version: "draft-01", tracks, initDataList: [{ id: "shared", type: "inline", data: payload }] }),
+		),
+	).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
+});
+
+test("accepts more than 64 tracks and initData entries within the byte limits", () => {
+	const tracks = Array.from({ length: 65 }, (_, i) => track(`v${i}`, { initRef: `i${i}` }));
+	const initDataList = Array.from({ length: 65 }, (_, i) => ({ id: `i${i}`, type: "inline", data: "AQID" }));
+	const catalog = decode(encodeJson({ version: "draft-01", tracks, initDataList }));
+	expect(catalog.tracks).toHaveLength(65);
+	expect(catalog.tracks.every((t) => t.initData === "AQID")).toBe(true);
+});
