@@ -398,7 +398,7 @@ impl Producer {
 		Poll::Ready(())
 	}
 
-	/// End the track with [`Error::Cancel`] if it has no consumer, returning whether it ended.
+	/// End the track with `Error::Stream(StreamError::Cancel)` if it has no consumer, returning whether it ended.
 	///
 	/// Atomic with a consumer joining, so a session letting an unread track go never strands
 	/// a reader that arrived meanwhile: that reader either keeps the track or finds it ended
@@ -409,7 +409,7 @@ impl Producer {
 		if !state.priorities.is_empty() {
 			return false;
 		}
-		let unlist = state.end(Err(Error::Cancel));
+		let unlist = state.end(Err(Error::Stream(crate::StreamError::Cancel)));
 		drop(state);
 		drop(unlist);
 		true
@@ -698,7 +698,7 @@ impl Drop for Consumer {
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
-				let unlisted = state.end(Err(Error::Cancel));
+				let unlisted = state.end(Err(Error::Stream(crate::StreamError::Cancel)));
 				debug_assert!(
 					unlisted.is_none(),
 					"only a created track is listed, and it has its info"
@@ -907,8 +907,11 @@ mod tests {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
 		producer.write(Datagram::new(seq(0), "a")).unwrap();
-		producer.abort(Error::Cancel);
-		assert!(matches!(recv(&mut consumer), Poll::Ready(Err(Error::Cancel))));
+		producer.abort(Error::Stream(crate::StreamError::Cancel));
+		assert!(matches!(
+			recv(&mut consumer),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+		));
 	}
 
 	#[test]
@@ -959,11 +962,14 @@ mod tests {
 
 		let request = Request::new("dg".into());
 		let mut consumer = request.weak().try_consume(stats::Scope::default()).unwrap();
-		request.reject(Error::NotFound);
-		assert!(matches!(recv(&mut consumer), Poll::Ready(Err(Error::NotFound))));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			recv(&mut consumer),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+		));
 		assert!(matches!(
 			consumer.poll_info(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::NotFound))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
 		));
 	}
 }

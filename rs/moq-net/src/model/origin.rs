@@ -21,9 +21,9 @@ use super::{
 };
 use crate::{
 	Error, Identity, Path, Prefixes,
+	clock::{Deadlines, Instant},
 	coding::{BoundsExceeded, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, Form, varint},
 	path,
-	time::{Deadlines, Instant},
 	util::{Keepalive, SendCell, TaskSet, Tasks, TasksWeak},
 };
 
@@ -2636,7 +2636,7 @@ impl Producer {
 	///
 	/// Dropping the last clone of the route retracts it, as does closing its broadcast.
 	///
-	/// Fails with [`Error::Unauthorized`] if `path` is outside the prefixes this
+	/// Fails with `Error::Stream(StreamError::Unauthorized)` if `path` is outside the prefixes this
 	/// producer may publish under (after [`scope`](Self::scope)) or beneath a
 	/// [`mount`](Self::mount),
 	/// [`Error::BoundsExceeded`] if the full rooted path exceeds
@@ -2661,7 +2661,7 @@ impl Producer {
 	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
-			return Err(Error::Unauthorized);
+			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		// A decoded prefix and suffix are each within the wire limit, but their
 		// join might not be. Enforcing here bounds the table depth and guarantees the
@@ -2965,13 +2965,16 @@ impl Producer {
 	/// its whole subtree.
 	///
 	/// `root` is relative to this producer's root, and `prefixes` are relative to
-	/// the new root. Returns [`Error::Unauthorized`] when the requested scope has
+	/// the new root. Returns `Error::Stream(StreamError::Unauthorized)` when the requested scope has
 	/// no overlap with this producer's scope, or [`Error::BoundsExceeded`] when
 	/// rooting the prefixes would exceed the path limit or the root holds a `*`.
 	pub fn scope(&self, root: impl TryInto<Path, Error: Into<Error>>, prefixes: &Prefixes) -> Result<Producer, Error> {
 		let root = self.root.join(&path::convert(root)?)?;
 		let rooted = prefixes.rooted(root.as_str()).map_err(|_| BoundsExceeded)?;
-		let scope = self.scope.narrow(&rooted).ok_or(Error::Unauthorized)?;
+		let scope = self
+			.scope
+			.narrow(&rooted)
+			.ok_or(Error::Stream(crate::StreamError::Unauthorized))?;
 		Ok(Producer {
 			node: self.node,
 			max_hops: self.max_hops,
@@ -3012,7 +3015,7 @@ impl Producer {
 	/// there is only ever `target`'s. Whatever the origin holds at `at` itself is
 	/// hidden from the mounted handle.
 	///
-	/// Returns [`Error::Unauthorized`] unless this producer reaches all of
+	/// Returns `Error::Stream(StreamError::Unauthorized)` unless this producer reaches all of
 	/// `target`, none of it [excluded](Self::exclude), so a mount never widens a scope, and [`Error::Duplicate`] when
 	/// `at` or `target` overlaps a mount point this producer already has, or `at`
 	/// overlaps an existing target or its own: mounts never chain, in whatever order they are added,
@@ -3035,7 +3038,7 @@ impl Producer {
 		if !self.scope.allowed.matches(target.as_str())
 			|| self.scope.excluded.iter().any(|excluded| overlaps(&target, excluded))
 		{
-			return Err(Error::Unauthorized);
+			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		// Symmetric, so the order mounts are added never changes which sets are accepted:
 		// no mount point overlaps any mount's point or target, its own included.
@@ -3122,12 +3125,12 @@ impl Announcing {
 			return Err(BoundsExceeded.into());
 		}
 		if !producer.scope.publishes(&requested) {
-			return Err(Error::Unauthorized);
+			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		let scope = &producer.scope;
 		let prefixes = filed(&scope.allowed, &requested, |prefix| scope.publishes(prefix));
 		if prefixes.is_empty() {
-			return Err(Error::Unauthorized);
+			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		Ok(Self {
 			hop: Hop::from(producer.node),
@@ -4086,7 +4089,7 @@ impl kio::Task for FeedOwnClaims {
 /// closed sessions left behind, since no timer would take it offline after.
 struct RouteTimer {
 	node: crate::route::Node,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 	origin: TasksWeak,
 }
 
@@ -4306,7 +4309,7 @@ struct DriverState {
 impl Driver {
 	/// Process ready origin work using caller-supplied monotonic time.
 	///
-	/// See [`crate::time::Driver`] for the contract. Finishes with
+	/// See [`crate::clock::Driver`] for the contract. Finishes with
 	/// [`Error::Closed`] once every owner (a [`Producer`] clone or [`Route`]) has dropped and the remaining lifecycle work
 	/// has drained.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
@@ -4322,7 +4325,7 @@ impl Driver {
 	}
 }
 
-impl crate::time::Driver for Driver {
+impl crate::clock::Driver for Driver {
 	fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
 		self.poll(now, waiter)
 	}
@@ -4573,7 +4576,7 @@ impl TrackIo {
 			// Ended before any route served it: nothing to read, nor to fetch.
 			Logical::Requested(request) => {
 				self.routes.end(result.clone());
-				let err = result.err().unwrap_or(Error::NotFound);
+				let err = result.err().unwrap_or(Error::Stream(crate::StreamError::NotFound));
 				match retry {
 					Some(retry) => request.refuse(err, retry),
 					None => request.reject(err),
@@ -4662,9 +4665,9 @@ impl InFlight {
 	fn release(self) {
 		self.routes.release();
 		match self.logical {
-			Logical::Requested(request) => request.reject(Error::Cancel),
+			Logical::Requested(request) => request.reject(Error::Stream(crate::StreamError::Cancel)),
 			Logical::Accepted(accepted) => {
-				let _ = accepted.abort(Error::Cancel);
+				let _ = accepted.abort(Error::Stream(crate::StreamError::Cancel));
 			}
 			Logical::Ended => {}
 		}
@@ -4863,7 +4866,7 @@ struct FrontServe {
 	resolved: Option<Identity>,
 	/// The watch generation the last selection saw.
 	seen: u64,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 	ready: kio::Queue<track::Key>,
 	tracks: HashMap<track::Key, TrackIo>,
 	upstream: Option<FrontUpstream>,
@@ -4913,7 +4916,7 @@ impl FrontServe {
 		let lister = dynamic
 			.lister()
 			.expect("only the front answers its broadcast's listings");
-		let deadline = crate::time::Deadline::new(&timers);
+		let deadline = crate::clock::Deadline::new(&timers);
 		broadcast.serve_datagrams_from(None);
 		let mut serve = Self {
 			park: kio::Park::default(),
@@ -5172,7 +5175,7 @@ impl FrontServe {
 						Poll::Pending => {
 							// A channel cannot reopen after poll_closed reported its end.
 							debug_assert!(false, "closed copy did not report completion");
-							Err(Error::Cancel)
+							Err(Error::Stream(crate::StreamError::Cancel))
 						}
 					};
 					let delivered = copy.latest_key().is_some();
@@ -5503,7 +5506,7 @@ impl kio::Task for FrontServe {
 							// gone before the next poll would otherwise leave the track unread
 							// with no linger armed.
 							if let Some(io) = self.tracks.get_mut(&name)
-								&& (!io.weak.abort_unwanted(Error::Cancel) || io.read())
+								&& (!io.weak.abort_unwanted(Error::Stream(crate::StreamError::Cancel)) || io.read())
 							{
 								if !io.wanted {
 									io.wanted = true;
@@ -5850,7 +5853,7 @@ impl kio::Task for FrontServe {
 					});
 					if covering {
 						self.listing = None;
-						self.lister.abort(Error::NotFound);
+						self.lister.abort(Error::Stream(crate::StreamError::NotFound));
 						continue;
 					}
 					let state = self.listing.get_or_insert_default();
@@ -8021,7 +8024,7 @@ impl Consumer {
 		});
 		self.tasks.push(RouteTimer {
 			node: created.0.clone(),
-			deadline: crate::time::Deadline::new(&self.timers),
+			deadline: crate::clock::Deadline::new(&self.timers),
 			origin: self.tasks.clone(),
 		});
 		created
@@ -8145,7 +8148,7 @@ impl Consumer {
 	/// serve a path in scope, not just those whose literal name matches it.
 	///
 	/// A route is a prefix that serves every path beneath it, so a route at `room` can
-	/// serve `room/lobby.chat` under a `**/*.chat` scope, and one above the root covers
+	/// serve `room/lobby/chat` under a `room/lobby` scope, and one above the root covers
 	/// all of it. Code that routes requests or forwards announcements needs those
 	/// routes; a session serving its peer always uses this view. Listing broadcasts does
 	/// not. Requests resolve through covering routes either way.
@@ -8156,7 +8159,7 @@ impl Consumer {
 
 	/// A clone that never reaches the subtree at `prefix`, relative to this root:
 	/// [`announced`](Self::announced) leaves out the routes at or beneath it and a
-	/// request for a path there fails with [`Error::Unauthorized`]. A route
+	/// request for a path there fails with `Error::Stream(StreamError::Unauthorized)`. A route
 	/// announced above `prefix` is still reported. [`allowed`](Self::allowed) is unchanged.
 	pub fn exclude(&self, prefix: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
 		let prefix = self.root.join(&path::convert(prefix)?)?;
@@ -8381,7 +8384,7 @@ impl Consumer {
 	/// Follow the announcements of the routes covering `path`, reduced to the one serving it.
 	///
 	/// [`Self::follow`] resolves each identity this reports, and [`Self::request`] concludes
-	/// absence from its sync. Fails with [`Error::Unauthorized`] when this consumer's scope can
+	/// absence from its sync. Fails with `Error::Stream(StreamError::Unauthorized)` when this consumer's scope can
 	/// never cover the path.
 	pub(crate) fn path_routes(&self, path: impl TryInto<Path, Error: Into<Error>>) -> Result<Follow, Error> {
 		let path = path::convert(path)?;
@@ -8394,7 +8397,7 @@ impl Consumer {
 			return Err(BoundsExceeded.into());
 		}
 		if !self.scope.permits(&root) {
-			return Err(Error::Unauthorized);
+			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 
 		// Rooted at the path, so every claim covering it presents at the root, ranked as one
@@ -8436,7 +8439,7 @@ impl Consumer {
 		// reachable, no route can ever cover it, so bail rather than loop forever.
 		let request = match self.root.join(&path) {
 			Ok(named) if self.scope.permits(&named) => None,
-			Ok(_) => Some(Lookup::failed(Error::Unauthorized)),
+			Ok(_) => Some(Lookup::failed(Error::Stream(crate::StreamError::Unauthorized))),
 			Err(err) => Some(Lookup::failed(err.into())),
 		};
 		Requesting {
@@ -8463,7 +8466,7 @@ impl Consumer {
 	///
 	/// Pass an owned [`Identity`] to follow only that stream: another one taking over ends
 	/// it, and the identity is handed out again when it serves the path again. Fails with
-	/// [`Error::Unauthorized`] when this consumer's scope can never cover the path, and with
+	/// `Error::Stream(StreamError::Unauthorized)` when this consumer's scope can never cover the path, and with
 	/// [`Error::InvalidPath`] when it holds a `*`.
 	pub fn follow(
 		&self,
@@ -8479,13 +8482,16 @@ impl Consumer {
 	/// its whole subtree.
 	///
 	/// `root` is relative to this consumer's root, and `prefixes` are relative to
-	/// the new root. Returns [`Error::Unauthorized`] when the requested scope has
+	/// the new root. Returns `Error::Stream(StreamError::Unauthorized)` when the requested scope has
 	/// no overlap with this consumer's scope, or [`Error::BoundsExceeded`] when
 	/// rooting the prefixes would exceed the path limit or the root holds a `*`.
 	pub fn scope(&self, root: impl TryInto<Path, Error: Into<Error>>, prefixes: &Prefixes) -> Result<Consumer, Error> {
 		let root = self.root.join(&path::convert(root)?)?;
 		let rooted = prefixes.rooted(root.as_str()).map_err(|_| BoundsExceeded)?;
-		let scope = self.scope.narrow(&rooted).ok_or(Error::Unauthorized)?;
+		let scope = self
+			.scope
+			.narrow(&rooted)
+			.ok_or(Error::Stream(crate::StreamError::Unauthorized))?;
 		Ok(Consumer {
 			scope,
 			root,
@@ -8531,7 +8537,7 @@ impl Consumer {
 	/// its path watched until dropped; no separate announcement watcher is needed.
 	/// A route claims capability, not inventory: resolving a covered path
 	/// succeeds optimistically, and a path that names nothing surfaces as
-	/// [`Error::NotFound`] on its tracks instead.
+	/// `Error::Stream(StreamError::NotFound)` on its tracks instead.
 	pub fn request(
 		&self,
 		path: impl TryInto<Path, Error: Into<Error>>,
@@ -8579,7 +8585,7 @@ impl Consumer {
 
 		// Routes only cover paths within this consumer's scope.
 		if !self.scope.permits(&named) {
-			return kio::Pending::new(Lookup::failed(Error::Unauthorized));
+			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 
 		// Key requests by the absolute path on the origin, past any mount, so scoped,
@@ -8766,7 +8772,7 @@ pub struct Routes {
 	anchoring: VecDeque<(Instant, Path)>,
 	expiring: VecDeque<(Instant, Path)>,
 	timers: Deadlines,
-	hold: crate::time::Deadline,
+	hold: crate::clock::Deadline,
 }
 
 impl Routes {
@@ -8891,7 +8897,7 @@ impl Routes {
 			retracted: HashMap::new(),
 			anchoring: VecDeque::new(),
 			expiring: VecDeque::new(),
-			hold: crate::time::Deadline::new(&timers),
+			hold: crate::clock::Deadline::new(&timers),
 			timers,
 		}
 	}
@@ -9300,7 +9306,7 @@ impl ProduceTest for Config {
 		let (producer, driver) = Producer::new(self_);
 		#[cfg(feature = "async")]
 		if kio::clock::sim::is_running() {
-			kio::clock::sim::spawn(crate::time::run(driver));
+			kio::clock::sim::spawn(crate::clock::run(driver));
 			return producer;
 		}
 		{
@@ -9955,9 +9961,15 @@ mod tests {
 		consumer.request("cam", None).await.expect("resolves");
 		for path in [".pro", ".pro/cam", ".pro/cam/.pro/transcode.hang"] {
 			let refused = consumer.request(path, None).now_or_never().expect("refused at once");
-			assert!(matches!(refused, Err(Error::Unauthorized)), "{path}");
 			assert!(
-				matches!(consumer.follow(path, None), Err(Error::Unauthorized)),
+				matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
+				"{path}"
+			);
+			assert!(
+				matches!(
+					consumer.follow(path, None),
+					Err(Error::Stream(crate::StreamError::Unauthorized))
+				),
 				"{path}"
 			);
 		}
@@ -10068,7 +10080,10 @@ mod tests {
 
 		// The shadowed path never resolves: the mount answers for it.
 		let err = project.request(".svc/forged", None).await.err().unwrap();
-		assert!(matches!(err, Error::NotFound | Error::Unroutable), "{err:?}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::NotFound) | Error::Unroutable),
+			"{err:?}"
+		);
 	}
 
 	/// The handle's own patterns authorize a path through the mount, named as the
@@ -10086,7 +10101,7 @@ mod tests {
 			.request(".svc/bar", None)
 			.now_or_never()
 			.expect("refused at once");
-		assert!(matches!(refused, Err(Error::Unauthorized)));
+		assert!(matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))));
 		let mut announced = granted.clone().with_hidden(true).routes();
 		announced.expect_next_active(".svc/foo").await;
 		announced.assert_next_wait();
@@ -10096,7 +10111,7 @@ mod tests {
 			.request(".svc/foo", None)
 			.now_or_never()
 			.expect("refused at once");
-		assert!(matches!(refused, Err(Error::Unauthorized)));
+		assert!(matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))));
 		narrower.clone().with_hidden(true).routes().assert_next_wait();
 
 		// Another project's mount reaches its own target, never this one's.
@@ -10170,15 +10185,15 @@ mod tests {
 			.unwrap();
 		assert!(matches!(
 			project.route(".svc/foo", RouteOptions::hidden()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 		assert!(matches!(
 			project.forward(".svc", RouteInfo::new()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 		assert!(matches!(
 			project.forward(".svc/foo", RouteInfo::new()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 		let _cam = project.route("cam", RouteOptions::default()).unwrap();
 	}
@@ -10188,7 +10203,10 @@ mod tests {
 	async fn mount_never_widens_a_scope() {
 		let (producer, _driver) = Producer::new(Config::from(origin(1)));
 		let project = producer.scope("", &scopes(&["p1"])).unwrap();
-		assert!(matches!(project.mount("p1/.svc", ".svc/p1"), Err(Error::Unauthorized)));
+		assert!(matches!(
+			project.mount("p1/.svc", ".svc/p1"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
 
 		let mounted = producer.mount("p1/.svc", ".svc/p1").unwrap();
 		assert!(matches!(mounted.mount("p1/.svc/x", ".other"), Err(Error::Duplicate)));
@@ -10221,17 +10239,26 @@ mod tests {
 		let excluded = producer.exclude(".stats").unwrap();
 		for target in [".stats", ".stats/node", ""] {
 			assert!(
-				matches!(excluded.mount("view", target), Err(Error::Unauthorized)),
+				matches!(
+					excluded.mount("view", target),
+					Err(Error::Stream(crate::StreamError::Unauthorized))
+				),
 				"{target}"
 			);
 		}
 		let partly = producer.exclude(".stats/node").unwrap();
-		assert!(matches!(partly.mount("view", ".stats"), Err(Error::Unauthorized)));
+		assert!(matches!(
+			partly.mount("view", ".stats"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
 
 		// A target beside the excluded subtree mounts, and the exclusion still holds.
 		let mounted = excluded.mount("view", "public").unwrap();
 		let err = mounted.consume().request(".stats/node", None).await.err().unwrap();
-		assert!(matches!(err, Error::Unauthorized), "{err:?}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::Unauthorized)),
+			"{err:?}"
+		);
 	}
 
 	/// Egress through a mount counts under the path the reader named, so it
@@ -10255,7 +10282,7 @@ mod tests {
 		project.request(".svc/foo", None).await.expect("resolves");
 
 		let mut report = stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let paths: Vec<_> = report
 			.traffic
 			.iter()
@@ -10623,7 +10650,7 @@ mod tests {
 		// Disjoint prefixes cannot be claimed at all.
 		assert!(matches!(
 			scoped.announce("other", RouteInfo::new()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 	}
 
@@ -12576,7 +12603,10 @@ mod tests {
 		let front = pending.await.unwrap();
 
 		let mut tracks = front.tracks().unwrap();
-		assert_eq!(listed(&mut tracks).await, format!("error: {}", Error::NotFound));
+		assert_eq!(
+			listed(&mut tracks).await,
+			format!("error: {}", Error::Stream(crate::StreamError::NotFound))
+		);
 	}
 
 	/// At equal cost the local broadcast wins even over a route with no hops of its
@@ -13130,7 +13160,7 @@ mod tests {
 		settle(|| source.demand().is_wanted()).await;
 
 		// The source refuses the track before delivering, which ends it for the reader.
-		source.abort(Error::NotFound).unwrap();
+		source.abort(Error::Stream(crate::StreamError::NotFound)).unwrap();
 		drop(resolved);
 
 		kio::clock::sleep(track::IDLE_LINGER).await;
@@ -13696,7 +13726,7 @@ mod tests {
 			.expect("a contained prefix is accepted");
 		assert!(matches!(
 			scoped.forward("other", RouteInfo::new()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 	}
 
@@ -15324,7 +15354,9 @@ mod tests {
 
 		let mut pending = Box::pin(consumer.request("room/alice", None));
 		assert!((&mut pending).now_or_never().is_none());
-		queued(&winner).await.reject(Error::NotFound);
+		queued(&winner)
+			.await
+			.reject(Error::Stream(crate::StreamError::NotFound));
 		let mut result = None;
 		settle(|| {
 			result = (&mut pending).now_or_never();
@@ -15332,7 +15364,10 @@ mod tests {
 		})
 		.await;
 		let err = result.unwrap().err().unwrap();
-		assert!(matches!(err, Error::NotFound), "unexpected end: {err}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::NotFound)),
+			"unexpected end: {err}"
+		);
 
 		for other in [&sibling, &catch_all] {
 			assert!(other.poll_requested(&kio::Waiter::noop()).is_pending());
@@ -15355,7 +15390,7 @@ mod tests {
 		// The local broadcast wins before the front sees the rejection.
 		let local = producer.route("room/alice", RouteOptions::hidden()).unwrap();
 		local.announce().unwrap();
-		request.reject(Error::NotFound);
+		request.reject(Error::Stream(crate::StreamError::NotFound));
 
 		let mut result = None;
 		settle(|| {
@@ -15380,7 +15415,7 @@ mod tests {
 		let request = queued(&stale).await;
 
 		let winner = producer.forward("room/alice", RouteInfo::new()).unwrap();
-		request.reject(Error::NotFound);
+		request.reject(Error::Stream(crate::StreamError::NotFound));
 		let source = broadcast::Info::new().produce();
 		queued(&winner).await.serve(&source);
 
@@ -15435,7 +15470,10 @@ mod tests {
 			.unwrap();
 		let datagram = reader.recv().now_or_never().unwrap().unwrap().unwrap();
 		assert_eq!(datagram.timestamp.value(), 0);
-		assert!(matches!(front.datagrams("video"), Err(Error::NotFound)));
+		assert!(matches!(
+			front.datagrams("video"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 
 	/// A track first subscribed after the front is already serving another still
@@ -15556,7 +15594,7 @@ mod tests {
 				.request(path, None)
 				.now_or_never()
 				.expect("an out-of-scope request must be refused synchronously, not queued");
-			assert!(matches!(refused, Err(Error::Unauthorized)));
+			assert!(matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))));
 			assert!(
 				dynamic.requested().now_or_never().is_none(),
 				"the dynamic handler was asked to create a broadcast the requester may not read"
@@ -16447,7 +16485,9 @@ mod tests {
 			.forward("room", RouteInfo::new().with_identity(crate::Identity::random(), 0))
 			.unwrap();
 		let pending = consumer.request("room/alice", None);
-		queued(&dynamic).await.reject(Error::NotFound);
+		queued(&dynamic)
+			.await
+			.reject(Error::Stream(crate::StreamError::NotFound));
 		let identity = crate::Identity::random();
 		dynamic
 			.update(dynamic.route().unwrap().with_identity(identity.clone(), 0))
@@ -16556,7 +16596,7 @@ mod tests {
 	async fn driver_resolves_with_live_consumers() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
 		let consumer = producer.consume();
-		let run = crate::time::run(driver);
+		let run = crate::clock::run(driver);
 		drop(producer);
 		kio::clock::timeout(Duration::from_secs(5), run)
 			.await
@@ -17277,7 +17317,7 @@ mod tests {
 			.unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&reading.read_frame().await.unwrap().unwrap().payload[..], b"head");
-		aborted.abort(Error::Cancel).unwrap();
+		aborted.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let end = kio::clock::timeout(Duration::from_secs(1), reading.read_frame()).await;
 		assert!(matches!(end, Ok(Err(_))), "the group should fail: {end:?}");
@@ -17533,13 +17573,13 @@ mod tests {
 		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
 
 		// The route loses the rest of the group and refuses to fill it.
-		open.abort(Error::Cancel).unwrap();
+		open.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(fetched.read_frame().now_or_never().is_none());
 		let request = kio::clock::timeout(Duration::from_secs(1), fills.requested_fill_group())
 			.await
 			.expect("the fetch asked the route to fill the group")
 			.expect("request");
-		request.reject(Error::Cancel);
+		request.reject(Error::Stream(crate::StreamError::Cancel));
 		drop((fills, finished));
 		for _ in 0..10 {
 			kio::clock::sim::yield_now().await;
@@ -18091,7 +18131,10 @@ mod tests {
 			(&mut fetching).now_or_never().is_none(),
 			"served from the detached copy"
 		);
-		assert!(matches!(fetching.await, Err(Error::NotFound)));
+		assert!(matches!(
+			fetching.await,
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 
 	/// A newer local source's copy of "video" is refused for its metadata while the
@@ -18248,7 +18291,7 @@ mod tests {
 			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
-		request.reject(Error::NotFound);
+		request.reject(Error::Stream(crate::StreamError::NotFound));
 
 		let mut group = next_group(&mut subscription)
 			.await
@@ -18286,7 +18329,7 @@ mod tests {
 		assert!(scoped.route("room/alice", RouteOptions::default()).is_ok());
 		assert!(matches!(
 			scoped.route("roomy", RouteOptions::default()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 
 		// Multiple prefixes round-trip, with nested ones collapsed.
@@ -18392,7 +18435,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn a_dynamic_keeps_the_driver_running() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let server = producer.forward("room", RouteInfo::new()).unwrap();
 		drop(producer);
@@ -18419,7 +18462,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn a_retracted_reader_never_holds_the_driver() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let broadcast = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let track = broadcast
@@ -18447,7 +18490,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn an_orphaned_front_keeps_the_copy_for_a_pending_subscriber() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let broadcast = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let mut track = broadcast
@@ -18687,10 +18730,13 @@ mod tests {
 		let producer = origin(1).produce();
 
 		// An empty set grants nothing: scoping is refused, like a disjoint prefix.
-		assert!(matches!(producer.scope("", &Prefixes::new()), Err(Error::Unauthorized)));
+		assert!(matches!(
+			producer.scope("", &Prefixes::new()),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
 		assert!(matches!(
 			producer.consume().scope("", &Prefixes::new()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 	}
 
@@ -18706,7 +18752,7 @@ mod tests {
 		// A disjoint nesting is refused, not widened.
 		assert!(matches!(
 			scoped.scope("", &scopes(&["other"])),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 
 		// A literal root rebases the grant without changing its meaning.
@@ -18732,7 +18778,7 @@ mod tests {
 		assert_eq!(rooted.allowed(), scopes(&["alice"]));
 		assert!(matches!(
 			alice.scope("room/bob", &Prefixes::all()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 
 		// A prefix covers its whole subtree, so what lies beneath publishes too.
@@ -18740,7 +18786,7 @@ mod tests {
 		let cam = alice.route("room/alice/cam", RouteOptions::hidden()).unwrap();
 		assert!(matches!(
 			alice.route("room/bob", RouteOptions::hidden()),
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		));
 		assert!(producer.consume().get_broadcast("room/alice").is_some());
 		drop((broadcast, cam));
@@ -18890,13 +18936,13 @@ mod tests {
 		let mut group = reader.recv_group().await.unwrap().unwrap();
 		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"frame");
 		let mut report = stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 1);
 		assert_eq!(report.traffic[0].path.as_str(), "project/cam.chat");
 		assert_eq!(report.traffic[0].publisher.announces_started, 1);
 		assert_eq!(report.traffic[0].publisher.bytes, 5);
 		drop(selected);
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic[0].publisher.announces_ended, 1);
 
 		// Discovery of a request still sees a covering route that enumeration omits.
@@ -18988,7 +19034,7 @@ mod tests {
 		// is simulated, so the wait costs nothing.
 		let reclaimed = kio::clock::timeout(Duration::from_secs(60), reading.read_frame()).await;
 		assert!(
-			matches!(reclaimed, Ok(Err(Error::Old))),
+			matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Old)))),
 			"the sweep must reclaim an idle open group and surface the gap, got {reclaimed:?}"
 		);
 	}

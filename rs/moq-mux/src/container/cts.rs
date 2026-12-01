@@ -163,7 +163,7 @@ mod tests {
 				moq_net::track::Info::default().with_timescale(Timescale::MILLI),
 			)
 			.unwrap();
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		let frame = Frame {
 			timestamp: Timestamp::from_millis(33).unwrap(),
 			decode: None,

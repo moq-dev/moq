@@ -1026,8 +1026,11 @@ impl moq_net::transport::Metrics for Metrics {
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.0.path.bandwidth_estimate.map(|bytes| bytes.saturating_mul(8))
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.0
+			.path
+			.bandwidth_estimate
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 
@@ -1138,7 +1141,7 @@ impl moq_net::transport::poll::Session for Session {
 		keep_alive: moq_net::transport::KeepAlive,
 	) -> Result<(), moq_net::transport::KeepAliveError> {
 		self.conn
-			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft, keep_alive.hard))
+			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft(), keep_alive.hard()))
 			.map_err(|err| moq_net::transport::KeepAliveError::Refused(err.to_string()))
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
@@ -1186,12 +1189,12 @@ mod tests {
 			&self,
 			cx: &mut Context<'_>,
 			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [moq_sock::udp::RecvMeta],
+			meta: &mut [kuic_sock::udp::RecvMeta],
 		) -> Poll<io::Result<usize>> {
 			self.inner.poll_recv(cx, bufs, meta)
 		}
 
-		fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 			if self.gate.blocked.load(Ordering::SeqCst) {
 				self.gate.attempted.notify_one();
 				return Err(io::ErrorKind::WouldBlock.into());

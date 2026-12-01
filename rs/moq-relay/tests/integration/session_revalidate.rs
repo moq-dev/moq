@@ -382,7 +382,7 @@ async fn path_and_cidr_select_a_subset() {
 		.expect_err("refused");
 	// The unmatched session's end reports its client's own close, so the push had not
 	// ended it.
-	c.abort(moq_net::Error::Cancel);
+	c.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	assert_eq!(
 		script.end_of(&id_of("/other")).await,
 		"closed".into(),
@@ -455,7 +455,7 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 	{
 		tokio::task::yield_now().await;
 	}
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	assert_eq!(
 		script.end_of(&id).await,
 		"closed".into(),

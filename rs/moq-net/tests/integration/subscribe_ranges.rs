@@ -38,7 +38,7 @@ fn timed() -> Info {
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -304,7 +304,7 @@ async fn range_fixture_history(version: &str, relay: bool, history: u64) -> Rang
 	broadcast.announce().unwrap();
 	for key in 0..history {
 		let group = track
-			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -437,7 +437,7 @@ async fn draft22_updates_both_bounds_across_cached_groups() {
 		reader.update(initial.with_ranges([support::keys(0..)])).unwrap();
 		let group = fixture
 			.track
-			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"later".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"later".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(next(&mut reader).await, Some(6), "relay={relay}");
@@ -508,7 +508,7 @@ async fn draft22_can_widen_while_the_current_group_is_quiet() {
 		let fixture = range_fixture(relay).await;
 		let quiet = fixture
 			.track
-			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"head".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"head".as_slice()))
 			.unwrap();
 		let mut live = subscribe(&fixture.remote, live()).await;
 		let mut current = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -595,7 +595,7 @@ async fn draft18_updates_narrow_then_widen() {
 		for key in 6..8 {
 			let group = fixture
 				.track
-				.create_group(Frame::new(
+				.append_group(Frame::new(
 					Timestamp::from_millis(key).unwrap(),
 					key.to_be_bytes().as_slice(),
 				))
@@ -650,7 +650,7 @@ async fn empty_ranges_retire_the_wire_and_can_widen_again() {
 			));
 			let group = fixture
 				.track
-				.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"sibling".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"sibling".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 			assert_eq!(next(&mut sibling).await, Some(6), "{version} relay={relay}");
@@ -679,7 +679,7 @@ async fn empty_ranges_retire_the_wire_and_can_widen_again() {
 			.unwrap_or_else(|_| panic!("{version} relay={relay}: empty demand retained a wire subscription"));
 			let group = fixture
 				.track
-				.create_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"resumed".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"resumed".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 			reader.update(live).unwrap();
@@ -739,7 +739,7 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			for key in start..future {
 				let group = fixture
 					.track
-					.create_group(Frame::new(
+					.append_group(Frame::new(
 						Timestamp::from_millis(key).unwrap(),
 						key.to_be_bytes().as_slice(),
 					))
@@ -878,7 +878,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 		for key in (0..=9).filter(|key| *key != ABSENT) {
 			let group = fixture
 				.track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			if key == DROPPED {
 				group.abort(moq_net::Error::App(1)).unwrap();
@@ -926,7 +926,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 		}
 		let group = fixture
 			.track
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				Timestamp::from_millis(LIVE_MILLIS).unwrap(),
 				b"x".as_slice(),
 			))

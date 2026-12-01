@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq_net::server::Admission` and `moq_relay::shutdown::Trigger` support a
+`kuic_sock::admission::Admission` and `moq_relay::shutdown::Trigger` support a
 reversible pause/resume lifecycle (`Admission::pause(timeout: Option<Duration>)`
 / `Admission::resume()` and `Trigger::pause(timeout: Duration)` /
 `Trigger::resume()`) alongside existing terminal `drain()` / `start()`
@@ -30,12 +30,12 @@ admission was already closed independently). Proven on simulated time
 ## Plan
 
 Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ make
-`moq_net::server::Admission` and `moq_relay::shutdown::Trigger` themselves
+`kuic_sock::admission::Admission` and `moq_relay::shutdown::Trigger` themselves
 reversible with `pause` / `resume` (rejected: adding a separate `Relay`-only
 standby handle beside `shutdown::Trigger`).
 
 - **Single lock for admission gate and shutdown window (`REVIEW.md` -> State)**:
-  - `moq_net::server::Admission`'s existing `kio::Producer<AdmissionState>` lock
+  - `kuic_sock::admission::Admission`'s existing `kio::Producer<AdmissionState>` lock
     is the **sole** source of truth for both the admission gate (open/paused/
     draining/closed, pause generation, pause deadline, active counts) and the
     relay shutdown window (`shutdown: Option<Window>`).
@@ -58,7 +58,7 @@ standby handle beside `shutdown::Trigger`).
     same lock preserves today's contract that calling
     `observer.admission().drain()` or polling `close()` alone retires admission
     without waking `Observer::started()` or shutting down `Relay::run`.
-- **`moq_net::server::Admission` (`rs/moq-net/src/server.rs`)**:
+- **`kuic_sock::admission::Admission` (`rs/kuic-sock/src/admission.rs`)**:
   - Model state inside `AdmissionState` under its single `kio::Producer` lock:
     - `PauseWindow { generation: u64, started: Instant, deadline: Option<Instant> }`
     - `gate`:
@@ -221,7 +221,7 @@ standby handle beside `shutdown::Trigger`).
         `Session::try_goaway` (logging `Ok(false)` at `debug` rather than
         `warn`, with no separate `goaway_sent` flag and no error matching) and
         enforces the new deadline locally.
-- **Public API**: additive methods on `moq_net::server::Admission`
+- **Public API**: additive methods on `kuic_sock::admission::Admission`
   (`pause(timeout: Option<Duration>)`, `resume()`, `exempt_from_pause()`),
   `moq_net::Session` (`try_goaway`), `moq_uring::quic::Connection`
   (`take_admission`), and `moq_relay::shutdown::Trigger`/`Observer`

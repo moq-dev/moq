@@ -105,10 +105,11 @@ function serveHistory(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	const timestamp = Moq.Time.Timestamp.unscaled(BigInt(GROUPS - 1));
 	const [first, ...rest] = frames(GROUPS - 1);
-	const live = track.createGroup({ payload: first, timestamp });
+	// Opened first, so the groups below the live one stay owed to it rather than skipped.
+	const requests = track.requests();
+	const live = requests.createGroup({ payload: first, timestamp });
 	for (const payload of rest) live.writeFrame({ payload, timestamp });
 	live.finish();
-	const requests = track.requests();
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			for (let sequence = fill.wanted(); sequence !== undefined; sequence = fill.wanted()) {
@@ -232,7 +233,7 @@ try {
 						"corrupt datagram",
 					);
 					// An untimed datagram's timestamp is its bare key.
-					assert.equal(frame.timestamp.key, BigInt(sequence), "datagram timestamp is not its key");
+					assert.equal(frame.timestamp.value, sequence, "datagram timestamp is not its key");
 					process.stdout.write(`datagram ${sequence}\n`);
 				}
 				console.error("datagram clean groups=0,1,2,3 bytes=3600");

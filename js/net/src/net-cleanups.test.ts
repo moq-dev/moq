@@ -161,7 +161,7 @@ test("zero accept timeout waits for caller cancellation and preserves its reason
 	const pending = accept({
 		transport: pair.server,
 		url: new URL("https://example.com"),
-		timeout: Duration.millis(0),
+		timeout: null,
 		signal: controller.signal,
 	}).then(
 		(value) => {

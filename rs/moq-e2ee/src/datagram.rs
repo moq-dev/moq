@@ -120,7 +120,7 @@ impl Producer {
 
 	/// Abort the track, consuming the handle.
 	pub fn abort(self) {
-		self.inner.abort(moq_net::Error::Cancel);
+		self.inner.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[cfg(test)]

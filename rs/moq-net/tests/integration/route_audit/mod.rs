@@ -291,7 +291,7 @@ impl Feed {
 				for track in &tracks {
 					let frame = payload(tag, key, kio::clock::now());
 					let group = track
-						.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
+						.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
 						.unwrap();
 					group.finish().unwrap();
 				}

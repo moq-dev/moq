@@ -961,7 +961,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_ended_set_releases_its_held_tracks() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
 		let mut catalog = Catalog::default();
@@ -984,7 +984,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_held_track_counts_no_viewer() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let route = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");

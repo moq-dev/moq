@@ -31,7 +31,7 @@ packages, and an additive cut publishes patches under the current minor. Patch
 versions stay independent per package, including Rust: release-plz has no
 `version_group`.
 
-`kio`, `kio-macros`, `kongest`, `kopus`, `kuic`, `qmux`, and npm `@moq/qmux` keep
+`kio`, `kio-macros`, `kongest`, `kopus`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` keep
 their own version lines, since a generic crate's version should move with its
 own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
 `kopus` stays exempt, despite `moq-audio` depending on it, until

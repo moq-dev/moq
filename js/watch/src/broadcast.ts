@@ -2,7 +2,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
-import { Error as NetError, Path, Track } from "@moq/net";
+import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
 import { toHang } from "./msf";
@@ -673,7 +673,11 @@ export class Broadcast {
 		const base = effect.get(this.in.name);
 		const resolved = Path.tryResolve(base, rel);
 		if (resolved === undefined) {
-			console.warn("ignoring rendition: broadcast reference escapes the root", base, rel);
+			console.warn(
+				"ignoring rendition: broadcast reference escapes the root or exceeds the path limits",
+				base,
+				rel,
+			);
 			return undefined;
 		}
 

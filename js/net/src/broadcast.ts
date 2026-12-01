@@ -107,7 +107,7 @@ function createDatagrams(
 	} else {
 		const existing = state.datagrams.get(name);
 		if (existing?.closed.peek() === undefined && existing) return undefined;
-		producer = new datagram.Producer(name).accept(info);
+		producer = new datagram.Producer(name, info);
 		state.datagrams.set(name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
@@ -126,7 +126,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
-	const producer = new datagram.Producer(name);
+	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
 		producer.abort(new NotFound(`datagram track ${name}`));

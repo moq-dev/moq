@@ -5,7 +5,7 @@
 //! a handful of atomic counters. While the pool is over capacity, each track accrues
 //! eviction debt as it writes (`accrue`),
 //! sized proportionally to what it wrote, and pays that debt by aborting its own oldest
-//! groups with [`Error::Evicted`](crate::Error::Evicted). Reclamation is therefore
+//! groups with `Error::Stream(StreamError::Evicted)`. Reclamation is therefore
 //! distributed across every writing track and converges on the capacity without any
 //! global eviction task. A capacity below what the pool pins (each live track's newest
 //! group) converges on the pins instead: nothing owes debt for bytes no eviction can free.
@@ -114,7 +114,7 @@ impl Config {
 	///
 	/// A cached group (other than a live track's latest) that nobody reads or writes
 	/// for this long is reclaimed, surfacing to any remaining reader as
-	/// [`Error::Old`](crate::Error::Old). This is independent of track retention:
+	/// `Error::Stream(StreamError::Old)`. This is independent of track retention:
 	/// [`max_age`](crate::track::Info::max_age) decides what readers skip, while this
 	/// window keeps idle content from pinning memory. Reclaiming without a write behind
 	/// it needs [`Pool::poll`] called periodically (origins do this automatically).
@@ -180,7 +180,7 @@ struct Inner {
 	// The first instant a driver supplied, and the latest as micros past it, so reading
 	// the wall clock never runs behind the time the drivers keep; see [`Pool::now_wall`].
 	// Unset until a driver collects, which is also what arms wall-clock deadlines.
-	wall_epoch: OnceLock<crate::time::Instant>,
+	wall_epoch: OnceLock<crate::clock::Instant>,
 	wall_micros: AtomicU64,
 	// Tracks with reads parked on a wall-clock deadline, by their earliest one.
 	wall: kio::Lock<WallDeadlines>,
@@ -198,7 +198,7 @@ struct Inner {
 #[derive(Default)]
 struct WallDeadlines {
 	// Keyed by the track account's address too, so tracks sharing an instant coexist.
-	due: BTreeMap<(crate::time::Instant, usize), Weak<Track>>,
+	due: BTreeMap<(crate::clock::Instant, usize), Weak<Track>>,
 	// The drivers collecting this pool, woken when a deadline earlier than any they
 	// were told about is armed.
 	drivers: kio::WaiterList,
@@ -208,9 +208,9 @@ struct WallDeadlines {
 }
 
 struct Clock {
-	epoch: crate::time::Instant,
-	now: crate::time::Instant,
-	sweep: Option<crate::time::Instant>,
+	epoch: crate::clock::Instant,
+	now: crate::clock::Instant,
+	sweep: Option<crate::clock::Instant>,
 }
 
 impl Pool {
@@ -268,9 +268,9 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
-	/// Bytes no eviction can reclaim while their tracks live: every live track's newest group
-	/// and spare encoder.
-	pub(crate) fn pinned(&self) -> u64 {
+	/// The part of [`Self::used`] no eviction can reclaim while its tracks live: every live
+	/// track's newest group and spare encoder.
+	pub fn pinned(&self) -> u64 {
 		self.inner.pinned.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
 
@@ -442,7 +442,7 @@ impl Pool {
 	}
 
 	/// Collect idle cache entries and return the next cleanup time, like
-	/// [`Driver::poll`](crate::time::Driver::poll).
+	/// [`Driver::poll`](crate::clock::Driver::poll).
 	///
 	/// Call at the returned deadline, and again whenever `waiter` wakes, including when
 	/// idle. Calls before that deadline only advance the pool's sampled clock. A due
@@ -459,16 +459,16 @@ impl Pool {
 	/// of those, and `waiter` wakes when a read arms one earlier than it. Until a pool is
 	/// first collected, no deadline fires; that first collection wakes the reads waiting
 	/// on one so they arm it.
-	pub fn poll(&self, now: crate::time::Instant, waiter: &kio::Waiter) -> Option<crate::time::Instant> {
+	pub fn poll(&self, now: crate::clock::Instant, waiter: &kio::Waiter) -> Option<crate::clock::Instant> {
 		self.advance(now, true, Some(waiter))
 	}
 
 	fn advance(
 		&self,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		sweep: bool,
 		driver: Option<&kio::Waiter>,
-	) -> Option<crate::time::Instant> {
+	) -> Option<crate::clock::Instant> {
 		let first;
 		let next = {
 			// Shared origins must not run overlapping collection passes.
@@ -507,7 +507,7 @@ impl Pool {
 
 	/// Wake every read whose wall-clock deadline has passed, returning the
 	/// earliest left and registering `driver` to hear of an earlier one.
-	fn release_due(&self, driver: Option<&kio::Waiter>) -> Option<crate::time::Instant> {
+	fn release_due(&self, driver: Option<&kio::Waiter>) -> Option<crate::clock::Instant> {
 		let mut wall = self.inner.wall.lock();
 		if wall.due.is_empty() {
 			if let Some(driver) = driver {
@@ -549,7 +549,7 @@ impl Pool {
 	/// Both, because the clock alone runs behind a driver that is supplied time some other
 	/// way (a paused test runtime), which would leave a read woken at a deadline judging
 	/// it not yet reached and parking on it again.
-	pub(super) fn now_wall(&self) -> crate::time::Instant {
+	pub(super) fn now_wall(&self) -> crate::clock::Instant {
 		let wall = super::clock::wall();
 		match self.inner.wall_epoch.get() {
 			Some(epoch) => {
@@ -575,7 +575,7 @@ impl Pool {
 
 	/// Index `track`'s earliest wall-clock deadline `at` in place of `replaced`, waking the
 	/// drivers if it is now the pool's earliest.
-	fn schedule(&self, at: crate::time::Instant, replaced: Option<crate::time::Instant>, track: &Arc<Track>) {
+	fn schedule(&self, at: crate::clock::Instant, replaced: Option<crate::clock::Instant>, track: &Arc<Track>) {
 		let mut wall = self.inner.wall.lock();
 		let address = Arc::as_ptr(track) as usize;
 		if let Some(replaced) = replaced {
@@ -607,7 +607,7 @@ impl Pool {
 	}
 
 	#[cfg(test)]
-	fn date(&self, now: crate::time::Instant) {
+	fn date(&self, now: crate::clock::Instant) {
 		self.advance(now, false, None);
 		let tracks: Vec<_> = self
 			.inner
@@ -1487,7 +1487,7 @@ impl Track {
 
 	/// Park `waiter` until the pool's wall clock reaches `at`. While no driver collects the
 	/// pool, nothing would release it, so `waiter` parks on the first collection instead.
-	pub(super) fn watch_wall(self: &Arc<Self>, at: crate::time::Instant, waiter: &kio::Waiter) {
+	pub(super) fn watch_wall(self: &Arc<Self>, at: crate::clock::Instant, waiter: &kio::Waiter) {
 		if !self.pool.watch_driven(waiter) {
 			return;
 		}
@@ -3085,7 +3085,7 @@ mod test {
 	#[test]
 	fn collecting_before_the_deadline_does_not_postpone_it() {
 		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(2)));
-		let now = crate::time::Instant::now();
+		let now = crate::clock::Instant::now();
 		let deadline = pool.poll(now, &kio::Waiter::noop());
 		assert_eq!(
 			pool.poll(now.saturating_add(Duration::from_millis(500)), &kio::Waiter::noop()),
@@ -3096,7 +3096,7 @@ mod test {
 	#[test]
 	fn bounded_pools_sample_recency_without_expiration() {
 		let pool = Pool::unbounded();
-		let now = crate::time::Instant::now();
+		let now = crate::clock::Instant::now();
 		assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
 		pool.resize(1024);
 		assert_eq!(

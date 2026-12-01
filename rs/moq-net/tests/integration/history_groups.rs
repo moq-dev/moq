@@ -128,7 +128,7 @@ async fn round(version: &str, relay: bool, newest_first: bool) -> Vec<(u64, usiz
 	}
 
 	let mut old = track
-		.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
 		.unwrap();
 	for _ in 1..3 {
 		old.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
@@ -136,7 +136,7 @@ async fn round(version: &str, relay: bool, newest_first: bool) -> Vec<(u64, usiz
 	}
 	old.finish().unwrap();
 	let mut live = track
-		.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
 		.unwrap();
 	for _ in 1..2 {
 		live.write_frame(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
@@ -253,7 +253,7 @@ async fn a_late_subscriber_receives_the_relays_cached_history() {
 	crate::support::wanted(track.demand()).await.unwrap();
 	upstream.server_transport.hold_unis();
 	let mut old = track
-		.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
 		.unwrap();
 	for _ in 1..3 {
 		old.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
@@ -261,7 +261,7 @@ async fn a_late_subscriber_receives_the_relays_cached_history() {
 	}
 	old.finish().unwrap();
 	let mut live = track
-		.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
 		.unwrap();
 	for _ in 1..2 {
 		live.write_frame(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))

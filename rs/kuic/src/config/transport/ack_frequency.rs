@@ -53,10 +53,11 @@ pub struct Config {
 	/// immediately acknowledges any packets that are received out of order (this is also the
 	/// behavior when the extension is disabled).
 	///
-	/// It is recommended to set this value to
-	/// the loss detection packet threshold of 3, so the ACK a gap elicits lets us
-	/// declare the missing packet lost; a smaller value elicits it a packet too early. Since the
-	/// default packet threshold is 3, this value defaults to 3.
+	/// It is recommended to set this value to the initial loss detection packet threshold of 3,
+	/// so the ACK a gap elicits lets us declare the missing packet lost; a smaller value elicits it
+	/// a packet too early. Since the default packet threshold is 3, this value defaults to 3. It
+	/// stays fixed when a path raises its packet threshold after a spurious loss, so the peer may
+	/// then acknowledge a gap before we would declare it lost.
 	pub reordering_threshold: VarInt,
 }
 

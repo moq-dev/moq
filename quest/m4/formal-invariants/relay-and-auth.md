@@ -4,7 +4,7 @@
 
 Every unverified implicit security, isolation, resource-bound, and lifecycle invariant in `rs/moq-auth` and `rs/moq-relay` is systematically extracted and either proved at code level (Verus and `kio::model`, plus Kani where bounded byte/token parsing fits) or refuted with a concrete counterexample (fixed inline when small and non-breaking, or filed as a reproducible fix quest).
 
-Boundaries and non-goals: `moq-net` wire-level auth framing bounds are checked pre-freeze in [lite07 wire bounds](/quest/m2/lite07-wire-invariants/wire-bounds.md); route-algebra convergence stays in Agda (`rs/moq-net/verify/route-algebra/`); no new TLA+ models; Rust proofs only.
+Boundaries and non-goals: `moq-net` wire-level auth framing bounds are checked pre-freeze by the lite-07 wire bounds audit ([moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074)); route-algebra convergence stays in Agda (`rs/moq-net/verify/route-algebra/`); no new TLA+ models; Rust proofs only.
 
 ## Plan
 

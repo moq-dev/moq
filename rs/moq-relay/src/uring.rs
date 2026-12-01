@@ -2,7 +2,7 @@
 //!
 //! The [`moq_uring`] counterpart of [`moq_tokio::worker`]: one pinned thread
 //! per worker, each with its own ring, its own `SO_REUSEPORT` socket steered
-//! by connection id ([`moq_sock::shard`]), and its own
+//! by connection id ([`kuic_sock::shard`]), and its own
 //! [`moq_uring::quic::Endpoint`] serving browsers (WebTransport over `h3`)
 //! and native peers (raw QUIC) alike, on every version the listener is
 //! configured for. moq-lite on its own ALPN runs unboxed on the worker;
@@ -94,7 +94,7 @@ struct Serve {
 /// worker that quietly died. [`spawn`](Self::spawn) starts every thread, and
 /// nothing is served until [`Spawned::serve`].
 pub struct Workers {
-	members: Vec<moq_sock::shard::Socket>,
+	members: Vec<kuic_sock::shard::Socket>,
 	addr: SocketAddr,
 	server: moq_uring::quic::server::Config,
 	/// The TLS policy every worker serves, and the live resolver behind the
@@ -124,7 +124,7 @@ pub struct Workers {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl Workers {
@@ -215,7 +215,7 @@ impl Workers {
 		// address, and binds members in the order the kernel numbers them by.
 		let mut group = match sockets.group(requested, config.count)? {
 			Some(group) => group,
-			None => moq_sock::shard::bind(requested, config.count)
+			None => kuic_sock::shard::bind(requested, config.count)
 				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
 		};
 		let count = group.count();
@@ -337,7 +337,7 @@ impl Workers {
 		};
 
 		let cores = match self.pin {
-			true => moq_sock::cpu::cores(),
+			true => kuic_sock::cpu::cores(),
 			false => Vec::new(),
 		};
 
@@ -516,9 +516,9 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
-	member: moq_sock::shard::Socket,
+	member: kuic_sock::shard::Socket,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
-	core: Option<moq_sock::cpu::CoreId>,
+	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
 	metrics: moq_uring::metrics::Metrics,
 	server: moq_uring::quic::server::Config,
@@ -581,7 +581,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	} = spawn;
 	let index = member.worker();
 	if let Some(core) = core {
-		if moq_sock::cpu::pin(core) {
+		if kuic_sock::cpu::pin(core) {
 			tracing::debug!(index, core = core.id(), "pinned io_uring QUIC worker");
 		} else {
 			tracing::warn!(index, core = core.id(), "failed to pin io_uring QUIC worker");
@@ -715,7 +715,7 @@ async fn accept(
 	let session = moq_uring::transport::Local::new(conn.clone());
 	let handshake = serve
 		.moq
-		.handshake(moq_net::time::Instant::now(), session)
+		.handshake(moq_net::clock::Instant::now(), session)
 		.with_deadline(deadline)
 		.await
 		.context("moq handshake failed")?;
@@ -740,7 +740,7 @@ async fn accept(
 /// Nothing is established yet that could carry a close code, so an expired
 /// handshake is dropped, which closes its connection.
 async fn within<T, E: Into<anyhow::Error>>(
-	deadline: Option<moq_net::time::Instant>,
+	deadline: Option<moq_net::clock::Instant>,
 	handshake: impl Future<Output = Result<T, E>>,
 ) -> anyhow::Result<T> {
 	let done = match deadline {

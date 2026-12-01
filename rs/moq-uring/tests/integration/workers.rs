@@ -77,7 +77,7 @@ fn a_steered_group_serves_a_shared_port() {
 	// kernel steers by, and binding before any thread spawns is what
 	// guarantees it. The group is held for as long as the sockets are served,
 	// since it is what holds the port.
-	let mut group = moq_sock::shard::bind("127.0.0.1:0".parse().expect("addr"), WORKERS).expect("group");
+	let mut group = kuic_sock::shard::bind("127.0.0.1:0".parse().expect("addr"), WORKERS).expect("group");
 	let mut members = Vec::new();
 	while let Some(member) = group.member().expect("clone retained socket") {
 		members.push(member);
