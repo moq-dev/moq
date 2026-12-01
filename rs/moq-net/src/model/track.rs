@@ -14746,6 +14746,31 @@ impl Subscriber {
 		}
 	}
 
+	/// The runs below `below` the publisher declared skipped that changed since drop revision
+	/// `seen` (every one from 0), moving `seen` to now. Parks `waiter` until the track changes.
+	/// Empty on a front's logical track, whose copies each answer for their own.
+	pub(super) fn skips_since(&self, seen: &mut u64, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		let Inner::Plain(cursor) = &self.inner else {
+			return RangeSet::new();
+		};
+		let read = |state: &TrackState, seen: &mut u64| {
+			let found = (state.drops_changes.since(*seen))
+				.filter(|run| run.start < below && state.skipped(run.start))
+				.map(|run| run.start..run.end.min(below))
+				.collect();
+			*seen = state.drops_changes.revision();
+			found
+		};
+		let mut found = RangeSet::new();
+		match cursor.state.poll(waiter, |state| {
+			found = read(state, seen);
+			Poll::<()>::Pending
+		}) {
+			Poll::Ready(Err(state)) => read(&state, seen),
+			_ => found,
+		}
+	}
+
 	/// Hand out the group a [`Self::poll_peek_group`] on this subscriber reserved.
 	pub(super) fn take(&mut self, reserved: Reserved) -> Result<group::Consumer> {
 		let meter = self.stats.meter();

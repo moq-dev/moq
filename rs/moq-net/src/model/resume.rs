@@ -649,6 +649,7 @@ impl Consumer {
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
+				floor_skips: None,
 				declared: None,
 				declared_error: None,
 			})
@@ -2429,6 +2430,9 @@ struct Reader {
 	/// Runs of [`Skips`] folded in and not reported yet. Filled only by a drop poll, from what
 	/// [`Skips`] holds, so it never outgrows that.
 	skips_queued: RangeSet<u64>,
+	/// The serving copy (by generation) and its floor whose skips below that floor a drop poll
+	/// last kept, and the copy's drop revision it read them at; see [`Reader::keep_floor_skips`].
+	floor_skips: Option<(u64, u64, u64)>,
 }
 
 impl Drop for Reader {
@@ -3107,6 +3111,7 @@ impl Reader {
 		if all {
 			self.skips_queued = RangeSet::new();
 		}
+		self.keep_floor_skips(waiter);
 		let skips = &self.route.skips;
 		for run in skips.since(&mut self.skips_seen, all, &span, waiter).iter() {
 			self.skips_queued.insert(run.clone());
@@ -3134,6 +3139,29 @@ impl Reader {
 			}
 		}
 		Poll::Pending
+	}
+
+	/// Keep in [`Skips`] what the serving copy declared skipped below the floor it was asked
+	/// from: its own drop poll starts at that floor, so a group the reader still owes under it,
+	/// as after a switch, would otherwise never be reported skipped. Reads only the copy's runs
+	/// that changed since the last poll, and parks `waiter` on the copy.
+	fn keep_floor_skips(&mut self, waiter: &kio::Waiter) {
+		let serving = (self.copies.iter().rev()).find(|copy| !copy.replaced && !copy.backfill && !copy.fills);
+		let Some(copy) = serving else {
+			return;
+		};
+		let (Some(floor), Sub::Ready(sub)) = (copy.floor.filter(|floor| *floor > 0), &copy.sub) else {
+			return;
+		};
+		let mut seen = match self.floor_skips {
+			Some((generation, at, seen)) if generation == copy.generation && at == floor => seen,
+			_ => 0,
+		};
+		let runs = sub.skips_since(&mut seen, floor, waiter);
+		self.floor_skips = Some((copy.generation, floor, seen));
+		if !runs.is_empty() {
+			self.route.skips.learn(&runs);
+		}
 	}
 
 	/// What [`Retain::owed`] holds: the gaps [`Self::lacking`] finds, less what a copy still
@@ -8311,6 +8339,44 @@ mod test {
 		routes.serve(b.consume());
 		b.finish_at(Position::group(7)).unwrap();
 		assert_eq!(drain_skips(&mut sub), [1..3, 4..6]);
+	}
+
+	/// A skip the serving copy declared below the floor it was asked from reaches a reader still
+	/// owed those groups while it reads a group of the backfill under that floor: the copy's own
+	/// drop poll starts at its floor, and the backfill is let go of, keeping its skips, only
+	/// once that group is done.
+	#[test]
+	fn a_skip_below_the_serving_copys_floor_reaches_its_reader() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		write(&a, 6);
+		recv(&mut sub);
+		let b = wire_copy();
+		write(&b, 6);
+		routes.serve(b.consume());
+		b.skip_groups(1..3);
+		write(&b, 3);
+		b.skip_groups(4..6);
+		let mut held = Vec::new();
+		while let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			held.push(group);
+		}
+		assert!(
+			held.iter().any(|group| group.start == 3),
+			"the backfill's group is read"
+		);
+		let mut skips = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+			if matches!(hole, track::Hole::Skip) {
+				skips.push(run);
+			}
+		}
+		skips.sort_by_key(|run| run.start);
+		assert_eq!(skips, [1..3, 4..6]);
 	}
 
 	/// A switch with nothing held to split at drops the copies it replaces at once, and keeps

@@ -498,17 +498,20 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
     resume reader that left copied each skip run of the copy it read into the logical track's
     `Skips`, here the runs that frame-0 keys leave between groups, though the front still
     served that copy and keeps its skips when it lets go of it. A reader now leaves the served
-    copy to the front, which also keeps them as it parks the copy. Each drop poll also re-cloned
-    its view of the window to fold `Skips` in, and now keeps it while unchanged. What remains is
-    that poll's lock and waiter registration.
-  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k, open: coalescing each
-    reader's reported runs, which bounds its record on sparse keys. Every handed-out group is told
-    to the copy's record too, and `rangemap` extends a coalesced run by removing and re-inserting
-    it, so each report costs about four `BTreeMap` descents instead of one insert.
+    copy to the front, which also keeps them as it parks the copy, and a drop poll keeps what the
+    serving copy skipped below its floor, which that copy's own drop poll never reaches. Each drop
+    poll also re-cloned its view of the window to fold `Skips` in, and now keeps it while
+    unchanged. What remains is that poll's lock and waiter registration.
+  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k, landed with a follow-up
+    by maintainer decision: coalescing each reader's reported runs, which bounds its record on
+    sparse keys. Every handed-out group is told to the copy's record too, and `rangemap` extends a
+    coalesced run by removing and re-inserting it, so each report costs about four `BTreeMap`
+    descents instead of one insert. [A run map that extends in place](/quest/m4/record-run-map.md)
+    is to recover it.
 
   [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds
   179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. On `main` with it
-  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.347M to 4.160M. Each count is of
+  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.345M to 4.164M. Each count is of
   that commit's own build, so the same code reads tens of thousands apart between builds.
 
 Nightly's next base carries what remains, so it will not flag it again.
