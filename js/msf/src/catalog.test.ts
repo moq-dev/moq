@@ -399,7 +399,11 @@ test("accepts resolved initData of exactly 32 MiB, counting matching inline data
 	tracks[0] = track("v0", { initData: `${"A".repeat(LIMIT / 64 - 1)}\u00e9` });
 	expect(() =>
 		decode(
-			encodeJson({ version: "draft-01", tracks, initDataList: [{ id: "shared", type: "inline", data: payload }] }),
+			encodeJson({
+				version: "draft-01",
+				tracks,
+				initDataList: [{ id: "shared", type: "inline", data: payload }],
+			}),
 		),
 	).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
 });
