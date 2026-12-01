@@ -352,10 +352,13 @@ candidate:
   ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), whose Decisions record the
   maintainer's choice) and then deleted `Wait`
   ([moq-dev/moq#8954](https://github.com/moq-dev/moq/pull/8954)). Under `Handoff`, a peer redials only
-  from a session that is already healthy (up past `backoff.healthy`) when the GOAWAY arrives; a
-  redial drained before it is healthy waits for the close instead. Redials stay bounded by session
-  age rather than looping, so the redial storm #6423 fixed stays fixed, and
-  `tests/integration/cluster_drain.rs` asserts one redial per peer in a single drain. The merge takes main's `rs/moq-relay/src/cluster.rs`,
+  from a session that is already healthy (up past `backoff.healthy`, 1 s by default) when the
+  GOAWAY arrives; a redial drained before it is healthy waits for the close instead. Session age
+  limits how often a peer redials rather than capping the count: if a redial's GOAWAY arrives
+  after the threshold (such as behind authorization slower than 1 s, while no replacement listens),
+  the peer redials again, at most once per `backoff.healthy`, until the drain deadline. Cluster
+  peers authorize locally in milliseconds, so in practice the GOAWAY arrives promptly, which is the
+  case `tests/integration/cluster_drain.rs` covers with one redial per peer. The merge takes main's `rs/moq-relay/src/cluster.rs`,
   `rs/moq-tokio/src/connection.rs`, and `doc/bin/relay/cluster.md`, and drops release's
   `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
   notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
