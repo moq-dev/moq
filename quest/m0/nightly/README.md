@@ -474,3 +474,19 @@ New children:
 Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).
 
 Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
+
+Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since 11-30's
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
+The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
+[the bursty audio rows](/quest/m0/nightly/audio-bursty-regression.md). No new child.
+
+Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
+them on a B2 `.narinfo` request timing out at 15 s and one on a 503. Nix 2.36 (NixOS/nix `1a80bcab43`) stopped
+retrying curl timeouts, so `download-attempts 8` never covered them. Decided (maintainer):
+✅ `infra/nix/justfile` passes `--option connect-timeout 0`, lifting Nix's 15 s cap to curl's 300 s
+(rejected: a shell retry around `nix copy`; waiting for [the shared cache move](/quest/m3/ci/retire-infra-nix.md)).
+Re-check the Cache failure rate at the next triage.
+
+Fixed on `main` since: scheduled Interop [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)'s
+`open-gop.browser.ts` `Decoding error.`, by [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)
+(24 of 24 local runs pass at `8572a2bda7`, 8 of them pinned to one core).
