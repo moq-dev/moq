@@ -1,8 +1,9 @@
 # moq-nvenc
 
-> **Moved:** `moq-nvenc` is now [`kodecs-nvenc`](https://crates.io/crates/kodecs-nvenc), in
-> [moq-dev/kodecs](https://github.com/moq-dev/kodecs). This release only points
-> there and gets no further updates. Replace `moq-nvenc = "0.1"` with
+> **Moved:** `moq-nvenc` continues as [`kodecs-nvenc`](https://crates.io/crates/kodecs-nvenc), in
+> [moq-dev/kodecs](https://github.com/moq-dev/kodecs). This release keeps
+> moq-nvenc 0.1.2's code unchanged, so released `moq-video` versions still
+> build, and gets no further updates. Replace `moq-nvenc = "0.1"` with
 > `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `kodecs_nvenc::`; see kodecs-nvenc's
 > [MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md)
 > for the changes since moq-nvenc 0.1.2.
