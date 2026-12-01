@@ -3998,19 +3998,43 @@ impl Reader {
 			return None;
 		};
 		let (start, end) = self.groups;
-		let mut run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
+		let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
 		let feeding = self.feeding();
-		while !run.is_empty() {
+		// The retained skips and the serving copy's drops are walked each from its own cursor, and
+		// each candidate is looked up once and kept until it is judged.
+		let (mut skips, mut drops) = (run.start, run.start);
+		let (mut skip, mut drop) = (None, None);
+		loop {
+			if skip.is_none() && skips < run.end {
+				skip = self.route.skips.held(&(skips..run.end));
+				skips = run.end;
+			}
+			if drop.is_none() && drops < run.end {
+				drop = sub.next_settled_drop(drops..run.end);
+				drops = run.end;
+			}
 			// The serving copy may never have learned a skip this reader kept, which goes first
 			// where both start, as the skip poll reports it first.
-			let skip = self.route.skips.clipped(&run).iter().next().cloned();
-			let drop = sub.next_settled_drop(run.clone());
-			let (held, hole) = match (skip, drop) {
+			let (kept, other) = match (&skip, &drop) {
 				(None, None) => return None,
-				(Some(skip), Some(drop)) if drop.0.start < skip.start => drop,
-				(Some(skip), _) => (skip, track::Hole::Skip),
-				(None, Some(drop)) => drop,
+				(Some(skip), Some((drop, _))) if drop.start < skip.start => (false, Some(skip.clone())),
+				(Some(_), Some((drop, _))) => (true, Some(drop.clone())),
+				(skip, _) => (skip.is_some(), None),
 			};
+			let (mut held, hole) = match kept {
+				true => (skip.take().expect("chosen"), track::Hole::Skip),
+				false => drop.take().expect("chosen"),
+			};
+			// Judged only up to where the other begins, or ends where both begin, so neither what
+			// this returns nor what it passes reaches past any of the other: the caller settles
+			// everything below the run returned. The rest is looked up again.
+			if let Some(other) = other {
+				held.end = held.end.min(if other.start > held.start {
+					other.start
+				} else {
+					other.end
+				});
+			}
 			let open = match &hole {
 				// Within the reader's window, as the skip poll clips it.
 				track::Hole::Skip => {
@@ -4031,9 +4055,11 @@ impl Reader {
 			if let Some(open) = open {
 				return Some((open, hole));
 			}
-			run.start = held.end;
+			match kept {
+				true => skips = held.end,
+				false => drops = held.end,
+			}
 		}
-		None
 	}
 
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask
@@ -9029,6 +9055,51 @@ mod test {
 			.map(|(run, _)| run)
 			.collect();
 		assert_eq!(skipped, [0..3]);
+	}
+
+	/// A lowered start owes a front's reader a skip it kept that lies inside the serving copy's
+	/// route failure: the failure is no verdict, so passing it never steps over the skip.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_owes_a_kept_skip_inside_a_route_failure() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		a.skip_groups(2..3);
+		let b = wire_copy();
+		routes.serve(b.consume());
+		write(&b, 5);
+		assert_eq!(drain(&mut sub, false), [5]);
+		b.drop_groups(1..5, StreamError::from_code(0x3));
+		let skipped: Vec<_> = (settled_drops(&sub, 0..5).into_iter())
+			.filter(|(_, hole)| matches!(hole, track::Hole::Skip))
+			.map(|(run, _)| run)
+			.collect();
+		assert_eq!(skipped, [2..3]);
+	}
+
+	/// A lowered start walks the many skips a front's reader kept, one lookup each, rather than
+	/// copying every one left at each step: 20,000 of them took over a minute that way.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_walks_many_kept_skips() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		const SKIPS: u64 = 20_000;
+		for key in (0..2 * SKIPS).step_by(2) {
+			a.skip_groups(key..key + 1);
+		}
+		let b = wire_copy();
+		routes.serve(b.consume());
+		write(&b, 2 * SKIPS);
+		assert_eq!(drain(&mut sub, false), [2 * SKIPS]);
+		assert_eq!(settled_drops(&sub, 0..2 * SKIPS).len() as u64, SKIPS);
 	}
 
 	/// A front's delivery starts at a group it holds below the first one out when any copy can

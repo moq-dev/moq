@@ -8393,6 +8393,62 @@ test("a lowered start owes a let-go copy's skips", async () => {
 	}
 });
 
+// A lowered start owes a front's reader a skip it kept that lies inside the serving copy's route
+// failure: the failure is no verdict, so passing it never steps over the skip. Mirrors the Rust
+// `a_lowered_start_owes_a_kept_skip_inside_a_route_failure`.
+test("a lowered start owes a kept skip inside a route failure", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		ta.producer.skipGroups(2n, 3n);
+		front.serve(b.consume());
+		tb.write(5n);
+		await settle();
+		expect(drain(sub)).toEqual([5n]);
+		hooks.dropTrackGroups(tb.producer, 1n, 5n, { error: new StreamError(0x3 as StreamCode) });
+		const skipped = settledDrops(sub, 0n, 5n)
+			.filter((run) => run.skip)
+			.map(({ start, end }) => [start, end]);
+		expect(skipped).toEqual([[2n, 3n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A lowered start walks the many skips a front's reader kept, one lookup each, rather than copying
+// every one left at each step. Mirrors the Rust `a_lowered_start_walks_many_kept_skips`.
+test("a lowered start walks many kept skips", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	const skips = 20_000n;
+	try {
+		for (let key = 0n; key < 2n * skips; key += 2n) ta.producer.skipGroups(key, key + 1n);
+		front.serve(b.consume());
+		tb.write(2n * skips);
+		await settle();
+		expect(drain(sub)).toEqual([2n * skips]);
+		expect(BigInt(settledDrops(sub, 0n, 2n * skips).length)).toBe(skips);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
 test("a skip on a replaced copy reaches its reader", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();

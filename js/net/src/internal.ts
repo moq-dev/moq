@@ -322,6 +322,18 @@ export function removeRun<R extends Run>(runs: readonly R[], start: bigint, end:
 	);
 }
 
+/**
+ * Before lite-07: the keys a subscription owes the drops of once its start is lowered from `from` to
+ * `start` (undefined for an update lowering none), `last` the last group its ranges name now, if
+ * any. Adds the stretch newly asked for, and keeps of what was owed only what the ranges still name,
+ * so updates that keep lowering the start below a lower end leave one stretch, not one per update.
+ * Updates `owed` in place. Mirrors the Rust `TrackRun::lower_from` and the clip in `TrackRun::update`.
+ */
+export function oweLowered(owed: Run[], from: bigint, start: bigint | undefined, last: bigint | undefined): void {
+	if (start !== undefined && start < from) insertRun(owed, start, last === undefined ? from : min(from, last + 1n));
+	if (last !== undefined) cutRun(owed, last + 1n, UNBOUNDED);
+}
+
 /** Take `[start, end)` out of sorted, disjoint `runs` in place, each part keeping its run's fields. */
 export function cutRun<R extends Run>(runs: R[], start: bigint, end: bigint): void {
 	if (start >= end) return;

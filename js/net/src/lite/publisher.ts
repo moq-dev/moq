@@ -26,6 +26,7 @@ import type * as group from "../group.ts";
 import { Cost, type Hop, routesEqual, type WireRoute } from "../hop.ts";
 import type * as Identity from "../identity.ts";
 import {
+	cutRun,
 	type DropRun,
 	datagramTrackInfo,
 	finalKey,
@@ -34,9 +35,9 @@ import {
 	hooks,
 	insertRun,
 	NO_MAX_DELAY,
+	oweLowered,
 	presented,
 	type Run,
-	removeRun,
 	runGaps,
 	sameHole,
 	staleHole,
@@ -1843,7 +1844,7 @@ export class Publisher {
 		let answer = startAnswer(this.version);
 		// Before lite-07: the keys a lowered start owes the drops of, sorted and disjoint, looked up one
 		// at a time as they go out. Mirrors the Rust `TrackRun::owed`.
-		let owed: Run[] = [];
+		const owed: Run[] = [];
 		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
 		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
 		// so the scan judges the whole history again, or after a change that landed before the
@@ -1855,15 +1856,14 @@ export class Publisher {
 			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
 				? answer.from
 				: undefined;
-		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
-		// the old start from there up that settle the reader, within the last group `last` the ranges
-		// name (`undefined` for none), which the scan left untold. Only the keys are kept: `nameOwed`
-		// looks the drops up as they go out. Mirrors the Rust `TrackRun::lower_from`.
-		const lowerFrom = (start: bigint, last: bigint | undefined) => {
-			if (record && answer.kind === "started" && start < answer.from) {
-				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
-				insertRun(owed, start, end);
-			}
+		// Lower where delivery starts to `start` when given, once resolved, owing the drops the track
+		// holds below the old start from there up that settle the reader, within the last group `last`
+		// the ranges name (`undefined` for none), which the scan left untold, and keeping owed only what
+		// is within `last`. Only the keys are kept: `nameOwed` looks the drops up as they go out.
+		// Mirrors the Rust `TrackRun::lower_from`.
+		const lowerFrom = (start: bigint | undefined, last: bigint | undefined) => {
+			if (record && answer.kind === "started") oweLowered(owed, answer.from, start, last);
+			if (start === undefined) return;
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
@@ -1880,7 +1880,7 @@ export class Publisher {
 				return [];
 			}
 			const until = run.skip ? run.end : reach(run.end);
-			owed = removeRun(owed, first.start, until);
+			cutRun(owed, first.start, until);
 			const gaps = record?.untold(run.start, until) ?? [];
 			for (const gap of gaps) record?.tell(gap.start, gap.end);
 			return gaps.map((gap) => ({ ...run, ...gap }));
@@ -2404,15 +2404,13 @@ export class Publisher {
 										(resolvesStart(this.version) && requested !== undefined && requested > 0n
 											? 0n
 											: undefined));
-							if (start !== undefined) {
-								floor = start;
-								// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it.
-								// A lowered floor owes the groups it newly asks for, so the end sweep
-								// covers them. A raised one sends no early drop: the subscriber already
-								// stops owing below its floor, and a later update may lower it again to
-								// ask for the groups the wire was told nothing of.
-								lowerFrom(start, update.endGroup);
-							}
+							if (start !== undefined) floor = start;
+							// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it. A
+							// lowered floor owes the groups it newly asks for, so the end sweep covers
+							// them. A raised one sends no early drop: the subscriber already stops owing
+							// below its floor, and a later update may lower it again to ask for the groups
+							// the wire was told nothing of. Only what the ranges still name stays owed.
+							lowerFrom(start, update.endGroup);
 							// Before lite-07, an update that names no start and changes the budget places delivery
 							// afresh, which judges the history again. A rescan would name it gap by gap and group by
 							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp

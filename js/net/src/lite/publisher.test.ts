@@ -11,7 +11,7 @@ import { fromTransport, ProtocolViolation, SessionCode, StreamCode, StreamError,
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks, NO_MAX_DELAY, staleHole } from "../internal.ts";
+import { hooks, NO_MAX_DELAY, oweLowered, staleHole } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
@@ -4319,6 +4319,20 @@ for (const routed of [false, true, "nested"] as const) {
 		});
 	}
 }
+
+// Updates that keep lowering the start, each ending the subscription below the last start, keep one
+// stretch owed while the subscriber withholds credit, not one per update. Mirrors the Rust
+// `lowering_updates_owe_one_stretch`.
+test("lowering updates owe one stretch", () => {
+	const owed: { start: bigint; end: bigint }[] = [];
+	let from = 1000n;
+	for (let step = 1n; step <= 10n; step++) {
+		const start = from - 20n;
+		oweLowered(owed, from, start, start);
+		from = start;
+		expect(owed).toEqual([{ start, end: start + 1n }]);
+	}
+});
 
 // A drop learned after the start resolved, reaching up to it, is named as the join names that run:
 // the start's group has nothing before it there. One further below is not. Mirrors the Rust

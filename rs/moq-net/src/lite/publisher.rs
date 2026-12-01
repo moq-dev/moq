@@ -6213,6 +6213,11 @@ impl TrackRun {
 		if let Some(start) = lowered {
 			self.lower_from(start);
 		}
+		// Only what the ranges still name stays owed, so updates that keep lowering the start below
+		// a lower end leave one stretch owed rather than one per update.
+		if let Some(end) = self.requested.end() {
+			self.owed.remove(end..u64::MAX);
+		}
 		if let Some(widest) = widest {
 			self.name_history(widest);
 		}
@@ -14350,6 +14355,24 @@ mod serve_group_test {
 				"{version:?} routed {routed}: {lowered:?}"
 			);
 			assert!(lowered.contains(&(21, 39)), "{version:?} routed {routed}: {lowered:?}");
+		}
+	}
+
+	/// Updates that keep lowering the start, each ending the subscription below the last start,
+	/// keep one stretch owed while the subscriber withholds credit, not one per update.
+	#[kio::test]
+	async fn lowering_updates_owe_one_stretch() {
+		let mut join = GappedJoin::new(Version::Lite06, false).await;
+		for step in 1..=10 {
+			let start = join.start - 20 * step;
+			join.run.replace(lite::SubscribeUpdate {
+				wanted_group: None,
+				order: crate::track::Order::Descending,
+				priority: 1,
+				max_delay: Some(Duration::from_millis(100)),
+				ranges: vec![lite::Range::span(Some(start), 0, Some(start), None)],
+			});
+			assert_eq!(join.run.owed.iter().count(), 1, "start {start}: {:?}", join.run.owed);
 		}
 	}
 

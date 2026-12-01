@@ -1873,14 +1873,34 @@ class Reader implements ResumeSource {
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
 		const window = this.#window();
-		while (start < end) {
+		// The retained skips and the serving copy's drops are walked each from its own cursor, and each
+		// candidate is looked up once and kept until it is judged.
+		let [skips, drops] = [start, start];
+		let skip: Run | undefined;
+		let drop: DropRun | undefined;
+		for (;;) {
+			if (!skip && skips < end) {
+				skip = this.route.skips.held({ start: skips, end });
+				skips = end;
+			}
+			if (!drop && drops < end) {
+				drop = hooks.nextSettledDrop(serving.sub, drops, end);
+				drops = end;
+			}
 			// The serving copy may never have learned a skip this reader kept, which goes first where
 			// both start, as trySkip reports it first.
-			const skip = this.route.skips.held({ start, end });
-			const drop = hooks.nextSettledDrop(serving.sub, start, end);
-			const held: DropRun | undefined =
-				skip && !(drop && drop.start < skip.start) ? { ...skipHole(), ...skip } : drop;
-			if (!held) return undefined;
+			let held: DropRun;
+			let other: Run | undefined;
+			const kept = skip !== undefined && !(drop && drop.start < skip.start);
+			if (skip && kept) {
+				[held, other, skip] = [{ ...skipHole(), ...skip }, drop, undefined];
+			} else if (drop) {
+				[held, other, drop] = [{ ...drop }, skip, undefined];
+			} else return undefined;
+			// Judged only up to where the other begins, or ends where both begin, so neither what this
+			// returns nor what it passes reaches past any of the other: the caller settles everything
+			// below the run returned. The rest is looked up again.
+			if (other) held.end = min(held.end, other.start > held.start ? other.start : other.end);
 			let open: Run | undefined;
 			// Within the reader's window, as trySkip clips it.
 			if (held.skip) {
@@ -1896,9 +1916,9 @@ class Reader implements ResumeSource {
 				}
 			}
 			if (open) return { ...held, start: open.start, end: open.end };
-			start = held.end;
+			if (kept) skips = held.end;
+			else drops = held.end;
 		}
-		return undefined;
 	}
 
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.

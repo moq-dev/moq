@@ -137,15 +137,15 @@ impl Skips {
 		found
 	}
 
-	/// The parts of `span` declared skipped.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn clipped(&self, span: &Range<u64>) -> RangeSet<u64> {
-		clip(&self.lock().runs, span)
-	}
-
-	/// The first part of `run` still declared skipped: a run shed since is unknown again.
+	/// The first part of `run` still declared skipped: a run shed since is unknown again. Seeks
+	/// to it, so a caller walking many runs copies none of the rest.
 	pub(super) fn held(&self, run: &Range<u64>) -> Option<Range<u64>> {
-		clip(&self.lock().runs, run).iter().next().cloned()
+		if run.is_empty() {
+			return None;
+		}
+		let state = self.lock();
+		let held = state.runs.overlapping(run).next()?;
+		Some(held.start.max(run.start)..held.end.min(run.end))
 	}
 
 	/// Shed every run, as pool pressure would.
