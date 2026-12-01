@@ -591,6 +591,29 @@ impl TestEndpoint {
 		}
 	}
 
+	/// Let the endpoint answer what its connections asked of it, such as connection IDs, without
+	/// letting them transmit
+	pub(super) fn endpoint_events_only(&mut self) {
+		loop {
+			let mut events = Vec::new();
+			for (&ch, conn) in self.connections.iter_mut() {
+				while let Some(event) = conn.poll_endpoint_events() {
+					events.push((ch, event));
+				}
+			}
+			if events.is_empty() {
+				return;
+			}
+			for (ch, event) in events {
+				if let Some(event) = self.handle_event(ch, event)
+					&& let Some(conn) = self.connections.get_mut(&ch)
+				{
+					conn.handle_event(event);
+				}
+			}
+		}
+	}
+
 	pub(super) fn drive_outgoing(&mut self, now: Instant) {
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);

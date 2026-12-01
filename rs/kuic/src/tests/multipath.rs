@@ -1363,6 +1363,289 @@ fn frames_sent_to_a_spurious_address_go_again() {
 	assert_eq!(pair.server_conn_mut(server_ch).path_frames_in_flight(PathId::ZERO), 0);
 }
 
+/// A packet that does not decrypt, to a connection ID of a path ID the client has not used, opens
+/// no path at the server and has it issue nothing, and the client still opens the path
+#[test]
+fn unauthenticated_packet_opens_no_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let cid = pair.client_conn_mut(client_ch).remote_cid(PathId(1)).unwrap();
+	let mut forged = vec![0x40];
+	forged.extend_from_slice(&cid);
+	forged.extend_from_slice(&[0x5a; 64]);
+	let from = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let now = pair.time;
+	pair.server.receive_from(now, None, &forged, from);
+	pair.drive();
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_state(PathId(1)), None, "no path opened");
+	assert_eq!(server.local_cids(PathId(1)), Some(1), "no connection IDs issued for it");
+	open_second(&mut pair, client_ch, server_ch, Status::Available);
+}
+
+/// A path the peer abandons returns its path ID's credit only once the peer acknowledges this
+/// end's PATH_ABANDON in reply, so a peer that never does cannot open and abandon paths without end
+#[test]
+fn abandon_credit_waits_for_the_reply_to_be_heard() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let max = pair.server_conn_mut(server_ch).local_max_path_id().unwrap();
+	// Nothing the server sends reaches the client, so it never acknowledges the server's reply
+	pair.to_client.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	keep_busy(&mut pair, client_ch, Duration::from_secs(3));
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_state(id), None, "freed");
+	assert_eq!(
+		server.local_max_path_id(),
+		Some(max),
+		"no credit until the reply is heard"
+	);
+	pair.to_client.loss = 0.0;
+	pair.extra[0].to_client.loss = 0.0;
+	keep_busy(&mut pair, client_ch, Duration::from_secs(3));
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.local_max_path_id() > Some(max));
+	assert!(!server.path_frames_pending());
+	assert_eq!(server.path_frames_in_flight(PathId::ZERO), 0);
+}
+
+/// A server that sends HANDSHAKE_DONE before the client sent its Handshake flight leaves the client
+/// no Initial keys, so an Initial packet on another path's connection ID is dropped
+#[test]
+fn early_handshake_done_leaves_no_initial_keys() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.add_path(SECOND);
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let now = pair.time;
+	let done = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Data, &[0x1e]);
+	pair.client.inbound.push_back((now, None, done.as_slice().into()));
+	pair.client.receive_only(now, server_addr);
+	assert!(peek(|waiter| pair.client_conn_mut(client_ch).poll_handshake_confirmed(waiter)).is_ready());
+	let open = path::Open {
+		local: SECOND,
+		remote: server_addr,
+		status: Status::Available,
+	};
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(PathId(1)));
+	pair.client.endpoint_events_only();
+	let cid = pair.client.path_cid(client_ch, PathId(1)).unwrap();
+	// An Initial to path 0, as anyone who saw the client's first packet can build, readdressed to
+	// path 1's connection ID
+	let mut initial = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Initial, &[0x01]);
+	let at = 6;
+	assert_eq!(usize::from(initial[5]), cid.len());
+	initial[at..at + cid.len()].copy_from_slice(&cid);
+	pair.client.inbound.push_back((now, None, initial.as_slice().into()));
+	pair.client.receive_only(now, server_addr);
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+/// A lost PATH_NEW_CONNECTION_ID of a path freed since, or a NEW_TOKEN for an address no open path
+/// has, is dropped, not built into a packet with nothing to send
+#[test]
+fn lost_cids_and_tokens_of_a_gone_path_send_nothing() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let gone = pair.extra[0].addr;
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), None, "freed");
+	let now = pair.time;
+	let mut buf = Vec::new();
+	let client = pair.client_conn_mut(client_ch);
+	client.requeue_lost_new_cid(id);
+	assert!(
+		client.transmit(now, 1, &mut buf).is_none(),
+		"a packet with nothing to send"
+	);
+	let server = pair.server_conn_mut(server_ch);
+	server.requeue_lost_new_token(gone);
+	assert!(
+		server.transmit(now, 1, &mut buf).is_none(),
+		"a packet with nothing to send"
+	);
+}
+
+/// An abandoned path's connection IDs rotate no more while it waits on the peer's PATH_ABANDON
+#[test]
+fn abandoned_path_rotates_no_cids() {
+	let _guard = subscribe();
+	const LIFETIME: Duration = Duration::from_secs(1);
+	let (mut pair, config) = rotating(2, LIFETIME);
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	// The server's reply never reaches the client, which keeps the path abandoned
+	pair.to_client.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, PathId::ZERO).unwrap();
+	let cids = pair.client_conn_mut(client_ch).local_cids(PathId::ZERO).unwrap();
+	keep_busy(&mut pair, client_ch, 4 * LIFETIME);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(matches!(client.path_state(PathId::ZERO), Some(State::Abandoned(_))));
+	assert!(
+		client.local_cids(PathId::ZERO).unwrap() <= cids,
+		"minted for an abandoned path"
+	);
+	let _ = id;
+}
+
+/// A client may open a path as soon as the handshake completes, before the server's HANDSHAKE_DONE
+/// confirms it: the path waits, sending nothing, until it is confirmed
+#[test]
+fn open_path_once_connected() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.add_path(SECOND);
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let now = pair.time;
+	pair.client.receive_only(now, server_addr);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(peek(|waiter| client.poll_connected(waiter)).is_ready());
+	assert!(peek(|waiter| client.poll_handshake_confirmed(waiter)).is_pending());
+	let open = path::Open {
+		local: SECOND,
+		remote: server_addr,
+		status: Status::Available,
+	};
+	assert_eq!(client.open_path(now, open), Ok(PathId(1)));
+	pair.drive();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(PathId(1)), Some(State::Live));
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(PathId(1)), Some(State::Live));
+}
+
+/// An abandoned path keeps its state three probe timeouts after the peer's PATH_ABANDON arrives,
+/// however long after this end's it came, for the peer's packets still in flight
+#[test]
+fn abandoned_path_waits_from_the_peers_abandon() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	// The server's reply is lost for a second, more than three probe timeouts
+	pair.to_client.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	keep_busy(&mut pair, client_ch, Duration::from_secs(1));
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.path_abandon, 0);
+	pair.to_client.loss = 0.0;
+	pair.extra[0].to_client.loss = 0.0;
+	while pair.client_conn_mut(client_ch).stats().frame_rx.path_abandon == 0 {
+		assert!(pair.step(), "the reply never arrived");
+	}
+	pair.drive_client();
+	assert_eq!(
+		pair.client_conn_mut(client_ch).path_state(id),
+		Some(State::Abandoned(path::Reason::Local)),
+		"kept for the server's late packets"
+	);
+	keep_busy(&mut pair, client_ch, Duration::from_secs(2));
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), None, "freed in the end");
+}
+
+/// PATH_RETIRE_CONNECTION_ID for a path ID this end issued no connection IDs for is a protocol
+/// violation (RFC 9000 section 19.16)
+#[test]
+fn path_retire_cid_never_issued_is_refused() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(4), Some(2));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let mut frame = Vec::new();
+	frame::encode_retire_connection_id(Some(VarInt(3)), 0, &mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::PROTOCOL_VIOLATION,
+			..
+		}))
+	);
+}
+
+/// A PATH_STATUS for a path ID the peer may use but this end issued no connection IDs for yet is
+/// kept, as RFC 10069 section 4.3 allows status before a path is used
+#[test]
+fn path_status_before_the_paths_cids_is_kept() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(4), Some(2));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let mut frame = Vec::new();
+	frame::PathStatus {
+		path: VarInt(3),
+		sequence: VarInt(1),
+		status: Status::Backup,
+	}
+	.encode(&mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.is_closed());
+	assert_eq!(server.remote_status(PathId(3)), Some(Status::Backup));
+}
+
+/// Both ends abandoning the same path at once each free it once the other's PATH_ABANDON arrives
+#[test]
+fn both_ends_abandon_at_once() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	pair.server_conn_mut(server_ch).abandon_path(now, id).unwrap();
+	keep_busy(&mut pair, client_ch, Duration::from_secs(2));
+	for conn in [&mut pair.client, &mut pair.server].map(|end| end.connections.values_mut().next().unwrap()) {
+		assert_eq!(conn.path_state(id), None);
+		assert!(!conn.is_closed());
+		assert_eq!(conn.paths().collect::<Vec<_>>(), [PathId::ZERO]);
+	}
+}
+
+/// A NAT rebinding on a path other than path 0 moves that path alone, and the server validates
+/// the new address
+#[test]
+fn rebinding_on_a_second_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.extra[0].addr = moved;
+	pair.client_conn_mut(client_ch)
+		.set_path_status(PathId::ZERO, Status::Backup)
+		.unwrap();
+	transfer(&mut pair, client_ch, server_ch, 100_000, None);
+	let client_addr = pair.client.addr;
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_remote(id), Some(moved));
+	assert_eq!(server.path_remote(PathId::ZERO), Some(client_addr));
+	assert_eq!(server.path_state(id), Some(State::Live));
+}
+
 mod schedules {
 	//! Random schedules of opens, abandons, cuts, and reordering, asserting what must hold on any:
 	//! every stream arrives whole and in order, the connection never deadlocks, and neither end

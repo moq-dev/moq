@@ -84,7 +84,12 @@ pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 		return Ok(None);
 	}
 	let space = packet.header.space();
-	let rx_packet = numbers[space].rx_packet;
+	// Only path 0 ran the handshake, so another path has no space for its packets to number in
+	let Some(numbers) = numbers.get(space) else {
+		trace!(?space, "discarding packet on a path without its space");
+		return Err(None);
+	};
+	let rx_packet = numbers.rx_packet;
 	let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
 	let packet_key_phase = packet.header.key_phase();
 
@@ -133,7 +138,7 @@ pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	if crypto_update {
 		// Validate incoming key update. A path that has received nothing yet, as one the peer just
 		// opened, may well take its first packet in the new key phase.
-		let received = numbers[space].dedup.any();
+		let received = numbers.dedup.any();
 		if (received && number <= rx_packet) || prev_crypto.is_some_and(|x| x.update_unacked) {
 			return Err(Some(TransportError::KEY_UPDATE_ERROR("")));
 		}

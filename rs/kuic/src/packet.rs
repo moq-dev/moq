@@ -29,6 +29,14 @@ pub struct PartialDecode {
 }
 
 impl PartialDecode {
+	/// A copy, for a decode that must leave this one to the packet's own handling
+	pub(crate) fn duplicate(&self) -> Self {
+		Self {
+			plain_header: self.plain_header.clone(),
+			buf: self.buf.clone(),
+		}
+	}
+
 	/// Begin decoding a QUIC packet from `bytes`, returning any trailing data not part of that packet
 	///
 	/// 0-RTT packets are skipped unread, so the packet decoded is the first one after them. A

@@ -603,15 +603,20 @@ impl<R: Route> Conn<R> {
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
 		self.observe_waits(now);
+		if R::many_ref(self).is_some() {
+			self.drop_stale_frames();
+		}
 		let data = R::choose_data_path(self);
 		if self.paths.len() == 1 {
 			return self.transmit_on(now, data, true, max_datagrams, buf);
 		}
 		// The paths that carry no data send only their own frames, such as a challenge or a probe,
 		// so they go first and the data path cannot starve them. Each wakes the connection when its
-		// own pacer would, so the earliest of their pacing times stands.
-		let others: Vec<R::Path> = self.paths.ids().filter(|&id| id != data).collect();
+		// own pacer would, so the earliest of their pacing times stands; one that returns at once
+		// sets none, so an earlier call's must not stand in for it.
+		let others: tinyvec::TinyVec<[R::Path; 4]> = self.paths.ids().filter(|&id| id != data).collect();
 		let mut pacing = None;
+		self.timers.stop(Timer::Pacing);
 		for path in others {
 			let transmit = self.transmit_on(now, path, false, max_datagrams, buf);
 			pacing = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min();
@@ -645,6 +650,11 @@ impl<R: Route> Conn<R> {
 		// An abandoned path sends nothing more (RFC 10069 section 3.4); its acknowledgements ride
 		// the data path
 		if !p.is_open() {
+			return None;
+		}
+		// Nor does another path before the handshake is confirmed, so path 0 alone carries the
+		// handshake's packets and nothing moves off it before then (RFC 9000 section 9)
+		if path != R::ZERO && self.spaces[SpaceId::Handshake].crypto.is_some() {
 			return None;
 		}
 		// Neither can a path without a connection ID of the peer's to send to yet
@@ -1664,8 +1674,11 @@ impl<R: Route> Conn<R> {
 	fn handle_other(&mut self, event: OtherEvent) {
 		match event {
 			OtherEvent::NewIdentifiers(path, ids, now) => {
-				// The path may be gone since it asked
-				let Some(cids) = R::path(path).and_then(|path| self.cids.get_mut(path)) else {
+				// The path may be gone or abandoned since it asked, when it needs none
+				let Some(path) = R::path(path).filter(|&path| self.rotates(path)) else {
+					return;
+				};
+				let Some(cids) = self.cids.get_mut(path) else {
 					return;
 				};
 				cids.local.new_cids(&ids, now);
@@ -1717,11 +1730,11 @@ impl<R: Route> Conn<R> {
 			self.handle_timeout(now);
 			return None;
 		}
-		// A packet on a path this end holds nothing for opens it, when the peer may open one (RFC
-		// 10069 section 3.1). One the endpoint routed before it heard that the path was freed,
-		// path 0 included, is dropped.
+		// A packet on a path this end holds nothing for opens it, when the peer may open one and it
+		// decrypts (RFC 10069 section 3.1). One the endpoint routed before it heard that the path
+		// was freed, path 0 included, is dropped.
 		if !self.paths.contains(path)
-			&& !R::many(self).is_some_and(|conn| conn.accept_path(now, R::id(path), remote, local_ip))
+			&& !R::many(self).is_some_and(|conn| conn.accept_path(now, R::id(path), &first_decode, remote, local_ip))
 		{
 			trace!("discarding packet on {path}, which is not open");
 			return None;
@@ -1849,6 +1862,9 @@ impl<R: Route> Conn<R> {
 				Timer::PushNewCid => {
 					// Update the `retire_prior_to` field in each path's NEW_CONNECTION_ID frames
 					for path in self.path_ids_with_cids() {
+						if !self.rotates(path) {
+							continue;
+						}
 						let cids = &mut self.cids[path].local;
 						if cids.next_timeout().is_none_or(|at| at > now) {
 							continue;
@@ -1931,6 +1947,30 @@ impl<R: Route> Conn<R> {
 	/// The ID of every path with connection IDs, as of now, in order
 	fn path_ids_with_cids(&self) -> tinyvec::TinyVec<[R::Path; 2]> {
 		self.cids.ids().collect()
+	}
+
+	/// Whether `path`'s own connection IDs still rotate and are issued: not once it is abandoned,
+	/// as the peer sends on it no more, though they stay routed until it is freed
+	fn rotates(&self, path: R::Path) -> bool {
+		self.paths.get(path).is_none_or(Path::is_open)
+	}
+
+	/// Drop the queued NEW_CONNECTION_ID frames of paths abandoned or freed since, and NEW_TOKEN
+	/// frames for addresses no open path has, which a lost packet can queue again: building a
+	/// packet for them alone would leave it nothing to carry
+	fn drop_stale_frames(&mut self) {
+		let pending = &mut self.spaces[SpaceId::Data].pending;
+		if !pending.new_cids.is_empty() {
+			pending.new_cids.retain(|cid| {
+				R::path(cid.path)
+					.is_some_and(|path| self.cids.contains(path) && self.paths.get(path).is_none_or(Path::is_open))
+			});
+		}
+		if !pending.new_tokens.is_empty() {
+			pending
+				.new_tokens
+				.retain(|&remote| self.paths.values().any(|p| p.is_open() && p.data.remote == remote));
+		}
 	}
 
 	/// Accrue a writer's wait on the peer's credit or the congestion controller, and a hold on the
@@ -3184,11 +3224,14 @@ impl<R: Route> Conn<R> {
 
 	fn reset_cid_retirement(&mut self) {
 		let mut next: Option<Instant> = None;
-		self.cids.for_each_mut(|cids| {
-			if let Some(at) = cids.local.next_timeout() {
+		for path in self.path_ids_with_cids() {
+			if !self.rotates(path) {
+				continue;
+			}
+			if let Some(at) = self.cids[path].local.next_timeout() {
 				next = Some(next.map_or(at, |next| next.min(at)));
 			}
-		});
+		}
 		match next {
 			Some(t) => self.timers.set(Timer::PushNewCid, t),
 			None => self.timers.stop(Timer::PushNewCid),
@@ -4294,6 +4337,11 @@ impl<R: Route> Conn<R> {
 					if self.side.is_server() {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent HANDSHAKE_DONE"));
 					}
+					// A server sends it once the handshake completed, which took the Handshake flight
+					// that discards the Initial keys; one that sent it first leaves none behind either
+					if self.spaces[SpaceId::Initial].crypto.is_some() {
+						self.discard_space(now, SpaceId::Initial);
+					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
 					}
@@ -4413,12 +4461,13 @@ impl<R: Route> Conn<R> {
 		let mut prev = self.replace_path(now, path, new_path);
 		self.datagrams().drop_oversized();
 
-		// Don't clobber the original path if the previous one hasn't been validated yet
-		if prev.challenge.is_none() {
+		// Don't clobber the original path if the previous one hasn't been validated yet. We haven't
+		// updated the remote CID yet, so this captures the one the previous 4-tuple used; a path
+		// the peer's connection IDs have not reached yet has none to fall back with.
+		if prev.challenge.is_none()
+			&& let Some(cid) = self.cids[path].remote.as_ref().map(|queue| queue.active())
+		{
 			prev.challenge = Some(Challenge::new(self.rng.random()));
-			// We haven't updated the remote CID yet, this captures the remote CID we were using on
-			// the previous path.
-			let cid = self.cids[path].remote().active();
 			self.paths[path].prev = Some(Box::new((cid, prev)));
 		}
 
@@ -4724,6 +4773,7 @@ impl<R: Route> Conn<R> {
 				);
 				if ack.largest_acked.is_some() {
 					numbers.pending_acks.acks_sent();
+					abandoned.timers.stop(PathTimer::MaxAckDelay);
 				}
 			}
 			&mut self.paths[path]

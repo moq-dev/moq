@@ -1304,6 +1304,17 @@ impl Endpoint {
 		self.index.connection_ids.len() + self.index.path_cids.len()
 	}
 
+	/// One of connection `ch`'s own connection IDs for path `path`, which a peer sends that path's
+	/// packets to
+	#[cfg(test)]
+	pub(crate) fn path_cid(&self, ch: ConnectionHandle, path: PathId) -> Option<ConnectionId> {
+		let meta = match path {
+			PathId::ZERO => &self.connections.get(ch.0)?.zero,
+			_ => self.other_paths.get(&ch)?.get(&path)?,
+		};
+		meta.loc_cids.values().next().copied()
+	}
+
 	/// Whether we've used up 3/4 of the available CID space
 	///
 	/// We leave a quarter unused for the IDs that handshakes and established connections still

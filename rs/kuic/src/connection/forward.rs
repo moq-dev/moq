@@ -293,10 +293,11 @@ impl Connection {
 
 	/// Open a path from `open.local` to `open.remote`, which carries data once it validates
 	///
-	/// Only a client opens paths, once the handshake negotiated multipath. The path takes the
-	/// lowest path ID both ends allow and neither used; until the peer issues a connection ID for
-	/// it, it waits. [`Self::poll_path_event`] reports it live once its address validates, or
-	/// abandoned if that fails.
+	/// Only a client opens paths, once the handshake completed having negotiated multipath, as
+	/// [`Self::poll_connected`] reports. The path takes the lowest path ID both ends allow and
+	/// neither used; it waits, sending nothing, until the peer issues a connection ID for it and
+	/// the handshake is confirmed. [`Self::poll_path_event`] reports it live once its address
+	/// validates, or abandoned if that fails.
 	pub fn open_path(&mut self, now: Instant, open: crate::path::Open) -> Result<PathId, crate::path::OpenError> {
 		match &mut self.inner {
 			Inner::Many(c) => c.open_path(now, open),
@@ -347,7 +348,7 @@ impl Connection {
 		one.into_iter().chain(many.into_iter().flatten())
 	}
 
-	/// The most paths the connection may run at once, once both ends negotiated multipath
+	/// The most paths this end keeps at once, once both ends negotiated multipath
 	pub fn max_paths(&self) -> Option<u32> {
 		match &self.inner {
 			Inner::Many(c) => c.max_paths(),
@@ -790,6 +791,26 @@ impl Connection {
 
 	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
 		route!(&self.inner, c => c.remote_max_path_id())
+	}
+
+	pub(crate) fn local_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.local_max_path_id())
+	}
+
+	pub(crate) fn remote_status(&self, id: PathId) -> Option<crate::path::Status> {
+		route!(&self.inner, c => c.remote_status(id))
+	}
+
+	pub(crate) fn remote_cid(&self, id: PathId) -> Option<crate::ConnectionId> {
+		route!(&self.inner, c => c.remote_cid(id))
+	}
+
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	}
+
+	pub(crate) fn requeue_lost_new_token(&mut self, remote: std::net::SocketAddr) {
+		route!(&mut self.inner, c => c.requeue_lost_new_token(remote))
 	}
 
 	pub(crate) fn path_remote(&self, id: PathId) -> Option<std::net::SocketAddr> {
