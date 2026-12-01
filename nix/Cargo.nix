@@ -90,16 +90,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kopus" = rec {
-      packageId = "kopus";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kopus";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic" = rec {
       packageId = "kuic";
       build = internal.buildRustCrateWithFeatures {
@@ -16176,6 +16166,53 @@ rec {
         ];
 
       };
+      "kodecs-h264" = rec {
+        crateName = "kodecs-h264";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        libName = "kodecs_h264";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-opus" = rec {
+        crateName = "kodecs-opus";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "1sxqwg5hfzd8iipm8j4vq7ll698y7h1prl488r2jx3pfhgbnbpvp";
+        libName = "kodecs_opus";
+        dependencies = [
+          {
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+          "ent-dump" = [ "dep:hex" ];
+        };
+      };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
         version = "0.1.0";
@@ -16244,48 +16281,6 @@ rec {
           "lab" = [ "dep:tracing" ];
         };
         resolvedDefaultFeatures = [ "lab" ];
-      };
-      "kopus" = rec {
-        crateName = "kopus";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/kopus;
-        };
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-            optional = true;
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "dep:hex" ];
-        };
-        resolvedDefaultFeatures = [ "ent-dump" ];
       };
       "kqueue" = rec {
         crateName = "kqueue";
@@ -18170,8 +18165,8 @@ rec {
             ];
           }
           {
-            name = "kopus";
-            packageId = "kopus";
+            name = "kodecs-opus";
+            packageId = "kodecs-opus";
           }
           {
             name = "moq-mux";
@@ -18564,6 +18559,10 @@ rec {
             "dep:tracing"
             "tokio/net"
           ];
+          "test-support" = [
+            "client"
+            "kio/sim"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -18571,6 +18570,7 @@ rec {
           "default"
           "fuzz"
           "serve"
+          "test-support"
         ];
       };
       "moq-auth-fuzz" = rec {
@@ -20151,10 +20151,6 @@ rec {
             packageId = "ebml-iterable";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -20162,6 +20158,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "memchr";
@@ -22531,6 +22531,10 @@ rec {
             packageId = "bitflags 2.13.2";
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
             name = "libloading";
             packageId = "libloading 0.9.1";
           }
@@ -22623,10 +22627,6 @@ rec {
             packageId = "fast_image_resize";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -22634,6 +22634,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "kodecs-v4l";
@@ -59113,6 +59117,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -60596,6 +60622,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {

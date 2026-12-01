@@ -119,7 +119,7 @@ Match the variants instead: `U8Planar | S16Planar | S32Planar | F32Planar` for p
   - Updated callers of another crate's change, no moq-audio surface change: #9967, #9930, #9848, #9875, #9719, #9794, #9714, #9490, #9467, #9409, #9359, #9265, #9196, #9150, #9054, #8984, #8977, #8961, #8638, #8220, #8298, #8247, #8007, #7806, #7678, #7864, #7729, #7652, #7218, #7027, #7172, #7110, #6937, #6783, #6750, #6171, #6138, #6298, #6595, #6176, #5924, #5930, #5725, #5732, #5681, #5715, #5311, #5429, #5288, #5083, #4826, #4973, #4034, #4032, #4242.
   - Internal: #6421 (codec resource release), #9996 (moq-opus dependency renamed kopus; no moq-audio API).
 
-## rs/kopus (kopus unpublished -> 0.1.0)
+## rs/kopus (kopus unpublished; moved to moq-dev/kodecs as kodecs-opus 0.1.0)
 
 ### Corrections to `## Unreleased`
 
@@ -135,7 +135,7 @@ None.
 
 ### Disposition
 
-- No note needed: #9996 (first publish; `moq-opus` was never published, so there is no predecessor to migrate from).
+- No note needed: #9996 (`moq-opus` was never published, so there is no predecessor to migrate from), and [#10050](https://github.com/moq-dev/moq/pull/10050) moved the crate to moq-dev/kodecs, which first-published it as `kodecs-opus` 0.1.0; this cut publishes neither `kopus` nor `kodecs-opus`, and `moq-audio`'s use of it is internal.
 
 ## rs/moq-opus (moq-opus, never published; now kopus)
 
@@ -805,7 +805,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - The brief's skip list is stale: #9919, #9920, #9923, #9924, #9930, #9956, #9967, #9970, #9979, and #9996 are all merged on HEAD (`18ec1af051`), so this file dispositions them as landed (including `@moq/signals/react`'s removal by #9956).
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
-- `moq-opus` was never published; `kopus` is a first publish, so neither needs a note.
+- `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
 - `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.

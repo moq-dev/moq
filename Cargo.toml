@@ -22,7 +22,6 @@ default-members = [
     "rs/kio",
     "rs/kio/macros",
     "rs/kongest",
-    "rs/kopus",
     "rs/kuic",
     "rs/kuic-sock",
     "rs/hang",
@@ -100,7 +99,7 @@ axum = { version = "0.8", default-features = false, features = [
 axum-server = "0.9"
 base64 = "0.23"
 bitflags = "2"
-# MSB-first bit reading for codec configs; the version h264-reader builds on.
+# MSB-first bit reading for codec configs.
 bitstream-io = "4.10"
 block2 = "0.6.2"
 bytes = "1"
@@ -129,12 +128,15 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+# H.264 bitstream syntax, published from moq-dev/kodecs.
+kodecs-h264 = "0.1.0"
+# Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
+kodecs-opus = "0.1.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
 kodecs-v4l = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
-kopus = { version = "0.1.0", path = "rs/kopus" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 kuic-sock = { version = "0.1.0", path = "rs/kuic-sock" }

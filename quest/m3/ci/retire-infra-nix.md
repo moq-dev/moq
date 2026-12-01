@@ -19,6 +19,7 @@ Implementation notes:
 
 - Carry forward the ranged `If-Match` NAR resume fix (`moq-dev/moq#9604`, `#9625`) when `kixel.quest` takes over `nix.moq.dev`, and verify every existing release tag closure substitutes from `nix.moq.dev` and `nix.kixel.quest` in a clean container before deleting `infra/nix/`.
 - Keep `nix.moq.dev` aliased to the shared cache Worker so existing pinned release flakes and user docs continue working with zero breakage.
+- If `quest cache push` writes through Nix's HTTP or S3 store, carry over `infra/nix/justfile`'s `--option connect-timeout 0`: Nix 2.36 never retries a timed-out request, and its default 15 s cap failed about 1 in 10 Cache runs against B2 (Nightly triage of 2026-12-01).
 
 Changed 2026-11-27 upstream ([kixel.quest's shared Nix cache](https://github.com/kixel-ai/kixel.quest/blob/main/quest/m0/nix-cache.md)): CI writes to the shared caches through a GitHub Actions OIDC exchange at `kixel.quest`, and the org signing and B2 write secrets are being deleted from `moq-dev`, so nothing here may come to depend on them.
 

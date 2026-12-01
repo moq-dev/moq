@@ -289,12 +289,6 @@ impl Split {
 /// True if an SEI NAL carries a well-formed recovery-point message (payload type 6), the
 /// open-GOP random-access marker. The NAL header byte precedes the SEI RBSP.
 fn sei_has_recovery_point(nal: &[u8]) -> bool {
-	use h264_reader::nal::sei::{
-		HeaderType, SeiMessage,
-		recovery_point::{RecoveryPoint, RecoveryPointError},
-	};
-	use h264_reader::rbsp::BitReaderError;
-
 	const SEI_RECOVERY_POINT: u32 = 6;
 
 	let Some(rbsp) = crate::codec::annexb::rbsp_bytes(nal, 1) else {
@@ -303,15 +297,11 @@ fn sei_has_recovery_point(nal: &[u8]) -> bool {
 	crate::codec::annexb::sei_messages(&rbsp)
 		.filter(|&(kind, _)| kind == SEI_RECOVERY_POINT)
 		.any(|(_, payload)| {
-			let msg = SeiMessage {
-				payload_type: HeaderType::RecoveryPoint,
-				payload,
-			};
-			// Data after the fields is a payload extension, which a later spec revision may define.
-			matches!(
-				RecoveryPoint::read(&msg),
-				Ok(_) | Err(RecoveryPointError::ReaderError(BitReaderError::RemainingData))
-			)
+			// recovery_frame_cnt, then exact_match_flag, broken_link_flag, and
+			// changing_slice_group_idc (D.1.8). Data after them is a payload extension, which a
+			// later spec revision may define.
+			let mut r = kodecs_h264::BitReader::new(payload);
+			r.read_ue::<u32>().and_then(|_| r.read_bits::<u8>(4)).is_ok()
 		})
 }
 
@@ -642,7 +632,7 @@ mod tests {
 		);
 	}
 
-	/// A recovery point after a payload larger than h264-reader's 1 MiB `SeiReader` cap is still found.
+	/// A recovery point after a payload larger than 1 MiB is still found.
 	#[test]
 	fn recovery_point_after_a_large_payload() {
 		let size = (1 << 20) + 1;
