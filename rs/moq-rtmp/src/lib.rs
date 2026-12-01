@@ -63,6 +63,7 @@ mod dial;
 mod error;
 mod flv;
 mod metadata;
+mod receive;
 mod server;
 
 /// Default FLV release delay and stalled-group budget.
@@ -70,6 +71,7 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
+pub use receive::Receive;
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};
 
 #[cfg(test)]

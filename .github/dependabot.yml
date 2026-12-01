@@ -73,13 +73,7 @@ updates:
       # moq-dev/kodecs publishes these on each landing, so the cooldown's
       # supply-chain wait buys nothing for them.
       exclude:
-        - "k264"
-        - "k265"
-        - "k4l"
-        - "kaapi"
-        - "kodecs-rtmp"
-        - "kopus"
-        - "nvenk"
+        - "kodecs-*"
     groups:
       cargo:
         patterns:

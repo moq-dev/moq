@@ -258,7 +258,7 @@ Set `ClientConfig::tokens` instead of putting the credential in the URL. The fir
 
 ## Shutdown
 
-`session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result.
+`session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result. After `session->cancel()`, it reports the cancel's error instead.
 moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 versions and IETF wait only for transport ACKs. Finish or abort live tracks first.
 

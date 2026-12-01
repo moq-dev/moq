@@ -16180,12 +16180,7 @@ rec {
         crateName = "kodecs-rtmp";
         version = "0.1.0";
         edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/moq-dev/kodecs";
-          rev = "655ab671fdc7f09809eb49be79f1e38d721d5f2e";
-          sha256 = "1zbhjh20k4zzcm9li9105hwarcywhbyidb3ffjklqwxja27mnfm9";
-        };
+        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -20394,6 +20389,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "model"
               "runtime"
               "sim"
             ];

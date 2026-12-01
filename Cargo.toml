@@ -125,9 +125,7 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
-# TEMPORARY until moq-dev/kodecs publishes kodecs-rtmp 0.1.0: then this becomes `kodecs-rtmp = "0.1.0"`,
-# and deny.toml drops its moq-dev/kodecs git allowance.
-kodecs-rtmp = { version = "0.1.0", git = "https://github.com/moq-dev/kodecs", rev = "655ab671fdc7f09809eb49be79f1e38d721d5f2e" }
+kodecs-rtmp = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
 

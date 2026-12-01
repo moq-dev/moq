@@ -84,5 +84,4 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
-# TEMPORARY: kodecs-rtmp until moq-dev/kodecs publishes 0.1.0 (see the root Cargo.toml).
-allow-git = ["https://github.com/kixelated/uniffi-rs", "https://github.com/moq-dev/kodecs"]
+allow-git = ["https://github.com/kixelated/uniffi-rs"]
