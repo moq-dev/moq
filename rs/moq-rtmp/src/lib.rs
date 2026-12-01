@@ -85,8 +85,10 @@ mod tests {
 		kio::clock::sleep(std::time::Duration::from_millis(12_345)).await;
 		let (_, stamp) = session.send_ping_request().unwrap();
 		assert_eq!(stamp, RtmpTimestamp::new(12_345));
-		// RTMP timestamps wrap every 2^32 milliseconds.
+		// RTMP timestamps wrap every 2^32 milliseconds, and a wall clock step (an NTP correction)
+		// leaves them alone.
 		kio::clock::sleep(std::time::Duration::from_millis(1 << 32)).await;
+		kio::clock::sim::step_wall(kio::clock::Wall::UNIX_EPOCH);
 		let (_, stamp) = session.send_ping_request().unwrap();
 		assert_eq!(stamp, RtmpTimestamp::new(12_345));
 

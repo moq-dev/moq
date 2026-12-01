@@ -8668,7 +8668,7 @@ rec {
           }
           {
             name = "socket2";
-            packageId = "socket2 0.5.10";
+            packageId = "socket2 0.6.5";
             target = { target, features }: ((target."unix" or false) || (target."windows" or false));
           }
           {
@@ -10851,7 +10851,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
+            packageId = "toml 1.2.2+spec-1.1.0";
           }
         ];
         features = {
@@ -10991,7 +10991,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
+            packageId = "toml 1.2.2+spec-1.1.0";
           }
         ];
         features = {
@@ -40996,7 +40996,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
+            packageId = "toml 1.2.2+spec-1.1.0";
           }
         ];
         features = {
@@ -41121,7 +41121,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
+            packageId = "toml 1.2.2+spec-1.1.0";
           }
         ];
         features = {
@@ -49589,8 +49589,6 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
-          "default"
-          "display"
           "parse"
           "serde"
           "std"
@@ -59901,13 +59899,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
-            rename = "toml-274715c4dabd11b0";
-          }
-          {
-            name = "toml";
             packageId = "toml 1.2.2+spec-1.1.0";
-            rename = "toml-dff4ba8e3ae991db";
           }
           {
             name = "toml_datetime";
@@ -60210,11 +60202,6 @@ rec {
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];
-          }
-          {
-            name = "winnow";
-            packageId = "winnow 0.7.15";
-            rename = "winnow-ca01ad9e24f5d932";
           }
           {
             name = "winnow";
@@ -61398,13 +61385,7 @@ rec {
           }
           {
             name = "toml";
-            packageId = "toml 0.9.12+spec-1.1.0";
-            rename = "toml-274715c4dabd11b0";
-          }
-          {
-            name = "toml";
             packageId = "toml 1.2.2+spec-1.1.0";
-            rename = "toml-dff4ba8e3ae991db";
           }
           {
             name = "toml_datetime";

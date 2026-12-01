@@ -95,8 +95,7 @@ time = { version = "0.3", features = ["formatting", "local-offset", "macros", "p
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
-toml-274715c4dabd11b0 = { package = "toml", version = "0.9" }
-toml-dff4ba8e3ae991db = { package = "toml", version = "1" }
+toml = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
 tower = { version = "0.5", default-features = false, features = ["make", "util"] }
@@ -108,7 +107,6 @@ url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
 uuid = { version = "1", features = ["v4", "v7"] }
-winnow-ca01ad9e24f5d932 = { package = "winnow", version = "0.7" }
 winnow-dff4ba8e3ae991db = { package = "winnow", version = "1", features = ["simd"] }
 xxhash-rust = { version = "0.8", default-features = false, features = ["std", "xxh3", "xxh64"] }
 zeroize = { version = "1", features = ["derive"] }
@@ -190,8 +188,7 @@ time = { version = "0.3", features = ["formatting", "local-offset", "macros", "p
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
-toml-274715c4dabd11b0 = { package = "toml", version = "0.9" }
-toml-dff4ba8e3ae991db = { package = "toml", version = "1" }
+toml = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
 tower = { version = "0.5", default-features = false, features = ["make", "util"] }
