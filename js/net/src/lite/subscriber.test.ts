@@ -2130,7 +2130,7 @@ test("a stream a drop overtook holds no end after it takes a failed copy's group
 		await drainReactions();
 
 		// That copy fails, so this stream takes the group, and still holds no end.
-		other.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
 		await drainReactions();
 		expect(entry.tail.reading).toBe(false);
 		let fin = false;
@@ -2182,7 +2182,7 @@ test("a duplicate wait does not hold the end", async () => {
 		await drainReactions();
 		expect(entry.tail.reading).toBe(false);
 
-		other.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
 		await drainReactions();
 		expect(entry.tail.reading).toBe(true);
 		duplicate.finish();
@@ -3823,7 +3823,7 @@ test("a stale drop is recorded under the max age it names on lite-07", async () 
 	const recorded: [bigint, bigint, number | undefined][] = [];
 	const dropTrackGroups = hooks.dropTrackGroups;
 	const spy = spyOn(hooks, "dropTrackGroups").mockImplementation((track, start, end, hole) => {
-		recorded.push([start, end, hole.stale]);
+		recorded.push([start, end, hole.maxAge]);
 		return dropTrackGroups(track, start, end, hole);
 	});
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4008,7 +4008,7 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 			else break;
 		}
 		expect(got).toEqual([[1n, 3n, true], [4n, 5n, true], [6n, 7n, true], 5n]);

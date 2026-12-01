@@ -1838,7 +1838,7 @@ class Reader implements ResumeSource {
 				if (open) {
 					// Report once without marking it delivered: a late fill may still land.
 					this.#drops = removeRun(this.#drops, open.start, open.end);
-					return { kind: "drop", ...open, error: run.error, skip: run.skip, stale: run.stale };
+					return { kind: "drop", ...open, reason: run.reason, maxAge: run.maxAge };
 				}
 			}
 		}
@@ -1847,12 +1847,13 @@ class Reader implements ResumeSource {
 
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
-		// A route failing is no verdict: another route may still deliver the group, and one it
-		// failed while buffered is handed out to continue through its recovery.
-		if (routeFailed(dropped.error)) return;
+		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
+		// it failed while buffered is handed out to continue through its recovery. Only a skip it
+		// failed with, or a stale verdict, says anything of the track.
+		if (dropped.failed && dropped.reason === "drop") return;
 		// A stale run the copy holds came from its upstream, which a new subscription may supersede.
 		const received =
-			dropped.stale !== undefined && hooks.staleHeld(serving.sub, dropped.start, dropped.end).length > 0;
+			dropped.maxAge !== undefined && hooks.staleHeld(serving.sub, dropped.start, dropped.end).length > 0;
 		this.#drops = insertDrop(this.#drops, dropped.start, dropped.end, { ...dropped, received });
 	}
 

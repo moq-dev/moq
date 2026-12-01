@@ -294,7 +294,10 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		// A max delay far past the test's patience: only the accounting may end it.
 		const { subscriber, reader, respond, fin } = await subscribed(version, Duration.millis(60_000));
 		await respond({ start: answer(version, 0n) });
-		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n, error: 0 }) });
+		// Lite-07 settles the group for readers only with a skip: any other drop is the
+		// subscription's alone, so a reader would ask a fill for it.
+		const code = version === Version.DRAFT_07 ? StreamCode.Skip : 0;
+		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n, error: code }) });
 		const group = groupStream(subscriber, 1n);
 		group.write("1.0");
 		group.finish();

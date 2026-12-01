@@ -12,8 +12,8 @@ import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
-import { StreamCode, StreamError, toStreamCode } from "./error.ts";
-import type { Consumer as FrameConsumer } from "./frame.ts";
+import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import type { Consumer as FrameConsumer, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -342,44 +342,75 @@ export function cutRun<R extends Run>(runs: R[], start: bigint, end: bigint): vo
 /**
  * Why a group key will not be delivered. Mirrors the Rust `track::Hole`.
  *
- * lite-07 distinguishes skips by `SUBSCRIBE_DROP` with `Error Code = SKIP` (`0x3a`);
- * earlier versions carry other drop codes on `SUBSCRIBE_DROP`.
+ * - `skip`: never produced, as the publisher declared: permanent, and it ends no reader.
+ * - `drop`: absent, not found: not permanent, so a later fill or failover may still find it.
+ * - `old`: judged stale under `maxAge`, so only a reader no wider settles on it.
+ *
+ * A track stores no other reason: a group's own failure is the copy's, never the track's.
  */
 export interface Hole {
-	/** The error a reader waiting on the key ends with: NOT_FOUND for a skip. */
-	error: Error;
-	/** Never produced, such as a skipped sequence number: final, and it ends no reader. */
-	skip?: boolean;
+	/** Which verdict it is. */
+	reason: "skip" | "drop" | "old";
 	/**
-	 * The budget in milliseconds a staleness verdict was judged under, undefined for a drop that
-	 * does not depend on it. Only a widening past it reverses the verdict.
+	 * For `old`: the budget in milliseconds the staleness verdict was judged under. Only a widening
+	 * past it reverses the verdict. Undefined for an `old` a publisher reached without a budget of
+	 * its own, such as a group that landed below where its reader had read, which the publisher
+	 * names under the narrowest budget its live ranges ask.
 	 */
-	stale?: number;
+	maxAge?: number;
 	/**
-	 * The exclusive group end the upstream subscription judged a stale verdict within, undefined
-	 * when it followed the live edge or its end is not known to be the one it judged under. A
-	 * reader capped at the same end reads the groups the verdict rests on, so it settles on it.
+	 * For `old`: the exclusive group end the upstream subscription judged the verdict within,
+	 * undefined when it followed the live edge or its end is not known to be the one it judged under.
+	 * A reader capped at the same end reads the groups the verdict rests on, so it settles on it.
 	 */
 	cap?: bigint;
 }
 
-/** A key never produced; see {@link Hole.skip}. */
+/** A key never produced; see {@link Hole}. */
 export function skipHole(): Hole {
-	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
+	return { reason: "skip" };
 }
 
-/**
- * The verdict a publisher gives with `error`: a drop, except that the reserved
- * `StreamCode.Skip` code is a skip, as a lite-07 relay forwards it. Mirrors the Rust
- * `Hole::given`.
- */
-export function givenHole(error: Error): Hole {
-	return error instanceof StreamError && error.code === StreamCode.Skip ? skipHole() : { error };
+/** A key not found, which a later fill or failover may still find; see {@link Hole}. */
+export function dropHole(): Hole {
+	return { reason: "drop" };
 }
 
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
-	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };
+	return { reason: "old", maxAge: budget, cap };
+}
+
+/** Whether `hole` is a staleness verdict judged under a budget, which a wider reader takes back. */
+export function isStale(hole: Hole): boolean {
+	return hole.maxAge !== undefined;
+}
+
+/**
+ * The verdict a reader's own refusal or failure with `error` reaches: `old` for a superseded
+ * group, `skip` for one never produced, else not found. Mirrors the Rust `Hole::missed`.
+ */
+export function holeOf(error: Error): Hole {
+	switch (toStreamCode(error)) {
+		case StreamCode.Old:
+			return { reason: "old" };
+		case StreamCode.Skip:
+			return skipHole();
+		default:
+			return dropHole();
+	}
+}
+
+/** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
+export function holeError(hole: Hole): Error {
+	switch (hole.reason) {
+		case "skip":
+			return new StreamError(StreamCode.NotFound, { message: "group never produced" });
+		case "drop":
+			return new NotFound("group");
+		case "old":
+			return new StreamError(StreamCode.Old, { message: "group is past the budget" });
+	}
 }
 
 /** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
@@ -395,8 +426,8 @@ export type Coverage = { runs: readonly Run[]; cap?: bigint } | undefined;
  * whose budget varies by group is held to its widest. Mirrors the Rust `settles`.
  */
 export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): boolean {
-	if (run.stale === undefined) return true;
-	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.stale) return false;
+	if (run.maxAge === undefined) return true;
+	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.maxAge) return false;
 	if (coverage === undefined) return false;
 	const { cap } = coverage;
 	if (cap !== undefined && run.cap !== cap) return false;
@@ -434,9 +465,8 @@ export interface Opening {
 /** Whether two runs say the same thing, so they may merge. */
 export function sameHole(a: DropRun, b: DropRun): boolean {
 	return (
-		toStreamCode(a.error) === toStreamCode(b.error) &&
-		!a.skip === !b.skip &&
-		a.stale === b.stale &&
+		a.reason === b.reason &&
+		a.maxAge === b.maxAge &&
 		a.cap === b.cap &&
 		!a.received === !b.received &&
 		!a.own === !b.own
@@ -461,9 +491,8 @@ export function insertDrop(
 	next.splice(at, 0, {
 		start,
 		end,
-		error: hole.error,
-		skip: hole.skip,
-		stale: hole.stale,
+		reason: hole.reason,
+		maxAge: hole.maxAge,
 		cap: hole.cap,
 		received: hole.received,
 		own: hole.own,
@@ -515,9 +544,9 @@ export function insertDrops(drops: readonly DropRun[], runs: readonly DropRun[])
 	return merged;
 }
 
-/** The error `drops` gave `key` up with, if any. */
-export function dropAt(drops: readonly DropRun[], key: bigint): Error | undefined {
-	return drops.find((run) => run.start <= key && key < run.end)?.error;
+/** The run of `drops` giving `key` up, if any. */
+export function dropAt(drops: readonly DropRun[], key: bigint): DropRun | undefined {
+	return drops.find((run) => run.start <= key && key < run.end);
 }
 
 /** The index of the first of sorted, disjoint `runs` ending past `key`. */
@@ -560,8 +589,12 @@ export type Dispositions = boolean | "budget";
 export type Recv =
 	/** A group to serve. It has already left the buffer, so dropping this is dropping the group. */
 	| { kind: "group"; group: GroupConsumer }
-	/** Keys `[start, end)` this cursor gave up without serving, and why. */
-	| ({ kind: "drop"; start: bigint; end: bigint } & Hole)
+	/**
+	 * Keys `[start, end)` this cursor gave up without serving, and why. `failed` when the copy of
+	 * the group this cursor held failed: the copy's word, which another route or fill may still
+	 * answer, not a verdict the track recorded.
+	 */
+	| ({ kind: "drop"; start: bigint; end: bigint; failed?: boolean } & Hole)
 	/** Nothing readable, but the track is live and may produce more. */
 	| { kind: "idle" }
 	/** The producer finished, yet groups above the cap are still held: raising it releases them. */
@@ -976,18 +1009,26 @@ export const hooks: {
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
-	 * Record that the publisher gave up the groups `[start, end)` with `error`: none will
-	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends with
-	 * `error`, the declared end does not wait for them, and a relay serving this track forwards
-	 * the drop. A skip ends no reader, and replaces any drop; a drop leaves a skip in place.
+	 * Record that the publisher gave up the groups `[start, end)` as `hole` says: none will
+	 * arrive, so a reader waiting on one moves past it, a group still arriving in them ends, the
+	 * declared end does not wait for them, and a relay serving this track forwards the drop. A skip
+	 * ends no reader, and replaces any drop; a drop leaves a skip in place.
 	 * Returns the runs recorded. Mirrors the Rust `give_up`; assigned by `track.ts`.
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Requests.skipGroups`, returning the cached keys it left alone, which a skip naming a
-	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
+	 * A skip received from upstream, as `Requests.skipGroups` but superseding each cached copy
+	 * that has not finished the original group, returning the keys of those that did, which the
+	 * skip contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
+	/**
+	 * The upstream subscription dropped `[start, end)` for itself, as a SUBSCRIBE_DROP other than
+	 * SKIP or a judged OLD says: copies still arriving on it end with `error`, and the keys count as
+	 * arrived but not cached, so readers ask fills, while the track records no drop. Mirrors the
+	 * Rust `lose_groups`; assigned by `track.ts`.
+	 */
+	loseTrackGroups: (producer: Producer, start: bigint, end: bigint, error: Error) => void;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
@@ -1613,6 +1654,14 @@ export const hooks: {
 	admitGroupStart: (group: GroupProducer, admit: (start: Timestamp) => () => void) => void;
 	/** Call `fn` as a group aborts, before its readers can look; assigned by `group.ts`. */
 	onGroupAbort: (group: GroupProducer, fn: (error: Error) => void) => void;
+	/**
+	 * End a group with `error` for the package's own teardown (eviction, expiry, a stream reset, a
+	 * session close), where the public `abort()` takes none. A no-op once it closed. Mirrors the
+	 * Rust `group::Handle::abort`; assigned by `group.ts`.
+	 */
+	abortGroup: (group: GroupProducer, error: Error) => void;
+	/** Fail a frame and its group with `error`, as {@link abortGroup} does; assigned by `frame.ts`. */
+	abortFrame: (frame: FrameProducer, error: Error) => void;
 	/** Whether a group's bytes after its first frame exceed `ratio` times the first frame. */
 	overRefresh: (group: GroupProducer, ratio: number) => boolean;
 	/** Keep a mirror of a group accepted unverified below its track's eviction watermark out of media-time expiry. */
@@ -1794,6 +1843,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	trackFinished: () => {
+		throw new Error("track.ts not loaded");
+	},
+	loseTrackGroups: () => {
 		throw new Error("track.ts not loaded");
 	},
 	dropTrackGroups: () => {
@@ -2221,6 +2273,12 @@ export const hooks: {
 	},
 	onGroupAbort: () => {
 		throw new Error("group.ts not loaded");
+	},
+	abortGroup: () => {
+		throw new Error("group.ts not loaded");
+	},
+	abortFrame: () => {
+		throw new Error("frame.ts not loaded");
 	},
 	overRefresh: () => {
 		throw new Error("group.ts not loaded");

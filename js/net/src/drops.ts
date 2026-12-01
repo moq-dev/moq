@@ -199,13 +199,13 @@ export class DropSet {
 	givenUp(start: bigint, end: bigint, budget: number): boolean {
 		if (start >= end || (this.#gone.at(start)?.end ?? start) >= end) return true;
 		if (!this.covers(start, end)) return false;
-		return this.#runs.overlapping(start, end).every((run) => run.stale === undefined || budget <= run.stale);
+		return this.#runs.overlapping(start, end).every((run) => run.maxAge === undefined || budget <= run.maxAge);
 	}
 
 	/** Give up `[start, end)` as `run` says, or forget it when `run` is undefined. */
 	set(start: bigint, end: bigint, run?: Omit<DropRun, "start" | "end">): void {
 		this.#keys.set(start, end, run && { start, end });
-		this.#gone.set(start, end, run && run.stale === undefined ? { start, end } : undefined);
+		this.#gone.set(start, end, run && run.maxAge === undefined ? { start, end } : undefined);
 		this.#apply(this.#runs.set(start, end, run && { ...run, start, end }));
 	}
 

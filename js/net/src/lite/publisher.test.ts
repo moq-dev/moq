@@ -898,7 +898,7 @@ async function servedSubscription(
 	}
 	for (const [start, end] of options.dropped ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to drop");
-		hooks.dropTrackGroups(track, start, end, { error: new StreamError(StreamCode.NotFound) });
+		hooks.dropTrackGroups(track, start, end, { reason: "drop" });
 	}
 	if (options.reported !== undefined) {
 		if (!track) throw new Error("a pending track has no source to report");
@@ -1293,7 +1293,7 @@ test("lite draft-06: a cut group is dropped early, once", async () => {
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06))).toBe(true);
 
 		const cut = hooks.createEmpty(sub.track, 1n);
-		cut.abort(new Error("cut"));
+		hooks.abortGroup(cut, new Error("cut"));
 		const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
 		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
@@ -1308,24 +1308,23 @@ test("lite draft-06: a cut group is dropped early, once", async () => {
 	}
 });
 
-// Lite-07 names why with a stream error code: the cut's own, and NOT_FOUND for what the end
-// sweep finds never served. Earlier versions carry an application code there, so 0.
+// Lite-07 names why with a stream error code: an aborted group holds no code of its own, so it is
+// NOT_FOUND. Earlier versions carry an application code there, so 0.
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
-	test(`lite ${version}: a SUBSCRIBE_DROP carries ${version === Version.DRAFT_07 ? "the stream error code" : "no code"}`, async () => {
+	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group ${version === Version.DRAFT_07 ? "not found" : "with no code"}`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
 		try {
 			sub.serve(0n);
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			const cut = hooks.createEmpty(sub.track, 1n);
-			cut.abort(new StreamError(StreamCode.app(6), { message: "cut" }));
+			hooks.createEmpty(sub.track, 1n).abort();
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
 				1n,
 				2n,
-				version === Version.DRAFT_07 ? 70 : 0,
+				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
 			]);
 		} finally {
 			await sub.close();
@@ -1363,13 +1362,13 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { reason: "drop" });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
 				1n,
 				3n,
-				version === Version.DRAFT_07 ? 70 : 0,
+				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
 			]);
 		} finally {
 			await sub.close();
@@ -1385,7 +1384,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { reason: "drop" });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 3n]);
@@ -1911,7 +1910,7 @@ test("lite draft-06: a reported cut stays dropped when re-created", async () => 
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06))).toBe(true);
 
 		const cut = hooks.createEmpty(sub.track, 1n);
-		cut.abort(new Error("cut"));
+		hooks.abortGroup(cut, new Error("cut"));
 		const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
 		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
@@ -2031,7 +2030,7 @@ test.each([
 		await flush();
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 
-		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
+		hooks.dropTrackGroups(sub.track, 1n, 2n, { reason: "drop" });
 		await update(budget * 100, 1n);
 		await flush();
 		sub.serve(3n);
@@ -2141,7 +2140,7 @@ test.each([
 		group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
 		expect(await sub.servedHeader()).toBe(0n);
 		await flush();
-		group.abort(new StreamError(StreamCode.Evicted, { message: "evicted" }));
+		hooks.abortGroup(group, new StreamError(StreamCode.Evicted, { message: "evicted" }));
 		await flush();
 		sub.track.finish();
 		sub.track.close();
@@ -2717,7 +2716,7 @@ test("lite draft-07: a finished track answers a live range and its withheld drop
 		const served = collectServed(sub);
 		const next = readResponse(sub, version);
 		sub.serve(0n);
-		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode.Old) });
+		hooks.dropTrackGroups(sub.track, 1n, 2n, { reason: "old" });
 		await settle();
 		expect(served).toEqual([0n]);
 		expect(next.read.msg).toBeUndefined();
@@ -2748,7 +2747,7 @@ for (const resolved of [true, false]) {
 			hooks.startTrack(sub.track, resolved ? { start: 0n } : {});
 			const next = readResponse(sub, version);
 			sub.serve(0n);
-			hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode.Old) });
+			hooks.dropTrackGroups(sub.track, 1n, 2n, { reason: "old" });
 			await settle();
 			expect(next.read.msg).toBeUndefined();
 
@@ -2842,7 +2841,7 @@ test("lite draft-06: a subscription ending before the upstream START closes the 
 	}
 });
 
-for (const skipped of ["failed", "stale"] as const) {
+for (const skipped of ["skipped", "stale"] as const) {
 	test(`lite draft-06: START advances past a ${skipped} group from the source`, async () => {
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -2854,15 +2853,15 @@ for (const skipped of ["failed", "stale"] as const) {
 			hooks.startTrack(sub.track, { start: 5n, requested: 5n });
 			const group = hooks.createEmpty(sub.track, 5n);
 			group.writeFrame(textFrame("old", Timestamp.fromMillis(5)));
-			if (skipped === "failed") group.abort(new Error("cut"));
+			if (skipped === "skipped") group.skip();
 			else group.finish();
-			if (skipped === "failed") hooks.dropTrackGroups(sub.track, 7n, 8n, { error: new Error("cut") });
+			if (skipped === "skipped") hooks.dropTrackGroups(sub.track, 7n, 8n, { reason: "drop" });
 			sub.serve(6n);
 			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
 			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
 			expect(response.start.start).toBe(6n);
-			if (skipped === "failed") {
-				// The failed group below the start is final, so it is named all the same.
+			if (skipped === "skipped") {
+				// The skipped group below the start is final, so it is named all the same.
 				for (const run of [
 					[5n, 6n],
 					[7n, 8n],
@@ -4263,7 +4262,7 @@ for (const routed of [false, true, "nested"] as const) {
 			// An update keeping the start names none of the older gaps either: the next drop is a new one.
 			await new SubscribeUpdate({ priority: 1, maxDelay: 100 }).encode(sub.client.writer, Version.DRAFT_06);
 			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { reason: "drop" });
 			expect(await drop()).toEqual([1001n, 1020n]);
 
 			// One lowering the start asks for those keys, so each gap there is named then.
@@ -4288,7 +4287,7 @@ for (const routed of [false, true, "nested"] as const) {
 test("lite draft-06: a skip below the start leaves the drop it covers", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, maxDelay: 100 });
 	try {
-		hooks.dropTrackGroups(sub.track, 5n, 6n, { error: new StreamError(StreamCode.NotFound) });
+		hooks.dropTrackGroups(sub.track, 5n, 6n, { reason: "drop" });
 		await flush();
 		hooks.skipTrackGroups(sub.track, 3n, 8n);
 		await flush();

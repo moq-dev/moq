@@ -81,8 +81,7 @@ for (const [version, alpn] of [
 	[Version.DRAFT_06, ALPN_06],
 	[Version.DRAFT_07, ALPN_07_WIP],
 ] as const) {
-	const recovers = version === Version.DRAFT_07;
-	test(`a widened maxDelay ${recovers ? "recovers" : "keeps dropped"} the groups reported stale on ${alpn}`, async () => {
+	test(`a widened maxDelay recovers the groups reported stale on ${alpn}`, async () => {
 		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
 		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
 		using _clock = manual();
@@ -111,11 +110,11 @@ for (const [version, alpn] of [
 		for (const millis of [1000, 2000, 3000, 6000]) write(millis);
 		expect(await received(reader, 2)).toEqual([3000n, 6000n]);
 
-		// A lite-07 stale drop holds only for a budget no wider than the one it was judged under, so the
-		// widened reader asks for the groups with a request of its own; earlier versions' drops are
-		// final for every reader.
+		// A lite-07 stale drop holds only for a budget no wider than the one it was judged under, and an
+		// earlier version's drop only for its subscription, so the widened reader asks for the groups
+		// again.
 		reader.update(withMax({ delay: { max: Duration.millis(10_000) } }));
-		if (recovers) expect(await received(reader, 2)).toEqual([1000n, 2000n]);
+		expect(await received(reader, 2)).toEqual([1000n, 2000n]);
 		producer.finish();
 		producer.close();
 		expect(await reader.recvGroup()).toBeUndefined();

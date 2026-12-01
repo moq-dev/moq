@@ -1970,9 +1970,12 @@ export class Subscriber {
 		};
 		// A group that will never arrive whole is dropped, so readers stop owing it.
 		const dropHeadless = () =>
-			hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, {
-				error: new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
-			});
+			hooks.loseTrackGroups(
+				track,
+				group.groupId,
+				group.groupId + 1n,
+				new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
+			);
 		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
 		// object past the group's final one makes the track malformed.
 		const last = async () => {
@@ -2167,13 +2170,13 @@ export class Subscriber {
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
-				producer?.abort(e);
+				if (producer) hooks.abortGroup(producer, e);
 				track.abort(e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().abort(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}

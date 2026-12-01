@@ -28,6 +28,7 @@ import type * as Identity from "../identity.ts";
 import {
 	type DropRun,
 	datagramTrackInfo,
+	dropHole,
 	finalKey,
 	type Hole,
 	hiddenBelow,
@@ -38,6 +39,7 @@ import {
 	type Run,
 	runGaps,
 	sameHole,
+	skipHole,
 	staleHole,
 } from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
@@ -829,7 +831,7 @@ type StartAnswer =
 	  }
 	| { kind: "started"; from: bigint }
 	| { kind: "unresolved"; served?: bigint; skipped: Runs<DropRun> }
-	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole][] }
+	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole, Error | undefined][] }
 	| { kind: "answered"; from: bigint };
 
 /** What `version` has said of where delivery starts before anything resolved it. */
@@ -1869,8 +1871,8 @@ export class Publisher {
 			answer = { kind: "answered", from };
 			// Empty while delivery resolves, whose own held drops go out after its starts.
 			if (held.length === 0) return true;
-			for (const [low, high, hole] of held) {
-				const msg = holeMessage(low, high, hole);
+			for (const [low, high, hole, failed] of held) {
+				const msg = holeMessage(low, high, hole, failed);
 				if (!(await controls.response(encodeSubscribeResponse(stream, msg, this.version)))) return false;
 			}
 			heldNarrowest = undefined;
@@ -1878,14 +1880,17 @@ export class Publisher {
 		};
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
 		// SUBSCRIBE_START: one given up before delivery resolved, such as a group served meanwhile whose
-		// stream failed, is named once it does.
-		const sendHole = (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
+		// stream failed, is named once it does. A stream that `failed` names its delivery code, but
+		// one held in the skipped runs, which carry no code, is not found.
+		const sendHole = (start: bigint, end: bigint, hole: Hole, failed?: Error): Promise<boolean> => {
 			if (answer.kind === "unresolved") holdSkipped(answer.skipped, start, end, { ...hole, start, end });
 			else if (answer.kind === "withheld") {
 				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
-				answer.held.push([start, end, hole]);
+				answer.held.push([start, end, hole, failed]);
 			} else
-				return controls.response(encodeSubscribeResponse(stream, holeMessage(start, end, hole), this.version));
+				return controls.response(
+					encodeSubscribeResponse(stream, holeMessage(start, end, hole, failed), this.version),
+				);
 			return Promise.resolve(true);
 		};
 		// Lite-07: whether the track is a relay's copy that places each range only where its upstream
@@ -1964,7 +1969,7 @@ export class Publisher {
 			for (let i = skipped.size - 1; i >= 0; i--) {
 				const range = skipped.all[i];
 				if (range.start >= reach) continue;
-				if (range.end < reach || (range.stale !== undefined && !finalStale(range.stale))) break;
+				if (range.end < reach || (range.maxAge !== undefined && !finalStale(range.maxAge))) break;
 				reach = range.start;
 			}
 			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
@@ -2120,8 +2125,15 @@ export class Publisher {
 		// with `SKIP`, and earlier versions drop it as not found. An OLD drop with no verdict of its own
 		// names the narrowest max age the live ranges ask, and asked while it was held
 		// (`heldNarrowest`), so only a reader no wider settles on it. Mirrors the Rust `TrackRun::hole`.
-		const holeMessage = (start: bigint, end: bigint, hole: Hole): SubscribeResponse => ({
-			drop: SubscribeDrop.hole(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version),
+		const holeMessage = (start: bigint, end: bigint, hole: Hole, failed?: Error): SubscribeResponse => ({
+			drop: SubscribeDrop.hole(
+				start,
+				end,
+				hole,
+				narrower(requested.narrowest(), heldNarrowest),
+				this.version,
+				failed,
+			),
 		});
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
@@ -2155,7 +2167,7 @@ export class Publisher {
 		// nothing went out over it. A drop of a group held whole names its span.
 		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record || start >= end) return true;
-			if (!hole.skip) end = reach(end);
+			if (hole.reason !== "skip") end = reach(end);
 			record.tell(start, end);
 			return sendHole(start, end, hole);
 		};
@@ -2189,7 +2201,7 @@ export class Publisher {
 				end = settled.end;
 				if (settled.span) {
 					const [from, to] = settled.span;
-					if (!(await drop(from, to, { error: new StreamError(StreamCode.NotFound) }))) return false;
+					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
 			const endError = hooks.subscriberEndError(track);
@@ -2273,7 +2285,7 @@ export class Publisher {
 		const drops = new Signal(0);
 		// Groups whose stream failed, with why, for the control stream to name, as runs: a group held
 		// whole names its span.
-		const pendingDrops: { start: bigint; end: bigint; hole: Hole }[] = [];
+		const pendingDrops: { start: bigint; end: bigint; hole: Hole; failed?: Error }[] = [];
 		// Lite-07: the starts inside whole groups' spans whose GROUP_END a reset may have cut, to name
 		// again as a skip. Mirrors the Rust `GroupOutcomes::cut`.
 		const pendingCuts: Run[] = [];
@@ -2301,14 +2313,14 @@ export class Publisher {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
-					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
+					if (!(await sendHole(start, end, skipHole())))
 						return false;
 				}
 				if (pendingDrops.length > 0) {
-					for (const { start, end, hole } of pendingDrops.splice(0)) {
+					for (const { start, end, hole, failed } of pendingDrops.splice(0)) {
 						// The rest of the span is told with it; the served start keeps its record.
 						for (const gap of record?.untold(start, end) ?? []) record?.tell(gap.start, gap.end);
-						if (!(await sendHole(start, end, hole))) return false;
+						if (!(await sendHole(start, end, hole, failed))) return false;
 					}
 				}
 				// While a range waits for its START, the wait below is armed before `reportStarted` reads
@@ -2548,9 +2560,7 @@ export class Publisher {
 						if (from !== undefined) {
 							// A key the publisher declared skipped went out as a skip already; one
 							// it never declared might have existed, so it is not found.
-							const unserved: Hole = {
-								error: new StreamError(StreamCode.NotFound, { message: "group not served" }),
-							};
+							const unserved = dropHole();
 							// Only the groups inside the ranges are owed.
 							for (const run of hooks.servingRuns(track, from, boundary())) {
 								if (!(await drop(run.start, run.end, unserved))) return false;
@@ -2651,8 +2661,8 @@ export class Publisher {
 						const end = max(group.end ?? group.start, group.start + 1n);
 						// A group that went stale names the budget it was judged under.
 						const budget = group.staleUnder;
-						const hole = budget === undefined ? { error: failed } : staleHole(budget);
-						pendingDrops.push({ start: group.start, end, hole });
+						if (budget === undefined) pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
+						else pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
 						drops.update((revision) => revision + 1);
 					}
 				})();
@@ -2998,13 +3008,7 @@ export class Publisher {
 			const settled = sent.settle(0n);
 			if (settled.span) {
 				const [from, to] = settled.span;
-				const drop = SubscribeDrop.hole(
-					from,
-					to,
-					{ error: new StreamError(StreamCode.NotFound) },
-					undefined,
-					this.version,
-				);
+				const drop = SubscribeDrop.hole(from, to, dropHole(), undefined, this.version);
 				await encodeSubscribeResponse(stream.writer, { drop }, this.version);
 			}
 			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(settled.end) }, this.version);

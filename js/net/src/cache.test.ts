@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
-import { StreamCode, StreamError, TooFarBehind } from "./error.ts";
+import { TooFarBehind } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
@@ -95,7 +95,7 @@ function dropsHeld(producer: TrackProducer): bigint[] {
 	return held;
 }
 
-const old = () => ({ error: new StreamError(StreamCode.Old) });
+const old = () => ({ reason: "old" as const });
 
 // A run given up longer than the pool's idle window ago is forgotten by the sweep, even on a
 // track that caches nothing, and a run given up since stays. Mirrors Rust
@@ -131,8 +131,8 @@ test("a kept local skip expires once the edge passes it or the track closes", as
 		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
 		const passed = pooled(pool);
 		const closed = pooled(pool, "closed");
-		passed.skipTo(10n);
-		closed.skipTo(10n);
+		hooks.skipTrackGroups(passed, 0n, 10n);
+		hooks.skipTrackGroups(closed, 0n, 10n);
 		await clock.advance(3_000);
 		expect(dropsHeld(passed)).toEqual([0n]);
 		expect(dropsHeld(closed)).toEqual([0n]);
@@ -154,7 +154,7 @@ test("a final drop leaves a finished group", async () => {
 	hooks.receiveTrack(producer);
 	hooks.createEmpty(producer, 0n).finish();
 	const open = hooks.createEmpty(producer, 1n);
-	hooks.dropTrackGroups(producer, 0n, 2n, { error: new StreamError(StreamCode.Cancel) });
+	hooks.dropTrackGroups(producer, 0n, 2n, { reason: "drop" });
 
 	expect(dropsHeld(producer)).toEqual([1n]);
 	expect(open.closed.peek()).toBeInstanceOf(Error);
@@ -184,7 +184,7 @@ test("a forgotten run is asked only by a reader that never judged it", async () 
 		};
 		const reader = patient();
 		hooks.createEmpty(producer, 0n).finish();
-		hooks.dropTrackGroups(producer, 1n, 2n, { error: new StreamError(StreamCode.Old) });
+		hooks.dropTrackGroups(producer, 1n, 2n, { reason: "old" });
 		hooks.createEmpty(producer, 2n).finish();
 		expect((await reader.recvGroup())?.start).toBe(0n);
 		expect((await reader.recvGroup())?.start).toBe(2n);
@@ -218,7 +218,7 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 		hooks.receiveTrack(producer);
 		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
-		hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }).abort(new Error("archive failed"));
+		hooks.abortGroup(hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }), new Error("archive failed"));
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
 		await yieldNow();
 		// A failed fill answer says nothing of the feed, so it records no drop, as in Rust.
@@ -243,7 +243,7 @@ test("a held failed fill answer stays readable", async () => {
 	answer.writeFrame({ payload: new Uint8Array(10_000), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(1n);
-	answer.abort(new Error("archive failed"));
+	hooks.abortGroup(answer, new Error("archive failed"));
 	await yieldNow();
 	expect((await group?.readFrame())?.payload.byteLength).toBe(10_000);
 	reader.close();
