@@ -6196,22 +6196,29 @@ impl TrackRun {
 		// Lite-07 reads every range's groups through the model's window, which places each
 		// range where its own start lands, so the cursor's floor stays where the SUBSCRIBE put
 		// it: a floor taken from a time start not placed yet would cut off the group holding it.
-		if !self.ctx.version.has_ranges() {
-			self.lower_floor(requested);
-			if let Some(widest) = widest {
-				self.name_history(widest);
-			}
-		}
+		let lowered = match self.ctx.version.has_ranges() {
+			true => None,
+			false => self.lower_floor(requested),
+		};
 		// Moving the cursor wakes its readers, so an update that keeps the range moves nothing.
+		// It moves before the drops a lowered start owes are judged, within the new end: a stale
+		// verdict judged within the old one would settle a key the new end leaves fetchable.
 		if (self.floor, self.cap) != range {
 			self.move_cursor();
+		}
+		if let Some(start) = lowered {
+			self.lower_from(start);
+		}
+		if let Some(widest) = widest {
+			self.name_history(widest);
 		}
 		self.bounded = self.ctx.version.has_ranges() && self.requested.bounded();
 	}
 
 	/// Before lite-07: move the read cursor's floor to where the ranges now start, `requested`
-	/// the start they named before the update.
-	fn lower_floor(&mut self, requested: Option<u64>) {
+	/// the start they named before the update, returning that floor for [`Self::lower_from`]
+	/// once the cursor moved.
+	fn lower_floor(&mut self, requested: Option<u64>) -> Option<u64> {
 		let floored = requested.is_some_and(|group| group > 0);
 		let start = self.requested.start();
 		// An explicit start moves the read cursor. Lite-06+ encodes an absent
@@ -6236,14 +6243,14 @@ impl TrackRun {
 			}
 			floor => floor,
 		};
+		// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it. A lowered
+		// floor owes the groups it newly asks for, so the end sweep covers them. A raised one
+		// sends no early drop: the subscriber already stops owing below its floor, and a later
+		// update may lower it again to reopen those groups.
 		if let Some(start) = floor {
 			self.floor = start;
-			// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it. A lowered
-			// floor owes the groups it newly asks for, so the end sweep covers them. A raised one
-			// sends no early drop: the subscriber already stops owing below its floor, and a later
-			// update may lower it again to reopen those groups.
-			self.lower_from(start);
 		}
+		floor
 	}
 
 	/// Before lite-07, after an update that names no start and changes the budget, `before` the
@@ -14271,6 +14278,28 @@ mod serve_group_test {
 		join.update(None, 200);
 		let widened = join.drops().await;
 		assert!(widened.contains(&(key, key)), "start {start}: {widened:?}");
+	}
+
+	/// A start lowered by an update that also raises the end judges the drops it owes within the
+	/// new end: a stale verdict judged within the old one no longer settles the reader, so it
+	/// stays untold rather than settling a key the new end leaves fetchable.
+	#[kio::test]
+	async fn a_lowered_start_judges_its_drops_within_the_raised_end() {
+		let mut join = GappedJoin::fed(Version::Lite06, false, Some(0)).await;
+		let start = join.start;
+		let (old, new) = (start + 40, start + 80);
+		join.update_to(None, Some(old), 100);
+		assert_eq!(join.drops().await, [], "an update capping the subscription");
+		let key = start - 70;
+		let track = join._track.0.as_mut().expect("a plain track");
+		track.give_up(
+			key..key + 1,
+			Hole::stale(Duration::from_millis(200)).capped(Some(old + 1)),
+		);
+		join.update_to(Some(1), Some(new), 100);
+		let lowered = join.drops().await;
+		assert!(lowered.contains(&(21, 39)), "start {start}: {lowered:?}");
+		assert!(!lowered.contains(&(key, key)), "start {start}: {lowered:?}");
 	}
 
 	/// A wider budget places its join on the groups a copy holds, judged against the reader's

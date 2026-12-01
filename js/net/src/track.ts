@@ -4125,7 +4125,8 @@ export class Subscriber {
 	// deliver. Mirrors the Rust `Subscriber::settled_drops`.
 	#settledDrops(start: bigint, end: bigint): DropRun[] {
 		if (this.#resume) return this.#resume.settledDrops(start, end);
-		const { budget } = this.#drift();
+		// The budget alone: the drift's live edge plays no part in whether a verdict settles.
+		const budget = this.#window.budget().clamped(this.#state.info.peek()?.maxAge?.asMillis());
 		const coverage = this.#coverage();
 		return this.#state.drops
 			.overlapping(start, end)

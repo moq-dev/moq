@@ -4403,6 +4403,53 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 	}
 });
 
+// A start lowered by an update that also raises the end judges the drops it owes within the new end:
+// a stale verdict judged within the old one no longer settles the reader, so it stays untold rather
+// than settling a key the new end leaves fetchable. Mirrors the Rust
+// `a_lowered_start_judges_its_drops_within_the_raised_end`.
+test("lite draft-06: a lowered start judges its drops within the raised end", async () => {
+	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+	const sub = await servedSubscription({
+		version: Version.DRAFT_06,
+		prefill: keys,
+		dropped: keys.map((key) => [key + 1n, key + 20n]),
+		maxDelay: 100,
+		received: { start: 0n },
+	});
+	try {
+		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+		const start = response.start.start;
+		if (start === undefined) throw new Error("expected a start");
+		const drop = async () => {
+			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+			return String([response.drop.start, response.drop.end]);
+		};
+		for (let key = start - 20n; key < 1000n; key += 20n) await drop();
+		const old = start + 40n;
+		await new SubscribeUpdate({ priority: 1, maxDelay: 100, endGroup: old }).encode(
+			sub.client.writer,
+			Version.DRAFT_06,
+		);
+		while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
+		const key = start - 70n;
+		hooks.dropTrackGroups(sub.track, key, key + 1n, staleHole(200, old + 1n));
+		await new SubscribeUpdate({ priority: 2, maxDelay: 100, startGroup: 1n, endGroup: start + 80n }).encode(
+			sub.client.writer,
+			Version.DRAFT_06,
+		);
+		// The drops a lowered start owes go out in order, up to the gap below where delivery started.
+		const last = String([start - 39n, start - 20n]);
+		const named: string[] = [];
+		while (!named.includes(last)) named.push(await drop());
+		expect(named).toContain(String([21n, 40n]));
+		expect(named).not.toContain(String([key, key + 1n]));
+	} finally {
+		await sub.close();
+	}
+});
+
 // A relay's copy whose own feed starts above history it holds from an earlier feed vouches for none
 // of that history, so a wider budget names what the copy vouches for once and none of the rest: the
 // scan holds it below where delivery starts. Mirrors the Rust
