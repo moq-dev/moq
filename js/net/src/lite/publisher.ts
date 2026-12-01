@@ -199,8 +199,7 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
  * `Stamp::wire`.
  */
 function wireTime(timestamp: Timestamp, stamp: Stamp): bigint {
-	const key = timestamp.key;
-	if (key !== undefined) return stamp.timescale === undefined ? key : 0n;
+	if (timestamp.scale === undefined) return stamp.timescale === undefined ? BigInt(timestamp.value) : 0n;
 	// A timed timestamp on a track declared scale-less: the model never writes one.
 	if (stamp.timescale === undefined) throw new TimestampMismatch();
 	return BigInt(floorAt(timestamp, stamp.timescale));
@@ -3039,7 +3038,7 @@ export class Publisher {
 				const { datagram, wire } = next;
 				// The key before any rescaling, so datagrams a microsecond apart keep distinct
 				// sequences on a version that carries one.
-				const sequence = wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value);
+				const sequence = wire ?? BigInt(datagram.timestamp.value);
 				// An old subscription uses its stream track's timescale for both kinds. Without one
 				// the track is a scale-less lite-07 one, whose timestamp goes out bare.
 				const timestamp = wireTime(datagram.timestamp, options.stamp ?? {});

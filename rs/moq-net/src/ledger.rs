@@ -9,7 +9,7 @@ use std::{
 	time::Duration,
 };
 
-use crate::time::Instant;
+use crate::clock::Instant;
 
 /// How long a subscriber waits for a group stream it cannot account for once the
 /// publisher has ended the subscription.

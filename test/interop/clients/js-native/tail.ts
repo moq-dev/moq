@@ -233,7 +233,7 @@ try {
 						"corrupt datagram",
 					);
 					// An untimed datagram's timestamp is its bare key.
-					assert.equal(frame.timestamp.key, BigInt(sequence), "datagram timestamp is not its key");
+					assert.equal(frame.timestamp.value, sequence, "datagram timestamp is not its key");
 					process.stdout.write(`datagram ${sequence}\n`);
 				}
 				console.error("datagram clean groups=0,1,2,3 bytes=3600");

@@ -53,7 +53,7 @@ pub(crate) struct Inner {
 }
 
 pub(crate) struct State {
-	pub(crate) active: Option<moq_net::server::Admitted>,
+	pub(crate) active: Option<moq_sock::admission::Admitted>,
 	/// Wakes the driver when the endpoint fed the connection (a received
 	/// datagram, an unreachable peer) so it answers and re-arms its timers, or
 	/// failed it from outside. Handles need no wake of their own: whatever
@@ -691,8 +691,9 @@ impl moq_net::transport::Metrics for Stats {
 	/// the path will carry, and moq-net feeds this straight into its bandwidth
 	/// allocator and PROBE. A missing sample is a state the model already
 	/// handles; an inflated one is a rate an encoder will chase.
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.bandwidth.map(|bytes| bytes.saturating_mul(8))
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.bandwidth
+			.map(|bytes| moq_net::bandwidth::Rate::from_bps(bytes.saturating_mul(8)))
 	}
 }
 

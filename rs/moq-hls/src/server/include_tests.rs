@@ -235,7 +235,9 @@ async fn a_failed_parent_catalog_stops_its_includes() {
 	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
-	parent_catalog_track.abort(moq_net::Error::Cancel).unwrap();
+	parent_catalog_track
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 	let deadline = kio::clock::now().saturating_add(Duration::from_secs(10));
 	// A live include's playlist waits for media this test never writes, so bound each request.
 	while !matches!(

@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
-import { Error as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
+import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Consumer } from "./consumer.ts";

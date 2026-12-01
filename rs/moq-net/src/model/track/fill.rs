@@ -1163,8 +1163,11 @@ impl FillGroups {
 	/// reader still reads count; the rest of the fill was never owed.
 	pub fn drop_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
-		self.inner
-			.drop_groups(&owed, Error::NotFound, super::Hole::drop(StreamError::NotFound));
+		self.inner.drop_groups(
+			&owed,
+			Error::Stream(StreamError::NotFound),
+			super::Hole::drop(StreamError::NotFound),
+		);
 	}
 
 	/// Refuse `groups` with `err` without saying the source lost them, as when serving them
@@ -1498,7 +1501,7 @@ impl FillGroups {
 		self.inner.result.clone()
 	}
 
-	/// Refuse `groups` with the source's answer to a request for them: only [`Error::Old`]
+	/// Refuse `groups` with the source's answer to a request for them: only `Error::Stream(StreamError::Old)`
 	/// under the publisher's max age (with every older group of the fill) is recorded, as a
 	/// stale verdict under that age.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1820,9 +1823,13 @@ impl Inner {
 			// starts never rewind. The bound binds every reader, so the track holds it as a stale
 			// verdict under that age: retryable, it lasts only until new terms or the drop set's
 			// expiry window forget it.
-			(Error::Old, Some(bound)) => {
+			(Error::Stream(StreamError::Old), Some(bound)) => {
 				let older = self.start.group..groups.end;
-				self.drop_groups(&self.owed(older), Error::Old, super::Hole::stale(bound));
+				self.drop_groups(
+					&self.owed(older),
+					Error::Stream(StreamError::Old),
+					super::Hole::stale(bound),
+				);
 			}
 			// Anything else, a miss or an age not known here included, answers only this request:
 			// one starting at another frame may still be served, such as the tail of a group whose
@@ -1840,7 +1847,7 @@ impl Inner {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
 		// A stale verdict under the publisher's max age binds a group asked alone too.
-		if matches!(err, Error::Old) && self.state.read().max_age_bound().is_some() {
+		if matches!(err, Error::Stream(StreamError::Old)) && self.state.read().max_age_bound().is_some() {
 			self.reject(run, err);
 			return false;
 		}
@@ -2085,7 +2092,7 @@ impl GroupFill {
 	}
 
 	/// Refuse the group with the source's answer, for the readers waiting now. Only
-	/// [`Error::Old`] under the publisher's max age (with every older group of the fill)
+	/// `Error::Stream(StreamError::Old)` under the publisher's max age (with every older group of the fill)
 	/// is recorded, as a stale verdict under that age.
 	pub(crate) fn reject(self, err: Error) {
 		self.inner.reject(self.key..self.key + 1, err);

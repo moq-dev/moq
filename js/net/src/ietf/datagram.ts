@@ -128,7 +128,7 @@ export async function encodeDatagram(
 ): Promise<Uint8Array> {
 	return new ObjectDatagram({
 		trackAlias: options.trackAlias,
-		groupId: options.wire ?? datagram.timestamp.key ?? BigInt(datagram.timestamp.value),
+		groupId: options.wire ?? BigInt(datagram.timestamp.value),
 		publisherPriority: options.publisherPriority,
 		endOfGroup: true,
 		body: { payload: datagram.payload },

@@ -145,7 +145,7 @@ impl Live {
 				let feed = match first {
 					0 => Feed::Unopened,
 					_ => {
-						drop(moq_net::Error::NotFound)?;
+						drop(moq_net::Error::Stream(moq_net::StreamError::NotFound))?;
 						Feed::Refused
 					}
 				};

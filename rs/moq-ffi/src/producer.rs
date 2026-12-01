@@ -489,12 +489,12 @@ impl MoqBroadcastProducer {
 /// after the last of them drops, which the pool's periodic sweep bounds.
 struct PoolDriver(moq_net::cache::PoolWeak);
 
-impl moq_net::time::Driver for PoolDriver {
+impl moq_net::clock::Driver for PoolDriver {
 	fn poll(
 		&mut self,
-		now: moq_net::time::Instant,
+		now: moq_net::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 		let pool = self.0.upgrade().ok_or(moq_net::Error::Closed)?;
 		Ok(pool.poll(now, waiter))
 	}

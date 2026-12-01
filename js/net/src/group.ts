@@ -712,12 +712,7 @@ export class Producer {
 		const track = this.#state.track;
 		if (!track) return frame;
 		const rescaled = rescaleIn(track, frame.timestamp, this.#state.start);
-		// An unscaled timestamp is a key, which may lie past what a number holds.
-		const moved =
-			rescaled.scale !== frame.timestamp.scale ||
-			(rescaled.scale === undefined
-				? rescaled.key !== frame.timestamp.key
-				: rescaled.value !== frame.timestamp.value);
+		const moved = rescaled.scale !== frame.timestamp.scale || rescaled.value !== frame.timestamp.value;
 		return moved ? { payload: frame.payload, timestamp: rescaled } : frame;
 	}
 

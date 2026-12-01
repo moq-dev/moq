@@ -626,11 +626,7 @@ impl Refusal {
 
 	/// The error a reader asking for the groups gets.
 	pub(super) fn error(&self) -> Error {
-		match &self.err {
-			StreamError::NotFound => Error::NotFound,
-			StreamError::Old => Error::Old,
-			err => Error::Stream(err.clone()),
-		}
+		Error::Stream(self.err.clone())
 	}
 }
 
@@ -811,16 +807,16 @@ impl Recovery {
 		}
 		self.serve.subscriber.remove_subscribe(self.id);
 		match state {
-			RecoveryState::Establish(est) => est.abort(&Error::Cancel),
+			RecoveryState::Establish(est) => est.abort(&Error::Stream(StreamError::Cancel)),
 			RecoveryState::Active {
 				mut sub,
 				finished,
 				draining: None,
 			} => {
 				if !finished {
-					sub.stream.writer.abort(&Error::Cancel);
+					sub.stream.writer.abort(&Error::Stream(StreamError::Cancel));
 				}
-				sub.stream.reader.abort(&Error::Cancel);
+				sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
 			}
 			_ => {}
 		}
@@ -1054,17 +1050,17 @@ impl Recovery {
 /// or deep chain, so the grace restarts on every response and data stream instead of running
 /// from the cap.
 struct Stall {
-	runtime: crate::time::Deadlines,
-	deadline: crate::time::Deadline,
+	runtime: crate::clock::Deadlines,
+	deadline: crate::clock::Deadline,
 	/// The tail's streams received and whether one is being read, when last seen.
 	seen: (u64, bool),
 }
 
 impl Stall {
-	fn new(runtime: &crate::time::Deadlines, tail: &Tail) -> Self {
+	fn new(runtime: &crate::clock::Deadlines, tail: &Tail) -> Self {
 		Self {
 			runtime: runtime.clone(),
-			deadline: crate::time::Deadline::after(runtime, crate::tail::GRACE),
+			deadline: crate::clock::Deadline::after(runtime, crate::tail::GRACE),
 			seen: (tail.streams(), tail.is_reading()),
 		}
 	}

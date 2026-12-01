@@ -102,6 +102,11 @@ async function info(state: State, local?: GetPromise<Error | null>): Promise<Inf
 }
 
 let consume: (name: string, state: State, cursor?: bigint, priority?: number | null) => Consumer;
+let accept: (producer: Producer, properties: Partial<Info>) => Producer;
+
+// The properties a producer is built with while a request for it waits to be accepted. Not
+// exported, so only this package builds a producer without its properties.
+const PENDING: Partial<Info> = Object.freeze({});
 let push: (state: State, datagram: Datagram, wire?: bigint) => void;
 
 /** Writes a live datagram track, independently of any stream track of the same name. */
@@ -110,12 +115,16 @@ export class Producer {
 	readonly name: string;
 	#state = new State();
 
-	constructor(name: string) {
+	/** A track named `name` with these publisher properties; an omitted one takes its default. */
+	constructor(name: string, properties: Partial<Info>) {
 		checkName(name);
 		this.name = name;
+		if (properties !== PENDING) this.#accept(properties);
 	}
 
 	static {
+		hooks.pendingDatagrams = (name) => new Producer(name, PENDING);
+		accept = (producer, properties) => producer.#accept(properties);
 		push = (state, datagram, wire) => {
 			const closed = state.closed.peek();
 			if (closed !== undefined) throw closed ?? new Error("datagram track is closed");
@@ -144,8 +153,8 @@ export class Producer {
 		};
 	}
 
-	/** Commit the immutable publisher properties, returning this producer. */
-	accept(properties: Partial<Info> = {}): this {
+	// Commit the immutable publisher properties, returning this producer.
+	#accept(properties: Partial<Info>): this {
 		try {
 			const state = this.#state;
 			if (state.closed.peek() !== undefined) throw state.closed.peek() ?? new Error("datagram track is closed");
@@ -232,7 +241,7 @@ export class Request {
 	/** Accept the request and produce datagrams with these properties. */
 	accept(properties: Partial<Info> = {}): Producer {
 		this.#pending.delete(this);
-		return this.#producer.accept(properties);
+		return accept(this.#producer, properties);
 	}
 	/** Refuse the request with the error its consumers receive. */
 	reject(error: Error): void {
