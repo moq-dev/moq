@@ -7,9 +7,8 @@
 
 //! Thin VA-API H.264 and H.265 encoder built on the vendored libva binding.
 //!
-//! For H.264 it reuses the backend-agnostic bitstream layer
-//! (`codec::h264`) from discord/cros-codecs (BSD-3-Clause) for
-//! SPS/PPS/slice synthesis, and drives libva directly for surface upload +
+//! For H.264 it writes the SPS, PPS, and slice headers with kodecs-h264, and
+//! drives libva directly for surface upload +
 //! slice submission, rather than vendoring cros-codecs's generic multi-backend
 //! encoder framework. The per-frame VA buffer population is ported from
 //! cros-codecs's `encoder/stateless/h264/vaapi.rs`. H.265 writes its own

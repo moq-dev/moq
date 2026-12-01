@@ -258,33 +258,16 @@ impl Vui {
 			return None;
 		}
 		let vui = &sps.vui_parameters;
-		// Table E-1: 1 through 16 are fixed, 255 is Extended_SAR, and anything else is unspecified.
-		const SAR: [(u16, u16); 16] = [
-			(1, 1),
-			(12, 11),
-			(10, 11),
-			(16, 11),
-			(40, 33),
-			(24, 11),
-			(20, 11),
-			(32, 11),
-			(80, 33),
-			(18, 11),
-			(15, 11),
-			(64, 33),
-			(160, 99),
-			(4, 3),
-			(3, 2),
-			(2, 1),
-		];
+		// Table E-1: 255 is Extended_SAR, and the rest are predefined or unspecified.
 		let sample_aspect = match vui.aspect_ratio_idc {
 			_ if !vui.aspect_ratio_info_present_flag => None,
 			// E.2.1: a zero in either makes the ratio unspecified.
-			255 if vui.sar_width != 0 && vui.sar_height != 0 => Some((vui.sar_width, vui.sar_height)),
-			idc @ 1..=16 => Some(SAR[usize::from(idc) - 1]),
-			_ => None,
-		}
-		.map(|(width, height)| (u32::from(width), u32::from(height)));
+			255 if vui.sar_width != 0 && vui.sar_height != 0 => {
+				Some((u32::from(vui.sar_width), u32::from(vui.sar_height)))
+			}
+			255 => None,
+			idc => crate::codec::video::sample_aspect(idc),
+		};
 		let color = vui.video_signal_type_present_flag.then_some(()).and_then(|()| {
 			let (primaries, transfer, matrix) = match vui.colour_description_present_flag {
 				true => (

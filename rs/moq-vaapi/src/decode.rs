@@ -8,9 +8,9 @@
 
 //! Thin VA-API H.264 and H.265 decoder built on the vendored libva binding.
 //!
-//! The mirror of [`crate::encode`]. It reuses the backend-agnostic bitstream
-//! layers (`codec::h264`, `codec::h265`) from
-//! discord/cros-codecs (BSD-3-Clause) for parameter set and slice parsing,
+//! The mirror of [`crate::encode`]. It parses H.264 parameter sets and slices
+//! with kodecs-h264, and reuses the backend-agnostic layers (`codec::h264`,
+//! `codec::h265`) from discord/cros-codecs (BSD-3-Clause) for H.265 parsing,
 //! reference marking, and DPB bumping, then drives libva directly rather than
 //! vendoring cros-codecs's generic multi-backend decoder framework. The
 //! per-picture and per-slice VA buffer population is ported from cros-codecs's
