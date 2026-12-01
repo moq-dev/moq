@@ -612,9 +612,10 @@ class OriginState {
 	advertisedLocal = new Signal(new Map<Path.Valid, WireRoute>());
 	routes = new Signal(new Map<Path.Valid, RouteEntry[]>());
 
-	// The candidate table announcement listings share, kept only while one is open and then
-	// patched at each path a write {@link changed}, so an announce costs its own path however many
-	// routes the origin holds. Undefined while no listing is open.
+	// The candidate table announcement listings share, patched at each path a write {@link changed}
+	// while a listing is open, so an announce costs its own path however many routes the origin
+	// holds. The first write with no listing open drops it, so does the origin closing, and the
+	// next listing rebuilds it; until then a new listing reuses it as it stands, still current.
 	#snapshot: Map<Path.Valid, readonly Candidate[]> | undefined;
 	// Each open listing's changed paths it has yet to present.
 	#listings = new Set<Set<Path.Valid>>();
