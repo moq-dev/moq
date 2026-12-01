@@ -241,7 +241,7 @@ async fn an_old_publishers_marker_group_reads_as_an_end() {
 			reads.push(match read {
 				Read::Frame { frame, .. } => format!("frame {}", frame.timestamp.as_micros().unwrap()),
 				Read::End { end, .. } => format!("end {}", end.as_micros().unwrap()),
-				Read::Gap { .. } => continue,
+				_ => continue,
 			});
 		}
 		assert_eq!(reads, ["frame 0", "end 20000", "frame 1000000"], "{version}");

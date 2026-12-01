@@ -472,7 +472,7 @@ impl Consumer {
 			}
 
 			let (mux_frame, track_start) = match self.next().await? {
-				Some(Encoded::Frame { group, frame }) => {
+				Some(Encoded::Frame { group, frame, .. }) => {
 					let first = !std::mem::replace(&mut self.started, true);
 					// A later group after a declared end comes from a fresh encoder; the end's
 					// own group carries the stopped encoder's final packets, trimmed below.
@@ -488,7 +488,9 @@ impl Consumer {
 					(frame, first && self.track.is_skipped(0..group))
 				}
 				// Behind whatever the resampler held from before the loss.
-				Some(Encoded::Gap { timestamp, duration }) => {
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
 					self.started = true;
 					let resume = resume(timestamp, duration)?;
 					// Groups lost past a declared end were the fresh encoder's, so the packet
@@ -520,7 +522,7 @@ impl Consumer {
 				// the marker's group and continue its media. What it still holds comes out
 				// after the end, starting before it, once a fresh encoder or the track's end
 				// drains it.
-				Some(Encoded::End { group, end }) => {
+				Some(Encoded::End { group, end, .. }) => {
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;
@@ -529,6 +531,8 @@ impl Consumer {
 					self.ready.push_back(Read::End { end });
 					continue;
 				}
+				// A read kind added later carries nothing this decoder plays.
+				Some(_) => continue,
 				None => return Ok(self.flush()?.map(Read::Frame)),
 			};
 

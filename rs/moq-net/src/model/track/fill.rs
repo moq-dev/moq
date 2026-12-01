@@ -6,9 +6,9 @@
 //! has, [`FillGroups::drop_groups`] for the rest.
 //!
 //! A fill serves under what its readers ask now: a reader changing its priority or
-//! order moves every fill it waits on, queued or taken. Only the first group's start frame
-//! stays as the handler took it, since a handler may have asked its source for it already;
-//! a reader wanting earlier frames of that group asks a fill of its own.
+//! order moves every fill it waits on, queued or taken. Its first group's start frame never
+//! moves, since a source may hold that group's later frames and not its earlier ones; a
+//! reader wanting other frames of a group asks a fill of its own.
 
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
@@ -54,6 +54,8 @@ struct Pending {
 	flight: bool,
 	// How many joins still read each key: one a reader narrowed away is no longer owed.
 	wants: RangeMap<u64, u32>,
+	// How many of those asked for that key alone, as a fetch or a lone missed group does.
+	alone: BTreeMap<u64, u32>,
 	// What it answered that no join has picked up yet, which holds back the next group: see
 	// [`FillGroups::poll_wanted_changed`].
 	unseen: RangeSet<u64>,
@@ -70,6 +72,24 @@ struct Pending {
 }
 
 impl Pending {
+	/// The frame it asks its source for group `key` from.
+	fn frame_start(&self, key: u64) -> u64 {
+		match key == self.start.group {
+			true => self.start.frame,
+			false => 0,
+		}
+	}
+
+	/// Count out a join that asked for `key` alone and no longer reads it.
+	fn unalone(&mut self, key: u64) {
+		if let btree_map::Entry::Occupied(mut entry) = self.alone.entry(key) {
+			*entry.get_mut() -= 1;
+			if *entry.get() == 0 {
+				entry.remove();
+			}
+		}
+	}
+
 	/// Count one more join reading `groups`.
 	fn want(&mut self, groups: ops::Range<u64>) {
 		let mut counts: Vec<(ops::Range<u64>, u32)> = self
@@ -329,6 +349,8 @@ pub(super) struct Join {
 	asks: kio::Shared<Asks>,
 	// Whether this is its reader's front, counted in the fill's fronts.
 	front: bool,
+	// Whether its reader asked for its one key alone, counted in the fill's `alone`.
+	alone: bool,
 }
 
 impl Join {
@@ -359,8 +381,12 @@ impl Drop for Join {
 		if !fills.pending.get(&self.id).is_some_and(|pending| self.is_ours(pending)) {
 			return;
 		}
+		let pending = fills.pending.get_mut(&self.id).expect("checked above");
 		if self.front {
-			fills.pending.get_mut(&self.id).expect("checked above").fronts -= 1;
+			pending.fronts -= 1;
+		}
+		if self.alone && !self.held.is_empty() {
+			pending.unalone(self.groups.start);
 		}
 		for run in std::mem::take(&mut self.held).iter() {
 			fills.unwant(self.id, run.clone());
@@ -459,6 +485,13 @@ impl Join {
 		if !fills.pending.get(&self.id).is_some_and(|pending| self.is_ours(pending)) {
 			return;
 		}
+		if self.alone && self.held.is_empty() {
+			fills
+				.pending
+				.get_mut(&self.id)
+				.expect("checked above")
+				.unalone(self.groups.start);
+		}
 		for run in released {
 			fills.unwant(self.id, run);
 		}
@@ -526,32 +559,48 @@ impl FillState {
 		if span.is_empty() {
 			return (joins, unfillable);
 		}
-		let covered: Vec<(ops::Range<u64>, u64)> = self
+		let alone = span.end - span.start == 1;
+		let mut covered: Vec<(ops::Range<u64>, u64)> = self
 			.covers
 			.overlapping(&span)
 			.map(|(groups, id)| (groups.start.max(span.start)..groups.end.min(span.end), *id))
 			.collect();
-		let mut gaps: Vec<ops::Range<u64>> = self.covers.gaps(&span).collect();
-		for (mut groups, id) in covered {
-			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
-			if groups.start == pending.start.group {
-				// A reader starting in an earlier group wants this one whole.
-				let frame = match ask.start.group == groups.start {
-					true => ask.start.frame,
-					false => 0,
-				};
-				if frame < pending.start.frame {
-					match pending.queued {
-						true => pending.start.frame = frame,
-						// Taken: its handler may have asked its source from the later frame
-						// already, so the earlier frames are a fill of their own.
-						false => {
-							gaps.push(groups.start..groups.start + 1);
-							groups.start += 1;
-						}
-					}
+		// Each run with whether the fill queued for it takes its route: a group split off a
+		// covering fill leaves the route with that fill.
+		let mut gaps: Vec<(ops::Range<u64>, bool)> = Vec::new();
+		for mut gap in self.covers.gaps(&span).collect::<Vec<_>>() {
+			// A fill split off for the first group's frame owes it unrouted, maybe past the
+			// routed fill it split from.
+			if gap.start == span.start {
+				let end = if gap.start + 1 == ask.end { ask.frame_end } else { None };
+				if let Some(other) = self.asking_from(gap.start, ask.start.frame, end) {
+					covered.push((gap.start..gap.start + 1, other));
+					gap.start += 1;
 				}
 			}
+			if !gap.is_empty() {
+				gaps.push((gap, true));
+			}
+		}
+		while let Some((mut groups, id)) = covered.pop() {
+			// Only the first covered group can start at a frame, for the reader or the fill. A
+			// reader asking other frames of it than the fill asks its source joins another fill
+			// asking those, or queues its own: a source may hold a group's later frames and not
+			// its earlier ones, so neither may move the other's start, queued or taken.
+			let frame = match ask.start.group == groups.start {
+				true => ask.start.frame,
+				false => 0,
+			};
+			if frame != self.pending[&id].frame_start(groups.start) {
+				let split = groups.start..groups.start + 1;
+				let end = if split.end == ask.end { ask.frame_end } else { None };
+				match self.asking_from(split.start, frame, end) {
+					Some(other) => covered.push((split, other)),
+					None => gaps.push((split, false)),
+				}
+				groups.start += 1;
+			}
+			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
 			if !groups.is_empty() && groups.end == pending.end {
 				let end = if groups.end == ask.end { ask.frame_end } else { None };
 				if pending.frame_end.is_some_and(|cap| end.is_none_or(|end| end > cap)) {
@@ -559,7 +608,7 @@ impl FillState {
 						pending.frame_end = end;
 					} else {
 						// The source already saw the cap: the missing suffix asks for its own copy.
-						gaps.push(groups.end - 1..groups.end);
+						gaps.push((groups.end - 1..groups.end, true));
 						groups.end -= 1;
 					}
 				}
@@ -569,6 +618,9 @@ impl FillState {
 			}
 			pending.want(groups.clone());
 			pending.asks.lock().add(&ask.asking);
+			if alone {
+				*pending.alone.entry(groups.start).or_default() += 1;
+			}
 			joins.push(Join {
 				fills: shared.clone(),
 				id,
@@ -579,15 +631,16 @@ impl FillState {
 				asking: ask.asking,
 				asks: pending.asks.clone(),
 				front: false,
+				alone,
 			});
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
-		gaps.sort_unstable_by_key(|gap| gap.start);
+		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
 		if ask.asking.order == Order::Descending {
 			gaps.reverse();
 		}
 		let takes = self.has_handlers();
-		for groups in gaps {
+		for (groups, routes) in gaps {
 			if !takes {
 				unfillable.push(groups);
 				continue;
@@ -612,9 +665,11 @@ impl FillState {
 				asking: ask.asking,
 				asks: asks.clone(),
 				front: false,
+				alone,
 			});
-			// A taken fill's first group split off above keeps that fill, routed here instead.
-			self.covers.insert(groups.clone(), id);
+			if routes {
+				self.covers.insert(groups.clone(), id);
+			}
 			self.pending.insert(
 				id,
 				Pending {
@@ -626,6 +681,7 @@ impl FillState {
 					queued: true,
 					flight: false,
 					wants: RangeMap::from_iter([(groups.clone(), 1)]),
+					alone: alone.then_some((groups.start, 1)).into_iter().collect(),
 					unseen: RangeSet::new(),
 					untaken: RangeSet::new(),
 					fronts: 0,
@@ -635,6 +691,27 @@ impl FillState {
 			self.queue.push_back(id);
 		}
 		(joins, unfillable)
+	}
+
+	/// A fill a reader asking `key` from `frame`, through `frame_end` in it, may join though no
+	/// route leads there: one that still owes `key` from that frame, split off the fill
+	/// routed for it. A taken fill must also reach `frame_end`, since its source already saw
+	/// its cap.
+	fn asking_from(&self, key: u64, frame: u64, frame_end: Option<u64>) -> Option<u64> {
+		self.pending.iter().find_map(|(id, pending)| {
+			let fits = !pending.flight
+				&& pending.floor.is_none()
+				&& (pending.start.group..pending.end).contains(&key)
+				&& pending.frame_start(key) == frame
+				&& pending.wants.contains_key(&key)
+				&& (pending.queued
+					|| key + 1 != pending.end
+					|| pending
+						.frame_end
+						.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
+				&& !pending.result.read().resolved.contains(&key);
+			fits.then_some(*id)
+		})
 	}
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
@@ -679,6 +756,7 @@ impl FillState {
 						queued: true,
 						flight: true,
 						wants: RangeMap::from_iter([(groups.clone(), 1)]),
+						alone: BTreeMap::new(),
 						unseen: RangeSet::new(),
 						untaken: RangeSet::new(),
 						fronts: 0,
@@ -700,6 +778,7 @@ impl FillState {
 			asking,
 			asks: pending.asks.clone(),
 			front: false,
+			alone: false,
 		})
 	}
 
@@ -735,6 +814,7 @@ impl FillState {
 			asking,
 			asks: asks.clone(),
 			front: true,
+			alone: false,
 		};
 		self.pending.insert(
 			id,
@@ -747,6 +827,7 @@ impl FillState {
 				queued: true,
 				flight: false,
 				wants: RangeMap::from_iter([(groups, 1)]),
+				alone: BTreeMap::new(),
 				unseen: RangeSet::new(),
 				untaken: RangeSet::new(),
 				fronts: 1,
@@ -1325,6 +1406,19 @@ impl FillGroups {
 		Some(self.run_from(key, owed))
 	}
 
+	/// The first group of `run` in the fill's order that a reader asked for alone, as a fetch
+	/// or a lone missed group does, rather than as part of a wider run.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn first_alone(&self, run: ops::Range<u64>) -> Option<u64> {
+		let fills = self.inner.fills.read();
+		let mut alone = fills.pending.get(&self.inner.id)?.alone.range(run);
+		let first = match self.order() {
+			Order::Ascending => alone.next(),
+			Order::Descending => alone.next_back(),
+		};
+		first.map(|(key, _)| *key)
+	}
+
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
 	/// the nearest one the cache holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1403,6 +1497,18 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_groups(&self, groups: ops::Range<u64>, err: Error) {
 		self.inner.reject(groups, err);
+	}
+
+	/// Refuse a request for `run` with the source's answer, as [`Self::reject_groups`] does,
+	/// except a group of a wider run some reader asked for alone: a publisher refusing the
+	/// run may still serve that group asked alone, so it stays owed. Returns whether any did.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reject_run(&self, run: ops::Range<u64>, err: Error) -> bool {
+		if run.end - run.start <= 1 {
+			self.inner.reject(run, err);
+			return false;
+		}
+		self.inner.reject_except_alone(run, err)
 	}
 
 	/// Declare the track's exclusive final key, as the source answering a request
@@ -1719,6 +1825,39 @@ impl Inner {
 				self.refuse(&unresolved, err);
 			}
 		}
+	}
+
+	/// [`Self::reject`] over a wider run, sparing the groups a reader asked for alone. Under
+	/// the fills lock, so a reader joining to ask for one alone either is spared or, once
+	/// the refused groups are no longer routed here, asks afresh.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
+		// A stale verdict under the publisher's max age binds a group asked alone too.
+		if matches!(err, Error::Old) && self.state.read().max_age_bound().is_some() {
+			self.reject(run, err);
+			return false;
+		}
+		let mut fills = self.fills.lock();
+		let alone: RangeSet<u64> = fills
+			.pending
+			.get(&self.id)
+			.map(|pending| pending.alone.range(run.clone()).map(|(key, _)| *key..key + 1).collect())
+			.unwrap_or_default();
+		let mut refused = self.unresolved(run);
+		for key in alone.iter() {
+			refused.remove(key.clone());
+		}
+		if let Ok(mut outcome) = self.result.write() {
+			for groups in refused.iter() {
+				outcome.refuse(groups.clone(), err.clone(), None);
+			}
+		}
+		for groups in refused.iter() {
+			for range in fills.routed(self.id, groups) {
+				fills.covers.remove(range);
+			}
+		}
+		!alone.is_empty()
 	}
 
 	/// The run of owed keys around `key`: read by a reader and unanswered.

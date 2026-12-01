@@ -10,7 +10,7 @@ Non-goals: changing the `moq-lite-07` wire format; changing non-`07` legacy anch
 
 Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes):
 
-- ✅ Place in `m2` gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md) and [lite07-finalize](/quest/m2/lite07-finalize.md) so formal verification checks the fixed state machine before `lite-07` freezes (rejected: parallel in `m2`; `m3`).
+- ✅ Place in `m2` gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md) and [lite07-finalize](/quest/m2/lite07-finalize.md) so formal verification checks the fixed state machine before `lite-07` freezes (rejected: parallel in `m2`; `m3`). Narrowed 2026-11-30 to the epic's cache and proven-gap soundness and per-range accounting children.
 - ✅ Absorb and replace `quest/m1/created-first-group-relay-parity.md` and `quest/m1/relayed-refused-fill-gap.md`, and close [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) (which left the no-handler case hanging and added legacy `lite-06` `Owed` workarounds).
 
 Decided 2026-11-30 (maintainer, [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961#issuecomment-7283411182), amended by [#issuecomment-7283417037](https://github.com/moq-dev/moq/pull/9961#issuecomment-7283417037)). This supersedes the 2026-11-29 choice to keep `Producer::create_group`:
@@ -64,4 +64,3 @@ Public API: breaking. `track::Producer` loses `create_group`, `create_frame`, `c
 ## Related
 
 - [A front's ordered reader reports a drop that lands with the group above it](/quest/m2/front-drop-with-next-group.md) - unblocked once direct and relayed readers report the same gaps
-- [Test an oldest reader behind a relay copy a latest reader filled first](/quest/m4/time-keyed-warmed-relay-test.md) - appended-group parity test

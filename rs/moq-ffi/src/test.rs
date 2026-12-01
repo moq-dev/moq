@@ -11160,3 +11160,62 @@ async fn subscribe_meta_reads_headers() {
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();
 	assert!(end.is_none(), "the track finished");
 }
+
+/// A drain requested after `cancel` reports the cancel, however far the abort got first.
+#[tokio::test]
+async fn shutdown_after_cancel_reports_the_cancel() {
+	let server = MoqServer::new(MoqServerConfig {
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = server.listen().await.expect("listen failed");
+	let url = format!("https://{addr}");
+	let client = MoqClient::new(MoqClientConfig {
+		tls: insecure_tls(),
+		bind: Some("127.0.0.1:0".into()),
+		..Default::default()
+	})
+	.unwrap();
+
+	let accept_server = server.clone();
+	let accept = tokio::spawn(async move {
+		let request = accept_server
+			.accept()
+			.await
+			.expect("accept errored")
+			.expect("accept returned None");
+		request.accept(None, None).await.expect("accept failed")
+	});
+	let session = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
+	let server_session = kio::clock::timeout(TIMEOUT, accept)
+		.await
+		.expect("accept timed out")
+		.expect("accept task panicked");
+
+	let client_code = 0;
+	let server_code = 7;
+	session.cancel(client_code);
+	server_session.cancel(server_code);
+	for session in [&session, &server_session] {
+		session.shutdown();
+	}
+	for _ in 0..2 {
+		let closed = kio::clock::timeout(TIMEOUT, session.closed())
+			.await
+			.expect("closed timed out");
+		assert!(matches!(closed, Err(MoqError::Cancelled)), "{closed:?}");
+		let closed = kio::clock::timeout(TIMEOUT, server_session.closed())
+			.await
+			.expect("closed timed out");
+		assert!(
+			matches!(&closed, Err(MoqError::Protocol { details }) if details.code == server_code),
+			"{closed:?}"
+		);
+	}
+	server.cancel();
+}

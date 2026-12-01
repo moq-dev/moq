@@ -182,7 +182,7 @@ async fn every_backend_matches_independent_reference() {
 			match read {
 				moq_mux::container::Read::Frame { frame, .. } => packets.push(frame.payload),
 				moq_mux::container::Read::End { .. } => {}
-				moq_mux::container::Read::Gap { .. } => panic!("fixture has no gap"),
+				other => panic!("fixture has only frames and ends: {other:?}"),
 			}
 		}
 		let mut backends: Vec<Box<dyn Backend>> = Vec::new();

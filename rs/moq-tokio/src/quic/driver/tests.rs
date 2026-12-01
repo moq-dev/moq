@@ -2145,6 +2145,44 @@ async fn close_does_not_wait_on_a_dead_driver() {
 	drop(dead);
 }
 
+/// An embedder can keep an endpoint past its runtime and close it from a thread with none: the
+/// stopped runtime already ended every connection, so the close returns, and its stall timer is
+/// never polled on the stopped runtime.
+#[test]
+fn close_after_its_runtime_stopped_returns() {
+	let _guard = subscribe();
+	// Real sockets on an unpaused runtime run host timers.
+	kio::clock::host_time();
+
+	let runtime = rt_threaded();
+	let (server, _conns) = runtime.block_on(async {
+		let server = endpoint();
+		let conns = connect_self(&server).await;
+		(server, conns)
+	});
+	drop(runtime);
+	futures::executor::block_on(server.close(0u32.into(), "done"));
+}
+
+/// A client that gives up a dial before its first flight leaves the server an Initial that
+/// already carries its close, which the server accepts. That connection is no longer active, so
+/// closing the server does not wait out a handshake timeout on it.
+#[tokio::test(start_paused = true)]
+async fn close_does_not_wait_on_a_dial_closed_before_its_first_flight() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	let (server, client) = (factory.endpoint(), factory.endpoint());
+	// Dropped before the connection's driver ever runs, which closes it unanswered.
+	drop(client.dial(server.local_addr(), "localhost").unwrap());
+	let _accepted = server.accept().await.unwrap().accept().unwrap();
+
+	let start = kio::clock::now();
+	server.close(0u32.into(), "done").await;
+	let elapsed = start.elapsed();
+	assert_eq!(elapsed, Duration::ZERO, "waited {elapsed:?}");
+}
+
 /// The endpoint hears a connection's end exactly once: kuic hands its freed handle to the next
 /// connection, which a repeat would remove.
 #[tokio::test]
@@ -2908,6 +2946,91 @@ fn a_close_behind_a_blocked_socket_is_bounded() {
 			}
 		});
 	}
+}
+
+/// A peer that stopped answering, its link cut, does not hold the close open past the closing
+/// period: every connection has a timer left to end its activity, with no idle timeout to help.
+#[cfg(feature = "test-support")]
+#[test]
+fn close_ends_at_the_closing_period_for_a_silent_peer() {
+	kio::clock::sim::run(async {
+		let network = super::sim::Network::new(1);
+		let client_addr = SocketAddr::from(([10, 0, 0, 1], 4433));
+		let server_addr = SocketAddr::from(([10, 0, 0, 2], 443));
+		let factory = EndpointFactory::new();
+		let mut transport = transport::Config::default();
+		transport.idle_timeout = None;
+		let mut roots = RootCertStore::empty();
+		roots.add(factory.cert.cert.der().clone()).unwrap();
+		let mut config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		config.transport = transport.clone();
+		let client = Endpoint::new(endpoint::Config::default(), network.bind(client_addr)).unwrap();
+		let server = Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport)),
+			network.bind(server_addr),
+		)
+		.unwrap();
+		let (_conn, _peer) = tokio::try_join!(client.connect(&config, server_addr, "localhost").unwrap(), async {
+			server.accept().await.unwrap().accept().unwrap().await
+		})
+		.unwrap();
+
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.link.loss = 1.0);
+		}
+		let start = kio::clock::now();
+		server.close(0u32.into(), "done").await;
+		let elapsed = start.elapsed();
+		assert!(elapsed <= Duration::from_secs(5), "waited {elapsed:?}");
+	});
+}
+
+/// A close that outlasts [`CLOSE_STALL`] logs once which connections it waits on and where each
+/// stands, and still ends only when they do.
+#[cfg(feature = "test-support")]
+#[tracing_test::traced_test]
+#[test]
+fn a_stalled_close_reports_its_connections() {
+	kio::clock::sim::run(async {
+		let network = super::sim::Network::new(1);
+		let client_addr = SocketAddr::from(([10, 0, 0, 1], 4433));
+		let server_addr = SocketAddr::from(([10, 0, 0, 2], 443));
+		// A round trip of 6 s makes the closing period, three PTOs, last about a minute.
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.latency = Duration::from_secs(3));
+		}
+		let factory = EndpointFactory::new();
+		let mut transport = transport::Config::default();
+		transport.idle_timeout = None;
+		let mut roots = RootCertStore::empty();
+		roots.add(factory.cert.cert.der().clone()).unwrap();
+		let mut config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		config.transport = transport.clone();
+		let client = Endpoint::new(endpoint::Config::default(), network.bind(client_addr)).unwrap();
+		let server = Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport)),
+			network.bind(server_addr),
+		)
+		.unwrap();
+		let (_conn, _peer) = tokio::try_join!(client.connect(&config, server_addr, "localhost").unwrap(), async {
+			server.accept().await.unwrap().accept().unwrap().await
+		})
+		.unwrap();
+
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.link.loss = 1.0);
+		}
+		let start = kio::clock::now();
+		server.close(0u32.into(), "done").await;
+		let elapsed = start.elapsed();
+		assert!(
+			elapsed > super::endpoint::CLOSE_STALL,
+			"ended at {elapsed:?}, before the stall"
+		);
+	});
+	assert!(logs_contain("still waiting for connections"));
+	assert!(logs_contain("close_event_seen=true"));
+	assert!(logs_contain("drained_reported=false"));
 }
 
 /// A datagram the socket held from before a local close is not the CONNECTION_CLOSE, so

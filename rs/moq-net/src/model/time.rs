@@ -1,18 +1,136 @@
+//! Timestamps and timescales.
+//!
+//! The scale arithmetic is proved with Verus (`just rs verify`, through
+//! `rs/moq-net/verify-verus/`): [`bounded`] and [`rescale`] are total, and [`rescale`] is
+//! monotone across scales, so converting a track's timestamps never overflows and never
+//! reorders two of them, though it may merge them. Contracts sit in
+//! `#[cfg_attr(verus_keep_ghost, ..)]` and lemmas in a `verus!` block, so every other build
+//! compiles no Verus crate.
+
 use std::num::NonZero;
 
 use crate::coding::varint::MAX_QUIC;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// A proof step: nothing outside Verus.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof {
+	($($proof:tt)*) => {};
+}
 
 /// The largest [`Timestamp`] value, `2^61 - 1`.
 ///
 /// lite-05/06 zigzag a group's first timestamp from zero into a QUIC varint, which halves
 /// its positive range. Bounding every timestamp here keeps each one encodable on every
 /// version, including after a relay forwards it from lite-07 or moq-transport.
-const MAX_TIMESTAMP: u64 = (1 << 61) - 1;
+// A literal, since Verus does not evaluate the shift in a constant.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const MAX_TIMESTAMP: u64 = 0x1fff_ffff_ffff_ffff;
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(MAX_TIMESTAMP == (1 << 61) - 1);
 
 /// `value`, or `None` past `max`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r == (if value <= max { Some(value as u64) } else { None::<u64> }),
+))]
 const fn bounded(value: u128, max: u64) -> Option<u64> {
 	if value <= max as u128 { Some(value as u64) } else { None }
 }
+
+/// `value` at `from` units per second re-expressed at `to`, rounded down, or `None` past
+/// [`MAX_TIMESTAMP`]. Never overflows: the product of two `u64`s fits a `u128`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	requires
+		from > 0,
+	ensures
+		r == spec_rescale(value, from, to),
+))]
+const fn rescale(value: u64, from: u64, to: u64) -> Option<u64> {
+	proof! {
+		assert(value as u128 * to as u128 <= u64::MAX as u128 * u64::MAX as u128) by (nonlinear_arith);
+	}
+	bounded(value as u128 * to as u128 / from as u128, MAX_TIMESTAMP)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// What [`rescale`] returns: `value * to / from` rounded down, when it is a timestamp.
+spec fn spec_rescale(value: u64, from: u64, to: u64) -> Option<u64> {
+	let scaled = (value * to) / (from as int);
+	if scaled <= MAX_TIMESTAMP { Some(scaled as u64) } else { None }
+}
+
+/// Converting to one scale never reorders: a value no later than another, at any scales
+/// (`a / sa <= b / sb`, cross-multiplied as `Timestamp`'s ordering compares them), is no
+/// later once both are re-expressed at `to`.
+proof fn lemma_rescale_monotone(a: u64, sa: u64, b: u64, sb: u64, to: u64)
+	requires
+		sa > 0,
+		sb > 0,
+		a * sb <= b * sa,
+	ensures
+		(a * to) / (sa as int) <= (b * to) / (sb as int),
+{
+	let q = (a * to) / (sa as int);
+	let p = a * to;
+	vstd::arithmetic::div_mod::lemma_fundamental_div_mod(p, sa as int);
+	vstd::arithmetic::div_mod::lemma_mod_bound(p, sa as int);
+	assert(q >= 0) by {
+		vstd::arithmetic::div_mod::lemma_div_pos_is_pos(p, sa as int);
+	}
+	// q * sa <= a * to, so q * sa * sb <= a * sb * to <= b * sa * to, so q * sb <= b * to.
+	assert(q * sa <= a * to);
+	assert(q * sb * sa <= (b * to) * sa) by (nonlinear_arith)
+		requires
+			q * sa <= a * to,
+			a * sb <= b * sa,
+			sb > 0,
+			to >= 0,
+	;
+	assert(q * sb <= b * to) by (nonlinear_arith)
+		requires
+			q * sb * sa <= (b * to) * sa,
+			sa > 0,
+	;
+	vstd::arithmetic::div_mod::lemma_div_is_ordered(q * sb, b * to, sb as int);
+	vstd::arithmetic::div_mod::lemma_div_by_multiple(q, sb as int);
+}
+
+/// So a timestamp past [`MAX_TIMESTAMP`] once converted bounds every later one out too,
+/// and one in range bounds every earlier one in: conversion fails only at the top.
+proof fn lemma_rescale_downward_closed(a: u64, b: u64, from: u64, to: u64)
+	requires
+		from > 0,
+		a <= b,
+		spec_rescale(b, from, to).is_some(),
+	ensures
+		spec_rescale(a, from, to).is_some(),
+		spec_rescale(a, from, to).unwrap() <= spec_rescale(b, from, to).unwrap(),
+{
+	assert(a * from <= b * from) by (nonlinear_arith)
+		requires
+			a <= b,
+	;
+	lemma_rescale_monotone(a, from, b, from, to);
+}
+
+/// Converting to the scale a timestamp already has returns it unchanged.
+proof fn lemma_rescale_identity(value: u64, scale: u64)
+	requires
+		scale > 0,
+		value <= MAX_TIMESTAMP,
+	ensures
+		spec_rescale(value, scale, scale) == Some(value),
+{
+	vstd::arithmetic::div_mod::lemma_div_by_multiple(value as int, scale as int);
+}
+
+} // verus!
 
 /// Returned when a [`Timestamp`] operation would exceed its range (`2^61 - 1`), a
 /// [`Timescale`] would exceed the QUIC varint range (`2^62 - 1`), scale conversion or
@@ -267,14 +385,11 @@ impl Timestamp {
 		if scale == new_scale.0.get() {
 			return Ok(self);
 		}
-		match (self.value as u128).checked_mul(new_scale.0.get() as u128) {
-			Some(scaled) => match bounded(scaled / scale as u128, MAX_TIMESTAMP) {
-				Some(value) => Ok(Self {
-					value,
-					scale: Some(new_scale),
-				}),
-				None => Err(TimeOverflow),
-			},
+		match rescale(self.value, scale, new_scale.0.get()) {
+			Some(value) => Ok(Self {
+				value,
+				scale: Some(new_scale),
+			}),
 			None => Err(TimeOverflow),
 		}
 	}

@@ -237,7 +237,7 @@ impl<O: Output> Video<O> {
 				let mut buffers = buffers.lock().unwrap();
 				let before = buffers.front().unwrap().generation;
 				let ended = match read {
-					Some(Read::Frame { group, frame }) => {
+					Some(Read::Frame { group, frame, .. }) => {
 						// Only a group later than a declared end's starts the next encoder, as
 						// in `@moq/watch`: the stopped encoder's own group may still follow it.
 						if end.take_if(|end| group > *end).is_some() {
@@ -280,6 +280,8 @@ impl<O: Output> Video<O> {
 						buffers.back_mut().unwrap().ended = true;
 						false
 					}
+					// A read kind added later carries no picture.
+					Some(_) => false,
 					None => {
 						closed.store(true, std::sync::atomic::Ordering::Relaxed);
 						buffers.back_mut().unwrap().ended = true;

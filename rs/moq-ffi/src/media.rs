@@ -1635,18 +1635,22 @@ pub enum MoqMediaRead {
 	},
 }
 
-impl From<moq_mux::container::Read> for MoqMediaRead {
-	fn from(read: moq_mux::container::Read) -> Self {
-		match read {
+impl MoqMediaRead {
+	/// The binding's form of `read`, or `None` for a read kind added after this one.
+	fn from_read(read: moq_mux::container::Read) -> Option<Self> {
+		Some(match read {
 			moq_mux::container::Read::Frame { frame, .. } => Self::Frame {
 				frame: media_frame(frame),
 			},
-			moq_mux::container::Read::Gap { timestamp, duration } => Self::Gap {
+			moq_mux::container::Read::Gap {
+				timestamp, duration, ..
+			} => Self::Gap {
 				timestamp: timestamp.into(),
 				duration: crate::ffi::duration(duration),
 			},
 			moq_mux::container::Read::End { end, .. } => Self::End { end: end.into() },
-		}
+			_ => return None,
+		})
 	}
 }
 
@@ -1908,11 +1912,19 @@ impl MoqMediaCatalogConsumer {
 impl MoqMediaTrackConsumer {
 	/// Get the next encoded frame, gap, or end; `None` once the track ends or is closed.
 	pub async fn next(&self) -> Result<Option<MoqMediaRead>, MoqError> {
-		let read = self
-			.reads
-			.wait(|media, waiter| Poll::Ready(Ok(ready!(media.poll_read(waiter))?)))
-			.await?;
-		Ok(read.map(MoqMediaRead::from))
+		self.reads
+			.wait(|media, waiter| {
+				loop {
+					let Some(read) = ready!(media.poll_read(waiter))? else {
+						return Poll::Ready(Ok(None));
+					};
+					// A read kind this binding can't express carries no media: read past it.
+					if let Some(read) = MoqMediaRead::from_read(read) {
+						return Poll::Ready(Ok(Some(read)));
+					}
+				}
+			})
+			.await
 	}
 
 	/// Cancel all current and future `next()` calls.

@@ -348,3 +348,225 @@ fn lossy_link() -> Link {
 	link.reorder_delay = Duration::from_millis(20);
 	link
 }
+
+/// How long each session on a bouncing fleet lives before its server sends the GOAWAY. Twice
+/// the 50ms healthy bar [`bounced_backoff`] sets, so every session counts as healthy.
+const LIFE: Duration = Duration::from_millis(100);
+
+/// Send every session `server` accepts the GOAWAY `uri(n)` once it has lived [`LIFE`], `n`
+/// counting its sessions, and report each accept's time on `log`. Each session is held until
+/// the client leaves it, as a draining relay does.
+fn bounce(
+	mut server: Server,
+	log: futures::channel::mpsc::UnboundedSender<Instant>,
+	uri: impl Fn(usize) -> String + 'static,
+) {
+	drop(kio::clock::sim::spawn(async move {
+		for n in 0.. {
+			let Ok(session) = server.sessions.recv().await else {
+				return;
+			};
+			let _ = log.unbounded_send(Instant::now());
+			let uri = uri(n);
+			drop(kio::clock::sim::spawn(async move {
+				kio::clock::sleep(LIFE).await;
+				let _ = session.goaway(moq_net::goaway::Goaway::redirect(uri));
+				let _ = session.closed().await;
+			}));
+		}
+	}));
+}
+
+/// A backoff starting at 50ms that doubles up to `max`, giving up after `timeout`, and that
+/// counts a session as healthy once it outlives the initial delay.
+fn bounced_backoff(max: Duration, timeout: Option<Duration>) -> moq_tokio::Backoff {
+	let mut backoff = moq_tokio::Backoff::default();
+	backoff.initial = Some((Duration::from_millis(50)).into());
+	backoff.healthy = Some((Duration::from_millis(50)).into());
+	backoff.multiplier = 2;
+	backoff.max = Some((max).into());
+	backoff.timeout = Some((timeout).into());
+	backoff
+}
+
+/// Two servers on one host redirecting every session to each other once it has lived
+/// [`LIFE`], minting a fresh credential in the query each time when `rotate` is set. Returns
+/// a client of `backoff` connecting to the first, and a receiver of every accept's time across
+/// both.
+async fn ping_pong(
+	network: &Network,
+	rotate: bool,
+	backoff: moq_tokio::Backoff,
+) -> (
+	moq_tokio::Connecting,
+	futures::channel::mpsc::UnboundedReceiver<Instant>,
+) {
+	let [a, b] = [0, 1].map(fleet_addr);
+	let tls = identity();
+	let server_a = Server::with_identity(network, a, tls.clone()).await;
+	let server_b = Server::with_identity(network, b, tls).await;
+	let fingerprints = server_a.fingerprints.clone();
+	let (log, accepts) = futures::channel::mpsc::unbounded();
+	let to = move |addr: SocketAddr| {
+		move |n: usize| match rotate {
+			true => format!("moqt://{addr}/?jwt={n}"),
+			false => format!("moqt://{addr}/"),
+		}
+	};
+	bounce(server_a, log.clone(), to(b));
+	bounce(server_b, log, to(a));
+	(redialer(network, &fingerprints, backoff, a), accepts)
+}
+
+/// The `n`th server of a fleet sharing one host, so a redirect between them stays on it.
+fn fleet_addr(n: u16) -> SocketAddr {
+	SocketAddr::new(server_addr(1).ip(), PORT + n)
+}
+
+/// A client on [`CLIENT`] following GOAWAYs under `backoff`, connecting to `server`.
+fn redialer(
+	network: &Network,
+	fingerprints: &[String],
+	backoff: moq_tokio::Backoff,
+	server: SocketAddr,
+) -> moq_tokio::Connecting {
+	let mut connect = moq_tokio::connect::Config::default();
+	connect.bind = Some(SocketAddr::new(CLIENT, 4433));
+	connect.tls.fingerprint = fingerprints.to_vec();
+	connect.backoff = backoff;
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = connect;
+	config.sim = Some(network.host(CLIENT));
+	let url: url::Url = format!("moqt://{server}/").parse().unwrap();
+	config.init().expect("init client").connect(url)
+}
+
+/// How long the client took to redial after each of `hops` GOAWAYs: the time between two
+/// accepts, less the [`LIFE`] the first one served before its GOAWAY.
+async fn redial_waits(accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>, hops: usize) -> Vec<Duration> {
+	let mut last = kio::clock::timeout(TIMEOUT, accepts.recv())
+		.await
+		.expect("never connected")
+		.expect("the servers stopped");
+	let mut waits = Vec::new();
+	for hop in 0..hops {
+		let next = kio::clock::timeout(TIMEOUT, accepts.recv())
+			.await
+			.unwrap_or_else(|_| panic!("hop {hop}: never redialed"))
+			.expect("the servers stopped");
+		waits.push(next - last - LIFE);
+		last = next;
+	}
+	waits
+}
+
+/// Two servers that each outlive the initial backoff can still bounce the client between them
+/// forever. The first move is a healthy migration; every return after it is a loop that waits
+/// out the jittered backoff, between half of a delay escalating to the cap and all of it. The
+/// redirects are still honoured: a loop is something to slow down, not a failure.
+///
+/// On the simulator, so each session lives exactly [`LIFE`]: on the host clock a stalled
+/// runtime stretches one past the cap, which rightly starts a new run of redirects.
+#[test]
+fn two_peers_redirecting_to_each_other_escalate_the_backoff() {
+	for rotate in [false, true] {
+		kio::clock::sim::run(async move {
+			let network = Network::new(1);
+			let backoff = bounced_backoff(Duration::from_millis(400), None);
+			let (_connection, mut accepts) = ping_pong(&network, rotate, backoff).await;
+
+			let delays = [0, 50, 100, 200, 400, 400].map(Duration::from_millis);
+			let waits = redial_waits(&mut accepts, delays.len()).await;
+			for (hop, (wait, delay)) in waits.into_iter().zip(delays).enumerate() {
+				// The clean path's dial and handshake add only the simulator's per-step nanoseconds.
+				assert!(
+					wait >= delay / 2 && wait <= delay + Duration::from_micros(10),
+					"rotate {rotate}, hop {hop}: waited {wait:?} against a {delay:?} backoff"
+				);
+			}
+		});
+	}
+}
+
+/// The retry window still ends a redirect loop. Without the loop guard it never would: every
+/// hop is healthy and restarts the window.
+#[test]
+fn a_redirect_loop_stops_at_the_retry_window() {
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let backoff = bounced_backoff(Duration::from_millis(400), Some(Duration::from_millis(300)));
+		let (connection, mut accepts) = ping_pong(&network, false, backoff).await;
+		let closed = async { connection.await?.closed().await };
+		tokio::pin!(closed);
+		for hop in 0.. {
+			tokio::select! {
+				res = &mut closed => {
+					let err = res.expect_err("the loop ended without an error");
+					assert!(
+						matches!(&err, moq_tokio::Error::Reconnect(msg) if msg.contains("redirect loop")),
+						"{err}"
+					);
+					return;
+				}
+				accept = accepts.recv() => {
+					accept.expect("the servers stopped");
+					assert!(hop < 10, "the loop never gave up");
+				}
+			}
+		}
+	});
+}
+
+/// Run `hops` migrations of a connection whose retry window is shorter than a session's
+/// life. A healthy migration restarts the window, while any hop scored as a loop spends it
+/// and ends the connection, so this fails on a backoff the hops should never take.
+async fn migrates_without_backing_off(
+	connection: moq_tokio::Connecting,
+	accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>,
+	hops: usize,
+) {
+	tokio::select! {
+		_ = redial_waits(accepts, hops) => {}
+		res = async { connection.await?.closed().await } => panic!("a migration backed off: {res:?}"),
+	}
+}
+
+/// A loop no faster than the capped delay already redials as slowly as the backoff would, so
+/// each hop starts a new run and migrates at once.
+#[test]
+fn a_loop_no_faster_than_the_capped_delay_migrates_without_backing_off() {
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		// The cap is the initial delay, well under each session's life.
+		let backoff = bounced_backoff(Duration::from_millis(50), Some(Duration::from_millis(60)));
+		let (connection, mut accepts) = ping_pong(&network, false, backoff).await;
+		migrates_without_backing_off(connection, &mut accepts, 6).await;
+	});
+}
+
+/// A one-way rolling restart never revisits a server, and a GOAWAY back to the same place,
+/// named or empty, is a restart rather than a move. None of them backs off.
+#[test]
+fn a_one_way_rolling_restart_migrates_without_backing_off() {
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let [a, b, c] = [0, 1, 2].map(fleet_addr);
+		let tls = identity();
+		let server_a = Server::with_identity(&network, a, tls.clone()).await;
+		let server_b = Server::with_identity(&network, b, tls.clone()).await;
+		let server_c = Server::with_identity(&network, c, tls).await;
+		let fingerprints = server_a.fingerprints.clone();
+		let (log, mut accepts) = futures::channel::mpsc::unbounded();
+		bounce(server_a, log.clone(), move |_| format!("moqt://{b}/"));
+		bounce(server_b, log.clone(), move |_| format!("moqt://{c}/"));
+		// The last server restarts in place, alternating a named URI and an empty one.
+		bounce(server_c, log, move |n| match n % 2 {
+			0 => format!("moqt://{c}/"),
+			_ => String::new(),
+		});
+
+		let backoff = bounced_backoff(Duration::from_millis(400), Some(Duration::from_millis(60)));
+		let connection = redialer(&network, &fingerprints, backoff, a);
+		migrates_without_backing_off(connection, &mut accepts, 6).await;
+	});
+}

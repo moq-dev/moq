@@ -7230,7 +7230,8 @@ impl Subscriber {
 /// answered or nobody waits on it. Each run is one FETCH, except that the source's live
 /// group always goes alone: a run including the group its source is still writing would
 /// hold the earlier groups until it finishes, or be cut short at the Largest Object by a
-/// publisher following draft-22 section 9.11.
+/// publisher following draft-22 section 9.11. So does a group a reader asked for alone,
+/// which a publisher that refuses wider runs still serves.
 ///
 /// `heading` is the subscription's own fill, when it may be bringing a joined group's
 /// head. That group waits for it instead: a FETCH racing it can cache the group first,
@@ -7309,6 +7310,13 @@ impl kio::Task for ServeFill {
 						Some(live) => first_piece(run, live, fill.order()),
 						None => run,
 					};
+					// A group a reader asked for alone goes alone too: a publisher may refuse a run
+					// spanning groups whole, as ours do, which would fail a request it serves.
+					if run.end - run.start > 1
+						&& let Some(key) = fill.first_alone(run.clone())
+					{
+						run = first_piece(run, key, fill.order());
+					}
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)
 					{
@@ -7352,6 +7360,9 @@ impl kio::Task for ServeFill {
 				}
 				ServeStep::Fetch(fetch) => {
 					ready!(fetch.poll(waiter));
+					if fetch.spared {
+						self.last = None;
+					}
 					self.step = ServeStep::Next;
 				}
 			}
@@ -7384,6 +7395,9 @@ struct FetchRun {
 	/// Where FETCH_OK hands the run to its fetch stream.
 	slot: kio::Producer<GroupFetch>,
 	step: FetchRunStep,
+	/// A refusal of the run left a group a reader asked for alone owed, so the run may come
+	/// back once that reader leaves, without being a run left unanswered.
+	spared: bool,
 }
 
 /// The FETCH on its request stream, registered under its ID.
@@ -7446,6 +7460,7 @@ impl FetchRun {
 			timing,
 			slot: kio::Producer::new(GroupFetch::Pending),
 			step: FetchRunStep::Open(Default::default()),
+			spared: false,
 		}
 	}
 
@@ -7456,6 +7471,14 @@ impl FetchRun {
 		drop(registered);
 		Subscriber::cancel_group_fetch(stream);
 		FetchRunStep::Done
+	}
+
+	/// The publisher refused the run as asked. That says nothing of a group a reader asked for
+	/// alone, which a publisher refusing a wider run may still serve: it stays owed, and goes
+	/// out alone next.
+	fn refused(&mut self, req: FetchRequest, err: Error) -> FetchRunStep {
+		self.spared = self.fill.reject_run(self.run.clone(), err);
+		Self::close(req)
 	}
 
 	/// Refuse `groups`, then finish the request stream.
@@ -7487,7 +7510,7 @@ impl FetchRun {
 					Poll::Ready(SetupResponse::Cancelled(err)) => self.cancel(req, err),
 					Poll::Ready(SetupResponse::Response(Err(err))) => {
 						tracing::debug!(%err, groups = ?self.run, "group fetch refused");
-						self.refuse(req, self.run.clone(), err)
+						self.refused(req, err)
 					}
 					Poll::Pending => {
 						self.step = FetchRunStep::Answer(req);
@@ -17837,6 +17860,65 @@ mod stitch_tests {
 			// The harness opened its unused data stream, then the one range FETCH.
 			assert_eq!(session.log.bi_opens(), 2, "no per-group fallback");
 		}
+	}
+
+	/// A refused range answers the run as asked, not a group a fetch asked for alone that
+	/// joined it: that group stays owed for a FETCH of its own, which our publisher serves.
+	#[kio::test]
+	async fn a_refused_range_leaves_a_group_fetched_alone_owed() {
+		let version = Version::Draft22;
+		let mut refusal = Vec::new();
+		let mut writer = Encoder::new(&mut refusal, version.into());
+		writer.varint(ietf::RequestError::ID).unwrap();
+		ietf::RequestError {
+			error_code: request::NOT_SUPPORTED,
+			reason_phrase: "FETCH spans more than one group".into(),
+			retry_interval: 0,
+		}
+		.encode(&mut writer, version)
+		.unwrap();
+		let session = ScriptedSession::per_stream_eof(vec![vec![], refusal]);
+		let mut run = GroupFetchRun::with_session(version, session.clone()).await;
+		run.track.broadcast().pool.poll(kio::clock::now(), &kio::Waiter::noop());
+		run.track.received();
+		run.track.start_at(3).unwrap();
+		run.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let requests = run.track.requests();
+		let mut reader = run
+			.track
+			.subscribe(track::Subscription::default().with_range(0..3).with_max(None));
+		let waiter = kio::Waiter::noop();
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+			panic!("missing history was not requested");
+		};
+		let mut fetching = run.track.consume().fetch_group(1, None);
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"joins the range"
+		);
+		assert_eq!(fill.first_alone(0..3), Some(1));
+
+		let fill = std::sync::Arc::new(fill);
+		let timing = Later::Known(ObjectTiming {
+			timescale: None,
+			timestamp_ids: false,
+		});
+		let mut fetch = FetchRun::new(
+			run.subscriber.clone(),
+			Path::from_static("broadcast"),
+			"video".into(),
+			fill.clone(),
+			0..3,
+			timing,
+		);
+		kio::wait(|waiter| fetch.poll(waiter)).await;
+		assert!(fetch.spared, "the run may come back without being left unanswered");
+		assert_eq!(fill.wanted(), Some(1), "only the group fetched alone is still owed");
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"the refusal does not answer it"
+		);
 	}
 
 	/// A third-party publisher may answer a range even though ours refuses it. The subscriber

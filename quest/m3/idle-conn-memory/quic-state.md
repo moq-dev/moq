@@ -18,7 +18,7 @@ server connection's heap went from 17.8 KB to 6.2 KB and its inline
 `Connection` from 8,240 B to 7,712 B.
 
 What remains is the Initial and Handshake `PacketSpace`s, 800 B each, inline
-in `Connection::spaces` for the connection's whole life. Move them behind a
+in `Conn::spaces` (`rs/kuic/src/connection/mod.rs`) for the connection's whole life. Move them behind a
 box that is freed once both are discarded. That means auditing the ~90
 `spaces[...]` index sites that can name a discarded space, since any site the
 audit misses becomes a panic a peer can trigger. One way to do it: a `Spaces`
@@ -26,6 +26,11 @@ type whose reads of a discarded space return a shared empty space and whose
 writes cannot reach one by construction. The audit runs the `fuzz` connection
 target over the state machine before the PR is ready, so a missed site shows
 as a crash there rather than in production.
+
+The connection is now `Conn<R: Route>` (`rs/kuic/src/connection/mod.rs`),
+and the layout test in `rs/kuic/src/connection/route.rs` holds the one-path
+route to a size ceiling, so this change lowers that ceiling to the size it
+measures.
 
 The maintainer chose (2026-11-28) to do this as its own work after the 0.22.0
 cut, not in #9827 and not dropped.
@@ -48,5 +53,4 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 
 ## Related
 
-- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - `Connection` becomes `Conn<R: Route>` with the one-path route's sizes asserted in a test; neither quest requires the other, so whichever lands second updates that test or writes against the other's type
 - [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - puts per-path spaces behind the route, with the handshake pair boxed on path 0: the same `Spaces` seam, so whichever of the two lands second builds on the first's type

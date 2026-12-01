@@ -453,3 +453,24 @@ ML-KEM-768, and ChaCha20 operations, one copy per CPU feature level (ADX, AVX2, 
 chosen at runtime, plus a 330 KB P-384 comb table. rind 0.4 has no feature that leaves them out.
 The aarch64 growth was not broken down. The failed report is the next baseline (rejected: a
 kixel-ai/rind follow-up to let embedders drop variants; a moq-side size budget).
+
+Triaged 2026-11-30 (agent, run unattended; recommendations for review), from Nightly
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) (`64ff4bb1d2`).
+
+Fixed in PRs from this triage:
+- every kuic fuzz target, whose corpus cache glob (`rs/*/fuzz/corpus/<target>`) restored the pre-rename `rs/moq-quic/` and broke the `rs/*` workspace ([moq-dev/moq#10068](https://github.com/moq-dev/moq/pull/10068))
+- `Features (rs features)`' rustdoc link to `encode::Config::kind`, renamed `backend` by [moq-dev/moq#9923](https://github.com/moq-dev/moq/pull/9923) ([moq-dev/moq#10070](https://github.com/moq-dev/moq/pull/10070))
+- Windows' `tls_runs_on_a_provider_without_quic`, whose failover stagger fired a host timer because `localhost` resolves to `::1` too ([moq-dev/moq#10069](https://github.com/moq-dev/moq/pull/10069))
+- `receive_credit::benchmark_join_lag`'s `TimeOverflow` on lite-06's unscaled timestamps since [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954) ([moq-dev/moq#10071](https://github.com/moq-dev/moq/pull/10071))
+- quic-sim's `random_workloads`, which counted every datagram on a reordering path ([moq-dev/moq#10078](https://github.com/moq-dev/moq/pull/10078))
+- Gate's `two_peers_redirecting_to_each_other_escalate_the_backoff`, measured on the host clock ([moq-dev/moq#10079](https://github.com/moq-dev/moq/pull/10079))
+- miri's 55-minute timeout, from [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800)'s safe path tests ([moq-dev/moq#10080](https://github.com/moq-dev/moq/pull/10080)); its margin stays thin
+- quic-interop's kuic client against the quinn server `handshakecorruption`: the pinned quinn 0.11 server stalls after three lost ServerHellos, recorded as known ([moq-dev/moq#10076](https://github.com/moq-dev/moq/pull/10076))
+
+New children:
+- [the lite-07 session bench cells' double upstream ask](/quest/m0/nightly/relay-cold-fetch-double-ask.md), from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889)
+- [the 11-30 paired bench regressions](/quest/m0/nightly/shared-bench-11-30.md)
+
+Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).
+
+Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
