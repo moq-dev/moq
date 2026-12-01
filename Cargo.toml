@@ -1,4 +1,8 @@
 [workspace]
+# TODO(delete after the 0.22.0 cut): a checkout from before the kuic-sock rename keeps its
+# gitignored fuzz corpus in rs/moq-sock, which the rs/* glob would load as a member with no
+# manifest.
+exclude = ["rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
 members = [
