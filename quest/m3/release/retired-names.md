@@ -39,6 +39,17 @@ doing nothing).
   [moq-dev/moq#8446](https://github.com/moq-dev/moq/pull/8446) stopped
   publishing; that PR's "Release cut" step also removes their trusted
   publishers.
+- Deprecate with a message (added 2026-12-01, maintainer, /quest-run after
+  the cut readiness check compared `release` with `main`), each naming the
+  replacement from `BREAKING.md`:
+  - `moq-pattern` and `@moq/pattern`, deleted in
+    [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800): use
+    `moq_net::{Prefix, Prefixes}` and `@moq/net/prefix`.
+  - `moq-flate` and `@moq/flate`, deleted in
+    [moq-dev/moq#7046](https://github.com/moq-dev/moq/pull/7046):
+    compression is `track::Info::compression` in `moq-net` and `@moq/net`.
+  - `@moq/binary` (the npm half of `moq-binary` above): opaque byte streams
+    are raw tracks with optional compression.
 - First confirm the list against the registries: compare the crates and
   packages `release` publishes with what the cut's `main` publishes, and add
   any name this list misses.
@@ -49,7 +60,7 @@ doing nothing).
 
 ## Waiting
 
-- Maintainer: publish the stubs and run the deprecations once the cut's packages are on their registries; an agent has no crates.io or npm publish rights. Done when `cargo info moq-rtc` and `npm view @moq/boy deprecated` each name the replacement.
+- Maintainer: publish the stubs and run the deprecations once the cut's packages are on their registries; an agent has no crates.io or npm publish rights. Done when `cargo info moq-rtc` and `npm view @moq/boy deprecated` (and likewise each name above) name the replacement.
 
 ## Required
 
