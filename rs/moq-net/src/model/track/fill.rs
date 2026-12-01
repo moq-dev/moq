@@ -1832,6 +1832,10 @@ impl TrackState {
 			}
 		}
 		for groups in dropped.iter() {
+			// A drop the publisher's own fill gave stays settled once the cache forgets it.
+			if hole.stale_budget().is_none() {
+				self.record_settled(groups.clone());
+			}
 			self.drop_groups(groups.clone(), hole.clone());
 		}
 		// The runs are billed, so a source refusing fills in fragments pays for them.

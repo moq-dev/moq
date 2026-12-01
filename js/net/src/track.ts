@@ -1619,7 +1619,10 @@ export class Producer {
 				return this.#createGroup(key, 0, { fetched: true });
 			},
 			drop: (start, end, hole) => {
-				this.#drop(start, end, hole);
+				// A drop the publisher's own fill gave stays settled once the cache forgets it.
+				for (const run of this.#drop(start, end, hole)) {
+					if (hole.stale === undefined) this.#keepSettled(run.start, run.end);
+				}
 			},
 			holds: (key) => {
 				const entry = this.#cached.get(key);

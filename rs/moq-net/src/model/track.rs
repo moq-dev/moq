@@ -6117,6 +6117,9 @@ impl Writer<'_> {
 	/// wins, or dies, which leaves the drop as the slot's cut.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn give_up(&self, groups: ops::Range<u64>, hole: Hole) -> RangeSet<u64> {
+		if groups.is_empty() {
+			return RangeSet::new();
+		}
 		let error = match &hole {
 			Hole::Drop { error, .. } => error.clone(),
 			Hole::Skip => {
@@ -7626,28 +7629,24 @@ impl Requests {
 	/// For a producer that knows a group existed but cannot produce it, such as a replay whose
 	/// copy was pruned; one that never will produce it says so with [`Self::skip_groups`].
 	///
-	/// The reserved [`StreamError::Skip`] code skips them, as [`Self::skip_groups`] does. Before
-	/// the request is accepted it records nothing, as [`Self::create_group`] refuses then.
+	/// The reserved [`StreamError::Skip`] code skips them, as [`Self::skip_groups`] does. Unlike
+	/// a group, a drop needs no track info, so it lands before the request is accepted too.
 	pub fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
-		let Ok(writer) = self.writer() else {
-			return;
-		};
 		let hole = Hole::given(err);
 		if matches!(hole, Hole::Drop { .. })
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			state.record_settled(groups.clone());
 		}
-		writer.give_up(groups, hole);
+		Writer(&self.state).give_up(groups, hole);
 	}
 
 	/// Declare that the track will never hold `groups`, at any start; at the head,
 	/// [`Producer::skip_to`] says the same. A group already cached keeps what it is, since it
-	/// was produced after all. Before the request is accepted it records nothing.
+	/// was produced after all. Unlike a group, a skip needs no track info, so it lands before
+	/// the request is accepted too.
 	pub fn skip_groups(&self, groups: ops::Range<u64>) {
-		if let Ok(writer) = self.writer() {
-			writer.skip_received(groups);
-		}
+		Writer(&self.state).skip_received(groups);
 	}
 }
 
@@ -40302,6 +40301,45 @@ mod test {
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
 		assert_eq!(drops, [(0..2, Hole::Skip), (4..6, Hole::Skip)]);
+		// An empty range, even with the skip code, records nothing; a raw skip code skips.
+		requests.drop_groups(9..9, StreamError::Skip);
+		#[expect(clippy::reversed_empty_ranges, reason = "a reversed range drops nothing")]
+		requests.drop_groups(9..7, StreamError::NotFound);
+		requests.drop_groups(7..8, StreamError::from_code(StreamError::Skip.to_code()));
+		assert_eq!(producer.state.read().drops.get(&7), Some(&Hole::Skip));
+	}
+
+	/// A drop the publisher's own fill gave stays settled once the cache forgets it, as one a
+	/// `Requests` handle gave does.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_append_keeps_a_fill_drop_the_cache_forgot() {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		dynamic
+			.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut subscriber = producer.subscribe(replay().with_range(0..));
+		let waiter = kio::Waiter::noop();
+		while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the created group is a miss");
+		};
+		let groups = fill.start().group..fill.end();
+		assert_eq!(groups, 0..5);
+		fill.drop_groups(groups);
+		producer.modify().unwrap().drops.remove(0..5);
+		producer.append_key(8).unwrap().finish().unwrap();
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(drops, [(6..8, Hole::Skip)]);
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`

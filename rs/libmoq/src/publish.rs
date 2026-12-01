@@ -366,6 +366,10 @@ pub struct Publish {
 	/// of another kind is removed as it spawns.
 	writers: HashMap<Id, std::sync::Weak<moq_net::track::Requests>>,
 
+	/// The size `writers` sweeps its dead entries at, twice what the last sweep left, so a
+	/// handler that ended on its own costs amortized constant work to forget.
+	writers_sweep: usize,
+
 	/// Track requests delivered to a handler, freed on accept, abort, or free.
 	track_request: NonZeroSlab<TrackRequest>,
 
@@ -1002,9 +1006,12 @@ impl Publish {
 			|state| &mut state.publish.dynamic,
 			|close| async move { driver.watch(Self::run_dynamic(callback, dynamic, close)).await },
 		)?;
-		// A handler whose task ended on its own leaves a dead entry; dropping them here keeps
-		// the map to the live handlers.
-		self.writers.retain(|_, writer| writer.strong_count() > 0);
+		// A handler whose task ended on its own leaves a dead entry; sweeping them once the map
+		// doubles keeps it within twice the live handlers.
+		if self.writers.len() >= self.writers_sweep {
+			self.writers.retain(|_, writer| writer.strong_count() > 0);
+			self.writers_sweep = (self.writers.len() * 2).max(16);
+		}
 		match writer {
 			Some(writer) => self.writers.insert(id, writer),
 			None => self.writers.remove(&id),

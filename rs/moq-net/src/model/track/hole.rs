@@ -35,11 +35,12 @@ impl Hole {
 	}
 
 	/// The verdict a publisher gives with `error`: a drop, except that the reserved
-	/// [`StreamError::Skip`] code is a skip, as a lite-07 relay forwards it.
+	/// [`StreamError::Skip`] code, however it was decoded, is a skip, as a lite-07 relay
+	/// forwards it.
 	pub fn given(error: StreamError) -> Self {
-		match error {
-			StreamError::Skip => Self::Skip,
-			error => Self::drop(error),
+		match error.to_code() == StreamError::Skip.to_code() {
+			true => Self::Skip,
+			false => Self::drop(error),
 		}
 	}
 
