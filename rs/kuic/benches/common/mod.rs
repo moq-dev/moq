@@ -246,6 +246,12 @@ impl Peer {
 						.expect("routed to a connection")
 						.handle_event(event);
 				}
+				Some(DatagramEvent::PathEvent(ch, event)) => {
+					self.conns
+						.get_mut(&ch)
+						.expect("routed to a connection")
+						.handle_path_event(event);
+				}
 				Some(DatagramEvent::Response(transmit)) => {
 					split(&mut self.outbound, &transmit, &buf);
 				}

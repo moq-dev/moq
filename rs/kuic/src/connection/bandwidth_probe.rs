@@ -224,7 +224,7 @@ impl<R: Route> Conn<R> {
 	/// `untracked` bytes already built but not yet in flight
 	///
 	/// It probes the path carrying data, `path`, starting over when that path changes.
-	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, path: PathId, untracked: u64, segment: u64) -> Ready {
+	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, path: R::Path, untracked: u64, segment: u64) -> Ready {
 		let target = self.bandwidth_probe.target;
 		if target == 0
 			|| !self.state.is_established()
@@ -233,9 +233,9 @@ impl<R: Route> Conn<R> {
 		{
 			return Ready::Idle;
 		}
-		if self.bandwidth_probe.path != path {
+		if self.bandwidth_probe.path != R::id(path) {
 			let probe = &mut self.bandwidth_probe;
-			probe.path = path;
+			probe.path = R::id(path);
 			probe.attempt = None;
 			probe.cursor = 0;
 			probe.floor = 0;
@@ -291,7 +291,7 @@ impl<R: Route> Conn<R> {
 
 	/// Move the cursor to the next in-flight packet holding STREAM data to resend, returning
 	/// whether there is one
-	fn find_bandwidth_probe_source(&mut self, path: PathId) -> bool {
+	fn find_bandwidth_probe_source(&mut self, path: R::Path) -> bool {
 		let space = &self.paths[path].spaces[SpaceId::Data];
 		let probe = &mut self.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
@@ -316,12 +316,12 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
-		self.paths[self.data_path].app_limited
+		self.paths[R::data_path(self)].app_limited
 	}
 
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		self.paths[self.data_path].spaces[SpaceId::Data]
+		self.paths[R::data_path(self)].spaces[SpaceId::Data]
 			.sent_packets
 			.range(..)
 			.filter(|(_, packet)| packet.bandwidth_probe)

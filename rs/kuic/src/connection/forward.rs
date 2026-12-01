@@ -9,6 +9,8 @@ macro_rules! route {
 	($inner:expr, $c:ident => $body:expr) => {
 		match $inner {
 			Inner::One($c) => $body,
+			Inner::Many($c) => $body,
+			Inner::Promoting => unreachable!("a connection only moves routes inside handle_event"),
 		}
 	};
 }
@@ -163,7 +165,39 @@ impl Connection {
 	/// (including `EndpointEvent`s and outgoing datagrams) that should be extracted through the
 	/// relevant methods.
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
-		route!(&mut self.inner, c => c.handle_event(event))
+		if let Some(promote) = route!(&mut self.inner, c => c.handle_event(event)) {
+			self.promote(promote);
+		}
+	}
+
+	/// Process a datagram the `Endpoint` routed to a path other than path 0, which only a
+	/// connection that negotiated multipath has
+	pub fn handle_path_event(&mut self, event: crate::shared::PathEvent) {
+		// A one-path connection issued no connection ID for another path, so one is a peer's
+		// guess, as is one for a path ID the endpoint no longer holds
+		let Inner::Many(c) = &mut self.inner else {
+			return;
+		};
+		let crate::shared::PathDatagram {
+			path,
+			local_ip,
+			datagram,
+		} = *event.0;
+		let promoted = c.handle_datagram(path, local_ip, datagram);
+		debug_assert!(promoted.is_none(), "the handshake runs on path 0");
+	}
+
+	/// Move the connection to the many-path route, whose packet just completed the handshake, and
+	/// hand it the rest of that packet's datagram
+	#[cold]
+	fn promote(&mut self, promote: Promote) {
+		let Inner::One(one) = std::mem::replace(&mut self.inner, Inner::Promoting) else {
+			unreachable!("only the one-path route moves");
+		};
+		let now = promote.now;
+		let mut many = Box::new(one.into_many(now));
+		many.resume(promote);
+		self.inner = Inner::Many(many);
 	}
 
 	/// Process timer expirations
@@ -226,12 +260,20 @@ impl Connection {
 	/// it, it waits. [`Self::poll_path_event`] reports it live once its address validates, or
 	/// abandoned if that fails.
 	pub fn open_path(&mut self, now: Instant, open: crate::path::Open) -> Result<PathId, crate::path::OpenError> {
-		route!(&mut self.inner, c => c.open_path(now, open))
+		match &mut self.inner {
+			Inner::Many(c) => c.open_path(now, open),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::OpenError::Closed),
+			Inner::One(c) if c.side.is_server() => Err(crate::path::OpenError::NotClient),
+			_ => Err(crate::path::OpenError::NotNegotiated),
+		}
 	}
 
 	/// Change how this end wants path `id` used, telling the peer
 	pub fn set_path_status(&mut self, id: PathId, status: crate::path::Status) -> Result<(), crate::path::StatusError> {
-		route!(&mut self.inner, c => c.set_path_status(id, status))
+		match &mut self.inner {
+			Inner::Many(c) => c.set_path_status(id, status),
+			_ => Err(crate::path::StatusError::NotNegotiated),
+		}
 	}
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
@@ -239,22 +281,39 @@ impl Connection {
 	/// Errors on a path already abandoned or freed, or when no other path is live to carry the
 	/// connection, which [`Self::close`] ends instead.
 	pub fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), crate::path::AbandonError> {
-		route!(&mut self.inner, c => c.abandon_path(now, id))
+		match &mut self.inner {
+			Inner::Many(c) => c.abandon_path(now, id),
+			// The only path is the connection's, which `close` ends
+			Inner::One(_) if id == PathId::ZERO => Err(crate::path::AbandonError::Last),
+			_ => Err(crate::path::AbandonError::Unknown),
+		}
 	}
 
 	/// Where path `id` stands, or `None` once it is freed
 	pub fn path_state(&self, id: PathId) -> Option<crate::path::State> {
-		route!(&self.inner, c => c.path_state(id))
+		match &self.inner {
+			Inner::Many(c) => c.path_state(id),
+			Inner::One(c) => (id == PathId::ZERO).then(|| c.first_path_state()),
+			Inner::Promoting => unreachable!("a connection only moves routes inside handle_event"),
+		}
 	}
 
 	/// Every path this end still holds, in ID order
 	pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
-		route!(&self.inner, c => c.paths())
+		let many = match &self.inner {
+			Inner::Many(c) => Some(c.paths()),
+			_ => None,
+		};
+		let one = many.is_none().then_some(PathId::ZERO);
+		one.into_iter().chain(many.into_iter().flatten())
 	}
 
 	/// The most paths the connection may run at once, once both ends negotiated multipath
 	pub fn max_paths(&self) -> Option<u32> {
-		route!(&self.inner, c => c.max_paths())
+		match &self.inner {
+			Inner::Many(c) => c.max_paths(),
+			_ => None,
+		}
 	}
 
 	/// Wait for a path to change state, returning its latest state
@@ -263,7 +322,11 @@ impl Connection {
 	/// abandoned. Changes that come between two polls coalesce into the latest, so a path may skip
 	/// a state. Fails with why the connection was lost once every change before it is reported.
 	pub fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<crate::path::Event, Error>> {
-		route!(&mut self.inner, c => c.poll_path_event(waiter))
+		match &mut self.inner {
+			Inner::Many(c) => c.poll_path_event(waiter),
+			// A one-path connection's path changes with the connection alone
+			inner => route!(inner, c => c.poll_path_error(waiter)),
+		}
 	}
 
 	/// The stateless reset token this end expects from path `id`'s peer
@@ -654,6 +717,7 @@ impl Connection {
 	pub(super) fn one(&mut self) -> &mut Conn<One> {
 		match &mut self.inner {
 			Inner::One(c) => c,
+			_ => panic!("the connection runs the many-path route"),
 		}
 	}
 }

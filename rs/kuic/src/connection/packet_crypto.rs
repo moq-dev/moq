@@ -1,7 +1,7 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
-use crate::connection::spaces::{PacketSpace, Spaces};
+use crate::connection::spaces::{NumberSpaces, PacketSpace};
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
 use crate::path::Id as PathId;
@@ -59,13 +59,18 @@ pub(super) struct UnprotectHeaderResult {
 }
 
 /// Decrypts a packet's body in-place, a packet that arrived on `path`, numbered in `numbers`
-pub(super) fn decrypt_packet_body(
+#[expect(
+	clippy::too_many_arguments,
+	reason = "private plumbing; a single-use argument struct would only rename the parameters"
+)]
+pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	packet: &mut Packet,
-	path: PathId,
+	path: P,
+	id: PathId,
 	spaces: &[PacketSpace; 3],
-	numbers: &Spaces,
+	numbers: &impl NumberSpaces,
 	conn_key_phase: bool,
-	prev_crypto: Option<&PrevCrypto>,
+	prev_crypto: Option<&PrevCrypto<P>>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
 	if !packet.header.is_protected() {
@@ -97,7 +102,7 @@ pub(super) fn decrypt_packet_body(
 
 	// Only the 1-RTT nonce combines the path ID; the handshake ran on path 0 (RFC 10069 section 2.4)
 	crypto
-		.decrypt(path, number, &packet.header_data, &mut packet.payload)
+		.decrypt(id, number, &packet.header_data, &mut packet.payload)
 		.map_err(|_| {
 			trace!("decryption failed with packet number {}", number);
 			None
@@ -140,7 +145,8 @@ pub(super) struct DecryptPacketResult {
 	pub(super) incoming_key_update: bool,
 }
 
-pub(super) struct PrevCrypto {
+/// The keys of the previous key phase, on a route that names its paths with `P`
+pub(super) struct PrevCrypto<P> {
 	/// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
 	/// the peer prior to its own key update.
 	pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
@@ -150,7 +156,7 @@ pub(super) struct PrevCrypto {
 	/// Incoming packets should be decrypted using these keys iff this is `None` or their packet
 	/// number is lower, or they came on another path. `None` indicates that we have not yet
 	/// received a packet using newer keys, which implies that the update was locally initiated.
-	pub(super) end_packet: Option<(PathId, u64, Instant)>,
+	pub(super) end_packet: Option<(P, u64, Instant)>,
 	/// Whether the following key phase is from a remotely initiated update that we haven't acked
 	pub(super) update_unacked: bool,
 }

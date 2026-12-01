@@ -85,7 +85,7 @@ impl PacketSpace {
 }
 
 /// One path's packet number space at one encryption level: what it sent and received
-pub(super) struct NumberSpace {
+pub(crate) struct NumberSpace {
 	pub(super) dedup: Dedup,
 	/// Highest received packet number
 	pub(super) rx_packet: u64,
@@ -334,60 +334,142 @@ impl NumberSpace {
 	}
 }
 
-/// A path's packet number spaces: its own 1-RTT one, and the handshake's, which only path 0 has
-pub(super) struct Spaces {
+/// A path's packet number spaces, as its route keeps them
+pub(crate) trait NumberSpaces: Index<SpaceId, Output = NumberSpace> + IndexMut<SpaceId> {
+	/// Path 0's at the start, with the handshake's spaces
+	fn with_handshake(now: Instant) -> Self;
+	/// `space`, unless the path no longer has it
+	fn get(&self, space: SpaceId) -> Option<&NumberSpace>;
+	/// [`Self::get`], to change it
+	fn get_mut(&mut self, space: SpaceId) -> Option<&mut NumberSpace>;
+	/// The Initial and Handshake spaces, while the path has them
+	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)>;
+	/// Drop the handshake's spaces, once both are discarded, where the route frees them
+	fn end_handshake(&mut self);
+	/// Whether the path has `space`
+	fn has(&self, space: SpaceId) -> bool;
+	/// Each space the path has, the handshake's first
+	fn iter(&self) -> impl Iterator<Item = &NumberSpace>;
+}
+
+/// A one-path connection keeps all three spaces inline, as RFC 9000 does
+impl NumberSpaces for [NumberSpace; 3] {
+	#[inline]
+	fn with_handshake(now: Instant) -> Self {
+		[NumberSpace::new(now), NumberSpace::new(now), NumberSpace::new(now)]
+	}
+
+	#[inline(always)]
+	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+		Some(&self[space])
+	}
+
+	#[inline(always)]
+	fn get_mut(&mut self, space: SpaceId) -> Option<&mut NumberSpace> {
+		Some(&mut self[space])
+	}
+
+	#[inline]
+	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
+		let [initial, handshake, _] = self;
+		Some((initial, handshake))
+	}
+
+	#[inline(always)]
+	fn end_handshake(&mut self) {}
+
+	#[inline(always)]
+	fn has(&self, _: SpaceId) -> bool {
+		true
+	}
+
+	fn iter(&self) -> impl Iterator<Item = &NumberSpace> {
+		self.as_slice().iter()
+	}
+}
+
+impl Index<SpaceId> for [NumberSpace; 3] {
+	type Output = NumberSpace;
+	#[inline(always)]
+	fn index(&self, space: SpaceId) -> &NumberSpace {
+		&self.as_slice()[space as usize]
+	}
+}
+
+impl IndexMut<SpaceId> for [NumberSpace; 3] {
+	#[inline(always)]
+	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
+		&mut self.as_mut_slice()[space as usize]
+	}
+}
+
+/// A multipath connection's path keeps its own 1-RTT space, and path 0 the handshake's, boxed and
+/// freed once the handshake is confirmed
+pub(crate) struct Spaces {
 	data: NumberSpace,
-	/// Initial and Handshake, boxed: every other path, and path 0 for as long as it lives after
-	/// the handshake, carry only the 1-RTT space
+	/// Initial and Handshake: every other path, and path 0 for as long as it lives after the
+	/// handshake, carry only the 1-RTT space
 	handshake: Option<Box<[NumberSpace; 2]>>,
 }
 
 impl Spaces {
-	/// The spaces of a path, the handshake's too on the path that runs it
-	pub(super) fn new(now: Instant, handshake: bool) -> Self {
+	/// A new path's, which has only the 1-RTT space
+	pub(super) fn new(now: Instant) -> Self {
 		Self {
 			data: NumberSpace::new(now),
-			handshake: handshake.then(|| Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
+			handshake: None,
 		}
 	}
 
-	/// `space`, unless the path no longer has it
+	/// Path 0's, taken from a one-path connection's as it moves to the many-path route
+	pub(super) fn from_one(spaces: [NumberSpace; 3]) -> Self {
+		let [initial, handshake, data] = spaces;
+		Self {
+			data,
+			handshake: Some(Box::new([initial, handshake])),
+		}
+	}
+}
+
+impl NumberSpaces for Spaces {
+	fn with_handshake(now: Instant) -> Self {
+		Self {
+			data: NumberSpace::new(now),
+			handshake: Some(Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
+		}
+	}
+
 	#[inline]
-	pub(super) fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
 		match space {
 			SpaceId::Data => Some(&self.data),
 			_ => self.handshake.as_ref().map(|spaces| &spaces[space as usize]),
 		}
 	}
 
-	/// [`Self::get`], to change it
 	#[inline]
-	pub(super) fn get_mut(&mut self, space: SpaceId) -> Option<&mut NumberSpace> {
+	fn get_mut(&mut self, space: SpaceId) -> Option<&mut NumberSpace> {
 		match space {
 			SpaceId::Data => Some(&mut self.data),
 			_ => self.handshake.as_mut().map(|spaces| &mut spaces[space as usize]),
 		}
 	}
 
-	/// The Initial and Handshake spaces, while the path has them
-	pub(super) fn handshake_mut(&mut self) -> Option<&mut [NumberSpace; 2]> {
-		self.handshake.as_deref_mut()
+	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
+		let [initial, handshake] = self.handshake.as_deref_mut()?;
+		Some((initial, handshake))
 	}
 
-	/// Drop the handshake's spaces, once both are discarded
-	pub(super) fn end_handshake(&mut self) {
+	fn end_handshake(&mut self) {
 		self.handshake = None;
 	}
 
-	/// Whether the path has `space`: every path has the 1-RTT one, and path 0 the handshake's
-	/// until it ends
 	#[inline]
-	pub(super) fn has(&self, space: SpaceId) -> bool {
+	fn has(&self, space: SpaceId) -> bool {
 		space == SpaceId::Data || self.handshake.is_some()
 	}
 
-	/// Each space the path has, the handshake's first
-	pub(super) fn iter(&self) -> impl Iterator<Item = &NumberSpace> {
+	fn iter(&self) -> impl Iterator<Item = &NumberSpace> {
 		self.handshake
 			.iter()
 			.flat_map(|spaces| spaces.iter())
@@ -491,8 +573,6 @@ pub(crate) struct Retransmits {
 	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
-	/// RFC 10069's own frames, boxed so a connection without multipath carries one empty pointer
-	pub(super) multipath: Option<Box<PathFrames>>,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
 	///
 	/// There are 2 reasons this is unusual:
@@ -526,17 +606,8 @@ impl Retransmits {
 		Ok(())
 	}
 
-	/// The multipath frames queued, made on first use
-	pub(super) fn multipath_mut(&mut self) -> &mut PathFrames {
-		self.multipath.get_or_insert_default()
-	}
-
 	/// Drop what is queued only for `path`, which is gone
 	pub(super) fn forget_path(&mut self, path: PathId) {
-		if let Some(frames) = &mut self.multipath {
-			frames.status.retain(|&p| p != path);
-			frames.cids_blocked.retain(|&p| p != path);
-		}
 		self.new_cids.retain(|cid| cid.path != path);
 		self.retire_cids.retain(|&(p, _)| p != path);
 	}
@@ -562,7 +633,6 @@ impl Retransmits {
 			&& !self.ack_frequency
 			&& !self.handshake_done
 			&& self.new_tokens.is_empty()
-			&& self.multipath.as_deref().is_none_or(PathFrames::is_empty)
 	}
 
 	/// Ensure `pending_retired` cannot grow without bound
@@ -571,9 +641,12 @@ impl Retransmits {
 	const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
 }
 
-/// RFC 10069's frames due, each at most once
+/// RFC 10069's frames due, each at most once, or those a packet carried
+///
+/// Only the many-path route sends them, so it keeps them apart from [`Retransmits`], which every
+/// route's packets carry.
 #[derive(Debug, Default, Clone)]
-pub(super) struct PathFrames {
+pub(crate) struct PathFrames {
 	/// Each path to send PATH_ABANDON for, with its error code
 	pub(super) abandon: Vec<(PathId, VarInt)>,
 	/// Each path whose latest status to send
@@ -608,12 +681,34 @@ impl PathFrames {
 		}
 	}
 
-	fn is_empty(&self) -> bool {
+	pub(super) fn is_empty(&self) -> bool {
 		self.abandon.is_empty()
 			&& self.status.is_empty()
 			&& !self.max_path_id
 			&& !self.paths_blocked
 			&& self.cids_blocked.is_empty()
+	}
+
+	/// Drop what is queued only for `path`, which is gone
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		self.status.retain(|&p| p != path);
+		self.cids_blocked.retain(|&p| p != path);
+	}
+}
+
+impl ::std::ops::BitOrAssign for PathFrames {
+	fn bitor_assign(&mut self, rhs: Self) {
+		for (path, code) in rhs.abandon {
+			self.abandon(path, code);
+		}
+		for path in rhs.status {
+			self.status(path);
+		}
+		self.max_path_id |= rhs.max_path_id;
+		self.paths_blocked |= rhs.paths_blocked;
+		for path in rhs.cids_blocked {
+			self.cids_blocked(path);
+		}
 	}
 }
 
@@ -648,20 +743,6 @@ impl ::std::ops::BitOrAssign for Retransmits {
 		self.ack_frequency |= rhs.ack_frequency;
 		self.handshake_done |= rhs.handshake_done;
 		self.new_tokens.extend_from_slice(&rhs.new_tokens);
-		if let Some(rhs) = rhs.multipath {
-			let frames = self.multipath_mut();
-			for (path, code) in rhs.abandon {
-				frames.abandon(path, code);
-			}
-			for path in rhs.status {
-				frames.status(path);
-			}
-			frames.max_path_id |= rhs.max_path_id;
-			frames.paths_blocked |= rhs.paths_blocked;
-			for path in rhs.cids_blocked {
-				frames.cids_blocked(path);
-			}
-		}
 	}
 }
 
@@ -924,6 +1005,12 @@ impl PendingAcks {
 	pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
 		self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
 		self.reordering_threshold = frame.reordering_threshold.into_inner();
+	}
+
+	/// Take `other`'s ACK_FREQUENCY thresholds, which the peer set for every path
+	pub(super) fn follow(&mut self, other: &Self) {
+		self.ack_eliciting_threshold = other.ack_eliciting_threshold;
+		self.reordering_threshold = other.reordering_threshold;
 	}
 
 	pub(super) fn set_immediate_ack_required(&mut self) {

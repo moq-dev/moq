@@ -395,6 +395,21 @@ impl Pair {
 	}
 }
 
+/// A datagram the endpoint routed to a connection, on path 0 or another
+enum Routed {
+	Event(ConnectionEvent),
+	Path(crate::PathEvent),
+}
+
+impl Routed {
+	fn deliver(self, conn: &mut Connection) {
+		match self {
+			Self::Event(event) => conn.handle_event(event),
+			Self::Path(event) => conn.handle_path_event(event),
+		}
+	}
+}
+
 impl Default for Pair {
 	fn default() -> Self {
 		Self::new(Default::default(), server_config())
@@ -417,7 +432,7 @@ pub(super) struct TestEndpoint {
 	accepted: Option<Result<ConnectionHandle, ConnectionError>>,
 	// Ordered, so connections are driven in the same order every run
 	pub(super) connections: BTreeMap<ConnectionHandle, Connection>,
-	conn_events: BTreeMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
+	conn_events: BTreeMap<ConnectionHandle, VecDeque<Routed>>,
 	pub(super) captured_packets: Vec<Vec<u8>>,
 	pub(super) capture_inbound_packets: bool,
 	pub(super) handle_incoming: Box<dyn FnMut(&Incoming) -> IncomingConnectionBehavior>,
@@ -559,7 +574,10 @@ impl TestEndpoint {
 							self.captured_packets.extend(packet);
 						}
 
-						self.conn_events.entry(ch).or_default().push_back(event);
+						self.conn_events.entry(ch).or_default().push_back(Routed::Event(event));
+					}
+					DatagramEvent::PathEvent(ch, event) => {
+						self.conn_events.entry(ch).or_default().push_back(Routed::Path(event));
 					}
 					DatagramEvent::Response(transmit) => {
 						let size = transmit.size;
@@ -577,7 +595,7 @@ impl TestEndpoint {
 		self.drive_incoming(now, remote);
 		for (ch, conn) in self.connections.iter_mut() {
 			for event in self.conn_events.remove(ch).into_iter().flatten() {
-				conn.handle_event(event);
+				event.deliver(conn);
 			}
 		}
 	}
@@ -594,7 +612,7 @@ impl TestEndpoint {
 				}
 
 				for event in self.conn_events.remove(&ch).into_iter().flatten() {
-					conn.handle_event(event);
+					event.deliver(conn);
 				}
 
 				while let Some(event) = conn.poll_endpoint_events() {

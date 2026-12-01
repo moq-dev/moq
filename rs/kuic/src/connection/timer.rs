@@ -51,20 +51,14 @@ pub(crate) enum PathTimer {
 	KeepAlive = 2,
 	/// When to send an immediate ACK if there are unacked ack-eliciting packets of the peer
 	MaxAckDelay = 3,
-	/// When to abandon a path of a multipath connection that heard nothing for the idle timeout
-	Idle = 4,
-	/// When to free an abandoned path, once the peer's late packets have had time to arrive
-	Discard = 5,
 }
 
 impl PathTimer {
-	pub(crate) const VALUES: [Self; 6] = [
+	pub(crate) const VALUES: [Self; 4] = [
 		Self::LossDetection,
 		Self::PathValidation,
 		Self::KeepAlive,
 		Self::MaxAckDelay,
-		Self::Idle,
-		Self::Discard,
 	];
 }
 

@@ -517,6 +517,14 @@ impl Pair {
 						peer.conn().unwrap().handle_event(event);
 					}
 				}
+				Some(DatagramEvent::PathEvent(ch, event)) => {
+					if peer.conn.as_ref().is_some_and(|(handle, _)| *handle == ch) {
+						if let Some((data, from)) = tampered {
+							peer.taint(&data, from);
+						}
+						peer.conn().unwrap().handle_path_event(event);
+					}
+				}
 				Some(DatagramEvent::Response(transmit)) => {
 					let data = &buf[..transmit.size];
 					// A stateless reset goes back to whichever of its addresses the peer used

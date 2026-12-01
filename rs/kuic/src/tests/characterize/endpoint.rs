@@ -85,7 +85,7 @@ fn answer_from(endpoint: &mut Endpoint, remote: SocketAddr, now: Instant, packet
 			endpoint.ignore(incoming);
 			Answer::NewConnection
 		}
-		Some(DatagramEvent::ConnectionEvent(..)) => panic!("no connection exists"),
+		Some(DatagramEvent::ConnectionEvent(..) | DatagramEvent::PathEvent(..)) => panic!("no connection exists"),
 	}
 }
 

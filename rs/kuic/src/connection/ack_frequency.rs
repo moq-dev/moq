@@ -29,8 +29,6 @@ pub(super) struct AckFrequencyState {
 	//
 	last_ack_frequency_frame: Option<u64>,
 	pub(super) max_ack_delay: Duration,
-	/// The latest frame the peer sent, whose thresholds every path's acknowledgements follow
-	pub(super) received: Option<AckFrequency>,
 }
 
 impl AckFrequencyState {
@@ -42,7 +40,6 @@ impl AckFrequencyState {
 			peer_max_ack_delay: default_max_ack_delay,
 
 			last_ack_frequency_frame: None,
-			received: None,
 			max_ack_delay: default_max_ack_delay,
 		}
 	}
@@ -209,8 +206,6 @@ impl AckFrequencyState {
 			));
 		}
 		self.max_ack_delay = max_ack_delay;
-
-		self.received = Some(*frame);
 
 		Ok(true)
 	}

@@ -51,7 +51,7 @@ impl QlogSink {
 	#[inline]
 	pub(super) fn emit_recovery_metrics(
 		&self,
-		pto_count: u32,
+		pto_count: u16,
 		path: &mut PathData,
 		now: Instant,
 		orig_rem_cid: ConnectionId,
@@ -64,7 +64,7 @@ impl QlogSink {
 	#[inline(never)]
 	fn recovery_metrics(
 		stream: &QlogStream,
-		pto_count: u32,
+		pto_count: u16,
 		path: &mut PathData,
 		now: Instant,
 		orig_rem_cid: ConnectionId,

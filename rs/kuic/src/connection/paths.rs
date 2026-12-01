@@ -1,22 +1,16 @@
-use std::{
-	cmp,
-	collections::VecDeque,
-	mem,
-	net::{IpAddr, SocketAddr},
-};
+use std::{cmp, collections::VecDeque, mem, net::SocketAddr};
 
 use tracing::trace;
 
 use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
-	spaces::{NumberSpace, PacketNumberFilter, SentPacket, Spaces},
+	route::Route,
+	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
-	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame,
-	packet::SpaceId,
-	path::{Id as PathId, Local, Reason, State, Status},
+	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame, packet::SpaceId, path::Id as PathId,
 	transport,
 };
 
@@ -205,7 +199,7 @@ impl PathData {
 		true
 	}
 
-	pub(super) fn qlog_recovery_metrics(&mut self, pto_count: u32) -> Option<RecoveryMetricsUpdated> {
+	pub(super) fn qlog_recovery_metrics(&mut self, pto_count: u16) -> Option<RecoveryMetricsUpdated> {
 		let controller_metrics = self.congestion.metrics();
 
 		let metrics = RecoveryMetrics {
@@ -233,32 +227,25 @@ impl PathData {
 	}
 }
 
-/// A path of the connection, numbered by its [`PathId`]: the packet number spaces, loss
-/// recovery, and the 4-tuple it runs on
+/// A path of the connection: the packet number spaces, loss recovery, and the 4-tuple it runs on
 ///
 /// Without multipath, path 0 is the only one, and the connection runs exactly as RFC 9000 has it.
-pub(super) struct Path {
-	pub(super) id: PathId,
+pub(super) struct Path<R: Route> {
 	/// The 4-tuple it runs on now
 	pub(super) data: PathData,
 	/// The 4-tuple before a migration and the CID it used, boxed since most paths never migrate
 	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
 	/// Its packet number spaces; only path 0 uses the Initial and Handshake ones
-	pub(super) spaces: Spaces,
-	/// Where it stands; see [`Lifecycle`]
-	pub(super) lifecycle: Lifecycle,
-	/// The local end it leaves from, or `None` for the socket's default
-	pub(super) local: Option<Local>,
-	/// The local IP address its packets arrive at, when the socket reports it, which ours leave
-	/// from
-	pub(super) local_ip: Option<IpAddr>,
+	pub(super) spaces: R::Spaces,
 	pub(super) timers: PathTimerTable,
 	/// Identifies Data-space packet numbers to skip, so an ACK of one exposes an optimistic ACK
 	pub(super) packet_number_filter: PacketNumberFilter,
 	/// Responses to PATH_CHALLENGE frames received on it
 	pub(super) responses: PathResponses,
 	/// The number of times a PTO has been sent without receiving an ack.
-	pub(super) pto_count: u32,
+	///
+	/// Saturating at 65,535, which outlasts any idle timeout, as qlog reports it.
+	pub(super) pto_count: u16,
 	/// Whether a packet from the peer has authenticated on it since its last ack-eliciting 1-RTT
 	/// packet went out. Kept in event order: a packet handled and one sent in the same poll share
 	/// an instant.
@@ -266,8 +253,6 @@ pub(super) struct Path {
 	/// A probe timed out with the peer unheard since the packet it probed for went out, so the
 	/// path may have been down: the next packet heard brings the next probe forward.
 	pub(super) probe_when_heard: bool,
-	/// When the latest authenticated packet arrived on it
-	pub(super) heard: Instant,
 	/// The time we send next bundled ACK
 	///
 	/// The goal is to wait long enough for the peer to acknowledge our previous bundled ACK (see
@@ -288,33 +273,79 @@ pub(super) struct Path {
 	/// The packet numbers of the latest keep-alive probes, oldest first; the next one forgets the
 	/// oldest, so a peer that never acknowledges leaves a bounded number in the sent history
 	pub(super) keep_alive_probes_sent: VecDeque<u64>,
-	/// How this end wants it used, and the sequence number of the status frame that says so
-	pub(super) status: (Status, u64),
-	/// Whether its state changed since [`Connection::poll_path_event`](super::Connection::poll_path_event)
-	/// last reported it
-	pub(super) unreported: bool,
 	pub(super) stats: PathStats,
+	/// What only its route keeps
+	pub(super) route: R::PathState,
 }
 
-impl Path {
+/// What a route keeps for each path beyond what every route does
+pub(crate) trait PathState: std::fmt::Debug {
+	fn new(now: Instant) -> Self;
+	/// Whether the path may still carry packets
+	fn is_open(&self) -> bool;
+	/// An authenticated packet arrived on the path at `now`
+	fn on_heard(&mut self, now: Instant);
+	/// When the peer was last heard on the path, given when it was on any, `connection`
+	fn heard(&self, connection: Instant) -> Instant;
+	/// The multipath frames packet `pn` carried, now acknowledged or lost
+	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
+	/// The earliest of the route's own timers for the path
+	fn next_timeout(&self) -> Option<Instant>;
+	/// Stop the route's own timers for the path
+	fn stop_timers(&mut self);
+}
+
+/// A one-path connection keeps nothing more: its one path is open while the connection lives,
+/// leaves from the socket's default, and is heard whenever the connection is
+impl PathState for () {
+	#[inline(always)]
+	fn new(_: Instant) -> Self {}
+
+	#[inline(always)]
+	fn is_open(&self) -> bool {
+		true
+	}
+
+	#[inline(always)]
+	fn on_heard(&mut self, _: Instant) {}
+
+	#[inline(always)]
+	fn heard(&self, connection: Instant) -> Instant {
+		connection
+	}
+
+	#[inline(always)]
+	fn take_sent(&mut self, _: u64) -> Option<PathFrames> {
+		None
+	}
+
+	#[inline(always)]
+	fn next_timeout(&self) -> Option<Instant> {
+		None
+	}
+
+	#[inline(always)]
+	fn stop_timers(&mut self) {}
+}
+
+impl<R: Route> Path<R> {
 	#[inline]
-	pub(super) fn new(id: PathId, data: PathData, now: Instant, packet_number_filter: PacketNumberFilter) -> Self {
+	pub(super) fn new(
+		data: PathData,
+		spaces: R::Spaces,
+		packet_number_filter: PacketNumberFilter,
+		route: R::PathState,
+	) -> Self {
 		Self {
-			id,
 			data,
 			prev: None,
-			// Only path 0 runs the handshake
-			spaces: Spaces::new(now, id == PathId::ZERO),
-			lifecycle: Lifecycle::Open,
-			local: None,
-			local_ip: None,
+			spaces,
 			timers: PathTimerTable::default(),
 			packet_number_filter,
 			responses: PathResponses::default(),
 			pto_count: 0,
 			heard_since_sent: false,
 			probe_when_heard: false,
-			heard: now,
 			next_bundled_ack_time: None,
 			receiving_ecn: false,
 			app_limited: false,
@@ -322,36 +353,21 @@ impl Path {
 			spin: false,
 			keep_alive_probe: false,
 			keep_alive_probes_sent: VecDeque::new(),
-			status: (Status::Available, 0),
-			unreported: false,
 			stats: PathStats::default(),
+			route,
 		}
 	}
 
-	/// Whether it may still carry packets: open, and its address validated or validating
+	/// Whether it may still carry packets: always without multipath
+	#[inline(always)]
 	pub(super) fn is_open(&self) -> bool {
-		matches!(self.lifecycle, Lifecycle::Open)
+		self.route.is_open()
 	}
 
 	/// Whether the peer answered since its last probe timeout, so it is alive as far as this end
 	/// can tell
 	pub(super) fn is_answering(&self) -> bool {
 		self.pto_count == 0
-	}
-
-	/// Whether either end asked that it carry traffic only while no available path answers, given
-	/// how the peer asked it be used
-	pub(super) fn is_backup(&self, remote_status: Option<Status>) -> bool {
-		self.status.0 == Status::Backup || remote_status == Some(Status::Backup)
-	}
-
-	/// Where it stands, as [`Connection::path_state`](super::Connection::path_state) reports it
-	pub(super) fn state(&self) -> State {
-		match self.lifecycle {
-			Lifecycle::Abandoned { reason, .. } => State::Abandoned(reason),
-			Lifecycle::Open if self.data.validated && self.data.challenge.is_none() => State::Live,
-			Lifecycle::Open => State::Validating,
-		}
 	}
 
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
@@ -480,8 +496,13 @@ impl Path {
 	}
 
 	/// The earliest of its timers, if any is set
+	#[inline]
 	pub(super) fn next_timeout(&self) -> Option<Instant> {
-		self.timers.next_timeout()
+		let route = self.route.next_timeout();
+		match self.timers.next_timeout() {
+			Some(at) => Some(route.map_or(at, |route| route.min(at))),
+			None => route,
+		}
 	}
 
 	/// Stop each of its timers
@@ -489,23 +510,8 @@ impl Path {
 		for timer in PathTimer::VALUES {
 			self.timers.stop(timer);
 		}
+		self.route.stop_timers();
 	}
-}
-
-/// The stage of a path's life, which RFC 10069 section 3 leaves to each end
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Lifecycle {
-	/// It may carry packets, once its address validates
-	Open,
-	/// One end sent PATH_ABANDON, so nothing more is sent on it; it stays only to acknowledge the
-	/// peer's late packets, and is freed once both of these hold (section 3.4)
-	Abandoned {
-		reason: Reason,
-		/// Whether the peer's own PATH_ABANDON arrived, which ours must answer if it came first
-		answered: bool,
-		/// Whether the discard timer ran out the wait for late packets
-		waited: bool,
-	},
 }
 
 /// A small map keyed by path ID, kept in ID order, never empty
@@ -516,7 +522,7 @@ pub(super) enum Lifecycle {
 /// A connection keeps an open path, and that path's connection IDs, for as long as it lives, so
 /// neither of its maps ever empties.
 #[derive(Debug)]
-pub(super) struct PathMap<T> {
+pub(crate) struct PathMap<T> {
 	first: (PathId, T),
 	/// The entries after the first, in ID order
 	rest: Vec<(PathId, T)>,
@@ -590,6 +596,16 @@ impl<T> PathMap<T> {
 		self.entries().map(|(p, _)| *p)
 	}
 
+	pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (PathId, &mut T)> {
+		std::iter::once(&mut self.first)
+			.chain(&mut self.rest)
+			.map(|(p, value)| (*p, value))
+	}
+
+	pub(super) fn iter(&self) -> impl Iterator<Item = (PathId, &T)> {
+		self.entries().map(|(p, x)| (*p, x))
+	}
+
 	pub(super) fn values(&self) -> impl Iterator<Item = &T> {
 		self.entries().map(|(_, x)| x)
 	}
@@ -649,7 +665,7 @@ struct RecoveryMetrics {
 	pub smoothed_rtt: Option<Duration>,
 	pub latest_rtt: Option<Duration>,
 	pub rtt_variance: Option<Duration>,
-	pub pto_count: Option<u32>,
+	pub pto_count: Option<u16>,
 	pub bytes_in_flight: Option<u64>,
 	pub packets_in_flight: Option<u64>,
 	pub congestion_window: Option<u64>,
@@ -698,7 +714,7 @@ impl RecoveryMetrics {
 			smoothed_rtt: updated.smoothed_rtt.map(|rtt| rtt.as_micros() as f32 / 1000.0),
 			latest_rtt: updated.latest_rtt.map(|rtt| rtt.as_micros() as f32 / 1000.0),
 			rtt_variance: updated.rtt_variance.map(|rtt| rtt.as_micros() as f32 / 1000.0),
-			pto_count: updated.pto_count.map(|count| count.try_into().unwrap_or(u16::MAX)),
+			pto_count: updated.pto_count,
 			bytes_in_flight: updated.bytes_in_flight,
 			packets_in_flight: updated.packets_in_flight,
 			congestion_window: updated.congestion_window,

@@ -12,9 +12,6 @@ pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 pub(crate) enum ConnectionEventInner {
 	/// A datagram has been received for the Connection on path 0, the only one without multipath
 	Datagram(DatagramConnectionEvent),
-	/// A datagram for another path, boxed: its path and local address would grow every event,
-	/// and only a multipath connection's other paths take one
-	PathDatagram(Box<PathDatagram>),
 	/// New connection identifiers have been issued for the Connection, all for one path
 	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
 }
@@ -29,6 +26,14 @@ pub(crate) struct DatagramConnectionEvent {
 	pub(crate) first_decode: PartialDecode,
 	pub(crate) remaining: Option<BytesMut>,
 }
+
+/// A datagram for a path other than path 0, which only a connection that negotiated multipath
+/// has, for [`Connection::handle_path_event`](crate::Connection::handle_path_event)
+///
+/// Apart from [`ConnectionEvent`], so the path and local address do not grow the event every
+/// datagram travels in.
+#[derive(Debug)]
+pub struct PathEvent(pub(crate) Box<PathDatagram>);
 
 /// A datagram whose first packet named a connection ID of a path other than 0
 #[derive(Debug)]

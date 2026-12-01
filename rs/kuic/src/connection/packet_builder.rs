@@ -8,13 +8,13 @@ use crate::{
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
-	path::Id as PathId,
 };
 
-pub(super) struct PacketBuilder {
+/// A packet being written on path `P`, as its route names it
+pub(super) struct PacketBuilder<P> {
 	pub(super) datagram_start: usize,
 	/// The path it goes out on, whose number space it takes a packet number from
-	pub(super) path: PathId,
+	pub(super) path: P,
 	pub(super) space: SpaceId,
 	pub(super) partial_encode: PartialEncode,
 	pub(super) ack_eliciting: bool,
@@ -30,7 +30,7 @@ pub(super) struct PacketBuilder {
 	pub(super) _span: tracing::span::EnteredSpan,
 }
 
-impl PacketBuilder {
+impl<P: Copy + std::fmt::Display> PacketBuilder<P> {
 	/// Write a new packet header to `buffer` and determine the packet's properties
 	///
 	/// Marks the connection drained and returns `None` if the confidentiality limit would be
@@ -39,9 +39,9 @@ impl PacketBuilder {
 		clippy::too_many_arguments,
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
 	)]
-	pub(super) fn new<R: Route>(
+	pub(super) fn new<R: Route<Path = P>>(
 		now: Instant,
-		path: PathId,
+		path: P,
 		space_id: SpaceId,
 		dst_cid: ConnectionId,
 		buffer: &mut Vec<u8>,
@@ -179,7 +179,7 @@ impl PacketBuilder {
 		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
 	}
 
-	pub(super) fn finish_and_track<R: Route>(
+	pub(super) fn finish_and_track<R: Route<Path = P>>(
 		self,
 		now: Instant,
 		conn: &mut Conn<R>,
@@ -260,7 +260,12 @@ impl PacketBuilder {
 	}
 
 	/// Encrypt packet, returning the length of the packet and whether padding was added
-	pub(super) fn finish<R: Route>(self, conn: &mut Conn<R>, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
+	pub(super) fn finish<R: Route<Path = P>>(
+		self,
+		conn: &mut Conn<R>,
+		now: Instant,
+		buffer: &mut Vec<u8>,
+	) -> (usize, bool) {
 		let pad = buffer.len() < self.min_size;
 		if pad {
 			trace!("PADDING * {}", self.min_size - buffer.len());
@@ -279,7 +284,7 @@ impl PacketBuilder {
 		self.partial_encode.finish(
 			packet_buf,
 			header_crypto,
-			Some((self.path, self.exact_number, packet_crypto)),
+			Some((R::id(self.path), self.exact_number, packet_crypto)),
 		);
 
 		let len = buffer.len() - encode_start;

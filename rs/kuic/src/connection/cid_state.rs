@@ -201,6 +201,11 @@ impl CidState {
 		Ok(limit > self.active_seq.len() as u64)
 	}
 
+	/// The length of the connection IDs it issues
+	pub(crate) fn cid_len(&self) -> usize {
+		self.cid_len
+	}
+
 	/// The number of local connection IDs issued, which numbers the next
 	pub(crate) fn issued(&self) -> u64 {
 		self.issued

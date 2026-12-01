@@ -35,7 +35,7 @@ use crate::{
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner, IssuedCid, PathDatagram,
+		EndpointEventInner, IssuedCid, PathDatagram, PathEvent,
 	},
 	token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
 	transport,
@@ -338,13 +338,13 @@ impl Endpoint {
 					ch,
 					ConnectionEvent(ConnectionEventInner::Datagram(event)),
 				)),
-				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
+				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::PathEvent(
 					ch,
-					ConnectionEvent(ConnectionEventInner::PathDatagram(Box::new(PathDatagram {
+					PathEvent(Box::new(PathDatagram {
 						path,
 						local_ip,
 						datagram: event,
-					}))),
+					})),
 				)),
 			}
 		} else if event.first_decode.initial_header().is_some() {
@@ -1524,6 +1524,9 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
 pub enum DatagramEvent {
 	/// The datagram is redirected to its `Connection`
 	ConnectionEvent(ConnectionHandle, ConnectionEvent),
+	/// The datagram is redirected to its `Connection`, on a path other than path 0, which only a
+	/// connection that negotiated multipath has
+	PathEvent(ConnectionHandle, PathEvent),
 	/// The datagram may result in starting a new `Connection`
 	NewConnection(Incoming),
 	/// Response generated directly by the endpoint

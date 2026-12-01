@@ -335,6 +335,13 @@ impl Inner {
 						fed.push(key);
 					}
 				}
+				Some(DatagramEvent::PathEvent(key, event)) => {
+					let conn = self.conns.borrow().get(&key).cloned();
+					if let Some(conn) = conn {
+						conn.conn.borrow_mut().handle_path_event(event);
+						fed.push(key);
+					}
+				}
 				Some(DatagramEvent::NewConnection(incoming)) => {
 					if let Some(key) = self.greet(incoming, &mut buf) {
 						fed.push(key);

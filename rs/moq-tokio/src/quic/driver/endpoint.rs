@@ -1106,6 +1106,14 @@ impl RecvState {
 					.send(ConnectionEvent::Proto(event));
 				return true;
 			}
+			Some(DatagramEvent::PathEvent(handle, event)) => {
+				let _ = connections
+					.senders
+					.get_mut(&handle)
+					.unwrap()
+					.send(ConnectionEvent::Path(event));
+				return true;
+			}
 			Some(DatagramEvent::Response(transmit)) => {
 				respond(transmit, &response_buffer, slot);
 			}
