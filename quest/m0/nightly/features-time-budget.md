@@ -2,7 +2,7 @@
 
 ## Goal
 
-Nightly's `features / Features (rs features)` job (`.github/workflows/features.yml`, `just rs features`) finishes every scheduled run with at least a quarter of its 60-minute `timeout-minutes` to spare, without raising the limit and without dropping a check it runs today.
+Nightly's `features / Features (rs features)` job (`.github/workflows/features.yml`, `just rs features`) finishes every scheduled run with at least a quarter of its 60-minute `timeout-minutes` to spare, without raising the limit and without losing coverage no other Nightly job provides.
 
 ## Plan
 

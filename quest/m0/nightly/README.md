@@ -5,7 +5,8 @@
 Every scheduled workflow on `main` passes every run, so a red run means a new
 break instead of noise: Nightly, TS, Smoke, Instructions (`codspeed.yml`), and
 the weekly GStreamer CI image and Smoke toolchain update. Interop and Video belong to
-[interop green](/quest/m0/interop-green/README.md). Nightly is the backstop for
+[interop green](/quest/m0/interop-green/README.md) until it closes on its first
+passing run, then return here. Nightly is the backstop for
 what the PR gate skips on purpose (benches, examples, feature shapes; see
 [moq-dev/moq#5531](https://github.com/moq-dev/moq/pull/5531)), and it has
 failed every night since at least 2026-10-19, which let a bench and two
@@ -487,4 +488,4 @@ Triaged 2026-11-30 (agent, run unattended; recommendations for review), the late
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). Every red run from 11-23 to 11-28 failed `TS congested path`, `TS long recovery`, or `EIT fixtures`. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056): `PID 0x101 mp2` played 4.5 s to 121.4 s of 1.5 s to 121.4 s). It has passed the three runs since, so that last failure stays the one-night failure the 11-28 triage dropped; re-check if it repeats. `EIT fixtures` failed only on 11-23 and 11-24 and has passed since.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([45675725911](https://github.com/moq-dev/moq/actions/runs/45675725911), [moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([46285975818](https://github.com/moq-dev/moq/actions/runs/46285975818), [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
-The same planning moved two CI cost quests to m3, since neither turns a scheduled run red: [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) (its B2 traffic may also slow Nightly through mbx throttling) and [Nightly compiles each moq-ffi library once](/quest/m3/ci/ffi-build-once.md).
+The same planning added CI quests to m3, since none turns a scheduled run red: [the 6-hour batch](/quest/m3/ci/batch-schedule.md), [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) (its B2 traffic may also slow Nightly through mbx throttling), [Nightly compiles each moq-ffi library once](/quest/m3/ci/ffi-build-once.md), and [the bench docs' bisect promises](/quest/m3/ci/bisect-docs.md). It deleted `nightly-benchmarks-input`, whose only consumer, Kixel Quest's regression bisect, was removed the same day (maintainer). Kixel Quest's [release check](/quest/m3/release-check.md) now fails a release PR while the latest scheduled run of any workflow on `main` is red.

@@ -23,13 +23,17 @@ Every run re-signs and re-uploads roots and refreshes the age of the whole closu
 
 Guidance:
 
-- Trigger Cache from the batch, in the same way the heavy suites are triggered, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
+- Trigger Cache from [the batch](/quest/m3/ci/batch-schedule.md) as its first stage, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
 - `cache-rev` filters `--event push`. Change it to the batch's event, and keep it failing loudly when no successful run exists.
 - With one run per batch, the `Runtime` concurrency group cancels nothing. Keep a group so a manual dispatch cannot overlap a batch.
 - B2's lifecycle expires objects 14 days after their last refresh (`infra/nix/lifecycle.json`). Four batches a day refresh well inside that.
 - Trade-off (agent recommendation, for review): `nix run github:moq-dev/moq#moq-relay` at a `main` commit newer than the last batch builds from source, and so does a dev-shell change until the next batch. The merge queue's landing workers keep their own local caches.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Heavy suites run in 6-hour batches](/quest/m3/ci/batch-schedule.md) - the batch trigger Cache moves to
 
 ## Related
 
