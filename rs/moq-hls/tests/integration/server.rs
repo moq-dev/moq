@@ -20,7 +20,9 @@ async fn respond_serves_a_route_rewritten_into_scope() {
 
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	let body = loop {
-		let response = server.respond(&route, Some("jwt=abc")).await;
+		let response = server
+			.respond(&route, moq_hls::server::Request::new(Some("jwt=abc")))
+			.await;
 		if response.status() == StatusCode::OK {
 			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 			let body = String::from_utf8(body.to_vec()).unwrap();
@@ -95,7 +97,7 @@ async fn a_cursor_records_a_publisher_without_fetch() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_disconnected_publisher_on_the_catalog_broadcast_answers_404() {
+async fn a_disconnected_publisher_serves_its_tail_until_idle() {
 	let pair = Pair::connect().await;
 	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
 	publisher.write(0, 5, 1);
@@ -113,7 +115,12 @@ async fn a_disconnected_publisher_on_the_catalog_broadcast_answers_404() {
 		.await
 		.expect("publisher close timed out");
 
-	assert_missing(&get(&app, &media.replace("media.m3u8", &first)).await);
+	// A player trailing the live edge still plays out what was listed.
+	let first = media.replace("media.m3u8", &first);
+	assert_eq!(get(&app, &first).await.status(), StatusCode::OK);
+	// Once nothing requests the path for the window and its grace, the tail goes.
+	kio::clock::sleep(std::time::Duration::from_secs(60)).await;
+	assert_missing(&get(&app, &first).await);
 }
 
 /// The server watches its whole scope, so a lookup rides one request to the peer rather than
