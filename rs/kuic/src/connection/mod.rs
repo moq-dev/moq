@@ -633,6 +633,7 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
+	/// The packets to transmit now, if any, as [`Self::poll_transmit`] without the wait
 	#[must_use]
 	pub(crate) fn transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
 		assert!(max_datagrams != 0);
@@ -1786,10 +1787,16 @@ impl<R: Route> Conn<R> {
 		self.streams.check_leases();
 	}
 
+	/// Ping the remote endpoint
+	///
+	/// Causes an ACK-eliciting packet to be transmitted.
 	pub(crate) fn ping(&mut self) {
 		self.spaces[self.highest_space].ping_pending = true;
 	}
 
+	/// Update traffic keys spontaneously
+	///
+	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
 	pub(crate) fn force_key_update(&mut self) {
 		if !self.state.is_established() {
 			debug!("ignoring forced key update in illegal state");
@@ -1812,6 +1819,10 @@ impl<R: Route> Conn<R> {
 		self.crypto.peer_identity()
 	}
 
+	/// Whether the connection is in the process of being established
+	///
+	/// If this returns `false`, the connection may be either established or closed, as
+	/// [`poll_connected`](Self::poll_connected) and [`poll_closed`](Self::poll_closed) report.
 	pub(crate) fn is_handshaking(&self) -> bool {
 		self.state.is_handshake()
 	}
@@ -1864,6 +1875,10 @@ impl<R: Route> Conn<R> {
 		self.datagrams().drop_oversized();
 	}
 
+	/// Modify the number of remotely initiated streams that may be concurrently open
+	///
+	/// No streams may be opened by the peer unless fewer than `count` are already open. Large
+	/// `count`s increase both minimum and worst-case memory consumption.
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
 		self.streams.set_max_concurrent(dir, count);
 		// If the limit was reduced, then a flow control update previously deemed insignificant may
@@ -1877,10 +1892,12 @@ impl<R: Route> Conn<R> {
 		self.streams.max_concurrent(dir)
 	}
 
+	/// See [`Limits::send_window`]
 	pub(crate) fn set_send_window(&mut self, send_window: u64) {
 		self.streams.set_send_window(send_window);
 	}
 
+	/// See [`Limits::receive_window`]
 	pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) {
 		if self.streams.set_receive_window(receive_window) {
 			self.spaces[SpaceId::Data].pending.max_data = true;
@@ -4612,6 +4629,10 @@ impl<R: Route> Conn<R> {
 		self.peer_params.min_ack_delay = Some(VarInt::from_u64(delay.as_micros() as u64).unwrap());
 	}
 
+	/// Send an IMMEDIATE_ACK frame to the remote endpoint
+	///
+	/// According to the spec, this will result in an error if the remote endpoint does not support
+	/// the Acknowledgement Frequency extension
 	pub(crate) fn immediate_ack(&mut self) {
 		self.spaces[self.highest_space].immediate_ack_pending = true;
 	}

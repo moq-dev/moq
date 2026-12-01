@@ -151,7 +151,6 @@ impl Connection {
 		route!(&mut self.inner, c => c.poll_transmit(waiter, now, max_datagrams, buf))
 	}
 
-	/// The packets to transmit now, if any, as [`Self::poll_transmit`] without the wait
 	#[cfg(any(test, feature = "fuzz"))]
 	#[must_use]
 	pub(crate) fn transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
@@ -227,17 +226,11 @@ impl Connection {
 		route!(&self.inner, c => c.check_leases())
 	}
 
-	/// Ping the remote endpoint
-	///
-	/// Causes an ACK-eliciting packet to be transmitted.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn ping(&mut self) {
 		route!(&mut self.inner, c => c.ping())
 	}
 
-	/// Update traffic keys spontaneously
-	///
-	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn force_key_update(&mut self) {
 		route!(&mut self.inner, c => c.force_key_update())
@@ -256,10 +249,6 @@ impl Connection {
 		route!(&self.inner, c => c.peer_identity())
 	}
 
-	/// Whether the connection is in the process of being established
-	///
-	/// If this returns `false`, the connection may be either established or closed, as
-	/// [`poll_connected`](Self::poll_connected) and [`poll_closed`](Self::poll_closed) report.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn is_handshaking(&self) -> bool {
 		route!(&self.inner, c => c.is_handshaking())
@@ -343,10 +332,6 @@ impl Connection {
 		route!(&mut self.inner, c => c.path_changed(now))
 	}
 
-	/// Modify the number of remotely initiated streams that may be concurrently open
-	///
-	/// No streams may be opened by the peer unless fewer than `count` are already open. Large
-	/// `count`s increase both minimum and worst-case memory consumption.
 	#[cfg(test)]
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
 		route!(&mut self.inner, c => c.set_max_concurrent_streams(dir, count))
@@ -362,13 +347,11 @@ impl Connection {
 		route!(&self.inner, c => c.max_concurrent_streams(dir))
 	}
 
-	/// See [`Limits::send_window`]
 	#[cfg(test)]
 	pub(crate) fn set_send_window(&mut self, send_window: u64) {
 		route!(&mut self.inner, c => c.set_send_window(send_window))
 	}
 
-	/// See [`Limits::receive_window`]
 	#[cfg(test)]
 	pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) {
 		route!(&mut self.inner, c => c.set_receive_window(receive_window))
@@ -454,10 +437,6 @@ impl Connection {
 		route!(&mut self.inner, c => c.set_peer_min_ack_delay(delay))
 	}
 
-	/// Send an IMMEDIATE_ACK frame to the remote endpoint
-	///
-	/// According to the spec, this will result in an error if the remote endpoint does not support
-	/// the Acknowledgement Frequency extension
 	#[cfg(test)]
 	pub(crate) fn immediate_ack(&mut self) {
 		route!(&mut self.inner, c => c.immediate_ack())

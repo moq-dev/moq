@@ -48,7 +48,7 @@ impl<T> IndexMut<OnlyPath> for OnePath<T> {
 mod tests {
 	use super::*;
 	use crate::{
-		connection::{Conn, paths::PathData, spaces::SentPacket},
+		connection::{Conn, Connection, paths::PathData, spaces::SentPacket},
 		endpoint::ConnectionMeta,
 	};
 
@@ -57,6 +57,8 @@ mod tests {
 	#[test]
 	fn one_path_layout() {
 		assert_eq!(size_of::<Conn<One>>(), 7744);
+		// The drivers hold `Connection` by value, so it is no larger than its route.
+		assert_eq!(size_of::<Connection>(), 7744);
 		assert_eq!(size_of::<PathData>(), 512);
 		assert_eq!(size_of::<SentPacket>(), 128);
 		assert_eq!(size_of::<ConnectionMeta>(), 168);

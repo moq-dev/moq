@@ -197,9 +197,12 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   - Count the instruction cache as `ic_cache_fill_l2` plus
     `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
     and differ by up to 13% on `L1-icache-load-misses`.
-  - Run the base from a second copy of its binary as the A/A. Two copies of
-    one binary differ by up to 1.5% in cycles per instruction, the same way
-    on every run, so repetitions alone understate the noise.
+  - Run each side from several copies of its binary as the A/A. Two copies
+    of one binary differed by up to 1.5% in cycles per instruction while
+    planning, the same way on every run, so repetitions alone understate the
+    noise; on [the route seam](https://github.com/moq-dev/moq/pull/10049)
+    they differed by up to 9%, and refills by up to 12%, from where the
+    binary's pages landed. Compare copies of both the base and the head.
   - Cycles and instruction-cache refills per 1,000 instructions stay within
     that A/A noise. `stalled-cycles-frontend` (8% between copies),
     `branch-misses`, `L1-icache-load-misses`, and `iTLB-load-misses` (a few

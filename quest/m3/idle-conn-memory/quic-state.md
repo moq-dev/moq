@@ -18,7 +18,7 @@ server connection's heap went from 17.8 KB to 6.2 KB and its inline
 `Connection` from 8,240 B to 7,712 B.
 
 What remains is the Initial and Handshake `PacketSpace`s, 800 B each, inline
-in `Connection::spaces` for the connection's whole life. Move them behind a
+in `Conn::spaces` (`rs/kuic/src/connection/mod.rs`) for the connection's whole life. Move them behind a
 box that is freed once both are discarded. That means auditing the ~90
 `spaces[...]` index sites that can name a discarded space, since any site the
 audit misses becomes a panic a peer can trigger. One way to do it: a `Spaces`
