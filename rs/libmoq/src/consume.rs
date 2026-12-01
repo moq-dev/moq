@@ -1364,7 +1364,6 @@ impl Consume {
 			payload: value.item.payload.as_ptr(),
 			payload_size: value.item.payload.len(),
 			timestamp: value.timestamp(),
-			sequence: value.timestamp.value,
 		};
 
 		Ok(())

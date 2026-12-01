@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 const LIB_NAME: &str = "moq";
 
-// Migration shims for the 0.6 names that 0.22 renamed, kept as deprecated aliases so
-// libmoq's C API stays additive. Delete them, and `compat()` below, at the next breaking
+// Migration shims for the 0.6 encoder kind names that 0.22 renamed to backend, kept as
+// deprecated aliases. Delete them, and `compat()` below, at the next breaking
 // libmoq release.
 
 /// Defines `MOQ_DEPRECATED(note)`, empty where the compiler has no GNU attributes.
@@ -28,24 +28,21 @@ typedef enum moq_video_encoder_kind {
   MOQ_VIDEO_ENCODER_KIND_NAMED MOQ_DEPRECATED(\"use MOQ_VIDEO_ENCODER_BACKEND_NAMED\") = MOQ_VIDEO_ENCODER_BACKEND_NAMED,
 } moq_video_encoder_kind MOQ_DEPRECATED(\"use moq_video_encoder_backend\");";
 
-/// Rewrites `from`, which must occur exactly once in `header`, to `to`.
-fn replace_once(header: &str, from: &str, to: &str) -> String {
-	assert_eq!(
-		header.matches(from).count(),
-		1,
-		"moq.h has no single {from:?} to rewrite"
-	);
-	header.replacen(from, to, 1)
-}
+/// The scalar `backend` member cbindgen emits, which `compat()` rewrites.
+const BACKEND_FIELD: &str = "  uint32_t backend;\n";
 
-/// Deprecates the 0.6 struct fields cbindgen can't mark: the old `kind` shares `backend`'s
-/// storage through an anonymous union, and `moq_datagram.sequence` gets the attribute.
+/// Gives `moq_video_encoder_output.backend` its deprecated 0.6 name, `kind`, sharing its
+/// storage through an anonymous union, since cbindgen can't mark a field deprecated.
 /// Anonymous unions are C11 and C++, so pre-C11 C (MSVC without `/std:c11` included) sees
 /// only `backend`, which keeps the header building under `-std=c99 -pedantic-errors`.
 fn compat(header: &str) -> String {
-	let header = replace_once(
-		header,
-		"  uint32_t backend;\n",
+	assert_eq!(
+		header.matches(BACKEND_FIELD).count(),
+		1,
+		"moq.h has no single {BACKEND_FIELD:?} to rewrite"
+	);
+	header.replacen(
+		BACKEND_FIELD,
 		"\
 #if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
   union {
@@ -59,11 +56,7 @@ fn compat(header: &str) -> String {
   uint32_t backend;
 #endif
 ",
-	);
-	replace_once(
-		&header,
-		"  uint64_t sequence;\n} moq_datagram;",
-		"  MOQ_DEPRECATED(\"read timestamp\") uint64_t sequence;\n} moq_datagram;",
+		1,
 	)
 }
 

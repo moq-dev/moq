@@ -150,11 +150,6 @@ int main(void) {
     moq_datagram datagram;
     CHECK(moq_consume_datagram((uint32_t)c.datagram, &datagram) == 0);
     CHECK(same(datagram.timestamp, tick));
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    // The deprecated 0.6 sequence reads the datagram's key.
-    CHECK(datagram.sequence == datagram.timestamp->value);
-#pragma GCC diagnostic pop
     CHECK(moq_consume_datagram_free((uint32_t)c.datagram) == 0);
 
     moq_json_value value;

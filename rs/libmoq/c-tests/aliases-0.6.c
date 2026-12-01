@@ -17,7 +17,6 @@ _Static_assert(MOQ_VIDEO_ENCODER_KIND_AUTO == MOQ_VIDEO_ENCODER_BACKEND_AUTO, "A
 _Static_assert(MOQ_VIDEO_ENCODER_KIND_HARDWARE == MOQ_VIDEO_ENCODER_BACKEND_HARDWARE, "HARDWARE");
 _Static_assert(MOQ_VIDEO_ENCODER_KIND_SOFTWARE == MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE, "SOFTWARE");
 _Static_assert(MOQ_VIDEO_ENCODER_KIND_NAMED == MOQ_VIDEO_ENCODER_BACKEND_NAMED, "NAMED");
-_Static_assert(offsetof(moq_datagram, sequence) > offsetof(moq_datagram, timestamp), "sequence is appended");
 
 int main(void) {
     // A 0.6 designated initializer sets the new field.

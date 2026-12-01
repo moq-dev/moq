@@ -794,10 +794,6 @@ pub struct moq_datagram {
 	/// The datagram's key: its presentation timestamp, or on a scale-less track a bare
 	/// unscaled key (`has_scale` false). Never NULL; valid as long as `payload`.
 	pub timestamp: *const moq_timestamp,
-
-	/// Deprecated: `timestamp->value`, kept so 0.6 code reading the removed datagram
-	/// sequence still compiles. Delete at the next breaking libmoq release.
-	pub sequence: u64,
 }
 
 /// Publisher-side raw track properties.
