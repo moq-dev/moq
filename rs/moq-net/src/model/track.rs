@@ -1037,7 +1037,7 @@ pub(crate) struct TrackState {
 	// The groups a subscription upstream feeds this copy. Set only by the session, from its
 	// own state, never judged from the cache. A bounded read's holes in history the copy
 	// reached that no subscription feeds are misses at once, with nothing to wait for (see
-	// [`Self::nothing_arrives`] and `Misses::judge`).
+	// [`Self::immediate_misses`] and `Misses::judge`).
 	fed: Fed,
 	// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
 	// judges it again.
@@ -4701,12 +4701,6 @@ impl TrackState {
 			Outcome::Aborted { end, .. } => end.as_ref().is_some_and(End::settled),
 			Outcome::Open | Outcome::Dropped { .. } => false,
 		}
-	}
-
-	/// Whether nothing more reaches the cache but what fills answer: the track was aborted,
-	/// reached its end, or its session holds no subscription that feeds it.
-	pub(super) fn nothing_arrives(&self) -> bool {
-		self.outcome.aborted().is_some() || self.is_complete() || self.fed.is_none()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
@@ -43432,8 +43426,9 @@ mod test {
 	}
 
 	/// A fetch on a received copy that reached nothing yet, such as a cold relay's, asks no
-	/// fill though nothing feeds it so far: no group is history there, so the subscription the
+	/// fill while no subscription feeds it: no group is history there, so the subscription the
 	/// read asks for delivers it, whether or not that subscription's start is still pending.
+	/// One a subscription already feeds without that group is asked at once.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
@@ -43474,6 +43469,28 @@ mod test {
 				"pending: {pending}: the subscription delivered it"
 			);
 		}
+
+		// A subscription that feeds only other groups never delivers it, so it is asked at once.
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		producer.set_fed(Fed::Groups(std::iter::once(5..u64::MAX).collect()));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the unfed group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(0), 1));
 	}
 
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its

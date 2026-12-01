@@ -16343,7 +16343,8 @@ impl ServeLoop {
 			// Only a subscription carrying demand feeds a copy, marked before its SUBSCRIBE goes
 			// out, and only the groups its ranges cover. A bounded read's holes in history no
 			// subscription feeds are misses its fills answer at once, so a read of history the
-			// copy reached never subscribes upstream. One still opening may feed any group.
+			// copy reached never subscribes upstream, while a cold copy's read waits for the
+			// subscription it asks for. One still opening may feed any group.
 			let fed = match (&self.mode, &self.sub) {
 				(ServeMode::Establish(est), _) if est.demand.is_some() => track::Fed::All,
 				(ServeMode::Establish(_), _) => track::Fed::none(),
