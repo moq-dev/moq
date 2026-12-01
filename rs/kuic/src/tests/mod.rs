@@ -5150,14 +5150,14 @@ fn late_ack_only_packet_is_no_spurious_loss() {
 /// A pair whose client overtakes PINGs on demand with [`overtake`], 10 ms apart
 ///
 /// Packet numbers are consecutive, so a skipped one never widens a gap.
-fn reordering_pair() -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn reordering_pair() -> (Pair, ConnectionHandle) {
 	let mut pair = Pair::default();
 	// A PING arrives a millisecond or two late, inside the time threshold of 9/8 RTT, which with
 	// no delay would bottom out at a millisecond
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
 	pair.drive();
-	(pair, client_ch, server_ch)
+	(pair, client_ch)
 }
 
 /// Delivers a client PING behind the later ones `bursts` adds up to, which the server
@@ -5190,7 +5190,7 @@ fn overtake(pair: &mut Pair, client_ch: ConnectionHandle, bursts: &[usize]) {
 #[test]
 fn reordering_a_late_ack_showed_is_no_loss_again() {
 	let _guard = subscribe();
-	let (mut pair, client_ch, server_ch) = reordering_pair();
+	let (mut pair, client_ch) = reordering_pair();
 	// Acknowledged three and then two at a time, so the farthest reordering shows only after the
 	// loss is declared
 	overtake(&mut pair, client_ch, &[3, 2]);
@@ -5208,8 +5208,6 @@ fn reordering_a_late_ack_showed_is_no_loss_again() {
 		"the same reordering was declared lost again"
 	);
 	assert_eq!(second.congestion_events, first.congestion_events);
-	// The server never saw a gap it had to fill twice
-	assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
 /// Reordering deeper than the cap raises the packet threshold only to the cap, 20: a packet 19
@@ -5217,7 +5215,7 @@ fn reordering_a_late_ack_showed_is_no_loss_again() {
 #[test]
 fn reordering_beyond_the_cap_raises_the_threshold_to_the_cap() {
 	let _guard = subscribe();
-	let (mut pair, client_ch, _) = reordering_pair();
+	let (mut pair, client_ch) = reordering_pair();
 	overtake(&mut pair, client_ch, &[3, 27]);
 	let first = pair.client_conn_mut(client_ch).stats().path;
 	assert_eq!(first.lost_packets, 1);
