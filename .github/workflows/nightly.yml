@@ -962,6 +962,17 @@ jobs:
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+      # TODO(delete after the 0.22.0 cut): a corpus saved before moq-sock became
+      # kuic-sock restores under the old directory; fold it into the new one so the
+      # fuzzer keeps it and the save step stops archiving the old path.
+      - name: Move a pre-rename sock_cmsg corpus
+        if: ${{ matrix.target == 'sock_cmsg' }}
+        run: |
+          if [ -d rs/moq-sock/fuzz/corpus/sock_cmsg ]; then
+            mkdir -p rs/kuic-sock/fuzz/corpus/sock_cmsg
+            cp -rn rs/moq-sock/fuzz/corpus/sock_cmsg/. rs/kuic-sock/fuzz/corpus/sock_cmsg/
+            rm -rf rs/moq-sock
+          fi
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding.
         run: nix develop --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
