@@ -5,7 +5,7 @@ use tracing::{debug, trace};
 
 use super::{Error, StreamsState, paths::PathData, send, spaces::PacketSpace};
 use crate::{
-	TransportError,
+	MAX_CID_SIZE, TransportError,
 	cid_queue::CidQueue,
 	frame::{Datagram, FrameStruct, OutgoingDatagram},
 	transport,
@@ -17,9 +17,10 @@ pub struct Datagrams<'a> {
 	pub(super) config: &'a transport::Config,
 	pub(super) streams: &'a mut StreamsState,
 	pub(super) incoming: &'a mut DatagramState,
-	// What [`Self::max_size`] reads, only when asked
+	// What [`Self::max_size`] reads, only when asked: the path carrying data, and its peer's
+	// connection IDs once it has one
 	pub(super) path: &'a PathData,
-	pub(super) rem_cids: &'a CidQueue,
+	pub(super) rem_cids: Option<&'a CidQueue>,
 	pub(super) data: &'a PacketSpace,
 	pub(super) peer_params: &'a TransportParameters,
 }
@@ -83,7 +84,9 @@ impl Datagrams<'_> {
 		// We use the conservative overhead bound for any packet number, reducing the budget by at
 		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
 		// datagrams to suffer avoidable packet loss.
-		let overhead = self.data.overhead_1rtt(self.rem_cids, None);
+		let cid_len = self.rem_cids.map_or(MAX_CID_SIZE, |cids| cids.active().len());
+		// The largest packet number encoding, for any packet number
+		let overhead = self.data.overhead_1rtt(cid_len, 4);
 		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
 		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
 		Some(limit.min(max_size) as usize)

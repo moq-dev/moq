@@ -1,4 +1,7 @@
-use std::{io, str, sync::Arc};
+use std::{
+	io, str,
+	sync::{Arc, OnceLock},
+};
 
 use bytes::BytesMut;
 use rind::aead;
@@ -13,6 +16,7 @@ use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	path::Id as PathId,
 	transport_parameters::TransportParameters,
 };
 
@@ -278,6 +282,9 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
+	/// Whether every QUIC suite its provider offers protects packets per path, worked out the
+	/// first time a path limit asks, as it derives keys of each suite
+	multipath: OnceLock<bool>,
 }
 
 impl QuicClientConfig {
@@ -287,7 +294,11 @@ impl QuicClientConfig {
 			Arc::make_mut(&mut inner).enable_early_data = false;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		Self { inner, initial }
+		Self {
+			inner,
+			initial,
+			multipath: OnceLock::new(),
+		}
 	}
 
 	/// A TLS 1.3 config on `provider` that verifies the server with `verifier`.
@@ -323,6 +334,10 @@ impl crypto::ClientConfig for QuicClientConfig {
 			.map_err(ConnectError::Tls)?;
 		Ok(Box::new(TlsSession::new(version, Connection::Client(inner), initial)))
 	}
+
+	fn multipath(&self) -> bool {
+		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
+	}
 }
 
 /// A rustls server config made safe for QUIC: early data stays off, while session tickets
@@ -330,6 +345,9 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
+	/// Whether every QUIC suite its provider offers protects packets per path, worked out the
+	/// first time a path limit asks, as it derives keys of each suite
+	multipath: OnceLock<bool>,
 }
 
 impl QuicServerConfig {
@@ -339,7 +357,11 @@ impl QuicServerConfig {
 			Arc::make_mut(&mut inner).max_early_data_size = 0;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		Self { inner, initial }
+		Self {
+			inner,
+			initial,
+			multipath: OnceLock::new(),
+		}
 	}
 
 	/// A TLS 1.3 config on the process's provider that presents `cert_chain`.
@@ -377,6 +399,10 @@ impl crypto::ServerConfig for QuicServerConfig {
 			}
 		})?;
 		Ok(Box::new(TlsSession::new(version, Connection::Server(inner), initial)))
+	}
+
+	fn multipath(&self) -> bool {
+		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
 	}
 
 	fn initial_keys(&self, version: crate::Version, dst_cid: ConnectionId) -> Option<Keys> {
@@ -423,6 +449,26 @@ pub(crate) fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option
 		.quic_suite()
 }
 
+/// Whether every QUIC suite `provider` offers seals a packet on a path other than 0, as
+/// RFC 10069's nonce needs (section 2.4): rustls leaves that to each provider, and refuses by
+/// default
+fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
+	let mut any = false;
+	for suite in provider
+		.cipher_suites
+		.iter()
+		.filter_map(|suite| suite.tls13()?.quic_suite())
+	{
+		any = true;
+		// Any key of the suite's algorithm answers for every key of it
+		let keys = suite.keys(&[0; 8], rustls::Side::Client, Version::V1);
+		if keys.local.packet.encrypt_in_place_for_path(1, 0, &[], &mut []).is_err() {
+			return false;
+		}
+	}
+	any
+}
+
 fn no_initial_suite() -> rustls::Error {
 	rustls::Error::General("the provider lacks TLS13_AES_128_GCM_SHA256, which QUIC Initial packets need".into())
 }
@@ -448,17 +494,24 @@ pub(crate) fn initial_keys(version: Version, dst_cid: ConnectionId, side: Side, 
 }
 
 impl crypto::PacketKey for Box<dyn PacketKey> {
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+	fn encrypt(&self, path: PathId, packet: u64, buf: &mut [u8], header_len: usize) {
 		let (header, payload_tag) = buf.split_at_mut(header_len);
 		let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-		let tag = self.encrypt_in_place(packet, &*header, payload).unwrap();
+		// Path 0's nonce is RFC 9001's, so only another path needs the provider's multipath call
+		let tag = match path {
+			PathId::ZERO => self.encrypt_in_place(packet, &*header, payload),
+			path => self.encrypt_in_place_for_path(path.index(), packet, &*header, payload),
+		}
+		.expect("multipath was only negotiated on a provider that seals per path");
 		tag_storage.copy_from_slice(tag.as_ref());
 	}
 
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
-		let plain = self
-			.decrypt_in_place(packet, header, payload.as_mut())
-			.map_err(|_| CryptoError)?;
+	fn decrypt(&self, path: PathId, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
+		let plain = match path {
+			PathId::ZERO => self.decrypt_in_place(packet, header, payload.as_mut()),
+			path => self.decrypt_in_place_for_path(path.index(), packet, header, payload.as_mut()),
+		}
+		.map_err(|_| CryptoError)?;
 		let plain_len = plain.len();
 		payload.truncate(plain_len);
 		Ok(())

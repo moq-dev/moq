@@ -25,6 +25,11 @@ pub(super) struct CidState {
 }
 
 impl CidState {
+	/// How long each connection ID it issues lives, if it retires them
+	pub(crate) fn lifetime(&self) -> Option<Duration> {
+		self.cid_lifetime
+	}
+
 	pub(crate) fn new(cid_len: usize, cid_lifetime: Option<Duration>, now: Instant, issued: u64) -> Self {
 		let mut active_seq = FxHashSet::default();
 		// Add sequence number of CIDs used in handshaking into tracking set
@@ -196,9 +201,20 @@ impl CidState {
 		Ok(limit > self.active_seq.len() as u64)
 	}
 
-	/// Length of local Connection IDs
+	/// How many of the connection IDs it issued the peer has not retired
+	#[cfg(test)]
+	pub(crate) fn active(&self) -> u64 {
+		self.active_seq.len() as u64
+	}
+
+	/// The length of the connection IDs it issues
 	pub(crate) fn cid_len(&self) -> usize {
 		self.cid_len
+	}
+
+	/// The number of local connection IDs issued, which numbers the next
+	pub(crate) fn issued(&self) -> u64 {
+		self.issued
 	}
 
 	/// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame
@@ -258,6 +274,7 @@ mod tests {
 		let start = Instant::now();
 		let mut state = CidState::new(8, Some(lifetime), start, 2);
 		let cid = |sequence| IssuedCid {
+			path: crate::path::Id::ZERO,
 			sequence,
 			id: ConnectionId::new(&[sequence as u8]),
 			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
@@ -297,6 +314,7 @@ mod tests {
 			let now = start.saturating_add(Duration::from_secs(sequence));
 			state.new_cids(
 				&[IssuedCid {
+					path: crate::path::Id::ZERO,
 					sequence,
 					id: ConnectionId::new(&[sequence as u8]),
 					reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
@@ -335,6 +353,7 @@ mod tests {
 
 		state.new_cids(
 			&[IssuedCid {
+				path: crate::path::Id::ZERO,
 				sequence: 1,
 				id: ConnectionId::new(&[1]),
 				reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),

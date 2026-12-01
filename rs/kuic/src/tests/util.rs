@@ -60,6 +60,26 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
+	/// Network paths besides the one above, each from a client address of its own, which a
+	/// multipath client opens paths on
+	pub(super) extra: Vec<ExtraPath>,
+}
+
+/// A network path between the client and the server besides the pair's own: the client sends on
+/// it what it sends from `local`, and the server sees it come from `addr`
+pub(super) struct ExtraPath {
+	/// The local end the client names for it
+	pub(super) local: crate::path::Local,
+	/// The client's address on it
+	pub(super) addr: SocketAddr,
+	/// The client-to-server direction
+	pub(super) to_server: Link,
+	/// The server-to-client direction
+	pub(super) to_client: Link,
+	/// One-way
+	pub(super) latency: Duration,
 }
 
 impl Pair {
@@ -106,6 +126,8 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
+			extra: Vec::new(),
 		};
 		pair.server.bind();
 		pair.client.bind();
@@ -167,14 +189,50 @@ impl Pair {
 		true
 	}
 
+	/// Add a network path whose client end the client names `local`, at a client address of its
+	/// own, unimpaired and as slow as the pair's, returning its index in [`Self::extra`]
+	pub(super) fn add_path(&mut self, local: crate::path::Local) -> usize {
+		let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), self.next_port());
+		self.extra.push(ExtraPath {
+			local,
+			addr,
+			to_server: Link::default(),
+			to_client: Link::default(),
+			latency: self.latency,
+		});
+		self.extra.len() - 1
+	}
+
 	pub(super) fn drive_client(&mut self) {
 		let span = debug_span!("client");
 		let _guard = span.enter();
 		self.client.drive(self.time, self.server.addr);
 		for (packet, buffer) in self.client.outbound.drain(..) {
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			let packet_size = packet_size(&packet, &buffer);
 			if packet_size > self.mtu {
 				info!(packet_size, "dropping packet (max size exceeded)");
+				continue;
+			}
+			if let Some(path) = packet
+				.local
+				.and_then(|local| self.extra.iter_mut().find(|path| path.local == local))
+			{
+				if let Err(violation) = self.rules.sent(self.time, path.addr, packet.remote, &buffer) {
+					panic!("{violation}");
+				}
+				if self.server.addr == packet.remote {
+					let (marked, arrivals) =
+						path.to_server
+							.transmit(&mut self.rng, self.time, path.latency, buffer.len());
+					let ecn = set_congestion_experienced(packet.ecn, marked);
+					for arrival in arrivals {
+						self.rules.received(arrival, path.addr, packet.remote, &buffer);
+						self.server.receive_from(arrival, ecn, &buffer, path.addr);
+					}
+				}
 				continue;
 			}
 			if buffer[0] & packet::LONG_HEADER_FORM == 0 {
@@ -208,6 +266,9 @@ impl Pair {
 		let _guard = span.enter();
 		self.server.drive(self.time, self.client.addr);
 		for (packet, buffer) in self.server.outbound.drain(..) {
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			let packet_size = packet_size(&packet, &buffer);
 			if packet_size > self.mtu {
 				info!(packet_size, "dropping packet (max size exceeded)");
@@ -226,6 +287,15 @@ impl Pair {
 				let ecn = self
 					.rewrite_ecn
 					.unwrap_or_else(|| set_congestion_experienced(packet.ecn, self.congestion_experienced || marked));
+				for arrival in arrivals {
+					self.rules.received(arrival, self.server.addr, packet.remote, &buffer);
+					self.client.receive(arrival, ecn, &buffer);
+				}
+			} else if let Some(path) = self.extra.iter_mut().find(|path| path.addr == packet.remote) {
+				let (marked, arrivals) = path
+					.to_client
+					.transmit(&mut self.rng, self.time, path.latency, buffer.len());
+				let ecn = set_congestion_experienced(packet.ecn, marked);
 				for arrival in arrivals {
 					self.rules.received(arrival, self.server.addr, packet.remote, &buffer);
 					self.client.receive(arrival, ecn, &buffer);
@@ -350,6 +420,9 @@ pub(super) struct TestEndpoint {
 	delayed: VecDeque<(Transmit, Bytes)>,
 	/// Datagrams in flight to this endpoint, in arrival order
 	pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+	/// Datagrams in flight to this endpoint from an address of their own, as on a
+	/// [`Pair::extra`] path, in arrival order
+	pub(super) inbound_from: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut, SocketAddr)>,
 	accepted: Option<Result<ConnectionHandle, ConnectionError>>,
 	// Ordered, so connections are driven in the same order every run
 	pub(super) connections: BTreeMap<ConnectionHandle, Connection>,
@@ -394,6 +467,7 @@ impl TestEndpoint {
 			outbound: VecDeque::new(),
 			delayed: VecDeque::new(),
 			inbound: VecDeque::new(),
+			inbound_from: VecDeque::new(),
 			accepted: None,
 			connections: BTreeMap::new(),
 			conn_events: BTreeMap::new(),
@@ -424,6 +498,12 @@ impl TestEndpoint {
 		self.inbound.insert(index, (at, ecn, datagram.into()));
 	}
 
+	/// Queues a datagram from `from` that arrives at `at`, behind any that arrive no later
+	pub(super) fn receive_from(&mut self, at: Instant, ecn: Option<EcnCodepoint>, datagram: &[u8], from: SocketAddr) {
+		let index = self.inbound_from.partition_point(|(arrival, ..)| *arrival <= at);
+		self.inbound_from.insert(index, (at, ecn, datagram.into(), from));
+	}
+
 	pub(super) fn drive(&mut self, now: Instant, remote: SocketAddr) {
 		self.drive_incoming(now, remote);
 		self.drive_outgoing(now);
@@ -441,8 +521,21 @@ impl TestEndpoint {
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);
 
-		while self.inbound.front().is_some_and(|x| x.0 <= now) {
-			let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
+		loop {
+			// The earlier of the datagrams due from either queue
+			let from = match (self.inbound.front(), self.inbound_from.front()) {
+				(Some(a), Some(b)) if a.0 <= now && b.0 < a.0 => true,
+				(_, Some(b)) if b.0 <= now && self.inbound.front().is_none_or(|a| a.0 > now) => true,
+				(Some(a), _) if a.0 <= now => false,
+				_ => break,
+			};
+			let (recv_time, ecn, packet, remote) = match from {
+				true => self.inbound_from.pop_front().unwrap(),
+				false => {
+					let (time, ecn, packet) = self.inbound.pop_front().unwrap();
+					(time, ecn, packet, remote)
+				}
+			};
 			if let Some(event) = self.endpoint.handle(
 				recv_time,
 				Received {
@@ -494,6 +587,29 @@ impl TestEndpoint {
 		for (ch, conn) in self.connections.iter_mut() {
 			for event in self.conn_events.remove(ch).into_iter().flatten() {
 				conn.handle_event(event);
+			}
+		}
+	}
+
+	/// Let the endpoint answer what its connections asked of it, such as connection IDs, without
+	/// letting them transmit
+	pub(super) fn endpoint_events_only(&mut self) {
+		loop {
+			let mut events = Vec::new();
+			for (&ch, conn) in self.connections.iter_mut() {
+				while let Some(event) = conn.poll_endpoint_events() {
+					events.push((ch, event));
+				}
+			}
+			if events.is_empty() {
+				return;
+			}
+			for (ch, event) in events {
+				if let Some(event) = self.handle_event(ch, event)
+					&& let Some(conn) = self.connections.get_mut(&ch)
+				{
+					conn.handle_event(event);
+				}
 			}
 		}
 	}
@@ -559,7 +675,10 @@ impl TestEndpoint {
 			.filter(|(ch, _)| self.connections.contains_key(ch))
 			.map(|(_, &timeout)| timeout)
 			.min();
-		let next_inbound = self.inbound.front().map(|x| x.0);
+		let next_inbound = min_opt(
+			self.inbound.front().map(|x| x.0),
+			self.inbound_from.front().map(|x| x.0),
+		);
 		min_opt(next_timeout, next_inbound)
 	}
 
@@ -839,8 +958,10 @@ fn server_crypto_inner(
 	});
 
 	// Servers keep rind's full provider, so they negotiate its hybrid key share with a client that
-	// offers it.
-	let mut config = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::rind())
+	// offers it, with packet keys that seal per path as multipath needs.
+	static PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+		std::sync::LazyLock::new(|| Arc::new(moq_crypto::provider::per_path(rind_rustls::default_provider())));
+	let mut config = rustls::ServerConfig::builder_with_provider(PROVIDER.clone())
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
 		.with_no_client_auth()
@@ -861,9 +982,11 @@ fn server_crypto_inner(
 pub(super) fn client_provider() -> Arc<rustls::crypto::CryptoProvider> {
 	static INSTALL: std::sync::Once = std::sync::Once::new();
 	INSTALL.call_once(|| {
+		// Packet-layout tests depend on a ClientHello that fits in one Initial, and multipath on
+		// packet keys that seal per path
 		let mut provider = rind_rustls::default_provider();
 		provider.kx_groups = vec![rind_rustls::kx_group::X25519];
-		let _ = provider.install_default();
+		let _ = moq_crypto::provider::per_path(provider).install_default();
 	});
 	moq_crypto::provider::provider()
 }
@@ -872,6 +995,21 @@ pub(super) fn client_config() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	cfg.transport = transport::Config::default();
 	cfg
+}
+
+/// [`server_config`] with no path limit, which a test on zero-length connection IDs takes:
+/// multipath cannot run on them (RFC 10069 section 2.1), so `just rs kuic-many` runs it on one path
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	config.transport.max_paths = None;
+	config
+}
+
+/// [`client_config`] with no path limit, as [`one_path_server_config`] is
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	config.transport.max_paths = None;
+	config
 }
 
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {
@@ -959,6 +1097,7 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
 				ecn: transmit.ecn,
 				segment_size: None,
 				local_ip: transmit.local_ip,
+				local: transmit.local,
 			},
 			contents,
 		));

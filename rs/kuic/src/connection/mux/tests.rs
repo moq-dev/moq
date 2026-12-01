@@ -218,7 +218,7 @@ fn close_spills_past_the_transport_parameters() {
 	let budget = conn.budget();
 	assert!(conn.fill_into(&mut buf, budget, now).is_some());
 	assert!(matches!(conn.end, End::Closed(_)));
-	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze()).unwrap().collect();
+	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze(), false).unwrap().collect();
 	assert_matches::assert_matches!(
 		&frames[..],
 		[Ok(frame::Frame::Close(Close::Application(close)))] if close.reason == "bye"

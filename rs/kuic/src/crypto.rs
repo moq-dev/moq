@@ -11,7 +11,7 @@ use ::rustls::pki_types::CertificateDer;
 use bytes::BytesMut;
 
 use crate::{
-	Side, TransportError, Version, endpoint::ConnectError, shared::ConnectionId,
+	Side, TransportError, Version, endpoint::ConnectError, path::Id as PathId, shared::ConnectionId,
 	transport_parameters::TransportParameters,
 };
 
@@ -115,6 +115,10 @@ pub(crate) trait ClientConfig: Send + Sync {
 		server_name: &str,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, ConnectError>;
+
+	/// Whether every QUIC suite it may negotiate protects packets on any path (RFC 10069
+	/// section 2.4), which multipath needs
+	fn multipath(&self) -> bool;
 }
 
 /// Server-side configuration for the crypto protocol
@@ -140,14 +144,21 @@ pub(crate) trait ServerConfig: Send + Sync {
 		version: Version,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, TransportError>;
+
+	/// Whether every QUIC suite it may negotiate protects packets on any path (RFC 10069
+	/// section 2.4), which multipath needs
+	fn multipath(&self) -> bool;
 }
 
 /// Keys used to protect packet payloads
+///
+/// The nonce combines the packet number with the path ID (RFC 10069 section 2.4), which leaves
+/// it as RFC 9001 forms it on path 0, the only path without multipath.
 pub(crate) trait PacketKey: Send + Sync {
-	/// Encrypt the packet payload with the given packet number
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize);
-	/// Decrypt the packet payload with the given packet number
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
+	/// Encrypt the payload of the packet numbered `packet` on `path`
+	fn encrypt(&self, path: PathId, packet: u64, buf: &mut [u8], header_len: usize);
+	/// Decrypt the payload of the packet numbered `packet` on `path`
+	fn decrypt(&self, path: PathId, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
 	/// The length of the AEAD tag appended to packets on encryption
 	fn tag_len(&self) -> usize;
 	/// Maximum number of packets that may be sent using a single key
@@ -167,11 +178,14 @@ pub(crate) trait HeaderKey: Send + Sync {
 	fn sample_size(&self) -> usize;
 }
 
+/// The longest HMAC output, SHA-512's
+pub(crate) const MAX_HMAC_LEN: usize = 64;
+
 /// A key for signing with HMAC-based algorithms
 pub(crate) trait HmacKey: Send + Sync {
 	/// Method for signing a message
 	fn sign(&self, data: &[u8], signature_out: &mut [u8]);
-	/// Length of `sign`'s output
+	/// Length of `sign`'s output, at most [`MAX_HMAC_LEN`]
 	fn signature_len(&self) -> usize;
 }
 

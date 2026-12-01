@@ -234,7 +234,7 @@ pub fn streams(data: &[u8]) -> bool {
 /// An ACK's ranges walk downward from its largest acknowledged packet without
 /// overlapping, which is what the decoder's block scan promises the iterator.
 pub fn frame(data: &[u8]) -> bool {
-	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data)) else {
+	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data), true) else {
 		return false;
 	};
 
@@ -245,7 +245,12 @@ pub fn frame(data: &[u8]) -> bool {
 		};
 		decoded = true;
 
-		if let Frame::Ack(ack) = &frame {
+		let ack = match &frame {
+			Frame::Ack(ack) => Some(ack),
+			Frame::PathAck { ack, .. } => Some(&**ack),
+			_ => None,
+		};
+		if let Some(ack) = ack {
 			let mut floor = ack.largest + 1;
 			for range in ack.iter() {
 				assert!(range.end() < &floor, "ACK ranges overlap or ascend");
@@ -355,7 +360,10 @@ fn transport_parameters(side: Side) -> TransportParameters {
 /// Every frame type the decoder dispatches: RFC 9000's, RESET_STREAM_AT, IMMEDIATE_ACK,
 /// DATAGRAM, and ACK_FREQUENCY.
 fn frame_types() -> impl Iterator<Item = u64> {
-	(0x00..=0x1f).chain([0x24, 0x30, 0x31, 0xaf])
+	// RFC 10069's PATH_ACK, then its other frames
+	(0x00..=0x1f)
+		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
+		.chain(0x3e75..=0x3e7c)
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,

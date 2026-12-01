@@ -46,17 +46,29 @@ pub(crate) struct QlogSink {
 }
 
 impl QlogSink {
+	/// Emit `path`'s recovery metrics that changed, if qlog is on, which every packet sent and
+	/// received checks, so only that check is inlined
+	#[inline]
 	pub(super) fn emit_recovery_metrics(
 		&self,
-		pto_count: u32,
+		pto_count: u16,
 		path: &mut PathData,
 		now: Instant,
 		orig_rem_cid: ConnectionId,
 	) {
-		let Some(stream) = self.stream.as_ref() else {
-			return;
-		};
+		if let Some(stream) = &self.stream {
+			Self::recovery_metrics(stream, pto_count, path, now, orig_rem_cid);
+		}
+	}
 
+	#[inline(never)]
+	fn recovery_metrics(
+		stream: &QlogStream,
+		pto_count: u16,
+		path: &mut PathData,
+		now: Instant,
+		orig_rem_cid: ConnectionId,
+	) {
 		let Some(metrics) = path.qlog_recovery_metrics(pto_count) else {
 			return;
 		};
@@ -95,6 +107,9 @@ impl QlogSink {
 		stream.emit_event(orig_rem_cid, EventData::QuicPacketLost(event), now);
 	}
 
+	// The guard inline, the event out of line: every packet sent and received asks, and only a
+	// connection logging qlog answers
+	#[inline]
 	pub(super) fn emit_packet_sent(
 		&self,
 		pn: u64,
@@ -103,10 +118,13 @@ impl QlogSink {
 		now: Instant,
 		orig_rem_cid: ConnectionId,
 	) {
-		let Some(stream) = self.stream.as_ref() else {
-			return;
-		};
+		if let Some(stream) = &self.stream {
+			Self::packet_sent(stream, pn, len, space, now, orig_rem_cid);
+		}
+	}
 
+	#[inline(never)]
+	fn packet_sent(stream: &QlogStream, pn: u64, len: usize, space: SpaceId, now: Instant, orig_rem_cid: ConnectionId) {
 		let event = PacketSent {
 			header: PacketHeader {
 				packet_number: Some(pn),
@@ -120,11 +138,15 @@ impl QlogSink {
 		stream.emit_event(orig_rem_cid, EventData::QuicPacketSent(event), now);
 	}
 
+	#[inline]
 	pub(super) fn emit_packet_received(&self, pn: u64, space: SpaceId, now: Instant, orig_rem_cid: ConnectionId) {
-		let Some(stream) = self.stream.as_ref() else {
-			return;
-		};
+		if let Some(stream) = &self.stream {
+			Self::packet_received(stream, pn, space, now, orig_rem_cid);
+		}
+	}
 
+	#[inline(never)]
+	fn packet_received(stream: &QlogStream, pn: u64, space: SpaceId, now: Instant, orig_rem_cid: ConnectionId) {
 		let event = PacketReceived {
 			header: PacketHeader {
 				packet_number: Some(pn),

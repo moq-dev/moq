@@ -18,7 +18,7 @@ fn assert_golden(pair: &mut Pair, golden: &str) {
 	let mut lines = Vec::new();
 	for payload in mem::take(&mut pair.server.captured_packets) {
 		let mut line = Vec::new();
-		for frame in frame::Iter::new(payload.into()).unwrap() {
+		for frame in frame::Iter::new(payload.into(), true).unwrap() {
 			match frame.unwrap() {
 				Frame::Stream(s) => {
 					let fin = if s.fin { "!" } else { "" };

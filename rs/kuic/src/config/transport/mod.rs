@@ -2,7 +2,7 @@
 
 use std::{
 	fmt,
-	num::{NonZeroU32, NonZeroU64},
+	num::{NonZeroU8, NonZeroU32, NonZeroU64},
 	sync::Arc,
 };
 
@@ -162,7 +162,22 @@ pub struct Config {
 	pub receive_timestamps: Option<NonZeroU32>,
 
 	/// How to construct each connection's congestion controller, BBRv3 by default
+	///
+	/// Each path of a multipath connection runs a controller of its own.
 	pub congestion: Arc<dyn congestion::Factory + Send + Sync>,
+
+	/// The most paths a connection keeps at once, counting the one the handshake ran on, or
+	/// `None` (the default) to refuse multipath ([RFC 10069])
+	///
+	/// A connection runs several paths only when both ends set this, and a client then opens them
+	/// with [`Connection::open_path`](crate::connection::Connection::open_path). Without it the
+	/// connection sends exactly what it would on one path. What a peer can make this end hold,
+	/// paths and their connection IDs and recovery state, scales with this limit and nothing the
+	/// peer sends. It needs non-empty local connection IDs and a TLS provider that protects
+	/// packets per path, which the endpoint checks when it dials or listens.
+	///
+	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
+	pub max_paths: Option<NonZeroU8>,
 
 	/// How unreliable datagrams are buffered
 	pub datagram: datagram::Config,
@@ -198,6 +213,11 @@ pub struct Config {
 	/// before they see them.
 	#[cfg(test)]
 	pub(crate) deterministic_packet_numbers: bool,
+
+	/// Build each connection on the many-path route from the start, rather than moving it there
+	/// as the handshake completes, for the test that checks both send the same
+	#[cfg(test)]
+	pub(crate) many_route: bool,
 }
 
 impl Config {
@@ -286,6 +306,17 @@ fn varint(limit: Option<NonZeroU64>, default: u64) -> VarInt {
 	VarInt::from_u64(limit.map_or(default, NonZeroU64::get)).expect("validated")
 }
 
+/// The path limit every test config starts from: `KUIC_TEST_MAX_PATHS`, or none
+#[cfg(test)]
+fn test_max_paths() -> Option<NonZeroU8> {
+	static MAX_PATHS: std::sync::LazyLock<Option<NonZeroU8>> = std::sync::LazyLock::new(|| {
+		std::env::var("KUIC_TEST_MAX_PATHS")
+			.ok()
+			.map(|paths| paths.parse().expect("KUIC_TEST_MAX_PATHS is a path count"))
+	});
+	*MAX_PATHS
+}
+
 impl Default for Config {
 	fn default() -> Self {
 		Self {
@@ -307,6 +338,12 @@ impl Default for Config {
 			receive_timestamps: None,
 
 			congestion: Arc::new(congestion::bbr3::Config::default()),
+			#[cfg(not(test))]
+			max_paths: None,
+			// The suite runs a second time with both ends negotiating multipath (`just rs
+			// kuic-many`), so each test that does not set it also runs the many-path route
+			#[cfg(test)]
+			max_paths: test_max_paths(),
 
 			datagram: datagram::Config {
 				receive_buffer: Some(STREAM_RWND as usize),
@@ -320,6 +357,8 @@ impl Default for Config {
 			reset_stream_at: true,
 			#[cfg(test)]
 			deterministic_packet_numbers: false,
+			#[cfg(test)]
+			many_route: false,
 		}
 	}
 }
@@ -343,6 +382,7 @@ impl fmt::Debug for Config {
 			ack_frequency,
 			receive_timestamps,
 			congestion: _,
+			max_paths,
 			datagram,
 			crypto_buffer_size,
 			allow_spin,
@@ -351,6 +391,8 @@ impl fmt::Debug for Config {
 			reset_stream_at,
 			#[cfg(test)]
 				deterministic_packet_numbers: _,
+			#[cfg(test)]
+				many_route: _,
 		} = self;
 		fmt.debug_struct("Config")
 			.field("limits", limits)
@@ -369,6 +411,7 @@ impl fmt::Debug for Config {
 			.field("ack_frequency", ack_frequency)
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
+			.field("max_paths", max_paths)
 			.field("datagram", datagram)
 			.field("crypto_buffer_size", crypto_buffer_size)
 			.field("allow_spin", allow_spin)

@@ -21,10 +21,23 @@ pub fn provider() -> Provider {
 		return installed.clone();
 	}
 	// Another thread may install first, which leaves the default set all the same.
-	let _ = rind_rustls::default_provider().install_default();
+	let _ = per_path(rind_rustls::default_provider()).install_default();
 	CryptoProvider::get_default()
 		.expect("a default was just installed")
 		.clone()
+}
+
+/// Rebuild `provider`'s TLS 1.3 suites with QUIC packet keys that also seal per path, as multipath
+/// QUIC needs (RFC 10069 section 2.4), keeping its header protection and everything else.
+///
+/// [`provider`] installs rind's this way. Apply it to a rind-based provider you install yourself
+/// for multipath to stay available. Each suite is rebuilt once per process, however often this
+/// is called.
+pub fn per_path(mut provider: CryptoProvider) -> CryptoProvider {
+	for suite in &mut provider.cipher_suites {
+		*suite = crate::multipath::suite(*suite);
+	}
+	provider
 }
 
 /// Return a rind rustls provider, whatever the process installed.

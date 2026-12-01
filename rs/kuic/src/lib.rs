@@ -42,6 +42,8 @@ pub use crate::connection::streams::{recv, send};
 pub mod stream;
 pub(crate) use stream::{Dir, Id as StreamId};
 
+pub mod path;
+
 mod config;
 mod limits;
 pub use config::{ConfigError, client, server, transport};
@@ -157,6 +159,10 @@ pub struct Transmit {
 	pub segment_size: Option<usize>,
 	/// The local IP address to send the datagram from, if the socket chooses one
 	pub local_ip: Option<IpAddr>,
+	/// The local end of the path it goes out on, or `None` to send it as the socket would
+	///
+	/// Only a path [`Connection::open_path`](connection::Connection::open_path) opened has one.
+	pub local: Option<path::Local>,
 }
 
 //

@@ -2,18 +2,33 @@ use std::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode, path::Id as PathId};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
 #[derive(Debug)]
+#[expect(
+	clippy::large_enum_variant,
+	reason = "path 0's datagrams travel inline, and the rare rest boxed so it adds nothing to them"
+)]
 pub(crate) enum ConnectionEventInner {
-	/// A datagram has been received for the Connection
+	/// A datagram has been received for the Connection on path 0, which every connection has
 	Datagram(DatagramConnectionEvent),
-	/// New connection identifiers have been issued for the Connection
-	NewIdentifiers(Vec<IssuedCid>, Instant),
+	/// Anything else, boxed: rare beside path 0's datagrams, so it keeps them the size they are
+	Other(Box<OtherEvent>),
+}
+
+/// The events an endpoint sends a connection besides its datagrams on path 0
+#[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "boxed whole in `ConnectionEventInner::Other`")]
+pub(crate) enum OtherEvent {
+	/// New connection identifiers have been issued for the Connection, all for one path
+	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
+	/// A datagram for a path other than path 0, which only a connection that negotiated
+	/// multipath has
+	PathDatagram(PathDatagram),
 }
 
 /// Variant of [`ConnectionEventInner`].
@@ -25,6 +40,16 @@ pub(crate) struct DatagramConnectionEvent {
 	pub(crate) ecn: Option<EcnCodepoint>,
 	pub(crate) first_decode: PartialDecode,
 	pub(crate) remaining: Option<BytesMut>,
+}
+
+/// A datagram whose first packet named a connection ID of a path other than 0
+#[derive(Debug)]
+pub(crate) struct PathDatagram {
+	pub(crate) path: PathId,
+	/// The local IP address the datagram arrived at, if the socket reports it, which a path the
+	/// peer opens sends from
+	pub(crate) local_ip: Option<std::net::IpAddr>,
+	pub(crate) datagram: DatagramConnectionEvent,
 }
 
 impl DatagramConnectionEvent {
@@ -75,13 +100,15 @@ pub(crate) enum EndpointEventInner {
 	Draining,
 	/// The connection has been drained
 	Drained,
-	/// The reset token and/or address eligible for generating resets has been updated
-	ResetToken(SocketAddr, ResetToken),
-	/// The connection needs connection identifiers
-	NeedIdentifiers(Instant, u64),
-	/// Stop routing connection ID for this sequence number to the connection
+	/// The reset token and/or address eligible for generating resets on a path has been updated
+	ResetToken(PathId, SocketAddr, ResetToken),
+	/// The connection needs connection identifiers for a path
+	NeedIdentifiers(PathId, Instant, u64),
+	/// Stop routing connection ID for this path and sequence number to the connection
 	/// When `bool == true`, a new connection ID will be issued to peer
-	RetireConnectionId(Instant, u64, bool),
+	RetireConnectionId(PathId, Instant, u64, bool),
+	/// The path is gone: stop routing its connection IDs, and forget its reset token
+	RetirePath(PathId),
 }
 
 /// Protocol-level identifier for a connection.
@@ -198,6 +225,8 @@ impl EcnCodepoint {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IssuedCid {
+	/// The path it addresses
+	pub(crate) path: PathId,
 	pub(crate) sequence: u64,
 	pub(crate) id: ConnectionId,
 	pub(crate) reset_token: ResetToken,

@@ -15,7 +15,7 @@ use kuic::endpoint::{DatagramEvent, Received};
 )]
 mod common;
 
-use common::{Pair, Setup, ThreadCpu};
+use common::{Pair, Setup, ThreadCpu, WriteNow};
 
 /// Datagrams dispatched per iteration, drawn across every CID the server issued.
 const BATCH: usize = 1024;
@@ -68,6 +68,9 @@ fn route(connections: usize, cids: usize) -> (Pair, Vec<BytesMut>) {
 	let pair = Pair::new(Setup {
 		clients: connections,
 		client_cid_len: if cids == 2 { 0 } else { 8 },
+		// One path whatever `MOQ_QUIC_BENCH_PATHS` asks, as a path limit issues more CIDs
+		server_paths: None,
+		client_paths: None,
 		..Default::default()
 	});
 	let issued = pair.server_cids.lock().unwrap().clone();
@@ -110,9 +113,84 @@ fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
 	group.finish();
 }
 
+/// [`bench_handshake`]'s handshakes negotiating multipath with a limit of 1 or 4 paths, the
+/// many-path route's own budget (`rs/kuic/README.md`)
+fn bench_handshake_negotiated(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 64;
+	let mut group = c.benchmark_group("endpoint_handshake_negotiated");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	for paths in [1, 4] {
+		group.bench_function(format!("paths_{paths}"), |b| {
+			b.iter_batched(
+				|| (),
+				|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(Setup::negotiated(paths))),
+				BatchSize::PerIteration,
+			);
+		});
+	}
+	group.finish();
+}
+
+/// TLS 1.3 on the default rustls provider: handshakes, and 1-RTT packets sealed and opened on a
+/// warmed connection, since the other benches run plaintext crypto.
+fn bench_tls(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 16;
+	const WARM: usize = 64;
+	const COUNTED: usize = 64;
+	let setup = || Setup {
+		tls: true,
+		..Setup::default()
+	};
+	let mut group = c.benchmark_group("endpoint_tls");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	group.bench_function("handshake", |b| {
+		b.iter_batched(
+			|| (),
+			|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(setup())),
+			BatchSize::PerIteration,
+		);
+	});
+	// One stream of one packet's data at a time, so each round seals and opens a few 1-RTT packets
+	let data = bytes::Bytes::from(vec![0x5a; 1000]);
+	let mut pair = None;
+	group.throughput(Throughput::Bytes((COUNTED * data.len()) as u64));
+	group.bench_function("one_rtt", |b| {
+		let pair = pair.get_or_insert_with(|| {
+			let mut pair = Pair::new(setup());
+			for _ in 0..WARM {
+				stream(&mut pair, &data);
+			}
+			pair
+		});
+		// CodSpeed counts one call, so put the steady-state loop inside it.
+		b.iter(|| {
+			for _ in 0..COUNTED {
+				stream(pair, &data);
+			}
+		});
+	});
+	group.finish();
+}
+
+/// Send `data` on a stream of its own and wait for the server to read it all
+fn stream(pair: &mut Pair, data: &bytes::Bytes) {
+	let target = pair.server.received.finished + 1;
+	let conn = pair.client();
+	let id = conn
+		.streams()
+		.open(kuic::stream::Dir::Uni, Default::default())
+		.expect("stream limit");
+	let mut stream = conn.send_stream(id);
+	assert_eq!(stream.write_now(&mut data.clone()), data.len());
+	stream.finish().unwrap();
+	stream.release();
+	pair.drive_until(|pair| pair.server.received.finished >= target);
+	pair.settle();
+}
+
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_route, bench_handshake
+	targets = bench_route, bench_handshake, bench_handshake_negotiated, bench_tls
 }
 criterion_main!(benches);

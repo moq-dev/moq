@@ -26,6 +26,10 @@ pub enum ConfigError {
 	/// The maximum UDP payload size is outside 1200 to 65527 bytes
 	#[error("max UDP payload size out of range")]
 	MaxUdpPayloadSize,
+	/// [`max_paths`](transport::Config::max_paths) is set, but the endpoint issues empty
+	/// connection IDs or its TLS provider cannot protect packets per path (RFC 10069 section 2)
+	#[error("multipath needs non-empty connection IDs and a TLS provider with per-path packet protection")]
+	Multipath,
 	/// The crypto provider lacks a cipher suite the endpoint needs
 	#[error("the crypto provider lacks {0:?}")]
 	MissingSuite(rustls::CipherSuite),

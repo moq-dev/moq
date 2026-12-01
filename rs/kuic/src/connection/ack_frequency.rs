@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use crate::Duration;
-use crate::connection::spaces::PendingAcks;
 use crate::frame::AckFrequency;
+use crate::path::Id as PathId;
 use crate::transport_parameters::TransportParameters;
 use crate::{TIMER_GRANULARITY, TransportError, VarInt, transport::ack_frequency};
 
@@ -11,13 +11,13 @@ pub(super) struct AckFrequencyState {
 	//
 	// Sending ACK_FREQUENCY frames
 	//
-	/// Packet numbers and requested `max_ack_delay`s of the frames sent after the newest one
-	/// acknowledged and not declared lost, oldest first
+	/// The packet (by path and number) carrying each frame sent after the newest one acknowledged
+	/// and not declared lost, with its sequence number and requested `max_ack_delay`, oldest first
 	///
-	/// Only packets in flight hold one, so the congestion window bounds it.
-	in_flight: VecDeque<(u64, Duration)>,
+	/// Only packets in flight hold one, so the congestion windows bound it.
+	in_flight: VecDeque<(PathId, u64, u64, Duration)>,
 	/// The longest delay requested by a frame declared lost after the newest one acknowledged,
-	/// with the newest such frame's packet number
+	/// with the newest such frame's sequence number
 	///
 	/// The peer may have received it, so it binds until a later frame is acknowledged.
 	lost: Option<(u64, Duration)>,
@@ -79,7 +79,7 @@ impl AckFrequencyState {
 	pub(super) fn max_ack_delay_for_pto(&self) -> Duration {
 		self.in_flight
 			.iter()
-			.map(|&(_, delay)| delay)
+			.map(|&(_, _, _, delay)| delay)
 			.chain(self.lost.map(|(_, delay)| delay))
 			.fold(self.peer_max_ack_delay, Ord::max)
 	}
@@ -107,58 +107,90 @@ impl AckFrequencyState {
 		let current = self
 			.in_flight
 			.back()
-			.map_or(self.peer_max_ack_delay, |&(_, pending)| pending);
+			.map_or(self.peer_max_ack_delay, |&(_, _, _, pending)| pending);
 		let desired = self.candidate_max_ack_delay(rtt, config, peer_params);
 		let error = (desired.as_secs_f32() / current.as_secs_f32()) - 1.0;
 		error.abs() > MAX_RTT_ERROR
 	}
 
 	/// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-	pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
-		self.in_flight.push_back((pn, requested_max_ack_delay));
+	/// as packet `pn` on `path`, with `sequence`
+	pub(super) fn ack_frequency_sent(
+		&mut self,
+		path: PathId,
+		pn: u64,
+		sequence: VarInt,
+		requested_max_ack_delay: Duration,
+	) {
+		self.in_flight
+			.push_back((path, pn, sequence.into_inner(), requested_max_ack_delay));
 	}
 
-	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn`, which carried an
-	/// ACK_FREQUENCY frame, was acknowledged
+	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn` on `path`, which may have
+	/// carried an ACK_FREQUENCY frame, was acknowledged
 	///
 	/// The peer ignores a frame older than one it has seen, so every older request is void.
-	pub(super) fn on_acked(&mut self, pn: u64) {
+	// The empty check inline, the search out of line: every 1-RTT ACK asks, and few packets carry
+	// the frame
+	#[inline]
+	pub(super) fn on_acked(&mut self, path: PathId, pn: u64) {
+		if !self.in_flight.is_empty() {
+			self.acked(path, pn);
+		}
+	}
+
+	#[inline(never)]
+	fn acked(&mut self, path: PathId, pn: u64) {
 		// Absent when a newer frame was acknowledged first
-		let Some(i) = self.in_flight.iter().position(|&(number, _)| number == pn) else {
+		let Some(i) = self
+			.in_flight
+			.iter()
+			.position(|&(p, number, _, _)| p == path && number == pn)
+		else {
 			return;
 		};
-		self.peer_max_ack_delay = self.in_flight[i].1;
+		let (_, _, sequence, delay) = self.in_flight[i];
+		self.peer_max_ack_delay = delay;
 		self.in_flight.drain(..=i);
-		if self.lost.is_some_and(|(number, _)| number < pn) {
+		if self.lost.is_some_and(|(lost, _)| lost < sequence) {
 			self.lost = None;
 		}
 	}
 
-	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn`, which carried an
-	/// ACK_FREQUENCY frame, was declared lost
-	pub(super) fn on_lost(&mut self, pn: u64) {
-		let Some(i) = self.in_flight.iter().position(|&(number, _)| number == pn) else {
+	/// Notifies the [`AckFrequencyState`] that the 1-RTT packet `pn` on `path`, which may have
+	/// carried an ACK_FREQUENCY frame, was declared lost
+	pub(super) fn on_lost(&mut self, path: PathId, pn: u64) {
+		let Some(i) = self
+			.in_flight
+			.iter()
+			.position(|&(p, number, _, _)| p == path && number == pn)
+		else {
 			return;
 		};
-		let (_, delay) = self.in_flight.remove(i).expect("found above");
-		self.lost = Some(
-			self.lost
-				.map_or((pn, delay), |(number, lost)| (number.max(pn), lost.max(delay))),
-		);
+		let (_, _, sequence, delay) = self.in_flight.remove(i).expect("found above");
+		self.lost = Some(self.lost.map_or((sequence, delay), |(lost, longest)| {
+			(lost.max(sequence), longest.max(delay))
+		}));
+	}
+
+	/// Forget the frames in flight on `path`, which is gone, as if they were lost: the peer may
+	/// have received them
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		while let Some(i) = self.in_flight.iter().position(|&(p, ..)| p == path) {
+			let (_, pn, ..) = self.in_flight[i];
+			self.on_lost(path, pn);
+		}
 	}
 
 	/// Notifies the [`AckFrequencyState`] that an ACK_FREQUENCY frame was received
 	///
 	/// Updates the endpoint's params according to the payload of the ACK_FREQUENCY frame, or
-	/// returns an error in case the requested `max_ack_delay` is invalid.
+	/// returns an error in case the requested `max_ack_delay` is invalid. The caller hands its
+	/// thresholds to each path's `PendingAcks`.
 	///
 	/// Returns `true` if the frame was processed and `false` if it was ignored because of being
 	/// stale.
-	pub(super) fn ack_frequency_received(
-		&mut self,
-		frame: &AckFrequency,
-		pending_acks: &mut PendingAcks,
-	) -> Result<bool, TransportError> {
+	pub(super) fn ack_frequency_received(&mut self, frame: &AckFrequency) -> Result<bool, TransportError> {
 		if self
 			.last_ack_frequency_frame
 			.is_some_and(|highest_sequence_nr| frame.sequence.into_inner() <= highest_sequence_nr)
@@ -184,9 +216,6 @@ impl AckFrequencyState {
 			));
 		}
 		self.max_ack_delay = max_ack_delay;
-
-		// Update the rest of the params
-		pending_acks.set_ack_frequency_params(frame);
 
 		Ok(true)
 	}
@@ -297,8 +326,8 @@ mod tests {
 		let mut state = AckFrequencyState::new(Duration::from_millis(100));
 		let short = state.candidate_max_ack_delay(Duration::from_millis(30), &config, &params);
 		assert_eq!(short, Duration::from_millis(30));
-		state.ack_frequency_sent(1, short);
-		state.on_acked(1);
+		state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), short);
+		state.on_acked(PathId::ZERO, 1);
 		let long = state.candidate_max_ack_delay(Duration::from_millis(300), &config, &params);
 		assert_eq!(long, Duration::from_millis(100));
 	}
@@ -309,22 +338,22 @@ mod tests {
 	fn pto_counts_every_unacknowledged_request() {
 		let ms = Duration::from_millis;
 		let mut state = AckFrequencyState::new(ms(25));
-		state.ack_frequency_sent(1, ms(100));
-		state.ack_frequency_sent(2, ms(40));
+		state.ack_frequency_sent(PathId::ZERO, 1, VarInt(0), ms(100));
+		state.ack_frequency_sent(PathId::ZERO, 2, VarInt(1), ms(40));
 		assert_eq!(state.max_ack_delay_for_pto(), ms(100));
 		// The newer request settles the older one
-		state.on_acked(2);
+		state.on_acked(PathId::ZERO, 2);
 		assert_eq!(state.peer_max_ack_delay, ms(40));
 		assert_eq!(state.max_ack_delay_for_pto(), ms(40));
-		state.on_acked(1);
+		state.on_acked(PathId::ZERO, 1);
 		assert_eq!(state.peer_max_ack_delay, ms(40));
 
 		// A lost request may still have arrived
-		state.ack_frequency_sent(3, ms(200));
-		state.on_lost(3);
-		state.ack_frequency_sent(4, ms(30));
+		state.ack_frequency_sent(PathId::ZERO, 3, VarInt(2), ms(200));
+		state.on_lost(PathId::ZERO, 3);
+		state.ack_frequency_sent(PathId::ZERO, 4, VarInt(3), ms(30));
 		assert_eq!(state.max_ack_delay_for_pto(), ms(200));
-		state.on_acked(4);
+		state.on_acked(PathId::ZERO, 4);
 		assert_eq!(state.max_ack_delay_for_pto(), ms(30));
 	}
 }

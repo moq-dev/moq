@@ -42,6 +42,7 @@ use util::*;
 mod acked;
 mod characterize;
 mod keep_alive;
+mod multipath;
 mod probe;
 mod provider;
 mod quiesce;
@@ -204,7 +205,7 @@ fn version_negotiate_client() {
 		.connect(
 			Instant::now(),
 			Dial {
-				config: &client_config(),
+				config: &one_path_client_config(),
 				remote: server_addr,
 				server_name: "localhost",
 			},
@@ -1053,7 +1054,10 @@ fn reject_missing_client_cert() {
 		.with_single_cert(vec![cert], PrivateKeyDer::from(key))
 		.unwrap();
 
-	let mut pair = Pair::new(Default::default(), server::Config::new(Arc::new(config)));
+	// rustls' own provider has no per-path nonce, so this server cannot negotiate multipath
+	let mut server = server::Config::new(Arc::new(config));
+	server.transport.max_paths = None;
+	let mut pair = Pair::new(Default::default(), server);
 
 	info!("connecting");
 	let client_ch = pair.begin_connect(client_config());
@@ -1322,7 +1326,7 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 	let _guard = subscribe();
 	let server = Endpoint::new(
 		endpoint::Config {
-			server: Some(server_config()),
+			server: Some(one_path_server_config()),
 			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 			..Default::default()
 		},
@@ -1353,7 +1357,7 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let _guard = subscribe();
 	let limit = 64 << 10;
-	let mut server_config = server_config();
+	let mut server_config = one_path_server_config();
 	server_config.incoming_buffer_size = limit;
 	let server = Endpoint::new(
 		endpoint::Config {
@@ -2481,7 +2485,7 @@ fn migration() {
 		.captured_packets
 		.iter()
 		.filter(|payload| {
-			frame::Iter::new(Bytes::copy_from_slice(payload))
+			frame::Iter::new(Bytes::copy_from_slice(payload), true)
 				.unwrap()
 				.any(|frame| matches!(frame, Ok(Frame::PathChallenge(_))))
 		})
@@ -2748,9 +2752,9 @@ fn zero_length_cid() {
 			cid_generator: Some(Arc::new(cid_generator_factory)),
 			..endpoint::Config::default()
 		},
-		server_config(),
+		one_path_server_config(),
 	);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
 	// Ensure we can reconnect after a previous connection is cleaned up
 	info!("closing");
 	pair.client
@@ -2764,7 +2768,7 @@ fn zero_length_cid() {
 		.get_mut(&server_ch)
 		.unwrap()
 		.close(pair.time, VarInt(42), String::new());
-	pair.connect();
+	pair.connect_with(one_path_client_config());
 }
 
 #[test]
@@ -4178,7 +4182,7 @@ fn client_probe_acknowledges_ack_only_initial() {
 	let mut ranges = crate::range_set::ArrayRangeSet::new();
 	ranges.insert(0..1);
 	let mut ack = Vec::new();
-	frame::Ack::encode(0, &ranges, None, false, &mut ack);
+	frame::Ack::encode(None, 0, &ranges, None, false, &mut ack);
 	let now = pair.time;
 	let packet = pair
 		.server_conn_mut(server_ch)
@@ -4257,9 +4261,14 @@ fn probe_through_outage(
 
 /// Connect `pair` over a 20 ms RTT, the client's last packet a PING whose ACK it has, so no
 /// packet the server sends after it acknowledges anything new
-fn settled_pair(mut pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn settled_pair(pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	settled_pair_with(pair, client_config())
+}
+
+/// [`settled_pair`], connecting with `config`
+fn settled_pair_with(mut pair: Pair, config: client::Config) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(config);
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));
 	pair.drive();
 	pair.client_conn_mut(client_ch).ping();
@@ -4506,13 +4515,16 @@ fn an_unprotected_packet_does_not_bring_the_probe_forward() {
 	let _guard = subscribe();
 	// Without connection IDs, a forged packet reaches the connection by its address alone.
 	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
-	let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(
-		endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
-			..endpoint::Config::default()
-		},
-		server_config(),
-	));
+	let (mut pair, client_ch, server_ch) = settled_pair_with(
+		Pair::new(
+			endpoint::Config {
+				cid_generator: Some(Arc::new(cids)),
+				..endpoint::Config::default()
+			},
+			one_path_server_config(),
+		),
+		one_path_client_config(),
+	);
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
@@ -4809,7 +4821,7 @@ fn server_acks_client_ack_only_handshake_packet() {
 		let mut ranges = crate::range_set::ArrayRangeSet::new();
 		ranges.insert(0..largest + 1);
 		let mut ack = Vec::new();
-		frame::Ack::encode(0, &ranges, None, false, &mut ack);
+		frame::Ack::encode(None, 0, &ranges, None, false, &mut ack);
 		let now = pair.time;
 		let packet = pair
 			.client_conn_mut(client_ch)
@@ -5676,7 +5688,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
-	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into())
+	let mut frames = frame::Iter::new(pair.client.captured_packets.remove(0).into(), true)
 		.unwrap()
 		.collect::<Result<Vec<_>, _>>()
 		.unwrap();
@@ -5702,7 +5714,7 @@ fn immediate_ack_triggers_ack() {
 
 	let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
 
-	pair.client_conn_mut(client_ch).immediate_ack();
+	pair.client_conn_mut(client_ch).immediate_ack(crate::path::Id::ZERO);
 	pair.drive_client(); // Send immediate ack
 	pair.drive_server(); // Process immediate ack
 	pair.drive_client(); // Give the client a chance to process the ack
@@ -7030,7 +7042,7 @@ fn application_close_in_initial_is_rejected() {
 	partial.finish(
 		&mut packet,
 		keys.header.local.as_ref(),
-		Some((0, keys.packet.local.as_ref())),
+		Some((crate::path::Id::ZERO, 0, keys.packet.local.as_ref())),
 	);
 
 	let event = client.handle(
@@ -7849,7 +7861,7 @@ fn late_prior_path_ack_keeps_later_ce() {
 		ranges.insert_one(largest);
 		let counts = pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data);
 		let mut payload = Vec::new();
-		frame::Ack::encode(0, &ranges, Some(&counts), false, &mut payload);
+		frame::Ack::encode(None, 0, &ranges, Some(&counts), false, &mut payload);
 		let packet = pair
 			.client_conn_mut(client_ch)
 			.forge_packet(now, SpaceId::Data, &payload);

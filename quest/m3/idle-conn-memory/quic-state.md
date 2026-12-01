@@ -30,7 +30,11 @@ as a crash there rather than in production.
 The connection is now `Conn<R: Route>` (`rs/kuic/src/connection/mod.rs`),
 and the layout test in `rs/kuic/src/connection/route.rs` holds the one-path
 route to a size ceiling, so this change lowers that ceiling to the size it
-measures.
+measures. The many-path route
+([moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)) already keeps
+path 0's Initial and Handshake packet number spaces in one box, freed once
+the handshake is confirmed (`spaces::Spaces`), a pattern the packet spaces
+here can follow on both routes.
 
 The maintainer chose (2026-11-28) to do this as its own work after the 0.22.0
 cut, not in #9827 and not dropped.
@@ -50,7 +54,3 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 - moq-dev/moq: the `0.22.0` release ships; the maintainer deferred this work past
   the cut. Check that the cut merged into `release`: `git show
   origin/release:rs/moq-net/Cargo.toml` reads `version = "0.22.0"` or later.
-
-## Related
-
-- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - puts per-path spaces behind the route, with the handshake pair boxed on path 0: the same `Spaces` seam, so whichever of the two lands second builds on the first's type

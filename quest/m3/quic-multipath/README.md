@@ -136,7 +136,7 @@ and an outside review of both):
   (rejected: everything in PR 9897; a new PR replacing it). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
-  [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
+  [PR 9897](https://github.com/moq-dev/moq/pull/9897) carries that gate.
 - **Measurement.** ✅ for now, the baseline below (rejected: the frozen
   `e88299b48` baseline; instruction counts alone).
 
@@ -147,6 +147,33 @@ PR, [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021): a rule
 for every kuic change in `rs/kuic/AGENTS.md`, one command for it, and the
 nightly hardware series as a separate quest (rejected: landing that series
 with this plan).
+
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806)):
+
+- **One-path route.** ✅ PR 9897 lands once reviewed with its one-path pass
+  as it stands, and [a layout quest](/quest/m3/quic-multipath/layout.md)
+  takes the cycles left (rejected: holding the PR for a layout pass). With
+  multipath off, kuic's counted instructions are at or under the merge-base
+  on every row, while the receive and handshake rows read about 2.3% and
+  4.6% more cycles per run, with more branch misses and front-end stalls
+  but no more instruction-cache refills.
+- **Negotiated budget.** ✅ a first pass: a connection that negotiated
+  multipath and runs on one path spends at most 8% more instructions per
+  packet received or sent than a one-path connection at the same commit,
+  at a path limit of 1 or 4, and per handshake 8% more at a limit of 1 and
+  35% more at 4 (rejected: 4% per packet now). Later passes drive it down,
+  [the first](/quest/m4/quic-multipath-cost.md) to a figure of its own.
+
+These counted rows hold it, each against its one-path row in the same run
+(`sh/rs/instructions.sh`), measured as PR 9897 landed:
+
+| Negotiated row | One-path row | Budget | Limit 1 | Limit 4 |
+|---|---|---:|---:|---:|
+| `receive_lease_negotiated::paths_{1,4}/read/streams_1[packets_2]` | `receive_lease_counted::read/streams_1[packets_2]` | 8% | +7.22% | +7.47% |
+| `receive_lease_negotiated::paths_{1,4}/read/streams_16[packets_16]` | `receive_lease_counted::read/streams_16[packets_16]` | 8% | +4.45% | +4.52% |
+| `send_write_negotiated::paths_{1,4}/streams_1[bytes_16384]` | `send_write_counted::streams_1[bytes_16384]` | 8% | +5.14% | +5.13% |
+| `endpoint_handshake_negotiated::paths_{1,4}` | `endpoint_handshake::plaintext` | 8% at limit 1, 35% at 4 | +6.67% | +31.66% |
 
 What that means for a deployment:
 
@@ -225,7 +252,6 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   kuic's benches run on `fuzz::Plaintext`.
 
 The remaining children run in order:
-[the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
 

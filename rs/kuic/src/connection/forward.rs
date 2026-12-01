@@ -9,15 +9,62 @@ macro_rules! route {
 	($inner:expr, $c:ident => $body:expr) => {
 		match $inner {
 			Inner::One($c) => $body,
+			Inner::Many($c) => many(move || $body),
 		}
 	};
 }
 
+/// Run a forward's many-path arm, out of line and cold, so a one-path connection's forwards stay
+/// small and the many-path route's code stays off their pages
+#[cold]
+#[inline(never)]
+fn many<T>(f: impl FnOnce() -> T) -> T {
+	f()
+}
+
+/// Replace `inner` with what `f` makes of it, which moves it out and back in place
+///
+/// A panic in `f` aborts the process, as `inner` would be left moved out.
+fn replace_inner(inner: &mut Inner, f: impl FnOnce(Inner) -> Inner) {
+	struct Abort;
+	impl Drop for Abort {
+		fn drop(&mut self) {
+			std::process::abort();
+		}
+	}
+	let abort = Abort;
+	// SAFETY: `inner` is read once and written back before anything else can see it, and a panic
+	// in between aborts rather than unwinding past the moved-out value.
+	unsafe {
+		let old = std::ptr::read(inner);
+		std::ptr::write(inner, f(old));
+	}
+	std::mem::forget(abort);
+}
+
 impl Connection {
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
+		#[cfg(test)]
+		if args.transport_config.many_route {
+			return Self {
+				inner: Inner::Many(Box::new(Conn::new(crypto, args))),
+			};
+		}
 		Self {
 			inner: Inner::One(Conn::new(crypto, args)),
 		}
+	}
+
+	/// Whether the connection runs the many-path route
+	#[cfg(test)]
+	pub(crate) fn is_many(&self) -> bool {
+		matches!(self.inner, Inner::Many(_))
+	}
+
+	/// How many connection IDs of this end's the peer holds at once
+	#[cfg(test)]
+	pub(crate) fn peer_params_cids_limit(&self) -> u64 {
+		route!(&self.inner, c => c.peer_params.issue_cids_limit())
 	}
 
 	/// Returns the next time at which `handle_timeout` should be called
@@ -163,7 +210,32 @@ impl Connection {
 	/// (including `EndpointEvent`s and outgoing datagrams) that should be extracted through the
 	/// relevant methods.
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
-		route!(&mut self.inner, c => c.handle_event(event))
+		match &mut self.inner {
+			Inner::One(c) => {
+				if let Some(promote) = c.handle_event(event) {
+					self.promote(promote);
+				}
+			}
+			Inner::Many(c) => many(move || {
+				let promoted = c.handle_event(event);
+				debug_assert!(promoted.is_none(), "a connection moves routes once");
+			}),
+		}
+	}
+
+	/// Move the connection to the many-path route, whose packet just completed the handshake, and
+	/// hand it the rest of that packet's datagram
+	#[cold]
+	#[inline(never)]
+	fn promote(&mut self, promote: Promote) {
+		let now = promote.now;
+		replace_inner(&mut self.inner, |inner| match inner {
+			Inner::One(one) => Inner::Many(Box::new(one.into_many(now))),
+			many => many,
+		});
+		if let Inner::Many(many) = &mut self.inner {
+			many.resume(promote);
+		}
 	}
 
 	/// Process timer expirations
@@ -212,6 +284,95 @@ impl Connection {
 	/// Returns connection statistics
 	pub fn stats(&self) -> Stats {
 		route!(&self.inner, c => c.stats())
+	}
+
+	/// The statistics of path `id`, or `None` once it is freed
+	pub fn path_stats(&self, id: PathId) -> Option<PathStats> {
+		route!(&self.inner, c => c.path_stats(id))
+	}
+
+	/// Open a path from `open.local` to `open.remote`, which carries data once it validates
+	///
+	/// Only a client opens paths, once the handshake completed having negotiated multipath, as
+	/// [`Self::poll_connected`] reports. The path takes the lowest path ID both ends allow and
+	/// neither used; it waits, sending nothing, until the peer issues a connection ID for it and
+	/// the handshake is confirmed. [`Self::poll_path_event`] reports it live once its address
+	/// validates, or abandoned if that fails.
+	pub fn open_path(&mut self, now: Instant, open: crate::path::Open) -> Result<PathId, crate::path::OpenError> {
+		match &mut self.inner {
+			Inner::Many(c) => c.open_path(now, open),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::OpenError::Closed),
+			Inner::One(c) if c.side.is_server() => Err(crate::path::OpenError::NotClient),
+			_ => Err(crate::path::OpenError::NotNegotiated),
+		}
+	}
+
+	/// Change how this end wants path `id` used, telling the peer
+	pub fn set_path_status(&mut self, id: PathId, status: crate::path::Status) -> Result<(), crate::path::StatusError> {
+		match &mut self.inner {
+			Inner::Many(c) => c.set_path_status(id, status),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::StatusError::Closed),
+			_ => Err(crate::path::StatusError::NotNegotiated),
+		}
+	}
+
+	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
+	///
+	/// Errors on a path already abandoned or freed, when no other path is live to carry the
+	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
+	pub fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), crate::path::AbandonError> {
+		match &mut self.inner {
+			Inner::Many(c) => c.abandon_path(now, id),
+			Inner::One(c) if c.state.is_closed() => Err(crate::path::AbandonError::Closed),
+			// The only path is the connection's, which `close` ends
+			Inner::One(_) if id == PathId::ZERO => Err(crate::path::AbandonError::Last),
+			_ => Err(crate::path::AbandonError::Unknown),
+		}
+	}
+
+	/// Where path `id` stands, or `None` once it is freed
+	pub fn path_state(&self, id: PathId) -> Option<crate::path::State> {
+		match &self.inner {
+			Inner::Many(c) => c.path_state(id),
+			Inner::One(c) => (id == PathId::ZERO).then(|| c.first_path_state()),
+		}
+	}
+
+	/// Every path this end still holds, in ID order
+	pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+		let many = match &self.inner {
+			Inner::Many(c) => Some(c.paths()),
+			_ => None,
+		};
+		let one = many.is_none().then_some(PathId::ZERO);
+		one.into_iter().chain(many.into_iter().flatten())
+	}
+
+	/// The most paths this end keeps at once, once both ends negotiated multipath
+	pub fn max_paths(&self) -> Option<u32> {
+		match &self.inner {
+			Inner::Many(c) => c.max_paths(),
+			_ => None,
+		}
+	}
+
+	/// Wait for a path to change state, returning its latest state
+	///
+	/// A path the peer opens is reported validating, then live; every path is reported once
+	/// abandoned. Changes that come between two polls coalesce into the latest, so a path may skip
+	/// a state. Fails with why the connection was lost once every change before it is reported.
+	pub fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<crate::path::Event, Error>> {
+		match &mut self.inner {
+			Inner::Many(c) => c.poll_path_event(waiter),
+			// A one-path connection's path changes with the connection alone
+			inner => route!(inner, c => c.poll_path_error(waiter)),
+		}
+	}
+
+	/// The stateless reset token this end expects from path `id`'s peer
+	#[cfg(test)]
+	pub(crate) fn reset_token(&self, id: PathId) -> Option<crate::token::ResetToken> {
+		route!(&self.inner, c => c.reset_token(id))
 	}
 
 	/// The streams with a waiter entry, to prove the map stays bounded
@@ -438,8 +599,8 @@ impl Connection {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn immediate_ack(&mut self) {
-		route!(&mut self.inner, c => c.immediate_ack())
+	pub(crate) fn immediate_ack(&mut self, path: PathId) {
+		route!(&mut self.inner, c => c.immediate_ack(path))
 	}
 
 	/// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
@@ -596,7 +757,80 @@ impl Connection {
 	pub(super) fn one(&mut self) -> &mut Conn<One> {
 		match &mut self.inner {
 			Inner::One(c) => c,
+			_ => panic!("the connection runs the many-path route"),
 		}
+	}
+}
+
+/// What the multipath tests read and nudge; see [`Conn`]'s methods of the same names
+#[cfg(test)]
+impl Connection {
+	pub(crate) fn local_cids(&self, id: PathId) -> Option<u64> {
+		route!(&self.inner, c => c.local_cids(id))
+	}
+
+	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
+		route!(&self.inner, c => c.has_remote_cid(id))
+	}
+
+	pub(crate) fn peer_initial_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.peer_initial_max_path_id())
+	}
+
+	pub(crate) fn path_frames_in_flight(&self, id: PathId) -> usize {
+		route!(&self.inner, c => c.path_frames_in_flight(id))
+	}
+
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		route!(&self.inner, c => c.path_frames_pending())
+	}
+
+	pub(crate) fn reordering(&self, id: PathId) -> Option<u32> {
+		route!(&self.inner, c => c.reordering(id))
+	}
+
+	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.remote_max_path_id())
+	}
+
+	pub(crate) fn local_max_path_id(&self) -> Option<PathId> {
+		route!(&self.inner, c => c.local_max_path_id())
+	}
+
+	pub(crate) fn remote_status(&self, id: PathId) -> Option<crate::path::Status> {
+		route!(&self.inner, c => c.remote_status(id))
+	}
+
+	pub(crate) fn remote_cid(&self, id: PathId) -> Option<crate::ConnectionId> {
+		route!(&self.inner, c => c.remote_cid(id))
+	}
+
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	}
+
+	pub(crate) fn requeue_lost_new_token(&mut self, remote: std::net::SocketAddr) {
+		route!(&mut self.inner, c => c.requeue_lost_new_token(remote))
+	}
+
+	pub(crate) fn path_remote(&self, id: PathId) -> Option<std::net::SocketAddr> {
+		route!(&self.inner, c => c.path_remote(id))
+	}
+
+	pub(crate) fn holds_handshake_spaces(&self) -> bool {
+		route!(&self.inner, c => c.holds_handshake_spaces())
+	}
+
+	pub(crate) fn requeue_lost_status(&mut self, id: PathId) {
+		route!(&mut self.inner, c => c.requeue_lost_status(id))
+	}
+
+	pub(crate) fn force_key_update_early(&mut self) {
+		route!(&mut self.inner, c => c.force_key_update_early())
+	}
+
+	pub(crate) fn key_phase(&self) -> bool {
+		route!(&self.inner, c => c.key_phase())
 	}
 }
 

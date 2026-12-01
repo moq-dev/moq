@@ -120,6 +120,9 @@ impl Config {
 		}
 		if let Some(server) = &self.server {
 			server.transport.validate()?;
+			if server.transport.max_paths.is_some() && !server.crypto.multipath() {
+				return Err(ConfigError::Multipath);
+			}
 		}
 		Ok(())
 	}
@@ -182,6 +185,16 @@ impl Config {
 				None => Box::<HashedConnectionIdGenerator>::default(),
 			},
 		};
+
+		// RFC 10069 section 2.1: multipath needs non-empty connection IDs
+		if self
+			.server
+			.as_ref()
+			.is_some_and(|server| server.transport.max_paths.is_some())
+			&& cid_generator.cid_len() == 0
+		{
+			return Err(ConfigError::Multipath);
+		}
 
 		let resolved = Resolved {
 			provider,

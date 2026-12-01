@@ -386,6 +386,12 @@ media-features *args:
 test *args:
     {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
 
+# kuic's tests again with both ends negotiating multipath, so each single-path test also runs
+# the many-path route; a test that cannot sets its own path limit and says why.
+[positional-arguments]
+kuic-many *args:
+    KIO_DENY_HOST_TIMERS=1 KUIC_TEST_MAX_PATHS=4 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p kuic --lib "$@"
+
 # Lint benches and examples in check mode without codegen or linking.
 [positional-arguments]
 lint-targets *args:

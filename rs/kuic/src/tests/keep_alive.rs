@@ -618,7 +618,7 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, _) = pair.connect();
+	let (client_ch, _) = pair.connect_with(one_path_client_config());
 	let now = pair.time;
 	pair.client_conn_mut(client_ch)
 		.set_keep_alive(now, KeepAlive::new(SOFT, HARD))

@@ -21,6 +21,10 @@ impl crypto::ClientConfig for Limited {
 		let inner = self.0.clone().start_session(version, server_name, params)?;
 		Ok(Box::new(LimitedSession(inner)))
 	}
+
+	fn multipath(&self) -> bool {
+		self.0.multipath()
+	}
 }
 
 struct LimitedSession(Box<dyn crypto::Session>);
@@ -28,11 +32,17 @@ struct LimitedSession(Box<dyn crypto::Session>);
 struct LimitedKey(Box<dyn crypto::PacketKey>);
 
 impl crypto::PacketKey for LimitedKey {
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-		self.0.encrypt(packet, buf, header_len)
+	fn encrypt(&self, path: crate::path::Id, packet: u64, buf: &mut [u8], header_len: usize) {
+		self.0.encrypt(path, packet, buf, header_len)
 	}
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), crypto::CryptoError> {
-		self.0.decrypt(packet, header, payload)
+	fn decrypt(
+		&self,
+		path: crate::path::Id,
+		packet: u64,
+		header: &[u8],
+		payload: &mut BytesMut,
+	) -> Result<(), crypto::CryptoError> {
+		self.0.decrypt(path, packet, header, payload)
 	}
 	fn tag_len(&self) -> usize {
 		self.0.tag_len()
@@ -455,7 +465,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu = None));
+	// Zero-length connection IDs cannot carry multipath (RFC 10069 section 2.1)
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu = None;
+		t.max_paths = None;
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

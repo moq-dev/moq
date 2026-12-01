@@ -15,6 +15,7 @@ use crate::{
 	coding::{BufExt, BufMutExt},
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys, PacketKey},
 	endpoint::ConnectError,
+	path::Id as PathId,
 	server,
 	transport_parameters::TransportParameters,
 };
@@ -51,6 +52,10 @@ impl crypto::ClientConfig for Plaintext {
 	) -> Result<Box<dyn crypto::Session>, ConnectError> {
 		Ok(Box::new(Session::new(Side::Client, params)))
 	}
+
+	fn multipath(&self) -> bool {
+		true
+	}
 }
 
 impl crypto::ServerConfig for Plaintext {
@@ -68,6 +73,10 @@ impl crypto::ServerConfig for Plaintext {
 		params: &TransportParameters,
 	) -> Result<Box<dyn crypto::Session>, TransportError> {
 		Ok(Box::new(Session::new(Side::Server, params)))
+	}
+
+	fn multipath(&self) -> bool {
+		true
 	}
 }
 
@@ -228,13 +237,13 @@ impl HeaderKey for Clear {
 }
 
 impl PacketKey for Clear {
-	fn encrypt(&self, _packet: u64, buf: &mut [u8], _header_len: usize) {
+	fn encrypt(&self, _path: PathId, _packet: u64, buf: &mut [u8], _header_len: usize) {
 		let tag = buf.len() - TAG_LEN;
 		buf[tag..].fill(0);
 	}
 
 	/// Strips the tag without checking it, so a corrupted packet still reaches the frames.
-	fn decrypt(&self, _packet: u64, _header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
+	fn decrypt(&self, _path: PathId, _packet: u64, _header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
 		let len = payload.len().checked_sub(TAG_LEN).ok_or(CryptoError)?;
 		payload.truncate(len);
 		Ok(())

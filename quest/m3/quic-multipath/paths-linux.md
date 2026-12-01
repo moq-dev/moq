@@ -27,9 +27,8 @@ Recommended:
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
   platform cannot honor stops startup.
-- The session handle follows the path lifecycle enum from the
-  [protocol quest](/quest/m3/quic-multipath/core.md), and per-path stats
-  join the session's stats beside the totals.
+- The session handle follows kuic's path lifecycle (`kuic::path::State`),
+  and per-path stats join the session's stats beside the totals.
 - Every path reaches the relay that holds the connection, as the epic's
   Plan lays out. An extra path goes to the address the handshake reached,
   never to a fresh DNS answer. An interface of the other address family
@@ -70,12 +69,8 @@ one-path and negotiated publishers on one relay and report it for the head
 alone, as what a deployment pays.
 
 Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags.
-Wire: none beyond the protocol quest's.
+Wire: none beyond RFC 10069's, which kuic already speaks.
 
 ## Hosts
 
 - linux - interface selection and the namespace tests are Linux-only
-
-## Required
-
-- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes

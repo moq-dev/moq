@@ -134,6 +134,17 @@ frame_types! {
 	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-4
 	ACK_RECEIVE_TIMESTAMPS = 0x03178307,
 	ACK_RECEIVE_TIMESTAMPS_ECN = 0x03178308,
+	// https://www.rfc-editor.org/rfc/rfc10069#section-4
+	PATH_ACK = 0x3e,
+	PATH_ACK_ECN = 0x3f,
+	PATH_ABANDON = 0x3e75,
+	PATH_STATUS_BACKUP = 0x3e76,
+	PATH_STATUS_AVAILABLE = 0x3e77,
+	PATH_NEW_CONNECTION_ID = 0x3e78,
+	PATH_RETIRE_CONNECTION_ID = 0x3e79,
+	MAX_PATH_ID = 0x3e7a,
+	PATHS_BLOCKED = 0x3e7b,
+	PATH_CIDS_BLOCKED = 0x3e7c,
 	// DATAGRAM
 }
 
@@ -145,19 +156,42 @@ pub(crate) enum Frame {
 	Padding,
 	Ping,
 	Ack(Ack),
+	/// A PATH_ACK, boxed so the path a frame names leaves `Frame` the size every ACK has
+	PathAck {
+		path: VarInt,
+		ack: Box<Ack>,
+	},
 	ResetStream(ResetStream),
 	StopSending(StopSending),
 	Crypto(Crypto),
 	NewToken(NewToken),
 	Stream(Stream),
 	MaxData(VarInt),
-	MaxStreamData { id: StreamId, offset: u64 },
-	MaxStreams { dir: Dir, count: u64 },
-	DataBlocked { offset: u64 },
-	StreamDataBlocked { id: StreamId, offset: u64 },
-	StreamsBlocked { dir: Dir, limit: u64 },
+	MaxStreamData {
+		id: StreamId,
+		offset: u64,
+	},
+	MaxStreams {
+		dir: Dir,
+		count: u64,
+	},
+	DataBlocked {
+		offset: u64,
+	},
+	StreamDataBlocked {
+		id: StreamId,
+		offset: u64,
+	},
+	StreamsBlocked {
+		dir: Dir,
+		limit: u64,
+	},
 	NewConnectionId(NewConnectionId),
-	RetireConnectionId { sequence: u64 },
+	/// RETIRE_CONNECTION_ID, or PATH_RETIRE_CONNECTION_ID when it names a path
+	RetireConnectionId {
+		path: Option<VarInt>,
+		sequence: u64,
+	},
 	PathChallenge(u64),
 	PathResponse(u64),
 	Close(Close),
@@ -165,6 +199,14 @@ pub(crate) enum Frame {
 	AckFrequency(AckFrequency),
 	ImmediateAck,
 	HandshakeDone,
+	PathAbandon(PathAbandon),
+	PathStatus(PathStatus),
+	MaxPathId(VarInt),
+	PathsBlocked(VarInt),
+	PathCidsBlocked {
+		path: VarInt,
+		next: VarInt,
+	},
 }
 
 impl Frame {
@@ -185,12 +227,12 @@ impl Frame {
 			StreamsBlocked { dir: Dir::Bi, .. } => FrameType::STREAMS_BLOCKED_BIDI,
 			StreamsBlocked { dir: Dir::Uni, .. } => FrameType::STREAMS_BLOCKED_UNI,
 			StopSending { .. } => FrameType::STOP_SENDING,
-			RetireConnectionId { .. } => FrameType::RETIRE_CONNECTION_ID,
-			Ack(x) => match (x.ecn.is_some(), x.timestamps.is_some()) {
-				(false, false) => FrameType::ACK,
-				(true, false) => FrameType::ACK_ECN,
-				(false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
-				(true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
+			RetireConnectionId { path: None, .. } => FrameType::RETIRE_CONNECTION_ID,
+			RetireConnectionId { path: Some(_), .. } => FrameType::PATH_RETIRE_CONNECTION_ID,
+			Ack(x) => x.ty(),
+			PathAck { ack, .. } => match ack.ecn {
+				None => FrameType::PATH_ACK,
+				Some(_) => FrameType::PATH_ACK_ECN,
 			},
 			Stream(x) => {
 				let mut ty = *STREAM_TYS.start();
@@ -204,18 +246,29 @@ impl Frame {
 			}
 			PathChallenge(_) => FrameType::PATH_CHALLENGE,
 			PathResponse(_) => FrameType::PATH_RESPONSE,
-			NewConnectionId { .. } => FrameType::NEW_CONNECTION_ID,
+			NewConnectionId(x) => match x.path {
+				None => FrameType::NEW_CONNECTION_ID,
+				Some(_) => FrameType::PATH_NEW_CONNECTION_ID,
+			},
 			Crypto(_) => FrameType::CRYPTO,
 			NewToken(_) => FrameType::NEW_TOKEN,
 			Datagram(_) => FrameType(*DATAGRAM_TYS.start()),
 			AckFrequency(_) => FrameType::ACK_FREQUENCY,
 			ImmediateAck => FrameType::IMMEDIATE_ACK,
 			HandshakeDone => FrameType::HANDSHAKE_DONE,
+			PathAbandon(_) => FrameType::PATH_ABANDON,
+			PathStatus(x) => x.ty(),
+			MaxPathId(_) => FrameType::MAX_PATH_ID,
+			PathsBlocked(_) => FrameType::PATHS_BLOCKED,
+			PathCidsBlocked { .. } => FrameType::PATH_CIDS_BLOCKED,
 		}
 	}
 
 	pub(crate) fn is_ack_eliciting(&self) -> bool {
-		!matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
+		!matches!(
+			*self,
+			Self::Ack(_) | Self::PathAck { .. } | Self::Padding | Self::Close(_)
+		)
 	}
 }
 
@@ -394,25 +447,36 @@ impl<'a> IntoIterator for &'a Ack {
 }
 
 impl Ack {
-	/// Writes the frame, leaving the Receive Timestamps field to [`ReceiveTimestamps::encode`]
-	/// when `timestamps` makes it an ACK_RECEIVE_TIMESTAMPS frame
+	/// Writes the frame, a PATH_ACK when it names a `path`, leaving the Receive Timestamps field
+	/// to [`ReceiveTimestamps::encode`] when `timestamps` makes it an ACK_RECEIVE_TIMESTAMPS frame,
+	/// which a PATH_ACK never is
 	pub(crate) fn encode<W: BufMut>(
+		path: Option<crate::path::Id>,
 		delay: u64,
 		ranges: &ArrayRangeSet,
 		ecn: Option<&EcnCounts>,
 		timestamps: bool,
 		buf: &mut W,
 	) {
+		debug_assert!(
+			path.is_none() || !timestamps,
+			"a PATH_ACK carries no receive timestamps"
+		);
 		let mut rest = ranges.iter().rev();
 		let first = rest.next().unwrap();
 		let largest = first.end - 1;
 		let first_size = first.end - first.start;
-		buf.write(match (ecn.is_some(), timestamps) {
-			(false, false) => FrameType::ACK,
-			(true, false) => FrameType::ACK_ECN,
-			(false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
-			(true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
+		buf.write(match (path.is_some(), ecn.is_some(), timestamps) {
+			(true, false, _) => FrameType::PATH_ACK,
+			(true, true, _) => FrameType::PATH_ACK_ECN,
+			(false, false, false) => FrameType::ACK,
+			(false, true, false) => FrameType::ACK_ECN,
+			(false, false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
+			(false, true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
 		});
+		if let Some(path) = path {
+			buf.write_var(path.index().into());
+		}
 		buf.write_var(largest);
 		buf.write_var(delay);
 		buf.write_var(ranges.len() as u64 - 1);
@@ -431,6 +495,15 @@ impl Ack {
 
 	pub(crate) fn iter(&self) -> AckIter<'_> {
 		self.into_iter()
+	}
+
+	fn ty(&self) -> FrameType {
+		match (self.ecn.is_some(), self.timestamps.is_some()) {
+			(false, false) => FrameType::ACK,
+			(true, false) => FrameType::ACK_ECN,
+			(false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
+			(true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
+		}
 	}
 
 	/// The ACK Delay in microseconds, given the sender's `ack_delay_exponent`, saturating so a huge
@@ -682,10 +755,14 @@ impl NewToken {
 pub(crate) struct Iter {
 	bytes: Bytes,
 	last_ty: Option<FrameType>,
+	/// Whether RFC 10069's frames decode, rather than fail as unknown types
+	multipath: bool,
 }
 
 impl Iter {
-	pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
+	/// The frames of `payload`, where RFC 10069's decode only if `multipath` was negotiated: to a
+	/// connection without it they are unknown frame types
+	pub(crate) fn new(payload: Bytes, multipath: bool) -> Result<Self, TransportError> {
 		if payload.is_empty() {
 			// "An endpoint MUST treat receipt of a packet containing no frames as a
 			// connection error of type PROTOCOL_VIOLATION."
@@ -696,7 +773,19 @@ impl Iter {
 		Ok(Self {
 			bytes: payload,
 			last_ty: None,
+			multipath,
 		})
+	}
+
+	/// The path ID, or path ID limit, that every multipath frame starts with
+	///
+	/// Checked here rather than per frame, so the frames of a connection without multipath pay
+	/// nothing for it.
+	fn path_field(&mut self) -> Result<VarInt, IterErr> {
+		if !self.multipath {
+			return Err(IterErr::InvalidFrameId);
+		}
+		Ok(self.bytes.get()?)
 	}
 
 	/// Decode the next frame and report its encoded size, including its header.
@@ -782,23 +871,36 @@ impl Iter {
 				error_code: self.bytes.get()?,
 			}),
 			FrameType::RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+				path: None,
+				sequence: self.bytes.get_var()?,
+			},
+			FrameType::PATH_RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+				path: Some(self.path_field()?),
 				sequence: self.bytes.get_var()?,
 			},
 			FrameType::ACK
 			| FrameType::ACK_ECN
 			| FrameType::ACK_RECEIVE_TIMESTAMPS
-			| FrameType::ACK_RECEIVE_TIMESTAMPS_ECN => {
+			| FrameType::ACK_RECEIVE_TIMESTAMPS_ECN
+			| FrameType::PATH_ACK
+			| FrameType::PATH_ACK_ECN => {
+				let path = match ty {
+					FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => Some(self.path_field()?),
+					_ => None,
+				};
 				let largest = self.bytes.get_var()?;
 				let delay = self.bytes.get_var()?;
 				let extra_blocks = self.bytes.get_var()?;
 				let n = scan_ack_blocks(&self.bytes, largest, extra_blocks)?;
 				let additional = self.bytes.split_to(n);
 				let ecn = match ty {
-					FrameType::ACK_ECN | FrameType::ACK_RECEIVE_TIMESTAMPS_ECN => Some(EcnCounts {
-						ect0: self.bytes.get_var()?,
-						ect1: self.bytes.get_var()?,
-						ce: self.bytes.get_var()?,
-					}),
+					FrameType::ACK_ECN | FrameType::ACK_RECEIVE_TIMESTAMPS_ECN | FrameType::PATH_ACK_ECN => {
+						Some(EcnCounts {
+							ect0: self.bytes.get_var()?,
+							ect1: self.bytes.get_var()?,
+							ce: self.bytes.get_var()?,
+						})
+					}
 					_ => None,
 				};
 				let timestamps = match ty {
@@ -808,17 +910,28 @@ impl Iter {
 					}
 					_ => None,
 				};
-				Frame::Ack(Ack {
+				let ack = Ack {
 					delay,
 					largest,
 					additional,
 					ecn,
 					timestamps,
-				})
+				};
+				match path {
+					None => Frame::Ack(ack),
+					Some(path) => Frame::PathAck {
+						path,
+						ack: Box::new(ack),
+					},
+				}
 			}
 			FrameType::PATH_CHALLENGE => Frame::PathChallenge(self.bytes.get()?),
 			FrameType::PATH_RESPONSE => Frame::PathResponse(self.bytes.get()?),
-			FrameType::NEW_CONNECTION_ID => {
+			FrameType::NEW_CONNECTION_ID | FrameType::PATH_NEW_CONNECTION_ID => {
+				let path = match ty {
+					FrameType::PATH_NEW_CONNECTION_ID => Some(self.path_field()?),
+					_ => None,
+				};
 				let sequence = self.bytes.get_var()?;
 				let retire_prior_to = self.bytes.get_var()?;
 				if retire_prior_to > sequence {
@@ -840,6 +953,7 @@ impl Iter {
 				let mut reset_token = [0; RESET_TOKEN_SIZE];
 				self.bytes.copy_to_slice(&mut reset_token);
 				Frame::NewConnectionId(NewConnectionId {
+					path,
 					sequence,
 					retire_prior_to,
 					id,
@@ -861,6 +975,24 @@ impl Iter {
 				reordering_threshold: self.bytes.get()?,
 			}),
 			FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+			FrameType::PATH_ABANDON => Frame::PathAbandon(PathAbandon {
+				path: self.path_field()?,
+				error_code: self.bytes.get()?,
+			}),
+			FrameType::PATH_STATUS_AVAILABLE | FrameType::PATH_STATUS_BACKUP => Frame::PathStatus(PathStatus {
+				path: self.path_field()?,
+				sequence: self.bytes.get()?,
+				status: match ty {
+					FrameType::PATH_STATUS_BACKUP => crate::path::Status::Backup,
+					_ => crate::path::Status::Available,
+				},
+			}),
+			FrameType::MAX_PATH_ID => Frame::MaxPathId(self.path_field()?),
+			FrameType::PATHS_BLOCKED => Frame::PathsBlocked(self.path_field()?),
+			FrameType::PATH_CIDS_BLOCKED => Frame::PathCidsBlocked {
+				path: self.path_field()?,
+				next: self.bytes.get()?,
+			},
 			_ => {
 				if let Some(s) = ty.stream() {
 					Frame::Stream(Stream {
@@ -1077,6 +1209,9 @@ impl StopSending {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct NewConnectionId {
+	/// The path it is issued for, which makes it a PATH_NEW_CONNECTION_ID, or `None` for path 0's
+	/// NEW_CONNECTION_ID
+	pub(crate) path: Option<VarInt>,
 	pub(crate) sequence: u64,
 	pub(crate) retire_prior_to: u64,
 	pub(crate) id: ConnectionId,
@@ -1085,7 +1220,13 @@ pub(crate) struct NewConnectionId {
 
 impl NewConnectionId {
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
-		out.write(FrameType::NEW_CONNECTION_ID);
+		match self.path {
+			None => out.write(FrameType::NEW_CONNECTION_ID),
+			Some(path) => {
+				out.write(FrameType::PATH_NEW_CONNECTION_ID);
+				out.write(path);
+			}
+		}
 		out.write_var(self.sequence);
 		out.write_var(self.retire_prior_to);
 		out.write(self.id.len() as u8);
@@ -1095,11 +1236,89 @@ impl NewConnectionId {
 }
 
 impl FrameStruct for NewConnectionId {
-	const SIZE_BOUND: usize = 1 + 8 + 8 + 1 + MAX_CID_SIZE + RESET_TOKEN_SIZE;
+	// A PATH_NEW_CONNECTION_ID's two-byte type and its path ID
+	const SIZE_BOUND: usize = 2 + 8 + 8 + 8 + 1 + MAX_CID_SIZE + RESET_TOKEN_SIZE;
 }
 
-/// Smallest number of bytes this type of frame is guaranteed to fit within.
-pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 9;
+/// Smallest number of bytes a RETIRE_CONNECTION_ID or a PATH_RETIRE_CONNECTION_ID is
+/// guaranteed to fit within
+pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 2 + 8 + 8;
+
+/// Writes a RETIRE_CONNECTION_ID, or a PATH_RETIRE_CONNECTION_ID when it names a `path`
+pub(crate) fn encode_retire_connection_id<W: BufMut>(path: Option<VarInt>, sequence: u64, out: &mut W) {
+	match path {
+		None => out.write(FrameType::RETIRE_CONNECTION_ID),
+		Some(path) => {
+			out.write(FrameType::PATH_RETIRE_CONNECTION_ID);
+			out.write(path);
+		}
+	}
+	out.write_var(sequence);
+}
+
+/// A PATH_ABANDON frame
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct PathAbandon {
+	pub(crate) path: VarInt,
+	pub(crate) error_code: VarInt,
+}
+
+impl FrameStruct for PathAbandon {
+	const SIZE_BOUND: usize = 2 + 8 + 8;
+}
+
+impl PathAbandon {
+	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+		out.write(FrameType::PATH_ABANDON);
+		out.write(self.path);
+		out.write(self.error_code);
+	}
+}
+
+/// A PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP frame
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct PathStatus {
+	pub(crate) path: VarInt,
+	pub(crate) sequence: VarInt,
+	pub(crate) status: crate::path::Status,
+}
+
+impl FrameStruct for PathStatus {
+	const SIZE_BOUND: usize = 2 + 8 + 8;
+}
+
+impl PathStatus {
+	fn ty(&self) -> FrameType {
+		match self.status {
+			crate::path::Status::Available => FrameType::PATH_STATUS_AVAILABLE,
+			crate::path::Status::Backup => FrameType::PATH_STATUS_BACKUP,
+		}
+	}
+
+	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
+		out.write(self.ty());
+		out.write(self.path);
+		out.write(self.sequence);
+	}
+}
+
+/// Smallest number of bytes a MAX_PATH_ID, PATHS_BLOCKED, or PATH_CIDS_BLOCKED frame is
+/// guaranteed to fit within
+pub(crate) const PATH_LIMIT_SIZE_BOUND: usize = 2 + 8 + 8;
+
+/// Writes a MAX_PATH_ID or PATHS_BLOCKED frame naming `max`
+pub(crate) fn encode_path_limit<W: BufMut>(ty: FrameType, max: VarInt, out: &mut W) {
+	debug_assert!(ty == FrameType::MAX_PATH_ID || ty == FrameType::PATHS_BLOCKED);
+	out.write(ty);
+	out.write(max);
+}
+
+/// Writes a PATH_CIDS_BLOCKED frame
+pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: VarInt, next: VarInt, out: &mut W) {
+	out.write(FrameType::PATH_CIDS_BLOCKED);
+	out.write(path);
+	out.write(next);
+}
 
 /// An unreliable datagram
 #[derive(Debug, Clone)]
@@ -1199,7 +1418,7 @@ mod test {
 	use assert_matches::assert_matches;
 
 	fn frames(buf: Vec<u8>) -> Vec<Frame> {
-		Iter::new(Bytes::from(buf))
+		Iter::new(Bytes::from(buf), true)
 			.unwrap()
 			.collect::<Result<Vec<_>, _>>()
 			.unwrap()
@@ -1207,7 +1426,7 @@ mod test {
 
 	#[test]
 	fn padding_runs_decode_as_one_frame() {
-		let mut iter = Iter::new(Bytes::from_static(&[0, 0, 0, 0x01, 0, 0])).unwrap();
+		let mut iter = Iter::new(Bytes::from_static(&[0, 0, 0, 0x01, 0, 0]), false).unwrap();
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Padding), 3)));
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Ping), 1)));
 		assert_matches!(iter.next_with_size(), Some((Ok(Frame::Padding), 2)));
@@ -1341,7 +1560,7 @@ mod test {
 			(87, 300),
 		];
 		let mut buf = Vec::new();
-		Ack::encode(0, &ranges, None, true, &mut buf);
+		Ack::encode(None, 0, &ranges, None, true, &mut buf);
 		let header = buf.len();
 		assert_eq!(
 			ReceiveTimestamps::encode(100, received.iter().copied(), usize::MAX, &mut buf),
@@ -1381,7 +1600,7 @@ mod test {
 		ranges.insert_one(0);
 		for (delay, exponent, micros) in [(100, 3, 800), (1 << 61, 3, u64::MAX), (VarInt::MAX.0, 20, u64::MAX)] {
 			let mut buf = Vec::new();
-			Ack::encode(delay, &ranges, None, false, &mut buf);
+			Ack::encode(None, delay, &ranges, None, false, &mut buf);
 			let frames = frames(buf);
 			let [Frame::Ack(ack)] = &frames[..] else {
 				panic!("incorrect frames {frames:?}");
@@ -1403,7 +1622,10 @@ mod test {
 			// Largest 10, no delay, one range of one packet
 			buf.extend_from_slice(&[10, 0, 0, 0]);
 			buf.extend_from_slice(field);
-			assert!(Iter::new(buf.into()).unwrap().next().unwrap().is_err(), "{field:?}");
+			assert!(
+				Iter::new(buf.into(), true).unwrap().next().unwrap().is_err(),
+				"{field:?}"
+			);
 		}
 	}
 
@@ -1420,7 +1642,7 @@ mod test {
 			ect1: 24,
 			ce: 12,
 		};
-		Ack::encode(42, &ranges, Some(&ECN), false, &mut buf);
+		Ack::encode(None, 42, &ranges, Some(&ECN), false, &mut buf);
 		let frames = frames(buf);
 		assert_eq!(frames.len(), 1);
 		match &frames[0] {
@@ -1474,6 +1696,166 @@ mod test {
 		}
 	}
 
+	/// Each RFC 10069 frame decodes to what was encoded, naming its path
+	#[test]
+	fn multipath_coding() {
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert(3..9);
+		ranges.insert(12..13);
+		let ecn = EcnCounts {
+			ect0: 4,
+			ect1: 0,
+			ce: 1,
+		};
+		let path = crate::path::Id(7);
+		let mut buf = Vec::new();
+		Ack::encode(Some(path), 3, &ranges, Some(&ecn), false, &mut buf);
+		Ack::encode(Some(path), 3, &ranges, None, false, &mut buf);
+		NewConnectionId {
+			path: Some(VarInt(7)),
+			sequence: 2,
+			retire_prior_to: 1,
+			id: ConnectionId::new(&[0xab; 8]),
+			reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
+		}
+		.encode(&mut buf);
+		encode_retire_connection_id(Some(VarInt(7)), 1, &mut buf);
+		PathAbandon {
+			path: VarInt(7),
+			error_code: VarInt(0x3e),
+		}
+		.encode(&mut buf);
+		for status in [crate::path::Status::Backup, crate::path::Status::Available] {
+			PathStatus {
+				path: VarInt(7),
+				sequence: VarInt(5),
+				status,
+			}
+			.encode(&mut buf);
+		}
+		encode_path_limit(FrameType::MAX_PATH_ID, VarInt(9), &mut buf);
+		encode_path_limit(FrameType::PATHS_BLOCKED, VarInt(4), &mut buf);
+		encode_path_cids_blocked(VarInt(7), VarInt(3), &mut buf);
+
+		let frames = frames(buf);
+		assert_eq!(frames.len(), 10);
+		for (i, frame) in frames[..2].iter().enumerate() {
+			let Frame::PathAck { path, ack } = frame else {
+				panic!("incorrect frame {frame:?}")
+			};
+			assert_eq!(*path, VarInt(7));
+			assert_eq!(ack.ecn, (i == 0).then_some(ecn));
+			assert_eq!(ack.iter().collect::<Vec<_>>(), [12..=12, 3..=8]);
+			assert!(!frame.is_ack_eliciting());
+		}
+		assert_matches!(
+			&frames[2],
+			Frame::NewConnectionId(NewConnectionId {
+				path: Some(VarInt(7)),
+				sequence: 2,
+				retire_prior_to: 1,
+				..
+			})
+		);
+		assert_matches!(
+			&frames[3],
+			Frame::RetireConnectionId {
+				path: Some(VarInt(7)),
+				sequence: 1
+			}
+		);
+		assert_matches!(
+			&frames[4],
+			Frame::PathAbandon(PathAbandon {
+				path: VarInt(7),
+				error_code: VarInt(0x3e)
+			})
+		);
+		assert_matches!(
+			&frames[5],
+			Frame::PathStatus(PathStatus {
+				status: crate::path::Status::Backup,
+				sequence: VarInt(5),
+				..
+			})
+		);
+		assert_matches!(
+			&frames[6],
+			Frame::PathStatus(PathStatus {
+				status: crate::path::Status::Available,
+				..
+			})
+		);
+		assert_matches!(&frames[7], Frame::MaxPathId(VarInt(9)));
+		assert_matches!(&frames[8], Frame::PathsBlocked(VarInt(4)));
+		assert_matches!(
+			&frames[9],
+			Frame::PathCidsBlocked {
+				path: VarInt(7),
+				next: VarInt(3)
+			}
+		);
+		assert!(frames[2..].iter().all(Frame::is_ack_eliciting));
+	}
+
+	/// Without multipath, each of RFC 10069's frames is an unknown type, while the RFC 9000 frames
+	/// that share their shape still decode
+	#[test]
+	fn multipath_frames_need_multipath() {
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert(0..1);
+		let cid = |path| NewConnectionId {
+			path,
+			sequence: 1,
+			retire_prior_to: 0,
+			id: ConnectionId::new(&[0xab; 8]),
+			reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
+		};
+		let encoded = |encode: &dyn Fn(&mut Vec<u8>)| {
+			let mut buf = Vec::new();
+			encode(&mut buf);
+			Bytes::from(buf)
+		};
+		let decodes = |buf: &Bytes| Iter::new(buf.clone(), false).unwrap().all(|f| f.is_ok());
+
+		let plain = [
+			encoded(&|buf| Ack::encode(None, 0, &ranges, None, false, buf)),
+			encoded(&|buf| cid(None).encode(buf)),
+			encoded(&|buf| encode_retire_connection_id(None, 0, buf)),
+			encoded(&|buf| FrameType::PING.encode(buf)),
+		];
+		assert!(plain.iter().all(decodes));
+
+		let path = Some(crate::path::Id(1));
+		let multipath = [
+			encoded(&|buf| Ack::encode(path, 0, &ranges, None, false, buf)),
+			encoded(&|buf| cid(Some(VarInt(1))).encode(buf)),
+			encoded(&|buf| encode_retire_connection_id(Some(VarInt(1)), 0, buf)),
+			encoded(&|buf| {
+				PathAbandon {
+					path: VarInt(1),
+					error_code: VarInt(0),
+				}
+				.encode(buf)
+			}),
+			encoded(&|buf| {
+				PathStatus {
+					path: VarInt(1),
+					sequence: VarInt(0),
+					status: crate::path::Status::Backup,
+				}
+				.encode(buf)
+			}),
+			encoded(&|buf| encode_path_limit(FrameType::MAX_PATH_ID, VarInt(1), buf)),
+			encoded(&|buf| encode_path_limit(FrameType::PATHS_BLOCKED, VarInt(1), buf)),
+			encoded(&|buf| encode_path_cids_blocked(VarInt(1), VarInt(0), buf)),
+		];
+		for buf in &multipath {
+			assert!(!decodes(buf), "{buf:x?}");
+			assert!(Iter::new(buf.clone(), true).unwrap().all(|f| f.is_ok()), "{buf:x?}");
+		}
+	}
+
 	#[test]
 	fn immediate_ack_coding() {
 		let mut buf = Vec::new();
@@ -1508,7 +1890,7 @@ mod test {
 		let mut out = Vec::new();
 		datagram.encode(&mut out);
 		assert_eq!(out.len(), datagram.size());
-		let frame = Iter::new(Bytes::from(out)).unwrap().next().unwrap().unwrap();
+		let frame = Iter::new(Bytes::from(out), true).unwrap().next().unwrap().unwrap();
 		let Frame::Datagram(frame) = frame else {
 			panic!("{frame:?}")
 		};

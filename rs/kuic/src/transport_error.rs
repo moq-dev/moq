@@ -86,6 +86,12 @@ impl From<Code> for u64 {
 	}
 }
 
+impl From<Code> for crate::VarInt {
+	fn from(x: Code) -> Self {
+		Self::from_u64(x.0).expect("error codes are varints")
+	}
+}
+
 macro_rules! errors {
     {$($name:ident($val:expr) $desc:expr;)*} => {
         #[allow(non_snake_case, unused, reason = "constructors are named after the wire codes, and not every code is raised")]
@@ -142,4 +148,8 @@ errors! {
 	KEY_UPDATE_ERROR(0xE) "key update error";
 	AEAD_LIMIT_REACHED(0xF) "the endpoint has reached the confidentiality or integrity limit for the AEAD algorithm";
 	NO_VIABLE_PATH(0x10) "no viable network path exists";
+	APPLICATION_ABANDON_PATH(0x3e) "the path is abandoned at the application's request";
+	PATH_RESOURCE_LIMIT_REACHED(0x3e75) "the path is abandoned for lack of resources to maintain it";
+	PATH_UNSTABLE_OR_POOR(0x3e76) "the path is abandoned as unstable or poor";
+	NO_CID_AVAILABLE_FOR_PATH(0x3e77) "the path is abandoned for lack of a connection ID";
 }

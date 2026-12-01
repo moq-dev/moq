@@ -10,7 +10,7 @@ fn sent_ack_frequency(pair: &mut Pair, drive: impl FnOnce(&mut Pair)) -> Vec<fra
 	pair.server.capture_inbound_packets = false;
 	let mut sent = Vec::new();
 	for payload in mem::take(&mut pair.server.captured_packets) {
-		for frame in frame::Iter::new(payload.into()).unwrap() {
+		for frame in frame::Iter::new(payload.into(), true).unwrap() {
 			if let Frame::AckFrequency(frame) = frame.unwrap() {
 				sent.push(frame);
 			}
