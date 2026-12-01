@@ -78,7 +78,7 @@
 mod include_tests;
 mod routes;
 
-pub use routes::Request;
+pub use routes::{READY_TIMEOUT, Request};
 
 use std::collections::HashMap;
 use std::pin::Pin;

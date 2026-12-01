@@ -21,7 +21,7 @@ const MP4: &str = "video/mp4";
 
 /// How long a rendition lookup waits for the catalog (and its first HLS records) to
 /// populate.
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A broadcast nothing serves, with no ended tail lingering.
 const NOT_LIVE: &str = "broadcast not live";
