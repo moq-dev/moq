@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy } from "@moq/hang/container";
-import { Group, Errors as NetError, Origin, Path, Time } from "@moq/net";
+import { Group, Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../../../../../js/watch/src/broadcast.ts";
 import { arrivals, Capture, format } from "./capture.ts";
@@ -248,7 +248,7 @@ test("closing the observer waits for in-flight groups and keeps their decode fai
 });
 
 test("a reset group truncates its arrivals without failing capture", async () => {
-	const error = await captureGroupEnd((group) => group.abort(new NetError.TooFarBehind()));
+	const error = await captureGroupEnd((group) => group.abort());
 	expect(error).toBeUndefined();
 });
 

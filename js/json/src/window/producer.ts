@@ -214,7 +214,7 @@ export class Producer<T> {
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 
-		if (abort) this.#group?.abort(abort);
+		if (abort) this.#group?.abort();
 		else this.#group?.finish();
 		this.#group = undefined;
 
