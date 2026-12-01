@@ -178,6 +178,29 @@ impl Machine for Ranges {
 		if self.live.iter().next().is_none() {
 			return Err("NeverEmpty");
 		}
+		// The fold names each Range ID at most once, its adds in Range ID order, which
+		// `Applied::then` searches by, and only ranges live or served.
+		if let Some(Applied::Edit {
+			retired,
+			added,
+			retuned,
+		}) = &self.pending
+		{
+			if !added.is_sorted_by(|(a, _), (b, _)| a < b) {
+				return Err("AddedInOrder");
+			}
+			let named = retired.iter().chain(added.iter().chain(retuned).map(|(id, _)| id));
+			let mut seen = std::collections::BTreeSet::new();
+			if !named.copied().all(|id| seen.insert(id)) {
+				return Err("PendingNamesEachOnce");
+			}
+			if !retired
+				.iter()
+				.all(|id| self.served.contains_key(id) && self.live.get(*id).is_none())
+			{
+				return Err("RetiresOnlyServed");
+			}
+		}
 		// The folded edit leaves the reply where each edit in turn would have.
 		let live: BTreeMap<u64, Range> = self.live.iter().map(|(id, range)| (id, *range)).collect();
 		if self.delivered() != live {

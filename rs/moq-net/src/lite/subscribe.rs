@@ -1070,29 +1070,36 @@ impl Applied {
 					retuned: tuned,
 				},
 			) => {
-				let gone: std::collections::BTreeSet<u64> = gone.into_iter().collect();
-				// Each Range ID is added once, so one this added and `later` retired was never live.
-				let fresh: std::collections::BTreeSet<u64> =
-					added.iter().map(|(id, _)| *id).filter(|id| gone.contains(id)).collect();
-				added.retain(|(id, _)| !fresh.contains(id));
-				retuned.retain(|(id, _)| !gone.contains(id));
-				retired.extend(gone.difference(&fresh));
+				// `added` is in Range ID order, as each edit adds past every earlier ID, so a
+				// Range ID is found in it by search, and a list `later` names nothing of is left
+				// alone, so a small fold never walks all this edit added.
+				let find = |added: &[(u64, Range)], id: u64| added.binary_search_by_key(&id, |(id, _)| *id);
+				if !gone.is_empty() {
+					let gone: std::collections::BTreeSet<u64> = gone.into_iter().collect();
+					// Each Range ID is added once, so one this added and `later` retired was never live.
+					let fresh: std::collections::BTreeSet<u64> =
+						gone.iter().copied().filter(|id| find(&added, *id).is_ok()).collect();
+					if !fresh.is_empty() {
+						added.retain(|(id, _)| !fresh.contains(id));
+					}
+					retuned.retain(|(id, _)| !gone.contains(id));
+					retired.extend(gone.difference(&fresh));
+				}
 				// A later retune of a range this added is that range added as it now reads, and
-				// one of a range this retuned replaces that retune. Looked up by index, so a fold
-				// costs the ranges both edits name rather than their product. Neither edit names a
-				// Range ID twice (`LiveRanges::apply` refuses it, and a fold keeps it so).
-				let index: std::collections::HashMap<u64, usize> =
-					added.iter().enumerate().map(|(index, (id, _))| (*id, index)).collect();
+				// one of a range this retuned replaces that retune. Neither edit names a Range ID
+				// twice (`LiveRanges::apply` refuses it, and a fold keeps it so).
 				let mut moved = Vec::new();
 				for (id, range) in tuned {
-					match index.get(&id) {
-						Some(&index) => added[index].1 = range,
-						None => moved.push((id, range)),
+					match find(&added, id) {
+						Ok(index) => added[index].1 = range,
+						Err(_) => moved.push((id, range)),
 					}
 				}
-				let ids: std::collections::HashSet<u64> = moved.iter().map(|(id, _)| *id).collect();
-				retuned.retain(|(id, _)| !ids.contains(id));
-				retuned.extend(moved);
+				if !moved.is_empty() {
+					let ids: std::collections::HashSet<u64> = moved.iter().map(|(id, _)| *id).collect();
+					retuned.retain(|(id, _)| !ids.contains(id));
+					retuned.extend(moved);
+				}
 				added.extend(came);
 				Self::Edit {
 					retired,
