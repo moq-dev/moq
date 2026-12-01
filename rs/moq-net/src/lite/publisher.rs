@@ -9838,8 +9838,10 @@ mod serve_group_test {
 				.traffic()
 				.into_iter()
 				.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
-				.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
-				.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
+				.map(|(_, _, traffic)| (traffic.bytes, traffic.frames, traffic.groups))
+				.fold((0, 0, 0), |(bytes, frames, groups), (b, f, g)| {
+					(bytes + b, frames + f, groups + g)
+				})
 		};
 		// The payload bytes among `writes`: everything but the frames' headers.
 		let payload = |writes: &[u8]| writes.iter().filter(|byte| **byte == b'x').count() as u64;
@@ -9899,10 +9901,15 @@ mod serve_group_test {
 				drop(serve);
 				assert!(!log.resets().is_empty(), "the unserved group resets");
 			}
-			let (bytes, frames) = billed();
+			let (bytes, frames, groups) = billed();
 			let sent = payload(&log.writes.lock().unwrap());
 			assert_eq!(sent, (sent_frames * FRAME) as u64, "budget {:?}", *budget.read());
-			assert_eq!((bytes - before.0, frames - before.1), (sent, sent_frames as u64));
+			// The group counts with its first delivered frame: a reset before any counts none.
+			let sent_groups = u64::from(sent_frames > 0);
+			assert_eq!(
+				(bytes - before.0, frames - before.1, groups - before.2),
+				(sent, sent_frames as u64, sent_groups)
+			);
 		}
 	}
 

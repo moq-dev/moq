@@ -39,13 +39,15 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		}
 	}
 
-	/// Bill the frames announced through [`Self::frame`] to `meter`, each byte once the
-	/// transport delivered it.
-	/// A stream carrying several groups bills all of them to the first meter: a stream serves one
-	/// track, so they count alike.
+	/// Bill the frames of a group announced through [`Self::frame`] to `meter`, each byte once
+	/// the transport delivered it, and the group with its first delivered frame. Call it once
+	/// per group the stream carries: every group after the first bills to the first meter, since
+	/// a stream serves one track and they count alike.
 	pub(crate) fn bill(&mut self, meter: crate::stats::Meter) {
-		if self.billing.is_none() && meter.is_tracked() {
-			self.billing = Some(Box::new(Billing::new(meter)));
+		match &mut self.billing {
+			Some(billing) => billing.delivery.group(),
+			None if meter.is_tracked() => self.billing = Some(Box::new(Billing::new(meter))),
+			None => {}
 		}
 	}
 
@@ -808,6 +810,49 @@ mod tests {
 		writer.abort(&Error::Stream(StreamError::Cancel));
 		stream.ack(u64::MAX);
 		assert_eq!(billed(&registry), (300, 3));
+	}
+
+	/// The groups `registry` billed.
+	fn billed_groups(registry: &crate::stats::Registry) -> u64 {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.map(|(_, _, traffic)| traffic.groups)
+			.sum()
+	}
+
+	/// Each group a stream carries, as an IETF fetch stream carries several, counts with its
+	/// first delivered frame: never before it, and never for a group reset before one.
+	#[test]
+	fn egress_counts_each_group_with_its_first_delivered_frame() {
+		let stream = Acking::default();
+		let (mut writer, registry) = billing(&stream);
+		let waiter = &kio::Waiter::noop();
+		let meter = || registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default());
+
+		// Two frames of the first group, then one of the second.
+		write_frame(&mut writer, 100, 100);
+		write_frame(&mut writer, 100, 100);
+		writer.bill(meter());
+		write_frame(&mut writer, 100, 100);
+
+		stream.ack(1 + 50);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!(billed_groups(&registry), 0, "half a frame delivers no group");
+		stream.ack(1 + 2 * 102);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((200, 2), 1));
+		stream.ack(1 + 3 * 102);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
+
+		// A third group reset before its frame was acknowledged counts nothing.
+		writer.bill(meter());
+		write_frame(&mut writer, 100, 100);
+		writer.abort(&Error::Stream(StreamError::Cancel));
+		stream.ack(u64::MAX);
+		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
 	}
 
 	/// A transport that cannot see acknowledgments bills the bytes the stream took.

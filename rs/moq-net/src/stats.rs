@@ -53,15 +53,18 @@
 //!   still counts. Separate from `subscriptions_started` and the viewer
 //!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
-//!   groups/frames are read (egress) or written (ingress) in the model. A
-//!   session's egress `bytes` / `frames` count only payload the peer
+//!   groups/frames are read (egress) or written (ingress) in the model. A group
+//!   counts with its first counted frame, once per handoff to a reader or wire
+//!   stream, so a group handed over and dropped before any frame counts nothing.
+//!   A session's egress `bytes` / `frames` / `groups` count only payload the peer
 //!   acknowledged, or that a reliable link such as qmux's took (see
 //!   [`SendStream::poll_acked`](crate::transport::poll::SendStream::poll_acked)),
 //!   never what a reset or a lost session discarded: a frame's bytes once an
 //!   offset past them is acknowledged, and the frame with its last byte. A
 //!   transport that cannot see acknowledgments counts the bytes the stream
 //!   took instead. An in-process reader counts on read,
-//!   unless it takes a [`Bill`] to count only what it delivers onward.
+//!   unless it takes a [`Bill`] to count only the frames and bytes it delivers
+//!   onward; its groups still count on read.
 //! * `datagrams`: cumulative datagrams of datagram tracks. A datagram belongs to
 //!   no group, so it bumps `bytes` but not `groups` or `frames`. A session counts
 //!   an egress datagram once the transport accepts it.
@@ -1217,6 +1220,7 @@ impl Registry {
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
+			group: AtomicBool::new(false),
 		}
 	}
 
@@ -2012,13 +2016,29 @@ impl Drop for SessionInner {
 
 /// Payload bump handle carried by the group and frame model handles. Cheap to
 /// clone (an `Option<Arc>` plus a `Side`); empty when the broadcast is untracked.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
 	traffic: Option<Arc<SessionTraffic>>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
+	/// Set while the group this meter was handed over with has not counted yet; its first
+	/// counted frame clears it. A clone copies it, so like its frames, a group counts once per
+	/// handle that reads or writes any of it.
+	group: AtomicBool,
+}
+
+impl Clone for Meter {
+	fn clone(&self) -> Self {
+		Self {
+			counters: self.counters.clone(),
+			traffic: self.traffic.clone(),
+			side: self.side,
+			delegated: self.delegated,
+			group: AtomicBool::new(self.group.load(Ordering::Relaxed)),
+		}
+	}
 }
 
 impl Meter {
@@ -2026,40 +2046,53 @@ impl Meter {
 		self.counters.as_ref().map(|c| self.side.counters(c))
 	}
 
-	/// The counters `frames` and `bytes` bump, none once the payload is [delegated](Self::delegate).
-	fn payload(&self) -> Option<&Counters> {
-		match self.delegated {
-			true => None,
-			false => self.counters(),
-		}
-	}
-
-	/// Hand the payload counts to the caller: this meter stops counting `frames` and `bytes`,
-	/// and the returned one counts them for a wire writer as the transport delivers them.
-	/// The rest (`groups`, `inflated`, `stale`) stays here.
+	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
+	/// its group, and the returned one counts them for a wire writer as the transport delivers
+	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
+	/// `stale`) stays here.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
+		self.group.store(false, Ordering::Relaxed);
 		Meter {
+			counters: self.counters.clone(),
+			traffic: self.traffic.clone(),
+			side: self.side,
 			delegated: false,
-			..self.clone()
+			group: AtomicBool::new(false),
 		}
 	}
 
-	/// Bump `groups` once (a group delivered/consumed on this side).
-	pub(crate) fn group(&self) {
+	/// This meter for a group handed over to a reader or written by a producer: the group
+	/// counts with the first frame it counts.
+	pub(crate) fn with_group(self) -> Self {
+		self.group.store(true, Ordering::Relaxed);
+		self
+	}
+
+	/// Bump `groups` once, for a group whose first frame a wire stream delivered.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn group(&self) {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
-	/// Bump `frames` by `n`.
+	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
+	/// that counts its frames through a [`Bill`] still counts the group here, on its first read
+	/// frame, since a [`Bill`] sees no group boundary.
 	pub(crate) fn frames(&self, n: u64) {
 		if n == 0 {
 			return;
 		}
-		if let Some(counters) = self.payload() {
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		if !self.delegated {
 			counters.frames.fetch_add(n, Ordering::Relaxed);
+		}
+		if self.group.load(Ordering::Relaxed) && self.group.swap(false, Ordering::Relaxed) {
+			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
@@ -2121,13 +2154,17 @@ impl Meter {
 /// The payload a wire stream carries, billed to a delegated [`Meter`] as the transport delivers
 /// it, so egress never counts bytes a reset or a lost session discarded.
 ///
-/// Offsets are the stream's. A frame's bytes count as they are delivered, and the frame once
-/// its last byte is.
+/// Offsets are the stream's. A frame's bytes count as they are delivered, the frame once its
+/// last byte is, and a group with its first frame on the stream, so a group reset before its
+/// first frame arrived counts nothing.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends.
-	frames: std::collections::VecDeque<(u64, u64)>,
+	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
+	/// and whether it is the first of its group on this stream.
+	frames: std::collections::VecDeque<(u64, u64, bool)>,
+	/// Whether the next frame is the first of a group.
+	opens: bool,
 	/// The stream offset billed through.
 	through: u64,
 }
@@ -2138,13 +2175,20 @@ impl Delivery {
 		Self {
 			meter,
 			frames: Default::default(),
+			opens: true,
 			through: 0,
 		}
 	}
 
+	/// The next frame starts another group on the stream.
+	pub(crate) fn group(&mut self) {
+		self.opens = true;
+	}
+
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
 	pub(crate) fn frame(&mut self, start: u64, size: u64) {
-		self.frames.push_back((start, start + size));
+		self.frames
+			.push_back((start, start + size, std::mem::take(&mut self.opens)));
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -2162,8 +2206,8 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(_, end)| end <= through)
-			.is_some_and(|&(_, end)| end > after)
+			.find(|&&(_, end, _)| end <= through)
+			.is_some_and(|&(_, end, _)| end > after)
 	}
 
 	/// Bill the payload before stream offset `through`, which never goes back.
@@ -2172,12 +2216,15 @@ impl Delivery {
 			return;
 		}
 		let (mut bytes, mut frames) = (0, 0);
-		while let Some(&(start, end)) = self.frames.front() {
+		while let Some(&(start, end, opens)) = self.frames.front() {
 			bytes += end.min(through).saturating_sub(start.max(self.through));
 			if end > through {
 				break;
 			}
 			frames += 1;
+			if opens {
+				self.meter.group();
+			}
 			self.frames.pop_front();
 		}
 		self.through = through;
@@ -2291,6 +2338,7 @@ impl Scope {
 			traffic,
 			side: self.side,
 			delegated: self.billed,
+			group: AtomicBool::new(false),
 		}
 	}
 

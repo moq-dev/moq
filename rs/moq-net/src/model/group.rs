@@ -2134,11 +2134,10 @@ impl Producer {
 		self
 	}
 
-	/// Attach an ingress payload meter, counting this as one delivered group.
-	/// Called by a tagged [`track::Producer`] when it creates the group.
+	/// Attach an ingress payload meter, counting this as one group once its first frame is
+	/// written. Called by a tagged [`track::Producer`] when it creates the group.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
-		meter.group();
-		self.stats = meter;
+		self.stats = meter.with_group();
 		self
 	}
 
@@ -4855,11 +4854,11 @@ impl Consumer {
 		self.cursor.state.read().content()
 	}
 
-	/// Attach an egress payload meter, counting this as one delivered group.
-	/// Called by a tagged track when it hands the consumer to a subscriber or fetch.
+	/// Attach an egress payload meter, counting this as one group once its first frame is
+	/// read or, [delegated](Self::delegate), delivered. Called by a tagged track when it hands
+	/// the consumer to a subscriber or fetch.
 	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
-		meter.group();
-		self.stats = meter;
+		self.stats = meter.with_group();
 		self
 	}
 
