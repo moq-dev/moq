@@ -84,8 +84,8 @@
 //!   a retransmit counts nothing, so `wire_tx - transmitted_bytes` is transport overhead alone:
 //!   framing, acknowledgments, control, and retransmits. It is `None` on a readout that sums a
 //!   node too old to report it, since overhead from part of the sessions behind `wire_tx` would
-//!   read as overhead; take overhead only from a readout where it is `Some`. Elsewhere it
-//!   matches `sent_bytes`.
+//!   read as overhead; take overhead only from a readout where it is `Some`. Payload no wire
+//!   stream carries, such as datagrams, counts in both at once.
 //! * `sessions_started` / `sessions_ended` ([`Presence`]): cumulative count of
 //!   sessions connected/disconnected under a label on this tier.
 //!   Driven by [`Handle::session`] (the [`Session`] context); a
