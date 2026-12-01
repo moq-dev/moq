@@ -1311,7 +1311,8 @@ mod tests {
 			refused(
 				Server::request(client.transport.as_ref(), &request())
 					.await
-					.unwrap_err(),
+					.unwrap_err()
+					.into(),
 			);
 			refused(Server::end(client.transport.as_ref(), &request()).await.unwrap_err());
 			assert_eq!(auth.received_requests().await.unwrap().len(), 3);
