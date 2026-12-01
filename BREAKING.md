@@ -64,6 +64,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 - `libmoq` 0.22 is the last release of the hand-written C API before `rust2-ffi`'s generated `moq-c` replaces it (`quest/m3/ffi-exporter.md`).
 - `#9922` drops the silent-crash `moq_bandwidth_consumer_changed` argument swap and the `moq_session_request_reject` ABI break, and `binding-zero-timeouts.md` skips `libmoq`.
+- Exception (maintainer, 2026-12-01): [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) drops `moq_publish_group_abort`'s `error_code` argument to mirror the error-less group abort everywhere; a stale caller fails to compile rather than misbehaving (§3.9).
 - `#9922` keeps all five additive/bugfix improvements: scale-less tracks (`timescale_present = true, timescale = 0`, same struct layout), protocol kinds 29-32, `moq_retry` / `moq_error_retry()`, audio/video error unwrapping, and dropping `State::lock()` before opening the audio encoder.
 
 #### 1.7 `moq-relay::internal` and `moq-cli` flags
@@ -248,7 +249,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`libmoq` (`0.6.27` -> `0.22.0`, final hand-written release)**:
   - Already breaks `0.6.27` for core protocol/model changes (`moq_publish_track_group(track, payload, size, &ts)`, routes, datagrams, `moq_delay`, `moq_state_callback`, signed priorities, `moq_decode_*_read`).
   - From `#9961` (no released ABI break: both were added after `0.6.27`): `moq_publish_track_create_group` and `moq_publish_track_skip` become `moq_publish_requests_create_group` and `moq_publish_requests_skip` on a track request handler, and `moq_publish_track_skip_to(track, end)`, `moq_publish_track_drop_to(track, end)` and `moq_publish_requests_drop(dynamic, start, end)` are added.
-  - From [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112): `moq_publish_track_skip_to` / `moq_publish_track_drop_to` are removed again (unreleased), `moq_publish_group_skip(group)` is added, and `moq_publish_group_abort(group)` drops its `error_code` argument, which breaks `0.6.27`'s signature against the additive-only policy below: a C caller fails to compile until it drops the argument, while a binary built against `0.6.27` still links and runs, its extra argument ignored.
+  - From [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112): `moq_publish_track_skip_to` / `moq_publish_track_drop_to` are removed again (unreleased), `moq_publish_group_skip(group)` is added, and `moq_publish_group_abort(group)` drops its `error_code` argument, breaking `0.6.27`'s signature. This case overrides the additive-only policy below and §1.6 (maintainer decision, 2026-12-01, [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112)): a C caller fails to compile until it drops the argument, while a binary built against `0.6.27` still links and runs, its extra argument ignored. Migrate `moq_publish_group_abort(group, code)` to `moq_publish_group_abort(group)`.
   - **Policy**: Additive-only from here until `moq-c` replaces it (`#9922` drops callback swap and `reject` break; `binding-zero-timeouts.md` skips `libmoq`).
 
 ### 3.10 Auto-Trait Regressions (`just api-diff`)
