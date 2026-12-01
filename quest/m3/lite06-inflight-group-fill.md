@@ -1,4 +1,4 @@
-# [XS] Document and pin lite-06's fill for a group still in flight
+# [S] Document and pin lite-06's fill for a group still in flight
 
 ## Goal
 
@@ -32,15 +32,17 @@ What happens, traced on `main` 2026-12-01 (keys are microseconds, groups 2 s apa
 
 Work:
 
-- Comment at `Recovery::new`'s open-range choice: on lite-06 a fill for a gap below a
-  group still in flight is answered by that group and ends empty; it is kept because
-  bounding the range risks a fill that hangs (a lite-06 publisher may never answer a
-  range no group starts), and the cost is one SUBSCRIBE. Why only the first gap is
-  asked is out of scope; the comment states only what the test pins.
+- Extend the comment at `Recovery::new`'s open-range choice with what follows from it:
+  on lite-06 a fill for a gap below a group still in flight is answered by that group
+  and ends empty, and that costs one SUBSCRIBE, which is kept over bounding the range.
 - In `egress_stats::egress_counts_each_delivered_group_once_without_a_downstream_cache`
-  (`rs/moq-net/tests/integration/egress_stats.rs`), assert the subscriptions
-  `requests(&registry)` counts: 2 on `moq-lite-06`, 1 on each later version the test
+  (`rs/moq-net/tests/integration/egress_stats.rs`), assert the subscription
+  count, `requests(&registry).1`: 2 on `moq-lite-06`, 1 on each later version the test
   runs (lite-07 and the moq-transport drafts). Update the test's doc comment to say the second subscription is expected and kept.
+- The test runs on a controlled clock, but pinning exactly 2 still needs a reason the
+  later gaps (after groups 1 to 3) open no fill. Find it in `Misses::judge` and name it
+  in the test's doc comment. If the count turns out to depend on timing, stop and
+  record that under `## Waiting` rather than loosening the assert.
 - No protocol doc covers relay fills; add none.
 
 Public API: none. Wire: none.
