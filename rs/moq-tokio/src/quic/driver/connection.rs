@@ -810,7 +810,7 @@ impl State {
 					return Ok(false);
 				}
 				// The datagram is lost, and kuic decides whether the connection survives it.
-				Poll::Ready(Err(e)) if moq_sock::udp::is_unreachable_err(&e) => {
+				Poll::Ready(Err(e)) if kuic_sock::udp::is_unreachable_err(&e) => {
 					tracing::debug!(%e, "no route to the peer");
 					self.inner.handle_unreachable();
 				}

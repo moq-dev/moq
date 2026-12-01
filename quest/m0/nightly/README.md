@@ -471,7 +471,7 @@ Fixed in PRs from this triage:
 - quic-interop's kuic client against the quinn server `handshakecorruption`: the pinned quinn 0.11 server stalls after three lost ServerHellos, recorded as known ([moq-dev/moq#10076](https://github.com/moq-dev/moq/pull/10076))
 
 New children:
-- [the lite-07 session bench cells' double upstream ask](/quest/m0/nightly/relay-cold-fetch-double-ask.md), from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889)
+- the lite-07 session bench cells' double upstream ask, from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889) ([moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092))
 - [the 11-30 paired bench regressions](/quest/m0/nightly/shared-bench-11-30.md)
 
 Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).

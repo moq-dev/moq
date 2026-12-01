@@ -257,7 +257,7 @@ impl Cancel {
 		let Stream { writer, mut reader } = stream;
 		// STOP_SENDING needs no acknowledgement, so it goes first and the wait covers only
 		// what we still have to deliver.
-		reader.abort(&Error::Cancel);
+		reader.abort(&Error::Stream(crate::StreamError::Cancel));
 		let closing = match writer.closing() {
 			Ok(closing) => Some(closing),
 			Err(err) => {

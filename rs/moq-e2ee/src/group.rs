@@ -108,7 +108,8 @@ impl Producer {
 	///
 	/// A net error if the group is already closed, or the error a failed write aborted it with.
 	pub fn abort(self) -> Result<()> {
-		self.inner?.abort(moq_net::Error::Cancel)?;
+		self.inner?
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 		Ok(())
 	}
 

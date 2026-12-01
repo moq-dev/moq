@@ -166,7 +166,7 @@ test("Consumer reads one-packet Opus groups at sparse sequences back to back", a
 	const packet = new Uint8Array([31 << 3, 0]);
 	// Appending declares the starts between groups skipped; `after` is the start of the group before.
 	const publish = (start: number, after?: number) => {
-		if (after !== undefined) track.skipGroups(BigInt(after + 1), BigInt(start));
+		if (after !== undefined) hooks.skipTrackGroups(track, BigInt(after + 1), BigInt(start));
 		const group = hooks.createEmpty(track, BigInt(start));
 		group.writeFrame({ payload: encodeLegacyFrame(start, packet), timestamp: Time.Timestamp.fromMicros(start) });
 		group.finish();

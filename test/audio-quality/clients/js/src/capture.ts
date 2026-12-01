@@ -4,7 +4,7 @@ import { Duration, Instant, now } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Cmaf from "@moq/hang/cmaf";
 import * as Container from "@moq/hang/container";
-import { type Group, Error as NetError, type Track } from "@moq/net";
+import { type Group, Errors as NetError, type Track } from "@moq/net";
 import { Effect, type Getter } from "@moq/signals";
 import type { Broadcast } from "@moq/watch";
 import { frameDuration, packetDuration } from "../../../../../js/watch/src/audio/config.ts";

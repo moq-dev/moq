@@ -1070,23 +1070,35 @@ impl Applied {
 					retuned: tuned,
 				},
 			) => {
-				let gone: std::collections::BTreeSet<u64> = gone.into_iter().collect();
-				// Each Range ID is added once, so one this added and `later` retired was never live.
-				let fresh: std::collections::BTreeSet<u64> =
-					added.iter().map(|(id, _)| *id).filter(|id| gone.contains(id)).collect();
-				added.retain(|(id, _)| !fresh.contains(id));
-				retuned.retain(|(id, _)| !gone.contains(id));
-				retired.extend(gone.difference(&fresh));
-				// A later retune of a range this added is that range added as it now reads, and
-				// one of a range this retuned replaces that retune.
-				for (id, range) in tuned {
-					match added.iter_mut().find(|(added, _)| *added == id) {
-						Some((_, added)) => *added = range,
-						None => {
-							retuned.retain(|(tuned, _)| *tuned != id);
-							retuned.push((id, range));
-						}
+				// `added` is in Range ID order, as each edit adds past every earlier ID, so a
+				// Range ID is found in it by search, and a list `later` names nothing of is left
+				// alone, so a small fold never walks all this edit added.
+				let find = |added: &[(u64, Range)], id: u64| added.binary_search_by_key(&id, |(id, _)| *id);
+				if !gone.is_empty() {
+					let gone: std::collections::BTreeSet<u64> = gone.into_iter().collect();
+					// Each Range ID is added once, so one this added and `later` retired was never live.
+					let fresh: std::collections::BTreeSet<u64> =
+						gone.iter().copied().filter(|id| find(&added, *id).is_ok()).collect();
+					if !fresh.is_empty() {
+						added.retain(|(id, _)| !fresh.contains(id));
 					}
+					retuned.retain(|(id, _)| !gone.contains(id));
+					retired.extend(gone.difference(&fresh));
+				}
+				// A later retune of a range this added is that range added as it now reads, and
+				// one of a range this retuned replaces that retune. Neither edit names a Range ID
+				// twice (`LiveRanges::apply` refuses it, and a fold keeps it so).
+				let mut moved = Vec::new();
+				for (id, range) in tuned {
+					match find(&added, id) {
+						Ok(index) => added[index].1 = range,
+						Err(_) => moved.push((id, range)),
+					}
+				}
+				if !moved.is_empty() {
+					let ids: std::collections::HashSet<u64> = moved.iter().map(|(id, _)| *id).collect();
+					retuned.retain(|(id, _)| !ids.contains(id));
+					retuned.extend(moved);
 				}
 				added.extend(came);
 				Self::Edit {
@@ -1144,6 +1156,12 @@ impl LiveRanges {
 		self.next
 	}
 
+	/// The bytes the live ranges take on the wire.
+	#[cfg(test)]
+	pub fn size(&self) -> usize {
+		self.size
+	}
+
 	/// Every live range with its Range ID, in Range ID order.
 	#[cfg(test)]
 	pub fn numbered(&self) -> Vec<(u64, Range)> {
@@ -1184,10 +1202,13 @@ impl LiveRanges {
 					self.remove(*id).ok_or(DecodeError::InvalidValue)?;
 				}
 				// Retuned before the adds, so a retune names a range live before this edit.
-				let mut retuned: Vec<(u64, Range)> = Vec::with_capacity(retune.len().min(self.live.len()));
+				let capacity = retune.len().min(self.live.len());
+				let mut retuned: Vec<(u64, Range)> = Vec::with_capacity(capacity);
+				// Hashed, so a full message of retunes costs each one once, not one per earlier one.
+				let mut seen = std::collections::HashSet::with_capacity(capacity);
 				for (id, retune) in retune {
 					// Each range once: one retuned twice in an edit says nothing a single one doesn't.
-					if retuned.iter().any(|(tuned, _)| *tuned == id) {
+					if !seen.insert(id) {
 						return Err(DecodeError::InvalidValue);
 					}
 					let mut range = self.remove(id).ok_or(DecodeError::InvalidValue)?;

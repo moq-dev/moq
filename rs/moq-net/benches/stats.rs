@@ -54,7 +54,7 @@ fn report(c: &mut Criterion) {
 	for (broadcasts, tiers) in SHAPES {
 		let fixture = registry(broadcasts, tiers);
 		let mut report = stats::Report::default();
-		fixture.registry.report(&mut report, moq_net::time::Instant::now());
+		fixture.registry.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(
 			report.traffic.len(),
 			broadcasts * tiers,
@@ -64,7 +64,7 @@ fn report(c: &mut Criterion) {
 		group.bench_with_input(
 			BenchmarkId::from_parameter(format!("{broadcasts}x{tiers}")),
 			&fixture,
-			|b, fixture| b.iter(|| fixture.registry.report(&mut report, moq_net::time::Instant::now())),
+			|b, fixture| b.iter(|| fixture.registry.report(&mut report, moq_net::clock::Instant::now())),
 		);
 	}
 	group.finish();
@@ -138,7 +138,7 @@ fn session_report(c: &mut Criterion) {
 					})
 					.collect();
 				let mut report = stats::Report::default();
-				registry.report(&mut report, moq_net::time::Instant::now());
+				registry.report(&mut report, moq_net::clock::Instant::now());
 				assert_eq!(report.sessions.len(), labels);
 				for row in &report.sessions {
 					assert_eq!(row.presence.sessions_started, sessions as u64);
@@ -148,7 +148,7 @@ fn session_report(c: &mut Criterion) {
 				group.throughput(Throughput::Elements((labels * sessions) as u64));
 				group.bench_function(
 					BenchmarkId::from_parameter(format!("{labels}x{sessions}/connections={connections}")),
-					|b| b.iter(|| registry.report(&mut report, moq_net::time::Instant::now())),
+					|b| b.iter(|| registry.report(&mut report, moq_net::clock::Instant::now())),
 				);
 				std::hint::black_box((contexts, wires));
 			}

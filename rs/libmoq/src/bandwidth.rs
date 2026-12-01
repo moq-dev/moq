@@ -402,7 +402,7 @@ pub unsafe extern "C" fn moq_bandwidth_consumer_changed(
 			let result = ffi::run(async {
 				let result = ffi::run(async {
 					tokio::select! {
-						_ = cancelled => Err(moq_net::Error::Cancel.into()),
+						_ = cancelled => Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 						result = kio::wait(|waiter| {
 							let mut inner = consumer.inner.lock().unwrap();
 							let Some(inner) = inner.as_mut() else { return std::task::Poll::Ready(Err(Error::NotFound)); };

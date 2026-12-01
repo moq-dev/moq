@@ -5014,7 +5014,7 @@ pub(super) mod test {
 		for _ in 0..3 {
 			import.damage(pid, &error).unwrap();
 		}
-		import.abort(moq_net::Error::Cancel);
+		import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()

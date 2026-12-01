@@ -6,7 +6,7 @@ Fix the non-breaking leaks, overflow, rendering, and validation bugs uncovered b
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit): ✅ keep breaking API changes in [m2/api-audit](/quest/m2/api-audit/README.md) and place non-breaking bug and validation fixes in `m3` (rejected: bundling non-breaking fixes into `m2`; dropping non-breaking fixes).
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit): ✅ keep breaking API changes in `m2/api-audit` and place non-breaking bug and validation fixes in `m3` (rejected: bundling non-breaking fixes into `m2`; dropping non-breaking fixes).
 
 Items:
 
@@ -35,5 +35,4 @@ Public API: additive only (`AbortSignal`, `Source.token`, `Source.File.out.error
 
 ## Related
 
-- [Pre-0.22 public API audit fixes](/quest/m2/api-audit/README.md) - breaking API counterpart in m2
 - [Fix JS media, MSF, LOC, OBS, stats, and publisher edge cases](/quest/m3/js-media-edge-cases.md) - earlier JS edge-case quest

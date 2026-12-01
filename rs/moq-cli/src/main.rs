@@ -66,7 +66,7 @@ impl Net {
 	fn server(
 		&self,
 		config: moq_tokio::listen::Config,
-		admission: moq_net::server::Admission,
+		admission: moq_tokio::server::Admission,
 	) -> anyhow::Result<moq_tokio::Server> {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen = config;
@@ -1235,14 +1235,14 @@ mod tests {
 		let (client, server) = moq_net::transport::memory::pair(config);
 		let accepting = tokio::spawn(async move {
 			let (session, driver) = moq_net::Server::new()
-				.accept(moq_net::time::Instant::now(), server)
+				.accept(moq_net::clock::Instant::now(), server)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		});
 		let (_client, client_driver) = moq_net::Client::new()
-			.connect(moq_net::time::Instant::now(), client)
+			.connect(moq_net::clock::Instant::now(), client)
 			.await
 			.unwrap();
 		// Never dropped, which would close the transport: polled only until the session is served.
@@ -1250,7 +1250,7 @@ mod tests {
 		tokio::spawn({
 			let reading = reading.clone();
 			async move {
-				let mut driver = std::pin::pin!(moq_net::time::run(client_driver));
+				let mut driver = std::pin::pin!(moq_net::clock::run(client_driver));
 				std::future::poll_fn(|cx| match reading.load(Ordering::Relaxed) {
 					true => driver.as_mut().poll(cx),
 					false => std::task::Poll::Pending,
@@ -1496,19 +1496,19 @@ mod tests {
 		let accepting = tokio::spawn(async move {
 			let (session, driver) = moq_net::Server::new()
 				.with_subscriber(subscriber)
-				.accept(moq_net::time::Instant::now(), server)
+				.accept(moq_net::clock::Instant::now(), server)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		});
 		let publisher = moq_tokio::origin::spawn();
 		let (session, driver) = moq_net::Client::new()
 			.with_publisher(publisher.consume())
-			.connect(moq_net::time::Instant::now(), client)
+			.connect(moq_net::clock::Instant::now(), client)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let _relayed = accepting.await.unwrap();
 
 		let broadcast = publisher

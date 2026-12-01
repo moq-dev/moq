@@ -14,7 +14,7 @@ and an embedder such as moq.pro's edge wires WebRTC, RTMP, and SRT, which the
 relay binary has never spoken. An operator opens 443 twice and is done; a client on
 a network that permits only 443 reaches every protocol.
 
-The demux is a `moq-sock` primitive over the tokio backends.
+The demux is a `kuic-sock` primitive over the tokio backends.
 [`moq-uring`'s workers](/quest/m3/uring-demux.md) host it later; that is not
 a blocker for this line.
 
@@ -33,7 +33,7 @@ Decided 2026-10-05, from moq.pro's audit: `moq-webrtc` taking a fed socket
 m2 rather than m3, since moq.pro's edge cutover and its uring rollout wait on
 them.
 
-The UDP demux has landed: `moq_sock::demux` classifies, and the tokio QUIC
+The UDP demux has landed: `kuic_sock::demux` classifies, and the tokio QUIC
 listener's socket diverts the WebRTC media path inline in its receive to a
 `moq_tokio::quic::demux::WebRtc` feed, which `moq_relay::Relay::webrtc`
 hands an embedder. QUIC shard steering landed in #5638; reuse its filter rather than

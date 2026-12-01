@@ -31,7 +31,7 @@ demuxed packets. That is more code, but it removes the dependency on
 upstream (now rosalyntg/srt-rs) has not been pushed since 2024-05, and its
 maintainer said they do not actively support it.
 
-The demux side extends `moq_sock::demux`, whose `Flows` table today pins a
+The demux side extends `kuic_sock::demux`, whose `Flows` table today pins a
 remote to WebRTC only, and the tokio listener's `quic::demux::Demux`, which
 diverts inline in the QUIC socket's receive: add an SRT class with its own
 feed and bounded `Queue`, and an owner per pin. A 4-tuple already pinned to

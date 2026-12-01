@@ -807,7 +807,9 @@ mod tests {
 		let rendition = broadcaster.rendition(Kind::Video, "video1").unwrap();
 		assert!(matches!(
 			rendition.segment(&first(&rendition)).await,
-			Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Unauthorized)))
+			Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Unauthorized
+			))))
 		));
 		// Broader authority can consume the referenced bytes, but cannot warm the
 		// restricted server's export into using them.

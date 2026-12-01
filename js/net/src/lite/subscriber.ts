@@ -387,6 +387,16 @@ export class Minted {
 	}
 }
 
+// An announced suffix beneath its interest prefix. Each fits the limits alone, but together they
+// can pass them, which the draft makes a violation.
+function joinAnnounced(prefix: Path.Valid, suffix: Path.Valid): Path.Valid {
+	const path = (prefix === "" ? suffix : suffix === "" ? prefix : `${prefix}/${suffix}`) as Path.Valid;
+	// The wire's own count, which bounds every `/` and so the segments `Path.join` checks too.
+	const error = Path.check(path);
+	if (error) throw new ProtocolViolation(error);
+	return path;
+}
+
 /** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
 function fillRun(range: WireRange): Run | undefined {
 	const start = range.start?.absolute;
@@ -719,9 +729,7 @@ export class Subscriber {
 					// and the record is what catches either. Draft01/02 carry no hop ids and no
 					// ANNOUNCE_OK, so nothing names the publisher.
 					for (const suffix of init.suffixes) {
-						const path = Path.join(prefix, suffix);
-						const error = Path.check(path);
-						if (error) throw new ProtocolViolation(error);
+						const path = joinAnnounced(prefix, suffix);
 						if (advertised.has(path)) {
 							throw new ProtocolViolation(`duplicate announce for ${path}`);
 						}
@@ -819,24 +827,24 @@ export class Subscriber {
 						const suffix = hasAnnounceId(this.version) ? known(history.start(announce)) : announce.suffix;
 						// The wire names the suffix beneath the interest prefix; the consumer
 						// sees the covered path from the session root.
-						path = Path.join(prefix, suffix);
+						path = joinAnnounced(prefix, suffix);
 						active = true;
 						hops = announce.hops ?? [];
 						cost = announce.cost;
 						break;
 					}
 					case "ended":
-						path = Path.join(prefix, announce.suffix);
+						path = joinAnnounced(prefix, announce.suffix);
 						active = false;
 						break;
 					case "endedId":
 						// Resolve and retire the id; an unknown or retired id is a protocol violation.
-						path = Path.join(prefix, known(history.end(announce.id)));
+						path = joinAnnounced(prefix, known(history.end(announce.id)));
 						active = false;
 						break;
 					case "update":
 						// Resolve the id; it stays live (the replacement reuses it).
-						path = Path.join(prefix, history.get(announce.id));
+						path = joinAnnounced(prefix, history.get(announce.id));
 						active = true;
 						hops = announce.hops ?? [];
 						cost = announce.cost;
