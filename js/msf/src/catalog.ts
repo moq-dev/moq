@@ -151,7 +151,7 @@ function utf8Length(value: string): number {
 
 /**
  * Serialize a catalog to its JSON wire representation (draft-01).
- * Throws for a catalog `decode` would refuse, including one over either 32 MiB limit.
+ * Throws if the catalog fails `CatalogSchema`, or exceeds either 32 MiB limit `decode` enforces.
  */
 export function encode(catalog: Catalog): Uint8Array {
 	// Refuse what `decode` would reject, so a publisher fails here instead of its subscribers.
