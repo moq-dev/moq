@@ -10,21 +10,17 @@ so it only needs to stay green.
 
 ## Waiting
 
-- moq-dev/moq: the next scheduled Interop run on `main` passes, now that the
-  catalog fix ([moq-dev/moq#9333](https://github.com/moq-dev/moq/pull/9333)),
-  the open-GOP fixture ([moq-dev/moq#9306](https://github.com/moq-dev/moq/pull/9306)),
-  the datagram assertion ([moq-dev/moq#9197](https://github.com/moq-dev/moq/pull/9197)),
-  and the range table's `relay-warm` marker
-  ([moq-dev/moq#9408](https://github.com/moq-dev/moq/pull/9408)) have landed. The
-  Chromium `reattach reaches live` failure of 2026-11-22 passed on 2026-11-23 (see Plan). Check
-  with `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
-  then the run's STEPS summary. The JS route port that [moq-dev/moq#8290](https://github.com/moq-dev/moq/pull/8290)
-  waited on landed in [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443),
-  so the pass now runs the datagram step, and the `replacement` case runs by
-  default on both engines and every wire since
-  [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293). Close this quest
-  only after the [relay fill fix](https://github.com/moq-dev/moq/pull/10020)
-  has landed and a scheduled Interop run on `main` passes, including `Relay fills`.
+- moq-dev/moq: the next scheduled Interop run on `main` passes. Check with
+  `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
+  then the run's STEPS summary. The last blockers have landed: the
+  [relay fill fix](https://github.com/moq-dev/moq/pull/10020), after which the
+  2026-11-30 run [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)
+  (`87254a8bf0`) passed `Relay fills`, and the open-GOP fixture fix
+  ([moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)) for that
+  run's only failure, `Harness regressions`' `page: Decoding error.`. The
+  `replacement` case runs by default on both engines and every wire since
+  [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293), and the
+  datagram step runs since [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443).
 
 ## Plan
 

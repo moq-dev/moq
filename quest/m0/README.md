@@ -2,9 +2,9 @@
 
 ## Goal
 
-The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
-and Video runs, which the cut's release gate runs, and the test flakes that turn
-them red. CI cost and `release`-line backports
+The operational work the `0.22.0` cut needs now: passing scheduled runs on
+`main` (Nightly, Interop, Video, TS, and Smoke), since a red scheduled run
+blocks releases (decided 2026-11-30), and the test flakes that turn them red. CI cost and `release`-line backports
 that need not block the cut live in m3, including the ci epic.
 
 ## Plan
