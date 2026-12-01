@@ -55,23 +55,9 @@ export class Producer {
 	 * exceeds `2^53-1`, `oversize` or `exhausted` as for {@link Group.Producer.writeFrame}, or a
 	 * net error.
 	 */
-	appendGroup(frame: Group.Frame): Promise<Group.Producer> {
-		return this.#open(frame, true);
-	}
-
-	/**
-	 * Start a group with its first frame at the frame's timestamp, which must be at or above the
-	 * next unallocated start, as {@link NetTrack.Producer.createGroup} does.
-	 *
-	 * Rejects as {@link appendGroup} does.
-	 */
-	createGroup(frame: Group.Frame): Promise<Group.Producer> {
-		return this.#open(frame, false);
-	}
-
-	// Allocate the group's start now, so later calls queue behind it, then encrypt frame 0 and
-	// open the net group with it in call order.
-	async #open(frame: Group.Frame, append: boolean): Promise<Group.Producer> {
+	async appendGroup(frame: Group.Frame): Promise<Group.Producer> {
+		// The group's start is allocated now, so later calls queue behind it, then frame 0 is
+		// encrypted and the net group appended with it in call order.
 		this.#writable();
 		if (frame.plaintext.byteLength + TAG_LEN > MAX_GROUPED_PAYLOAD) throw new Failure("oversize");
 		// Converted before allocating, so a refused start allocates nothing. The group starts at its
@@ -87,7 +73,7 @@ export class Producer {
 			const payload = await this.#writer.key.encrypt(iv, plaintext);
 			if (this.#writer.aborted) throw this.#writer.aborted;
 			const sealed = { payload, timestamp };
-			const inner = append ? this.#inner.appendGroup(sealed) : this.#inner.createGroup(sealed);
+			const inner = this.#inner.appendGroup(sealed);
 			return Group.Producer.make(inner, this.#writer);
 		});
 	}

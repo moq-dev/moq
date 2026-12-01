@@ -265,7 +265,7 @@ mod test {
 
 			// Group 0 delivers a value, then stays open with the reader parked on its next frame.
 			let group = track
-				.create_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 			assert!(consumer.poll_latest(&waiter).is_pending());
@@ -279,7 +279,7 @@ mod test {
 
 			// The replacement arrives and the reader picks up where the value now lives.
 			let _group = track
-				.create_group(Frame::new(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(1).unwrap(),
 					Bytes::from_static(br#"{"a":2}"#),
 				))
@@ -300,7 +300,7 @@ mod test {
 		let waiter = kio::Waiter::noop();
 
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 

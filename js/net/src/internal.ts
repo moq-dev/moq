@@ -368,6 +368,15 @@ export function skipHole(): Hole {
 	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
 }
 
+/**
+ * The verdict a publisher gives with `error`: a drop, except that the reserved
+ * `StreamCode.Skip` code is a skip, as a lite-07 relay forwards it. Mirrors the Rust
+ * `Hole::given`.
+ */
+export function givenHole(error: Error): Hole {
+	return error instanceof StreamError && error.code === StreamCode.Skip ? skipHole() : { error };
+}
+
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
 	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };
@@ -975,7 +984,7 @@ export const hooks: {
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Producer.skipGroups`, returning the cached keys it left alone, which a skip naming a
+	 * `Requests.skipGroups`, returning the cached keys it left alone, which a skip naming a
 	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
@@ -989,6 +998,12 @@ export const hooks: {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
+	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
+	 * owed nor skipped. Mirrors the Rust test-only `Producer::create_group`.
+	 */
+	createGroup: (producer: Producer, frame: Frame) => GroupProducer;
 	/**
 	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
 	 * that write its frames themselves. Mirrors the Rust `append_empty`.
@@ -1791,6 +1806,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createGroup: () => {
 		throw new Error("track.ts not loaded");
 	},
 	appendEmpty: () => {

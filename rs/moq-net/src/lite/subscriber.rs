@@ -17830,10 +17830,15 @@ impl kio::Task for SubFillRun {
 								&& let Some(req) = self.take_unaccepted()
 							{
 								let err = dropped.error(version);
-								if version.has_skip() && err == crate::StreamError::Skip {
-									req.skip();
-								} else {
-									req.reject(Error::from(err));
+								match err {
+									crate::StreamError::Skip if version.has_skip() => req.skip(),
+									// A stale verdict holds only under the max age it was judged by,
+									// as does every drop of a version with no drop code.
+									crate::StreamError::Skip | crate::StreamError::Old => req.reject(Error::from(err)),
+									// A failure asking again may cure refuses this request only; the
+									// rest say the source will never deliver the group.
+									_ if Error::Stream(err.clone()).retryable() => req.reject(Error::from(err)),
+									_ => req.drop_groups(dropped.groups.clone(), err),
 								}
 							}
 						}

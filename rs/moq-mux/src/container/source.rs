@@ -1256,7 +1256,7 @@ mod tests {
 			// together.
 			let settle = kio::clock::timeout(Duration::from_millis(100), kio::wait(|waiter| export.poll_read(waiter)));
 			assert!(settle.await.is_err(), "nothing is written yet");
-			let mut group = Lazy::appending(&track);
+			let mut group = Lazy::new(&track);
 			let held = match failure {
 				"malformed" => {
 					// An empty Legacy audio frame is malformed.
@@ -1444,7 +1444,7 @@ mod tests {
 		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		// Appended, as the importer appends them, so nothing falls between them.
 		let write = |sequence: u64| {
-			let mut group = Lazy::appending(&track);
+			let mut group = Lazy::new(&track);
 			wire.write(&mut group.writer(), &[raw_frame(sequence * 24_000, b"audio", true)])
 				.unwrap();
 			group.finish().unwrap();
@@ -1527,7 +1527,7 @@ mod tests {
 			let wire = HangWire::legacy(crate::container::Kind::Audio);
 			let pes = |pes: u64| {
 				for sequence in pes * 5..pes * 5 + 5 {
-					let mut group = Lazy::appending(&track);
+					let mut group = Lazy::new(&track);
 					wire.write(&mut group.writer(), &[raw_frame(sequence * 24_000, b"audio", true)])
 						.unwrap();
 					group.finish().unwrap();
@@ -1705,8 +1705,10 @@ mod tests {
 
 		let (track, mut export) = audio_export().await;
 		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Held, so a missing run can be lost rather than skipped.
+		let requests = track.requests();
 		let group = |timestamp: u64| {
-			let mut group = Lazy::new(&track);
+			let mut group = Lazy::creating(&track, &requests);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, b"audio", true)])
 				.unwrap();
 			group
@@ -1714,8 +1716,10 @@ mod tests {
 		// A group ending where the next starts leaves nothing between them. The group after the
 		// first is missing whole; the one at 60 ms is cut short after its first frame.
 		group(0).finish_at(20_000).unwrap();
+		requests.drop_groups(20_000..40_000, moq_net::StreamError::DeliveryTimeout);
 		group(40_000).finish_at(60_000).unwrap();
 		let cut = group(60_000);
+		requests.drop_groups(60_001..80_000, moq_net::StreamError::DeliveryTimeout);
 		group(80_000).finish().unwrap();
 		let _track = track.finish().unwrap();
 
@@ -1765,8 +1769,11 @@ mod tests {
 
 		let (track, mut export) = audio_export().await;
 		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		// Held, so the run before the marker can be lost rather than skipped.
+		let requests = track.requests();
+		requests.drop_groups(1..1_000_000, moq_net::StreamError::DeliveryTimeout);
 		for (timestamp, payload) in [(0, b"audio".as_slice()), (1_000_000, b"".as_slice())] {
-			let mut group = Lazy::new(&track);
+			let mut group = Lazy::creating(&track, &requests);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, payload, true)])
 				.unwrap();
 			group.finish().unwrap();

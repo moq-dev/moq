@@ -1998,6 +1998,7 @@ impl<R: Route> Conn<R> {
 		// Whether the largest acknowledged packet is new, and whether we still know when it was
 		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
 		// no RTT sample.
+		let largest_before = self.spaces[space].largest_acked_packet;
 		let (new_largest, largest_tracked) = {
 			let space = &mut self.spaces[space];
 			if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -2012,7 +2013,7 @@ impl<R: Route> Conn<R> {
 			}
 		};
 
-		if self.detect_spurious_loss(&ack, space) {
+		if self.detect_spurious_loss(&ack, space, largest_before) {
 			self.stats.path.spurious_congestion_events += 1;
 			self.path.congestion.on_spurious_loss();
 		}
@@ -2139,7 +2140,9 @@ impl<R: Route> Conn<R> {
 		Ok(())
 	}
 
-	fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId) -> bool {
+	/// `largest_before` is the largest packet acknowledged before this ACK, so how far past a
+	/// late packet the peer's ACKs had reached.
+	fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
 		let generation = self.path.generation();
 		let space = &mut self.spaces[space];
 
@@ -2157,7 +2160,14 @@ impl<R: Route> Conn<R> {
 				if lost.ecn_path.is_some_and(|path| path != generation) {
 					space.on_prior_path_acked(ack.ecn);
 				}
-				answered |= lost.congestion_path == Some(generation);
+				if lost.congestion_path == Some(generation) {
+					answered = true;
+					// The path delivered it this far behind a later packet, so a gap that deep is
+					// reordering there, not loss. The time threshold still bounds detection.
+					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
+					self.path.reordering = cmp::max(self.path.reordering, overtaken);
+				}
 			}
 		}
 
@@ -2403,7 +2413,7 @@ impl<R: Route> Conn<R> {
 		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
 		let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = self.config.packet_threshold as u64;
+		let packet_threshold = u64::from(self.path.reordering);
 		let mut size_of_lost_packets = 0u64;
 
 		// InPersistentCongestion: Determine if all packets in the time period before the newest
@@ -5187,6 +5197,14 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// The most a late ACK raises a path's packet threshold to; a configured threshold may start higher
+///
+/// Past it, a gap is left to the time threshold. Uncapped, one packet the peer acknowledges late,
+/// or a path that delivers a burst late, could raise the threshold past the packets a congestion
+/// window holds, where packet threshold detection never fires and every loss waits out 9/8 RTT.
+/// 20 is Cloudflare quiche's `MAX_PACKET_THRESHOLD`: about a 30 KB window at a 1,500-byte MTU.
+const MAX_REORDERING: u32 = 20;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;

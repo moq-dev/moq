@@ -261,7 +261,7 @@ async fn a_follower_keeps_msf_after_catalog_eof() {
 			.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.unwrap();
 		let msf = moq_msf::Catalog::<()>::new(Vec::new()).to_json().unwrap();
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		group.write_frame(moq_net::Timestamp::ZERO, msf).unwrap();
 		group.finish().unwrap();
 		broadcast.announce().unwrap();
@@ -1051,15 +1051,22 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 			}),
 		);
 	let format = HangWire::legacy(Kind::Video);
-	// Appended groups follow on with nothing between; the last is created past a hole.
+	// Appended groups follow on with nothing between; the last is created past a lost run, which
+	// the fill handler held here leaves a hole rather than skipped.
+	let requests = track.requests();
 	for (appended, stamps) in [
 		(true, vec![100, 80, 90, 110]),
 		(true, vec![200, 180, 190, 210]),
 		(false, vec![400, 380, 390, 410]),
 	] {
 		let mut group = match appended {
-			true => Lazy::appending(&track),
-			false => Lazy::new(&track),
+			true => Lazy::new(&track),
+			false => {
+				let from = track.largest().map_or(0, |largest| largest.group + 1);
+				let key = crate::start::key(&track, Timestamp::from_millis(stamps[0]).unwrap()).unwrap();
+				requests.drop_groups(from..key, moq_net::StreamError::DeliveryTimeout);
+				Lazy::creating(&track, &requests)
+			}
 		};
 		let frames: Vec<_> = stamps
 			.into_iter()
@@ -1378,7 +1385,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 	let format = HangWire::legacy(Kind::Video);
 	// Appended, so each group follows on from the one before with nothing between.
 	for stamps in groups {
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		let frames: Vec<_> = stamps
 			.iter()
 			.enumerate()
@@ -11236,7 +11243,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 			.broadcast()
 			.create_track(name, hang::Catalog::default_track_info())
 			.unwrap();
-		let mut group = Lazy::appending(&old_catalog);
+		let mut group = Lazy::new(&old_catalog);
 		group.write_frame(Timestamp::ZERO, snapshot).unwrap();
 		group.finish().unwrap();
 		let source = crate::source::resolved(&origin, "live").await;

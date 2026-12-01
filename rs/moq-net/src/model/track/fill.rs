@@ -519,6 +519,34 @@ impl FillState {
 		self.handlers > 0
 	}
 
+	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
+	/// covers no key, but until answered may answer any from its floor through its time, and a
+	/// fill split off for a group's later frames has no route but still owes what its joins read.
+	pub(super) fn taken(&self, except: Option<u64>) -> RangeSet<u64> {
+		let taken = |id: &u64| Some(*id) != except && self.pending.get(id).is_some_and(|pending| !pending.queued);
+		let mut runs: RangeSet<u64> = self
+			.covers
+			.iter()
+			.filter(|(_, id)| taken(id))
+			.map(|(run, _)| run.clone())
+			.collect();
+		for (id, pending) in &self.pending {
+			if !taken(id) || pending.flight {
+				continue;
+			}
+			let result = pending.result.read();
+			if let Some(floor) = pending.floor
+				&& !result.resolved.contains(&pending.start.group)
+			{
+				runs.insert(floor..pending.end);
+			}
+			for (run, _) in pending.wants.iter() {
+				runs.extend(result.resolved.gaps(run));
+			}
+		}
+		runs
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -1681,8 +1709,13 @@ impl Inner {
 				true => state.insert_flight(key, frames, info).map(Some),
 				false => state.insert_group_request(key, frames, info),
 			};
-			if !self.flight && fronted && matches!(res, Ok(Some(_))) {
-				state.hold_fill(self.id, front, None);
+			if !self.flight && matches!(res, Ok(Some(_))) {
+				// Produced whatever the cache keeps of it: a later skip of what a handle left
+				// unclaimed must not take it once it is evicted.
+				state.record_produced(key);
+				if fronted {
+					state.hold_fill(self.id, front, None);
+				}
 			}
 			if key < self.start.group {
 				answer = match &res {
@@ -1868,6 +1901,19 @@ impl Drop for Inner {
 		// Whatever the handler left unanswered is named dropped, but only while a reader still
 		// reads it: once demand left, the fill was withdrawn and records nothing. A group cached
 		// since (the live feed delivered it) is no drop at all.
+		// With no handle left, what this fill leaves unanswered was never produced: skipped
+		// before its readers wake to the refusal below, which then names nothing they read.
+		if let Ok(mut state) = TrackState::modify(&self.state) {
+			let fills = self.fills.lock();
+			let skipped = TrackState::skip_unclaimed(&mut state, &fills, Some(self.id));
+			drop(fills);
+			if skipped {
+				state.charge_debt();
+				let deferred = state.deferred();
+				drop(state);
+				deferred.wake();
+			}
+		}
 		let wanted = self.wanted();
 		let left: RangeSet<u64> = {
 			let outcome = self.result.read();
@@ -1900,6 +1946,22 @@ impl Drop for Inner {
 		{
 			state.release_fill(self.id);
 		}
+		// The last handle may have left while this fill was out: what it left unproduced below
+		// the newest group is now skipped, as the handle's drop would have. Judged under the
+		// track lock, so a handle dropping meanwhile can't leave this fill's keys to neither.
+		if let Ok(mut state) = TrackState::modify(&self.state) {
+			let mut fills = self.fills.lock();
+			fills.end(self.id);
+			let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
+			drop(fills);
+			if skipped {
+				state.charge_debt();
+				let deferred = state.deferred();
+				drop(state);
+				deferred.wake();
+			}
+			return;
+		}
 		self.fills.lock().end(self.id);
 	}
 }
@@ -1923,6 +1985,11 @@ impl TrackState {
 			}
 		}
 		for groups in dropped.iter() {
+			// A drop the publisher's own fill gave is never later called a skip, even once the
+			// cache forgets it.
+			if hole.stale_budget().is_none() {
+				self.record_lost(groups.clone());
+			}
 			self.drop_groups(groups.clone(), hole.clone());
 		}
 		// The runs are billed, so a source refusing fills in fragments pays for them.
@@ -2029,6 +2096,27 @@ impl GroupFill {
 	/// is recorded, as a stale verdict under that age.
 	pub(crate) fn reject(self, err: Error) {
 		self.inner.reject(self.key..self.key + 1, err);
+	}
+
+	/// Answer the source's drop of `groups` with `err`, which this group's one-shot request
+	/// named. A whole group's drop is the source's word that it has none of it, recorded on the
+	/// track as a subscription's own drop is, so a copy answers its later readers as its first:
+	/// one asking the frames of a slice says nothing of the rest of that group, so only this
+	/// request is refused for it.
+	pub(crate) fn drop_groups(self, groups: ops::Range<u64>, err: StreamError) {
+		let mut whole = self.inner.owed(groups);
+		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {
+			let bounds = self.inner.bounds(key);
+			if (bounds.start > 0 || bounds.end.is_some())
+				&& let Some(next) = key.checked_add(1)
+			{
+				whole.remove(key..next);
+			}
+		}
+		let error = Error::from(err.clone());
+		self.inner.drop_groups(&whole, error.clone(), super::Hole::drop(err));
+		let slice = self.inner.unresolved(self.key..self.key + 1);
+		self.inner.refuse(&slice, error);
 	}
 
 	/// Declare the group never produced (SUBSCRIBE_DROP with SKIP), so waiting readers pass

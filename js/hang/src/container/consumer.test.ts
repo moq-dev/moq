@@ -1899,8 +1899,8 @@ test("Consumer waits on a PTS gap instead of skipping to a later buffered group 
 	// Group C (seq 1_090_000) starts at 90_000 ticks (1_000_000µs) -- far past A.end (33_333µs), a real
 	// gap. An intermediate group may still be in transit, so C must NOT be delivered yet. Appending
 	// B and C declared the starts between the groups skipped, so B's alone is owed.
-	track.skipGroups(1_000_001n, 1_045_000n);
-	track.skipGroups(1_045_001n, 1_090_000n);
+	hooks.skipTrackGroups(track, 1_000_001n, 1_045_000n);
+	hooks.skipTrackGroups(track, 1_045_001n, 1_090_000n);
 	const c = hooks.createEmpty(track, 1_090_000n);
 	c.writeFrame({
 		payload: encodeLegacyFrame(Math.round((90_000 / TIMESCALE) * 1_000_000) as number, new Uint8Array([0x03])),
