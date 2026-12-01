@@ -481,8 +481,9 @@ The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
 [the bursty audio rows](/quest/m0/nightly/audio-bursty-regression.md). No new child.
 
 Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
-them on a B2 `.narinfo` request timing out at 15 s and one on a 503. Nix 2.36 (NixOS/nix `1a80bcab43`) stopped
-retrying curl timeouts, so `download-attempts 8` never covered them. Decided (maintainer):
+them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
+and this fix doesn't change it. Nix 2.36 (NixOS/nix `1a80bcab43`) stopped
+retrying curl timeouts, so `download-attempts 8` never covered the nine. Decided (maintainer):
 ✅ `infra/nix/justfile` passes `--option connect-timeout 0`, lifting Nix's 15 s cap to curl's 300 s
 (rejected: a shell retry around `nix copy`; waiting for [the shared cache move](/quest/m3/ci/retire-infra-nix.md)).
 Re-check the Cache failure rate at the next triage.

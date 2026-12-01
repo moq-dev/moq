@@ -8,10 +8,9 @@ region := "us-east-005"
 # 39 s) and that gave up inside one throttled minute. More attempts wait out a
 # longer one. A 4xx answer such as a bad key is not retried.
 #
-# A request B2 leaves unanswered is never retried: since 2.36 Nix treats a
-# curl timeout as final, the timeout already being the request's whole window.
-# Nix caps that window at 15 s (`connect-timeout`), which B2 sometimes
-# overruns; 0 leaves curl's own 300 s connect limit.
+# A timed-out request is never retried: since 2.36 Nix treats a curl timeout
+# as final. Nix caps connection setup at 15 s (`connect-timeout`), which B2
+# sometimes overruns; 0 leaves curl's own 300 s connect limit.
 nix_retry := "--option download-attempts 8 --option connect-timeout 0"
 
 # The `b2:` remote for rclone, with the same credentials `nix copy` reads.
