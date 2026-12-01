@@ -30,6 +30,10 @@ published from this repository, gets a final pointer release naming
 lands by admin merge with a merge commit. The hold lasts until the renamed
 crates are ready; publish nothing before then. The decisions below predate the
 rename and keep the old names; each child quest keeps its file and branch name.
+Open (maintainer): `kopus` is not on crates.io (checked 2026-12-01: crates.io
+has no `kopus`, and `rs/kopus/CHANGELOG.md` has only `[Unreleased]`), so its
+pointer release would first-publish a name only to retire it. Recommended:
+publish Opus only as `kodecs-opus`, with no `kopus` pointer.
 
 | Old name | New name | Child |
 |---|---|---|
@@ -77,8 +81,9 @@ Agent decisions:
   k265 go first, since they replace three duplicate parsers, and kaapi waits
   on them because its vendored cros-codecs parser is one of the three.
 - Each moved crate keeps its git history (`git filter-repo` on its path) and
-  restarts at `0.1.0` under its new name, except kopus, which continues the
-  version line it first published from this repository. Like `kio`, every
+  restarts at `0.1.0` under its new name, `kodecs-opus` included (the
+  2026-12-01 rename supersedes the earlier exception that kopus continue its
+  own version line). Like `kio`, every
   kodecs crate keeps its own version line, off MoQ's shared minor
   (maintainer, 2026-11-29).
 - Each move also drops its crate from this repository's release
@@ -89,7 +94,10 @@ Agent decisions:
   first-publishes each new crate name with kodecs's `CARGO_REGISTRY_TOKEN`
   (trusted publishing can only be configured once the crate exists); the
   move's quest then adds that crate's crates.io trusted publisher for kodecs's
-  release workflow. No agent publishes by hand.
+  release workflow. No agent publishes by hand. `Release` runs only on a push
+  to kodecs's `main` (no manual trigger), and re-enabling it does not replay
+  earlier pushes, so lifting the hold means re-enabling `Release` before the
+  next kodecs landing, which then publishes every crate crates.io lacks.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The
