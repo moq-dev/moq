@@ -147,7 +147,12 @@ impl Machine for Ranges {
 						})
 					}
 					// The stream fails, so nothing about the ranges matters any more.
-					Err(_) => *self = Self { failed: true, ..Self::new(0) },
+					Err(_) => {
+						*self = Self {
+							failed: true,
+							..Self::new(0)
+						}
+					}
 				}
 			}
 		}
@@ -159,7 +164,11 @@ impl Machine for Ranges {
 			return Ok(());
 		}
 		let form = Version::Lite07.into();
-		let size = self.live.iter().map(|(_, range)| range_size(range, form).unwrap()).sum::<usize>();
+		let size = self
+			.live
+			.iter()
+			.map(|(_, range)| range_size(range, form).unwrap())
+			.sum::<usize>();
 		if size != self.live.size() {
 			return Err("SizeCounted");
 		}
@@ -215,7 +224,6 @@ impl Explore for Ranges {
 				}
 			}
 		}
-
 	}
 }
 
