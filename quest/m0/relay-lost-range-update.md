@@ -91,4 +91,4 @@ Public API: none expected. Wire: none expected. If the fix needs a wire change, 
 
 ## Related
 
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - #9961, which this hang survives
+- Make unaccounted producer groups impossible and unify local and relay cache parity - #9961, which this hang survives

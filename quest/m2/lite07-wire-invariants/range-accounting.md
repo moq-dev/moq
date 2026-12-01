@@ -8,7 +8,7 @@ Non-goals: the other three wire-invariant families (sibling quests in this epic)
 
 ## Plan
 
-Waits on [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) per the epic's 2026-11-30 split and on [group-skip-and-drop](/quest/m2/group-skip-and-drop/README.md) (decided 2026-11-30): `#9961` changes how drops are recorded and answered, and `group-skip-and-drop` removes per-group error tombstones and splits `lite-07-wip` `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD`, so proving after both avoids proving state and wire framing about to be deleted.
+Waits on moq-net-publisher-accounting ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) per the epic's 2026-11-30 split and on [group-skip-and-drop](/quest/m2/group-skip-and-drop/README.md) (decided 2026-11-30): `#9961` changes how drops are recorded and answered, and `group-skip-and-drop` removes per-group error tombstones and splits `lite-07-wip` `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD`, so proving after both avoids proving state and wire framing about to be deleted.
 
 Scope: `src/model/subscription/{cover,window}.rs`, `src/lite/{publisher,subscriber}.rs`, `src/tail.rs`, including `TrackRun` (`src/lite/publisher.rs`) and `SubFillRun` (`src/lite/subscriber.rs`), and the drop and skip records in `src/model/track.rs`. Follow the epic's [shared decisions and guidance](/quest/m2/lite07-wire-invariants/README.md) (tools, counterexample handling, `kio::model`/Verus setup).
 
@@ -20,7 +20,6 @@ Public API: none expected. Wire: none unless a counterexample requires a `lite-0
 
 ## Required
 
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - rewrites the drop accounting and drop forwarding this family proves
 - [Replace per-group error codes with permanent skip and retryable abort](/quest/m2/group-skip-and-drop/README.md) - deletes per-group error tombstones and splits `lite-07-wip` `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` before this family proves them
 
 ## Related
