@@ -1120,11 +1120,17 @@ impl MoqSession {
 			_ => moq_net::Error::from(code.clone()).into(),
 		};
 		let mut ending = self.ending.lock().unwrap();
-		if matches!(*ending, Ending::Open) {
-			*ending = Ending::Cancelled {
-				err: reported,
-				drain: false,
-			};
+		match *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: reported,
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining(_) => {}
 		}
 		drop(ending);
 		self.teardown(code.into());
