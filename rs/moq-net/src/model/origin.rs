@@ -5900,21 +5900,12 @@ impl kio::Task for FrontServe {
 							}
 							self.lister.synced();
 						}
-						// The source ended: the front moves to another source, or ends with it.
-						Ok(None)
-							if state
-								.source
-								.and_then(|id| self.sources.get(&id))
-								.is_none_or(|source| source.is_closing()) =>
-						{
-							state.reader = None
-						}
-						// The source's handler ended the listing on a live source, as a peer does
-						// once its broadcast ended: so does the front's, and a later reader asks again.
-						Ok(None) => {
-							self.listing = None;
-							self.lister.end();
-						}
+						// The source's listing ended, as a source's does once its broadcast ended,
+						// even while its retraction is still on the way. The front moves to another
+						// source, which lists again, or ends with it, which ends its readers. Ending
+						// them here instead would show a failover onto a same-identity standby,
+						// which this hop hides from everyone else.
+						Ok(None) => state.reader = None,
 						Err(err) => {
 							// Its readers fail, and a later reader asks again.
 							self.listing = None;
@@ -12453,7 +12444,8 @@ mod tests {
 	}
 
 	/// A source's handler ending its listing while the source stays, as a session does on
-	/// its peer's FIN before any retraction, ends the front's listing too.
+	/// its peer's FIN before any retraction, ends the front's listing only once the source
+	/// closes and the front ends with it.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_front_ends_its_listing_with_its_sources() {
@@ -12470,8 +12462,58 @@ mod tests {
 		assert_eq!(listed(&mut tracks).await, "synced");
 
 		lister.end();
+		kio::clock::sim::yield_now().await;
+		drop(source);
 		assert_eq!(listed(&mut tracks).await, "end");
-		assert!(!front.is_closed(), "the listing's end is not the broadcast's");
+	}
+
+	/// A serving source whose listing ends before it closes, as a session's does on its
+	/// peer's FIN ahead of the retraction, hands its readers to a same-identity standby
+	/// like any takeover: they see what differs, never the end.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let serving = producer
+			.route(
+				"room/alice",
+				RouteOptions::default().with_identity(identity(), 0).with_cost(1),
+			)
+			.unwrap();
+		let lister = serving.broadcast().requests().lister().unwrap();
+		lister.add("a", crate::track::Info::default()).unwrap();
+		lister.add("b", crate::track::Info::default()).unwrap();
+		lister.synced();
+		let standby = producer
+			.forward(
+				"room/alice",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(5),
+			)
+			.unwrap();
+
+		let front = consumer.request("room/alice", None).await.unwrap();
+		let mut tracks = front.tracks().unwrap();
+		assert_eq!(listed(&mut tracks).await, "+a");
+		assert_eq!(listed(&mut tracks).await, "+b");
+		assert_eq!(listed(&mut tracks).await, "synced");
+
+		// The front takes the end in while its source is still live.
+		lister.end();
+		kio::clock::sim::yield_now().await;
+		drop(lister);
+		drop(serving);
+		let upstream = broadcast::Info::new().produce();
+		let _b = upstream.create_track("b", None).unwrap();
+		let _c = upstream.create_track("c", None).unwrap();
+		queued(&standby).await.serve(&upstream);
+
+		assert_eq!(listed(&mut tracks).await, "+c");
+		assert_eq!(listed(&mut tracks).await, "-a");
+		assert!(!front.is_closed());
 	}
 
 	/// A same-identity route taking the front over lists the same tracks: readers see
