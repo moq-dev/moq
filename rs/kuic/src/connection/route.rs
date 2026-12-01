@@ -52,16 +52,19 @@ mod tests {
 		endpoint::ConnectionMeta,
 	};
 
-	/// The one-path route keeps the layout it had before routes, so a route added later cannot
-	/// grow what every connection holds unnoticed: a change here is a measured decision.
+	/// The one-path route's records stay within the budgets they had before routes, so a route
+	/// added later cannot grow what every connection holds unnoticed: raising one is a measured
+	/// decision. The ceilings are the test layout's, where `StreamsState::scans` adds 16 B to the
+	/// connection (7,728 B in production).
 	#[test]
 	fn one_path_layout() {
-		assert_eq!(size_of::<Conn<One>>(), 7744);
+		assert!(size_of::<Conn<One>>() <= 7744);
+		assert!(size_of::<PathData>() <= 512);
+		assert!(size_of::<SentPacket>() <= 128);
+		assert!(size_of::<ConnectionMeta>() <= 168);
 		// The drivers hold `Connection` by value, so it is no larger than its route.
-		assert_eq!(size_of::<Connection>(), 7744);
-		assert_eq!(size_of::<PathData>(), 512);
-		assert_eq!(size_of::<SentPacket>(), 128);
-		assert_eq!(size_of::<ConnectionMeta>(), 168);
+		assert_eq!(size_of::<Connection>(), size_of::<Conn<One>>());
+		// A one-path connection names its path with a one-value type, so its map holds just one.
 		assert_eq!(size_of::<OnlyPath>(), 0);
 		assert_eq!(size_of::<OnePath<PathData>>(), size_of::<PathData>());
 	}

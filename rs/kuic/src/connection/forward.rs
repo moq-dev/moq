@@ -588,13 +588,15 @@ impl Connection {
 	}
 
 	/// When each probe packet still in flight was sent, and the streams it resends data of
-	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		route!(&self.inner, c => c.bandwidth_probes_in_flight())
+	pub(crate) fn bandwidth_probes_in_flight(&self) -> Vec<(Instant, crate::StreamId)> {
+		route!(&self.inner, c => c.bandwidth_probes_in_flight().collect())
 	}
 
 	/// The one-path connection inside, for a test that reaches into its state
 	pub(super) fn one(&mut self) -> &mut Conn<One> {
-		route!(&mut self.inner, c => c)
+		match &mut self.inner {
+			Inner::One(c) => c,
+		}
 	}
 }
 
