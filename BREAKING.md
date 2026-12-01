@@ -158,7 +158,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - *API audit (`#9969`)*: 0-based `SessionCode.app`/`StreamCode.app`, rename root `Error` namespace so it stops shadowing global `Error`, `Duration | null` timeouts, hide `@internal` exports, an unscaled `Time.Timestamp` mirrors Rust's `Timestamp::unscaled(key)`: its `value` is the group key, there is no separate `key` field, and a key past `Number.MAX_SAFE_INTEGER` throws `RangeError`.
 - **`@moq/clock` (new)**:
   - Keep `until()` exported, fixing timeout handling to reject with `Unsettled` or return a discriminated result (`#9969`).
-- **`kio` (`0.6.4` -> `0.7.0`, exempt)**:
+- **`kio` (`0.6.4` -> `0.7.0`, exempt; `release` published 0.7.0 with its `0.6 -> 0.7` `MIGRATE.md` section on 2026-11-30)**:
   - Moved back into `rs/kio` (`#9770`), opt-in `async` feature (`#7506`), `same_channel` -> `is_clone`, `Producer::close() -> Result<(), Closed>`, `ProducerWeak`/`ConsumerWeak` -> `ProducerPassive`/`ConsumerPassive` (`passive()`, `consume_passive()`, `#9931` + `#9964`).
 - **`qmux` (`0.7.0` -> `0.8.0`, exempt) & `@moq/qmux` (`0.4.0`, exempt)**:
   - Caller-spawned session driver (`#7494`), credit leasing & flow control (`#7624`), `uds` -> `unix`, `tls::Server` ALPN builders, `Error::ConnectionClosed` -> `ApplicationClosed`, `handshake_timeout: Some(ZERO)` refused (`#9931`). **Justification**: aligns transport error vocabulary with `kuic` and eliminates hidden spawned tasks.
@@ -269,7 +269,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 The landed-so-far pass (2026-11-30) audited every break through `18ec1af051`, by then including `#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`, `#9956`, `#9967`, and `#9970`, and wrote its corrections and missing notes per package in [`/migrate-0.22/`](/migrate-0.22/README.md), which resolves the drift listed below. The cut's delta pass starts there; see [the audit quest](/quest/m3/release/migrate-audit.md).
 
-When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `## <prev> -> <next>` section in each changed package's `MIGRATE.md` (58 files total), using each package's actual candidate version (`0.22` for shared-minor packages, `0.7` for `kio`, `0.8` for `qmux`, `0.4` for `@moq/qmux`, and the experimental version for `moq-archive` and `dart/moq`), from:
+When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `## <prev> -> <next>` section in each changed package's `MIGRATE.md` (58 files total), using each package's actual candidate version (`0.22` for shared-minor packages, no new section for `kio` unless it changed after its published 0.7.0, `0.8` for `qmux`, `0.4` for `@moq/qmux`, and the experimental version for `moq-archive` and `dart/moq`), from:
 
 1. **This document + final `just api-diff`** after `#9919`, revised `#9920`, revised `#9922`, `#9923`, revised `#9924`, revised `#9930`, `#9969`, `binding-zero-timeouts.md`, `#9967`, and `#9956` settle.
 2. **Known `MIGRATE.md` drift to clean up** (tracked in `quest/m3/release/migrate-audit.md` and `quest/m3/release/cut.md`):
