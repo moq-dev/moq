@@ -1108,8 +1108,7 @@ impl Preferences {
 	/// Judge a history read again once its track resolved, as one registered while the
 	/// track was still requested held nothing to judge it by: one reading only what `reached`
 	/// says the track already holds leaves the demand. The publisher saw it in the meantime,
-	/// on the SUBSCRIBE the request sent with its TRACK at every hop, so `reached` says no to
-	/// a read that subscription still owes a group: leaving would cancel it under the read.
+	/// which keeps the request's SUBSCRIBE on the wire with its TRACK at every hop.
 	pub(in crate::model) fn settle(&self, reached: impl FnOnce(&Subscription) -> bool) {
 		let subscription = {
 			let value = self.0.value.read();

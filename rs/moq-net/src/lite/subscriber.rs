@@ -15606,6 +15606,9 @@ struct ServeLoop {
 	/// A demand or fill change that arrived while an update was still flushing, applied once
 	/// that one is on the wire.
 	deferred: bool,
+	/// History groups the subscription is still delivering to a reader when nothing asks
+	/// for it any more: its cancel waits for them, since it would cut them mid-stream.
+	draining: Vec<group::Consumer>,
 }
 
 #[expect(
@@ -15931,6 +15934,7 @@ impl ServeLoop {
 			linger: crate::time::Deadline::new(&serve.subscriber.runtime),
 			held: None,
 			deferred: false,
+			draining: Vec::new(),
 		}
 	}
 
@@ -15988,14 +15992,48 @@ impl ServeLoop {
 		pref.is_none() && self.range_fills.ask.is_empty()
 	}
 
+	/// Whether the active subscription is still delivering a history group someone reads,
+	/// within the history the copy reached, which cancelling it would cut: such
+	/// a read leaves the demand once the copy reached it, but waits on the stream already
+	/// arriving. Keeps those groups in `draining` until they close. Costs the groups the
+	/// cache holds in what the subscription feeds.
+	fn drains(&mut self) -> bool {
+		self.draining.clear();
+		let Sub::Active(active) = &self.sub else {
+			return false;
+		};
+		let Some(reached) = self.serving.reached_end() else {
+			return false;
+		};
+		if !self.demand.wanted() {
+			return false;
+		}
+		let fed = match active.fed() {
+			track::Fed::All => std::iter::once(0..reached).collect(),
+			track::Fed::Groups(fed) => fed,
+		};
+		let waiter = kio::Waiter::noop();
+		for run in fed.overlapping(&(0..reached)) {
+			for key in self.edge.cached_groups(run.start..run.end.min(reached)) {
+				if let Some(group) = self.edge.peek_group(key)
+					&& group.poll_closed(&waiter).is_pending()
+				{
+					self.draining.push(group);
+				}
+			}
+		}
+		!self.draining.is_empty()
+	}
+
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
 		// A read of history the copy already reached opens no feed: its fills answer it, which
-		// lite-07 asks on a subscription's ranges whatever groups they span. One the feed still
-		// owes a group keeps it, since dropping it would cut the group the read waits on.
-		let pref = pref.filter(|pref| {
-			!serve.subscriber.version.has_ranges() || !self.serving.reached(pref) || self.serving.feeds(pref)
-		});
+		// lite-07 asks on a subscription's ranges whatever groups they span.
+		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
+		if self.cancels(&pref) && self.drains() {
+			return Ok(());
+		}
+		self.draining.clear();
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -16608,6 +16646,21 @@ impl ServeLoop {
 							active.wanted = Some(wanted);
 							let ranges = active.live.unchanged();
 							if let Err(err) = buffer_update(active, ranges) {
+								return Poll::Ready(ServeEnd::GiveBack(err));
+							}
+							continue;
+						}
+					}
+
+					// A cancel waiting on the history groups still arriving goes once they close, or
+					// once nobody reads the track.
+					if !self.draining.is_empty() {
+						let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
+						self.draining
+							.retain(|group| read && group.poll_closed(waiter).is_pending());
+						if self.draining.is_empty() {
+							let pref = self.serving.subscription();
+							if let Err(err) = self.begin(serve, pref) {
 								return Poll::Ready(ServeEnd::GiveBack(err));
 							}
 							continue;

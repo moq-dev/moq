@@ -1,9 +1,9 @@
 #![cfg(feature = "async")]
 
 //! A cold relay sends a fetch's SUBSCRIBE upstream with its TRACK, before it knows the track. Once
-//! the TRACK answer shows the fetched group is history, the fetch must not leave the relay's
-//! demand while that subscription is still delivering the group: the relay would cancel it as
-//! idle under the fetch, cut the group mid-stream, and only ask again once the cut stream ended.
+//! the TRACK answer shows the fetched group is history, the fetch leaves the relay's demand, but
+//! the relay must not cancel that subscription while it is still delivering the group: it would
+//! cut the group mid-stream and ask again only once the cut stream ended.
 
 use crate::support;
 use moq_net::frame::Frame;
@@ -25,8 +25,11 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	producer
 }
 
+/// Three 64 KiB frames, as the interop FETCH lane writes, each with its own bytes.
 fn frames(group: u64) -> Vec<Vec<u8>> {
-	(0..3).map(|frame| format!("{group}-{frame}").into_bytes()).collect()
+	(0..3)
+		.map(|frame| vec![(group * 16 + frame) as u8; 64 * 1024])
+		.collect()
 }
 
 fn at(group: u64) -> moq_net::Timestamp {
@@ -69,6 +72,8 @@ async fn a_relay_keeps_the_subscription_a_pending_fetch_rides() {
 	let mut options = MockConnectOptions::new(version);
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(relay.clone());
+	// Smaller than a frame, so the publisher is still writing the group when it arrives.
+	options.transport.stream_buffer = 16 * 1024;
 	let upstream = connect_mock(options).await;
 
 	let client = produce_origin(3);
@@ -83,8 +88,9 @@ async fn a_relay_keeps_the_subscription_a_pending_fetch_rides() {
 		.unwrap()
 		.unwrap();
 
-	// The group streams land well after the TRACK answer, as over a slow link.
-	upstream.server_transport.hold_unis();
+	// Each group stream's header lands, but its frames only well after the TRACK answer, as
+	// over a slow link.
+	upstream.server_transport.split_unis();
 	let fetch = kio::clock::sim::spawn(async move {
 		let mut group = broadcast.track("tail").unwrap().fetch_group(1, None).await?;
 		let mut got = Vec::new();
@@ -97,7 +103,7 @@ async fn a_relay_keeps_the_subscription_a_pending_fetch_rides() {
 		.await
 		.expect("the relay never subscribed upstream");
 	kio::clock::sleep(Duration::from_millis(100)).await;
-	upstream.server_transport.release_unis();
+	upstream.server_transport.release_split();
 
 	let got = kio::clock::timeout(TIMEOUT, fetch)
 		.await
