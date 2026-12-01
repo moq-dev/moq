@@ -93,15 +93,16 @@ The next cut performs a re-split, and each cut that ends a cycle shifts the
 milestones (decided 2026-10-19, rule replaced 2026-11-05 and 2026-11-09). The
 [release cut](/quest/m3/release/cut.md) does both:
 
-- The next cut moves remaining release-execution quests to a release epic in
-  m0, where the on-demand additive and API cuts recur, and sorts m3's
+- The next cut keeps remaining release-execution quests in m3's release
+  epic, where the on-demand additive and API cuts recur (not m0, since
+  anything in m0 blocks every release; decided 2026-12-01), and sorts m3's
   other quests by kind: additive into m1, API breaks into m2, wire changes
   stay in m3. m4 keeps its quests as later work of higher priority, m5 starts
   empty as later work of lower priority, and today's m5 moves to m6, the
   deferred bucket. m1 is then additive work, m2 API breaks, and m3 wire
   changes.
 - Each later cut that ends a cycle moves remaining release-execution quests
-  to m0, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
+  to m3's release epic, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
   leaves m5 empty and m6 the deferred bucket.
 
 Ordering holds the phases: m1 work ranks first, and while `phase` in
