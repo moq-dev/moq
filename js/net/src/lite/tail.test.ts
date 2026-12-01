@@ -322,7 +322,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			(err: unknown) => err,
 		);
 		expect(err).toBeInstanceOf(StreamError);
-		expect((err as StreamError).code).toBe(version === Version.DRAFT_07 ? StreamCode(70) : StreamCode.Old);
+		expect((err as StreamError).code).toBe(version === Version.DRAFT_07 ? StreamCode.app(6) : StreamCode.Old);
 		expect(reader.closed.peek()).toBeUndefined();
 
 		// The track goes on: the next group still reaches the reader.

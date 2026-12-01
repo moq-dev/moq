@@ -758,7 +758,7 @@ mod tests {
 	#[tokio::test]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
 		let mut source_catalog =
 			moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), moq_mux::catalog::Config::default())

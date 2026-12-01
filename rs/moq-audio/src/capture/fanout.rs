@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::{Device, Error, Source};
 use crate::encode::Input;
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 /// Slack for a scheduled reader, independent of encoder retention.
 const RETENTION: Duration = Duration::from_millis(80);

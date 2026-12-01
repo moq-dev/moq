@@ -2891,7 +2891,7 @@ test.each(["request", "follow"] as const)(
 );
 
 // The peer's close code a killed session carries.
-const DEATH = SessionCode(71);
+const DEATH = SessionCode.app(7);
 
 /**
  * Serve one track with a group left open, kill the publisher's session once the subscriber has
@@ -3003,7 +3003,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	const group = await track.recvGroup();
 	expect(await group?.readString()).toBe("head");
 
-	const reset = StreamCode(70);
+	const reset = StreamCode.app(6);
 	for (const producer of served) producer.abort(new StreamError(reset));
 	const closed = await withTimeout(Promise.resolve(track.closed), Duration.millis(2000), "the track never ended");
 	expect(closed).toBeInstanceOf(StreamError);

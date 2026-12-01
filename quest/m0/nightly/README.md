@@ -63,7 +63,6 @@ After #8635 landed, run
 failed the firefox resume, now on audio arriving late rather than trailing:
 [moq-dev/moq#8799](https://github.com/moq-dev/moq/pull/8799) fixed that.
 
-
 Decided 2026-11-17 (maintainer, /quest-plan), from the triage of runs
 [43909101837](https://github.com/moq-dev/moq/actions/runs/43909101837) and
 [44127032469](https://github.com/moq-dev/moq/actions/runs/44127032469): two
@@ -468,9 +467,67 @@ Fixed in PRs from this triage:
 - quic-interop's kuic client against the quinn server `handshakecorruption`: the pinned quinn 0.11 server stalls after three lost ServerHellos, recorded as known ([moq-dev/moq#10076](https://github.com/moq-dev/moq/pull/10076))
 
 New children:
-- [the lite-07 session bench cells' double upstream ask](/quest/m0/nightly/relay-cold-fetch-double-ask.md), from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889)
-- [the 11-30 paired bench regressions](/quest/m0/nightly/shared-bench-11-30.md)
+- the lite-07 session bench cells' double upstream ask, from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889) ([moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092))
+- the 11-30 paired bench regressions, settled below
 
 Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).
 
 Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
+
+Settled 2026-12-01: the five paired regressions
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) confirmed against
+`3be969a376`. No scheduled Nightly had run since. Counted in user instructions per call of each
+case's timed routine on one pinned core (`perf stat --control` enabled around each call only), at
+both ends and bisected over the commits that touched moq-net, moq-stats, or moq-mux:
+
+- Accepted by the maintainer: `stats/tick/1000p_4t_10pct`, `stats/prefix/10000p_2d_0h`, and
+  `stats/roots/10000p_1r`, all from [moq-dev/moq#10013](https://github.com/moq-dev/moq/pull/10013),
+  which puts each path's `announced` start on its bucket track. Per tick, `tick` went from 120.3M
+  to 134.7M (+12.0%), `prefix` from 302.4M to 338.4M (+11.9%), and `roots` from 611.7M to 683.2M
+  (+11.7%). The field adds 40 bytes to each path's entry (the 4,000-entry snapshot grew from
+  1,205,378 to 1,365,378 bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole
+  snapshot, so a tick costs in proportion to its bytes. Leaving the field empty with the rest of
+  #10013 in place counts 120.29M, so its locked readout costs nothing measurable. The
+  whole-snapshot rescan predates #10013 and is now [a follow-up](/quest/m4/stats-tick-rescan.md).
+- Fixed in part: `annexb-export-bytes/1tracks-64frames/4096` and
+  `annexb-export-queued-groups/64/1`, an export of 64 one-frame groups, went from 3.747M to 4.164M
+  (+11.1%) in two steps, both costs per group a reader reads (a one-group export moved 0.7%):
+  - [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968), +228k, fixed by
+    [moq-dev/moq#10095](https://github.com/moq-dev/moq/pull/10095) but for about 37k. Every
+    resume reader that left copied each skip run of the copy it read into the logical track's
+    `Skips`, here the runs that frame-0 keys leave between groups, though the front still
+    served that copy and keeps its skips when it lets go of it. A reader now leaves the served
+    copy to the front, which also keeps them as it parks the copy, and a drop poll keeps what the
+    serving copy skipped below its floor, which that copy's own drop poll never reaches. Each drop
+    poll also re-cloned its view of the window to fold `Skips` in, and now keeps it while
+    unchanged. What remains is that poll's lock and waiter registration.
+  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k, landed with a follow-up
+    by maintainer decision: coalescing each reader's reported runs, which bounds its record on
+    sparse keys. Every handed-out group is told to the copy's record too, and `rangemap` extends a
+    coalesced run by removing and re-inserting it, so each report costs about four `BTreeMap`
+    descents instead of one insert. [A run map that extends in place](/quest/m4/record-run-map.md)
+    is to recover it.
+
+  [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds
+  179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. On `main` with it
+  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.345M to 4.171M. Each count is of
+  that commit's own build, so the same code reads tens of thousands apart between builds.
+
+Nightly's next base carries what remains, so it will not flag it again.
+
+Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since 11-30's
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
+The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
+[the bursty audio rows](/quest/m0/nightly/audio-bursty-regression.md). No new child.
+
+Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
+them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
+and this fix doesn't change it. Nix 2.36 (NixOS/nix `1a80bcab43`) stopped
+retrying curl timeouts, so `download-attempts 8` never covered the nine. Decided (maintainer):
+✅ `infra/nix/justfile` passes `--option connect-timeout 0`, lifting Nix's 15 s cap to curl's 300 s
+(rejected: a shell retry around `nix copy`; waiting for [the shared cache move](/quest/m3/ci/retire-infra-nix.md)).
+Re-check the Cache failure rate at the next triage.
+
+Fixed on `main` since: scheduled Interop [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)'s
+`open-gop.browser.ts` `Decoding error.`, by [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)
+(24 of 24 local runs pass at `8572a2bda7`, 8 of them pinned to one core).

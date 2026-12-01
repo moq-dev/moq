@@ -44,7 +44,7 @@ fn client_asking(config: transport::ack_frequency::Config) -> client::Config {
 /// Against a peer advertising a min_ack_delay of 25 ms, as quicly does, a configured delay below it
 /// is requested as 25 ms, which a peer refusing anything lower accepts. The thresholds keep their
 /// defaults: an ACK every other ack-eliciting packet (Ack-Eliciting Threshold 1, not draft-00's
-/// "every packet"), and a Reordering Threshold equal to the packet threshold, as draft-14 section 9
+/// "every packet"), and a Reordering Threshold equal to the initial packet threshold, as draft-14 section 9
 /// recommends.
 #[test]
 fn request_respects_peer_min_ack_delay() {

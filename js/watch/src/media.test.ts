@@ -58,10 +58,10 @@ test("media joins live at its min delay, retunes only the join's max, and update
 });
 
 for (const end of [
-	new Moq.Error.Stream(Moq.StreamCode.Cancel),
-	new Moq.Error.Stream(Moq.StreamCode.Internal),
-	new Moq.Error.Stream(Moq.StreamCode(1234)),
-	new Moq.Error.Session(Moq.SessionCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
+	new Moq.Errors.Stream(Moq.StreamCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
@@ -70,7 +70,7 @@ for (const end of [
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
 			track.abort(end);
-			if (end instanceof Moq.Error.Stream) expect(await pending).toBeUndefined();
+			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();

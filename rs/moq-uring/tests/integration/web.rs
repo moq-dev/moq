@@ -560,7 +560,7 @@ fn lite_session_over_webtransport() {
 			.enable_time()
 			.build()
 			.expect("tokio runtime");
-		rt.block_on(moq_net::time::run(pub_driver));
+		rt.block_on(moq_net::clock::run(pub_driver));
 	});
 
 	let broadcast = pub_origin
@@ -585,14 +585,14 @@ fn lite_session_over_webtransport() {
 		Box::pin(async move {
 			assert_eq!(session.protocol(), Some(PROTO), "negotiated subprotocol");
 			let (sub_origin, sub_driver) = origin::Producer::new(origin::Config::default());
-			let driver = tokio::spawn(moq_net::time::run(sub_driver));
+			let driver = tokio::spawn(moq_net::clock::run(sub_driver));
 
 			let (moq, session_driver) = moq_net::Client::new()
 				.with_subscriber(sub_origin.clone())
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("connect");
-			tokio::spawn(moq_net::time::run(session_driver));
+			tokio::spawn(moq_net::clock::run(session_driver));
 
 			let bc = {
 				let consumer = sub_origin.consume();
@@ -618,7 +618,7 @@ fn lite_session_over_webtransport() {
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 			assert_eq!(&frame.payload[..], PAYLOAD);
 
-			moq.abort(moq_net::Error::Cancel);
+			moq.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			drop(sub_origin);
 			driver.await.expect("subscriber origin driver");
 		})
@@ -639,7 +639,10 @@ fn lite_session_over_webtransport() {
 
 			let (session, driver) = moq_net::Server::new()
 				.with_publisher(&serve_origin)
-				.accept(moq_net::time::Instant::now(), moq_uring::transport::Local::new(session))
+				.accept(
+					moq_net::clock::Instant::now(),
+					moq_uring::transport::Local::new(session),
+				)
 				.await
 				.expect("accept");
 			let task_handle = handle.clone();

@@ -266,7 +266,7 @@ impl kio::Task for FollowIdentities {
 				}
 				Ok(None) => Current::Offline,
 				// An authorization refusal is final: the include stays out and its URLs answer 403.
-				Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized)) => {
+				Err(err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => {
 					tracing::debug!(%err, "include refused");
 					if let Ok(mut state) = self.current.write() {
 						*state = Current::Failed(err.into());

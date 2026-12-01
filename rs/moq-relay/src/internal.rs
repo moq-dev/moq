@@ -9,7 +9,7 @@
 //! - `/metrics` - this node's own traffic counters as OpenMetrics text
 //!   exposition, plus the accept-loop health of its TCP listeners
 //!   ([`with_listeners`](Internal::with_listeners)) and the per-worker health of
-//!   its io_uring runtime, and the
+//!   its io_uring runtime, what the group cache holds, and the
 //!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
 //!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
 //!   atomics, but a different transport and audience (an ops scraper, not a
@@ -94,6 +94,7 @@ pub struct Internal {
 	stats: moq_net::stats::Registry,
 	nodes: Option<crate::nodes::Nodes>,
 	refusals: Option<crate::refusals::Refusals>,
+	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	health: moq_tokio::accept::Health,
 	listeners: Vec<moq_tokio::accept::Health>,
@@ -109,6 +110,7 @@ struct InternalState {
 	stats: moq_net::stats::Registry,
 	nodes: Option<crate::nodes::Nodes>,
 	refusals: Option<crate::refusals::Refusals>,
+	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	listeners: Vec<moq_tokio::accept::Health>,
 	uring: Vec<UringWorker>,
@@ -136,6 +138,7 @@ impl Internal {
 			stats,
 			nodes: None,
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			health,
 			listeners,
@@ -241,11 +244,13 @@ impl Internal {
 		self
 	}
 
-	/// Attach the relay cluster used to serve the `/nodes` topology snapshot and
-	/// the refused-session counts at `/metrics`.
+	/// Attach the relay cluster used to serve the `/nodes` topology snapshot, and
+	/// the refused-session counts and its cache pool's usage at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
 		self.nodes = Some(cluster.shared.nodes.clone());
 		self.refusals = Some(cluster.shared.refusals.clone());
+		// Weak: a strong pool keeps the headroom governor running past the cluster.
+		self.pool = Some(cluster.origin.config().pool.downgrade());
 		self
 	}
 
@@ -275,6 +280,7 @@ impl Internal {
 				stats: self.stats.clone(),
 				nodes: self.nodes.clone(),
 				refusals: self.refusals.clone(),
+				pool: self.pool.clone(),
 				sessions: self.sessions.clone(),
 				listeners: self.listeners.clone(),
 				uring: self.uring.clone(),
@@ -447,6 +453,10 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
+	scrape.cache = state
+		.pool
+		.and_then(|pool| pool.upgrade())
+		.map(|pool| CacheUsage::new(&pool));
 	(
 		[(
 			http::header::CONTENT_TYPE,
@@ -580,7 +590,53 @@ struct Scrape {
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	draining: Option<usize>,
 	refusals: Option<moq_net::stats::Refusals>,
+	cache: Option<CacheUsage>,
 	panics: u64,
+}
+
+/// What the cache pool holds at a scrape.
+struct CacheUsage {
+	used: u64,
+	pinned: u64,
+	capacity: Option<u64>,
+}
+
+impl CacheUsage {
+	fn new(pool: &moq_net::cache::Pool) -> Self {
+		let used = pool.used();
+		Self {
+			used,
+			// Read apart from `used`, so a write between the two could show more pinned than used.
+			pinned: pool.pinned().min(used),
+			capacity: pool.capacity(),
+		}
+	}
+
+	/// What the pool charges, the part of it no eviction can free, and its target when
+	/// bounded. An unbounded pool has no capacity series rather than a sentinel.
+	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
+		single(
+			encoder,
+			"moq_relay_cache_used_bytes",
+			"Bytes the group cache charges: cached payload plus its bookkeeping.",
+			ConstGauge::new(self.used),
+		)?;
+		single(
+			encoder,
+			"moq_relay_cache_pinned_bytes",
+			"The part of the cache's charge no eviction can free while its tracks live.",
+			ConstGauge::new(self.pinned),
+		)?;
+		if let Some(capacity) = self.capacity {
+			single(
+				encoder,
+				"moq_relay_cache_capacity_bytes",
+				"The group cache's current byte capacity, as the headroom governor last set it if one runs.",
+				ConstGauge::new(capacity),
+			)?;
+		}
+		Ok(())
+	}
 }
 
 /// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
@@ -606,6 +662,7 @@ impl Scrape {
 			demux: None,
 			draining: None,
 			refusals: None,
+			cache: None,
 			panics: moq_tokio::panic::count(),
 		}
 	}
@@ -621,6 +678,9 @@ impl Scrape {
 		encode_uring(encoder, &self.uring)?;
 		if let Some(demux) = &self.demux {
 			encode_demux(encoder, demux)?;
+		}
+		if let Some(cache) = &self.cache {
+			cache.encode(encoder)?;
 		}
 
 		// The sessions a shutdown drain is still waiting on: 0 until the drain
@@ -1369,6 +1429,7 @@ mod tests {
 				stats: moq_net::stats::Registry::disabled(),
 				nodes: None,
 				refusals: None,
+				pool: None,
 				sessions: crate::session::Registry::new(),
 				listeners: Vec::new(),
 				uring: Vec::new(),
@@ -1700,6 +1761,7 @@ mod tests {
 			stats: moq_net::stats::Registry::disabled(),
 			nodes: None,
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
 			uring: Vec::new(),
@@ -1719,6 +1781,7 @@ mod tests {
 			stats: moq_net::stats::Registry::disabled(),
 			nodes: Some(nodes),
 			refusals: None,
+			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
 			uring: Vec::new(),
@@ -1728,6 +1791,51 @@ mod tests {
 
 		let Json(snapshot) = serve_nodes(State(state)).await;
 		assert_eq!(snapshot.nodes[0].node, "https://relay-b.example/");
+	}
+
+	/// The cluster's own pool is what `/metrics` reports, its capacity included.
+	#[tokio::test]
+	async fn cache_metrics_read_the_cluster_pool() {
+		let config = crate::cache::Config {
+			capacity: Some("1MiB".to_string()),
+			headroom: Some("0".to_string()),
+			..Default::default()
+		};
+		let cache = config.init().unwrap();
+		let cluster =
+			crate::cluster::Cluster::spawn(crate::cluster::Options::new(Default::default()).with_cache(cache)).unwrap();
+		let internal = Internal::new(Config::default(), moq_net::stats::Registry::disabled()).with_cluster(&cluster);
+		let mut app = internal.routes();
+		let scrape = async |app: &mut Router| {
+			let request = http::Request::get("/metrics").body(axum::body::Body::empty()).unwrap();
+			let response = tower_service::Service::call(app, request).await.unwrap();
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			String::from_utf8(body.to_vec()).unwrap()
+		};
+
+		let body = scrape(&mut app).await;
+		assert!(body.contains("moq_relay_cache_capacity_bytes 1048576"), "{body}");
+		assert!(body.contains("moq_relay_cache_used_bytes 0"), "{body}");
+
+		// Held weakly, so the router never keeps the headroom governor alive: a dropped pool
+		// leaves no series.
+		let pool = moq_net::cache::Pool::new(Default::default());
+		let state = InternalState {
+			stats: moq_net::stats::Registry::disabled(),
+			nodes: None,
+			refusals: None,
+			pool: Some(pool.downgrade()),
+			sessions: crate::session::Registry::new(),
+			listeners: Vec::new(),
+			uring: Vec::new(),
+			demux: None,
+			shutdown: None,
+		};
+		drop(pool);
+		let response = serve_metrics(State(state)).await;
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		let body = std::str::from_utf8(&body).unwrap();
+		assert!(!body.contains("moq_relay_cache_"), "{body}");
 	}
 
 	/// Every refusal reason renders from zero, so a rate over any of them is
@@ -1836,7 +1944,7 @@ mod tests {
 			);
 			drop(guard);
 			drop(session);
-			registry.report(&mut Default::default(), moq_net::time::Instant::now());
+			registry.report(&mut Default::default(), moq_net::clock::Instant::now());
 			check();
 			let body = render_metrics(&registry.snapshot(), &[], &[]);
 			assert!(
@@ -1874,7 +1982,7 @@ mod tests {
 		drop(broadcast);
 		drop(producer);
 		let mut report = moq_net::stats::Report::default();
-		stats.report(&mut report, moq_net::time::Instant::now());
+		stats.report(&mut report, moq_net::clock::Instant::now());
 
 		let body = render_metrics(&stats.snapshot(), &[], &[]);
 		assert!(
@@ -2130,11 +2238,13 @@ mod tests {
 		let refusals = crate::refusals::Refusals::default();
 		refusals.record(crate::refusals::RefusalKind::Unavailable);
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
+		let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
 		let state = InternalState {
 			stats,
 			nodes: None,
 			refusals: Some(refusals),
+			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
 			#[cfg(uring)]
@@ -2170,6 +2280,9 @@ mod tests {
 # TYPE moq_relay_announces_ended_total counter
 # TYPE moq_relay_announces_started_total counter
 # TYPE moq_relay_bytes_total counter
+# TYPE moq_relay_cache_capacity_bytes gauge
+# TYPE moq_relay_cache_pinned_bytes gauge
+# TYPE moq_relay_cache_used_bytes gauge
 # TYPE moq_relay_control_rx_bytes_total counter
 # TYPE moq_relay_control_rx_messages_total counter
 # TYPE moq_relay_control_tx_bytes_total counter
@@ -2279,6 +2392,9 @@ counter moq_relay_wire_lost_bytes_total{tier="edge"} 0
 counter moq_relay_wire_rx_bytes_total{tier="edge"} 0
 counter moq_relay_wire_tx_bytes_total{tier="edge"} 0
 gauge moq_relay_accept_stalled_seconds{listener="tcp"} 0
+gauge moq_relay_cache_capacity_bytes{} 1024
+gauge moq_relay_cache_pinned_bytes{} 0
+gauge moq_relay_cache_used_bytes{} 0
 gauge moq_relay_draining_sessions{} 0
 gauge moq_relay_sessions_connected{state="active",tier="edge"} 0
 gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1

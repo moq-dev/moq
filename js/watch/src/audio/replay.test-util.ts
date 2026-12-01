@@ -386,7 +386,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 				let group = groups.get(arrival.group);
 				if (!group) {
 					const from = skipped.get(arrival.group);
-					if (from !== undefined) track.skipGroups(BigInt(from), BigInt(arrival.group));
+					if (from !== undefined) hooks.skipTrackGroups(track, BigInt(from), BigInt(arrival.group));
 					// The recorded key, which a publisher's API can't open apart from its first frame's
 					// time, so the replay borrows the internal hook a relay's received copy uses.
 					group = hooks.createEmpty(track, BigInt(arrival.group));

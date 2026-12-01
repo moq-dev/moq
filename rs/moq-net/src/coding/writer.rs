@@ -227,7 +227,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Abort the stream with the given error.
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
-	/// reset a second time and overwrite the reason with a plain [`Error::Cancel`].
+	/// reset a second time and overwrite the reason with a plain `Error::Stream(StreamError::Cancel)`.
 	pub fn abort(mut self, err: &Error) {
 		self.settle();
 		if let Some(mut stream) = self.stream.take() {
@@ -254,7 +254,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Consuming the writer is what removes that fallback, and waiting for the acknowledgement
 	/// is what makes the bytes safe.
 	///
-	/// A message still partly buffered resets the stream with [`Error::Cancel`] instead: a FIN
+	/// A message still partly buffered resets the stream with `Error::Stream(StreamError::Cancel)` instead: a FIN
 	/// would hand the peer a truncated message, and flushing the rest could wait forever on
 	/// credit the peer withholds.
 	#[cfg(test)]
@@ -273,8 +273,8 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		V: Clone,
 	{
 		if !self.is_flushed() {
-			self.abort(&Error::Cancel);
-			return Err(Error::Cancel);
+			self.abort(&Error::Stream(StreamError::Cancel));
+			return Err(Error::Stream(StreamError::Cancel));
 		}
 		self.settle();
 		let version = self.version.clone();
@@ -640,7 +640,7 @@ mod tests {
 		assert!(writer.poll_flush(&kio::Waiter::noop()).is_pending());
 		assert!(!writer.is_flushed());
 
-		assert!(matches!(writer.close().await, Err(Error::Cancel)));
+		assert!(matches!(writer.close().await, Err(Error::Stream(StreamError::Cancel))));
 		assert_eq!(log.resets(), vec![StreamError::Cancel.to_code()]);
 		assert!(
 			!log.trail()
@@ -805,7 +805,7 @@ mod tests {
 		assert!(writer.poll_flush(waiter).is_ready());
 		write_frame(&mut writer, 100, 100);
 		stream.ack(1 + 3 * 102 + 50);
-		writer.abort(&Error::Cancel);
+		writer.abort(&Error::Stream(StreamError::Cancel));
 		stream.ack(u64::MAX);
 		assert_eq!(billed(&registry), (300, 3));
 	}

@@ -20,6 +20,14 @@ a MoQ format, and `msf` is taken on crates.io by an unrelated crate.
 
 ## Plan
 
+Decided 2026-11-30 (maintainer, /quest-run,
+[moq-dev/kodecs#9](https://github.com/moq-dev/kodecs/pull/9#issuecomment-7293235860)):
+✅ each crate move's kodecs PR (k4l, kopus, nvenk, k264, ktmp, kaapi) lands by
+admin merge with a merge commit, bypassing kodecs's squash merge queue, once
+`just ci` passes on the PR's head, so the moved history survives (rejected:
+switching the queue to merge commits for the move period; squashing, which
+loses the history).
+
 Decided 2026-12-01 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
 every kodecs crate to `kodecs-<codec>` before it is published, then lift the
@@ -38,13 +46,13 @@ placeholder to reserve the name).
 
 | Old name | New name | Child |
 |---|---|---|
-| `k264` | `kodecs-h264` | [k264](/quest/m2/kodecs/k264.md) |
+| `k264` | `kodecs-h264` | done in [moq-dev/moq#10054](https://github.com/moq-dev/moq/pull/10054) |
 | `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
 | `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
 | `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
 | `ktmp` | `kodecs-rtmp` | done in [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) |
-| `kopus` | `kodecs-opus` | [kopus](/quest/m2/kodecs/kopus.md) |
+| `kopus` | `kodecs-opus` | [moq-dev/moq#10050](https://github.com/moq-dev/moq/pull/10050) |
 
 Decided 2026-11-29 (maintainer, /quest-plan):
 
@@ -74,7 +82,7 @@ Decided 2026-11-29 (maintainer, /quest-plan):
   final crate names, and the cut never bumps `moq-vaapi`, `moq-nvenc`, or
   `moq-v4l` to `0.22.0` (none is exempt from the shared minor, so `just
   version` would). kopus moves now too, taking
-  [opus-safe](/quest/m3/opus-safe/README.md) with it.
+  [opus-safe](https://github.com/moq-dev/kodecs/tree/main/quest/m1/opus-safe) with it.
 
 Agent decisions:
 

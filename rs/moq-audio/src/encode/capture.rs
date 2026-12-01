@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::task::Poll;
 
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
 
@@ -264,7 +264,7 @@ impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
 		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Cancel);
+			producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);
@@ -598,7 +598,7 @@ mod tests {
 			.run_until(async {
 				let (capture, samples) = capture::test_source();
 				let (origin, origin_driver) = moq_net::origin::Producer::new(Default::default());
-				tokio::spawn(moq_net::time::run(origin_driver));
+				tokio::spawn(moq_net::clock::run(origin_driver));
 				let publication = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 				publication.announce().unwrap();
 				let mut broadcast = publication.broadcast().clone();

@@ -24,7 +24,7 @@ use std::{
 };
 
 pub use kuic::sim::{Bottleneck, Link, QueueStats, Rules};
-use moq_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
+use kuic_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::{Duration, endpoint::AsyncUdpSocket};

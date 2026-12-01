@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import {
 	Broadcast,
 	Datagram as NetDatagram,
-	Error as NetError,
+	Errors as NetError,
 	Group as NetGroup,
 	Track as NetTrack,
 	StreamCode,
@@ -69,7 +69,7 @@ async function pair(semantic: string, timed = true): Promise<Pair> {
 	const producer = await generation.produce(net, semantic);
 	const consuming = generation.credential.consume(generation.epoch);
 	const consumer = consuming.consume(subscribe(net), semantic);
-	const raw = new NetDatagram.Producer(net.name).accept({ timescale: timed ? Time.Timescale.MILLI : undefined });
+	const raw = new NetDatagram.Producer(net.name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 	const dg = {
 		net: raw,
 		producer: await generation.produceDatagrams(raw, semantic),
@@ -212,11 +212,11 @@ test("datagram timestamps must rise and group keys are independent", async () =>
 	const p = await pair("video");
 	const subscriber = p.dg.net.consume();
 	expect((await p.producer.appendGroup({ timestamp: ms(0), plaintext: text("x") })).start).toBe(0n);
-	expect((await p.producer.createGroup({ timestamp: ms(5), plaintext: text("x") })).start).toBe(5n);
+	expect((await p.producer.appendGroup({ timestamp: ms(5), plaintext: text("x") })).start).toBe(5n);
 	await p.dg.producer.write(ms(1), text("x"));
 	expect((await p.producer.appendGroup({ timestamp: ms(6), plaintext: text("x") })).start).toBe(6n);
-	expect(await failure(p.producer.createGroup({ timestamp: ms(6), plaintext: text("x") }))).toBe("reuse");
-	expect(await failure(p.producer.createGroup({ timestamp: ms(3), plaintext: text("x") }))).toBe("reuse");
+	expect(await failure(p.producer.appendGroup({ timestamp: ms(6), plaintext: text("x") }))).toBe("reuse");
+	expect(await failure(p.producer.appendGroup({ timestamp: ms(3), plaintext: text("x") }))).toBe("reuse");
 	expect(await failure(p.dg.producer.write(ms(1), text("x")))).toBe("reuse");
 	expect(await failure(p.dg.producer.write(ms(0), text("x")))).toBe("reuse");
 
@@ -413,7 +413,7 @@ test("grouped authentication failure ends the track", async () => {
 	group.finish();
 
 	// A forged second group, written straight to the net track.
-	p.net.createGroup({ timestamp: ms(2), payload: await sealed(p, GROUP, 2n, 0, "ok", true) }).finish();
+	p.net.appendGroup({ timestamp: ms(2), payload: await sealed(p, GROUP, 2n, 0, "ok", true) }).finish();
 
 	expect(await readText(await recvGroup(p.consumer))).toBe("ok");
 	const forged = await recvGroup(p.consumer);
@@ -429,8 +429,8 @@ test("grouped failure wakes pending reads and releases demand", async () => {
 	expect(demand.wanted.peek()).toBe(true);
 
 	// One authentic frame, then silence. The group and the track stay open.
-	const open = p.net.createGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "ok") });
-	const bad = p.net.createGroup({ timestamp: ms(1), payload: await sealed(p, GROUP, 1n, 0, "nope", true) });
+	const open = p.net.appendGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "ok") });
+	const bad = p.net.appendGroup({ timestamp: ms(1), payload: await sealed(p, GROUP, 1n, 0, "nope", true) });
 	const badDemand = bad.demand();
 
 	const good = await recvGroup(p.consumer);
@@ -457,7 +457,7 @@ test("grouped failure wakes pending reads and releases demand", async () => {
 
 test("a grouped failure leaves the independent datagram track readable", async () => {
 	const p = await pair("audio");
-	p.net.createGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
+	p.net.appendGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
 	p.dg.net.write({ timestamp: ms(0), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
 	const forged = await recvGroup(p.consumer);
 
@@ -559,16 +559,12 @@ test("a datagram no publisher could seal is dropped with its code", async () => 
 	const sealedAt = await sealed(p, DATAGRAM, 0n, 0, "x");
 	p.dg.net.write({ timestamp: key(1n), payload: new Uint8Array(MAX_DATAGRAM_PAYLOAD + 1) });
 	p.dg.net.write({ timestamp: key(2n), payload: sealedAt.subarray(0, 3) });
-	p.dg.net.write({ timestamp: key(2n ** 53n), payload: sealedAt });
-	p.dg.net.write({ timestamp: key(2n ** 53n + 2n), payload: sealedAt.subarray(0, 3) });
 	await p.dg.producer.write(key(2n ** 53n - 1n), text("last"));
-	expect(await failure(p.dg.producer.write(key(2n ** 53n), text("x")))).toBe("identity");
+	// A key past 2^53-1 has no unscaled timestamp in JavaScript, so it never reaches a seal.
+	expect(() => key(2n ** 53n)).toThrow(RangeError);
 
 	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 1n });
 	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 2n });
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n });
-	// Identity is checked before size, as in every core.
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n + 2n });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("last");
 });
 
@@ -851,9 +847,9 @@ test("produce waits for an unaccepted track's timescale", async () => {
 
 	// The timescale is known from the start, so mismatches spend neither a sequence nor a frame.
 	await expect(
-		producer.createGroup({ timestamp: Time.Timestamp.unscaled(1n), plaintext: text("untimed") }),
+		producer.appendGroup({ timestamp: Time.Timestamp.unscaled(1n), plaintext: text("untimed") }),
 	).rejects.toThrow("timestamp");
-	const group = await producer.createGroup({ timestamp: ms(1), plaintext: text("frame") });
+	const group = await producer.appendGroup({ timestamp: ms(1), plaintext: text("frame") });
 	expect(group.start).toBe(1n);
 	group.finish();
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
@@ -879,10 +875,10 @@ test("a timestamp out of range at the track's timescale spends nothing", async (
 	const producer = await generation.produce(net, "video");
 	const huge = new Time.Timestamp(Number.MAX_SAFE_INTEGER, Time.Timescale.MILLI);
 
-	await expect(producer.createGroup({ timestamp: huge, plaintext: text("x") })).rejects.toBeInstanceOf(
+	await expect(producer.appendGroup({ timestamp: huge, plaintext: text("x") })).rejects.toBeInstanceOf(
 		NetError.TimestampMismatch,
 	);
-	const group = await producer.createGroup({ timestamp: ms(1), plaintext: text("frame") });
+	const group = await producer.appendGroup({ timestamp: ms(1), plaintext: text("frame") });
 	await expect(group.writeFrame(huge, text("x"))).rejects.toBeInstanceOf(NetError.TimestampMismatch);
 	group.finish();
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
@@ -890,8 +886,8 @@ test("a timestamp out of range at the track's timescale spends nothing", async (
 
 test("a grouped failure skips opens queued behind it", async () => {
 	const p = await pair("video");
-	p.net.createGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
-	p.net.createGroup({ timestamp: ms(1), payload: await sealed(p, GROUP, 1n, 0, "ok") });
+	p.net.appendGroup({ timestamp: ms(0), payload: await sealed(p, GROUP, 0n, 0, "nope", true) });
+	p.net.appendGroup({ timestamp: ms(1), payload: await sealed(p, GROUP, 1n, 0, "ok") });
 	p.dg.net.write({ timestamp: ms(0), payload: await sealed(p, DATAGRAM, 0n, 0, "late") });
 	const forged = await recvGroup(p.consumer);
 	const held = await recvGroup(p.consumer);
