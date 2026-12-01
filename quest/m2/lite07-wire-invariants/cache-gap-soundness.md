@@ -14,7 +14,7 @@ Scope: `src/ledger.rs`, `src/model/track/{hole,miss,fill,held}.rs`, `src/model/c
 
 Checks to state and prove:
 - Answering from cache only what upstream would answer: direct, cold-relay, and warmed-relay readers see identical groups and gaps for any eviction order (extend #9961's differential tests into a `kio::model` exploration over small producer/eviction/reader interleavings).
-- A proven gap (ledger entry, `Previous Start` link, drop record) is only recorded from an answer that proves it, at the scope it proves (whole group vs frame slice), and never blocks a later valid fill.
+- A proven gap is only recorded from an answer that proves it, at the scope it proves (whole group vs frame slice), and never blocks a later valid fill. On `lite-07` the proofs are `GROUP_END` (no other start inside the finished span) and `SUBSCRIBE_DROP`/`SKIP` (declared skips and drops outside it); the `GROUP` header no longer carries `Previous Start`.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
 
