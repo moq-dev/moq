@@ -106,7 +106,7 @@ No two Groups of a Track share a start; moq-lite carries no Group sequence numbe
 
 A Group's span is `[start, End)` ({{group-end}}).
 Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group.
-A gap between one Group's `End` and the next Group's start is declared skipped with `SUBSCRIBE_DROP(SKIP)`.
+A gap between one Group's `End` and the next Group's start is declared skipped with `SUBSCRIBE_SKIP`.
 Group start `2^64 - 1` is reserved; receiving a Group Stream naming it is a malformed Track.
 
 A Group ends in one of three states:
@@ -197,14 +197,14 @@ Unrecognized codes MUST be treated as unspecified errors (never inferred as auth
 | `0x30` | `NOT_SUPPORTED` | Request the publisher cannot serve, such as a `Time` or `Position` Anchor on a Track a relay received over moq-lite-05/06, whose groups are numbered by sequence rather than named by Group Start. |
 | `0x31` | `CONTROL_TIMEOUT` | Control request timed out waiting for answer. |
 | `0x32` | `GROUP_TOO_LARGE` | Group exceeded publisher cache budget. |
-| `0x33` | `NOT_FOUND` | Requested group, track, or broadcast absent (a declared gap uses `SKIP`; any other gap uses `NOT_FOUND` unless past subscriber budget). |
+| `0x33` | `NOT_FOUND` | Requested group, track, or broadcast absent. |
 | `0x34` | `OLD` | Group superseded and expired. |
 | `0x35` | `EVICTED` | Current group evicted under memory pressure (re-fetchable). |
 | `0x36` | `UNROUTABLE` | No route to broadcast, or upstream serving session ended. |
 | `0x37` | `WRONG_SIZE` | Frame payload length disagreed with declared size. |
 | `0x38` | `FRAME_TOO_LARGE` | Frame exceeded receiver payload limit. |
 | `0x39` | `TIMESTAMP_MISMATCH` | A frame or `GROUP_END` timestamp out of order with its Group's other frames or a neighboring Group's. Terminal: a retry carries the same timestamps. |
-| `0x3A` | `SKIP` | Publisher declared it will never produce a Group at these starts ({{subscribe-skip}}); final, ends no reader, and relays cache it. |
+| `0x3A` | `SKIP` | Group Stream reset for a Group the publisher retracted: it will never produce a Group at this start ({{subscribe-skip}}). |
 | `0x3B` | `UNAUTHORIZED` | Request outside active authorization scope (session stays up). |
 
 Use `SESSION_CLOSED` when tearing down streams for a closing session, and `UNROUTABLE` when tearing down downstream streams because an upstream session ended.
@@ -227,15 +227,15 @@ Every stream starts with a varint `STREAM_TYPE` ({{stream_type}}).
 
 ### Subscribe {#subscribe-stream}
 Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` messages.
-Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP` for undelivered or skipped starts, and `SUBSCRIBE_END` once the Track's final boundary is known.
+Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
 
-- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`s until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track finishing with zero groups is answered by `SUBSCRIBE_END(Group=0)` alone.
+- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track finishing with zero groups is answered by `SUBSCRIBE_END(Group=0)` alone.
 - Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code rather than hang.
 - Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - Neither `SUBSCRIBE_START` nor `SUBSCRIBE_END` closes the stream while the subscriber's send half is open: publishers never FIN first, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track's history.
 - Subscribers fill missing Groups, or read a single Group or frame slice, through Ranges: added to an open subscription with `SUBSCRIBE_UPDATE` when it has not already accounted for those Groups, or on a bounded `SUBSCRIBE` otherwise. Groups already delivered or dropped on a subscription are never reopened by `SUBSCRIBE_UPDATE` and require a new `SUBSCRIBE`.
 - A subscriber's clean FIN means it sends no further `SUBSCRIBE_UPDATE`, not that delivery stops: the publisher delivers every remaining requested Range (for a bounded subscription, until every Range resolved and every Group in range was delivered, skipped, or dropped and its Group Stream finished; for an unbounded one, through `SUBSCRIBE_END` and its tail) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN right after `SUBSCRIBE`, a one-round-trip request answered as if the FIN came later (a Range past the live edge still waits for its Groups); to stop delivery early it resets the stream instead.
-- After `SUBSCRIBE_END`, a subscriber whose send half is still open SHOULD FIN once its tail accounting settles: all Group Streams read/reset/dropped and all in-range starts arrived, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`. Graceful session close MUST wait for subscriber FIN/reset on all Subscribe Streams.
+- After `SUBSCRIBE_END`, a subscriber whose send half is still open SHOULD FIN once its tail accounting settles: all Group Streams read/reset/dropped and all in-range starts arrived, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD`. Graceful session close MUST wait for subscriber FIN/reset on all Subscribe Streams.
 
 ### Track {#track-stream}
 Subscriber sends `TRACK`; publisher replies with one immutable `TRACK_INFO` and FINs (or resets on error).
@@ -295,11 +295,11 @@ A publisher MUST NOT send `GROUP_END` for an unfinished Group, MUST NOT send two
 
 A publisher that resets a Group Stream after sending its `GROUP` message, toward a peer that negotiated `RESET_STREAM_AT` {{reliable-reset}} over QUIC or QMux, SHOULD send it with a Reliable Size at the end of the `GROUP` message.
 The `GROUP` message then accounts for the Group and the reset ends its readers with its error, so the publisher names it in no `SUBSCRIBE_DROP`.
-A reset after a `GROUP_END` may cut the `GROUP_END`, so the publisher names the starts it accounted for again in `SUBSCRIBE_DROP(SKIP)`.
+A reset after a `GROUP_END` may cut the `GROUP_END`, so the publisher names the starts it accounted for again in `SUBSCRIBE_SKIP`.
 Any other reset may lose the `GROUP` message, since a `RESET_STREAM` lets the peer's transport discard data it has not delivered, even data it acknowledged.
-So a publisher MUST name each Group whose stream it resets without a Reliable Size covering the `GROUP` message, such as toward a peer without `RESET_STREAM_AT`, in a `SUBSCRIBE_DROP` with the reset's error, as it does a Group whose stream it resets before sending the `GROUP` message.
+So a publisher MUST name each Group whose stream it resets without a Reliable Size covering the `GROUP` message, such as toward a peer without `RESET_STREAM_AT`, as it does a Group whose stream it resets before sending the `GROUP` message: in `SUBSCRIBE_SKIP` for a `SKIP` reset, in `SUBSCRIBE_OLD` for an `OLD` reset judged under a finite `Max Age` ({{subscribe-old}}), and in `SUBSCRIBE_DROP` for any other.
 Over WebTransport it names every Group whose stream it resets after the `GROUP` message, Reliable Size or not: a browser's WebTransport API may discard a reset stream's data unread even when its QUIC connection negotiated `RESET_STREAM_AT`, and the publisher cannot tell a browser from any other peer.
-A subscriber that read the `GROUP` message first already accounted for the Group, and the drop ends its readers with the reset's error.
+A subscriber that read the `GROUP` message first already accounted for the Group, and the message ends its readers.
 
 A publisher out of peer stream credit MAY reset its lowest-priority Group Stream with `TOO_FAR_BEHIND` (subscribers wanting the remainder subscribe again from the first Position they lack).
 Both peers MAY reset a Group Stream at any time without affecting the session.
@@ -434,14 +434,14 @@ A superseded Group expires when either age `>= Max Age`:
 - **Timestamp age**: `(newest_frame_timestamp_of_latest_nonempty_group) - group_reach`, where `group_reach` is the Group's `End` (if finished) or its successor's first frame timestamp (unbounded if the successor has no frames yet). Because reach is exclusive, equality already expires the Group (so `Max Age = 0` works without a special case). Scale-less Tracks (`Timescale = 0`) have no timestamp age.
 - **Arrival age**: wall time elapsed since the Group's successor arrived at this hop.
 
-When a Group expires, the publisher resets its [Group Stream](#group-stream) with `OLD` (even after sending an unacknowledged `GROUP_END` to free flow control), or names a Group it sent no `GROUP` message for in `SUBSCRIBE_DROP(OLD)`.
+When a Group expires, the publisher resets its [Group Stream](#group-stream) with `OLD` (even after sending an unacknowledged `GROUP_END` to free flow control), or names a Group it sent no `GROUP` message for in `SUBSCRIBE_OLD` under a live join's `Max Age`, or in `SUBSCRIBE_DROP` under `Publisher Max Age`.
 A subscriber that already read the complete Group through `GROUP_END` + `FIN` keeps it unaffected: the reset arrives too late to cut it.
 
 ## Metadata {#metadata}
 A metadata subscription (`SUBSCRIBE.Meta = 0x1`) asks for a Track's progress without its payloads, e.g., a standby watching a feed it may take over, or an index of a recording.
 Its mode is fixed when the `SUBSCRIBE` opens: `SUBSCRIBE_UPDATE`, `GROUP`, and `DATAGRAMS` carry none.
 
-The publisher serves it with the same Ranges, priority, `Group Order`, Group Streams, `GROUP_END`, and `SUBSCRIBE_DROP` (including `SKIP`) as a payload one, but each [FRAME](#frame-message) is its header alone; a compressed frame names its inflated size from its stored header, without inflating.
+The publisher serves it with the same Ranges, priority, `Group Order`, Group Streams, `GROUP_END`, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` as a payload one, but each [FRAME](#frame-message) is its header alone; a compressed frame names its inflated size from its stored header, without inflating.
 
 A metadata frame is not the frame: it never satisfies a payload reader, never fills a cache as a complete frame, and never advances where a subscriber resumes the payload.
 A subscriber moving to the payload opens its own payload subscription from its first missing frame with a `Position` or `Joined` Start, so it is sent no frame it holds.
@@ -888,27 +888,57 @@ SUBSCRIBE_DROP Message {
   Message Length (i),
   Group Start (i),
   Group End (i),          ; exclusive; Group End <= Group Start -> PROTOCOL_VIOLATION
-  Error Code (i),         ; stream error code
-  [Max Age opt(i)],       ; present iff Error Code = OLD
 }
 ~~~
 
-Names a half-open span `[Group Start, Group End)` the publisher will not deliver: Groups given up as aborted, evicted, or expired `OLD`, before their `GROUP` message was sent or with a reset that may lose it ([Group Stream](#group-stream)), starts it declared it will never produce as `SKIP` ({{subscribe-skip}}), and `NOT_FOUND` for undeclared gaps.
-Groups may be created out of order, so a gap alone is not `NOT_FOUND` while the Track is live: a publisher with no source to ask about an undeclared gap names it only once it knows the Track's end ({{subscribe-end}}), while a relay forwards what its upstream answers.
-For every start in range, a publisher MUST send a Group Stream, cover it inside a `GROUP_END` span, or name it in `SUBSCRIBE_DROP`, and SHOULD name a start as soon as it gives it up or skips it.
-A Group Stream the subscriber stopped (`STOP_SENDING`) with `EVICTED` before the publisher's transport acknowledged its `GROUP` message, which the subscriber may have discarded unread, is named in a drop with `EVICTED`; no other stop is, since the subscriber sent it knowing the Group or wanting none of it.
-Dropping a whole held Group names `[start, max(End, start + 1))`.
+Names a half-open span `[Group Start, Group End)` this subscription will not deliver, and nothing more: Groups the publisher does not have, Groups expired under `Publisher Max Age`, Groups given up as aborted or evicted before their `GROUP` message was sent or with a reset that may lose it ([Group Stream](#group-stream)), and Groups whose upstream stream was reset `OLD` while the subscription holds no finite live-join `Max Age`.
+Groups may be created out of order, so a gap alone is not dropped while the Track is live: a publisher with no source to ask about an undeclared gap names it only once it knows the Track's end ({{subscribe-end}}), while a relay forwards what its upstream answers.
+For every start in range, a publisher MUST send a Group Stream, cover it inside a `GROUP_END` span, or name it in `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD`, and SHOULD name a start as soon as it gives it up or skips it.
+A Group Stream the subscriber stopped (`STOP_SENDING`) with `EVICTED` before the publisher's transport acknowledged its `GROUP` message, which the subscriber may have discarded unread, is named in `SUBSCRIBE_DROP`; no other stop is, since the subscriber sent it knowing the Group or wanting none of it.
+Naming a whole held Group names `[start, max(End, start + 1))`.
 
-Drops are final on their subscription and, for any `Error Code` but `SKIP`, end active readers of affected Groups with it (unless another Group Stream already completed the Group).
-A publisher names each start once, besides the starts of a `GROUP_END` a reset may have cut ([Group Stream](#group-stream)): it never skips a start it dropped, and a skip or drop of a start already named ends no further reader and delivers nothing again.
-An `OLD` drop's `Max Age` (ms + 1) is what the publisher judged the Groups stale under: the largest `Max Age` of the live joins covering them, or `0` for `Publisher Max Age`, which settles every reader. A drop with no verdict of its own, such as a Group whose upstream stream was reset `OLD`, names the narrowest `Max Age` the subscription's live joins ask.
-A relay settles downstream readers with an upstream `OLD` drop only if their `Max Age <=` the drop's `Max Age` and their Ranges cover every group above the dropped start.
+All three messages are final on their subscription.
+A publisher names each start once, besides the starts of a `GROUP_END` a reset may have cut ([Group Stream](#group-stream)): it never skips a start it dropped, and a later message naming a start already named ends no further reader and delivers nothing again.
 
-#### Skips (`SKIP`) {#subscribe-skip}
-A `SUBSCRIBE_DROP` with `Error Code = SKIP` (`0x3A`) names starts the original publisher declared will never hold a Group: final, ends no readers, and a publisher MUST NOT later create a Group there.
-Relays forward skips and cache them as the answer for later subscriptions covering those starts, but never invent one: a start a relay never received is named `OLD` or `NOT_FOUND`.
-A gap between starts is not a skip on its own (Groups may be created out of order), and a `GROUP_END` already covers a finished Group's span, so a publisher skips only starts no `GROUP_END` covers: a gap between one Group's `End` and the next Group's start, starts below the first Group or after a Group closed without `GROUP_END`, and those of a `GROUP_END` a reset may have cut.
-A skip never overrides an already-received Group (ignored, MAY be logged).
+A drop speaks for its subscription alone: it settles that subscription's accounting and ends active readers of its unfinished copy of an affected Group (unless another Group Stream already completed the Group), but a relay never caches it as the Group's absence.
+A reader still owed a dropped Group asks for it on a request of its own, and a relay's independent fills and failover attempts for it continue.
+
+#### SUBSCRIBE_SKIP {#subscribe-skip}
+~~~
+SUBSCRIBE_SKIP Message {
+  Type (i) = 0x3,
+  Message Length (i),
+  Group Start (i),
+  Group End (i),          ; exclusive; Group End <= Group Start -> PROTOCOL_VIOLATION
+}
+~~~
+
+Names starts the original publisher declared will never hold a Group: never produced, or a Group it retracted after starting it.
+A skip is permanent: a publisher MUST NOT later create a Group there.
+Relays forward skips and cache them as the answer for later subscriptions covering those starts, but never invent one: a start a relay never received is named in `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD`.
+A gap between starts is not a skip on its own (Groups may be created out of order), and a `GROUP_END` already covers a finished Group's span, so a publisher skips only starts no `GROUP_END` covers: a gap between one Group's `End` and the next Group's start, starts below the first Group or after a Group closed without `GROUP_END`, retracted Groups, and those of a `GROUP_END` a reset may have cut.
+A publisher retracting a Group whose stream is open resets it with `SKIP`; when that reset may lose the `GROUP` message ([Group Stream](#group-stream)), it also names the start in `SUBSCRIBE_SKIP`.
+
+A skip ends no reader of a start that holds no Group.
+It supersedes a copy that has not finished the Group (still open, aborted, or closed short of its original end): the receiver ends that copy's readers with `SKIP`, frees its frames, and records the skip.
+Only a skip naming a Group that finished here, with its original end, contradicts it: the receiver keeps the Group (and MAY log it).
+
+#### SUBSCRIBE_OLD {#subscribe-old}
+~~~
+SUBSCRIBE_OLD Message {
+  Type (i) = 0x5,
+  Message Length (i),
+  Group Start (i),
+  Group End (i),          ; exclusive; Group End <= Group Start -> PROTOCOL_VIOLATION
+  Max Age (i),            ; ms
+}
+~~~
+
+Names Groups judged stale under a finite `Max Age` ({{expiration}}), in milliseconds: the largest `Max Age` of the live joins covering them, or, for Groups given up with no verdict of their own (such as a Group whose upstream stream was reset `OLD`), the narrowest `Max Age` the subscription's live joins ask.
+A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest it saw while holding it, so a widening before it is sent never claims a budget that could not have judged the Group.
+With no finite `Max Age` to name, such as an expiry under `Publisher Max Age`, or a subscription asking only unlimited live joins and history Ranges, the publisher sends `SUBSCRIBE_DROP` instead.
+
+A relay settles a downstream reader with an upstream `SUBSCRIBE_OLD` only if the reader's `Max Age <=` the message's `Max Age` and its Ranges cover every Group above the named start; a wider reader asks for the Groups on a request of its own.
 
 ### DATAGRAMS, DATAGRAMS_UPDATE, DATAGRAMS_INFO {#datagrams-message}
 ~~~
@@ -1104,7 +1134,7 @@ This document has no IANA actions.
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
-- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), added `Max Age` to `SUBSCRIBE_DROP(OLD)`, per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
 - A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
 - Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.
@@ -1113,9 +1143,10 @@ This document has no IANA actions.
 - A frame's timestamp is transport time, presentation or decode order as its payload format chooses, rather than always a presentation time, and never decreases within a Group.
 - Removed the relay rule for raising decreasing frame timestamps from older versions.
 - Expiration adds arrival age (sole metric for scale-less tracks) and resets expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
-- Added stream error code `SKIP` (`0x3A`) on `SUBSCRIBE_DROP` for starts the publisher declared it will never produce: final, ends no reader, and cached by relays. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
+- Replaced `SUBSCRIBE_DROP.Error Code` with three messages: `SUBSCRIBE_DROP` (`0x2`), scoped to its subscription and never cached as a Group's absence; `SUBSCRIBE_SKIP` (`0x3`), for starts the publisher declared it will never produce, permanent, cached by relays, and superseding unfinished copies; and `SUBSCRIBE_OLD` (`0x5`), carrying the finite `Max Age` in milliseconds the Groups were judged stale under. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
+- Added stream error code `SKIP` (`0x3A`) for a Group Stream reset because its Group was retracted.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
-- A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group with the reset's error, and a reset that may cut a `GROUP_END` names its inner starts again with `SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only with `EVICTED`, before its `GROUP` message was acknowledged.
+- A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group, and a reset that may cut a `GROUP_END` names its inner starts again in `SUBSCRIBE_SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only when stopped with `EVICTED` before its `GROUP` message was acknowledged.
 - A reset of the Announce Stream closes the session unless the transport cannot tell the reset from the session closing.
 
 ## moq-lite-06
