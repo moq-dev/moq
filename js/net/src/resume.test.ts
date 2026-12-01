@@ -8391,7 +8391,7 @@ test("a lowered start owes a let-go copy's skips", async () => {
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	try {
-		ta.producer.skipGroups(0n, 3n);
+		hooks.skipTrackGroups(ta.producer, 0n, 3n);
 		front.serve(b.consume());
 		tb.write(3n);
 		await settle();
@@ -8420,7 +8420,7 @@ test("a lowered start owes a kept skip inside a route failure", async () => {
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	try {
-		ta.producer.skipGroups(2n, 3n);
+		hooks.skipTrackGroups(ta.producer, 2n, 3n);
 		front.serve(b.consume());
 		tb.write(5n);
 		await settle();
@@ -8450,7 +8450,7 @@ test("a lowered start owes a kept skip whole across route failures", async () =>
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	try {
-		ta.producer.skipGroups(0n, 10n);
+		hooks.skipTrackGroups(ta.producer, 0n, 10n);
 		front.serve(b.consume());
 		tb.write(10n);
 		await settle();
@@ -8479,7 +8479,7 @@ test("a lowered start walks many kept skips", async () => {
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	const skips = 20_000n;
 	try {
-		for (let key = 0n; key < 2n * skips; key += 2n) ta.producer.skipGroups(key, key + 1n);
+		for (let key = 0n; key < 2n * skips; key += 2n) hooks.skipTrackGroups(ta.producer, key, key + 1n);
 		front.serve(b.consume());
 		tb.write(2n * skips);
 		await settle();

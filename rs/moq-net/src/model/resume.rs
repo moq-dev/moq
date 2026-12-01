@@ -4103,24 +4103,6 @@ impl Reader {
 		Poll::Ready((open, err))
 	}
 
-	/// The groups a copy other than the serving one may still deliver, whose drops wait on it.
-	fn feeding(&self) -> RangeSet<u64> {
-		let serving = self.generation;
-		let (start, _) = self.groups;
-		let mut feeding = RangeSet::new();
-		for copy in &self.copies {
-			if Some(copy.generation) == serving || !copy.feeds {
-				continue;
-			}
-			let from = copy.start(start);
-			let until = copy.end().unwrap_or(u64::MAX);
-			if from < until {
-				feeding.insert(from..until);
-			}
-		}
-		feeding
-	}
-
 	/// The first run of `run` that settles the reader, that no copy may still deliver and the
 	/// reader has not been handed, as [`Self::poll_skip`] and [`Self::poll_drop`] would report
 	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop. Pending,
