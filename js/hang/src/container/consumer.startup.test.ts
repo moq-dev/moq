@@ -75,7 +75,7 @@ for (const emptySuccessor of [false, true]) {
 				empty.finish();
 				await flush();
 			}
-			stale.abort(new NetError.Stream(StreamCode.Old));
+			hooks.abortGroup(stale, new NetError.Stream(StreamCode.Old));
 			await flush();
 			expect(results).toEqual([]);
 

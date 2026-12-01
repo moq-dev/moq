@@ -25,7 +25,7 @@ import {
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { finalKey, hiddenBelow, hooks } from "../internal.ts";
+import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -1969,10 +1969,7 @@ export class Subscriber {
 			return producer;
 		};
 		// A group that will never arrive whole is dropped, so readers stop owing it.
-		const dropHeadless = () =>
-			hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, {
-				error: new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
-			});
+		const dropHeadless = () => hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, dropHole());
 		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
 		// object past the group's final one makes the track malformed.
 		const last = async () => {
@@ -2167,13 +2164,13 @@ export class Subscriber {
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
-				producer?.abort(e);
+				if (producer) hooks.abortGroup(producer, e);
 				track.abort(e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().abort(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}

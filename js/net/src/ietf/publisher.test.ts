@@ -3121,7 +3121,7 @@ test("a timed track declares TIMESCALE and sends no Timestamp", async () => {
  * Object 0 of a group names the skip run just below it as its Prior Group ID Gap, whether
  * `skipGroups` declared it or an append past a gap left it.
  */
-test.each(["skipTo", "append"] as const)("our object 0 names the skipped keys below it: %s", async (how) => {
+test.each(["skipGroups", "append"] as const)("our object 0 names the skipped keys below it: %s", async (how) => {
 	const fx = fixture();
 	const track = defined(fx.broadcast.createTrack("video"));
 	const { client } = await runSubscribe(
@@ -3155,8 +3155,8 @@ test.each(["skipTo", "append"] as const)("our object 0 names the skipped keys be
 		expect(first.sequence).toBe(0n);
 		expect(first.gaps).toBeUndefined();
 
-		if (how === "skipTo") {
-			track.skipTo(4n);
+		if (how === "skipGroups") {
+			hooks.skipTrackGroups(track, 1n, 4n);
 			write(4n, 2);
 		} else write(4n, 1);
 		const next = await readGroup(await nextUni(fx.uni));
@@ -4833,7 +4833,7 @@ test("draft-22: a later frame failing leaves a fill whose FIN is unacknowledged"
 	);
 	try {
 		await finished.promise;
-		group.abort(new Error("upstream failed"));
+		hooks.abortGroup(group, new Error("upstream failed"));
 		// A task turn drains every microtask the failure schedules.
 		await yieldNow();
 		expect(reset).toBe(false);

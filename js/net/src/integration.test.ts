@@ -912,7 +912,7 @@ test("integration: a group reset carries the peer's code to the subscriber", asy
 	expect(await consumer.readString()).toBe("frame");
 
 	// Reset the group stream the way a peer that dropped the group does.
-	group.abort(new Reset(2));
+	hooks.abortGroup(group, new Reset(2));
 
 	// The subscriber reads the code back off a typed error rather than whichever shape the
 	// transport produced, so nothing has to feature-detect a browser global.
@@ -953,7 +953,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 
 	// The publisher's own cache dropped the rest of the group. Nothing hand-builds a transport
 	// error here, which is the point: the condition is raised the way the library raises it.
-	group.abort(new TooFarBehind());
+	hooks.abortGroup(group, new TooFarBehind());
 
 	const err = await consumer.readFrame().then(
 		() => undefined,

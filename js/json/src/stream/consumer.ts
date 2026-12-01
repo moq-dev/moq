@@ -117,7 +117,11 @@ export class Consumer<T> {
 				this.#group = group;
 			}
 
-			const frame = await this.#readFrame(this.#group);
+			const frame = await this.#readFrame(this.#group).catch((err: unknown) => {
+				// An aborted group carries no reason, but a producer that aborts it fails the track
+				// too, so a reader gets the producer's error rather than the group's bare cancel.
+				throw this.#track.closed.peek() ?? err;
+			});
 			if (this.#closed) return undefined;
 			if (frame) return { value: this.#decoder.decode(frame.payload), at: frame.timestamp };
 

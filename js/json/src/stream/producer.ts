@@ -90,10 +90,9 @@ export class Producer<T> {
 		if (this.#closed) return;
 		const abort = err instanceof Error ? err : new Error(String(err));
 
-		// Close the group with the same error first. A consumer that already pulled it holds its own
-		// handle, which the track's close no longer reaches, so dropping ours would leave a reader
-		// sitting in the group with a generic error instead of the failure that ended the log.
-		this.#group?.abort(abort);
+		// Abort the group first: a consumer that already pulled it holds its own handle, which the
+		// track's close no longer reaches, so dropping ours would leave a reader waiting in it.
+		this.#group?.abort();
 		this.#group = undefined;
 		this.#track.abort(abort);
 		this.#closed = true;
