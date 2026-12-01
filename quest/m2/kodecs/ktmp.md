@@ -23,6 +23,14 @@ Decided 2026-11-30 (maintainer, on [moq-dev/moq#10053](https://github.com/moq-de
   ([moq-dev/kodecs#11](https://github.com/moq-dev/kodecs/pull/11#issuecomment-7293532000)),
   so ktmp 0.1.0 waits for the maintainer to lift it.
 
+What moved with the crate in
+[moq-dev/kodecs#13](https://github.com/moq-dev/kodecs/pull/13): the AMF0 fuzz
+target, its seeds, and its regressions (fuzzed nightly by kodecs's `fuzz.yml`),
+the `chunk_interleaving` bench (nightly timing planned in kodecs's
+`quest/m1/bench-nightly.md`), and the rml upstream record, last checked through
+`953fc41d` on 2026-10-31, in ktmp's crate doc and kodecs's
+`quest/m1/ktmp-upstream.md`.
+
 [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) moved the
 vendored `rs/moq-rtmp/src/rml` into kodecs as `ktmp`
 ([moq-dev/kodecs#13](https://github.com/moq-dev/kodecs/pull/13)) and pins it
