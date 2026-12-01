@@ -318,9 +318,10 @@ candidate:
   (last published relay to candidate and back), and check it keeps receiving the same frames
   after the roll and after a withdrawal and return.
 - The cut's candidate runs Released wire compatibility in moq's release checks
-  ([release checks](/quest/m0/release-checks.md)), which backports run too; the moq-transport
-  matrix is Interop, signal only since 2026-12-01. Read both results on the candidate rather
-  than repeating them by hand.
+  ([release checks](/quest/m0/release-checks.md)), which backports run too. Read that result
+  on the candidate rather than repeating it by hand. The moq-transport matrix is Interop,
+  signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
+  Interop run covering the candidate's `main` commit for context, not as a gate.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 

@@ -36,10 +36,11 @@ Minutes are from Nightly [46499174170](https://github.com/moq-dev/moq/actions/ru
 `batch`, signal only:
 
 - Interop (68), quic-interop (53 to 65), and ietf-conformance (30): interop, never a release gate.
-- Smoke's nix and local lanes (27). Its registry and upstream-Docker lanes test what is published, so they also run after every release publish and weekly, not only when `main` changes.
+- Smoke's nix and local lanes (27). Its registry and upstream-Docker lanes test what is published, so they also run after every release publish and weekly, not only when `main` changes. Its Cloudflare interoperability job builds Cloudflare's client from Git HEAD, which changes without `main` moving, so it runs weekly too.
 - Cache ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)).
 - The Android emulator (3) and runner-vm (4), the two emulated legs ([release-checks-fast](/quest/m0/release-checks-fast.md) says why), and runner-vm is scoped to `nix/runner/`.
-- Shipping sizes (14), a day-over-day report, and the OSS scanner build (10), which upstream rule changes break.
+- Shipping sizes (14), a day-over-day report. Its collector reads every artifact family from the same run and refuses a missing one, so a batch that selects it also selects every release dry run it measures.
+- The OSS scanner build (10): in a batch when its inputs change, and weekly too, since a rule change upstream or a new native dependency breaks it without a local diff (`oss-scanner.yml`'s header).
 
 `weekly`, signal only:
 
