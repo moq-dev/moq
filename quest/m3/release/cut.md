@@ -26,7 +26,9 @@ web-transport's `^0.3` never resolves to the new API.
 The Rust crate has the same collision: crates.io's newest `qmux` is 0.7.0, published from
 web-transport on 2026-11-23, and `rs/qmux` is also 0.7.0 with an API break against it (`just
 api-diff`, checked 2026-12-01), so `rs/qmux` publishes at 0.8.0 or higher, a minor bump like `@moq/qmux`'s,
-so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API.
+so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. `just version` skips
+exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
+`moq-tokio` and `moq-relay` fail to resolve the path dependency.
 `kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check.
 `release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
 0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
@@ -329,15 +331,19 @@ candidate:
   conflicted paths, 209 release-only non-merge commits) found one release-only shipped behavior that
   main lacks: release's MSF catalog size limit (`98aa7a5763`, 32 MiB), which
   [msf-catalog-limit](/quest/m2/msf-catalog-limit.md) forward-ports before the cut. Check that the
-  merge keeps that port. Otherwise behavior conflicts take main's side, and all 28 deleted-on-main
-  paths stay deleted.
+  merge keeps that port. For every other release-only fix, it found main already has the behavior,
+  so those conflicts can take main's side. The tests the bullet above names still run on the
+  candidate. All 28 deleted-on-main paths stay deleted.
   The merge must still keep release's published versions and CHANGELOG entries (such as moq-net
   0.3.24, moq-relay 0.17.18, `@moq/net` 0.4.8, Kotlin 0.5.3, and kio 0.7.0). It must also delete what
-  merges cleanly but breaks main: release-only tests on main's deleted `mod support`
-  (`rs/moq-net/tests/{announce_allocs,control_stats,fetch_from_feed,idle_cancel_refetch,idle_session,late_lower_group,relay_restart,restart_lingering,stream_credit}.rs`,
-  `rs/moq-net/tests/support/production.rs`, and `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`).
-  Most have no same-named test under main's `tests/integration/`, so before deleting one, name the main
-  test covering its behavior or port it there. Also delete the API reports for packages main deleted
+  merges cleanly but breaks main or duplicates its tests. That covers moq-net's release-only tests,
+  which import main's deleted `mod support`
+  (`rs/moq-net/tests/{announce_allocs,control_stats,fetch_from_feed,idle_cancel_refetch,idle_session,late_lower_group,relay_restart,restart_lingering,stream_credit}.rs`
+  and `rs/moq-net/tests/support/production.rs`). It also covers moq-relay's top-level
+  `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`, which main replaced with
+  `tests/integration/cluster_drain.rs` and `tests/integration/wire_stats.rs`.
+  Most of the moq-net ones have no same-named test under main's `tests/integration/`, so before deleting
+  one, name the main test covering its behavior or port it there. Also delete the API reports for packages main deleted
   (such as `js/flate/api/` and `js/binary/api/`).
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's
