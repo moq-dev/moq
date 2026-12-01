@@ -695,8 +695,8 @@ impl Lazy {
 		self.into_inner().finish_at(end)
 	}
 
-	pub(crate) fn abort(self, err: moq_net::Error) -> moq_net::Result<()> {
-		self.into_inner().abort(err)
+	pub(crate) fn abort(self) {
+		self.into_inner().abort()
 	}
 }
 

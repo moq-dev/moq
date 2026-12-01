@@ -3711,6 +3711,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-nvenc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f2b264a5daf7e17d86d977a427e0325e47cbc1bd0e733e7e6930bac51857a6f"
+dependencies = [
+ "cudarc",
+ "libloading 0.9.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-opus"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4705,16 +4716,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-nvenc"
-version = "0.1.2"
-dependencies = [
- "cudarc",
- "libloading 0.9.1",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-relay"
 version = "0.17.2"
 dependencies = [
@@ -5047,6 +5048,7 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-h264",
+ "kodecs-nvenc",
  "kodecs-v4l",
  "libc",
  "libloading 0.9.1",
@@ -5054,7 +5056,6 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
- "moq-nvenc",
  "moq-vaapi",
  "ndk",
  "objc2 0.6.5",
@@ -10408,7 +10409,6 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "crypto-common 0.1.7",
- "cudarc",
  "der",
  "derive_more 2.1.1",
  "derive_more-impl",

@@ -493,7 +493,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 		behind.close();
 		await unwanted(source);
 		expect(source.closed.peek()).toBeUndefined();
-		source.abort(new Error("done"));
+		hooks.abortGroup(source, new Error("done"));
 		reader.close();
 	} finally {
 		for (const fill of fills) fill.close();
@@ -563,7 +563,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 				})(),
 			),
 		);
-		source.abort(new Error("done"));
+		hooks.abortGroup(source, new Error("done"));
 		live.close();
 	} finally {
 		for (const fill of fills) fill.close();
@@ -922,7 +922,7 @@ test.each([
 				});
 				await clock.advance(Duration.micros(FRAME));
 			}
-			if (index < RESET) group.abort(new StreamError(StreamCode.Old, { message: "old" }));
+			if (index < RESET) hooks.abortGroup(group, new StreamError(StreamCode.Old, { message: "old" }));
 			else group.finish();
 		}
 		let done: bigint[] | undefined;

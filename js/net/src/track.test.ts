@@ -9,6 +9,7 @@ import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
 import {
 	FrameTooLarge,
+	NotFound,
 	ProtocolViolation,
 	Skipped,
 	StreamCode,
@@ -372,7 +373,7 @@ test("an ordered owed hole wakes when its ledger gap folds", async () => {
 		const opener = hooks.createEmpty(producer, 2n);
 		await clock.advanceTo(40);
 		putGroup(producer, 3n);
-		opener.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(opener, new StreamError(StreamCode.Cancel));
 		let resolved = false;
 		const pending = reader.nextGroup().then((group) => {
 			resolved = true;
@@ -1276,7 +1277,7 @@ test("a bounded read ends once its window is read, unless a cap or a wire publis
 	// Groups 3 and 4 may still arrive.
 	expect(hooks.tryRecvGroup(reader, false)).toEqual({ kind: "idle" });
 
-	hooks.dropTrackGroups(producer, 3n, 4n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 3n, 4n, { reason: "drop" });
 	hooks.createEmpty(producer, 4n).finish();
 	expect(read(reader)).toEqual([4n]);
 	expect(hooks.tryRecvGroup(reader, false)).toEqual({ kind: "done" });
@@ -1777,11 +1778,11 @@ test("a drop a time end covers is reported", () => {
 		}),
 	);
 	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "group", group: { start: 0n } });
-	hooks.dropTrackGroups(producer, 600n, 700n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 600n, 700n, { reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 	zero.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
-	hooks.dropTrackGroups(producer, 100n, 200n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 100n, end: 200n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 100n, 200n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 100n, end: 200n, reason: "drop" });
 });
 
 // A scale-less track's keys are bare units, so a time anchor reads them as they are. Mirrors the
@@ -2759,7 +2760,7 @@ test("a failed successor hands the wall clock on after the cache evicts it", asy
 		// Past the cache window, so the next write evicts the failed successor at once.
 		const replacement = 10_000 + CACHE_WINDOW_MS + 10_000;
 		await clock.advanceTo(replacement);
-		failed.abort(new Error("upstream failed"));
+		hooks.abortGroup(failed, new Error("upstream failed"));
 		const live = hooks.appendNext(producer);
 		// Frozen media time, presenting at its key, so only the wall clock convicts.
 		live.writeFrame({ payload: enc.encode("y"), timestamp: Timestamp.fromMillis(Number(live.start)) });
@@ -3065,7 +3066,7 @@ test("an aborted live-edge anchor does not make older content stale", async () =
 
 	const edge = hooks.createEmpty(producer, 2n);
 	edge.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(2000) });
-	edge.abort(new Error("aborted"));
+	hooks.abortGroup(edge, new Error("aborted"));
 
 	const older = hooks.createEmpty(producer, 1n);
 	older.writeFrame({ payload: enc.encode("older"), timestamp: Timestamp.fromMillis(0) });
@@ -3378,7 +3379,7 @@ test("createGroup replaces a live sequence", async () => {
 
 	// An aborted incarnation is replaced the same way: the retry serves the sequence fresh.
 	const aborted = hooks.createEmpty(producer, 8n);
-	aborted.abort(new Error("upstream reset"));
+	hooks.abortGroup(aborted, new Error("upstream reset"));
 
 	const retry = hooks.createEmpty(producer, 8n);
 	retry.writeFrame(textFrame("retry", Timestamp.fromMillis(Number(retry.start))));
@@ -3667,7 +3668,7 @@ test("a recreated largest group is reported before the end", async () => {
 	const timestamp = Timestamp.now();
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("a"), timestamp });
-	first.abort(new Error("cut"));
+	hooks.abortGroup(first, new Error("cut"));
 	producer.finishAt({ group: 1n, frame: 0 });
 
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
@@ -3859,7 +3860,7 @@ test("a lowered range re-offers a cached cut with its error", async () => {
 	const track = producer.subscribe({ ranges: [{}] }).withRange({ start: { included: 1n } });
 	const cut = hooks.createEmpty(producer, 0n);
 	const error = new StreamError(StreamCode.app(6), { message: "cut" });
-	cut.abort(error);
+	hooks.abortGroup(cut, error);
 	hooks.createEmpty(producer, 1n);
 	expect(track.tryRecvGroup()?.start).toBe(1n);
 
@@ -4043,7 +4044,7 @@ test("a live track does not pin an aborted newest group", () => {
 		good.finish();
 		const reset = hooks.appendNext(producer);
 		reset.writeFrame(textFrame("partial", Timestamp.fromMillis(1)));
-		reset.abort(new Error("reset"));
+		hooks.abortGroup(reset, new Error("reset"));
 
 		clock.set(10_000 + CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8);
 		const late = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
@@ -4435,20 +4436,23 @@ test("a scale-less single-frame write lands at its key", () => {
 	expect(() => hooks.createEmpty(producer, 4n)).toThrow(Skipped);
 });
 
-// The error an upstream SUBSCRIBE_DROP gave groups up with.
-const DROPPED = new StreamError(StreamCode.NotFound, { message: "dropped" });
-
-test("explicit and producer-cut drops survive outside the group cache", async () => {
+test("an explicit drop survives outside the group cache, an aborted group records none", async () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe({ ranges: [{}] });
-	hooks.dropTrackGroups(producer, 3n, 4n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 3n, end: 4n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 3n, 4n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 3n, end: 4n, reason: "drop" });
 
 	const group = hooks.createEmpty(producer, 4n);
-	const cut = new Error("cut");
-	group.abort(cut);
+	group.abort();
 	await settle();
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 4n, end: 5n, error: cut });
+	// The reader sees its copy fail, but the track holds no verdict on the key.
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({
+		kind: "drop",
+		start: 4n,
+		end: 5n,
+		reason: "drop",
+		failed: true,
+	});
 
 	reader.close();
 	producer.finish();
@@ -4467,7 +4471,7 @@ test("a group ended by a cancel or cache policy is a hole, not a drop", async ()
 	];
 	for (const [key, hole] of holes.entries()) {
 		const group = hooks.createEmpty(producer, BigInt(key));
-		group.abort(hole);
+		hooks.abortGroup(group, hole);
 	}
 	await settle();
 	for (const key of holes.keys()) expect(hooks.givenUp(reader, BigInt(key)).error).toBeUndefined();
@@ -4477,7 +4481,7 @@ test("a group ended by a cancel or cache policy is a hole, not a drop", async ()
 	producer.close();
 });
 
-test("an upstream drop ends a group still arriving with its error", async () => {
+test("a drop ends a group still arriving as not found", async () => {
 	const producer = new TrackProducer("video").accept({ maxAge: null });
 	const reader = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(60_000) } }));
 	const arriving = hooks.createEmpty(producer, 3n);
@@ -4489,10 +4493,9 @@ test("an upstream drop ends a group still arriving with its error", async () => 
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(3n);
 	expect(await group?.readString()).toBe("3");
-	const cut = new StreamError(StreamCode.app(6), { message: "cut" });
-	hooks.dropTrackGroups(producer, 3n, 5n, { error: cut });
+	hooks.dropTrackGroups(producer, 3n, 5n, { reason: "drop" });
 	// Settled by the drop itself, not a later reset; the finished group stays whole.
-	await expect(group?.readString()).rejects.toBe(cut);
+	await expect(group?.readString()).rejects.toBeInstanceOf(NotFound);
 	const whole = await reader.recvGroup();
 	expect(whole?.start).toBe(4n);
 	expect(await whole?.readString()).toBe("4");
@@ -4539,7 +4542,7 @@ test.each([
 	if (kind === "closed") {
 		// A frame still buffered when the copy fails stays readable after a close.
 		first.writeFrame({ payload: enc.encode("c"), timestamp: Timestamp.unscaled(first.start) });
-		first.abort(failed);
+		hooks.abortGroup(first, failed);
 		reader.close();
 		expect(await reader.readString()).toBe("c");
 		expect(await reader.readString()).toBeUndefined();
@@ -4547,7 +4550,7 @@ test.each([
 		producer.close();
 		return;
 	}
-	first.abort(failed);
+	hooks.abortGroup(first, failed);
 	if (kind === "observed") {
 		let closed: Error | null | undefined;
 		reader.closed.then((value) => {
@@ -4571,7 +4574,7 @@ test.each([
 		const second = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
 		arriving?.release();
 		const held = hooks.arrivingGroup(producer, 3n);
-		second.abort(failed);
+		hooks.abortGroup(second, failed);
 		await settle();
 		expect(reader.closed.peek()).toBeUndefined();
 		const third = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
@@ -4690,7 +4693,7 @@ test("a chain of takeovers keeps a stalled reader within the tail", async () => 
 	for (let index = 0; index < 8; index++) {
 		copy.writeFrame({ payload, timestamp: Timestamp.unscaled(copy.start) });
 		const held = hooks.arrivingGroup(producer, 3n);
-		copy.abort(failed);
+		hooks.abortGroup(copy, failed);
 		copy = hooks.receiveGroup(producer, { start: 3n, offset: index + 1 });
 		held?.release();
 	}
@@ -4725,7 +4728,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// The sink hands the group out before or after its copy fails.
 			const handed = kind === "handed" ? await track.recvGroup() : undefined;
 			if (handed) expect(await handed.readString()).toBe("a");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			takeover();
 			const group = handed ?? (await track.recvGroup());
 			expect(group?.start).toBe(3n);
@@ -4743,7 +4746,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// `ahead` joins the frame as it arrives; `behind` has yet to reach it.
 			const joining = ahead.readString();
 			await settle();
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			await expect(joining).rejects.toBe(failed);
 			takeover();
 			for (const payload of ["a", "b", "c"]) expect(await behind.readString()).toBe(payload);
@@ -4753,12 +4756,12 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// third copy held for the group still continues it.
 			const reader = first.consume();
 			expect(await reader.readString()).toBe("a");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			const second = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
 			arriving?.release();
 			const held = hooks.arrivingGroup(producer, 3n);
 			second.createFrame({ size: 2, timestamp: Timestamp.unscaled(second.start) }).write(enc.encode("a"));
-			second.abort(failed);
+			hooks.abortGroup(second, failed);
 			await settle();
 			expect(reader.closed.peek()).toBeUndefined();
 			const third = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
@@ -4774,7 +4777,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			expect(await readers[1].readString()).toBe("a");
 			expect(await readers[2].readString()).toBe("a");
 			expect(await readers[2].readString()).toBe("b");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			takeover();
 			const rest = [["a", "b", "c"], ["b", "c"], ["c"]];
 			for (const [i, reader] of readers.entries()) {
@@ -4786,7 +4789,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			const group = await track.recvGroup();
 			const reader = first.consume();
 			first.writeFrame({ payload: enc.encode("b"), timestamp: Timestamp.unscaled(first.start) });
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			await settle();
 			expect(group?.closed.peek()).toBeUndefined();
 			expect(reader.closed.peek()).toBeUndefined();
@@ -4834,7 +4837,7 @@ async function subscriberReoffer(kind: string): Promise<void> {
 
 	const arriving = hooks.arrivingGroup(producer, 3n);
 	const failed = new Error("reset");
-	first.abort(failed);
+	hooks.abortGroup(first, failed);
 	if (kind === "expires") {
 		expect(await reader.readString()).toBe("b");
 		let read: unknown;
@@ -4879,11 +4882,11 @@ test("a drop below the window is reported once the window lowers to it", () => {
 	const reader = producer
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }))
 		.withRange({ start: { included: 5n } });
-	hooks.dropTrackGroups(producer, 2n, 3n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 3n, { reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.withRange({ start: { included: 0n } });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 3n, error: DROPPED });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 3n, reason: "drop" });
 
 	reader.close();
 	producer.finish();
@@ -4894,7 +4897,7 @@ test("a re-created cut group is served, not dropped", async () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 	const cut = hooks.createEmpty(producer, 4n);
-	cut.abort(new Error("cut"));
+	hooks.abortGroup(cut, new Error("cut"));
 	await settle();
 
 	hooks.createEmpty(producer, 4n);
@@ -4910,8 +4913,8 @@ test("a re-created cut group is served, not dropped", async () => {
 test("a reported drop still allows a late group, handed out once", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	hooks.dropTrackGroups(producer, 2n, 4n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 4n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 4n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 4n, reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 	hooks.createEmpty(producer, 3n).finish();
 	const recv = hooks.tryRecvGroup(reader, true);
@@ -4948,7 +4951,7 @@ test("a received stale drop settles only the readers it covers", () => {
 	const dropped = (subscriber: typeof covering) => {
 		const runs: [bigint, bigint, boolean][] = [];
 		for (let run = hooks.tryDrop(subscriber); run; run = hooks.tryDrop(subscriber))
-			runs.push([run.start, run.end, run.skip === true]);
+			runs.push([run.start, run.end, run.reason === "skip"]);
 		return runs;
 	};
 	const settled: [bigint, bigint, boolean][] = [
@@ -5011,10 +5014,10 @@ test("a superseded stale run is unknown again, and its group is handed out", () 
 test("superseding withdraws a partly reported stale run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(500) }, ranges: [{ start: 0n }] }));
-	hooks.dropTrackGroups(producer, 4n, 5n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 4n, 5n, { reason: "drop" });
 	expect(hooks.tryDrop(reader)).toMatchObject({ start: 4n, end: 5n });
 	hooks.dropTrackGroups(producer, 3n, 7n, staleHole(500));
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, stale: 500 });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, maxAge: 500 });
 	hooks.supersedeStale(producer);
 	// 5 and 6 are unknown again.
 	expect(hooks.tryDrop(reader)).toBeUndefined();
@@ -5026,18 +5029,17 @@ test("superseding withdraws a partly reported stale run", () => {
 test("a wide drop is held and reported as one run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	hooks.dropTrackGroups(producer, 2n, 2n ** 40n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 2n ** 40n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 2n ** 40n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 2n ** 40n, reason: "drop" });
 
-	// A wider drop reports only what this cursor has not reported yet, with its own error.
-	const wider = new StreamError(StreamCode.Old, { message: "old" });
-	hooks.dropTrackGroups(producer, 1n, 2n ** 40n + 2n, { error: wider });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 1n, end: 2n, error: wider });
+	// A wider drop reports only what this cursor has not reported yet, with its own reason.
+	hooks.dropTrackGroups(producer, 1n, 2n ** 40n + 2n, { reason: "old" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 1n, end: 2n, reason: "old" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({
 		kind: "drop",
 		start: 2n ** 40n,
 		end: 2n ** 40n + 2n,
-		error: wider,
+		reason: "old",
 	});
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
@@ -5046,17 +5048,15 @@ test("a wide drop is held and reported as one run", () => {
 	producer.close();
 });
 
-test("adjacent drops with the same code merge into one run", () => {
+test("adjacent drops with the same reason merge into one run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	// Each DROP decodes to its own error, so runs must merge by code, not identity.
+	// Each DROP decodes to its own hole, so runs must merge by value, not identity.
 	for (let key = 2n; key < 5n; key++) {
-		hooks.dropTrackGroups(producer, key, key + 1n, {
-			error: new StreamError(StreamCode.NotFound, { message: "dropped" }),
-		});
+		hooks.dropTrackGroups(producer, key, key + 1n, { reason: "drop" });
 	}
 	const recv = hooks.tryRecvGroup(reader, true);
-	expect(recv.kind === "drop" ? [recv.start, recv.end, recv.error] : recv).toEqual([2n, 5n, DROPPED]);
+	expect(recv.kind === "drop" ? [recv.start, recv.end, recv.reason] : recv).toEqual([2n, 5n, "drop"]);
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.close();
@@ -5147,7 +5147,7 @@ function stampGroup(producer: TrackProducer, key: bigint, ms: number): GroupProd
 	try {
 		group.writeFrame({ payload: enc.encode(`${ms}`), timestamp: Timestamp.fromMillis(ms) });
 	} catch (err) {
-		group.abort(err as Error);
+		hooks.abortGroup(group, err as Error);
 		throw err;
 	}
 	group.finish();
@@ -5179,7 +5179,7 @@ test("a re-created group is handed out once", () => {
 	const aborted = hooks.createEmpty(producer, 1n);
 	expect(drainGroups(subscriber)).toEqual([1n, 0n]);
 
-	aborted.abort(new Error("aborted"));
+	hooks.abortGroup(aborted, new Error("aborted"));
 	stampGroup(producer, 1n, 1);
 	stampGroup(producer, 2n, 2);
 	expect(drainGroups(subscriber)).toEqual([2n]);
@@ -5292,7 +5292,7 @@ test("a replaced aborted group still bounds later ones", () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("1000"), timestamp: Timestamp.fromMillis(1000) });
-	first.abort(new Error("aborted"));
+	hooks.abortGroup(first, new Error("aborted"));
 
 	const replacement = hooks.createEmpty(producer, 0n);
 	replacement.writeFrame({ payload: enc.encode("500"), timestamp: Timestamp.fromMillis(500) });
@@ -5738,7 +5738,7 @@ for (const abort of [false, true]) {
 		const next = reader.recvGroup();
 		expect(await settled(next)).toBe(false);
 
-		hooks.dropTrackGroups(producer, 0n, 2n, { error: DROPPED });
+		hooks.dropTrackGroups(producer, 0n, 2n, { reason: "drop" });
 		if (abort) producer.abort(new Error("dropped"));
 		expect(await next).toBeUndefined();
 		if (abort) expect(await reader.closed).toBeNull();
@@ -6184,7 +6184,7 @@ test("an appended first group skips everything below it", () => {
 	producer.accept({ timescale: Timescale.MILLI, maxAge: null });
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
 	hooks.appendEmpty(producer, Timestamp.fromMillis(5)).finish();
-	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n, skip: true });
+	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n, reason: "skip" });
 	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "group" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 });
@@ -6197,7 +6197,7 @@ test("an append after a created group skips from zero", () => {
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
 	hooks.createEmpty(producer, 3n).finish();
 	hooks.appendNext(producer).finish();
-	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, skip: true });
+	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "skip" });
 });
 
 // Creating a group says nothing about the gap it leaves: groups may be created out of order. An
@@ -6216,13 +6216,13 @@ test("an append skips the holes created groups left below it", () => {
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 			else throw new Error(`unexpected ${next.kind}`);
 		}
 		return got;
 	};
 	hooks.createEmpty(producer, 0n).finish();
-	hooks.dropTrackGroups(producer, 2n, 3n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 3n, { reason: "drop" });
 	hooks.createEmpty(producer, 4n).finish();
 	expect(drain()).toEqual([[2n, 3n, false], 4n, 0n]);
 
@@ -6294,7 +6294,9 @@ test("declared skips up to the end settle the track", async () => {
 	await yieldNow();
 	producer.finishAt({ group: 3n, frame: 0 });
 	expect(producer.closed.peek()).toBeUndefined();
-	producer.skipTo(3n);
+	const requests = producer.requests();
+	requests.skipGroups(1n, 3n);
+	requests.close();
 	expect(producer.closed.peek()).toBeNull();
 	expect((await reader.recvGroup())?.start).toBe(0n);
 	expect(await reader.recvGroup()).toBeUndefined();
@@ -6313,7 +6315,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.appendNext(producer).finish();
 	expect(() => hooks.createEmpty(producer, 1n)).toThrow(Skipped);
 
-	producer.skipTo(7n);
+	requests.skipGroups(5n, 7n);
 	expect(() => hooks.createEmpty(producer, 6n)).toThrow(Skipped);
 	expect(() => requests.createGroup(textFrame("six", Timestamp.unscaled(6n)))).toThrow(Skipped);
 	// No skip below group 0.
@@ -6321,10 +6323,10 @@ test("creating a skipped sequence throws Skipped", () => {
 	// The next sequence, 5, was skipped too.
 	expect(() => hooks.appendNext(producer)).toThrow(Skipped);
 	// A later drop leaves a skipped sequence skipped.
-	expect(hooks.dropTrackGroups(producer, 1n, 2n, { error: DROPPED })).toEqual([]);
+	expect(hooks.dropTrackGroups(producer, 1n, 2n, { reason: "drop" })).toEqual([]);
 	expect(() => hooks.createEmpty(producer, 1n)).toThrow(Skipped);
 	// A dropped sequence may be created again.
-	hooks.dropTrackGroups(producer, 9n, 10n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 9n, 10n, { reason: "drop" });
 	hooks.createEmpty(producer, 9n).finish();
 	requests.close();
 
@@ -6332,7 +6334,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	other.accept({});
 	const reader = other.subscribe(withMax({ delay: { max: null } }));
 	hooks.createEmpty(other, 1n).finish();
-	hooks.dropTrackGroups(other, 3n, 4n, { error: DROPPED });
+	hooks.dropTrackGroups(other, 3n, 4n, { reason: "drop" });
 	hooks.dropTrackGroups(other, 4n, 5n, staleHole(1000));
 	const skipper = other.requests();
 	skipper.skipGroups(0n, 5n);
@@ -6340,7 +6342,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.supersedeStale(other);
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
-		if (next.kind === "drop") drops.push([next.start, next.end, next.skip === true]);
+		if (next.kind === "drop") drops.push([next.start, next.end, next.reason === "skip"]);
 	}
 	expect(drops).toEqual([
 		[0n, 1n, true],
@@ -6348,25 +6350,22 @@ test("creating a skipped sequence throws Skipped", () => {
 	]);
 });
 
-// An append or `skipTo` keeps a drop below it, and `dropTo` drops at the head what it never
-// produced: each settles only what no earlier verdict covers. Mirrors Rust
-// `appending_keeps_a_drop_below_it` and `drop_to_drops_at_the_head`.
-test("the head keeps a drop below it", () => {
+// An append keeps a drop below it, whether given before or between appends: it skips only what no
+// earlier verdict covers, and a drop is not final. Mirrors Rust `appending_keeps_a_drop_below_it`.
+test("an append keeps a drop below it", () => {
 	const producer = new TrackProducer("test");
 	producer.accept({ maxAge: null });
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+	const requests = producer.requests();
 	hooks.createEmpty(producer, 0n).finish();
 	hooks.createEmpty(producer, 4n).finish();
-	hooks.dropTrackGroups(producer, 1n, 2n, { error: DROPPED });
+	requests.dropGroups(1n, 2n);
 	hooks.appendNext(producer).finish();
-	producer.dropTo(8n, DROPPED);
-	producer.skipTo(9n);
-	// At or below the head settles nothing.
-	producer.dropTo(7n, DROPPED);
-	producer.skipTo(9n);
+	requests.dropGroups(6n, 8n);
+	producer.appendGroup(textFrame("nine", Timestamp.unscaled(9n))).finish();
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
-		if (next.kind === "drop") drops.push([next.start, next.end, next.skip === true]);
+		if (next.kind === "drop") drops.push([next.start, next.end, next.reason === "skip"]);
 	}
 	expect(drops).toEqual([
 		[1n, 2n, false],
@@ -6374,19 +6373,9 @@ test("the head keeps a drop below it", () => {
 		[6n, 8n, false],
 		[8n, 9n, true],
 	]);
-	// A drop at the head is not final.
-	producer
-		.requests()
-		.createGroup(textFrame("six", Timestamp.unscaled(6n)))
-		.finish();
-	// The head does not rewind: an append below it throws.
-	expect(() => producer.appendGroup(textFrame("eight", Timestamp.unscaled(8n)))).toThrow(Skipped);
-	producer.dropTo(12n, DROPPED);
-	expect(() => producer.appendGroup(textFrame("ten", Timestamp.unscaled(10n)))).toThrow(TimestampMismatch);
-	producer.appendGroup(textFrame("twelve", Timestamp.unscaled(12n))).finish();
-	// The reserved skip code skips.
-	producer.dropTo(15n, new StreamError(StreamCode.Skip));
-	expect(() => producer.requests().createGroup(textFrame("fourteen", Timestamp.unscaled(14n)))).toThrow(Skipped);
+	// A drop is not final.
+	requests.createGroup(textFrame("six", Timestamp.unscaled(6n))).finish();
+	requests.close();
 });
 
 // Skips are kept and reported as runs: a huge skip or append gap costs one run and one
@@ -6402,7 +6391,9 @@ test("a huge skip costs one run", () => {
 			hooks.createEmpty(producer, FAR).finish();
 			hooks.appendNext(producer).finish();
 		} else {
-			producer.skipTo(FAR);
+			const requests = producer.requests();
+			requests.skipGroups(1n, FAR);
+			requests.close();
 			hooks.createEmpty(producer, FAR).finish();
 		}
 		const got: unknown[] = [];
@@ -6412,7 +6403,7 @@ test("a huge skip costs one run", () => {
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 		}
 		const groups = append ? [FAR + 1n, FAR, 0n] : [FAR, 0n];
 		expect(got.filter((entry) => typeof entry === "bigint")).toEqual(groups);
@@ -6433,7 +6424,6 @@ test("the reserved sequence is refused", () => {
 	const requests = producer.requests();
 	requests.skipGroups(1n << 63n, reserved);
 	expect(() => requests.skipGroups(0n, 1n << 64n)).toThrow(RangeError);
-	expect(() => producer.skipTo(1n << 64n)).toThrow(RangeError);
 	requests.close();
 });
 
@@ -6453,7 +6443,7 @@ test("a streamed first frame keys its group, and a dropped run reaches a reader"
 	expect(group.start).toBe(5n);
 	group.writeFrame(textFrame("next", Timestamp.fromMillis(6)));
 	group.finish();
-	requests.dropGroups(0n, 5n, new StreamError(StreamCode.Evicted));
+	requests.dropGroups(0n, 5n);
 	requests.close();
 
 	expect(hooks.tryRecvGroup(subscriber, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n });
@@ -6919,7 +6909,6 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 		// The high bits: an LCG's low bits cycle.
 		return (seed >>> 16) % below;
 	};
-	const errors = [new StreamError(StreamCode.NotFound), new StreamError(StreamCode.Cancel)];
 	for (let round = 0; round < 400; round++) {
 		const received = random(2) === 0;
 		const producer = received ? receivedTrack() : new TrackProducer("test").accept({ maxAge: null });
@@ -6957,7 +6946,7 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 				} catch {
 					// A key this copy refuses, such as one a skip covers.
 				}
-			} else hooks.dropTrackGroups(producer, key, key + BigInt(1 + random(4)), { error: errors[random(2)] });
+			} else hooks.dropTrackGroups(producer, key, key + BigInt(1 + random(4)), { reason: "drop" });
 		}
 		producer.close();
 	}
@@ -7099,9 +7088,8 @@ test("a lite-07 fill refusal below the old start waits for the widened feed", as
 		read(2n);
 		arrive(0n);
 		read(0n);
-		const missing = new StreamError(StreamCode.NotFound);
-		hooks.dropTrackGroups(producer, 1n, 2n, { error: missing });
-		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, error: missing });
+		hooks.dropTrackGroups(producer, 1n, 2n, { reason: "drop" });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, reason: "drop" });
 		arrive(4n);
 		read(4n);
 	} finally {
@@ -7133,7 +7121,7 @@ test("a lite-07 fill refusal settles when the covering range answers empty", asy
 
 		// The empty answer leaves only the unrelated feed, with the same aggregate START.
 		hooks.startTrack(producer, { start: 3n, resolved: true, feed: [{ start: 3n, end: 5n }] });
-		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, error: missing });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "drop" });
 	} finally {
 		reader.close();
 		requests.close();
@@ -7168,7 +7156,7 @@ test("a bounded lite-07 reader ages out a deferred fill refusal", async () => {
 			kind: "drop",
 			start: 1n,
 			end: 2n,
-			error: { code: StreamCode.Old },
+			reason: "old",
 		});
 		expect(await reader.recvGroup()).toBeUndefined();
 	} finally {
@@ -7638,11 +7626,11 @@ test("delivery starts at the first group it can serve", () => {
 				// Newest first, the read hands out the last group written and holds the rest.
 				const first = held[held.length - 1].key;
 				expect(subscriber.tryRecvGroup()?.start).toBe(first);
-				// Alternating errors keep adjacent runs separate entries.
+				// Alternating reasons keep adjacent runs separate entries.
 				const givenUp = new Runs<DropRun>(sameHole);
 				given.forEach(([start, len], index) => {
-					const code = index % 2 === 0 ? StreamCode.Old : StreamCode.Cancel;
-					givenUp.set(start, start + len, { start, end: start + len, error: new StreamError(code) });
+					const reason = index % 2 === 0 ? "old" : "drop";
+					givenUp.set(start, start + len, { start, end: start + len, reason });
 				});
 				const whole = new Map(held.map((group) => [group.key, group.whole]));
 				const lowest = held.find((group) => group.key < first && group.whole)?.key ?? first;

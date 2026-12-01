@@ -350,16 +350,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-nvenc" = rec {
-      packageId = "moq-nvenc";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-nvenc";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-relay" = rec {
       packageId = "moq-relay";
       build = internal.buildRustCrateWithFeatures {
@@ -16175,6 +16165,34 @@ rec {
         ];
 
       };
+      "kodecs-nvenc" = rec {
+        crateName = "kodecs-nvenc";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0vvshm8sq2wkwvkk7ryh3fy7rr150dz44ylpdpc1fzmgbm52cavg";
+        libName = "kodecs_nvenc";
+        dependencies = [
+          {
+            name = "cudarc";
+            packageId = "cudarc";
+            usesDefaultFeatures = false;
+            features = [
+              "driver"
+              "fallback-dynamic-loading"
+              "cuda-12020"
+            ];
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
         version = "0.1.0";
@@ -19844,6 +19862,11 @@ rec {
             packageId = "moq-json";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "fuzz" ];
+          }
+          {
             name = "moq-tokio";
             packageId = "moq-tokio";
           }
@@ -20703,43 +20726,6 @@ rec {
             packageId = "tokio";
             features = [ "rt" ];
           }
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
-      "moq-nvenc" = rec {
-        crateName = "moq-nvenc";
-        version = "0.1.2";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-nvenc;
-        };
-        libName = "moq_nvenc";
-        dependencies = [
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            features = [
-              "driver"
-              "fallback-dynamic-loading"
-              "cuda-12020"
-            ];
-          }
-          {
-            name = "libloading";
-            packageId = "libloading 0.9.1";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
@@ -22636,6 +22622,12 @@ rec {
             packageId = "kodecs-h264";
           }
           {
+            name = "kodecs-nvenc";
+            packageId = "kodecs-nvenc";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "kodecs-v4l";
             packageId = "kodecs-v4l";
             optional = true;
@@ -22671,12 +22663,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-nvenc";
-            packageId = "moq-nvenc";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "moq-vaapi";
@@ -22908,7 +22894,7 @@ rec {
           "nvidia" = [
             "dep:ash"
             "dep:cudarc"
-            "dep:moq-nvenc"
+            "dep:kodecs-nvenc"
             "dep:libloading"
           ];
           "openh264" = [
@@ -58932,30 +58918,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
             name = "der";
             packageId = "der";
             usesDefaultFeatures = false;
@@ -60421,30 +60383,6 @@ rec {
             packageId = "crypto-common 0.1.7";
             usesDefaultFeatures = false;
             features = [ "std" ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
           }
           {
             name = "der";

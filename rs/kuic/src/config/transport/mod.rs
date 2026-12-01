@@ -250,8 +250,9 @@ impl Config {
 
 /// The interval a connection probes an unheard peer at
 ///
-/// `configured` is [`Limits::ping_interval`] and `idle_timeout` the negotiated idle timeout
-/// (RFC 9000 section 10.1), the smaller of both peers' `max_idle_timeout`. The derived interval
+/// `configured` is [`Limits::ping_interval`] and `idle_timeout` the effective idle timeout
+/// (RFC 9000 section 10.1): the smaller of both peers' `max_idle_timeout`, no less than three
+/// probe timeouts on QUIC and a second on QMux. The derived interval
 /// is 3/10 of it, so a lost PING and its probe land before either peer times out, and it follows
 /// a peer that advertises a shorter timeout than ours. Without an idle timeout it uses the
 /// default idle timeout instead. A configured interval wins, for a NAT binding that lives

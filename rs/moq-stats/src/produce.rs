@@ -634,10 +634,10 @@ impl<T: Serialize> Snapshot<T> {
 					moq_json::Error::Net(err) => err.clone(),
 					_ => moq_net::StreamError::Internal.into(),
 				};
-				if let Some(group) = self.group.take() {
-					let _ = group.abort(reason.clone());
-				}
+				// Held through the track's abort, which ends the open group with `reason` too.
+				let group = self.group.take();
 				let _ = self.track.clone().abort(reason);
+				drop(group);
 				return Err(err);
 			}
 		};
@@ -659,7 +659,7 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.drop_to(start, moq_net::StreamError::NotFound);
+				self.track.requests().drop_groups(0..start);
 			}
 			let group = self
 				.track

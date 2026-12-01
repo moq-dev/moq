@@ -145,7 +145,22 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
 	return endsWith(a, b) || endsWith(b, a);
 }
 
-/** Convert an MSF catalog to a hang catalog Root. */
+/**
+ * Convert an MSF catalog to a hang catalog, as the player reads it.
+ *
+ * A track's `role` picks its kind: `video` and `audio` are renditions, and `caption`, `subtitle`,
+ * or any other role with a text codec (`vtt`, `ttml`, `utf8`) is text, except `audiodescription`
+ * and `signlanguage`. A track without a role, an `audiodescription` track, and a timeline are
+ * dropped, as is a track whose packaging is unusable. A later track with a repeated name removes
+ * the earlier one, whatever its namespace or role, even when the later track is itself dropped.
+ *
+ * @param msf - The MSF catalog.
+ * @param base - The catalog's own broadcast path; required when a track names a `namespace`,
+ * so a track in another broadcast can be referenced relative to it.
+ * @throws If a track's `namespace` cannot be referenced from the catalog, a text track has no codec,
+ * or a numeric field is negative or fractional where hang takes a whole number (jitter and delay
+ * round up first).
+ */
 export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 	// Track names are untrusted keys; a null prototype keeps `__proto__` an ordinary rendition.
 	const videoRenditions: Record<string, Catalog.VideoConfig> = Object.create(null);

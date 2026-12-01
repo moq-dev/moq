@@ -51,7 +51,7 @@ Sync commit: `87254a8bf03cc4c6fa9febc0ac7de0b3abc7e45b`. Run `git log 87254a8bf0
 | `rs/moq-net/src/lite/subscriber.rs` `TrackEntry::open`, `reopen`, `place`; `GroupRecv::poll_serve` (a GROUP_END's span), `UniServe::abort` | `SubHeader`, `SubFin`, `SubReset`, `SubStop` |
 | `rs/moq-net/src/lite/subscriber.rs` `ServeLoop::apply_response` (`Drop`, with `StreamError::Skip` as skip) | `OnDrop`, `OnSkip`, `SubRecv` |
 | `rs/moq-net/src/tail.rs` `Reading::open`, `Reading::account`, `Tail::account`, `Tail::proven` | `acct` |
-| `rs/moq-net/src/model/track.rs` `Writer::give_up`, `Writer::skip_received`, `TrackState::settle_head` | `rec`, `cached`; a skip at the head no longer replaces a drop, which `CursorGiveUp` still allows, as a `Requests` handle's `skip_groups` does |
+| `rs/moq-net/src/model/track.rs` `Writer::give_up`, `Writer::skip_received`, `TrackState::skip_to` | `rec`, `cached`; a skip at the head no longer replaces a drop, which `CursorGiveUp` still allows, as a `Requests` handle's `skip_groups` does |
 
 TLC broke a rule when the code lacked any of these:
 

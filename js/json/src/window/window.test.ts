@@ -2,6 +2,7 @@ import { beforeEach, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Consumer } from "./consumer.ts";
 import { Decoder, Encoder, type Event, Producer, type Span } from "./index.ts";
@@ -419,7 +420,7 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 		let group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(1) });
 		frame.commit();
 		expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
-		group.abort(error);
+		hooks.abortGroup(group, error);
 
 		frame = encoder.push({ n: 1 });
 		group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(2) });

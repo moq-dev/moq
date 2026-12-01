@@ -318,37 +318,33 @@ moq-video no longer reads `MOQ_VAAPI_DEVICE`, `MOQ_V4L2_ENCODER`, or `MOQ_V4L2_D
   - Behavior only: #9714 (a clockless source catalog is mirrored on the source timeline), #7164 (capture default, not transcode surface).
   - Updated callers of another crate's change, no moq-transcode surface change: #9967, #9979, #9924, #9848, #9719, #9686, #9490, #9409, #9316, #9281, #9223, #9265, #9228, #9130, #9150, #9054, #8910, #8977, #8961, #8852, #8851, #8638, #8220, #8372, #8276, #8121, #8017, #7806, #7607, #7678, #7736, #7873, #7729, #7652, #7691, #7597, #7218, #7027, #7036, #7172, #6783, #6752, #6751, #6750, #6744, #6760, #6464, #6428, #6465, #6171, #6298, #6526, #6249, #6060, #5930, #5725, #5808, #5681, #5715, #5664, #5560, #4904, #4915, #4034, #4295, #4152, #4032.
 
-## rs/moq-nvenc (moq-nvenc 0.1.2 -> 0.22.0)
+## rs/moq-nvenc (moq-nvenc 0.1.2: retired; now kodecs-nvenc 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-nvenc` and its `MIGRATE.md` moved to moq-dev/kodecs as `kodecs-nvenc`
+([#10055](https://github.com/moq-dev/moq/pull/10055)), so this crate gets no
+0.22 release; its final patch only points at `kodecs-nvenc`. `kodecs-nvenc`'s
+`MIGRATE.md` covers #9363 and #8693 but not #8461. The note below has no guide
+in this repository to live in: put it in the cut's top-level release notes,
+where `doc/setup/upgrade.md` links `kodecs-nvenc`'s guide.
 
 ### Missing notes
 
-#### Sessions and their buffers stay on one thread ([#9363](https://github.com/moq-dev/moq/pull/9363))
+#### moq-nvenc is now kodecs-nvenc ([#10055](https://github.com/moq-dev/moq/pull/10055), [#9363](https://github.com/moq-dev/moq/pull/9363), [#8693](https://github.com/moq-dev/moq/pull/8693), [#8461](https://github.com/moq-dev/moq/pull/8461))
 
-`Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`, since NVENC binds them to the CUDA context current on the creating thread. Create the `Session` and its buffers on the thread that encodes with them, and send only the encoded bytes (or a channel message) to other threads.
+Replace `moq-nvenc = "0.1"` with `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `kodecs_nvenc::`. Against `moq-nvenc` 0.1.2, `kodecs-nvenc` 0.1.0 also:
 
-- `Session::register_cuda_resource` is `unsafe`: the caller vouches that the buffer holds `pitch` bytes per row for the session's height.
-- `Session::encode_picture` and `end_of_stream` take `&mut self`. `encode_picture`'s error is `Rejected<I>`: read `.error`, and reuse `.input` and `.output` to retry after `EncoderBusy`.
-- Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
-
-#### Registering a resource no longer maps it ([#8693](https://github.com/moq-dev/moq/pull/8693))
-
-`Session::register_cuda_resource` no longer maps. Call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
-
-#### Windows is unsupported ([#8461](https://github.com/moq-dev/moq/pull/8461))
-
-Windows no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`; loading fails there with `LoadError`, as on macOS.
+- Binds sessions and their buffers to one thread: `Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`. Create the `Session` and its buffers on the thread that encodes with them.
+- Makes `Session::register_cuda_resource` `unsafe` (the caller vouches that `pitch` is the row stride in bytes and that the allocation covers every plane of the session's format at that stride, e.g. 1.5 × `pitch` × height for NV12), and has `Session::encode_picture` and `end_of_stream` take `&mut self`; `encode_picture`'s error is `Rejected<I>`, which hands back `.input` and `.output` to retry after `EncoderBusy`. Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
+- No longer maps a resource when registering it: call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
+- Drops Windows: it no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`, and loading fails there with `LoadError`, as on macOS.
 
 ### Auto-trait changes
 
-- `RegisteredResource`, `Buffer`, `Submission`, and `Bitstream` lost `Send` ([#9363](https://github.com/moq-dev/moq/pull/9363)): intended soundness fix (the old `unsafe impl Send` let CUDA-context-bound handles cross threads). Covered by "Sessions and their buffers stay on one thread".
+- `RegisteredResource`, `Buffer`, `Submission`, and `Bitstream` lost `Send` ([#9363](https://github.com/moq-dev/moq/pull/9363)): intended soundness fix (the old `unsafe impl Send` let CUDA-context-bound handles cross threads). Covered by the Missing note above.
 
 ### Disposition
 
-- Covered by the Missing notes above: #8461, #8693, #9363.
+- Covered by the Missing note above: #10055, #9363, #8693, #8461.
 - No note needed: #4032 (updated callers only).
 
 ## rs/moq-v4l (moq-v4l 0.1.0: retired; now kodecs-v4l 0.1.0)

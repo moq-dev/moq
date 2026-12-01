@@ -492,7 +492,7 @@ impl Fill {
 	fn abort(&mut self, err: Error) {
 		match std::mem::replace(self, Fill::Done) {
 			Fill::Ready { producer, .. } => {
-				let _ = producer.abort(err);
+				let _ = producer.handle().abort(err);
 			}
 			Fill::Ended => *self = Fill::Ended,
 			Fill::Failed { key } => *self = Fill::Failed { key },
@@ -6605,7 +6605,7 @@ impl OpenGroup {
 						if start != 0 && !header.flags.first_object && (self.headless || fill.read().headless(key)) {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Unsupported));
 						}
 						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
@@ -6658,7 +6658,7 @@ impl OpenGroup {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
 						(Some(start), None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							Err(Error::Unsupported)
 						}
 						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
@@ -8326,7 +8326,7 @@ impl FetchPayloadRecv {
 		if let Err(err) = read {
 			// The peer's reset unless the transport evicted the stream here.
 			match stream.evicted() {
-				true => drop(frame.abort(err.clone())),
+				true => frame.abort_with(err.clone()),
 				false => frame.abort_received(err.clone()),
 			}
 			return Poll::Ready(Err(err));
@@ -8747,7 +8747,7 @@ impl GroupIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => drop(frame.abort(err.clone())),
+								true => frame.abort_with(err.clone()),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -17341,18 +17341,9 @@ mod stitch_tests {
 
 		let mut stream = read_draft18(&h.session).await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		assert_eq!(group.start, KEY);
-		// The group fails, but the track stays open for the groups after it.
-		assert!(matches!(
-			group.read_frame().now_or_never().unwrap(),
-			Err(Error::TimestampMismatch)
-		));
+		// The group is aborted like an evicted copy, never handed out, and the track stays
+		// open for the groups after it.
+		assert!(consumer.recv_group().now_or_never().is_none());
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17430,14 +17421,7 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		let read = group.read_frame().now_or_never();
-		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
+		assert!(consumer.recv_group().now_or_never().is_none(), "{res:?}");
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17955,7 +17939,7 @@ mod stitch_tests {
 				.poll(now.saturating_add(crate::ledger::GRACE), &waiter);
 			assert_eq!(
 				reader.poll_drop(&waiter),
-				Poll::Ready((0..3, crate::track::Hole::drop(crate::StreamError::NotFound))),
+				Poll::Ready((0..3, crate::track::Hole::Drop)),
 				"{version}"
 			);
 			assert!(reader.poll_drop(&waiter).is_pending(), "each drop is reported once");

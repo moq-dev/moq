@@ -45,8 +45,6 @@ enum Step {
 	/// Create a group through the publisher's held `Requests` handle, below the head or not.
 	Create(u64),
 	Append(u64),
-	/// Drop at the head every key below this one the publisher never produced, as not found.
-	DropTo(u64),
 	/// Drop these keys as not found through the publisher's held `Requests` handle.
 	DropGroups(u64, u64),
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
@@ -98,12 +96,7 @@ impl Publisher {
 					let group = self.writer().create_group(Frame::new(at(key), vec![0u8; 64]));
 					group.unwrap().finish().unwrap();
 				}
-				Step::DropTo(end) => self
-					.producer
-					.as_ref()
-					.unwrap()
-					.drop_to(end, moq_net::StreamError::NotFound),
-				Step::DropGroups(start, end) => self.writer().drop_groups(start..end, moq_net::StreamError::NotFound),
+				Step::DropGroups(start, end) => self.writer().drop_groups(start..end),
 				Step::Append(key) => {
 					let producer = self.producer.as_ref().unwrap();
 					producer
@@ -405,7 +398,12 @@ async fn a_drop_before_the_first_append() {
 		name: "drop before first append",
 		pool: unbounded,
 		time: None,
-		before: &[Step::DropTo(10), Step::Append(12), Step::Append(13)],
+		before: &[
+			Step::DropGroups(0, 10),
+			Step::Release,
+			Step::Append(12),
+			Step::Append(13),
+		],
 		after: &[Step::Finish],
 		early: &["gap 0..10 not found", "group 12", "group 13"],
 		ordered: &["gap 0..10 not found", "group 12", "group 13", "end"],
@@ -420,7 +418,7 @@ async fn a_drop_between_appends() {
 		name: "drop between appends",
 		pool: unbounded,
 		time: None,
-		before: &[Step::Append(1), Step::DropTo(5), Step::Append(7)],
+		before: &[Step::Append(1), Step::DropGroups(2, 5), Step::Release, Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 1", "gap 2..5 not found", "group 7"],
 		ordered: &["group 1", "gap 2..5 not found", "group 7", "end"],

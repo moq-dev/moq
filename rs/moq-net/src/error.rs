@@ -356,7 +356,7 @@ pub enum Error {
 	Duplicate,
 
 	/// A group was created at a key its track declared skipped: a skip says the
-	/// key will never be produced, so it is final. See `track::Producer::skip_to`.
+	/// key will never be produced, so it is final. See `group::Producer::skip`.
 	#[error("key was skipped")]
 	Skipped,
 

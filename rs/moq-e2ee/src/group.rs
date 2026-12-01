@@ -85,7 +85,7 @@ impl Producer {
 		if let Err(err) = inner.write_frame(moq_net::frame::Frame::new(timestamp, payload)) {
 			if let Ok(inner) = std::mem::replace(&mut self.inner, Err(Error::Net(err.clone()))) {
 				// The net group may already have ended itself, as it does when it grows too large.
-				let _ = inner.abort(err.clone());
+				inner.abort();
 			}
 			return Err(Error::Net(err));
 		}
@@ -102,14 +102,14 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Abort the group with a cancel, consuming the handle.
+	/// Give up this copy of the group for now, consuming the handle; see
+	/// [`moq_net::group::Producer::abort`].
 	///
 	/// # Errors
 	///
-	/// A net error if the group is already closed, or the error a failed write aborted it with.
+	/// The error a failed write aborted it with.
 	pub fn abort(self) -> Result<()> {
-		self.inner?
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+		self.inner?.abort();
 		Ok(())
 	}
 

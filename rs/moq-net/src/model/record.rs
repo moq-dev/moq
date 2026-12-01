@@ -796,7 +796,6 @@ mod test {
 	use std::time::Duration;
 
 	use super::*;
-	use crate::StreamError;
 
 	/// An account on a pool that any bill puts over its capacity, so a debt it is owed stands.
 	fn account() -> (cache::Pool, Arc<cache::Track>) {
@@ -868,9 +867,7 @@ mod test {
 			record.delivered.insert(key);
 			record.reported.insert(key + 1..key + 1_000, Report::Final);
 		}
-		record
-			.pending
-			.insert(4_000..4_001, Pending::own(Hole::drop(StreamError::NotFound)));
+		record.pending.insert(4_000..4_001, Pending::own(Hole::Drop));
 		record.settle(|| track.clone(), &mut (), Standing::default());
 		owe(&track, pool.used());
 		record.settle(|| track.clone(), &mut (), Standing::default());
@@ -1054,9 +1051,7 @@ mod test {
 		let mut record = Record::default();
 		record.delivered.insert(0);
 		record.reported.insert(1..2, Report::Final);
-		record
-			.pending
-			.insert(2..3, Pending::own(Hole::drop(StreamError::NotFound)));
+		record.pending.insert(2..3, Pending::own(Hole::Drop));
 		record.skipped.insert(4, Duration::from_secs(1));
 		record.settle(|| track.clone(), &mut (), Standing::default());
 		owe(&track, RUN_OVERHEAD);
@@ -1090,9 +1085,7 @@ mod test {
 		let mut record = Record::default();
 		record.delivered.insert(0);
 		record.reported.insert(1..2, Report::Final);
-		record
-			.pending
-			.insert(2..3, Pending::own(Hole::drop(StreamError::NotFound)));
+		record.pending.insert(2..3, Pending::own(Hole::Drop));
 		for key in (5..1_000).step_by(2) {
 			record.reported.insert(key..key + 1, Report::Final);
 		}
@@ -1169,9 +1162,7 @@ mod test {
 		for key in (10..=80).step_by(10) {
 			record.delivered.insert(key);
 		}
-		record
-			.pending
-			.insert(25..26, Pending::own(Hole::drop(StreamError::NotFound)));
+		record.pending.insert(25..26, Pending::own(Hole::Drop));
 		record.skipped.insert(65, Duration::from_secs(1));
 		let mut asked = Asked(15..16);
 		record.settle(|| track.clone(), &mut asked, ranged(&[(36, 40)]));
@@ -1353,7 +1344,7 @@ mod test {
 						let withdrawable = rng.below(2) == 0;
 						let hole = match stale {
 							true => Hole::stale(Duration::from_secs(1)),
-							false => Hole::drop(StreamError::NotFound),
+							false => Hole::Drop,
 						};
 						let expected_report = match stale && withdrawable {
 							true => Report::Withdrawable,
@@ -1434,7 +1425,7 @@ mod test {
 			record.delivered.insert(key);
 			record.tell(key..key + 1, Report::Final);
 			assert_eq!(
-				record.report(key + 1..key + 2, &Hole::drop(StreamError::NotFound), false),
+				record.report(key + 1..key + 2, &Hole::Drop, false),
 				Some(key + 1..key + 2)
 			);
 		}
@@ -1978,9 +1969,7 @@ mod test {
 		let wide_end = 1_000_000_000u64;
 		record.delivered.insert_run(0..wide_end + 100);
 		record.tell(0..10, Report::Final);
-		record
-			.pending
-			.insert(10..wide_end, Pending::own(Hole::drop(StreamError::Old)));
+		record.pending.insert(10..wide_end, Pending::own(Hole::Drop));
 		record.tell(wide_end + 10..wide_end + 20, Report::Final);
 		record.tell(wide_end + 30..wide_end + 40, Report::Final);
 		record.settle(|| track.clone(), &mut (), Standing::default());

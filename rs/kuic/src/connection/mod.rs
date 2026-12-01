@@ -2745,11 +2745,18 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// The interval to probe an unheard peer at, once established: the configured
-	/// [`Limits::ping_interval`] if it is shorter than the negotiated idle timeout, else one
+	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout (see [`transport::ping_interval`])
 	fn probe_interval(&self) -> Option<Duration> {
 		match &self.state {
-			State::Established => Some(transport::ping_interval(self.ping_interval, self.idle_timeout)),
+			State::Established => {
+				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
+				// probe timeouts, so a peer advertising a tiny idle timeout can't set the probe rate.
+				let idle_timeout = self
+					.idle_timeout
+					.map(|timeout| cmp::max(timeout, 3 * self.pto(SpaceId::Data)));
+				Some(transport::ping_interval(self.ping_interval, idle_timeout))
+			}
 			_ => None,
 		}
 	}

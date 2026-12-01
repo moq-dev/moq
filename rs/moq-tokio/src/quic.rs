@@ -228,7 +228,8 @@ pub struct Config {
 	pub idle_timeout: Option<crate::cli::Bound>,
 
 	/// How long the peer may go unheard before a PING probes it. Defaults to 3/10 of the
-	/// idle timeout both ends settle on (3s against the 10s default), so changing the idle
+	/// effective idle timeout: the one both ends settle on, but never less than three probe
+	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
 	/// timeout needs no matching change here. The peer counts as stale once unheard for
 	/// twice the interval.
 	///
@@ -706,7 +707,7 @@ pub struct Resolved {
 	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
 	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
 	pub(crate) qmux_idle_timeout: Option<Duration>,
-	/// PING interval, or `None` to derive it from the negotiated idle timeout with
+	/// PING interval, or `None` to derive it from the effective idle timeout with
 	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.

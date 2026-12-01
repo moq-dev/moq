@@ -142,7 +142,8 @@ wait behind TCP's retransmit backoff.
 QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
 it unset to derive it from the idle timeout both ends settle on: 3/10 of it, so
 3s against the 10s default, and shorter against a peer that advertises a
-shorter `max_idle_timeout`, down to a floor the peer can't push below. Changing
+shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
+timeout counts as no less than three) and 300ms on QMux. Changing
 `idle_timeout` then needs no matching change here. If both ends turn the idle
 timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing, so
 behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
