@@ -75,7 +75,7 @@ pub struct Config {
 	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
 	/// on, so a lost PING and its probe land before either times out, and it follows a peer
 	/// that advertises a shorter timeout than ours. Without an idle timeout it uses the
-	/// default idle timeout instead. Either way the timeout counts as no less than three probe
+	/// default idle timeout instead. A negotiated timeout counts as no less than three probe
 	/// timeouts, the least the idle timer waits (RFC 9000 section 10.1), so a peer advertising
 	/// a tiny one draws no more PINGs than the path's round trip allows.
 	///

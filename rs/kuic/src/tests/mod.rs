@@ -2834,11 +2834,13 @@ fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
 	const IDLE: Duration = Duration::from_millis(50);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
-	// A probe timeout is at least the timer granularity, whatever the path and peer advertise.
-	let floor = 3 * TIMER_GRANULARITY * 3 / 10;
+	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay.
+	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
+	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10;
 	assert!(
-		gaps.len() as u32 <= (20 * IDLE).div_duration_f64(floor) as u32,
-		"{gaps:?}"
+		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
+		"{floor:?}: {gaps:?}"
 	);
 }
 
