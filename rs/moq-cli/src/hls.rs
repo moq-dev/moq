@@ -285,7 +285,7 @@ pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: S
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config)?;
+	let server = moq_hls::Server::new(scoped.clone(), config);
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -409,7 +409,7 @@ mod test {
 		let playlist = Url::from_file_path(dir.path().join("media.m3u8")).unwrap();
 
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let producer = origin.route("hls", moq_net::origin::RouteOptions::hidden())?;
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut producer.broadcast().clone(), moq_mux::catalog::Config::default())?;

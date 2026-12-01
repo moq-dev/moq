@@ -1,5 +1,6 @@
 //! Integration tests for the QUIC transport.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -117,12 +118,12 @@ async fn connect_test(config: ConnectTest<'_>) {
 		.create_track("video", timed())
 		.expect("failed to create track");
 
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload,
+		))
 		.expect("failed to append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-		.expect("failed to write frame");
 	group.finish().expect("failed to finish group");
 
 	let mut server_config = moq_tokio::listen::Config::default();
@@ -225,7 +226,7 @@ async fn connect_test(config: ConnectTest<'_>) {
 fn write_self_signed(dir: &std::path::Path, stem: &str, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 	use std::io::Write;
 
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
 	let params = rcgen::CertificateParams::new(vec![name.to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -245,7 +246,7 @@ fn write_self_signed(dir: &std::path::Path, stem: &str, name: &str) -> (std::pat
 		write(format!("{stem}.pem"), cert.pem()),
 		write(
 			format!("{stem}.key"),
-			pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 		),
 	)
 }
@@ -340,6 +341,7 @@ async fn cert_sources_test() {
 
 /// Rotate the certificate files under a running listener and assert the served
 /// set follows, without the listener being rebuilt.
+#[cfg(feature = "watch")]
 async fn reload_test() {
 	let logs = crate::Logs::capture();
 	let dir = tempfile::tempdir().expect("tempdir");
@@ -393,7 +395,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let dir = tempfile::tempdir().expect("failed to create tempdir");
 
 	// Self-signed CA that signs both the server and client leaf certs.
-	let ca_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
+	let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
 	let mut ca_params = CertificateParams::new(Vec::new())
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -407,7 +409,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let issuer = Issuer::from_params(&ca_params, &ca_key);
 
 	// Server leaf with a localhost SAN so the client can verify the name.
-	let server_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("server key");
+	let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("server key");
 	let mut server_params = CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -419,7 +421,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let server_cert = server_params.signed_by(&server_key, &issuer).expect("server cert");
 
 	// Client leaf presented during the handshake for mTLS.
-	let client_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
+	let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
 	let mut client_params = CertificateParams::new(vec!["client.example".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -444,12 +446,12 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 		server_cert: write("server.pem", server_cert.pem()),
 		server_key: write(
 			"server.key",
-			pem::encode(&pem::Pem::new("PRIVATE KEY", server_key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", server_key.serialized_der())),
 		),
 		client_cert: write("client.pem", client_cert.pem()),
 		client_key: write(
 			"client.key",
-			pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.serialized_der())),
 		),
 	};
 
@@ -482,7 +484,7 @@ async fn mtls_test(scheme: &str, require: bool) {
 	// One shared tuning, handed to both roles the way a binary would.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.gso = Some(false);
-	quic.keep_alive = Some((Duration::from_secs(1)).into());
+	quic.ping_interval = Some((Duration::from_secs(1)).into());
 
 	let server = server_config.init(quic.clone()).expect("failed to init server");
 	let mut server = server.listen().await.expect("failed to listen");
@@ -682,14 +684,12 @@ async fn quic_client_close_drains_finished_track() {
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
 			}
-			let mut group = track
-				.append_group(
+			let group = track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					payload,
+				))
 				.expect("failed to append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-				.expect("failed to write frame");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
 
@@ -814,7 +814,7 @@ async fn quic_client_close_drains_migrated_predecessor() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -829,14 +829,12 @@ async fn quic_client_close_drains_migrated_predecessor() {
 			}
 			migrated_tx.send(()).unwrap();
 
-			let mut group = track
-				.append_group(
+			let group = track
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					payload,
+				))
 				.expect("failed to append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-				.expect("failed to write frame");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
 
@@ -962,7 +960,7 @@ async fn quic_client_close_keeps_predecessor_handover() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -1084,6 +1082,7 @@ async fn quic_cert_sources() {
 	cert_sources_test().await;
 }
 
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn quic_cert_reload() {
 	reload_test().await;
@@ -1166,7 +1165,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 

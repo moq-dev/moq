@@ -7,8 +7,11 @@
 
 import * as Moq from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
-import { type Kind, parse } from "./path.ts";
+import { KIND, type Kind, parse } from "./path.ts";
 import { Remote } from "./remote.ts";
+
+// The announced broadcasts Room feeds one Remote.
+type Slots = Record<Kind, Signal<Moq.Path.Valid | undefined>>;
 
 /** Constructor options for {@link Room}. */
 export interface RoomProps {
@@ -47,6 +50,7 @@ export class Room {
 	readonly prefix: Getter<Moq.Path.Valid | undefined>;
 
 	#remotes = new Signal(new Map<Moq.Path.Valid, Remote>());
+	#slots = new Map<Moq.Path.Valid, Slots>();
 	#signals = new Effect();
 
 	constructor(props: RoomProps) {
@@ -62,13 +66,14 @@ export class Room {
 			const origin = effect.get(this.connection.origin);
 			if (!origin) return;
 			const prefix = effect.get(this.prefix) ?? Moq.Path.empty();
-			const announced = origin.announced(Moq.Path.Pattern.subtree(prefix));
+			const announced = origin.announced(prefix);
 			effect.cleanup(() => announced.close());
 
 			effect.spawn(this.#run.bind(this, announced, prefix, effect));
 			effect.cleanup(() => {
 				for (const remote of this.#remotes.peek().values()) remote.close();
 				this.#remotes.set(new Map());
+				this.#slots.clear();
 			});
 		});
 	}
@@ -83,20 +88,17 @@ export class Room {
 			const update = await effect.race(announced.next());
 			if (!update) break;
 
-			// The scope's `**` captures what lies beneath the prefix. A broad route
-			// that cannot pin that suffix names no participant to open.
-			const capture = update.captures?.[0];
-			const suffix = capture?.isLiteral ? capture.text : capture?.asPrefix();
-			if (suffix === undefined) continue;
-			const parsed = parse(Moq.Path.from(suffix));
+			// What lies beneath the prefix names the participant.
+			const suffix = Moq.Path.stripPrefix(prefix, update.prefix);
+			if (suffix === null) continue;
+			const parsed = parse(suffix);
 			if (!parsed) continue;
-			const covered = Moq.Path.join(prefix, Moq.Path.from(suffix));
 
 			const local = this.identity.peek();
 			if (local && parsed.identity === local) continue;
 
 			if (update.kind === "present") {
-				this.#add(parsed.identity, parsed.kind, Moq.Path.from(covered));
+				this.#add(parsed.identity, parsed.kind, update.prefix);
 			} else {
 				this.#remove(parsed.identity, parsed.kind);
 			}
@@ -104,21 +106,32 @@ export class Room {
 	}
 
 	#add(identity: Moq.Path.Valid, kind: Kind, path: Moq.Path.Valid): void {
-		let remote = this.#remotes.peek().get(identity);
-		if (!remote) {
-			const created = new Remote({ identity, connection: this.connection });
-			this.#remotes.mutate((remotes) => remotes.set(identity, created));
-			remote = created;
+		let slots = this.#slots.get(identity);
+		if (!slots) {
+			const created: Slots = {
+				[KIND.camera]: new Signal<Moq.Path.Valid | undefined>(undefined),
+				[KIND.screen]: new Signal<Moq.Path.Valid | undefined>(undefined),
+			};
+			const remote = new Remote({
+				identity,
+				connection: this.connection,
+				camera: created.camera,
+				screen: created.screen,
+			});
+			this.#slots.set(identity, created);
+			this.#remotes.mutate((remotes) => remotes.set(identity, remote));
+			slots = created;
 		}
-		remote.attach(kind, path);
+		slots[kind].set(path);
 	}
 
 	#remove(identity: Moq.Path.Valid, kind: Kind): void {
-		const remote = this.#remotes.peek().get(identity);
-		if (!remote) return;
-		remote.detach(kind);
-		if (remote.empty()) {
-			remote.close();
+		const slots = this.#slots.get(identity);
+		if (!slots) return;
+		slots[kind].set(undefined);
+		if (slots.camera.peek() === undefined && slots.screen.peek() === undefined) {
+			this.#remotes.peek().get(identity)?.close();
+			this.#slots.delete(identity);
 			this.#remotes.mutate((remotes) => remotes.delete(identity));
 		}
 	}

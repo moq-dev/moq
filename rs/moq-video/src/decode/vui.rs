@@ -63,37 +63,28 @@ fn sps(codec: Codec, nal: &[u8]) -> Option<Option<Color>> {
 }
 
 fn h264(nal: &[u8]) -> Option<Option<Color>> {
-	use h264_reader::nal::sps::SeqParameterSet;
-	use h264_reader::nal::{Nal, RefNal, UnitType};
-
-	// RefNal panics on an empty NAL, which a doubled or trailing start code yields.
-	if nal.is_empty() {
+	// The forbidden zero bit clear, and nal_unit_type 7 (H.264 7.3.1).
+	if nal.first()? & 0x9f != 7 {
 		return None;
 	}
-	let nal = RefNal::new(nal, &[], true);
-	if nal.header().ok()?.nal_unit_type() != UnitType::SeqParameterSet {
-		return None;
-	}
-	let Ok(sps) = SeqParameterSet::from_bits(nal.rbsp_bits()) else {
+	let Ok(sps) = kodecs_h264::Sps::parse(nal) else {
 		return Some(None);
 	};
-	let Ok((width, height)) = sps.pixel_dimensions() else {
-		return Some(None);
-	};
+	let visible = sps.visible_rectangle();
 	// Absent, the range flag is 0 (limited) and the description unspecified (E.2.1).
-	let signal = sps
-		.vui_parameters
-		.as_ref()
-		.and_then(|vui| vui.video_signal_type.as_ref());
-	let range = range(signal.is_some_and(|signal| signal.video_full_range_flag));
-	let codes = signal
-		.and_then(|signal| signal.colour_description.as_ref())
-		.map(|description| CodePoints {
-			primaries: description.colour_primaries,
-			transfer: description.transfer_characteristics,
-			matrix: description.matrix_coefficients,
-		});
-	Some(Color::from_code_points(codes, range, Size::new(width, height)))
+	let vui = &sps.vui_parameters;
+	let signal = sps.vui_parameters_present_flag && vui.video_signal_type_present_flag;
+	let range = range(signal && vui.video_full_range_flag);
+	let codes = (signal && vui.colour_description_present_flag).then_some(CodePoints {
+		primaries: vui.colour_primaries,
+		transfer: vui.transfer_characteristics,
+		matrix: vui.matrix_coefficients,
+	});
+	Some(Color::from_code_points(
+		codes,
+		range,
+		Size::new(visible.max.x - visible.min.x, visible.max.y - visible.min.y),
+	))
 }
 
 fn h265(nal: &[u8]) -> Option<Option<Color>> {
@@ -180,13 +171,13 @@ mod tests {
 	#[test]
 	#[cfg(feature = "openh264")]
 	fn disagreeing_sps_clear_the_label() {
-		use crate::encode::{Config, Encoder, Kind};
+		use crate::encode::{Backend, Config, Encoder};
 		use crate::{Frame, I420, Surface};
 
 		let size = Size::new(64, 64);
 		let keyframe = |color: Color| {
 			let mut encoder = Encoder::new(&Config {
-				kind: Kind::Software,
+				backend: Backend::Software,
 				color: Some(color),
 				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			})
@@ -194,8 +185,8 @@ mod tests {
 			encoder.cut().unwrap();
 			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
 			let frame = Frame::new(
-				Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(0).unwrap(),
+				Surface::I420(i420.with_color(color)),
 			);
 			encoder.encode_all(&frame).unwrap().remove(0).payload
 		};

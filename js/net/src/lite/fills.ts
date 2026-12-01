@@ -59,11 +59,6 @@ export interface RecoveryHandle {
 	/** Resolves once it is over, with the groups it refused. */
 	done: Promise<Refused[]>;
 	/**
-	 * TEMPORARY MIGRATION, delete at the next version cut with the Rust `Recovery::walk`: once it
-	 * is over, the keys it stalled on, which FETCH asks a key at a time instead.
-	 */
-	walk(): Run[];
-	/**
 	 * The groups it refused since the last call, each handed over once, which answer the fills
 	 * owing them before it is over. Its {@link done} resolves with only those never taken.
 	 */
@@ -81,8 +76,6 @@ export interface RecoveryHandle {
 class Recovery {
 	readonly handle: RecoveryHandle;
 	refused?: Refused[];
-	// TEMPORARY MIGRATION, see `RecoveryHandle.walk`.
-	walk: Run[] = [];
 	// The groups it refused and handed over, which it no longer covers, so a later request for
 	// them asks again rather than waiting on its other streams.
 	readonly released: Run[] = [];
@@ -91,7 +84,6 @@ class Recovery {
 	constructor(handle: RecoveryHandle, ended: () => void) {
 		this.handle = handle;
 		void handle.done.then((refused) => {
-			this.walk = handle.walk();
 			this.refused = refused;
 			ended();
 		});
@@ -108,6 +100,8 @@ export interface FillAsk {
 	groups: Run[];
 	/** The most urgent priority a held fill asks with, which the subscription takes if higher. */
 	priority: number;
+	/** Oldest first, unless a held fill reads newest first. */
+	order: track.Order;
 }
 
 /**
@@ -142,7 +136,7 @@ export class RangeFills {
 	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
-	ask: FillAsk = { groups: [], priority: NO_PRIORITY };
+	ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 	// Bumped on every input `poll` reads that no other signal reports.
 	readonly #bumped = new Signal(0);
 	// Asked groups no fill owes any more whose stream is still arriving, and how each ends.
@@ -161,10 +155,6 @@ export class RangeFills {
 	// Groups recovered once already, which a second stale drop refuses.
 	#recovered: Run[] = [];
 	#recoveries = new Set<Recovery>();
-	// TEMPORARY MIGRATION, see `RecoveryHandle.walk`: fills handed back to FETCH, and how many of
-	// those taken are still being fetched.
-	#walking: track.FillGroups[] = [];
-	#walksOut = 0;
 	#closed = false;
 
 	/** The fills of `copy`, whose upstream speaks `version`, each recovery opened by `recover`. */
@@ -179,24 +169,9 @@ export class RangeFills {
 		return this.#held.length === 0 && this.ask.groups.length === 0 && this.#recoveries.size === 0;
 	}
 
-	/**
-	 * TEMPORARY MIGRATION, see `RecoveryHandle.walk`: take the fills a stalled recovery handed back,
-	 * each counted as recovering until {@link walked} reports it fetched.
-	 */
-	takeWalks(): track.FillGroups[] {
-		this.#walksOut += this.#walking.length;
-		return this.#walking.splice(0);
-	}
-
-	/** TEMPORARY MIGRATION, see {@link takeWalks}: a fill taken from it was fetched. */
-	walked(): void {
-		this.#walksOut--;
-		this.#bump();
-	}
-
-	/** Whether a recovery, or a fill one handed to FETCH, is still out. */
+	/** Whether a recovery is still out. */
 	get recovering(): boolean {
-		return this.#recoveries.size > 0 || this.#walksOut > 0;
+		return this.#recoveries.size > 0;
 	}
 
 	push(fill: track.FillGroups): void {
@@ -245,7 +220,8 @@ export class RangeFills {
 	 */
 	poll(tail: Tail, read: boolean): boolean {
 		const empty = this.isEmpty();
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did), which
+		// it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them: a key
 		// a reader is owed is never lost to the cache. Mirrors the Rust `RangeFills::poll`.
 		const asked: Run[] = [];
@@ -254,7 +230,7 @@ export class RangeFills {
 			if (run) insertRun(asked, run.start, run.end);
 		}
 		for (const run of asked) {
-			for (const gone of tail.accounted(run.start, run.end)) {
+			for (const gone of tail.spent(run.start, run.end)) {
 				for (const gap of runGaps(this.#recovering, gone.start, gone.end))
 					for (const owed of this.#unrefused(gap.start, gap.end))
 						insertRun(this.#toRecover, owed.start, owed.end);
@@ -270,12 +246,10 @@ export class RangeFills {
 			this.#recoveries.add(new Recovery(this.#recover(run, priority), () => this.#bump()));
 		}
 		// What a finished recovery did not deliver stands refused.
-		const walk: Run[] = [];
 		for (const done of this.#recoveries) {
 			if (!done.refused) continue;
 			this.#recoveries.delete(done);
 			for (const refused of done.refused) this.#setRefused(refused.start, refused.end, refused.refusal);
-			for (const run of done.walk) insertRun(walk, run.start, run.end);
 		}
 		// What a recovery still out refused since the last poll answers the fills owing it now,
 		// rather than waiting on its other streams, including a fill handed to FETCH below. Taken
@@ -287,25 +261,6 @@ export class RangeFills {
 				insertRun(recovery.released, refused.start, refused.end);
 			}
 		}
-		// TEMPORARY MIGRATION, see `RecoveryHandle.walk`: a fill owing keys a stalled recovery left
-		// goes to FETCH whole, as before per-run recoveries, once it takes what was refused already,
-		// which it may not have reached yet.
-		if (walk.length > 0) {
-			const kept: track.FillGroups[] = [];
-			for (const fill of this.#held) {
-				if (clip(walk, fill.start, fill.end).length === 0) {
-					kept.push(fill);
-					continue;
-				}
-				for (const refused of this.#refused) {
-					const start = max(refused.start, fill.start);
-					const end = min(refused.end, fill.end);
-					if (start < end) answer(refused.refusal, fill, start, end);
-				}
-				this.#walking.push(fill);
-			}
-			this.#held = kept;
-		}
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		this.#cover();
@@ -313,7 +268,7 @@ export class RangeFills {
 		// again rather than counted recovered.
 		if (this.#perRun) this.#recovered = [...this.#recovering];
 
-		const ask: FillAsk = { groups: [], priority: NO_PRIORITY };
+		const ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		// Every run a held fill still owes, recovered or not.
 		const owed: Run[] = [];
 		const held: track.FillGroups[] = [];
@@ -339,6 +294,7 @@ export class RangeFills {
 				insertRun(owed, run.start, run.end);
 				for (const gap of runGaps(waiting, run.start, run.end)) insertRun(ask.groups, gap.start, gap.end);
 				ask.priority = Math.max(ask.priority, fill.priority);
+				if (fill.order === "descending") ask.order = "descending";
 				held.push(fill);
 				break;
 			}
@@ -406,9 +362,12 @@ export class RangeFills {
 		// dropped it for good, so asking it there again would never be answered.
 		const remaining = this.#recovering.reduce((runs, run) => removeRun(runs, run.start, run.end), groups);
 		// What finishes a stream still asks with what its fills asked.
-		if (this.#held.length === 0 && remaining.length > 0) ask.priority = this.ask.priority;
+		if (this.#held.length === 0 && remaining.length > 0) {
+			ask.priority = this.ask.priority;
+			ask.order = this.ask.order;
+		}
 		ask.groups = remaining;
-		if (ask.priority === this.ask.priority && sameRuns(ask.groups, this.ask.groups))
+		if (ask.priority === this.ask.priority && ask.order === this.ask.order && sameRuns(ask.groups, this.ask.groups))
 			return this.isEmpty() !== empty;
 		this.ask = ask;
 		return true;
@@ -440,7 +399,7 @@ export class RangeFills {
 		for (const fill of this.#held.splice(0)) fill.close();
 		for (const recovery of this.#recoveries) recovery.handle.cancel();
 		this.#recoveries.clear();
-		this.ask = { groups: [], priority: NO_PRIORITY };
+		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		this.#bump();
 	}
 
@@ -510,9 +469,9 @@ function nextRun(fill: track.FillGroups): Run | undefined {
 // Answer `[start, end)` of `fill`: a lost group is named dropped, as a FETCH's miss is, and
 // anything else is refused for now, recorded nowhere.
 /**
- * TEMPORARY MIGRATION, delete at the next version cut with `RecoveryHandle.walk`: how long a capped
- * recovery may go without progress before what it still owes is left to FETCH. Mirrors the Rust
- * `Stall`.
+ * TEMPORARY MIGRATION, delete at the next version cut, once no relay of the previous release is left:
+ * how long a capped recovery may go without progress before what it still owes is refused. Mirrors
+ * the Rust `Stall`.
  *
  * A relay of the previous release never answers the keys below the first group. A current one
  * answers them once its own upstream does, which may take longer than the grace behind a slow or

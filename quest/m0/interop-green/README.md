@@ -23,7 +23,8 @@ so it only needs to stay green.
   so the pass now runs the datagram step, and the `replacement` case runs by
   default on both engines and every wire since
   [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293). Close this quest
-  once a scheduled Interop run on `main` passes green.
+  only after the [relay fill fix](https://github.com/moq-dev/moq/pull/10020)
+  has landed and a scheduled Interop run on `main` passes, including `Relay fills`.
 
 ## Plan
 
@@ -170,12 +171,51 @@ Three causes, plus one media flake:
 - Found validating that fix: one Chromium lite-06 cell left 4 subscriptions open, each holding
   group 39's stream after its first frame, though the relay had completed them. Most likely
   Chromium lost the group's reset ([the Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)),
-  and lite-06 has no drop to name the group. A flake, owned by
-  [the lite-06 lost reset child](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md) of the test
-  flakes epic.
+  and lite-06 has no drop to name the group. Recurred in scheduled run 46166329015; fixed in
+  [moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864): a lite-06 group stream silent for
+  the grace after the subscription's end is ended with an error, so the reader fetches it.
 - 11-26 Chromium media: `volume scales the output: volume 0.25: only 27/31 samples carried audio`,
-  seen once. A flake, owned by [the volume check child](/quest/m0/test-flakes-5/volume-check-audio-gap.md)
-  of the test flakes epic.
+  seen once. The fixture's audio reached the relay about 250 ms late while its video kept flowing,
+  so the hold was upstream of the relay (the publisher's Chromium or its link to the relay), not in
+  the player. A recurrence opens a new child of the test flakes epic. It did not recur in 36 full media
+  lanes on `ubuntu-latest` at `1b05509572` or in the scheduled runs of 11-27 and 11-28.
+  [moq-dev/moq#9869](https://github.com/moq-dev/moq/pull/9869) made a failed window print where
+  the fixture's audio held.
+
+Triaged 2026-11-30 (cut coordinator), scheduled run
+[46285860190](https://github.com/moq-dev/moq/actions/runs/46285860190) (`3be969a376`, the first after
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)): the matrix, media, and Video passed,
+and three steps failed, all because #9848 made a lite-05/06 copy serve live media alone and refuse
+every fetch and fill (`NOT_SUPPORTED`, code 48) while three harnesses still asked for them:
+
+- `Stream credit in browsers`: both lite-06 cells fetched every group the relay reset, and every
+  fetch was refused. The page no longer fetches on lite-05/06; the cell still checks the cap, the
+  priorities, and that some group stopped early.
+- `Released wire compatibility`: 14 of the 16 lite-05/06 `fetch` and `js-publish` cells have a
+  current relay or a current FETCHing reader, and failed. One planned break in
+  `test/interop/compat/planned-breaks.json` covers all 16, including the two
+  `relay=released publisher=current js-publish` cells that still pass: they fail once a release
+  refuses FETCH too, and with a break already covering them the release remeasurement keeps it
+  instead of aborting.
+- `Relay fills`: `relay_fill_javascript` ran lite-05 first and failed on its keys (`{4000}`, wanted
+  `{4}`). It tests fills, which only lite-07 serves, so it runs lite-07 alone, with the keys the
+  groups carry. That exposed [a lite-07 race in the JS copy](https://github.com/moq-dev/moq/pull/10020)
+  that failed 7 of 12 local runs; the 2026-11-28 run's one-off failure was the same race.
+
+[moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954) (lite-05/06 keys by wire sequence)
+leaves these decisions as they are: it keeps FETCH refused on lite-05/06. No `finish * -> gst` cell
+failed ([the gst quest](/quest/m3/gst-finish-late-tail.md) has no new evidence), and
+[moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) and
+[moq-dev/moq#9952](https://github.com/moq-dev/moq/pull/9952) own only the Nightly's failures, none of
+these steps. [moq-dev/moq#9552](https://github.com/moq-dev/moq/pull/9552) edits this file's
+replacement-audio history alone.
+
+Decided 2026-11-29 (maintainer), on the harness fix [moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953):
+
+- ✅ the `0.22.0` cut waits for #9953, the [relay fill fix](https://github.com/moq-dev/moq/pull/10020), and a green scheduled Interop run (rejected: cut with `Relay fills` red).
+- ✅ #9953 lands now as partial progress (Stream credit and Released wire compat); this epic stays open until the child lands.
+- ✅ keep #9953's follow-ups, `relay-fill-below-start` [M] and [fold-stale-property](https://github.com/moq-dev/moq/pull/10023) [S].
+- ✅ one planned break covers all 16 lite-05/06 `fetch` and `js-publish` cells, so `just test wire-compat --remeasure` at the `0.22.0` cut keeps it instead of aborting on the two cells that pass today (rejected: keep breaks over only the 14 failing cells and let the remeasurement fail loudly).
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:
 
@@ -382,6 +422,24 @@ Scheduled runs
   wire states no delay to cut the replay at. [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293)
   lifted that: the player joins live, and a relay serving a moq-transport live SUBSCRIBE asks its
   route for a live join with no min delay.
+
+Triaged 2026-11-28 (maintainer, /quest-plan), scheduled run
+[46166329015](https://github.com/moq-dev/moq/actions/runs/46166329015) (`9a20cdf5bc`), the first
+with [moq-dev/moq#9840](https://github.com/moq-dev/moq/pull/9840)'s release relay: both lite-07
+stream-credit cells and Firefox lite-06 passed. It failed three steps: Chromium lite-06 stream
+credit (`3 subscriptions still open`, fixed in
+[moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864)), the open-GOP fixture
+writing backwards timestamps since [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
+([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)), and `relay_fill_javascript`'s
+lite-07 `below the start: got {3,4}`, dropped as a one-night failure after 10 of 10 local passes
+at `f7684041f5` (re-check if it repeats).
+
+Triaged 2026-11-30 (agent, run unattended), scheduled run
+[46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564) (`87254a8bf0`): only the harness step failed,
+`open-gop.browser.ts`'s `Decoding error.` The fixture's `appendGroup`, added in
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848), declared the recorded gap before a created group skipped,
+which reaches the player since [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968) keeps route skips on the
+logical track (fixed in [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)).
 
 Public API: none. Wire: none.
 

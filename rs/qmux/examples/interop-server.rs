@@ -68,7 +68,7 @@ async fn run(session: Session, version: Version) -> anyhow::Result<()> {
 		.await
 		.context("timed out waiting for the TypeScript client to close")?;
 	match closed {
-		qmux::Error::ConnectionClosed { code: 42, reason } if reason == "interop complete" => {}
+		qmux::Error::ApplicationClosed { code: 42, reason } if reason == "interop complete" => {}
 		other => bail!("unexpected session close: {other}"),
 	}
 

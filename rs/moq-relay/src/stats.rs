@@ -134,6 +134,8 @@ impl Config {
 			anyhow::ensure!(!self.roots, "--stats-roots requires --stats-enabled");
 			return Ok(());
 		}
+		// Stats exclude their own reads by prefix, and a prefix refuses `*`.
+		self.prefix.parse::<moq_net::Prefix>().context("invalid stats.prefix")?;
 		// A malformed node was set, so it gets its own error rather than the missing-flag one.
 		let node = self
 			.node
@@ -169,18 +171,22 @@ impl Config {
 	///
 	/// Returns a no-op producer when [`Self::enabled`] is false, so
 	/// [`Cluster::new`](crate::cluster::Cluster::new) can build one unconditionally,
-	/// keep the producer, and run the publisher on its driver. Fails on a zero
-	/// interval.
+	/// keep the producer, and run the publisher on its driver. Fails on an interval
+	/// under 1 ms.
 	pub(crate) fn build(
 		&self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, moq_stats::Publisher)> {
 		if !self.enabled {
-			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new()));
+			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new())?);
 		}
-		let prefix = Path::new(&self.prefix).context("invalid stats.prefix")?;
+		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();
-		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
+		// Checked here too, so the error names the config key.
+		anyhow::ensure!(
+			interval.is_none_or(|interval| interval >= Duration::from_millis(1)),
+			"stats.interval must be at least 1ms"
+		);
 		let node = self
 			.node
 			.as_deref()
@@ -203,6 +209,6 @@ impl Config {
 		if let Some(linger) = linger {
 			config = config.with_linger(linger);
 		}
-		Ok(moq_stats::Producer::new(config))
+		Ok(moq_stats::Producer::new(config)?)
 	}
 }

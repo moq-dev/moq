@@ -15,7 +15,7 @@ extension BroadcastConsumer {
     }
 }
 
-/// Writes live datagrams with an independent sequence counter and no cache.
+/// Writes live datagrams keyed by their timestamp, with no cache.
 public final class DatagramProducer: Sendable {
     let ffi: MoqDatagramProducer
 
@@ -27,16 +27,13 @@ public final class DatagramProducer: Sendable {
     /// The track's fixed publisher properties.
     public func info() throws -> DatagramInfo { try ffi.info() }
 
-    /// Send a datagram and return its sequence; keep the payload below the path MTU.
+    /// Send a datagram keyed by its timestamp; keep the payload below the path MTU.
     ///
-    /// `timestamp` must match the track: a scale-less track has no time, so there it is
-    /// `Timestamp.unscaled(sequence)`, naming the sequence to write.
-    public func append(_ payload: Data, timestamp: Timestamp) throws -> UInt64 {
-        try ffi.append(timestamp: timestamp, payload: payload)
+    /// `timestamp` must match the track: a scale-less track has no time, so there it is a bare
+    /// `Timestamp.unscaled(key)`. The same timestamp must always carry the same payload.
+    public func write(_ payload: Data, timestamp: Timestamp) throws {
+        try ffi.write(datagram: Datagram(timestamp: timestamp, payload: payload))
     }
-
-    /// Send a datagram at its explicit sequence; appends continue past the highest one.
-    public func insert(_ datagram: Datagram) throws { try ffi.insert(datagram: datagram) }
 
     /// Create a local reader starting with the next datagram written.
     public func consume() throws -> DatagramConsumer { DatagramConsumer(try ffi.consume()) }
@@ -103,8 +100,8 @@ public final class DatagramRequests: AsyncSequence, Sendable {
 
     init(_ ffi: MoqDatagramRequests) { self.ffi = ffi }
 
-    /// Wait for the next datagram track requested by a consumer.
-    public func requested() async throws -> DatagramRequest { DatagramRequest(try await ffi.requested()) }
+    /// Wait for the next datagram track requested by a consumer, or nil once the broadcast closes.
+    public func requested() async throws -> DatagramRequest? { try await ffi.requested().map { DatagramRequest($0) } }
 
     /// Cancel the handler and reject requests it has not handed out.
     public func cancel() { ffi.cancel() }
@@ -112,7 +109,7 @@ public final class DatagramRequests: AsyncSequence, Sendable {
     /// Iterate datagram requests, cancelling native waits when iteration ends.
     public func makeAsyncIterator() -> AsyncIterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
-            DatagramRequest(try await ffi.requested())
+            try await ffi.requested().map { DatagramRequest($0) }
         }.makeAsyncIterator()
     }
 }

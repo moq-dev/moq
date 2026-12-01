@@ -6,7 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
-use support::AppendNext;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -286,7 +286,7 @@ async fn a_route_auth_survives_a_reconnect(version: &'static str) {
 		let (token, _first) = tokens.next().await.expect("the announce's token");
 		assert_eq!(token, b"first");
 
-		first.server.abort(Error::Cancel);
+		first.server.abort(Error::Stream(StreamError::Cancel));
 		first.client.closed().await;
 
 		let mut second = connect_route_auth_on(version, &client_origin, &server_origin, Some(handle)).await;
@@ -488,7 +488,7 @@ async fn connect(opts: Options) -> Pair {
 		let requests = opts.server_requests.then(|| handshake.requests());
 		let (session, mut driver) = handshake.ok().await.expect("server accept");
 		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}));
 		(session, requests, setup_token, driver)
 	};
@@ -770,7 +770,7 @@ async fn tokens_union_and_withdrawing_one_shrinks_it(version: &'static str) {
 
 		drop(t1);
 		// The acceptor learns the token is gone, and the presenter withdraws b/y.
-		assert!(matches!(t1_issued.closed().await, Error::Cancel));
+		assert!(matches!(t1_issued.closed().await, Error::Stream(StreamError::Cancel)));
 		wait_for(pair.client.auth().grant(), |g| g == &Some(grant(&["a"], &[]))).await;
 		wait_announced(&served, "b/y", false).await;
 		wait_announced(&served, "a/x", true).await;
@@ -1144,7 +1144,7 @@ async fn a_closed_session_holds_no_grant(version: &'static str) {
 		assert_ne!(granted(&pair.client).await, Grant::default());
 		let token = pair.client.auth().grant();
 
-		pair.server.abort(Error::Cancel);
+		pair.server.abort(Error::Stream(StreamError::Cancel));
 		wait_for(token, Option::is_none).await;
 	})
 	.await
@@ -1168,7 +1168,7 @@ async fn an_issued_grant_ends_with_its_session(version: &'static str) {
 
 		pair.server_driver.abort();
 		let err = issued.closed().await;
-		assert!(matches!(err, Error::Cancel), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::Cancel)), "{err:?}");
 	})
 	.await
 	.expect("timed out");
@@ -1248,9 +1248,11 @@ async fn a_prefix_grant_admits_its_broadcast(version: &'static str) {
 			})
 			.await;
 
-			let mut group = track.append_next().unwrap();
-			group
-				.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), b"frame".as_ref())
+			let _group = track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"frame".as_ref(),
+				))
 				.unwrap();
 			let remote = received
 				.consume()
@@ -1326,9 +1328,11 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 			.await
 			.unwrap()
 			.unwrap();
-		let mut group = published.append_next().unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), b"first".as_ref())
+		let _group = published
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(0).unwrap(),
+				b"first".as_ref(),
+			))
 			.unwrap();
 		let mut subscription = remote
 			.track("video")
@@ -1343,9 +1347,11 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 		let _renewed = renewed.unwrap();
 		drop(first);
 		first_grant.closed().await;
-		let mut group = published.append_next().unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), b"renewed".as_ref())
+		let _group = published
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				b"renewed".as_ref(),
+			))
 			.unwrap();
 		subscription
 			.recv_group()
@@ -1395,10 +1401,8 @@ async fn a_revoked_grant_cancels_its_subscriptions(version: &'static str) {
 		});
 		let (_, setup) = issued.next().await.unwrap();
 
-		let mut group = down_track.append_next().unwrap();
-		group.write_frame(ts(0), b"down".as_ref()).unwrap();
-		let mut group = up_track.append_next().unwrap();
-		group.write_frame(ts(0), b"up".as_ref()).unwrap();
+		let _group = down_track.append_group(Frame::new(ts(0), b"down".as_ref())).unwrap();
+		let _group = up_track.append_group(Frame::new(ts(0), b"up".as_ref())).unwrap();
 
 		let remote = received
 			.consume()
@@ -1428,7 +1432,7 @@ async fn a_revoked_grant_cancels_its_subscriptions(version: &'static str) {
 			.await
 			.err()
 			.expect("subscription outlived its grant");
-		assert!(matches!(err, Error::Unauthorized), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::Unauthorized)), "{err:?}");
 		// The served side ends too: the client stops serving what it may no longer publish.
 		let err = loop {
 			match up_sub.recv_group().await {
@@ -1500,7 +1504,10 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 		// Sent until one arrives: a datagram is best-effort.
 		let first = loop {
 			audio
-				.append(moq_net::Timestamp::from_millis(0).unwrap(), b"x".as_ref())
+				.write(moq_net::datagram::Datagram::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"x".as_ref(),
+				))
 				.unwrap();
 			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
 				break datagram;
@@ -1517,10 +1524,7 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 				Err(err) => break err,
 			}
 		};
-		assert!(
-			matches!(err, Error::Unauthorized | Error::Stream(StreamError::Unauthorized)),
-			"{err:?}"
-		);
+		assert!(matches!(err, Error::Stream(StreamError::Unauthorized)), "{err:?}");
 		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
@@ -1749,16 +1753,6 @@ limit_cases!(
 );
 
 #[kio::test]
-async fn lite_05_narrowing_resets_a_fetch_in_flight() {
-	a_narrowing_resets_a_fetch_in_flight("moq-lite-05").await
-}
-
-#[kio::test]
-async fn lite_06_narrowing_resets_a_fetch_in_flight() {
-	a_narrowing_resets_a_fetch_in_flight(LITE_06).await
-}
-
-#[kio::test]
 async fn lite_07_narrowing_resets_a_fetch_in_flight() {
 	a_narrowing_resets_a_fetch_in_flight(LITE_07).await
 }
@@ -1771,7 +1765,7 @@ fn speaks_auth(version: &str) -> bool {
 /// A revocation as the reader sees it: the local gate's own error, or the peer's
 /// UNAUTHORIZED reset relayed across the splice.
 fn unauthorized(err: &Error) -> bool {
-	matches!(err, Error::Unauthorized | Error::Stream(StreamError::Unauthorized))
+	matches!(err, Error::Stream(StreamError::Unauthorized))
 }
 
 /// Read groups until the subscription ends, returning how it ended.
@@ -1814,10 +1808,8 @@ async fn a_narrowing_deafens_one_path(version: &'static str) {
 		})
 		.await;
 
-		let mut group = audio_track.append_next().unwrap();
-		group.write_frame(ts(0), b"a".as_ref()).unwrap();
-		let mut group = video_track.append_next().unwrap();
-		group.write_frame(ts(0), b"v".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let _group = video_track.append_group(Frame::new(ts(0), b"v".as_ref())).unwrap();
 
 		let remote = received
 			.consume()
@@ -1847,8 +1839,7 @@ async fn a_narrowing_deafens_one_path(version: &'static str) {
 		wait_announced(&received.consume(), "room/alice/audio", false).await;
 
 		// The sibling keeps flowing.
-		let mut group = video_track.append_next().unwrap();
-		group.write_frame(ts(1), b"v".as_ref()).unwrap();
+		let _group = video_track.append_group(Frame::new(ts(1), b"v".as_ref())).unwrap();
 		let group = video_sub.recv_group().await.unwrap().expect("video still flows");
 		assert_eq!(group.start, 1);
 
@@ -1905,10 +1896,8 @@ async fn a_narrowing_aborts_what_the_peer_published(version: &'static str) {
 		})
 		.await;
 
-		let mut group = mic_track.append_next().unwrap();
-		group.write_frame(ts(0), b"m".as_ref()).unwrap();
-		let mut group = cam_track.append_next().unwrap();
-		group.write_frame(ts(0), b"c".as_ref()).unwrap();
+		let _group = mic_track.append_group(Frame::new(ts(0), b"m".as_ref())).unwrap();
+		let _group = cam_track.append_group(Frame::new(ts(0), b"c".as_ref())).unwrap();
 
 		let remote = relay
 			.consume()
@@ -1937,8 +1926,7 @@ async fn a_narrowing_aborts_what_the_peer_published(version: &'static str) {
 		assert!(unauthorized(&err), "{err:?}");
 		wait_announced(&relay.consume(), "room/bob/mic", false).await;
 
-		let mut group = cam_track.append_next().unwrap();
-		group.write_frame(ts(1), b"c".as_ref()).unwrap();
+		let _group = cam_track.append_group(Frame::new(ts(1), b"c".as_ref())).unwrap();
 		let group = cam_sub.recv_group().await.unwrap().expect("cam still flows");
 		assert_eq!(group.start, 1);
 
@@ -1960,8 +1948,7 @@ async fn a_narrowing_resets_a_fetch_in_flight(version: &'static str) {
 		let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 		broadcast.announce().unwrap();
 		// The group stays open, so the fetch is still in flight when the grant narrows.
-		let mut group = track.append_next().unwrap();
-		group.write_frame(ts(0), b"first".as_ref()).unwrap();
+		let group = track.append_group(Frame::new(ts(0), b"first".as_ref())).unwrap();
 
 		let received = produce_origin(3);
 		let pair = connect(Options {
@@ -2041,8 +2028,7 @@ async fn a_widening_brings_back_a_deafened_path(version: &'static str) {
 		})
 		.await;
 
-		let mut group = audio_track.append_next().unwrap();
-		group.write_frame(ts(0), b"a".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(0), b"a".as_ref())).unwrap();
 		let remote = received
 			.consume()
 			.follow("room/alice/audio", None)
@@ -2071,8 +2057,7 @@ async fn a_widening_brings_back_a_deafened_path(version: &'static str) {
 			.unwrap()
 			.unwrap();
 		let mut sub = remote.track("opus").unwrap().subscribe(prefs()).await.unwrap();
-		let mut group = audio_track.append_next().unwrap();
-		group.write_frame(ts(1), b"a".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(1), b"a".as_ref())).unwrap();
 		recv_through(&mut sub, 1).await;
 
 		// A peer that speaks AUTH is told it may subscribe again.
@@ -2129,8 +2114,7 @@ async fn a_widening_brings_back_what_the_peer_published(version: &'static str) {
 			.unwrap()
 			.unwrap();
 		let mut sub = remote.track("opus").unwrap().subscribe(prefs()).await.unwrap();
-		let mut group = mic_track.append_next().unwrap();
-		group.write_frame(ts(0), b"m".as_ref()).unwrap();
+		let _group = mic_track.append_group(Frame::new(ts(0), b"m".as_ref())).unwrap();
 		recv_through(&mut sub, 0).await;
 
 		// Neither the narrowing nor the widening is a publication outside the grant.
@@ -2167,7 +2151,7 @@ async fn a_shared_handle_presents_its_token_on_every_session(version: &'static s
 		let _first = presented(&mut tokens).await;
 		wait_for(token.grant(), |g| g == &Some(grant(&["first"], &[]))).await;
 
-		first.server.abort(Error::Cancel);
+		first.server.abort(Error::Stream(StreamError::Cancel));
 		first.client.closed().await;
 		assert_eq!(token.grant().peek(), None, "no session is live");
 		assert!(
@@ -2393,9 +2377,11 @@ async fn a_broadcast_relayed_from_another_client_is_not_ours_to_check(version: &
 		.await;
 		assert_eq!(granted(&pair.client).await, grant(&["local"], &[""]));
 
-		let mut group = track.append_next().unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), b"frame".as_ref())
+		let _group = track
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(0).unwrap(),
+				b"frame".as_ref(),
+			))
 			.unwrap();
 		let remote = local
 			.consume()

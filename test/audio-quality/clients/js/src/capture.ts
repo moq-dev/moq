@@ -4,7 +4,7 @@ import { Duration, Instant, now } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Cmaf from "@moq/hang/cmaf";
 import * as Container from "@moq/hang/container";
-import { type Group, Error as NetError, type Track } from "@moq/net";
+import { type Group, Errors as NetError, type Track } from "@moq/net";
 import { Effect, type Getter } from "@moq/signals";
 import type { Broadcast } from "@moq/watch";
 import { frameDuration, packetDuration } from "../../../../../js/watch/src/audio/config.ts";
@@ -45,7 +45,7 @@ export class Capture {
 				const active = broadcast.relativeBroadcast(effect, config.broadcast);
 				if (!active) return;
 				// The decoder's live join: its delay behind the live edge and its max, both with the warmup.
-				const asked = { priority: Catalog.PRIORITY.audio };
+				const asked = { ranges: [{ priority: Catalog.PRIORITY.audio }] };
 				const playout = (delay: Duration, max: Duration, warmup: number): Container.Delay => ({
 					min: delay.add(Duration.millis(warmup)),
 					max: maxDelay({ delay, maxDelay: max }).add(Duration.millis(warmup)),

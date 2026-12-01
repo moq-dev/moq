@@ -49,16 +49,16 @@ const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Closes the session whose peer stopped reading the stream.
 struct Stall {
 	session: Transport,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	/// When the stream counts as stalled, and how much it had written when that was set.
-	armed: Option<(crate::time::Deadline, u64)>,
+	armed: Option<(crate::clock::Deadline, u64)>,
 }
 
 impl Stall {
 	/// Ready once the writer made no progress for [`STALL`].
 	fn poll(&mut self, written: u64, waiter: &kio::Waiter) -> Poll<()> {
 		if self.armed.as_ref().is_none_or(|(_, at)| *at != written) {
-			let deadline = crate::time::Deadline::after(&self.runtime, STALL);
+			let deadline = crate::clock::Deadline::after(&self.runtime, STALL);
 			self.armed = Some((deadline, written));
 		}
 		let (deadline, _) = self.armed.as_mut().expect("armed above");
@@ -256,7 +256,7 @@ impl RouteStream {
 		// A routing peer is sent everything and sends anything, so neither grant may
 		// leave part of the tree out.
 		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
-			return Poll::Ready(Err(Error::Unauthorized));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		for (prefix, snapshot) in self.wants.drain(..) {
 			routed.want(prefix, snapshot);

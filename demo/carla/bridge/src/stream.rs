@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use moq_mux::codec::annexb;
-use moq_video::encode::{Encoder, Kind};
+use moq_video::encode::{Backend, Encoder};
 use moq_video::frame::vulkan::{self, Device};
 use moq_video::{Color, Frame, FrameRate, I420, Size, Surface};
 use parking_lot::Mutex;
@@ -525,7 +525,7 @@ impl Encoding {
 		// The encoders share one conversion of the capture and each scales it to
 		// its rendition on the GPU. The slot's completion is signalled once the
 		// last of them has read it, after this frame and its clones drop.
-		let frame = Frame::new(Surface::Vulkan(image), timestamp);
+		let frame = Frame::new(timestamp, Surface::Vulkan(image));
 		for planned in plan.renditions {
 			let encoder = &mut self.encoders[planned.index];
 			if planned.keyframe {
@@ -564,7 +564,7 @@ fn config(rendition: &Rendition, device: Device) -> Result<moq_video::encode::Co
 	let framerate = FrameRate::new(rendition.framerate, 1).context("framerate")?;
 	let mut config = moq_video::encode::Config::new(rendition.width, rendition.height, framerate);
 	config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(rendition.bitrate));
-	config.kind = Kind::Named("nvenc".into());
+	config.backend = Backend::Named("nvenc".into());
 	config.color = Some(COLOR);
 	config.input = Some(device);
 	Ok(config)
@@ -578,7 +578,7 @@ fn probe(config: &moq_video::encode::Config) -> Result<Bytes> {
 	let luma = size.width as usize * size.height as usize;
 	let gray = I420::new(size, vec![0x80; luma + luma / 2])?;
 	let mut encoder = Encoder::new(config)?;
-	encoder.encode(&Frame::new(Surface::I420(gray), moq_net::Timestamp::from_micros(0)?))?;
+	encoder.encode(&Frame::new(moq_net::Timestamp::from_micros(0)?, Surface::I420(gray)))?;
 	encoder.flush()?;
 	let mut sets = Vec::new();
 	while let Some(packet) = encoder.receive()? {

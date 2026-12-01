@@ -8,7 +8,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 
 - The same identity (broadcast+track+group+frame) always has the same content; use a new identity for new content. A publisher breaking this hurts only its own broadcast: spend no cycles detecting it, only guarantee it never panics, costs unbounded work, or affects other broadcasts.
 - A cache only makes things faster: what a subscription delivers never depends on what a copy happens to hold. Answer from cache only what you can prove upstream would answer (e.g. a time between held groups linked by Previous Start); otherwise update the upstream subscription and wait.
-- Never match on errors; it's brittle.
+- Never match on errors.
 - Learn of state changes (broadcast live, peer status) through MoQ: a track, announcement, or session auth verdict. Ask before polling an endpoint or adding a timer loop; add what MoQ lacks.
 - `moq-lite` and `moq-net` take priority over `moq-transport` and other IETF drafts (a low-effort compatibility layer). Ignore IETF requirements (even MUSTs) that add cost without clear behavioral benefit, and never add public API for IETF-only features.
 - Impair networks with bufferbloat (queuing until packets drop), not random loss. Anything that fans out gets a benchmark swept over both axes.

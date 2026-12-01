@@ -48,9 +48,7 @@ const video = await new Broadcast.Producer(route.broadcast, generation).createTr
 if (!video) throw new Error("track name taken");
 route.announce();
 
-const now = Time.Timestamp.now();
-const group = video.appendGroup(now);
-await group.writeFrame(now, frame);
+const group = await video.appendGroup({ timestamp: Time.Timestamp.now(), plaintext: frame });
 group.finish();
 video.finish();
 video.close();
@@ -87,5 +85,5 @@ its outcome settles or the producer is released.
 A grouped authentication failure ends the track with `Failure` code `authentication`; a
 datagram that fails to open is dropped as an `identity`, `oversize`, or `authentication`
 event and the track continues. Every subscription through
-one consuming generation shares each key's AEAD budget, so resubscribing cannot reset it. A consumer keeps a
-1024-bit datagram duplicate window below the greatest sequence it opened.
+one consuming generation shares each key's AEAD budget, so resubscribing cannot reset it. A consumer keeps the 1024
+greatest timestamps it opened as its duplicate window.

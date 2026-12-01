@@ -1037,7 +1037,7 @@ mod test {
 	use std::time::Duration;
 
 	use super::*;
-	use crate::catalog::hang::Container;
+	use crate::catalog::hang::Wire;
 	use crate::container::Consumer;
 	use crate::container::ts::fixture::{Flags, MS, Mux};
 	use crate::container::ts::import::test::{
@@ -2456,7 +2456,7 @@ mod test {
 			assert_eq!(renditions.len(), 1, "{path} carries its own program's one stream");
 			let (name, config) = renditions[0];
 			let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-			let container = Container::try_from(config).unwrap();
+			let container = Wire::try_from(config).unwrap();
 			let frame = Consumer::new(track, container)
 				.read_frame()
 				.await

@@ -148,6 +148,10 @@ pub enum StreamError {
 	#[error("delivery timeout")]
 	DeliveryTimeout,
 
+	/// The request asks what the publisher can't serve on this track.
+	#[error("not supported")]
+	NotSupported,
+
 	/// A control request took too long to be answered. The stream counterpart to
 	/// [`SessionError::Timeout`], which covers the same condition at session scope.
 	#[error("control timeout")]
@@ -243,6 +247,7 @@ impl StreamError {
 			Self::Unroutable => 0x36,
 			Self::WrongSize => 0x37,
 			Self::FrameTooLarge => 0x38,
+			Self::NotSupported => 0x30,
 			Self::TimestampMismatch => 0x39,
 			Self::Skip => 0x3a,
 			Self::Unauthorized => 0x3b,
@@ -268,6 +273,7 @@ impl StreamError {
 			0x4 => Self::GoingAway,
 			0x5 => Self::TooFarBehind,
 			0x12 => Self::MalformedTrack,
+			0x30 => Self::NotSupported,
 			0x31 => Self::ControlTimeout,
 			0x32 => Self::GroupTooLarge,
 			0x33 => Self::NotFound,
@@ -290,18 +296,19 @@ impl StreamError {
 
 /// Failures in this crate, both local conditions and codes received off the wire.
 ///
-/// Local conditions are the flat variants (`Cancel`, `NotFound`, `Lagged`, and so
-/// on): this side decided what went wrong. Codes received from a peer are nested
-/// in [`Self::Session`] or [`Self::Stream`], preserving the registry and the numeric
-/// value. A stream also reads its session ending cleanly, whichever side closed it, as
-/// `Session(SessionError::Cancel)`: to the stream that is the session failing under it,
-/// while `Session::closed` reports the clean close itself as [`Self::Cancel`].
-/// [`Self::Remote`] is an unrecognized request-rejection code (the IETF
-/// request registry), not a session or stream unknown.
+/// A condition a registry names is [`Self::Session`] or [`Self::Stream`], whichever side
+/// found it: a cancelled read and a peer's CANCELLED reset are both
+/// `Stream(StreamError::Cancel)`. A clean close, whichever side closed it, is
+/// `Session(SessionError::Cancel)` from `Session::closed`, and a stream reads it as
+/// `Stream(StreamError::Session(SessionError::Cancel))`: to the stream that is the session
+/// failing under it.
+/// The flat variants are conditions only this side can find, such as [`Self::Lagged`],
+/// which a reader can recover from where a peer's TOO_FAR_BEHIND is final.
+/// [`Self::Remote`] is an unrecognized request-rejection code (the IETF request registry),
+/// not a session or stream unknown.
 ///
 /// The two registries are the wire. Mapping a local condition onto a code is
-/// [`SessionError::from`] / [`StreamError::from`]; folding the flat variants into
-/// those registries is a later decision.
+/// [`SessionError::from`] / [`StreamError::from`].
 #[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
@@ -330,10 +337,10 @@ pub enum Error {
 	#[error(transparent)]
 	BoundsExceeded(#[from] coding::BoundsExceeded),
 
-	/// A path holds a segment no pattern can spell (`*` or `**`), so it can never
-	/// be announced or matched.
-	#[error("invalid path: {0}")]
-	InvalidPath(#[from] crate::InvalidPattern),
+	/// A path holds a `*`, which no [`Prefix`](crate::Prefix) can name, so it could never be
+	/// listed or granted on its own.
+	#[error("path contains a `*`")]
+	InvalidPath,
 
 	/// A published broadcast or route contains a literal `.` or `..` segment.
 	#[error("broadcast path contains a navigation segment")]
@@ -349,22 +356,13 @@ pub enum Error {
 	Duplicate,
 
 	/// A group was created at a key its track declared skipped: a skip says the
-	/// key will never be produced, so it is final. See `track::Producer::skip_groups`.
+	/// key will never be produced, so it is final. See `track::Producer::skip_to`.
 	#[error("key was skipped")]
 	Skipped,
-
-	/// Nobody is reading any more, so the producer stopped; or the session closed cleanly,
-	/// by either side, as `Session::closed` reports it. Not a failure.
-	#[error("cancelled")]
-	Cancel,
 
 	/// It took too long to open or transmit a stream.
 	#[error("timeout")]
 	Timeout,
-
-	/// The group is older than the latest group and dropped.
-	#[error("old")]
-	Old,
 
 	/// An application-chosen close code. Bounded to `u16` and offset past the library's
 	/// reserved range (`+ 64`) on the wire by [`SessionError::to_code`] /
@@ -375,10 +373,6 @@ pub enum Error {
 	/// that didn't map to a known variant, which can be any `u32`.
 	#[error("app code={0}")]
 	App(u16),
-
-	/// The requested broadcast or track does not exist at the peer.
-	#[error("not found")]
-	NotFound,
 
 	/// A joining FETCH named a request that is not an active subscription.
 	#[error("invalid joining request ID")]
@@ -400,11 +394,6 @@ pub enum Error {
 	/// The peer broke a protocol rule; the session is unusable.
 	#[error("protocol violation")]
 	ProtocolViolation,
-
-	/// The requested path or operation is not granted, either by the peer's token
-	/// or by the scope of the handle it was requested through.
-	#[error("unauthorized")]
-	Unauthorized,
 
 	/// The authorization token has expired and can be refreshed.
 	#[error("authorization token expired")]
@@ -445,8 +434,8 @@ pub enum Error {
 	Closed,
 
 	/// The reader asked for a frame the group never held: below
-	/// [`crate::group::Producer::start_at`]. Named from the consumer's side; distinct
-	/// from [`Self::Evicted`], for frames the group held but shed from its front or
+	/// `crate::group::Producer::start_at`. Named from the consumer's side; distinct
+	/// from `Stream(StreamError::Evicted)`, for frames the group held but shed from its front or
 	/// dropped whole under memory pressure.
 	#[error("lagged")]
 	Lagged,
@@ -467,14 +456,6 @@ pub enum Error {
 	/// earlier than the group before it.
 	#[error("frame timestamp doesn't fit its track")]
 	TimestampMismatch,
-
-	/// The group was evicted under memory pressure: by its own track to pay eviction debt
-	/// (see [`cache::Pool`](crate::cache::Pool)), or by the transport when incomplete
-	/// messages spent its receive window. Also a read of a frame the group shed from its
-	/// front, past its live tail or under that debt. Unlike [`Self::Old`], the group was
-	/// still fresh under the publisher's max age; it can be re-fetched.
-	#[error("evicted")]
-	Evicted,
 
 	/// The session is going away (a GOAWAY was received); new subscribe and
 	/// announce-interest requests are rejected while existing subscriptions
@@ -500,14 +481,15 @@ pub enum Error {
 	/// A session-scoped protocol error, with its registry and verbatim code.
 	///
 	/// Produced by [`from_transport`](Self::from_transport) for a session close, and by
-	/// converting a [`SessionError`]. Local conditions use the specific variants above.
+	/// converting a [`SessionError`].
 	#[error(transparent)]
 	Session(SessionError),
 
 	/// A stream-scoped protocol error, with its registry and verbatim code.
 	///
-	/// The stream counterpart to [`Self::Session`]. The two registries are disjoint, so
-	/// the same integer is a different failure in each.
+	/// The stream counterpart to [`Self::Session`], whether a peer sent it or this side found
+	/// it (a cancelled read, a missing track). The two registries are disjoint, so the same
+	/// integer is a different failure in each.
 	#[error(transparent)]
 	Stream(StreamError),
 
@@ -528,7 +510,7 @@ pub enum Error {
 }
 
 impl Error {
-	/// The session-scoped protocol error, if this was received as one.
+	/// The session-scoped protocol error, if this is one.
 	pub fn session(&self) -> Option<&SessionError> {
 		match self {
 			Self::Session(err) => Some(err),
@@ -536,7 +518,7 @@ impl Error {
 		}
 	}
 
-	/// The stream-scoped protocol error, if this was received as one.
+	/// The stream-scoped protocol error, if this is one, whichever side found it.
 	pub fn stream(&self) -> Option<&StreamError> {
 		match self {
 			Self::Stream(err) => Some(err),
@@ -567,7 +549,7 @@ impl Error {
 
 		match err.close_kind() {
 			crate::transport::CloseKind::IdleTimeout => Self::IdleTimeout,
-			crate::transport::CloseKind::Evicted => Self::Evicted,
+			crate::transport::CloseKind::Evicted => Self::Stream(StreamError::Evicted),
 			// A connection ending must not become the model's clean end-of-content.
 			crate::transport::CloseKind::Closed => SessionError::Cancel.into(),
 			_ => Self::Transport(err.to_string()),
@@ -589,7 +571,6 @@ impl Error {
 			| Self::GoawayTimeout
 			| Self::Dropped
 			| Self::Closed
-			| Self::Cancel
 			| Self::Stream(
 				StreamError::Session(_)
 				| StreamError::Internal
@@ -673,18 +654,20 @@ impl From<std::convert::Infallible> for Error {
 /// Which session code to send for a local error.
 ///
 /// Lossy on purpose: [`Error`] describes what went wrong locally, while the registry is what
-/// the peer can act on. Anything stream-scoped reaching a session close is a bug on our side,
-/// so it degrades to [`SessionError::Internal`] rather than inventing a code.
+/// the peer can act on. A stream code reaching a session close keeps its meaning only for a
+/// cancel or a refused grant; anything else stream-scoped there is a bug on our side, so it
+/// degrades to [`SessionError::Internal`] rather than inventing a code.
 impl From<&Error> for SessionError {
 	fn from(err: &Error) -> Self {
 		match err {
 			Error::Session(err) | Error::Decode(coding::DecodeError::Session(err)) => err.clone(),
 			// App codes share the 64+ range in both registries.
 			Error::Stream(StreamError::App(app)) => Self::App(*app),
-			// A stream-scoped code has no meaning in this registry; don't forward the number.
+			// Ending a request and losing its grant mean the same to a session.
+			Error::Stream(StreamError::Cancel) | Error::Closed | Error::GoingAway => Self::Cancel,
+			Error::Stream(StreamError::Unauthorized) => Self::Unauthorized,
+			// Any other stream-scoped code has no meaning in this registry; don't forward the number.
 			Error::Stream(_) => Self::Internal,
-			Error::Cancel | Error::Closed | Error::GoingAway => Self::Cancel,
-			Error::Unauthorized => Self::Unauthorized,
 			Error::Expired => Self::Expired,
 			Error::Unsupported | Error::KeepAlive(_) => Self::Unsupported,
 			Error::Version | Error::UnknownAlpn(_) => Self::Version,
@@ -700,7 +683,7 @@ impl From<&Error> for SessionError {
 			| Error::Encode(_)
 			| Error::WrongSize
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_) => Self::ProtocolViolation,
 			Error::App(app) => Self::App(*app),
@@ -712,10 +695,7 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::Old
-			| Error::Evicted
-			| Error::Lagged
-			| Error::NotFound
+			Error::Lagged
 			| Error::InvalidRange
 			| Error::InvalidJoiningRequestId
 			| Error::Unroutable
@@ -744,12 +724,9 @@ impl From<&Error> for StreamError {
 			// another one: the route this stream was served through. The path lost its route;
 			// this session is fine, and the failed session's code means nothing here.
 			Error::Session(_) | Error::Transport(_) | Error::IdleTimeout => Self::Unroutable,
-			Error::Cancel | Error::Closed => Self::Cancel,
+			Error::Closed => Self::Cancel,
 			Error::Decode(coding::DecodeError::Session(err)) => Self::Session(err.clone()),
-			Error::Old => Self::Old,
-			Error::Evicted => Self::Evicted,
 			Error::Lagged => Self::TooFarBehind,
-			Error::NotFound => Self::NotFound,
 			Error::Unroutable => Self::Unroutable,
 			Error::WrongSize => Self::WrongSize,
 			Error::FrameTooLarge => Self::FrameTooLarge,
@@ -757,13 +734,13 @@ impl From<&Error> for StreamError {
 			Error::TimestampMismatch => Self::TimestampMismatch,
 			// Losing access ends this stream, not the session. A request can expire on its
 			// own (REQUEST_ERROR 0x5), and the stream registry has no expiry code.
-			Error::Unauthorized | Error::Expired => Self::Unauthorized,
+			Error::Expired => Self::Unauthorized,
 			Error::Timeout => Self::DeliveryTimeout,
 			Error::GoingAway => Self::GoingAway,
 			// Our own parse failure is, from the peer's side, a malformed track.
 			Error::Decode(_)
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_)
 			| Error::MalformedTrack => Self::MalformedTrack,
@@ -783,10 +760,11 @@ impl From<&Error> for StreamError {
 			| Error::GoawayTimeout
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
-			// No stream code says so: an unknown stream type, a request only moq-transport
-			// can make, or a fault on our own side.
-			Error::Unsupported
-			| Error::KeepAlive(_)
+			// A request this side can't serve, such as an unknown stream type or a by-time
+			// request of a live-only track.
+			Error::Unsupported => Self::NotSupported,
+			// No stream code says so: a fault on our own side.
+			Error::KeepAlive(_)
 			| Error::UnsupportedExtension
 			| Error::InvalidRange
 			| Error::InvalidJoiningRequestId
@@ -816,6 +794,52 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	// The stream codes that also name what this side finds (a cancelled read, a missing
+	// track), read every way a caller or the wire reads them: retry, whether the session
+	// ends, both registries, the moq-transport request code, and the message.
+	#[test]
+	fn stream_conditions_read_the_same_everywhere() {
+		use crate::ietf::{
+			Version,
+			error::request::{Kind, to_code},
+		};
+
+		let cases = [
+			(StreamError::Cancel, Retry::Same, SessionError::Cancel, 0x0, "cancelled"),
+			(
+				StreamError::NotFound,
+				Retry::Never,
+				SessionError::Internal,
+				0x10,
+				"not found",
+			),
+			(
+				StreamError::Unauthorized,
+				Retry::Never,
+				SessionError::Unauthorized,
+				0x1,
+				"unauthorized",
+			),
+			(StreamError::Old, Retry::Never, SessionError::Internal, 0x0, "old"),
+			(
+				StreamError::Evicted,
+				Retry::Never,
+				SessionError::Internal,
+				0x0,
+				"evicted",
+			),
+		];
+		for (stream, retry, session, request, message) in cases {
+			let err = Error::Stream(stream.clone());
+			assert_eq!(err.retry(), retry, "{err:?}");
+			assert!(!err.closing(), "{err:?}");
+			assert_eq!(SessionError::from(&err), session, "{err:?}");
+			assert_eq!(StreamError::from(&err), stream, "{err:?}");
+			assert_eq!(to_code(&err, Kind::Subscribe, Version::Draft22), request, "{err:?}");
+			assert_eq!(err.to_string(), message);
+		}
+	}
 
 	// Both registries are wire contracts now (draft-lcurley-moq-lite, Error Codes), so
 	// every code we send must decode back to what we meant.
@@ -879,6 +903,7 @@ mod tests {
 			(StreamError::GoingAway, 0x4),
 			(StreamError::TooFarBehind, 0x5),
 			(StreamError::MalformedTrack, 0x12),
+			(StreamError::NotSupported, 0x30),
 			(StreamError::ControlTimeout, 0x31),
 			(StreamError::GroupTooLarge, 0x32),
 			(StreamError::NotFound, 0x33),
@@ -972,7 +997,7 @@ mod tests {
 		for err in [
 			Error::Transport("reset".into()),
 			Error::IdleTimeout,
-			Error::Cancel,
+			Error::Stream(StreamError::Cancel),
 			Error::Closed,
 			Error::GoingAway,
 			Error::Session(SessionError::Unauthorized),
@@ -986,8 +1011,7 @@ mod tests {
 			assert_eq!(err.retry(), Retry::Reroute, "{err:?}");
 		}
 		for err in [
-			Error::NotFound,
-			Error::Unauthorized,
+			Error::Lagged,
 			Error::Expired,
 			Error::ProtocolViolation,
 			Error::WrongSize,

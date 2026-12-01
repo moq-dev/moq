@@ -16,7 +16,7 @@ use rind::{aead, hmac};
 /// Grouped-frame versus datagram key domain.
 ///
 /// A stream track and a datagram track of one semantic name share a physical name but allocate
-/// group starts and datagram sequences independently, so the domain alone keeps a group's frame 0
+/// group starts and datagram timestamps independently, so the domain alone keeps a group's frame 0
 /// and the datagram at the same number from sharing a key and nonce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Domain {
@@ -178,7 +178,7 @@ fn scope(info: &mut Vec<u8>, credential: &Credential, epoch: &Epoch) {
 /// A publisher-minted generation whose clones share permanent track claims.
 ///
 /// A claim holds a semantic name's key for stream or datagram tracks and that kind's high-water
-/// mark (a group start or a datagram sequence), so a track created, reserved, or served again
+/// mark (a group start or a datagram timestamp), so a track created, reserved, or served again
 /// under the name resumes above every one its kind allocated before, on any broadcast of the
 /// generation.
 #[derive(Clone, Debug)]
@@ -233,7 +233,7 @@ impl Producer {
 			Ok(claim) => Ok(track::Producer::new(track, claim)),
 			// Its subscribers should see the refusal, not the track vanish.
 			Err(err) => {
-				let _ = track.abort(moq_net::Error::Cancel);
+				let _ = track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
 			}
 		}
@@ -253,7 +253,7 @@ impl Producer {
 		match self.claim(semantic, Domain::Datagram) {
 			Ok(claim) => Ok(datagram::Producer::new(track, claim)),
 			Err(err) => {
-				track.abort(moq_net::Error::Cancel);
+				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
 			}
 		}

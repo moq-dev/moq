@@ -98,7 +98,7 @@ impl Listening {
 }
 
 async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection, moq_net::origin::Consumer) {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume().with_hidden(true);
 	let client = moq_tokio::connect::Config::default()
@@ -110,7 +110,7 @@ async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection,
 	} else {
 		client.with_publisher(origin)
 	};
-	let connection = kio::clock::timeout(TIMEOUT, client.connect(listening.url.clone()).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.connect(listening.url.clone()))
 		.await
 		.unwrap()
 		.unwrap();
@@ -147,7 +147,7 @@ async fn listening_export_drains_publishers_on_sigterm() {
 async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 	let window = Duration::from_secs(3);
 	let listening = listen("export", &["--drain-timeout", "3s"]).await;
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let source = origin
 		.route("demo.hang", moq_net::origin::RouteOptions::hidden())
@@ -160,7 +160,6 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.with_reconnect(false)
 		.with_publisher(origin)
 		.connect(listening.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let mut demand = catalog.demand();
@@ -176,7 +175,6 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.unwrap()
 		.with_reconnect(false)
 		.connect(listening.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let draining = publisher.draining().unwrap();

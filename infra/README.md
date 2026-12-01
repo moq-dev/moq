@@ -12,6 +12,7 @@ infrastructure.
 | `infra/nix` | `nix.moq.dev`   | `nix-moq-dev`, `nix-ci-moq-dev` (B2) | Nix binary cache   |
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
 | `infra/go`  | `go.moq.dev`    | `go-moq-dev`    | Go module proxy for `moq.dev/moq-ffi`   |
+| `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler. The apt, rpm, and go workers proxy GETs out of the R2
@@ -21,7 +22,8 @@ B2 buckets, signing each read. The
 moq.sh worker serves `install.sh` from its bundle at every path, with the
 newest `moq-cli` release filled in as the default version.
 `infra/mbx` has no Worker: CI reaches its Backblaze B2 bucket directly
-through mbx's S3 client. `infra/corpus` has none either: R2 serves the open bucket on its custom
+through mbx's S3 client. `infra/maven` has none either: Cloudflare proxies its
+public B2 bucket, rewriting each path onto the bucket's download URL. `infra/corpus` has none either: R2 serves the open bucket on its custom
 domain, and CI reads the private one over S3.
 
 ## Deploying a worker
@@ -59,9 +61,9 @@ names the Environment, and a branch that is not on the list fails to start it.
 | Environment | Deployable from | Holds |
 | --- | --- | --- |
 | `bot` | `main`, `release`, `moq-ffi-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
-| `publish` | `release`, `libmoq-v*`, `moq-boy-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
+| `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
 | `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
-| `cache-write` | `main`, its merge queue (`gh-readonly-queue/main/*`), binary release tags | The mbx and Nix cache write keys ([below](#bootstrapping-the-rust-build-cache)) |
+| `cache-write` | `main`, binary release tags | The mbx and Nix cache write keys ([below](#bootstrapping-the-rust-build-cache)) |
 | `corpus` | `main` | The private corpus's read key ([below](#bootstrapping-the-video-corpus)) |
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
@@ -81,8 +83,8 @@ only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
 repository level, unless what they read is private.
 
 A tag policy only helps if the tag itself is protected, so the `release tags`
-ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`
-and `moq-dart-v*`. A `workflow_run` job that checks out the triggering commit
+ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`,
+`moq-dart-v*`, `c-v*`, and `cpp-v*`. A `workflow_run` job that checks out the triggering commit
 first requires its `head_branch` to be such a tag at that commit, since a
 branch can share a release's name.
 
@@ -108,7 +110,7 @@ domain, and signing key already exist. To stand them up the first time:
 
 3. **Reuse the project GPG signing key** that's already stored in the
    `SIGNING_KEY` / `SIGNING_PASSWORD` Actions secrets (also used by the
-   Maven Central / Kotlin release workflow). The apt/rpm publish scripts
+   Kotlin release workflows). The apt/rpm publish scripts
    import the key into an ephemeral keyring and auto-detect the long key
    id, so no separate `KEY_ID` secret is needed.
 
@@ -144,7 +146,7 @@ domain, and signing key already exist. To stand them up the first time:
      object read/write on both buckets.
    - `R2_ACCOUNT_ID`: the Cloudflare account id.
    - `SIGNING_KEY` and `SIGNING_PASSWORD`: already configured for the
-     Maven Central release workflow; the apt/rpm publishers reuse them.
+     Kotlin release workflows; the apt/rpm publishers reuse them.
 
 After this, every release that publishes a `.deb` or `.rpm` (one of the
 `moq-relay-v*`, `moq-cli-v*`, `moq-gst-v*` tags)
@@ -156,18 +158,16 @@ regenerates the repository metadata, signs it, and uploads the diff.
 PRs land through GitHub's merge queue, one at a time with squash merges. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
 self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
-their local caches and `/dev/kvm`), without secrets and read-only apart from
-the report job's `checks: write` (`.github/workflows/queue.yml`, which calls
-main's `queue-build.yml`). Once kixel-ai/dotfiles registers them in moq-dev's
-`moq-queue` runner group, which admits only moq-dev/moq, and only
-`queue-build.yml` and `nightly.yml` at `refs/heads/main`, no other workflow, a
-fork's included, reaches them. The main ruleset requires the `Queue`
-context, which `queue-build.yml` posts with the build's result (and
+their local caches and `/dev/kvm`), without secrets and read-only
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Once
+kixel-ai/dotfiles registers them in moq-dev's `moq-queue` runner group, which
+admits only moq-dev/moq, and only `queue-build.yml` and `nightly.yml` at
+`refs/heads/main`, no other workflow, a fork's included, reaches them. The main
+ruleset requires the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
-(or the administrator bypass) lands on `main`. kixel-ai/quest's queue
-watcher, `quest land watch`, runs on the maintainer's NixOS host
-(kixel-ai/dotfiles, `nixos/modules/quest-land.nix`)
-with moq-bot's key: it comments on each PR the queue drops, runs the Codex
+(or the administrator bypass) lands on `main`. kixel-ai/quest's queue watcher,
+`quest land watch`, runs on the maintainer's NixOS host (kixel-ai/dotfiles,
+`nixos/modules/quest-land.nix`) with moq-bot's key: it comments on each PR the queue drops, runs the Codex
 fixer, and re-enqueues the result.
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landing.
 
@@ -233,8 +233,8 @@ All of this runs once and is done.
      -f name=main -f type=branch
    ```
 
-   The merge queue's `gh-readonly-queue/main/*` builds need no branch policy:
-   they run on the self-hosted runner and never deploy `cache-write`.
+   The merge queue's `gh-readonly-queue/main/*` builds get no policy: they run
+   on the self-hosted runner and never deploy `cache-write`.
 
 4. **Store the keys under the same two names at both levels.** An Environment
    secret shadows a repository secret of the same name, so writers get the
@@ -333,8 +333,8 @@ cache for a minute.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`
-Environment beside each bucket's B2 write key. Only `main` and the five
-release tag patterns can deploy there; anything that can reach
+Environment beside each bucket's B2 write key. Only `main` and the release
+tag patterns named in the bootstrap below can deploy there; anything that can reach
 the key can sign any path, so a second Environment for releases would only
 guard the bucket. Readers need no secret.
 
@@ -355,7 +355,8 @@ done.
      "conditions": {"ref_name": {"exclude": [], "include": [
        "refs/tags/moq-relay-v*", "refs/tags/moq-cli-v*",
        "refs/tags/libmoq-v*", "refs/tags/moq-gst-v*",
-       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*"
+       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*",
+       "refs/tags/c-v*", "refs/tags/cpp-v*"
      ]}},
      "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}],
      "bypass_actors": [
@@ -435,6 +436,49 @@ old one in `flake.nix`. Drop the old key once nothing signed with it matters:
 never for released ones unless they are re-signed, and for CI paths only after
 emptying `nix-ci-moq-dev`, since the refresh keeps the newest cached commit's
 paths, with their old signatures, indefinitely. The next Cache push refills it.
+
+## Bootstrapping the Maven repository
+
+`maven.moq.dev` serves `dev.moq:moq-ffi` and `dev.moq:moq` from the public
+`maven-moq-dev` bucket in Backblaze B2's `us-east-005` region, in the account
+that holds the mbx and Nix buckets. `release-kt-ffi.yml` and `release-kt-lib.yml`
+upload to it with `infra/maven/upload.py` (`kt/README.md`, Publishing). A
+public bucket answers `https://f005.backblazeb2.com/file/maven-moq-dev/<path>`
+to anyone, so the Cloudflare proxy only names it and keeps egress free.
+
+All of this runs once and is done, except where marked.
+
+1. **Create the bucket**, Public, with no lifecycle rules, so B2 keeps every
+   version of a file: an overwritten `maven-metadata.xml`, or a file a key hid,
+   stays recoverable. (Done 2026-11-28.)
+
+2. **Create its write key** with `listBuckets`, `listFiles`, `readFiles`, and
+   `writeFiles` on `maven-moq-dev` alone: it uploads, but cannot delete a
+   version or change the bucket. The console offers no such key, so create it
+   with `b2_create_key` from a key holding `writeKeys`, and put it straight
+   into the `publish` Environment, with no other copy. (Done 2026-11-28, key
+   `maven-write`.)
+
+   ```bash
+   gh secret set MAVEN_B2_ACCESS_KEY_ID --env publish --repo moq-dev/moq
+   gh secret set MAVEN_B2_SECRET_ACCESS_KEY --env publish --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a publish, then
+   delete the old key.
+
+3. **Serve it.** With a `CLOUDFLARE_API_TOKEN` that may edit moq.dev's DNS,
+   Transform Rules, and Config Rules:
+
+   ```bash
+   just infra maven serve
+   curl -sI https://maven.moq.dev/dev/moq/moq-ffi/maven-metadata.xml
+   ```
+
+   It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
+   `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
+   Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
+   permissions on moq.dev. (Done 2026-11-29.)
 
 ## Bootstrapping the Go module proxy
 

@@ -6,6 +6,7 @@
 //! bottleneck runs below the track's bitrate behind a deep but finite queue, and the run checks
 //! that the queue overflowed, so the congestion loss came from the sender filling it.
 
+use moq_net::frame::Frame;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use kio::clock::Instant;
@@ -218,9 +219,10 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 		let mut source = source.clone();
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
-			let mut group = source.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let timestamp = Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			group.write_frame(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source
+				.append_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}
@@ -229,7 +231,8 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 	let read = async {
 		let mut arrivals = Vec::new();
 		while let Some(mut group) = reader.recv_group().await.unwrap() {
-			let sequence = group.start;
+			// Each group is keyed by its frame's millisecond, one interval apart.
+			let sequence = group.start / INTERVAL.as_millis() as u64;
 			let frame = group.read_frame().await.unwrap().expect("a group is cut short");
 			assert_eq!(frame.payload.len(), FRAME, "group {sequence} is cut short");
 			assert!(
@@ -258,16 +261,16 @@ fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 /// A self-signed certificate for `localhost`, and the configs that serve and trust it with
 /// `version`'s ALPN
 fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok(rcgen::CertifiedKey { cert, signing_key })
 	})()
 	.unwrap();
-	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into());
+	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 	let alpn = vec![version.alpn().as_bytes().to_vec()];
 
 	let mut server = rustls::ServerConfig::builder()
@@ -296,9 +299,9 @@ fn origin_producer() -> origin::Producer {
 }
 
 /// Run a protocol driver on the simulator for as long as the run lasts
-fn spawn<D: moq_net::time::Driver + Unpin + 'static>(mut driver: D) {
+fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-		moq_net::time::Driver::poll(&mut driver, now, waiter)
+		moq_net::clock::Driver::poll(&mut driver, now, waiter)
 	})));
 }
 
@@ -330,7 +333,7 @@ async fn keep_alive_pair(
 	publisher: &origin::Producer,
 	viewer: &origin::Producer,
 ) -> (moq_net::Session, moq_net::Session) {
-	let keep_alive = moq_net::transport::KeepAlive::new(SOFT, HARD);
+	let keep_alive = moq_net::transport::KeepAlive::new(SOFT, HARD).unwrap();
 	for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
 		network.path(from, to, |path| path.latency = Duration::from_millis(20));
 	}

@@ -16,7 +16,7 @@ pub(crate) mod eac3;
 pub mod flac;
 pub mod h264;
 pub mod h265;
-pub(crate) mod legacy;
+pub mod legacy;
 pub(crate) mod mp2;
 pub mod mp3;
 pub mod opus;

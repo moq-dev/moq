@@ -6,6 +6,8 @@
 
 use crate::WithMax as _;
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -25,12 +27,11 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 fn write_group(track: &mut moq_net::track::Producer, key: u64) {
-	let mut group = track.append_next().unwrap();
+	let mut group = track.append_next(payload(key, 0)).unwrap();
 	assert_eq!(group.start, key);
-	let at = Timestamp::from_millis(key).unwrap();
-	for frame in 0..2u64 {
-		group.write_frame(at, payload(key, frame)).unwrap();
-	}
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), payload(key, 1)))
+		.unwrap();
 	group.finish().unwrap();
 }
 
@@ -113,7 +114,7 @@ fn one_range(groups: std::ops::Range<u64>) -> Subscription {
 	Subscription::default()
 		.with_ranges([support::keys(groups)])
 		.with_max(None)
-		.with_order(Order::Ascending)
+		.ordered(Order::Ascending)
 }
 
 async fn history(version: Version, relay: bool, finished: bool) {
@@ -212,8 +213,8 @@ async fn one_range_reads_back_to_back_each_complete() {
 
 async fn moved_off(version: Version, relay: bool) {
 	let (remote, mut track, _held) = fixture(version, relay).await;
-	let mut open = track.append_next().unwrap();
-	open.write_frame(Timestamp::from_millis(3).unwrap(), payload(3, 0))
+	let mut open = track
+		.append_group(Frame::new(Timestamp::from_millis(3).unwrap(), payload(3, 0)))
 		.unwrap();
 	let mut sub = remote
 		.track("video")
@@ -238,7 +239,7 @@ async fn moved_off(version: Version, relay: bool) {
 	}
 	sub.update(one_range(5..6)).unwrap();
 	kio::clock::sleep(Duration::from_millis(50)).await;
-	open.write_frame(Timestamp::from_millis(3).unwrap(), payload(3, 1))
+	open.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), payload(3, 1)))
 		.unwrap();
 	open.finish().unwrap();
 	let mut rest = Vec::new();

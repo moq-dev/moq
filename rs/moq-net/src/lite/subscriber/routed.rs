@@ -834,7 +834,7 @@ impl Routed {
 		if self.routing {
 			return match whole(permit) {
 				true => Ok(()),
-				false => Err(Error::Unauthorized),
+				false => Err(Error::Stream(crate::StreamError::Unauthorized)),
 			};
 		}
 		let same = permit.same_limit(&self.permit);

@@ -34,12 +34,7 @@ async fn main() -> anyhow::Result<()> {
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
-	let session = client
-		.clone()
-		.with_subscriber(origin)
-		.connect(url)
-		.established()
-		.await?;
+	let session = client.clone().with_subscriber(origin).connect(url).await?;
 
 	let broadcast = consumer
 		.follow(&args[2], None)?
@@ -50,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, CatalogFormat::Hang).await?;
 	// A lazy publisher (the browser) may add audio in a later catalog update.
 	let renditions: Vec<_> = loop {
-		let catalog = catalogs.next().await?.context("catalog ended without audio")?;
+		let catalog = catalogs.next().await?.context("catalog ended without audio")?.value;
 		let renditions: Vec<_> = catalog
 			.audio
 			.enabled()

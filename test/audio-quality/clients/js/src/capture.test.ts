@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy } from "@moq/hang/container";
-import { Group, Error as NetError, Origin, Path, Time } from "@moq/net";
+import { Group, Errors as NetError, Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../../../../../js/watch/src/broadcast.ts";
 import { arrivals, Capture, format } from "./capture.ts";
@@ -97,12 +97,16 @@ test("the observer shares playback demand and closes without ending playback", a
 		while (!track.subscription.peek()) await track.subscription.changed();
 		// The player's live join: its delay behind the live edge, and a reach of the delay plus the
 		// estimator's 2 s ceiling.
-		const join = { ranges: [{ start: { live: { min: Duration.millis(250), max: Duration.millis(2250) } } }] };
-		expect(track.subscription.peek()).toMatchObject({ priority: Catalog.PRIORITY.audio, ...join });
-		const player = published
-			.consume()
-			.track("audio")
-			.subscribe({ priority: Catalog.PRIORITY.audio, ...join });
+		const join = {
+			ranges: [
+				{
+					start: { live: { min: Duration.millis(250), max: Duration.millis(2250) } },
+					priority: Catalog.PRIORITY.audio,
+				},
+			],
+		};
+		expect(track.subscription.peek()).toMatchObject(join);
+		const player = published.consume().track("audio").subscribe(join);
 		await capture.close();
 		expect(player.closed.peek()).toBeUndefined();
 		player.close();
@@ -161,11 +165,11 @@ test("the observer reads the publisher's largest group as its subscription began
 	const track = published.createTrack("audio", { timescale: Time.Timescale.MILLI });
 	if (!track) throw new Error("the track already exists");
 	publishedRoute.announce();
-	const frame = (group: Group.Producer, micros: number) =>
-		group.writeFrame({
-			timestamp: Time.Timestamp.fromMicros(micros),
-			payload: Legacy.encodeFrame(new Uint8Array([1]), Duration.micros(micros)),
-		});
+	// A group's first frame at `millis`, which is its key.
+	const frame = (millis: number) => ({
+		timestamp: Time.Timestamp.fromMillis(millis),
+		payload: Legacy.encodeFrame(new Uint8Array([1]), Duration.millis(millis)),
+	});
 	const source = new Broadcast({ origin, name: Path.from("tone.hang"), follow: false, catalogFormat: "manual" });
 	const capture = new Capture({
 		broadcast: new Signal(source),
@@ -181,12 +185,10 @@ test("the observer reads the publisher's largest group as its subscription began
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		const first = track.createGroup(7n);
-		frame(first, 0);
+		track.appendGroup(frame(7));
 		while (capture.largest() === undefined) await yieldNow();
 		// Live groups landing after the answer raise the track's largest, not the join's.
-		const later = track.createGroup(12n);
-		frame(later, 20_000);
+		track.appendGroup(frame(12));
 		const seen: Arrival[] = [];
 		while (seen.length < 2) {
 			seen.push(...capture.drain());
@@ -223,8 +225,7 @@ async function captureGroupEnd(end: (group: Group.Producer) => void): Promise<st
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		const group = track.appendGroup(Time.Timestamp.fromMicros(0));
-		group.writeFrame({
+		const group = track.appendGroup({
 			timestamp: Time.Timestamp.fromMicros(0),
 			payload: Legacy.encodeFrame(new Uint8Array([1]), Duration.micros(0)),
 		});

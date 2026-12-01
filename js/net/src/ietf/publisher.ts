@@ -18,7 +18,6 @@ import {
 	SessionError,
 	StreamCode,
 	StreamError,
-	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
@@ -47,6 +46,7 @@ import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
+import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
 import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
@@ -505,18 +505,22 @@ export class Publisher {
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 			// Every other filter starts at the live edge, which resolves once subscribed.
 			return hooks.parked(
-				source.track(msg.trackName).subscribe({
-					priority: fromWire(msg.subscriberPriority),
-					order: msg.groupOrder,
-					...(fixed.start ? serveRequest(fixed) : LIVE_JOIN),
-				}),
+				source.track(msg.trackName).subscribe(
+					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
+						priority: fromWire(msg.subscriberPriority),
+						order: msg.groupOrder,
+					}),
+				),
 			);
 		};
 		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
 		// A transport without datagrams never asks: the lookup would open an upstream
 		// subscription nothing here can carry.
+		// Set once the stream track answers a source that keeps the kinds apart: this draft keys
+		// a datagram and a group the same way, so the stream track alone answers its name.
+		let suppressed = false;
 		const datagramOf = () => {
-			if (DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+			if (suppressed || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
 			const local = wireOf(broadcast).localDatagrams;
 			const consumer = local
 				? broadcast.datagrams(msg.trackName)
@@ -533,8 +537,10 @@ export class Publisher {
 			// application handlers can answer either kind independently.
 			const streamInfo = track.info().then((info) => ({ kind: "stream" as const, info }));
 			const consumer = datagrams;
+			// A name its source already publishes as a stream track is answered by that track alone,
+			// so the datagram metadata never races it.
 			const selected = await untilAborted(
-				consumer && wireOf(broadcast).localDatagrams
+				consumer && wireOf(broadcast).localDatagrams && !wireOf(broadcast).publishesTrack(msg.trackName)
 					? Promise.any([
 							streamInfo,
 							consumer.info().then((info) => ({ kind: "datagram" as const, info })),
@@ -542,10 +548,15 @@ export class Publisher {
 					: streamInfo,
 				left.signal,
 			);
+			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
+				suppressed = true;
+				datagrams?.close();
+				datagrams = undefined;
+			}
 			if (selected.kind === "datagram") {
 				track.close();
 				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
-				track = hooks.parked(datagramTrack.subscribe({ priority: fromWire(msg.subscriberPriority) }));
+				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
 			return selected.info;
@@ -587,6 +598,8 @@ export class Publisher {
 				const answer = await this.#pausedSubscribe(msg, request, streams);
 				if (!answer) return;
 				track = subscribe(broadcast);
+				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
+				suppressed = false;
 				datagrams = datagramOf();
 				let resumed: Info;
 				try {
@@ -769,7 +782,7 @@ export class Publisher {
 			// sink regardless. An absent start joins at the latest group, which is what
 			// moq-lite means by joining a live track. The range's end is the inclusive last
 			// group; the model's `endGroup` is exclusive.
-			track.update({ priority, order, ...serveRequest(range, msg.filter, edge) });
+			track.update(atPolicy(serveRequest(range, msg.filter, edge), { priority, order }));
 			const startGroup = range.start ? range.start.group : hooks.latestKey(track);
 			if (startGroup !== undefined) track.withRange({ ...rangeGroups(range), start: { included: startGroup } });
 			// The live cursor's lowest group, which a fill-only update never lowers.
@@ -779,7 +792,8 @@ export class Publisher {
 			// subscription's cursor. Forked from this subscriber rather than resolved through
 			// the broadcast again: a dynamic serve is one request per peer subscription, so
 			// asking the broadcast would mint a second producer nobody has accepted.
-			cache = fill && fill.kind !== "empty" ? track.fork({ priority, order, ranges: [{}] }) : undefined;
+			cache =
+				fill && fill.kind !== "empty" ? track.fork(atPolicy({ ranges: [{}] }, { priority, order })) : undefined;
 
 			const ranked = new Priority(track, info.priority);
 			ranking = ranked;
@@ -900,7 +914,8 @@ export class Publisher {
 						// update() replaces every option, so carry the rest over as Rust does.
 						if (params.subscriberPriority !== undefined) {
 							const priority = fromWire(params.subscriberPriority);
-							track.update({ ...track.subscription.peek(), priority });
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), priority }));
 							datagramPriority.set(priority);
 							if (datagramDemand) datagrams?.setPriority(priority);
 						}
@@ -971,8 +986,10 @@ export class Publisher {
 								if (group) serveGroup(group, slice);
 							}
 						}
-						if (params.groupOrder !== undefined)
-							track.update({ ...track.subscription.peek(), order: msg.groupOrder });
+						if (params.groupOrder !== undefined) {
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), order: msg.groupOrder }));
+						}
 						// Every data stream closes before the pause is answered.
 						if (params.forward === false) throw new Paused(true);
 						const parameters = new Parameters();
@@ -980,11 +997,12 @@ export class Publisher {
 							parameters.largest = { groupId: snapshot.largest.group, objectId: snapshot.largest.object };
 						const source =
 							selected && selected.kind !== "empty"
-								? track.fork({
-										priority: fromWire(msg.subscriberPriority),
-										order: msg.groupOrder,
-										ranges: [{}],
-									})
+								? track.fork(
+										atPolicy(
+											{ ranges: [{}] },
+											{ priority: fromWire(msg.subscriberPriority), order: msg.groupOrder },
+										),
+									)
 								: undefined;
 						try {
 							await Message.write(request.writer, RequestOk.id, new RequestOk({ parameters }), version);
@@ -1201,8 +1219,9 @@ export class Publisher {
 		const left = hooks.datagramClosed(datagrams);
 		try {
 			for (;;) {
-				const datagram = await datagrams.recv();
-				if (!datagram) return;
+				const next = await hooks.recvDatagramWire(datagrams);
+				if (!next) return;
+				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {
 					body = await encodeDatagram(
@@ -1210,6 +1229,7 @@ export class Publisher {
 						{
 							trackAlias: options.alias,
 							publisherPriority: toWire(publisher),
+							wire,
 						},
 						version,
 					);
@@ -2625,6 +2645,12 @@ const LIVE_JOIN: Pick<Subscription, "ranges"> = {
 	ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
 };
 
+// `subscription` with every range at `policy`: moq-transport carries one priority and group order
+// for a whole subscription.
+function atPolicy(subscription: Subscription, policy: Policy): Subscription {
+	return { ...subscription, ranges: (subscription.ranges ?? []).map((range) => withPolicy(range, policy)) };
+}
+
 /**
  * What to ask for a {@link ServeRange} resolved from `filter` against `edge`. A filter other
  * than an absolute one starting at the latest group or past it stays a {@link LIVE_JOIN}, which
@@ -2704,8 +2730,6 @@ class TimedIds {
 	readonly #start: bigint;
 	readonly #timescale: Timescale;
 	#prior?: bigint;
-	// The previous frame's timestamp, in the timescale.
-	#priorDts?: bigint;
 	// The frame `next` reads, which follows the last.
 	#index = 0;
 
@@ -2721,9 +2745,7 @@ class TimedIds {
 
 	/**
 	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
-	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
-	 * one throws {@link TimestampMismatch}, as on lite-07: the draft forbids it, and a lite-05/06 copy
-	 * can still hold one.
+	 * holds the frames before it cannot prove its ID, so the read fails.
 	 */
 	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
 		if (read.index !== this.#index)
@@ -2731,11 +2753,9 @@ class TimedIds {
 				message: "the group's head is gone, so its Object IDs are unknown",
 			});
 		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
-		if (this.#priorDts !== undefined && dts < this.#priorDts) throw new TimestampMismatch();
 		this.#index++;
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
-		this.#priorDts = dts;
 		return { id, tie: tie > 0n ? tie : undefined };
 	}
 }

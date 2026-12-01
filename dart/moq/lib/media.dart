@@ -3,6 +3,18 @@ library;
 
 import 'package:moq_ffi/moq_ffi.dart';
 
+// The variants of [Producer] and [Container], which have no aliases.
+export 'package:moq_ffi/moq_ffi.dart'
+    show
+        CmafMoqContainer,
+        CtsMoqContainer,
+        LegacyMoqContainer,
+        LocMoqContainer,
+        RawMoqContainer,
+        StreamMoqMediaProducer,
+        TrackMoqMediaProducer,
+        UnknownMoqContainer;
+
 /// The write side of a media track; discontinuity() marks a break between pre-framed payloads.
 typedef TrackProducer = MoqMediaTrackProducer;
 

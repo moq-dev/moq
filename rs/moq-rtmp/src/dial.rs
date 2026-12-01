@@ -201,7 +201,6 @@ impl Client<Conn> {
 	/// `rtmps://`, then the RTMP handshake and `connect` for its app, advertising a
 	/// `tcUrl` of its scheme, host, port if it names one, and app.
 	pub async fn connect(connect: Connect) -> Result<Self> {
-		moq_crypto::cpu::check()?;
 		let target = Target::parse(&connect.url)?;
 		let tls = match (target.secure, connect.tls) {
 			(true, None) => return Err(anyhow::anyhow!("rtmps:// needs a TLS client configuration").into()),
@@ -228,9 +227,9 @@ impl Client<Conn> {
 						.connect(name, stream)
 						.await
 						.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?;
-					Conn::Tls(Box::new(tls.into()))
+					Conn(crate::server::Transport::Tls(Box::new(tls.into())))
 				}
-				None => Conn::Plain(stream),
+				None => Conn(crate::server::Transport::Plain(stream)),
 			};
 			Self::with_stream_config(conn, &target.app, target.tc_url).await
 		})
@@ -247,7 +246,6 @@ impl<S: Stream> Client<S> {
 	/// The bring-your-own-transport entry point: establish the connection (and any
 	/// TLS) yourself, then hand the stream here.
 	pub async fn with_stream(stream: S, url: &Url) -> Result<Self> {
-		moq_crypto::cpu::check()?;
 		let target = Target::parse(url)?;
 		kio::clock::timeout(
 			crate::server::REQUEST_TIMEOUT,
@@ -684,10 +682,10 @@ struct Publisher {
 }
 
 impl Publisher {
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> anyhow::Result<Self> {
+	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
 		let route = origin
 			.route(path, moq_net::origin::RouteOptions::default())
-			.map_err(|err| anyhow::anyhow!("broadcast '{path}' could not be published: {err}"))?;
+			.inspect_err(|err| tracing::debug!(%path, %err, "RTMP broadcast could not be published"))?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
 
@@ -708,7 +706,7 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
-	fn finish(self, linger: Duration) -> anyhow::Result<moq_mux::Linger<impl Sized>> {
+	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
 		let Self {
 			importer,
 			mut catalog,
@@ -722,7 +720,7 @@ impl Publisher {
 	}
 
 	/// Flush any buffered media and finish the catalog, then end the broadcast so the origin unannounces it at once.
-	fn close(mut self) -> anyhow::Result<()> {
+	fn close(mut self) -> crate::Result<()> {
 		// Held until the broadcast closes, so the route retracts before the tracks drop.
 		let _importer = self.importer.finish()?;
 		self.catalog.finish()?;
@@ -786,7 +784,7 @@ mod tests {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
-			.with_tls(config);
+			.with_tls(crate::Tls::Optional(config));
 		(server, fingerprint)
 	}
 
@@ -812,7 +810,7 @@ mod tests {
 		});
 
 		let request = tokio::select! {
-			request = server.accept() => request.unwrap(),
+			request = server.accept() => request,
 			result = dial => panic!("dial ended first: {:?}", result.unwrap()),
 		};
 		assert_eq!(
@@ -874,7 +872,7 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Cancel);
+			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 	#[tokio::test(start_paused = true)]
@@ -926,7 +924,7 @@ mod tests {
 		});
 	}
 
-	use crate::server::{Export, Import, Request, Server, accept_stream};
+	use crate::server::{Export, Import, Request, Server};
 
 	/// A broadcast with one AVC keyframe at `live/cam0` and its tracks finished, with the
 	/// importer that keeps them listed and the catalog to finish it with.
@@ -984,7 +982,7 @@ mod tests {
 			let (served, pulled) = (upstream.consume(), downstream.clone());
 			let ingest = downstream.clone();
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish
 						.accept(Import {
 							publisher: &ingest,
@@ -1052,7 +1050,7 @@ mod tests {
 		for push in [true, false] {
 			let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish.reject("no ingest here").await.unwrap(),
 					Request::Play(play) => play.reject("no ingest here").await.unwrap(),
 				}
@@ -1125,7 +1123,7 @@ mod tests {
 		let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 		let ingest = downstream.clone();
 		let server = tokio::spawn(async move {
-			let Some(Request::Publish(publish)) = accept_stream(server_io, "127.0.0.1:1935".parse().unwrap())
+			let Some(Request::Publish(publish)) = Request::handshake(server_io, "127.0.0.1:1935".parse().unwrap())
 				.await
 				.unwrap()
 			else {
@@ -1225,7 +1223,7 @@ mod tests {
 		let addr = server.local_addr().unwrap();
 		let consumer = server_origin.consume();
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			assert_eq!(request.tc_url(), Some(format!("rtmp://{addr}/live").as_str()));
 			let Request::Play(play) = request else {
 				panic!("expected a play request");

@@ -1,5 +1,6 @@
 //! Publish broadcasts, tracks, and groups.
 
+use moq_net::frame::Frame;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 
@@ -9,7 +10,7 @@ use crate::consumer::{MoqBroadcastConsumer, MoqGroupConsumer, MoqOrder, MoqSubsc
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Polled};
-use crate::media::{MoqFrame, MoqTimestamp};
+use crate::media::MoqFrame;
 
 /// A location within a track, mirroring [`moq_net::track::Position`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -488,12 +489,12 @@ impl MoqBroadcastProducer {
 /// after the last of them drops, which the pool's periodic sweep bounds.
 struct PoolDriver(moq_net::cache::PoolWeak);
 
-impl moq_net::time::Driver for PoolDriver {
+impl moq_net::clock::Driver for PoolDriver {
 	fn poll(
 		&mut self,
-		now: moq_net::time::Instant,
+		now: moq_net::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 		let pool = self.0.upgrade().ok_or(moq_net::Error::Closed)?;
 		Ok(pool.poll(now, waiter))
 	}
@@ -510,16 +511,22 @@ impl MoqBroadcastRequests {
 	/// [`crate::media::MoqMediaTrackProducer::audio`], or reject it with
 	/// [`MoqTrackRequest::reject`]. The requesting subscriber stays pending until then.
 	///
-	/// Returns an error once the broadcast is closed or aborted.
-	pub async fn requested_track(&self) -> Result<Arc<MoqTrackRequest>, MoqError> {
+	/// Returns `None` once the broadcast closes, and an error if it fails.
+	pub async fn requested_track(&self) -> Result<Option<Arc<MoqTrackRequest>>, MoqError> {
 		// Hand back the un-accepted request, mirroring `moq_net::broadcast::Requests`: the caller
 		// accepts it (raw, at a chosen timescale) or publishes media onto it (importer accepts).
 		// The subscriber's subscribe stays pending until then.
 		let request = self
 			.reads
-			.wait(|inner, waiter| Poll::Ready(Ok(ready!(inner.requests.poll_requested_track(waiter))?)))
+			.wait(|inner, waiter| {
+				Poll::Ready(match ready!(inner.requests.poll_requested_track(waiter)) {
+					Ok(request) => Ok(Some(request)),
+					Err(moq_net::Error::Closed) => Ok(None),
+					Err(err) => Err(err.into()),
+				})
+			})
 			.await?;
-		Ok(Arc::new(MoqTrackRequest::new(request, self.children.clone())))
+		Ok(request.map(|request| Arc::new(MoqTrackRequest::new(request, self.children.clone()))))
 	}
 
 	/// Create an on-demand handler for datagram tracks.
@@ -554,12 +561,58 @@ impl MoqTrackRequests {
 	///
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
-	pub async fn requested_fill(&self) -> Result<Arc<MoqFill>, MoqError> {
+	///
+	/// Errors with the abort once the track is aborted. `None` is for a track no reader can ask
+	/// a fill of again, which this handler never sees yet: it holds the track open, so a finished
+	/// or released track keeps asking while its readers do. Call `cancel()` to stop serving it.
+	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
 			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
 			.await?;
-		Ok(Arc::new(MoqFill::new(fill)))
+		Ok(Some(Arc::new(MoqFill::new(fill))))
+	}
+
+	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it,
+	/// below the newest group or not: for out-of-order or replayed tracks.
+	///
+	/// A group below it the track never produced stays owed while this handle (or another) lives,
+	/// so a reader waits on it; once the last handle is cancelled or released, those groups are
+	/// skipped. A group already skipped is refused.
+	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
+		let group = self
+			.reads
+			.peek(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))
+			.ok_or(MoqError::Cancelled)??;
+		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
+	}
+
+	/// Declare that groups `start` up to the exclusive `end` will never be produced, below the
+	/// newest group or not.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
+	/// final: creating a group there is then refused. A group already written keeps what it is.
+	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.skip_groups(start..end))
+			.ok_or(MoqError::Cancelled)
+	}
+
+	/// Declare that groups `start` up to the exclusive `end` will not be produced by this
+	/// publisher, below the newest group or not: each drops as not found.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
+	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
+	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
+	/// again. A group already written keeps what it is.
+	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.drop_groups(start..end, moq_net::StreamError::NotFound))
+			.ok_or(MoqError::Cancelled)
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -635,7 +688,8 @@ impl MoqFill {
 	}
 
 	/// Insert group `start` and return a producer for filling it. The first group starts
-	/// at [`start`](Self::start)'s frame, so its frames keep their indices.
+	/// at [`start`](Self::start)'s frame, so its frames keep their indices. On a timed track,
+	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let group = self.inner.accept(start, None)?.ok_or(moq_net::Error::Duplicate)?;
@@ -702,12 +756,27 @@ impl MoqTrackRequest {
 		children: &Children,
 		f: impl FnOnce(moq_net::track::Request) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
+		let (request, answering) = self.take_in(children)?;
+		answering.settle(f(request))
+	}
+
+	/// [`answer_in`](Self::answer_in) for an answer that awaits, settled through the returned guard.
+	pub(crate) fn take_in(
+		&self,
+		children: &Children,
+	) -> Result<
+		(
+			moq_net::track::Request,
+			crate::ffi::Answering<'_, moq_net::track::Request>,
+		),
+		MoqError,
+	> {
 		if !self.children.same(children) {
 			return Err(MoqError::Codec {
 				reason: "the request belongs to another broadcast".into(),
 			});
 		}
-		self.answer(f)
+		self.inner.take()
 	}
 }
 
@@ -773,8 +842,8 @@ impl MoqTrackRequest {
 /// A stream track to which groups and frames can be published.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -917,46 +986,52 @@ impl MoqTrackProducer {
 		Ok(Arc::new(MoqTrackConsumer::new(track, Background::default())))
 	}
 
-	/// Append the next group, starting at `start`, returning a producer for writing frames into it.
+	/// Append the next group, whose first frame is `frame`, returning a producer for writing the
+	/// rest of its frames.
 	///
-	/// A timed track converts `start` into its timescale, as [`write_frame`](Self::write_frame)
-	/// does; a scale-less track takes the [unscaled](MoqTimestamp::unscaled) group key. A start
-	/// at or before a group the track holds, or one that doesn't match the track, is refused with
+	/// The group starts at `frame`'s timestamp, converted to the track's timescale as
+	/// [`write_frame`](Self::write_frame) does; a scale-less track takes the
+	/// [unscaled](crate::media::MoqTimestamp::unscaled) group key. A timestamp at or before a group the track
+	/// holds, or one that doesn't match the track, is refused with
 	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
-	pub fn append_group(&self, start: MoqTimestamp) -> Result<Arc<MoqGroupProducer>, MoqError> {
+	pub fn append_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let start: moq_net::Timestamp = start.try_into()?;
+		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		let group = raw.append_group(start)?;
+		let group = raw.append_group(Frame::new(timestamp, frame.payload))?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
-	/// Create a group starting at `start`, in the track's timescale, which names it.
+	/// Declare that no group below `end` this track has not already produced ever will be: a
+	/// gap appended at the head, as [`append_group`](Self::append_group) at `end` would leave.
 	///
-	/// Use this for out-of-order or replayed tracks: unlike [`append_group`](Self::append_group),
-	/// it declares nothing below it skipped. There is no local grace timer, so empty gaps between
-	/// non-contiguous groups must be settled explicitly with
-	/// [`MoqGroupProducer::finish_at`] or [`skip_groups`](Self::skip_groups) (or use
-	/// [`append_group`](Self::append_group) for in-order sparse tracks).
-	pub fn create_group(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
+	/// Readers waiting on those groups move past without ending, and a relay forwards the skip. A
+	/// skip is final: creating a group there is then refused. An `end` at or below an earlier
+	/// append or skip skips nothing. To skip groups below the newest one, use
+	/// [`MoqTrackRequests::skip_groups`].
+	pub fn skip_to(&self, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		let group = raw.create_group(moq_net::group::Info { start })?;
-		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
+		raw.skip_to(end);
+		Ok(())
 	}
 
-	/// Declare that groups `start` up to the exclusive `end` will never be produced.
+	/// Declare that this track has no group below `end` it has not already produced: each drops
+	/// as not found at the head, the counterpart of [`skip_to`](Self::skip_to).
 	///
-	/// Readers waiting on them move past without ending, and a relay forwards the skip. A
-	/// skip is final: creating a group there is then refused. A group already written keeps
-	/// what it is. [`append_group`](Self::append_group) skips the gap below it on its own.
-	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+	/// Readers waiting on those groups move past without ending, and a relay forwards the drop.
+	/// Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
+	/// one keeps serving it: a publisher re-created under a name an earlier one wrote drops below
+	/// its first group this way. A drop is not final: [`MoqTrackRequests::create_group`] may
+	/// create one again. Appends then skip only from `end`. A group already skipped or dropped
+	/// keeps its verdict, and an `end` at or below an earlier append, skip, or drop drops nothing.
+	pub fn drop_to(&self, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		raw.skip_groups(start..end);
+		raw.drop_to(end, moq_net::StreamError::NotFound);
 		Ok(())
 	}
 
@@ -970,7 +1045,7 @@ impl MoqTrackProducer {
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		// The group starts at its frame's time, or its unscaled key on a scale-less track.
-		phase.raw()?.write_frame(timestamp, frame.payload)?;
+		phase.raw()?.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
 
@@ -1110,7 +1185,7 @@ impl MoqGroupProducer {
 		let GroupPhase::Writing(group) = &mut *guard else {
 			return Err(MoqError::Closed);
 		};
-		group.write_frame(timestamp, frame.payload)?;
+		group.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
 
@@ -1187,27 +1262,17 @@ impl MoqGroupProducer {
 }
 
 #[cfg(test)]
-impl MoqGroupProducer {
-	/// Wait until a consumer wants this group.
-	pub(crate) async fn wanted(&self) -> Result<(), MoqError> {
-		let mut demand = match &*self.inner.lock() {
-			GroupPhase::Writing(group) => group.demand(),
-			_ => return Err(MoqError::Closed),
-		};
-		while !demand.wanted_changed().await? {}
-		Ok(())
-	}
-}
-
-#[cfg(test)]
 mod metadata_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn dropping_a_group_binding_ends_its_unfinished_group() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
-		let group = track.append_group(moq_net::Timestamp::unscaled(0)).unwrap();
+		let group = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"head"[..]))
+			.unwrap();
 		let mut consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
 		drop(binding);
@@ -1289,13 +1354,17 @@ mod metadata_tests {
 	fn group_finish_at_records_whole_end() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
-		let group = track.create_group(moq_net::group::Info { start: 10 }).unwrap();
+		let group = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
+			.unwrap();
 		let consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
 		binding.finish_at(20).unwrap();
 		assert_eq!(consumer.end(), Some(20));
 
-		let bad = track.create_group(moq_net::group::Info { start: 30 }).unwrap();
+		let bad = track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
+			.unwrap();
 		let binding = MoqGroupProducer::from_inner(bad);
 		assert!(binding.finish_at(25).is_err());
 	}

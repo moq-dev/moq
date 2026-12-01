@@ -11,7 +11,7 @@ import * as Path from "../path.ts";
 import { Follow } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
-import { isWebTransportSupported } from "./browser.ts";
+import { webTransportDialed } from "./browser.ts";
 import {
 	type ConnectProps,
 	establish,
@@ -25,7 +25,7 @@ import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
-import { checkCost, DEFAULT_TIMEOUT } from "./handshake.ts";
+import { checkCost, connectTimeout } from "./handshake.ts";
 import { check as checkKeepAlive, type KeepAlive } from "./keep_alive.ts";
 import type { Session } from "./session.ts";
 import { estimates, type Probe } from "./stats.ts";
@@ -42,7 +42,7 @@ const PROBE_INITIAL = Duration.secs(10);
 const PROBE_MAX = Duration.secs(300);
 
 /** A dial's signed tokens and the connect timeout they left it, or the app's refusal. */
-type Signed = { tokens: readonly string[]; left: Duration } | Extract<Answer, { refused: Error }>;
+type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Answer, { refused: Error }>;
 
 /**
  * Exponential backoff settings for the reconnect loop.
@@ -59,8 +59,9 @@ type Signed = { tokens: readonly string[]; left: Duration } | Extract<Answer, { 
  * including an attempt that outlives {@link ConnectProps.timeout}, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
- * Tokens from {@link Dials} retry from the first failure too: each dial asks the app, which
- * reads why the last one failed and stops the URL by failing the dial.
+ * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
+ * rather than a dial; once a session was established, each redial asks the app, which reads why
+ * the last one failed on {@link Dial.failure} and stops the URL by failing the dial.
  *
  * A GOAWAY off a session that outlived {@link Backoff.healthy} migrates at once, unless it
  * sends the connection back to an endpoint that already redirected it elsewhere and the
@@ -215,8 +216,8 @@ export type ReloadStatus = "connecting" | "connected" | "disconnected";
  * {@link Backoff}), a failed attempt or a closed session sets {@link Reload.error}
  * rather than retrying, so a setup mistake such as an
  * untrusted certificate or no version in common surfaces at once. A page opened before its
- * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable.
- * With {@link Dials}, which ask the app at every dial, it backs off and asks again instead.
+ * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable,
+ * {@link Dials} included.
  *
  * @internal
  */
@@ -325,8 +326,8 @@ export class Reload {
 	/** WebSocket fallback options applied to each connection attempt (not reactive). */
 	websocket: WebSocketProps | undefined;
 
-	/** The bound on each connection attempt. See {@link ConnectProps.timeout}. */
-	readonly timeout?: Duration;
+	/** The bound on each connection attempt, or `null` for none. See {@link ConnectProps.timeout}. */
+	readonly timeout: Duration | null;
 
 	/** The price of each session's link. See {@link ConnectProps.cost}. */
 	readonly cost?: Cost;
@@ -451,10 +452,10 @@ export class Reload {
 		this.urlAuth = props?.urlAuth;
 		this.webtransport = props?.webtransport;
 		this.websocket = props?.websocket;
-		checkKeepAlive({ keepAlive: props?.keepAlive });
+		checkKeepAlive({ keepAlive: props?.keepAlive, webtransport: props?.webtransport });
 		this.keepAlive = props?.keepAlive;
 		// Validated here, like the versions, rather than by every attempt.
-		this.timeout = props?.timeout;
+		this.timeout = connectTimeout(props?.timeout);
 		checkCost(props?.cost);
 		this.cost = props?.cost;
 		this.publish = props?.publish;
@@ -764,8 +765,8 @@ export class Reload {
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
-						// No error kind is read. With Dials, the next dial's answer decides instead.
-						if (this.#establishedHref !== href && !this.#dials) {
+						// No error kind is read.
+						if (this.#establishedHref !== href) {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
@@ -854,8 +855,7 @@ export class Reload {
 
 				// Attempts fail fast until a session was established: a URL whose peer never accepted
 				// one is more likely misconfigured than restarting, and only the app can fix that.
-				// With Dials the app is asked at every dial anyway, so its answer decides.
-				if (this.#establishedHref !== href && !this.#dials) {
+				if (this.#establishedHref !== href) {
 					console.warn("connection failed, not retrying:", err);
 					this.#giveUp(error(err));
 					return;
@@ -876,18 +876,18 @@ export class Reload {
 	 * with `ConnectTimeout` once the timeout passes unanswered, or with the teardown once `signal` aborts.
 	 */
 	async #sign(dials: Dials, dialing: URL, signal: AbortSignal, failure: Error | undefined): Promise<Signed> {
-		const limit = this.timeout ?? DEFAULT_TIMEOUT;
+		const limit = this.timeout;
 		const started = now();
 		const bound = new AbortController();
 		const abort = () => bound.abort(signal.reason);
 		if (signal.aborted) abort();
 		else signal.addEventListener("abort", abort, { once: true });
-		const disarm = limit.isZero() ? () => {} : after(limit, () => bound.abort(new ConnectTimeout(limit)));
+		const disarm = limit === null ? () => {} : after(limit, () => bound.abort(new ConnectTimeout(limit)));
 		try {
 			const answer = await dials.request(dialing, bound.signal, failure);
 			if ("refused" in answer) return answer;
-			if (limit.isZero()) return { tokens: answer.tokens, left: limit };
-			// Zero would wait forever, so a dial with no time left times out here instead.
+			if (limit === null) return { tokens: answer.tokens, left: null };
+			// Zero is refused as a timeout, so a dial with no time left times out here instead.
 			const left = limit.saturatingSub(now().since(started));
 			if (left.isZero()) throw new ConnectTimeout(limit);
 			return { tokens: answer.tokens, left };
@@ -905,7 +905,7 @@ export class Reload {
 	 */
 	async #probe(connection: Session, dialing: URL, signal: AbortSignal): Promise<Reached> {
 		const never = new Promise<never>(() => {});
-		if (connection.transport !== "websocket" || !isWebTransportSupported()) return never;
+		if (connection.transport !== "websocket" || !webTransportDialed(this.webtransport)) return never;
 		try {
 			for (let delay = PROBE_INITIAL; ; delay = delay.mul(2).min(PROBE_MAX)) {
 				await sleep(delay.mul(0.5 + Math.random() / 2), { signal });

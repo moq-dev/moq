@@ -88,15 +88,6 @@ export function groupBounds(groups: Groups = {}): { start: bigint; end?: bigint 
 }
 
 /**
- * The announce-interest prefix a scope needs on a prefix-shaped wire: its literal head.
- * The peer echoes every suffix beneath it, and the caller filters what arrives. A pattern's
- * literal segments are spelled like a path's, so its head is always a path.
- */
-export function scopeHead(scope: Path.Pattern): Path.Valid {
-	return Path.from(scope.head);
-}
-
-/**
  * Whether a segment of `path` below `prefix` starts with `.`, which hides it from announce
  * discovery unless the request opts in. A path at or above the prefix never hides.
  */
@@ -125,6 +116,11 @@ export function presented(
 ): Map<Path.Valid, Advertised> {
 	const { root = Path.empty(), keepAbove = false, shows = () => true } = options;
 	const out = new Map<Path.Valid, Advertised>();
+	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
+	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
+	// The wire also counts escaped `/`s while the previous release lives, which a request checks.
+	const at = Path.tryJoin(root, prefix);
+	if (at === undefined || Path.check(at) !== undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific
 	// tier, ranked across the prefixes its claims are filed at, each by its absolute filing.
 	const covering: Filed<Advertised>[] = [];
@@ -151,9 +147,8 @@ export function presented(
 		const best = suffix !== null ? firstEligible(candidates, (candidate) => shows(candidate, covered)) : undefined;
 		if (suffix !== null && best) out.set(suffix, best);
 	}
-	// Hashed on the absolute path requested, as a request for it resolves. A broadcast published
-	// above that path serves only its own, so a tier-mate that serves the path ranks ahead of it.
-	const at = Path.join(root, prefix);
+	// A broadcast published above the requested path serves only its own, so a tier-mate that
+	// serves the path ranks ahead of it.
 	const best = bestOfTier(at, covering, { serves: (entry) => !entry.candidate.exact || entry.prefix === at });
 	if (best) {
 		const snap = best.candidate;
@@ -292,16 +287,6 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
 	return out;
 }
 
-/** Whether the announced prefix's subtree overlaps `scope`. */
-export function scopeOverlaps(scope: Path.Pattern, prefix: Path.Valid): boolean {
-	return scope.overlaps(Path.Pattern.subtree(prefix));
-}
-
-/** What `scope` captures from an exact announced prefix, if it pins every wildcard. */
-export function scopeCaptures(scope: Path.Pattern, prefix: Path.Valid): Path.Pattern[] | undefined {
-	return scope.captures(Path.Pattern.literal(prefix));
-}
-
 /** A half-open run of group keys, `[start, end)`. */
 /**
  * What a fold of a reader's handed-out record judges by: the reader's budget, and the groups its
@@ -381,6 +366,15 @@ export interface Hole {
 /** A key never produced; see {@link Hole.skip}. */
 export function skipHole(): Hole {
 	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
+}
+
+/**
+ * The verdict a publisher gives with `error`: a drop, except that the reserved
+ * `StreamCode.Skip` code is a skip, as a lite-07 relay forwards it. Mirrors the Rust
+ * `Hole::given`.
+ */
+export function givenHole(error: Error): Hole {
+	return error instanceof StreamError && error.code === StreamCode.Skip ? skipHole() : { error };
 }
 
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
@@ -636,6 +630,14 @@ export interface ResumeShell {
 /** A drift policy a handed-out group keeps applying; see `hooks.expireGroup`. */
 export interface Expiry {
 	expired: () => boolean;
+	/** The budget in milliseconds the group is judged under, which a stale verdict names. */
+	budget?: () => number;
+	/**
+	 * Whether the group aged past `budget` milliseconds, held to the publisher's max age, as
+	 * {@link expired} judges its own: a range wanting it that long stops wanting it then. Arms a
+	 * wakeup on {@link changed} for when it would.
+	 */
+	aged?: (budget: number) => boolean;
 	changed: readonly Getter<unknown>[];
 }
 
@@ -730,6 +732,13 @@ export interface ResumeSource {
 	 */
 	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * The next skip any copy of the track declared, one the front served before too, that `report`
+	 * has yet to report, as it reports it.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined;
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.
@@ -787,6 +796,8 @@ export interface ResumeSource {
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
 	window(): Window;
+	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
+	covering(key: bigint): [bigint, number][];
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
 	/** Whether a route's copy serves the reader now. */
@@ -901,10 +912,18 @@ export const hooks: {
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
+	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
+	/** The next datagram with the key a legacy hop delivered it under, if one did. */
+	recvDatagramWire: (
+		consumer: datagram.Consumer,
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
+	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
@@ -965,7 +984,7 @@ export const hooks: {
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Producer.skipGroups`, returning the cached keys it left alone, which a skip naming a
+	 * `Requests.skipGroups`, returning the cached keys it left alone, which a skip naming a
 	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
@@ -974,6 +993,22 @@ export const hooks: {
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
+	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
+	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
+	 * owed nor skipped. Mirrors the Rust test-only `Producer::create_group`.
+	 */
+	createGroup: (producer: Producer, frame: Frame) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
 	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
@@ -1036,10 +1071,17 @@ export const hooks: {
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
 	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
 	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
 		producer: Producer,
-		served: { start?: bigint | null; requested?: bigint; resolved?: boolean; restated?: boolean },
+		served: {
+			start?: bigint | null;
+			requested?: bigint;
+			resolved?: boolean;
+			restated?: boolean;
+			feed?: readonly Run[];
+		},
 	) => void;
 	/**
 	 * Mark the start a pre-07 copy's wire subscription declared as placed afresh by an update since:
@@ -1196,6 +1238,14 @@ export const hooks: {
 	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
+	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
+	fillFloorSteps: (subscriber: Subscriber) => number;
+	/**
+	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
+	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
+	 * group it holds has yet to start, which may stop the walk lower.
+	 */
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1234,6 +1284,12 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	servingResolvedKeys: (subscriber: Subscriber, keys: readonly bigint[]) => (Resolved | undefined)[];
+	/**
+	 * The ranges of a subscriber covering group `key`, by key, each with how long in milliseconds it
+	 * keeps the group worth delivering once superseded: a range not yet placed may cover any group up
+	 * to its end. Mirrors the Rust `Subscriber::covering`; assigned by `track.ts`.
+	 */
+	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
 	/**
 	 * Where a live join a subscriber placed at `placed` starts under `budget` milliseconds, as a
 	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
@@ -1294,6 +1350,12 @@ export const hooks: {
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
 	/**
+	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
+	 * track's own fill handler answers past the live edge too. Mirrors the Rust
+	 * `Prefs::fetches`.
+	 */
+	fetches: (subscriber: Subscriber, fetches: boolean) => void;
+	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
 	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
@@ -1317,6 +1379,12 @@ export const hooks: {
 	deliveredRuns: (subscriber: Subscriber) => number;
 	/** How many runs a subscriber's record of what it reported holds. Tests only. */
 	reportedRuns: (subscriber: Subscriber) => number;
+	/**
+	 * Record `key` as final in `reported` when `subscriber` is already tracking drops, so a front's
+	 * copy coalesces each handed-out group with the skipped runs between them. Mirrors the Rust
+	 * `Subscriber::settle_if_dropping`.
+	 */
+	settleIfDropping: (subscriber: Subscriber, key: bigint) => void;
 	/** Whether the subscriber already handed out group `key`, or no longer expects it. */
 	handedOut: (subscriber: Subscriber, key: bigint) => boolean;
 	/**
@@ -1464,6 +1532,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1669,6 +1742,15 @@ export const hooks: {
 	datagramInfo: () => {
 		throw new Error("datagram module not loaded");
 	},
+	pendingDatagrams: () => {
+		throw new Error("datagram module not loaded");
+	},
+	writeDatagramWire: () => {
+		throw new Error("datagram module not loaded");
+	},
+	recvDatagramWire: () => {
+		throw new Error("datagram module not loaded");
+	},
 	observeDatagrams: () => {
 		throw new Error("datagram module not loaded");
 	},
@@ -1721,6 +1803,15 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	appendNext: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createGroup: () => {
+		throw new Error("track.ts not loaded");
+	},
+	appendEmpty: () => {
 		throw new Error("track.ts not loaded");
 	},
 	producerLargest: () => {
@@ -1787,6 +1878,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	servingResolvedKeys: () => {
+		throw new Error("track.ts not loaded");
+	},
+	servingCovering: () => {
 		throw new Error("track.ts not loaded");
 	},
 	joinStart: () => {
@@ -1885,6 +1979,12 @@ export const hooks: {
 	fillRuns: () => {
 		throw new Error("track.ts not loaded");
 	},
+	fillFloorSteps: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloor: () => {
+		throw new Error("track.ts not loaded");
+	},
 	askUnproven: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1924,6 +2024,9 @@ export const hooks: {
 	reportedRuns: () => {
 		throw new Error("track.ts not loaded");
 	},
+	settleIfDropping: () => {
+		throw new Error("track.ts not loaded");
+	},
 	handedOut: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1940,6 +2043,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	parked: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fetches: () => {
 		throw new Error("track.ts not loaded");
 	},
 	wholeGroups: () => {
@@ -2102,6 +2208,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	bindGroupTimed: () => {
+		throw new Error("group.ts not loaded");
+	},
+	keyGroup: () => {
 		throw new Error("group.ts not loaded");
 	},
 	limitGroup: () => {

@@ -27,7 +27,7 @@ pub use crate::lite::{CoverageBench, UpdateBench};
 use bytes::Bytes;
 
 use crate::{
-	Hops, Path, Pattern, broadcast, cache, coding,
+	Hops, Path, broadcast, cache, coding,
 	coding::{Decode, Decoder, Encode, Encoder, Form, varint},
 	frame, group, ietf, lite,
 	path::Relative,
@@ -252,7 +252,6 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("ietf", ietf_wire),
 	("varint", varint),
 	("path", path),
-	("pattern", pattern),
 	("ingest", ingest),
 	("request", request),
 	("session_lite", session_lite),
@@ -556,6 +555,12 @@ pub fn received(track: &track::Producer) {
 	track.received();
 }
 
+/// Declare the first group `track`'s live feed serves, as a subscriber session does on a
+/// SUBSCRIBE_START, for the tail and ranges benches.
+pub fn start_at(track: &mut track::Producer, key: u64) -> crate::Result<()> {
+	track.start_at(key)
+}
+
 /// `origin` as a session connected to the peer with hop id `peer` serves it, for the
 /// viewers bench.
 pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::Consumer {
@@ -607,7 +612,6 @@ pub fn replay(events: Vec<crate::origin::RouteEvent>) -> Vec<crate::announce::An
 pub fn announce(prefix: &str, cost: u64) -> crate::announce::Announce {
 	crate::announce::Announce {
 		prefix: crate::Path::new(prefix).unwrap(),
-		captures: None,
 		route: route_info([], cost, None),
 	}
 }
@@ -1251,7 +1255,7 @@ impl LiteSample {
 			.unwrap(),
 			Self::Datagram => lite::Datagram {
 				subscribe: 3,
-				sequence: 1_234,
+				sequence: Some(1_234),
 				timestamp: 1_234_567_890,
 				payload: bytes::Bytes::new(),
 			}
@@ -1446,6 +1450,7 @@ impl Default for Messages {
 				ranges: vec![lite::Range {
 					start: Some(lite::Anchor::Absolute(crate::track::Position::group(1_000))),
 					end: None,
+					..lite::Range::OPEN
 				}],
 				meta: false,
 			},
@@ -1458,6 +1463,7 @@ impl Default for Messages {
 				ranges: lite::RangeEdit::Replace(vec![lite::Range {
 					start: Some(lite::Anchor::Absolute(crate::track::Position::group(1_000))),
 					end: Some(lite::Anchor::Absolute(crate::track::Position::group(2_001))),
+					..lite::Range::OPEN
 				}]),
 			},
 			lite_start: lite::SubscribeResponse::Start(lite::SubscribeStart {
@@ -1702,6 +1708,8 @@ pub fn path(data: &[u8]) -> bool {
 			|| s.contains("//")
 		{
 			Err(crate::path::Error::EmptySegment)
+		} else if escaped_segments(s).len() > Path::MAX_PARTS && !s.is_empty() {
+			Err(crate::path::Error::TooDeep)
 		} else {
 			Ok(())
 		};
@@ -1751,7 +1759,8 @@ pub fn path(data: &[u8]) -> bool {
 	match target.join(&base) {
 		Ok(joined) => assert!(joined.has_prefix(&target), "join escaped its base"),
 		Err(_) => assert!(
-			target.len() + 1 + base.len() > Path::MAX_BYTES,
+			target.len() + 1 + base.len() > Path::MAX_BYTES
+				|| target.parts().count() + base.parts().count() > Path::MAX_PARTS,
 			"a join within the limit failed"
 		),
 	}
@@ -1814,55 +1823,6 @@ pub struct Seed {
 	pub kind: u8,
 	/// The bytes to feed the target.
 	pub data: Vec<u8>,
-}
-
-/// A pattern's text, a newline, and a path: the pattern algebra's invariants.
-///
-/// Parsing is the fixed point Display prints; a pattern contains and overlaps itself;
-/// rebasing at the path describes exactly what the pattern matches beneath it; and
-/// rooting at a literal path inverts rebasing.
-pub fn pattern(data: &[u8]) -> bool {
-	let Ok(text) = std::str::from_utf8(data) else {
-		return false;
-	};
-	let (pattern, path) = text.split_once('\n').unwrap_or((text, ""));
-	let Ok(pattern) = pattern.parse::<Pattern>() else {
-		return false;
-	};
-
-	assert_eq!(pattern.to_string(), pattern.as_str());
-	assert_eq!(
-		pattern.to_string().parse::<Pattern>().as_ref(),
-		Ok(&pattern),
-		"text is not canonical"
-	);
-	assert_eq!(
-		Pattern::new(pattern.segments().to_vec()).as_ref(),
-		Ok(&pattern),
-		"segments do not rebuild"
-	);
-	assert!(pattern.contains(&pattern) && pattern.overlaps(&pattern));
-	assert!(pattern.matches(pattern.head()) || !pattern.is_literal());
-
-	let rebased = pattern.rebase(path);
-	assert_eq!(
-		rebased.matches(""),
-		pattern.matches(path),
-		"rebase disagrees with matches at the root"
-	);
-	for member in rebased.iter() {
-		// Arbitrary roots may contain wildcard bytes or exceed the segment limit.
-		if let Ok(rooted) = member.rooted(path) {
-			assert!(
-				pattern.contains(&rooted),
-				"rebase produced a pattern outside the original"
-			);
-		}
-	}
-	if let Ok(rooted) = pattern.rooted(path) {
-		assert!(rooted.rebase(path).contains(&pattern), "rooted did not invert rebase");
-	}
-	true
 }
 
 /// Lite seeds whose envelope bytes the uniform sweep never forms, on the newest
@@ -2136,24 +2096,6 @@ pub fn seeds() -> Vec<Seed> {
 	] {
 		seeds.push(Seed {
 			target: "path",
-			kind: 0,
-			data: text.as_bytes().to_vec(),
-		});
-	}
-
-	for text in [
-		"**\na",
-		"**/a\na",
-		"a/*/**/b\na/x",
-		"**/*.hang\npid/cam.hang",
-		"foo.*.hang/**\nfoo.1.hang/x",
-		"*\n",
-		"\n",
-		"a/b\na/b",
-		"a*b*c\n",
-	] {
-		seeds.push(Seed {
-			target: "pattern",
 			kind: 0,
 			data: text.as_bytes().to_vec(),
 		});
@@ -2523,8 +2465,8 @@ mod tests {
 
 		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
 		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let entry = report
 			.traffic
 			.iter()

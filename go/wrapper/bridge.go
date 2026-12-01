@@ -9,6 +9,7 @@ import (
 // without exporting them.
 func init() {
 	bridge.BroadcastConsumer = func(v any) *ffi.MoqBroadcastConsumer { return v.(*BroadcastConsumer).inner }
+	bridge.NewBroadcastConsumer = func(inner *ffi.MoqBroadcastConsumer) any { return &BroadcastConsumer{inner: inner} }
 	bridge.TrackRequest = func(v any) *ffi.MoqTrackRequest { return v.(*TrackRequest).inner }
 	bridge.Subscription = func(v any) (*ffi.MoqSubscription, error) { return subscriptionFFI(v.(*Subscription)) }
 	bridge.Delay = func(v any) (ffi.MoqDelay, error) { return v.(Delay).ffi() }
@@ -20,5 +21,4 @@ func init() {
 	bridge.TrackDemand = func(inner *ffi.MoqTrackDemand) any { return &TrackDemand{inner: inner} }
 	bridge.Allocator = func(v any) *ffi.MoqAllocator { return v.(*Allocator).inner }
 	bridge.Reservation = func(inner *ffi.MoqReservation) any { return &Reservation{inner: inner} }
-	bridge.VideoDecodedFrame = func(inner *ffi.MoqVideoDecodedFrame) any { return &VideoDecodedFrame{inner: inner} }
 }

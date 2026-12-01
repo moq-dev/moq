@@ -24,6 +24,8 @@
 
 mod diff;
 mod merge;
+#[cfg(test)]
+mod on_demand;
 mod refresh;
 pub mod snapshot;
 mod state;

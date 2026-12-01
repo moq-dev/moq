@@ -107,7 +107,7 @@ function createDatagrams(
 	} else {
 		const existing = state.datagrams.get(name);
 		if (existing?.closed.peek() === undefined && existing) return undefined;
-		producer = new datagram.Producer(name).accept(info);
+		producer = new datagram.Producer(name, info);
 		state.datagrams.set(name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
@@ -126,7 +126,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
-	const producer = new datagram.Producer(name);
+	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
 		producer.abort(new NotFound(`datagram track ${name}`));
@@ -342,17 +342,9 @@ async function fetchGroup(
 	meta = false,
 ): Promise<GroupConsumer> {
 	options.signal?.throwIfAborted();
-	const subscriber = subscribe(
-		state,
-		name,
-		{
-			...track.Subscription.default(),
-			priority: options.priority,
-			ranges: [{ start: key, end: key }],
-			placed: new Map([[0, key]]),
-		},
-		meta,
-	);
+	const range: track.Range = { start: key, end: key };
+	if (options.priority !== undefined) range.priority = options.priority;
+	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
 	// The lite publisher serving a FETCH from a later frame takes a copy holding that frame on.
 	hooks.fetchFrom(subscriber, (options as FetchFrom).frameStart);
 	try {
@@ -468,6 +460,7 @@ export class Producer {
 	constructor() {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
@@ -475,6 +468,7 @@ export class Producer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => listTracks(this.#state.listing, owner),
@@ -636,6 +630,7 @@ export class Consumer {
 		this.#state.consumers++;
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
@@ -643,6 +638,7 @@ export class Consumer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => this.#tracks(owner),

@@ -2,7 +2,7 @@
 //!
 //! A datagram track is a `moq-net` [datagram track](moq_net::datagram) under the physical name of
 //! its semantic name, independent of any stream track of that name. Each datagram is sealed under
-//! the name's datagram key at its own sequence, with frame 0.
+//! the name's datagram key at its timestamp, with frame 0, as a group is at its start.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -19,10 +19,8 @@ use crate::window::DatagramWindow;
 /// A decrypted datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
-	/// The datagram track's own sequence.
-	pub sequence: u64,
-	/// Presentation timestamp, or [`moq_net::Timestamp::unscaled`] at the sequence when the
-	/// track is scale-less.
+	/// The datagram's key: its presentation timestamp, or a bare
+	/// [`moq_net::Timestamp::unscaled`] key when the track is scale-less.
 	pub timestamp: moq_net::Timestamp,
 	/// Decrypted application bytes.
 	pub plaintext: Bytes,
@@ -35,32 +33,32 @@ pub enum Event {
 	Datagram(Datagram),
 	/// The datagram failed to authenticate; dropped, track continues.
 	Authentication {
-		/// Sequence of the rejected datagram.
-		sequence: u64,
+		/// Timestamp value of the rejected datagram.
+		timestamp: u64,
 	},
-	/// Sequence already opened inside the retained window; dropped, track continues.
+	/// Timestamp already opened inside the retained window; dropped, track continues.
 	Duplicate {
-		/// Sequence of the duplicate datagram.
-		sequence: u64,
+		/// Timestamp value of the duplicate datagram.
+		timestamp: u64,
 	},
-	/// The sequence is above `2^53-1`; dropped, track continues.
+	/// The timestamp value is above `2^53-1`; dropped, track continues.
 	Identity {
-		/// Sequence of the rejected datagram.
-		sequence: u64,
+		/// Timestamp value of the rejected datagram.
+		timestamp: u64,
 	},
 	/// The payload is shorter than the tag or longer than the datagram cap; dropped, track continues.
 	Oversize {
-		/// Sequence of the rejected datagram.
-		sequence: u64,
+		/// Timestamp value of the rejected datagram.
+		timestamp: u64,
 	},
 }
 
 /// Exclusive producer for one physical datagram track.
 ///
-/// Uses the datagram key and the datagram sequences of its semantic name, shared with every
+/// Uses the datagram key and the datagram timestamps of its semantic name, shared with every
 /// datagram producer of that name under the generation and independent of its stream track.
-/// Sequences are allocated monotonically, so a re-created or re-served name resumes above
-/// every sequence allocated before; reuse and exhaustion are refused before encryption.
+/// Timestamps must rise, so a re-created or re-served name resumes above every timestamp
+/// written before; reuse and exhaustion are refused before encryption.
 pub struct Producer {
 	inner: moq_net::datagram::Producer,
 	claim: Claim,
@@ -76,55 +74,31 @@ impl Producer {
 		self.inner.name()
 	}
 
-	/// Encrypt `plaintext` at the next sequence and send it, returning that sequence.
+	/// Encrypt `plaintext` at `timestamp`, which must be above every timestamp this name's
+	/// datagram tracks wrote under the generation, and send it.
 	///
-	/// A scale-less track has no time, so there `timestamp` is
-	/// [`unscaled`](moq_net::Timestamp::unscaled) at the sequence to write, as with
-	/// [`insert`](Self::insert).
-	///
-	/// # Errors
-	///
-	/// Same as [`Self::insert`], except [`Error::Reuse`] on a timed track.
-	pub fn append(&mut self, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<u64> {
-		let sequence = timestamp.scale().is_none().then(|| timestamp.value());
-		self.write(sequence, timestamp, plaintext)
-	}
-
-	/// Encrypt `plaintext` at an explicit sequence, which must be above every sequence this
-	/// name's datagram tracks allocated under the generation, and send it.
-	///
+	/// The timestamp's value is the datagram's key, as a group's start is, and its nonce.
 	/// Plaintext is capped at [`MAX_DATAGRAM_PLAINTEXT`](crate::MAX_DATAGRAM_PLAINTEXT).
-	/// A predictable failure is refused before the sequence is allocated; once
-	/// encrypted, the identity is spent even if the net write fails.
+	/// A predictable failure is refused before the key is spent; once encrypted, the
+	/// identity is spent even if the net write fails.
 	///
 	/// # Errors
 	///
-	/// [`Error::Reuse`] if `sequence` was already allocated, [`Error::Identity`],
-	/// [`Error::Exhausted`], [`Error::Oversize`], or a net write error.
-	pub fn insert(&mut self, sequence: u64, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<()> {
-		self.write(Some(sequence), timestamp, plaintext)?;
-		Ok(())
-	}
-
-	fn write(&mut self, sequence: Option<u64>, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<u64> {
-		// Checked before the sequence is spent.
+	/// [`Error::Reuse`] if the timestamp was not above every earlier one, [`Error::Identity`]
+	/// if its value is above `2^53-1`, [`Error::Exhausted`], [`Error::Oversize`], or a net
+	/// write error.
+	pub fn write(&mut self, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<()> {
+		// Checked before the key is spent.
 		let timestamp = self.inner.info().rescale(timestamp)?;
-		if timestamp.scale().is_none() && sequence != Some(timestamp.value()) {
-			return Err(moq_net::Error::TimestampMismatch.into());
-		}
-		let (sequence, payload) = self.claim.allocate(sequence, |sequence| {
+		let (_, payload) = self.claim.allocate(Some(timestamp.value()), |key| {
 			self.claim
 				.key
 				.lock()
 				.expect("track key")
-				.protect(sequence, 0, plaintext, MAX_DATAGRAM_PAYLOAD)
+				.protect(key, 0, plaintext, MAX_DATAGRAM_PAYLOAD)
 		})?;
-		self.inner.insert(moq_net::datagram::Datagram {
-			sequence,
-			timestamp,
-			payload,
-		})?;
-		Ok(sequence)
+		self.inner.write(moq_net::datagram::Datagram::new(timestamp, payload))?;
+		Ok(())
 	}
 
 	/// The highest priority among the track's subscribers, or `None` when it has none, so a
@@ -146,7 +120,7 @@ impl Producer {
 
 	/// Abort the track, consuming the handle.
 	pub fn abort(self) {
-		self.inner.abort(moq_net::Error::Cancel);
+		self.inner.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[cfg(test)]
@@ -256,27 +230,26 @@ impl Consumer {
 		let Some(datagram) = ready!(self.inner.poll_recv(waiter)?) else {
 			return Poll::Ready(Ok(None));
 		};
-		let sequence = datagram.sequence;
-		if self.window.is_duplicate(sequence) {
-			return Poll::Ready(Ok(Some(Event::Duplicate { sequence })));
+		let timestamp = datagram.timestamp.value();
+		if self.window.is_duplicate(timestamp) {
+			return Poll::Ready(Ok(Some(Event::Duplicate { timestamp })));
 		}
 		let opened = self
 			.key
 			.lock()
 			.expect("track key")
-			.open(sequence, 0, &datagram.payload, MAX_DATAGRAM_PAYLOAD);
+			.open(timestamp, 0, &datagram.payload, MAX_DATAGRAM_PAYLOAD);
 		let event = match opened {
 			Ok(plaintext) => {
-				self.window.mark(sequence);
+				self.window.mark(timestamp);
 				Event::Datagram(Datagram {
-					sequence,
 					timestamp: datagram.timestamp,
 					plaintext,
 				})
 			}
-			Err(Error::Authentication) => Event::Authentication { sequence },
-			Err(Error::Identity) => Event::Identity { sequence },
-			Err(Error::Oversize) => Event::Oversize { sequence },
+			Err(Error::Authentication) => Event::Authentication { timestamp },
+			Err(Error::Identity) => Event::Identity { timestamp },
+			Err(Error::Oversize) => Event::Oversize { timestamp },
 			Err(err) => return Poll::Ready(Err(err)),
 		};
 		Poll::Ready(Ok(Some(event)))

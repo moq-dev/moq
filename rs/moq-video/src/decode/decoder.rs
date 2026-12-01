@@ -29,14 +29,14 @@ use hang::catalog::{AV1, Container, VP9, VideoCodec, VideoConfig};
 use moq_mux::codec::{annexb, h264, h265};
 use moq_net::Timestamp;
 
-use super::backend::{self, Backend, Codec};
+use super::backend::{self, Codec};
 use crate::{Color, Error, Frame, Output, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind {
+pub enum Backend {
 	/// Prefer a platform hardware decoder, falling back to enabled software.
 	#[default]
 	Auto,
@@ -60,7 +60,7 @@ pub enum Kind {
 #[non_exhaustive]
 pub struct Config {
 	/// Which backend to use.
-	pub kind: Kind,
+	pub backend: Backend,
 	/// Where decoded pictures live.
 	///
 	/// [`Output::Native`] hands back whatever the backend decoded into: a
@@ -163,7 +163,7 @@ const SWITCHES: usize = 32;
 /// }
 /// ```
 pub struct Decoder {
-	backend: Box<dyn Backend>,
+	backend: Box<dyn backend::Backend>,
 	codec: Codec,
 	conversion: Conversion,
 	output: Output,
@@ -377,7 +377,7 @@ impl Decoder {
 		if let Some(color) = self.color {
 			surface.label(color);
 		}
-		Ok(Frame::new(surface, frame.timestamp))
+		Ok(Frame::new(frame.timestamp, surface))
 	}
 
 	/// Submit one container frame and collect everything it readied.
@@ -526,7 +526,7 @@ mod tests {
 	use moq_net::Timestamp;
 
 	use super::backend::{self, Codec, probe};
-	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 	use crate::{Frame, Surface};
 
@@ -535,7 +535,7 @@ mod tests {
 	fn flat_frame(index: u64, level: u8, size: crate::Size) -> Frame {
 		let rgba = vec![level; size.pixels() as usize * 4];
 		let surface = Surface::rgba(&rgba, size).unwrap();
-		Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+		Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface)
 	}
 
 	/// The `index`th frame of a mid-gray 320x240 stream, at 30fps.
@@ -570,19 +570,25 @@ mod tests {
 		assert_eq!(decoder.name(), expect_name);
 
 		let mut decoded = Vec::new();
+		let mut decode = |encoded: crate::encode::Encoded| {
+			decoded.extend(
+				decoder
+					.decode_all(encoded.payload, encoded.timestamp, encoded.keyframe)
+					.unwrap(),
+			);
+		};
 		for i in 0..10u64 {
-			let keyframe = i == 0;
-			if keyframe {
+			if i == 0 {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
 			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
-				decoded.extend(
-					decoder
-						.decode_all(encoded.payload, encoded.timestamp, keyframe)
-						.unwrap(),
-				);
+				decode(encoded);
 			}
+		}
+		// A pipelined encoder (MediaCodec) still holds the last frames.
+		for encoded in encoder.flush_all().unwrap() {
+			decode(encoded);
 		}
 		decoded.extend(decoder.flush_all().unwrap());
 
@@ -606,9 +612,9 @@ mod tests {
 	}
 
 	/// A decoder config selecting one backend by kind.
-	fn decode_config(kind: super::Kind) -> super::Config {
+	fn decode_config(kind: super::Backend) -> super::Config {
 		super::Config {
-			kind,
+			backend: kind,
 			..super::Config::new()
 		}
 	}
@@ -617,7 +623,7 @@ mod tests {
 	/// An openh264 (software H.264) encoder for a `size` test stream at 30fps.
 	fn h264_software_encoder(size: crate::Size) -> Encoder {
 		Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("openh264 encoder")
@@ -632,7 +638,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn openh264_round_trip() {
 		let decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Kind::Software)).expect("openh264 decoder");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
 	}
 
@@ -653,7 +659,7 @@ mod tests {
 		assert_eq!(catalog.codec.to_string(), "avc1.640028");
 		assert!(catalog.description.is_none());
 
-		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software))
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software))
 			.expect("a description-less avc1 track opens rather than erroring");
 		assert!(
 			matches!(decoder.conversion, super::Conversion::Passthrough),
@@ -725,7 +731,7 @@ mod tests {
 		// configurationVersion, profile, compatibility, level, 4-byte lengths, no SPS, no PPS.
 		catalog.description = Some(bytes::Bytes::from_static(&[0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe0, 0x00]));
 
-		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software)).unwrap();
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software)).unwrap();
 		let mut encoder = h264_software_encoder(gray_size());
 		let mut decoded = Vec::new();
 		for i in 0..5u64 {
@@ -752,7 +758,7 @@ mod tests {
 	#[tokio::test]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
 		let mut source_catalog =
 			moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), moq_mux::catalog::Config::default())
@@ -772,7 +778,7 @@ mod tests {
 			.insert("video".to_string(), config);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
 			.write(moq_mux::container::Frame {
@@ -824,7 +830,7 @@ mod tests {
 			.await
 			.unwrap();
 		let mut track =
-			moq_mux::container::Consumer::new(track, moq_mux::catalog::hang::Container::try_from(config).unwrap());
+			moq_mux::container::Consumer::new(track, moq_mux::catalog::hang::Wire::try_from(config).unwrap());
 		let sample = loop {
 			let read = track.read().await.unwrap().expect("an imported sample");
 			if let moq_mux::container::Read::Frame { frame, .. } = read {
@@ -833,8 +839,11 @@ mod tests {
 		};
 		assert!(sample.keyframe);
 
-		let decoder =
-			super::Decoder::new(config, &decode_config(super::Kind::Named(probe::BUFFERED_NAME.into()))).unwrap();
+		let decoder = super::Decoder::new(
+			config,
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
+		)
+		.unwrap();
 		let access_unit = decoder
 			.conversion
 			.access_unit(&sample.payload, sample.keyframe)
@@ -907,7 +916,7 @@ mod tests {
 
 		let decoder = super::Decoder::new(
 			&catalog,
-			&decode_config(super::Kind::Named(probe::BUFFERED_NAME.into())),
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
 		)
 		.unwrap();
 		let access_unit = decoder.conversion.access_unit(&sample, true).unwrap();
@@ -921,7 +930,7 @@ mod tests {
 	fn hvc1_without_a_record_is_annexb() {
 		let decoder = super::Decoder::new(
 			&hev1_catalog(false),
-			&decode_config(super::Kind::Named(probe::BUFFERED_NAME.into())),
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
 		)
 		.unwrap();
 		let keyframe = hevc_keyframe();
@@ -936,7 +945,7 @@ mod tests {
 		catalog.container = hang::catalog::Container::Cmaf {
 			init: bytes::Bytes::new(),
 		};
-		let config = decode_config(super::Kind::Named(probe::BUFFERED_NAME.into()));
+		let config = decode_config(super::Backend::Named(probe::BUFFERED_NAME.into()));
 		assert!(super::Decoder::new(&catalog, &config).is_err());
 	}
 
@@ -951,7 +960,7 @@ mod tests {
 		let size = crate::Size::new(64, 64);
 		let keyframe = |color: Color| {
 			let mut encoder = Encoder::new(&EncodeConfig {
-				kind: EncodeKind::Software,
+				backend: EncodeBackend::Software,
 				color: Some(color),
 				..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			})
@@ -959,8 +968,8 @@ mod tests {
 			encoder.cut().unwrap();
 			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
 			let frame = Frame::new(
-				Surface::I420(i420.with_color(color)),
 				Timestamp::from_micros(0).unwrap(),
+				Surface::I420(i420.with_color(color)),
 			);
 			encoder.encode_all(&frame).unwrap().remove(0).payload
 		};
@@ -969,7 +978,7 @@ mod tests {
 			Timestamp::from_micros(33_333).unwrap(),
 		);
 
-		let kind = super::Kind::Named(probe::BUFFERED_NAME.into());
+		let kind = super::Backend::Named(probe::BUFFERED_NAME.into());
 		let mut decoder = super::Decoder::new(&probe_catalog(), &decode_config(kind)).unwrap();
 		assert!(
 			decoder
@@ -1002,7 +1011,7 @@ mod tests {
 		});
 		catalog.coded_width = Some(64);
 		catalog.coded_height = Some(64);
-		let kind = super::Kind::Named(probe::HOLDING_NAME.into());
+		let kind = super::Backend::Named(probe::HOLDING_NAME.into());
 		let mut decoder = super::Decoder::new(&catalog, &decode_config(kind)).unwrap();
 		let keyframe = |index: u64| {
 			let sps = match index % 2 {
@@ -1041,7 +1050,7 @@ mod tests {
 			let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::VP9 { bit_depth: 8, ..vp9 });
 			catalog.coded_width = Some(640);
 			catalog.coded_height = Some(480);
-			let kind = super::Kind::Named(probe::BUFFERED_NAME.into());
+			let kind = super::Backend::Named(probe::BUFFERED_NAME.into());
 			let mut decoder = super::Decoder::new(&catalog, &decode_config(kind)).unwrap();
 			let payload = bytes::Bytes::from_static(&[0]);
 			decoder
@@ -1070,7 +1079,7 @@ mod tests {
 	/// deltas behind it never reach a codec holding no reference for them.
 	#[test]
 	fn a_keyframe_that_fails_to_decode_keeps_the_gate_closed() {
-		let kind = super::Kind::Named(probe::IMMEDIATE_NAME.into());
+		let kind = super::Backend::Named(probe::IMMEDIATE_NAME.into());
 		let mut decoder = super::Decoder::new(&probe_catalog(), &decode_config(kind)).unwrap();
 		let at = |micros| Timestamp::from_micros(micros).unwrap();
 
@@ -1102,7 +1111,7 @@ mod tests {
 	/// `scale_hint`, and the frame it decodes one access unit to.
 	fn decode_native(output: crate::Output, scale_hint: Option<crate::Size>) -> Frame {
 		let config = super::Config {
-			kind: super::Kind::Named(probe::NATIVE_NAME.into()),
+			backend: super::Backend::Named(probe::NATIVE_NAME.into()),
 			output,
 			scale_hint,
 			..Default::default()
@@ -1210,7 +1219,7 @@ mod tests {
 	fn odd_scale_hint_is_refused() {
 		let _probe = probe::native_exclusive();
 		let config = super::Config {
-			kind: super::Kind::Named(probe::NATIVE_NAME.into()),
+			backend: super::Backend::Named(probe::NATIVE_NAME.into()),
 			scale_hint: Some(crate::Size::new(161, 121)),
 			..super::Config::new()
 		};
@@ -1230,7 +1239,7 @@ mod tests {
 	#[test]
 	fn av1_is_supported_by_hardware_only() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
-		let config = decode_config(super::Kind::Software);
+		let config = decode_config(super::Backend::Software);
 		let Err(err) = super::Decoder::new(&catalog, &config) else {
 			panic!("software AV1 decode unexpectedly opened");
 		};
@@ -1244,7 +1253,7 @@ mod tests {
 			..hang::catalog::AV1::default()
 		};
 		let catalog = hang::catalog::VideoConfig::new(av1);
-		let config = decode_config(super::Kind::Auto);
+		let config = decode_config(super::Backend::Auto);
 		let Err(err) = super::Decoder::new(&catalog, &config) else {
 			panic!("10-bit AV1 decode unexpectedly opened");
 		};
@@ -1256,10 +1265,39 @@ mod tests {
 	fn videotoolbox_round_trip() {
 		let decoder = backend::open(
 			&Codec::H264.into(),
-			&decode_config(super::Kind::Named("videotoolbox".into())),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
 		)
 		.expect("videotoolbox decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
+	}
+
+	/// With the OpenH264 fallback compiled in beside the platform's hardware
+	/// codec, automatic selection opens the hardware one to encode and to decode.
+	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
+	#[cfg_attr(
+		target_os = "android",
+		ignore = "needs an Android device or emulator: just rs android-test"
+	)]
+	#[test]
+	fn auto_prefers_hardware_over_openh264() {
+		let hardware = if cfg!(target_os = "android") {
+			"mediacodec"
+		} else {
+			"videotoolbox"
+		};
+		// The fallback opens here, so passing it over below is selection's choice.
+		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
+
+		let size = gray_size();
+		let encoder = Encoder::new(&EncodeConfig::new(
+			size.width,
+			size.height,
+			crate::FrameRate::new(30, 1).unwrap(),
+		))
+		.expect("an automatic encoder");
+		assert_eq!(encoder.name(), hardware);
+		let decoder = backend::open(&Codec::H264.into(), &super::Config::new()).expect("an automatic decoder");
+		round_trip(encoder, decoder, hardware);
 	}
 
 	/// Encode `count` gray frames and decode them, returning the decoded pictures.
@@ -1269,7 +1307,7 @@ mod tests {
 		let mut encoder = h264_software_encoder(gray_size());
 		let mut decoder = backend::open(
 			&Codec::H264.into(),
-			&decode_config(super::Kind::Named("videotoolbox".into())),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
 		)
 		.expect("videotoolbox decoder");
 
@@ -1331,7 +1369,7 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("videotoolbox".into()),
+			backend: EncodeBackend::Named("videotoolbox".into()),
 			..EncodeConfig::new(160, 120, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
@@ -1359,7 +1397,7 @@ mod tests {
 	#[test]
 	fn videotoolbox_hevc_round_trip() {
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("videotoolbox".into()),
+			backend: EncodeBackend::Named("videotoolbox".into()),
 			codec: crate::encode::Codec::H265,
 			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		});
@@ -1369,7 +1407,7 @@ mod tests {
 		};
 		let decoder = backend::open(
 			&Codec::H265.into(),
-			&decode_config(super::Kind::Named("videotoolbox".into())),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
 		)
 		.expect("videotoolbox H.265 decoder");
 		round_trip(encoder, decoder, "videotoolbox");
@@ -1382,7 +1420,7 @@ mod tests {
 	#[test]
 	fn vaapi_hevc_round_trip() {
 		let encoder = match Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("vaapi".into()),
+			backend: EncodeBackend::Named("vaapi".into()),
 			codec: crate::encode::Codec::H265,
 			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		}) {
@@ -1393,8 +1431,11 @@ mod tests {
 				return;
 			}
 		};
-		let decoder = backend::open(&Codec::H265.into(), &decode_config(super::Kind::Named("vaapi".into())))
-			.expect("a VA-API H.265 decoder beside the encoder");
+		let decoder = backend::open(
+			&Codec::H265.into(),
+			&decode_config(super::Backend::Named("vaapi".into())),
+		)
+		.expect("a VA-API H.265 decoder beside the encoder");
 		round_trip(encoder, decoder, "vaapi");
 	}
 
@@ -1405,7 +1446,7 @@ mod tests {
 		// rather than fail: CI runners are often headless.
 		let Ok(decoder) = backend::open(
 			&Codec::H264.into(),
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		) else {
 			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
 			return;
@@ -1436,7 +1477,7 @@ mod tests {
 		let mut encoder = h264_software_encoder(size);
 		let decoder = backend::open(
 			&Codec::H264.into(),
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		);
 		let Ok(mut decoder) = decoder else {
 			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
@@ -1577,7 +1618,7 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
+			backend: EncodeBackend::Named("mediafoundation".into()),
 			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
@@ -1601,7 +1642,7 @@ mod tests {
 		// Back to pixels through the software decoder, so this leans on nothing the
 		// hardware path just did.
 		let mut decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Kind::Software)).expect("openh264 decoder");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		let mut out = Vec::new();
 		for (i, encoded) in reencoded.iter().enumerate() {
 			out.extend(
@@ -1663,7 +1704,7 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
+			backend: EncodeBackend::Named("mediafoundation".into()),
 			..EncodeConfig::new(target.width, target.height, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
@@ -1691,7 +1732,7 @@ mod tests {
 	#[test]
 	fn mediafoundation_hevc_round_trip() {
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
+			backend: EncodeBackend::Named("mediafoundation".into()),
 			codec: crate::encode::Codec::H265,
 			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		});
@@ -1701,7 +1742,7 @@ mod tests {
 		};
 		let Ok(decoder) = backend::open(
 			&Codec::H265.into(),
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		) else {
 			eprintln!("skipping: no Media Foundation H.265 hardware decoder available");
 			return;

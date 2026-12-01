@@ -26,6 +26,11 @@
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
 //! [`totals_track`], [`presence_track`], and [`prefix_track`].
+//! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
+//! the time of the publish that opened it, so a presence or prefix track held again keeps its
+//! name and opens past every group an earlier hold wrote. A hold drops the keys below its first
+//! group as not found rather than skipping them, since a relay may still serve an earlier hold's
+//! groups there.
 //!
 //! Each bucket of leading broadcast-path segments is a compressed
 //! `<bucket>/bucket.<epoch>.json` track of [`BucketFrame`]s, one per counter run, carrying the bucket's per-path
@@ -100,12 +105,48 @@ pub struct Usage {
 	pub publisher: Traffic,
 	/// Ingress: what this node received.
 	pub subscriber: Traffic,
+	/// When each side began holding the path announced, on a bucket's path while
+	/// it does. Absent from a rollup, and from a relay that predates the field.
+	#[serde(skip_serializing_if = "Announced::is_empty")]
+	pub announced: Announced,
 }
 
 impl Usage {
+	/// Sum the counters, keeping the earliest start each side holds.
 	pub(crate) fn add(&mut self, other: Usage) {
 		self.publisher.add(other.publisher);
 		self.subscriber.add(other.subscriber);
+		self.announced.add(other.announced);
+	}
+}
+
+/// When each side of a path began holding it announced, in Unix milliseconds: the
+/// moment its held announcements last rose from none, so a broadcast announced
+/// again after a gap starts over while overlapping announcements keep one start.
+/// A side that holds none is absent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the path to a peer.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub publisher: Option<u64>,
+	/// Ingress: since when a peer has announced the path to this node.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subscriber: Option<u64>,
+}
+
+impl Announced {
+	/// Whether neither side holds the path announced.
+	pub fn is_empty(&self) -> bool {
+		self.publisher.is_none() && self.subscriber.is_none()
+	}
+
+	/// Keep the earliest start each side holds.
+	pub(crate) fn add(&mut self, other: Announced) {
+		let earliest = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+		self.publisher = earliest(self.publisher, other.publisher);
+		self.subscriber = earliest(self.subscriber, other.subscriber);
 	}
 }
 
@@ -178,18 +219,21 @@ const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
 
 /// The totals track name: `totals.json`.
-pub fn totals_track() -> String {
-	TOTALS.to_string()
+pub const fn totals_track() -> &'static str {
+	TOTALS
 }
 
 /// The presence track name for a stats label: `<label>/presence.json`, or
-/// `presence.json` for the empty label. Served only while requested.
+/// `presence.json` for the empty label. Served only while requested, and keyed by
+/// wall-clock milliseconds: a hold opens its first group at the current time, past every
+/// group an earlier hold of the name wrote, and drops the keys below it as not found.
 pub fn presence_track(label: impl Into<Path>) -> String {
 	keyed_track(&label.into(), PRESENCE)
 }
 
 /// The prefix track name for a broadcast prefix: `<path>/prefix.json`, or
-/// `prefix.json` for the empty prefix. Served only while requested.
+/// `prefix.json` for the empty prefix. Served only while requested, and keyed by
+/// wall-clock milliseconds like [`presence_track`].
 pub fn prefix_track(path: impl Into<Path>) -> String {
 	keyed_track(&path.into(), PREFIX)
 }
@@ -332,6 +376,18 @@ pub enum Error {
 	/// An error decoding or encoding a stats frame.
 	#[error(transparent)]
 	Json(#[from] moq_json::Error),
+
+	/// A [`Producer`] was configured with a publish interval under a millisecond.
+	#[error("publish interval must be at least 1 ms")]
+	ShortInterval,
+
+	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
+	#[error("invalid stats prefix: {0}")]
+	InvalidPrefix(moq_net::path::Error),
+
+	/// An [`aggregate::Consumer`] was configured with a zero grace.
+	#[error("aggregate grace must be non-zero")]
+	ZeroGrace,
 }
 
 /// A [`Result`](std::result::Result) using this crate's [`Error`].

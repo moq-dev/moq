@@ -349,13 +349,13 @@ export function resolvesStart(version: Version): boolean {
 }
 
 /**
- * Whether a copy's fills stop at the start its publisher resolved from the budget. Lite-06
- * resolves the start but drops media time, so nothing judges a group below that start against a
- * reader's budget: a widened budget reaches lower groups through the feed's re-offer instead.
- * Mirrors the Rust `Version::fills_from_start`.
+ * Whether a copy's fills stop at the start its publisher resolved from the budget (lite-06) or
+ * pinned to the live edge (lite-05). Their copies are scale-less, so nothing judges a group below
+ * that start against a reader's budget: a widened budget reaches lower groups through the feed's
+ * re-offer instead. Mirrors the Rust `Version::fills_from_start`.
  */
 export function fillsFromStart(version: Version): boolean {
-	return resolvesStart(version) && !hasMediaTime(version);
+	return hasTrackStream(version) && !hasLargest(version);
 }
 
 /**
@@ -467,24 +467,6 @@ export function hasRefresh(version: Version): boolean {
 	}
 }
 
-/** Whether received frame timestamps are the publisher's media time. A released lite-05/06
- * publisher may stamp an untimed track's payloads with their send time, which a receiver cannot
- * tell from it, so it passes them through as the track's time without checking them for a rewind. */
-export function hasMediaTime(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
 /// The WebTransport subprotocol identifier for moq-lite.
 /// Version negotiation still happens via SETUP when this is used.
 export const ALPN = "moql";
@@ -579,6 +561,25 @@ export function hasGroupSpan(version: Version): boolean {
 }
 
 /**
+ * Whether an `OLD` SUBSCRIBE_DROP carries the `Max Age` its groups were judged stale under. Added in
+ * lite-07; before it a subscriber can't tell which reader a stale drop settles.
+ */
+export function hasJudgedDrop(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
  * Whether holes distinguish declared skips (SUBSCRIBE_DROP with error code SKIP) from drops
  * with an error code; added in lite-07. Earlier versions drop every hole without a distinct skip
  * code.
@@ -620,7 +621,7 @@ export function hasEndError(version: Version): boolean {
 /**
  * The timescale the wire carries for a track with `timescale`, or `undefined` when its frames
  * and datagrams carry no timestamp. Lite-05 and lite-06 always carry one, so an untimed track
- * declares milliseconds there and its payloads carry their group's start, or their sequence.
+ * declares milliseconds there and its frames and datagrams carry 0, which receivers drop.
  */
 export function wireTimescale(version: Version, timescale: Timescale | null | undefined): Timescale | undefined {
 	switch (version) {

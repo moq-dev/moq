@@ -55,7 +55,7 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 		frames_per_group,
 	} = video;
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let mut publishers = Vec::new();
@@ -69,7 +69,7 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 			.unwrap();
 		let config = h264::config(payload).unwrap();
 		let mut publisher = catalog
-			.video(track, moq_mux::catalog::hang::Container::Legacy(Kind::Video), config)
+			.video(track, moq_mux::catalog::hang::Wire::legacy(Kind::Video), config)
 			.unwrap();
 		for index in 0..frames {
 			publisher
@@ -162,7 +162,7 @@ struct Annexb {
 struct Imported {
 	_broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	_track: moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>,
+	_track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 }
 
 impl Annexb {

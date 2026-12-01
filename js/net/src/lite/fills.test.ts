@@ -23,7 +23,7 @@ const enc = new TextEncoder();
 async function missing(): Promise<{ broadcast: BroadcastProducer; track: Producer; fill: FillGroups; close(): void }> {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
-	const group = track.createGroup(4n);
+	const group = hooks.createEmpty(track, 4n);
 	group.writeFrame({ payload: enc.encode("live 4"), timestamp: Timestamp.unscaled(group.start) });
 	group.finish();
 	const requests = track.requests();
@@ -59,7 +59,6 @@ function recoveries() {
 		cancelled: boolean;
 		reading: boolean;
 		readingChanged: Signal<number>;
-		walk: Run[];
 	}[] = [];
 	const recover = (groups: Run, priority: number): RecoveryHandle => {
 		let finish!: (refused: Refused[]) => void;
@@ -80,13 +79,11 @@ function recoveries() {
 			cancelled: false,
 			reading: false,
 			readingChanged: new Signal(0),
-			walk: [] as Run[],
 		};
 		opened.push(entry);
 		return {
 			groups: () => entry.groups,
 			done,
-			walk: () => entry.walk,
 			takeRefused: () => soFar.splice(0),
 			changed,
 			readingChanged: entry.readingChanged,
@@ -122,13 +119,13 @@ test("range fills: a fill of more than one group joins the subscription's ranges
 test("range fills: a drained run goes once nobody reads", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
-	const arriving = track.createGroup(0n);
+	const arriving = hooks.createEmpty(track, 0n);
 	arriving.writeFrame({ payload: enc.encode("0"), timestamp: Timestamp.unscaled(0n) });
 	const reader = track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: null } }));
 	const { recover } = recoveries();
 	const fills = new RangeFills(track, Version.DRAFT_07, recover);
 	const tail = new Tail();
-	fills.ask = { groups: [{ start: 0n, end: 1n }], priority: 0 };
+	fills.ask = { groups: [{ start: 0n, end: 1n }], priority: 0, order: "ascending" };
 	expect(fills.poll(tail, true)).toBe(false);
 	expect(fills.isEmpty()).toBe(false);
 
@@ -141,63 +138,6 @@ test("range fills: a drained run goes once nobody reads", async () => {
 
 	fills.close();
 	broadcast.close();
-});
-
-// TEMPORARY MIGRATION, delete with `RecoveryHandle.walk`: behind a relay of the previous release a
-// lite-06 recovery stalls on keys that relay never accounts for, and the fill owing them goes to
-// FETCH instead. Mirrors the Rust `a_stalled_recovery_walks_its_keys`.
-test("range fills: a stalled recovery hands its fill to FETCH", async () => {
-	const peer = await missing();
-	const { opened, recover } = recoveries();
-	const fills = new RangeFills(peer.track, Version.DRAFT_06, recover);
-	fills.push(peer.fill);
-	fills.poll(new Tail(), true);
-	expect(opened.map((entry) => entry.groups)).toEqual([{ start: 0n, end: 4n }]);
-	expect(fills.takeWalks()).toEqual([]);
-
-	const stalled = defined(opened[0]);
-	stalled.walk = [{ start: 0n, end: 4n }];
-	stalled.finish([]);
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	fills.poll(new Tail(), true);
-	expect(fills.takeWalks()).toEqual([peer.fill]);
-	// The copy stays open for the FETCH as for a recovery.
-	expect(fills.recovering).toBe(true);
-	fills.walked();
-	expect(fills.recovering).toBe(false);
-	expect(fills.isEmpty()).toBe(true);
-	peer.close();
-});
-
-// TEMPORARY MIGRATION, delete with `RecoveryHandle.walk`: a fill handed to FETCH takes what the
-// recovery of the rest of its run refused in the same pass, such as the keys below that recovery's
-// START, which answer only the fills owing them and are not recorded on the copy.
-test("range fills: a walked fill takes a refusal from the same pass", async () => {
-	const peer = await missing();
-	const { opened, recover } = recoveries();
-	const fills = new RangeFills(peer.track, Version.DRAFT_06, recover);
-	fills.push(peer.fill);
-	fills.poll(new Tail(), true);
-	// The recovery stops past the first group that arrives, 1, and the rest of the run goes out on a
-	// second one.
-	const first = defined(opened[0]);
-	first.groups = { start: 0n, end: 2n };
-	fills.poll(new Tail(), true);
-	const rest = defined(opened[1]);
-	expect(rest.groups).toEqual({ start: 2n, end: 4n });
-
-	// The second starts at 3, and the first stalls, both before the next poll.
-	rest.refuse({ start: 2n, end: 3n, refusal: passing(new StreamError(StreamCode.NotFound)) });
-	first.walk = [{ start: 0n, end: 1n }];
-	first.finish([]);
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	fills.poll(new Tail(), true);
-	expect(fills.takeWalks()).toEqual([peer.fill]);
-	expect(peer.fill.isWanted(0n)).toBe(true);
-	expect(peer.fill.isWanted(2n)).toBe(false);
-	expect(peer.fill.isWanted(3n)).toBe(true);
-	fills.close();
-	peer.close();
 });
 
 // TEMPORARY MIGRATION, delete with `Stall`: progress in the tick the grace passes, before its timer's

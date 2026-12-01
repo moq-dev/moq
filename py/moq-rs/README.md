@@ -66,12 +66,9 @@ async def main():
             broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_init_bytes)
         )
 
-        # Write frames
-        # Audio has no keyframes, so `cut` is what gives it group boundaries.
+        # Write frames; audio closes a group (one QUIC stream) once it holds 100 ms.
         audio.write_frame(payload, timestamp=moq.Timestamp(0, 1_000))
-        audio.cut()
         audio.write_frame(payload, timestamp=moq.Timestamp(20, 1_000))
-        audio.cut()
 
         # Each route mints a fresh identity, so viewers see a restart as a new stream.
         route.announce()
@@ -92,8 +89,10 @@ import moq
 
 
 async def main():
-    async with moq.Server("127.0.0.1:4443", tls_generate=["localhost"]) as server:
-        route = server.route("hello", hidden=True)
+    # Serve every session from one origin; without one, each session gets its own.
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
+        route = origin.route("hello", hidden=True)
         track = route.broadcast.publish_track("events")
         route.announce()
         print(f"listening on https://{server.local_addr}")
@@ -109,7 +108,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Reject a request instead of accepting it with `await request.reject(403)`.
+Reject a request instead of accepting it with `await request.reject_unauthorized()`, or `await request.reject(code)` for an application error code.
 
 ### Advanced: Manual origin wiring
 
@@ -130,10 +129,10 @@ client = moq.Client(
 
 ### Connection
 
-- **`connect(url, *, bind=None, versions=(), timeout=None, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
-- **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay.
+- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
+- **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it.
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
-  - `timeout`, `race`, `resolution_delay`. Bound one connect attempt and pace Happy Eyeballs.
+  - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout_unlimited=True` waits forever) and pace Happy Eyeballs.
   - `tls=ClientTls(...)`. Certificate trust and the mTLS identity:
     - `insecure`. Skip certificate verification (local development only).
     - `roots`. PEM root certificate file path(s) to trust instead of the system roots.
@@ -141,26 +140,27 @@ client = moq.Client(
     - `fingerprints`. Hex SHA-256 fingerprint(s) to pin the peer's certificate to, the native equivalent of `serverCertificateHashes`. Accepts the values a server reports via `cert_fingerprints()`, so you can trust a self-signed certificate without `insecure=True`.
     - `cert`, `key`. Paired PEM certificate chain and private key paths for mTLS.
     - `host_name`. Verify the certificate against this name (SNI) instead of the URL's host.
-  - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout`, `keep_alive` (`timedelta(0)` uses the default), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client refuses to build.
+  - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`idle_timeout_unlimited=True` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
   - `websocket=WebSocketConfig(...)`. The fallback raced against QUIC: `enabled=False` turns it off, and `delay` is QUIC's head start.
-  - `once`, `backoff`. Redial with a `Backoff` when the transport drops; `once=True` dials once.
-  - `.session`. The connecting or connected `Session` (or `None` before entering / after exit).
-- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), max_streams=None, keylog=False, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
-  - `keylog`. Write TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` entering the server fails.
+  - `once`, `backoff`. Redial an established session with a `Backoff` when the transport drops; `once=True` dials once.
+  - `.session`. The established `Session` (or `None` before entering / after exit).
+- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
+  - `quic=QuicConfig(...)`. QUIC tuning, as for `Client`.
+  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer` to both to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).
   - `.cert_fingerprints()`. SHA-256 fingerprints of the configured TLS certificates, for `serverCertificateHashes` browser cert pinning.
-  - `.route(path, *, hidden=False, cost=0, identity=None, epoch=0) → Route`. Create a route owning a broadcast to fill at `.broadcast`. Create it `hidden` to fill it before `announce()` makes it discoverable and reachable; dropping or cancelling the route retracts it, and `.broadcast.close()` ends both.
 - **`Request`**. An incoming session, yielded by `async for request in server`.
   - `.url`, `.path`, `.query`, `.transport`. The query-free path is uniform across transports; the root or missing path is `""`. The encoded query may contain credentials.
-  - `await .accept(*, publish=None, consume=None) → Session`. Origins are captured when accept starts; None inherits the server default and a supplied origin replaces it. Pass fresh origins for isolation, or the same origin on both sides to share it. A second response raises `AlreadyResponded`; calls after cancel raise `Cancelled`. Complete the handshake (hold the result to keep the connection alive).
-  - `await .reject(code)`. Reject with an application error code; 401 and 403 map to unauthorized.
+  - `await .accept(*, publish=None, consume=None) → Session`. Origins are captured when accept starts; None inherits the server's origin (or the session's own when the server has none) and a supplied origin replaces it. A second response raises `AlreadyResponded`; calls after cancel raise `Cancelled`. Complete the handshake (hold the result to keep the connection alive).
+  - `await .reject(code)`. Reject with an application error code, sent verbatim.
+  - `await .reject_unauthorized()`. Reject as unauthorized: the credentials don't grant what the session asked for.
   - `.cancel()`. Cancel an in-flight `accept()`/`reject()` call.
-- **`Session`**. A connection, connecting or connected. Holding it keeps the connection alive; it is also an `async with` context manager that drains on a clean exit and cancels on an error.
+- **`Session`**. A connection. Holding it keeps the connection alive; it is also an `async with` context manager that drains on a clean exit and cancels on an error.
   - `await .closed()`. Wait until the session closes.
   - `.cancel(code)`, `session.shutdown()`. Cancel immediately, or request a drain now and await `session.closed()` for its result, including a delivery timeout after one second. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
   - `.publish() → OriginProducer`, `.consume() → OriginConsumer`. The wired origin sides.
   - `.stats() → ConnectionStats`. Snapshot RTT, bandwidth estimates, and byte/packet counters.
-  - `.state()` and `await .state_changed(after)`. Read one lifecycle snapshot and wait with its revision; reconnects share the same session, while, until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends it with that error.
+  - `.state()` and `await .state_changed(after)`. Read one lifecycle snapshot and wait with its revision; reconnects share the same session.
   - `.allocator() → Allocator`. Divide the send estimate between encoders and app-owned tracks.
   - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
   - `.grants() → GrantConsumer`. On `moq-lite-07-wip`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
@@ -171,19 +171,21 @@ client = moq.Client(
 
 - **`BroadcastProducer()`**. Create a broadcast to publish tracks into.
   - `.requests() → BroadcastRequests`
-  - `moq.video.Producer(media.CatalogProducer(broadcast), input, output, *, track=None, bandwidth=None)`. Encode raw video frames inside the binding.
+  - `await moq.video.Producer.open(media.CatalogProducer(broadcast), input, output, *, track=None, bandwidth=None)`. Encode raw video frames inside the binding. Its `write`, `cut`, `set_bitrate`, and `finish` are async: await each before the next (an overlapping call raises `Error.Busy`), and drop frames a capture source produces faster than that.
   - `moq.audio.Producer(media.CatalogProducer(broadcast), input, output, *, track=None, bandwidth=None)`. Encode raw PCM frames. A zero frame duration uses the codec's own frame.
   - `.close()` ends the broadcast for good; a second call is a no-op.
 - **`BroadcastRequests`**. Async source of tracks requested by subscribers.
-  - `await .requested_track() → TrackRequest`. Call `.accept()` on it for a `TrackProducer`, or `.reject(code)` to fail the subscriber.
-  - Async iterator yielding `TrackRequest`
+  - `await .requested_track() → TrackRequest | None`. Call `.accept()` on it for a `TrackProducer`, or `.reject(code)` to fail the subscriber. `None` once the broadcast closes.
+  - Async iterator yielding `TrackRequest`, ending when the broadcast closes
 - **`TrackProducer` / `GroupProducer`**. Write raw payloads with no codec parsing.
   - `.write_frame(payload, timestamp)` writes a payload with its capture time; on a scale-less track (no `timescale`) the timestamp is `Timestamp.unscaled(key)` at the frame's group key.
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
-  - `.create_group(start)` creates a sparse or replayed group at an explicit start.
-  - `.skip_groups(start, end)` (`TrackProducer`) declares groups `start` up to the exclusive `end` will never be produced, so readers move past them; creating one there then fails.
+  - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
+  - `.skip_to(end)` (`TrackProducer`) declares that no group below `end` it has not already produced ever will be, as an append at `end` would, so readers move past them; creating one there then fails.
+  - `.drop_to(end)` (`TrackProducer`) instead drops each such group as not found, saying nothing of whether it ever existed, so a relay still caching one keeps serving it; a drop is not final, so `TrackRequests.create_group` may create one again. A publisher re-created under a name an earlier one wrote uses it below its first group.
+  - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
   - `.finish()` ends at the live edge; the handle remains so `.abort(error_code)` can still run.
-  - `.finish_at(final_start)` declares the first group that will never be produced while leaving lower groups writable.
+  - `.finish_at(final_start)` declares the first group that will never be produced; lower groups stay writable through `.requests().create_group(...)`.
   - `.abort(error_code)` terminates the track or group with an application error.
   - `.largest() -> Position | None` (`TrackProducer`) reports the newest group written, at its newest frame. Datagrams are numbered apart from groups and never move it.
 
@@ -220,7 +222,7 @@ client = moq.Client(
 
 `media.TrackProducer.write_frame(payload, timestamp)` requires the caller's capture time as a
 `Timestamp`; returned `media.MediaFrame.timestamp` uses it too. `demand()` owns the track name and
-subscriber waits. `.cut()` / `.seek(start)` draw group boundaries; `.finish()` ends the import.
+subscriber waits. `.cut()` draws a group boundary; `.finish()` ends the import.
 
 ### Data
 
@@ -245,7 +247,7 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
   - `await .next_group() → GroupConsumer | None`. Start order; what the default iteration yields.
   - `await .recv_group() → GroupConsumer | None`. Arrival order, which may be out of start order; groups already held come in the subscription's group order, newest first unless it asks ascending. Prefer it when latency matters more than order.
   - `.groups_as_arrived()`. Async iterator over `recv_group()`.
-  - `.read_frame() -> Frame | None` returns the first frame of the next group. Empty groups are skipped; `None` is track EOF.
+  - `.read_frame() -> Frame | None` returns the first frame of the next group. Empty and failed groups are skipped; `None` is track EOF, and it raises only when the track ends with an error, or with `AlreadyCommitted` once the track was read with `recv_group()`.
   - `.info() → TrackInfo`
   - `.update(subscription)`. Change delivery priority, staleness, or group range after subscribing.
 - **`GroupConsumer`**. Async iterator of raw `Frame`s.
@@ -274,17 +276,17 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
   - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place.
   - `await .requested() → BroadcastRequest | None`, or async iteration. Call `.serve(consumer)` to answer with held content under the claim's continuous group starts, `.route(hidden=..., ...)` for the path's own route, which continues the claim's identity until the job ends and then moves the claim to a fresh one (unless either names an identity: a named claim lends none, and a named job keeps its own), or `.reject(code)` to fail the requester.
 - **`OriginConsumer`**. Discover broadcasts.
-  - `.announced(prefix, filter=None) → AnnounceConsumer` (async iterator of `AnnounceEvent`: `AnnounceEventPresent` or `AnnounceEventAbsent`, each carrying an `Announce` whose `.route.identity` names the stream; another identity taking a path over keeps it present, so `follow` the path to see that); `filter` is a pattern relative to the literal prefix, while each `Announce.prefix` stays origin-relative and `.captures` is a required list of wildcard matches, empty without wildcards
+  - `.announced(prefix) → AnnounceConsumer` (async iterator of `AnnounceEvent`: `AnnounceEventPresent` or `AnnounceEventAbsent`, each carrying an `Announce` whose `.route.identity` names the stream; another identity taking a path over keeps it present, so `follow` the path to see that); lists `prefix` and every path beneath it, while each `Announce.prefix` stays origin-relative
   - `.follow(path, identity=None) → Following` (awaitable, waits until something serves the path, then returns each stream that takes over, or `None` once the path goes offline; an `identity` follows only that stream)
   - `.request(path, identity=None) → BroadcastConsumer` (awaitable; owns discovery and resolves one stream, or raises once synced without a route; an `identity` refuses any other stream)
 
 ### Types
 
-- **`media.Catalog`**. `.audio: dict[str, Audio]`, `.video: dict[str, Video]`, `.display`, `.rotation`, `.flip`.
-- **`Timestamp`**. `.value: int` units at `.scale: int | None` units per second, exact at any scale such as 90 kHz. `Timestamp.unscaled(key)` has no scale: on a scale-less track it is a frame's group key or a datagram's sequence. `Timestamp.from_timedelta(duration)` is exact at microsecond scale; `.to_timedelta()` rounds down to a whole microsecond, and raises `ValueError` when unscaled. A write with a scale of 0 or past `2**62 - 1`, or a value past `2**61 - 1`, raises `Error.TimeOverflow`.
+- **`media.Catalog`**. `.audio: dict[str, Audio]`, `.video: dict[str, Video]`, `.display`, `.rotation`, `.flip`, `.sections: dict[str, str]` (JSON strings), and `.timestamp: Timestamp`, where on the media timeline it takes effect.
+- **`Timestamp`**. `.value: int` units at `.scale: int | None` units per second, exact at any scale such as 90 kHz. `Timestamp.unscaled(key)` has no scale: on a scale-less track it is a frame's group key or a datagram's key. `Timestamp.from_timedelta(duration)` is exact at microsecond scale; `.to_timedelta()` rounds down to a whole microsecond, and raises `ValueError` when unscaled. A write with a scale of 0 or past `2**62 - 1`, or a value past `2**61 - 1`, raises `Error.TimeOverflow`.
 - **`Frame`**. `.payload: bytes`, `.timestamp: Timestamp`. The unit of every write and every raw read; on a scale-less track the timestamp is `Timestamp.unscaled` at the group key.
 - **`media.MediaFrame`**. `.payload: bytes`, `.timestamp: Timestamp`, `.keyframe: bool`. The frame variant of a media read. `keyframe` marks a group start or video keyframe; for audio it is true only at a group start.
-- **`Datagram`**. `.sequence: int`, `.timestamp: Timestamp`, `.payload: bytes`; on a scale-less track the timestamp is `Timestamp.unscaled(sequence)`. Delivered only on datagram-capable transports with lite-05 or newer moq-lite.
+- **`Datagram`**. `.timestamp: Timestamp`, `.payload: bytes`; on a scale-less track the timestamp is a bare `Timestamp.unscaled(key)`. Delivered only on datagram-capable transports with lite-05 or newer moq-lite.
 - **`media.Audio`**. `.codec`, `.sample_rate`, `.channel_count`, `.bitrate`, `.enabled`, `.description`.
 - **`media.Video`**. `.codec`, `.coded: Dimensions`, `.display_aspect`, `.bitrate`, `.enabled`, `.framerate`, `.description`. A false `.enabled` means no frames are coming, so don't select the rendition.
 - **`Subscription`**. Subscriber delivery preferences: priority, staleness, and optional group range.
@@ -301,6 +303,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 - **`is_shutdown(err)`**. True for `Cancelled` and `Closed`, which arise from graceful shutdown rather than an actual failure. Use it to break out of an `async for` without treating the expected end-of-stream error as a problem.
 - **`is_auth(err)`**. True for `Unauthorized` (HTTP 401), `Forbidden` (HTTP 403), and `Expired` (a request token expired), and for a protocol Unauthorized, Expired, or MalformedAuthToken session close or track revocation. Retrying without new credentials won't help, so surface these rather than reconnect.
 - **`protocol_error(err)`**. The structured protocol failure (session or stream scope, verbatim wire code, known kind) when the peer sent one.
+- **`retry(err) → Retry | None`**. What to do after a request failed: `Retry.SAME` asks the same source again, `Retry.REROUTE` needs another route, and `Retry.NEVER` repeats on every attempt. `None` when `err` is not a moq `Error`. A session close answers `SAME` whatever its code, so check `is_auth` before reconnecting.
 
 ## See Also
 
@@ -311,10 +314,10 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 Create a separate live track with `broadcast.create_datagrams(name, info)` and subscribe
 with `broadcast.consume().datagrams(name)`. The `DatagramProducer` writes with
-`append(payload, timestamp=...)` (on a scale-less track, `Timestamp.unscaled(sequence)` writes at that
-sequence) or `insert(Datagram(...))`, and the `DatagramConsumer`
+`write(payload, timestamp)` (on a scale-less track, a bare `Timestamp.unscaled(key)`), and the `DatagramConsumer`
 reads with `await recv()` or async iteration. Demand is aggregate subscriber `priority()` /
-`await priority_changed(last)`; `broadcast.requests().datagrams()` handles on-demand tracks.
+`await priority_changed(last)`; `broadcast.requests().datagrams()` handles on-demand tracks, and its
+`await requested()` returns `None` (ending iteration) once the broadcast closes.
 Keep payloads below the path MTU. Delivery needs a datagram-capable transport and lite-05 or
 newer, without a stream fallback. Stream tracks of the same name are independent.
 

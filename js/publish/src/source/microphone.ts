@@ -1,6 +1,6 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type * as Audio from "../audio";
-import { Device, type DeviceProps } from "./device";
+import { captureDevice, Device, type DeviceProps } from "./device";
 import { Retry } from "./retry";
 import type { Media } from "./types";
 
@@ -21,9 +21,9 @@ export interface MicrophoneProps extends Inputs<MicrophoneInput> {
 /** Signals the microphone derives. */
 export type MicrophoneOutput = {
 	// The live microphone track, or undefined while disabled or denied.
-	source: Signal<Media | undefined>;
+	source: Getter<Media | undefined>;
 	/** A terminal capture failure, cleared when a new capture attempt begins. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 };
 
 /** Captures audio from a microphone, tracking the available devices. */
@@ -35,14 +35,14 @@ export class Microphone {
 	readonly device: Device<"audio">;
 
 	/** The live-editable capture constraints. */
-	constraints: Signal<Audio.Constraints | undefined>;
+	readonly constraints: Signal<Audio.Constraints | undefined>;
 
-	readonly #out: MicrophoneOutput = {
+	readonly #out = {
 		source: new Signal<Media | undefined>(undefined),
 		error: new Signal<Error | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<MicrophoneOutput> = this.#out;
 
 	#signals = new Effect();
 	#retry = new Retry();
@@ -129,7 +129,7 @@ export class Microphone {
 			const settings = track?.getSettings();
 
 			// getUserMedia resolved, so we have permission even if no track came back.
-			effect.cleanup(this.device.capture(settings?.deviceId));
+			effect.cleanup(captureDevice(this.device, settings?.deviceId));
 
 			// A track that arrives dead already fired "ended", so nothing would ever rerun us.
 			if (!track || track.readyState === "ended") {

@@ -12,6 +12,7 @@ mod fresh_port;
 mod keylog;
 mod max_age;
 mod migrate;
+mod provider;
 mod receive_credit;
 mod receive_ts;
 mod reconnect;

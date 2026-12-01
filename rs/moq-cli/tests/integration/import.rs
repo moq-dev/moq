@@ -61,7 +61,7 @@ fn import_as(url: &str, fingerprint: &str, global: &[&str], name: &str) -> Child
 
 #[tokio::test]
 async fn import_delivers_the_catalog_finish_at_eof() {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.expect("test relay");
 	let ready = fixture.relay.ready();
 	tokio::spawn(fixture.relay.run());
@@ -83,7 +83,6 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 
@@ -137,7 +136,7 @@ const SHORT: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data
 /// import keeps its tracks servable for the linger after EOF.
 #[tokio::test]
 async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.expect("test relay");
 	let ready = fixture.relay.ready();
 	tokio::spawn(fixture.relay.run());
@@ -158,7 +157,6 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 		.with_subscriber(origin)
 		.with_reconnect(false)
 		.connect(fixture.url.clone())
-		.established()
 		.await
 		.expect("subscriber connects");
 

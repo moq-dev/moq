@@ -211,6 +211,7 @@ async fn read_commands(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use std::time::Duration;
 
 	use super::*;
@@ -218,7 +219,7 @@ mod tests {
 	/// An origin whose viewer broadcasts the handler reads, as the emulator scopes it.
 	fn setup() -> (moq_net::origin::Producer, tokio::sync::mpsc::Receiver<Command>) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		let consumer = origin.consume();
 		tokio::spawn(async move { handle_viewers(&consumer, &tx).await });
@@ -325,12 +326,12 @@ mod tests {
 		let mut alice = Viewer::new(&origin, "alice");
 		kio::clock::sleep(Duration::from_millis(100)).await;
 
-		let mut group = broken
+		let group = broken
 			.track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap())
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), b"not json".to_vec())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				b"not json".to_vec(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let Command::Left { viewer } = recv(&mut rx).await else {
@@ -355,10 +356,13 @@ mod tests {
 		let mut viewer = Viewer::new(&origin, "alice");
 		kio::clock::sleep(Duration::from_millis(100)).await;
 
-		// The reader parks on this group's first frame, which never arrives.
+		// The reader parks on this group's first frame, which never finishes arriving.
 		let _stalled = viewer
 			.track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap())
+			.append_frame(moq_net::frame::Info {
+				timestamp: moq_net::Timestamp::from_millis(1).unwrap(),
+				size: 1,
+			})
 			.unwrap();
 		tokio::task::yield_now().await;
 		viewer.at = 1;
@@ -435,7 +439,7 @@ mod tests {
 			.await
 			.expect("never asked")
 			.expect("the claim closed")
-			.reject(moq_net::Error::NotFound);
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 
 		let mut viewer = Viewer::new(&origin, "alice");

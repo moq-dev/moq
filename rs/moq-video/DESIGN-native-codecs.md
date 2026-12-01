@@ -70,7 +70,7 @@ Decisions and rationale:
 ## Target architecture
 
 Today `Encoder` is a monolith wrapping one ffmpeg encoder. Replace it with a
-small trait and one impl per backend, keeping the existing `Kind`-driven
+small trait and one impl per backend, keeping the existing `Backend`-driven
 selection + linear fallback chain (which is already the right shape, see
 [`encoder_candidates`](src/encode/encoder.rs)).
 
@@ -99,7 +99,7 @@ Module layout under `src/encode/`:
 
 ```text
 encode/
-  encoder.rs        # public Encoder: picks a Backend via Kind, owns the color
+  encoder.rs        # public Encoder: picks a backend via `Backend`, owns the color
                     # converter, exposes the unchanged encode_rgba / encode API
   backend/
     mod.rs          # Backend trait + open_backend(kind, config) fallback chain
@@ -109,9 +109,9 @@ encode/
     openh264.rs     # software fallback, all platforms
 ```
 
-The public surface (`Encoder`, `Config`, `Kind`, `Producer`, `Options`,
+The public surface (`Encoder`, `Config`, `Backend`, `Producer`, `Options`,
 `publish_capture`) stays **identical**, so `moq-cli` and the catalog/producer
-path don't change. `Kind::Named(String)` keeps working but its meaning shifts
+path don't change. `Backend::Named(String)` keeps working but its meaning shifts
 from "ffmpeg encoder name" to "backend id" (`"videotoolbox"`, `"nvenc"`,
 `"vaapi"`, `"openh264"`); document the change.
 
@@ -241,7 +241,7 @@ still builds and runs on a box with no GPU. The default `openh264` feature
 provides the software fallback, so a GPU-less box still encodes (it's also what
 moq-boy uses for its tiny 160x144 frames, which hardware encoders may reject).
 
-### Selection / fallback (`Kind` mapping)
+### Selection / fallback (`Backend` mapping)
 
 `open_backend(kind, config)` builds an ordered candidate list and returns the
 first that opens, mirroring today's `open_encoder` loop:
@@ -477,7 +477,7 @@ afterward on top of the same `Backend` seam:
   `moq_mux::codec` importer (`.avc3` / `.hev1`). The mux + `hang` catalog already
   supported both, so only `moq-video` needed work.
 - Backends advertise the codecs they emit and `backend::open` filters by the
-  requested codec before applying `Kind`. **H.265**: hardware-only (no software
+  requested codec before applying `Backend`. **H.265**: hardware-only (no software
   encoder). On macOS, VideoToolbox (one extra codec type + profile, an
   HVCC->Annex-B path reusing the H.264 conversion, and HEVC NAL/IRAP parsing). On
   Windows, the Media Foundation MFT, which natively emits Annex-B with inline

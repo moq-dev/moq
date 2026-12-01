@@ -970,6 +970,30 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
+	test("keep-alive owns the QX_PINGs, so the idle timeout's probe never doubles one", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			// Both would probe a silent peer one second in: a third of the idle timeout, and half of soft.
+			const { session, peer } = connect({ idleTimeout: Duration.secs(3) });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(3) });
+
+			await clock.advance(Duration.secs(1));
+			await settle();
+			expect(peer.count("ping_request")).toBe(1);
+			await clock.advance(Duration.secs(1));
+			await settle();
+			expect(peer.count("ping_request")).toBe(2);
+			session.close();
+		} finally {
+			installed.close();
+		}
+	});
+
 	test("keep-alive is refused before ready, out of order, and past the idle timeout", async () => {
 		const { session, peer } = connect({ idleTimeout: Duration.secs(30) });
 		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };

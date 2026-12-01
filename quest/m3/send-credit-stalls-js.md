@@ -14,7 +14,7 @@ Split from the Rust quest on 2026-11-21 (maintainer, /quest-plan of the main →
 release flow-control review): ✅ its own quest (rejected: keeping it in the
 Rust quest, which the cut waits on). It starts from zero: `js/qmux` ignores
 the blocked frames and `js/net`'s WebSocket stats report nothing. Count on the
-sending side with the Rust episode rule (`rs/moq-quic`'s `SendCreditStats`), so
+sending side with the Rust episode rule (`rs/kuic`'s `SendCreditStats`), so
 both languages count the same thing: an episode starts when a write blocks with
 every byte the peer's `MAX_DATA` allows already sent, and ends once the peer
 raises it, no writer still waits, or the connection closes. A write held only by

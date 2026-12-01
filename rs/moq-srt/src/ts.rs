@@ -47,7 +47,7 @@ pub struct Publisher {
 	// The importer's per-stream counters, logged as `moq import ts` logs them, under a
 	// span naming the path, since one server carries many ingests.
 	log: ts::stats::Log,
-	sampled: moq_net::time::Instant,
+	sampled: moq_net::clock::Instant,
 	span: tracing::Span,
 }
 
@@ -101,7 +101,7 @@ impl Publisher {
 		Ok(Self {
 			importer,
 			log: ts::stats::Log::default(),
-			sampled: moq_net::time::Instant::now(),
+			sampled: moq_net::clock::Instant::now(),
 			span: tracing::info_span!("srt", %path),
 		})
 	}
@@ -129,7 +129,7 @@ impl Publisher {
 			Importer::All(programs) => programs.decode(&data).map_err(moq_mux::Error::from)?,
 		}
 		if self.sampled.elapsed() >= ts::stats::Log::INTERVAL {
-			self.sampled = moq_net::time::Instant::now();
+			self.sampled = moq_net::clock::Instant::now();
 			let _span = self.span.enter();
 			self.log.sample(self.stats());
 		}
@@ -279,14 +279,14 @@ impl Subscriber {
 #[cfg(test)]
 mod tests {
 	use kio::clock::timeout;
-	use moq_mux::catalog::hang::Container;
+	use moq_mux::catalog::hang::Wire;
 	use moq_mux::catalog::{CatalogFormat, Stream};
 
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -591,7 +591,8 @@ mod tests {
 			.await
 			.expect("catalog timed out")
 			.unwrap()
-			.expect("a catalog");
+			.expect("a catalog")
+			.value;
 		let program = snapshot.ext.mpegts.program.as_ref().expect("the PAT identity");
 		let pids = snapshot.ext.mpegts.tracks.values().map(|track| track.pid).collect();
 		(program.program_number, pids)
@@ -823,7 +824,8 @@ mod tests {
 				.await
 				.expect("no catalog snapshot carried the cue track")
 				.unwrap()
-				.expect("the catalog ended without the cue track");
+				.expect("the catalog ended without the cue track")
+				.value;
 			if let Some((name, track)) = snapshot.ext.mpegts.tracks.iter().find(|(_, track)| {
 				track
 					.verbatim
@@ -841,7 +843,7 @@ mod tests {
 		};
 
 		let track = broadcast.track(name.as_str()).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("cue read timed out")
@@ -896,7 +898,7 @@ mod tests {
 			})
 			.expect("SRT egress preserves the SCTE-35 track");
 		let track = roundtrip_consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("round-trip cue read timed out")
@@ -909,11 +911,11 @@ mod tests {
 	}
 
 	/// The next frame, passing over gaps and ends.
-	async fn next_frame(reader: &mut moq_mux::container::Consumer<Container>) -> Option<moq_mux::container::Frame> {
+	async fn next_frame(reader: &mut moq_mux::container::Consumer<Wire>) -> Option<moq_mux::container::Frame> {
 		loop {
 			match reader.read().await.unwrap()? {
 				moq_mux::container::Read::Frame { frame, .. } => return Some(frame),
-				moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. } => continue,
+				_ => continue,
 			}
 		}
 	}

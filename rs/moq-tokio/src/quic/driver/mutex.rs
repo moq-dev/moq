@@ -13,6 +13,11 @@ impl<T> Mutex<T> {
 		self.0.lock().unwrap()
 	}
 
+	/// The lock if no one holds it and no holder panicked, for a report that must never wait.
+	pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+		self.0.try_lock().ok()
+	}
+
 	/// The lock for a drop's cleanup, or `None` once a holder panicked.
 	///
 	/// A drop can run while that panic's victims unwind, where a second panic aborts the process,

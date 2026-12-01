@@ -119,7 +119,7 @@ export function skipped(root: Root): Skipped | undefined {
  */
 function entryVersion(id: string, entry: { track?: string }): number | undefined {
 	// moq-hang-04: a reader that ignores `track` subscribes to the ID, a different track.
-	if (track(id, entry) !== id) return 4;
+	if (track(entry, id) !== id) return 4;
 	return undefined;
 }
 
@@ -212,13 +212,13 @@ export class EscapingBroadcast extends Error {
 	readonly broadcast: RelativeBroadcast;
 
 	constructor(broadcast: RelativeBroadcast) {
-		super(`catalog broadcast reference escapes the root: ${broadcast}`);
+		super(`catalog broadcast reference escapes the root or exceeds the path limits: ${broadcast}`);
 		this.name = "EscapingBroadcast";
 		this.broadcast = broadcast;
 	}
 }
 
-/** Refuse an update with a `broadcast` reference that walks above the root from `base`. */
+/** Refuse an update with a `broadcast` reference that walks above the root from `base` or resolves past the path limits. */
 export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 	// Every section carrying a `broadcast` reference must be listed here; one left out
 	// silently exempts its tracks from the check.

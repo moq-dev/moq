@@ -2,7 +2,7 @@
 
 Encode and decode frames for the [Low Overhead Container (LOC)](https://datatracker.ietf.org/doc/draft-ietf-moq-loc/), a lightweight container format defined by the MoQ working group.
 
-Each LOC frame is a small property block (timestamp, optional per-frame timescale) followed by a raw codec bitstream payload. This package provides the `Format` decoder that plugs into `@moq/hang`'s container dispatch.
+Each LOC frame is a small property block (timestamp, optional per-frame timescale) followed by a raw codec bitstream payload. This package is the wire encoding only, matching the Rust [`moq-loc`](https://docs.rs/moq-loc) crate; `@moq/hang`'s `Container.Loc.Format` plugs it into hang's container dispatch.
 
 ## Installation
 
@@ -15,13 +15,12 @@ npm add @moq/loc
 ```typescript
 import * as Loc from "@moq/loc";
 
-// Decode incoming LOC frames
-const format = new Loc.Format("video");
-const frames = format.decode(rawFrameBytes);
-```
+// Encode a frame at the catalog's default timescale, or set `timescale` to override it per frame.
+const bytes = Loc.encode({ timestamp: 33_000, payload });
 
-An audio or video group may end with an empty duration frame at the exclusive end of its last sample.
-`Format.end()` identifies that frame, and the hang consumer skips it.
+// Decode it back into its raw timestamp, optional timescale, and payload.
+const frame = Loc.decode(bytes);
+```
 
 ## License
 

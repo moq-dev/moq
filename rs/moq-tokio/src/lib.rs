@@ -11,15 +11,16 @@
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
 //! [`mdns`] finds peers on the local network.
 //!
-//! Cryptography always comes from rind. TLS setup checks CPU support and returns
-//! an error naming a missing CPU feature. Older x86_64 CPUs and aarch64 boards without
-//! crypto extensions use rind's software paths; aarch64 requires NEON. Armv7 is supported.
+//! Cryptography runs on rustls' process-default provider, installing rind's when none is: see
+//! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU
+//! feature. Older x86_64 CPUs and aarch64 boards without crypto extensions use rind's software
+//! paths; aarch64 requires NEON. Armv7 is supported.
 
 #![warn(missing_docs)]
 
 mod abort;
 pub mod accept;
-pub use moq_sock::bind;
+pub use kuic_sock::bind;
 pub mod cli;
 pub mod client;
 pub mod connect;
@@ -50,6 +51,7 @@ pub mod worker;
 // Resolving a `host:port` bind string is a QUIC-listener concern; the stream
 // listeners take a `SocketAddr`/path straight from their config.
 mod util;
+#[cfg(feature = "watch")]
 pub mod watch;
 pub mod websocket;
 
@@ -65,7 +67,7 @@ fn qmux_config(quic: &quic::Resolved) -> qmux::Config {
 	// A keep-alive closes a quiet session at its hard limit, so the idle timeout must not first.
 	// QMux carries the idle timeout in whole milliseconds, truncating, so round `hard` up to fit.
 	if let Some(keep_alive) = quic.liveness {
-		let millis = keep_alive.hard.as_nanos().div_ceil(1_000_000);
+		let millis = keep_alive.hard().as_nanos().div_ceil(1_000_000);
 		let hard = std::time::Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX));
 		config.idle_timeout = config.idle_timeout.map(|idle| idle.max(hard));
 	}
@@ -90,7 +92,7 @@ fn spawn_qmux<T: qmux::transport::Transport + Send + 'static>(
 // new `pub` item in these modules doesn't silently join it.
 pub use client::Client;
 pub use connect::{Addrs, ConnectError};
-pub use connection::{Backoff, Connection, Hold, Redirect, Restart};
+pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
 pub use log::{Log, RedactedUrl};
 pub use server::{Listener, Server};

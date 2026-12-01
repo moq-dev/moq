@@ -12,7 +12,7 @@ pub enum Error {
 	#[error("exhausted")]
 	Exhausted,
 
-	/// Encrypting at a group start or datagram sequence this generation already allocated for the
+	/// Encrypting at a group start or datagram timestamp this generation already allocated for the
 	/// track's name.
 	#[error("reuse")]
 	Reuse,
@@ -24,10 +24,6 @@ pub enum Error {
 	/// AEAD open failed, including relocation across any identity field, or a physical name does not open under its generation.
 	#[error("authentication")]
 	Authentication,
-
-	/// This CPU lacks an instruction set extension the crypto requires; the message names it.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 
 	/// The underlying MoQ track failed.
 	#[error(transparent)]

@@ -127,10 +127,10 @@ impl Backend for Relay {
 				.with_solicit(extensions.solicit)
 				.with_ietf(extensions.ietf);
 			let handshake = server
-				.handshake(moq_net::time::Instant::now(), server_link)
+				.handshake(moq_net::clock::Instant::now(), server_link)
 				.await
 				.unwrap();
-			Connection::new(Accepted::new(handshake, moq_auth::Transport::Quic), cluster, auth)
+			Connection::accepted(Accepted::new(handshake, moq_auth::Transport::Quic), cluster, auth)
 				.run()
 				.await;
 		});
@@ -156,10 +156,10 @@ impl Backend for Relay {
 			client = client.with_subscriber(subscribe);
 		}
 		let (client, driver) = client
-			.connect(moq_net::time::Instant::now(), client_link)
+			.connect(moq_net::clock::Instant::now(), client_link)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Pair {
 			client,
 			server_transport,

@@ -5,6 +5,7 @@ import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } fro
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError } from "./error.ts";
+import type { Producer as GroupProducer } from "./group.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
@@ -31,18 +32,26 @@ async function forward(
 	const subscription = input.track("video").subscribe(withMax({ delay: { max: null } }));
 	const copy = new BroadcastProducer();
 	const video = defined(copy.createTrack("video", await subscription.info()));
+	// Groups arrive in any order, so the copy creates them through a handle that may go below the newest.
+	const writer = video.requests();
 	void (async () => {
 		for (let group = await subscription.recvGroup(); group; group = await subscription.recvGroup()) {
-			const out = video.createGroup(group.start);
+			// A group is created with its first frame.
+			let out: GroupProducer | undefined;
 			try {
-				for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) out.writeFrame(frame);
-				out.finish();
+				for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) {
+					if (out) out.writeFrame(frame);
+					else out = writer.createGroup(frame);
+				}
+				out?.finish();
 			} catch (err: unknown) {
 				failed(err);
-				out.abort(asError(err));
+				out?.abort(asError(err));
 			}
 		}
-	})().catch((err: unknown) => video.abort(asError(err)));
+	})()
+		.catch((err: unknown) => video.abort(asError(err)))
+		.finally(() => writer.close());
 	return { copy, video };
 }
 
@@ -105,9 +114,9 @@ async function chain() {
 		nextFailure,
 		/** The good broadcast still delivers on the downstream session. */
 		async goodFlows(key: bigint) {
-			const group = defined(goodTrack).createGroup(key);
-			group.writeFrame({ payload: enc.encode("good"), timestamp: Timestamp.unscaled(key) });
-			group.finish();
+			defined(goodTrack)
+				.appendGroup({ payload: enc.encode("good"), timestamp: Timestamp.unscaled(key) })
+				.finish();
 			const received = await defined(goodReader).recvGroup();
 			expect(dec.decode((await received?.readFrame())?.payload)).toBe("good");
 			received?.close();
@@ -128,32 +137,11 @@ function malformedTrack(err: unknown) {
 	expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
 }
 
-test("a group a JS hop cannot decode ends only that group downstream", async () => {
-	const c = await chain();
-	try {
-		// Lite-05 stamps a scale-less track's frames with milliseconds, which a JS hop decodes only
-		// below 2^53: a frame past it is a decode error on that hop's Group Stream.
-		for (const key of [2n ** 53n + 1n, 2n ** 53n + 2n]) {
-			const bad = c.badTrack.createGroup(key);
-			bad.writeFrame({ payload: enc.encode("bad"), timestamp: Timestamp.unscaled(key) });
-			bad.finish();
-			// The hop reads it as a malformed track, which is all it forwards. A second one arriving
-			// proves the first left the track itself up.
-			malformedTrack(await c.nextFailure());
-		}
-		await c.goodFlows(0n);
-	} finally {
-		c.dispose();
-	}
-});
-
 test("a violation on a forwarded track ends only that track downstream", async () => {
 	const c = await chain();
 	try {
 		// A group through the hop proves its copy exists.
-		const first = c.badTrack.createGroup(0n);
-		first.writeFrame({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) });
-		first.finish();
+		c.badTrack.appendGroup({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) }).finish();
 		(await c.badReader.recvGroup())?.close();
 
 		// Another session's verdict on the track, as a group past its declared end gives.

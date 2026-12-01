@@ -36,8 +36,8 @@ default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
 # a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
 capture = ["dep:moq-v4l", "dep:x11rb", "dep:zune-jpeg"]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
-# behind a feature because these NDK entry points require API 26, while the
-# language-binding artifacts still support API 24 and disable default features.
+# behind a feature because these NDK entry points require API 26, so a consumer
+# building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
 # feature because they are one dependency stack (cudarc + moq-nvenc, plus a
@@ -113,12 +113,12 @@ bytes = { workspace = true }
 # CPU I420 resize (SIMD per-plane convolution), the software fallback for
 # Frame::resize; CUDA and macOS pixel-buffer frames resize on the GPU instead.
 fast_image_resize = "6"
-# Reading the color space an H.264 / H.265 SPS signals, to label decoded
-# pictures whose backend does not. The same versions moq-mux and the tests use.
-h264-reader = "0.9.0"
 # Catalog types (VideoConfig / VideoCodec) the decode consumer reads.
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
+# Reading the color space an H.264 SPS signals, to label decoded pictures
+# whose backend does not, and the SPS openh264's output order relabels.
+kodecs-h264 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }

@@ -91,15 +91,20 @@ export const PresenceSchema = zeros({
 	credit_held_evicted_us: counter,
 	cwnd_blocked_us: counter,
 	pacing_blocked_us: counter,
-	routes_refused: counter,
 	routes: RoutesSchema,
 });
 
 /** One tier's cumulative counters for a whole node: egress, ingress, and sessions. */
 export const TotalsSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, sessions: PresenceSchema });
 
-/** Egress and ingress for one part of a prefix or one broadcast path. */
-export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema });
+/**
+ * When each side of a bucket's path began holding it announced, in Unix milliseconds; a side that
+ * holds none is absent.
+ */
+export const AnnouncedSchema = zeros({ publisher: z.optional(z.number()), subscriber: z.optional(z.number()) });
+
+/** Egress and ingress for one part of a prefix or one broadcast path, and since when a path is announced. */
+export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, announced: AnnouncedSchema });
 
 /** One tier's counters for a broadcast prefix: its rollup, the broadcast at exactly it, and each direct child. */
 export const PrefixSchema = zeros({
@@ -156,6 +161,8 @@ export type Routes = z.infer<typeof RoutesSchema>;
 export type Presence = z.infer<typeof PresenceSchema>;
 /** One tier's node-wide totals. */
 export type Totals = z.infer<typeof TotalsSchema>;
+/** When each side of a path began holding it announced. */
+export type Announced = z.infer<typeof AnnouncedSchema>;
 /** Egress and ingress for one path or prefix part. */
 export type Usage = z.infer<typeof UsageSchema>;
 /** One tier's counters for a broadcast prefix. */

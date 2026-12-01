@@ -300,6 +300,28 @@ impl Drop for FakeSink {
 }
 
 #[cfg(test)]
+/// Create `frame`'s group on `track` after a group the source lost just past the newest: the
+/// starts below it read as lost to a reader, where a created group alone would leave them to
+/// the next append to skip.
+pub(super) fn create_after_loss(
+	track: &moq_net::track::Producer,
+	frame: moq_net::frame::Frame,
+) -> moq_net::group::Producer {
+	let from = track.largest().map_or(0, |largest| largest.group + 1);
+	let writer = track.requests();
+	let group = writer.create_group(frame).unwrap();
+	if from < group.start {
+		let scale = track.info().timescale.expect("a timed track");
+		let lost = moq_net::Timestamp::new(from, scale).unwrap();
+		let lost = writer
+			.create_group(moq_net::frame::Frame::new(lost, bytes::Bytes::new()))
+			.unwrap();
+		writer.drop_groups(lost.start..lost.start + 1, moq_net::StreamError::NotFound);
+	}
+	group
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 

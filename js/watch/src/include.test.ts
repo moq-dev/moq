@@ -442,7 +442,7 @@ it("offers every include's renditions to selection, subscribing only the selecte
 		// Reading the selected rendition, as the decoder does, subscribes that track alone.
 		const frames = broadcast
 			.relativeBroadcast(selection, selected?.broadcast)
-			?.track(Catalog.track("ladder/720p", selected ?? {}))
+			?.track(Catalog.track(selected ?? {}, "ladder/720p"))
 			.subscribe()
 			.ordered();
 		try {

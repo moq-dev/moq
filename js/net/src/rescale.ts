@@ -24,14 +24,13 @@ export function rescale(info: { timescale?: Timescale | null }, timestamp: Times
 }
 
 /**
- * {@link rescale} for a frame of group `key` (or a datagram of sequence `key`): a scale-less
+ * {@link rescale} for a frame of group `key` (or a datagram keyed `key`): a scale-less
  * track's frame carries its group's key, so any other throws {@link TimestampMismatch}. A writer
  * that changes state before its frame reaches the group checks this first, as with
  * {@link rescale}. Mirrors Rust's `Info::rescale_in`.
  */
 export function rescaleIn(info: { timescale?: Timescale | null }, timestamp: Timestamp, key: bigint): Timestamp {
 	const rescaled = rescale(info, timestamp);
-	const unscaled = rescaled.key;
-	if (unscaled !== undefined && unscaled !== key) throw new TimestampMismatch();
+	if (rescaled.scale === undefined && BigInt(rescaled.value) !== key) throw new TimestampMismatch();
 	return rescaled;
 }

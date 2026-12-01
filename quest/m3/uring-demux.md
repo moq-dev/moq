@@ -24,7 +24,7 @@ follows that class.
 
 Each worker's endpoint receives a batch and feeds every segment straight to
 the QUIC endpoint. The classifier, pin table, per-source `Queue`, and
-`Counters` in `moq_sock::demux` run first on each segment, as the tokio
+`Counters` in `kuic_sock::demux` run first on each segment, as the tokio
 listener's socket does inline in its receive; only QUIC continues into the
 endpoint. Until this lands, `moq_relay::Relay::webrtc` refuses an io_uring
 relay. The worker is thread-per-core and `!Send`, while the consumers

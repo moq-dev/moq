@@ -42,7 +42,7 @@ and its trait-versus-bridge comparison:
   to moq-net, not the other way around: `moq_e2ee::Error` converts into
   `moq_net::Error`.
 - **Datagrams follow the datagram types.** Datagram tracks have their own
-  producer and consumer types (`datagram::Producer::append` and `insert`,
+  producer and consumer types (`datagram::Producer::write`,
   `datagram::Consumer::poll_info` and `poll_recv`), so the traits mirror
   those types rather than stream tracks.
 - **Terminal propagation crosses the wrapper.** Finish, typed aborts (such
