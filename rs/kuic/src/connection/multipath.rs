@@ -569,7 +569,7 @@ impl Conn<Many> {
 			|| id > mp.local_max
 			|| mp.is_retired(id)
 			|| !self.cids.contains(id)
-			|| !self.authenticates(now, id, first)
+			|| !self.authenticates(id, first)
 		{
 			return false;
 		}
@@ -586,7 +586,11 @@ impl Conn<Many> {
 
 	/// Whether `first` is a 1-RTT packet that decrypts as path `id`'s first, which this end holds
 	/// nothing for yet; it is decrypted again once the path opens
-	fn authenticates(&self, now: Instant, id: PathId, first: &PartialDecode) -> bool {
+	///
+	/// With the current keys, or the next ones when its key phase is the other: a path opened
+	/// after a key update starts in the new phase. Not through `decrypt_packet_body`, which a
+	/// second caller would take out of line from the many-path route's packet handling.
+	fn authenticates(&self, id: PathId, first: &PartialDecode) -> bool {
 		if first.has_long_header() {
 			return false;
 		}
@@ -595,18 +599,18 @@ impl Conn<Many> {
 		else {
 			return false;
 		};
-		super::packet_crypto::decrypt_packet_body(
-			&mut packet,
-			id,
-			id,
-			&self.spaces,
-			&Spaces::new(now),
-			self.key_phase,
-			self.prev_crypto.as_ref(),
-			self.next_crypto.as_ref(),
-			None,
-		)
-		.is_ok_and(|result| result.is_some())
+		let Some(number) = packet.header.number() else {
+			return false;
+		};
+		let keys = match packet.header.key_phase() == self.key_phase {
+			true => self.spaces[SpaceId::Data].crypto.as_ref().map(|crypto| &crypto.packet),
+			false => self.next_crypto.as_ref(),
+		};
+		keys.is_some_and(|keys| {
+			keys.remote
+				.decrypt(id, number.expand(1), &packet.header_data, &mut packet.payload)
+				.is_ok()
+		})
 	}
 
 	/// A fresh 4-tuple's state toward `remote`, as for a new path

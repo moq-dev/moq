@@ -85,10 +85,7 @@ pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	}
 	let space = packet.header.space();
 	// Only path 0 ran the handshake, so another path has no space for its packets to number in
-	let Some(numbers) = numbers.get(space) else {
-		trace!(?space, "discarding packet on a path without its space");
-		return Err(None);
-	};
+	let numbers = numbers.get(space).ok_or(None)?;
 	let rx_packet = numbers.rx_packet;
 	let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
 	let packet_key_phase = packet.header.key_phase();

@@ -603,7 +603,8 @@ impl<R: Route> Conn<R> {
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
 		self.observe_waits(now);
-		if R::many_ref(self).is_some() {
+		let pending = &self.spaces[SpaceId::Data].pending;
+		if R::many_ref(self).is_some() && !(pending.new_cids.is_empty() && pending.new_tokens.is_empty()) {
 			self.drop_stale_frames();
 		}
 		let data = R::choose_data_path(self);
@@ -1958,19 +1959,17 @@ impl<R: Route> Conn<R> {
 	/// Drop the queued NEW_CONNECTION_ID frames of paths abandoned or freed since, and NEW_TOKEN
 	/// frames for addresses no open path has, which a lost packet can queue again: building a
 	/// packet for them alone would leave it nothing to carry
+	#[cold]
+	#[inline(never)]
 	fn drop_stale_frames(&mut self) {
 		let pending = &mut self.spaces[SpaceId::Data].pending;
-		if !pending.new_cids.is_empty() {
-			pending.new_cids.retain(|cid| {
-				R::path(cid.path)
-					.is_some_and(|path| self.cids.contains(path) && self.paths.get(path).is_none_or(Path::is_open))
-			});
-		}
-		if !pending.new_tokens.is_empty() {
-			pending
-				.new_tokens
-				.retain(|&remote| self.paths.values().any(|p| p.is_open() && p.data.remote == remote));
-		}
+		pending.new_cids.retain(|cid| {
+			R::path(cid.path)
+				.is_some_and(|path| self.cids.contains(path) && self.paths.get(path).is_none_or(Path::is_open))
+		});
+		pending
+			.new_tokens
+			.retain(|&remote| self.paths.values().any(|p| p.is_open() && p.data.remote == remote));
 	}
 
 	/// Accrue a writer's wait on the peer's credit or the congestion controller, and a hold on the
@@ -3224,11 +3223,13 @@ impl<R: Route> Conn<R> {
 
 	fn reset_cid_retirement(&mut self) {
 		let mut next: Option<Instant> = None;
-		for path in self.path_ids_with_cids() {
-			if !self.rotates(path) {
+		let paths = &self.paths;
+		for (path, cids) in self.cids.iter_mut() {
+			// An abandoned path's connection IDs rotate no more
+			if paths.get(path).is_some_and(|p| !p.is_open()) {
 				continue;
 			}
-			if let Some(at) = self.cids[path].local.next_timeout() {
+			if let Some(at) = cids.local.next_timeout() {
 				next = Some(next.map_or(at, |next| next.min(at)));
 			}
 		}
