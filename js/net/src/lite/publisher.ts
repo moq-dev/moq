@@ -2313,8 +2313,7 @@ export class Publisher {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
-					if (!(await sendHole(start, end, skipHole())))
-						return false;
+					if (!(await sendHole(start, end, skipHole()))) return false;
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole, failed } of pendingDrops.splice(0)) {
@@ -2661,7 +2660,8 @@ export class Publisher {
 						const end = max(group.end ?? group.start, group.start + 1n);
 						// A group that went stale names the budget it was judged under.
 						const budget = group.staleUnder;
-						if (budget === undefined) pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
+						if (budget === undefined)
+							pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
 						else pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
 						drops.update((revision) => revision + 1);
 					}

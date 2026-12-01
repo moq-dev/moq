@@ -32,15 +32,15 @@ import {
 	type Dispositions,
 	type DropRun,
 	dropAt,
+	dropHole,
 	type FillStarts,
 	type FoldTerms,
 	finalKey,
-	dropHole,
-	holeError,
-	holeOf,
 	groupBounds,
 	type Held,
 	type Hole,
+	holeError,
+	holeOf,
 	hooks,
 	insertDrop,
 	insertDrops,
@@ -2187,7 +2187,10 @@ export class Producer {
 	// rather than once the stream's reset lands. A skip names nothing produced.
 	#drop(start: bigint, end: bigint, hole: Hole, open = false): Run[] {
 		if (start >= end) return [];
-		const skipped = hole.reason === "skip" ? [] : this.#state.drops.overlapping(start, end).filter((run) => run.reason === "skip");
+		const skipped =
+			hole.reason === "skip"
+				? []
+				: this.#state.drops.overlapping(start, end).filter((run) => run.reason === "skip");
 		let runs = runGaps(skipped, start, end);
 		const arriving: GroupProducer[] = [];
 		if (open && hole.reason !== "skip") {
@@ -3154,7 +3157,8 @@ export class Producer {
 		for (const entry of superseded) {
 			// An open copy ends with the skip, which takes it out as it aborts; one already ended is
 			// taken out here.
-			if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, new StreamError(StreamCode.Skip, { message: "group skipped" }));
+			if (entry.group.closed.peek() === undefined)
+				hooks.abortGroup(entry.group, new StreamError(StreamCode.Skip, { message: "group skipped" }));
 			if (this.#cached.get(entry.group.start) === entry) this.#skipCopy(entry);
 		}
 		this.#skipGaps(cached, start, end);
@@ -7417,9 +7421,10 @@ export class Subscriber {
 				else items.gaps.push(gap);
 				continue;
 			}
-			items.gaps = dropped.reason === "skip"
-				? removeRun(items.gaps, dropped.start, dropped.end)
-				: insertDrop(items.gaps, dropped.start, dropped.end, { reason: dropped.reason });
+			items.gaps =
+				dropped.reason === "skip"
+					? removeRun(items.gaps, dropped.start, dropped.end)
+					: insertDrop(items.gaps, dropped.start, dropped.end, { reason: dropped.reason });
 		}
 	}
 

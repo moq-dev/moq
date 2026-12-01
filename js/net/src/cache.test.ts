@@ -218,7 +218,10 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 		hooks.receiveTrack(producer);
 		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
-		hooks.abortGroup(hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }), new Error("archive failed"));
+		hooks.abortGroup(
+			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }),
+			new Error("archive failed"),
+		);
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
 		await yieldNow();
 		// A failed fill answer says nothing of the feed, so it records no drop, as in Rust.
