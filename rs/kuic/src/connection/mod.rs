@@ -177,9 +177,6 @@ pub struct Connection {
 enum Inner {
 	One(Conn<One>),
 	Many(Box<Conn<Many>>),
-	/// Only inside [`Connection::handle_event`], while the connection moves to the many-path
-	/// route, which nothing else sees; a panic in between leaves it here, unusable
-	Promoting,
 }
 
 /// A connection's state and logic, compiled once per [`Route`]

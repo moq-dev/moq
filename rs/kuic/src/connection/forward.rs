@@ -9,10 +9,37 @@ macro_rules! route {
 	($inner:expr, $c:ident => $body:expr) => {
 		match $inner {
 			Inner::One($c) => $body,
-			Inner::Many($c) => $body,
-			Inner::Promoting => unreachable!("a connection only moves routes inside handle_event"),
+			Inner::Many($c) => many(move || $body),
 		}
 	};
+}
+
+/// Run a forward's many-path arm, out of line and cold, so a one-path connection's forwards stay
+/// small and the many-path route's code stays off their pages
+#[cold]
+#[inline(never)]
+fn many<T>(f: impl FnOnce() -> T) -> T {
+	f()
+}
+
+/// Replace `inner` with what `f` makes of it, which moves it out and back in place
+///
+/// A panic in `f` aborts the process, as `inner` would be left moved out.
+fn replace_inner(inner: &mut Inner, f: impl FnOnce(Inner) -> Inner) {
+	struct Abort;
+	impl Drop for Abort {
+		fn drop(&mut self) {
+			std::process::abort();
+		}
+	}
+	let abort = Abort;
+	// SAFETY: `inner` is read once and written back before anything else can see it, and a panic
+	// in between aborts rather than unwinding past the moved-out value.
+	unsafe {
+		let old = std::ptr::read(inner);
+		std::ptr::write(inner, f(old));
+	}
+	std::mem::forget(abort);
 }
 
 impl Connection {
@@ -183,22 +210,32 @@ impl Connection {
 	/// (including `EndpointEvent`s and outgoing datagrams) that should be extracted through the
 	/// relevant methods.
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
-		if let Some(promote) = route!(&mut self.inner, c => c.handle_event(event)) {
-			self.promote(promote);
+		match &mut self.inner {
+			Inner::One(c) => {
+				if let Some(promote) = c.handle_event(event) {
+					self.promote(promote);
+				}
+			}
+			Inner::Many(c) => many(move || {
+				let promoted = c.handle_event(event);
+				debug_assert!(promoted.is_none(), "a connection moves routes once");
+			}),
 		}
 	}
 
 	/// Move the connection to the many-path route, whose packet just completed the handshake, and
 	/// hand it the rest of that packet's datagram
 	#[cold]
+	#[inline(never)]
 	fn promote(&mut self, promote: Promote) {
-		let Inner::One(one) = std::mem::replace(&mut self.inner, Inner::Promoting) else {
-			unreachable!("only the one-path route moves");
-		};
 		let now = promote.now;
-		let mut many = Box::new(one.into_many(now));
-		many.resume(promote);
-		self.inner = Inner::Many(many);
+		replace_inner(&mut self.inner, |inner| match inner {
+			Inner::One(one) => Inner::Many(Box::new(one.into_many(now))),
+			many => many,
+		});
+		if let Inner::Many(many) = &mut self.inner {
+			many.resume(promote);
+		}
 	}
 
 	/// Process timer expirations
@@ -295,7 +332,6 @@ impl Connection {
 		match &self.inner {
 			Inner::Many(c) => c.path_state(id),
 			Inner::One(c) => (id == PathId::ZERO).then(|| c.first_path_state()),
-			Inner::Promoting => unreachable!("a connection only moves routes inside handle_event"),
 		}
 	}
 
