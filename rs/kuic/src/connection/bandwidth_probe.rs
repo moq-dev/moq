@@ -21,7 +21,7 @@
 
 use std::{ops::Bound, time::Duration};
 
-use super::{Connection, SentPacket, StreamsState, sent_packets::SentPackets};
+use super::{Conn, Route, SentPacket, StreamsState, sent_packets::SentPackets};
 use crate::{
 	Instant, congestion,
 	frame::{self, FrameStruct},
@@ -214,7 +214,7 @@ impl BandwidthProbe {
 	}
 }
 
-impl Connection {
+impl<R: Route> Conn<R> {
 	/// Whether a packet of up to `segment` bytes resending in-flight data may go now, after the
 	/// `untracked` bytes already built but not yet in flight
 	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, untracked: u64, segment: u64) -> Ready {
@@ -298,13 +298,11 @@ impl Connection {
 		found.is_some()
 	}
 
-	/// Whether the last transmit reported the sender application-limited
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
 		self.app_limited
 	}
 
-	/// When each probe packet still in flight was sent, and the streams it resends data of
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
 		self.spaces[SpaceId::Data]

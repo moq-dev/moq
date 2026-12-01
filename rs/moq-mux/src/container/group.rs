@@ -248,7 +248,7 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let format = Hang::legacy(crate::container::Kind::Video);
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		format
 			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();
@@ -274,7 +274,7 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let format = Hang::legacy(crate::container::Kind::Video);
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		format
 			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();

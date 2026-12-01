@@ -70,7 +70,7 @@ judged, so this pass reads only the difference:
   - moq-cli's `capture`, `play`, and `transcode`: [Ship capture and
     playback](/quest/m3/cli-packaging.md) owns them and the `full` set.
   - Test and harness hooks, off by default and never in a shipped build:
-    `fuzz` (moq-net, moq-mux, kuic, moq-rtmp, moq-sock, moq-uring),
+    `fuzz` (moq-net, moq-mux, kuic, kuic-sock, moq-uring),
     `sim` (kuic, moq-tokio), `test-support` (moq-relay, moq-rtsp),
     `testing` (moq-ffi), `test` (moq-shaper), `bench` (moq-json, moq-stats),
     `_manual` and `_probe` (moq-uring), and uniffi-bindgen's `cli`. Cross-crate

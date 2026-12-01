@@ -37,9 +37,10 @@ name: Nightly
 # `ClaimVectors.agda`, is checked current by every PR's tests; the proof itself only changes when the
 # rule does, which review checks.
 #
-# `kio-verify` proves kio's log (rs/kio/src/log.rs) with Verus, about half a
-# minute. The proof only fails on a change to the log's ordering, which review
-# checks (see rs/kio/AGENTS.md).
+# `kio-verify` runs the Verus proofs: kio's log (rs/kio/src/log.rs) and moq-net's
+# timestamp arithmetic (rs/moq-net/src/model/time.rs, src/lite/group.rs), about a
+# minute. A proof only fails on a change to the code it covers, which review checks
+# (see rs/kio/AGENTS.md and rs/moq-net/AGENTS.md).
 #
 # `quic-interop` runs kuic against other QUIC stacks through the QUIC
 # Interop Runner, an hour of simulated links per peer, which only a kuic
@@ -449,7 +450,7 @@ jobs:
         # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
-        # `rs v4l2` streams moq-v4l and moq-video V4L2 capture and output from the kernel's vivid
+        # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
@@ -457,7 +458,7 @@ jobs:
         # a heap slope after warm-up, too long for a pull request (see test/steady).
         recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
-          # Miri interprets kio's and moq-net's in-memory unsafe and moq-sock's and moq-uring's
+          # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.
           - recipe: rs miri
             nightly: true
@@ -587,7 +588,7 @@ jobs:
         run: nix shell --inputs-from . nixpkgs#just --command just test route-proof
 
   kio-verify:
-    name: kio log proof (Verus)
+    name: Verus proofs
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -933,7 +934,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, amf0, sock_cmsg, uring_cmsg, qmux, token, jwk]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, sock_cmsg, uring_cmsg, qmux, token, jwk]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:
@@ -955,10 +956,25 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
+      # Cache the target's corpus under the crate that owns it today. A glob over rs/* would
+      # restore a renamed crate's old directory, which Cargo's rs/* workspace then fails to load.
+      # A rename starts its targets' corpora over. Matches sh/rs/fuzz.sh's lookup.
+      - name: Locate corpus
+        id: corpus
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          shopt -s nullglob
+          shims=(rs/*/fuzz/fuzz_targets/"$TARGET".rs)
+          if [[ ${#shims[@]} -ne 1 ]]; then
+            echo "::error::expected one fuzz target named $TARGET, found ${#shims[@]}"
+            exit 1
+          fi
+          echo "path=${shims[0]%/fuzz_targets/*}/corpus/$TARGET" >> "$GITHUB_OUTPUT"
       - name: Restore corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: rs/*/fuzz/corpus/${{ matrix.target }}
+          path: ${{ steps.corpus.outputs.path }}
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
@@ -970,7 +986,7 @@ jobs:
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: rs/*/fuzz/corpus/${{ matrix.target }}
+          path: ${{ steps.corpus.outputs.path }}
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve failure inputs
         if: ${{ failure() }}

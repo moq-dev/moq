@@ -35,7 +35,7 @@ pub async fn connect(
 	let (cluster, auth) = (cluster.clone(), auth.clone());
 	drop(kio::clock::sim::spawn(async move {
 		let server = moq_net::Server::new().with_versions(version.into());
-		let Ok(handshake) = server.handshake(moq_net::time::Instant::now(), relay_link).await else {
+		let Ok(handshake) = server.handshake(moq_net::clock::Instant::now(), relay_link).await else {
 			return;
 		};
 		let request = Accepted::new(handshake, moq_auth::Transport::Quic);
@@ -44,9 +44,9 @@ pub async fn connect(
 
 	let (session, driver) = client
 		.with_versions(version.into())
-		.connect(moq_net::time::Instant::now(), client_link)
+		.connect(moq_net::clock::Instant::now(), client_link)
 		.await?;
-	drop(kio::clock::sim::spawn(moq_net::time::run(driver)));
+	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 	Ok(session)
 }
 

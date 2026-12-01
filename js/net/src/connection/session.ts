@@ -98,7 +98,7 @@ export interface Session {
 	readonly draining: GetPromise<Goaway>;
 
 	/**
-	 * Settles when the session closes: `null` for a clean close, an `Error.Session` when the
+	 * Settles when the session closes: `null` for a clean close, an `Errors.Session` when the
 	 * peer closed with a code (e.g. `SessionCode.Unauthorized` for an auth rejection), or the
 	 * transport's own failure. Never rejects.
 	 */

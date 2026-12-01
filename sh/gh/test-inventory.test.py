@@ -215,6 +215,16 @@ class InventoryTest(unittest.TestCase):
         self.write("justfile", JUSTFILE + "        cargo nextest run -p tool --bin t --run-ignored only\n")
         self.assertNotIn("ignore tool::sweep", self.orphans())
 
+    def test_a_verify_package_does_not_reinventory_the_sources_it_rebuilds(self):
+        # Like rs/kio/verify/: its own lib target points at another package's sources.
+        self.write(
+            "rs/media/verify/Cargo.toml",
+            '[workspace]\n\n[package]\nname = "media-verify"\n\n[lib]\nname = "media"\npath = "../src/lib.rs"\n',
+        )
+        orphans = self.orphans()
+        self.assertIn("ignore media::probe::long_sweep", orphans)
+        self.assertFalse([name for name in orphans if name.startswith("ignore media-verify::")], orphans)
+
     def test_cargo_ndk_options_are_not_test_filters(self):
         caller = "just rs test -p media --lib --run-ignored only -E 'test(/^gpu::tests::(renders|exports)$/)'"
         ndk = 'cargo ndk -t "$abi" --platform 26 test -p media --lib -- --ignored gpu::tests::renders'

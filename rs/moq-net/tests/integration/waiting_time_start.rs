@@ -145,7 +145,7 @@ impl Fixture {
 		let live = Timestamp::unscaled(LIVE);
 		let group = self
 			.track
-			.create_group(Frame::new(live, LIVE.to_string().into_bytes()))
+			.append_group(Frame::new(live, LIVE.to_string().into_bytes()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -252,6 +252,8 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 		.create_track("value", moq_net::track::Info::default().with_max_age(None))
 		.unwrap();
 	let requests = track.requests();
+	// The handler creates the live group too, above the history it still serves.
+	let writer = requests.clone();
 	let serving = kio::clock::sim::spawn(async move {
 		while let Ok(fill) = requests.requested_fill().await {
 			if (fill.start().group..fill.end()).contains(&10)
@@ -261,7 +263,7 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 			}
 		}
 	});
-	let group = track
+	let group = writer
 		.create_group(Frame::new(Timestamp::unscaled(LIVE), LIVE.to_string().into_bytes()))
 		.unwrap();
 	group.finish().unwrap();

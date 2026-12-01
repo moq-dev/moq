@@ -336,7 +336,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 /// Work-in-progress versions are omitted, since they are only offered when pinned by name.
 #[uniffi::export]
 pub fn moq_versions() -> Vec<String> {
-	moq_net::Versions::all().iter().map(ToString::to_string).collect()
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
 }
 
 /// Parse protocol version names, as `MoqClientConfig::versions` and
@@ -508,9 +508,14 @@ mod tests {
 			}
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
+		// A clean close is the session's own cancel, a shutdown; a stream's CANCELLED is a
+		// peer's code like any other.
+		let clean = map_closed_error(moq_net::Error::Session(moq_net::SessionError::Cancel).into());
+		assert!(matches!(clean, MoqError::Closed), "got {clean:?}");
+		assert!(clean.is_shutdown());
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
-			MoqError::Cancelled
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
+			MoqError::Protocol { .. }
 		));
 
 		// A local stop is an expected teardown, not a failed connection: the bindings'
@@ -924,11 +929,28 @@ impl Shutdown {
 	}
 }
 
+/// How this handle ended the session, which decides what a requested drain reports.
+enum Ending {
+	Open,
+	/// [`MoqSession::cancel`] aborted the session; `drain` records a later [`MoqSession::shutdown`],
+	/// which reports `err` rather than racing the abort.
+	Cancelled {
+		err: MoqError,
+		drain: bool,
+	},
+	/// [`MoqSession::shutdown`] started a drain; `cancelled` records a later
+	/// [`MoqSession::cancel`], which interrupts it once.
+	Draining {
+		shutdown: Shutdown,
+		cancelled: bool,
+	},
+}
+
 /// A connection that exchanges broadcasts with a peer.
 #[derive(uniffi::Object)]
 pub struct MoqSession {
 	inner: Inner,
-	shutdown: std::sync::Mutex<Option<Shutdown>>,
+	ending: std::sync::Mutex<Ending>,
 	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
@@ -976,7 +998,7 @@ impl MoqSession {
 		let allocator = Arc::new(MoqAllocator::new(Self::mint_allocator(&inner)));
 		Self {
 			inner: inner.clone(),
-			shutdown: Default::default(),
+			ending: std::sync::Mutex::new(Ending::Open),
 			closed: Task::new(inner.clone()),
 			publisher,
 			consumer,
@@ -1008,8 +1030,8 @@ impl Drop for MoqSession {
 		// lingering CLOSE task, which panics if no reactor is in context. We can't leave this to the last `Session` clone's drop: clones
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
-		if self.shutdown.get_mut().unwrap().is_none() {
-			self.teardown(moq_net::Error::Cancel);
+		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -1021,7 +1043,8 @@ impl MoqSession {
 	/// A client session resolves when its connection stops for good: `Err` with the
 	/// terminal error when it gave up (retries exhausted, or the session's close reason
 	/// with reconnecting disabled), `Ok` after a local [`shutdown`](Self::shutdown) /
-	/// [`cancel`](Self::cancel), or the drain error if shutdown failed. Transient drops the reconnect loop rides out do not
+	/// [`cancel`](Self::cancel), or the drain error if shutdown failed. A shutdown requested after
+	/// `cancel` reports the cancel's error. Transient drops the reconnect loop rides out do not
 	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
 	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
@@ -1036,11 +1059,21 @@ impl MoqSession {
 			.await;
 		// The client loop can stop as soon as the drain starts. Serialize this read
 		// with publication so an existing waiter cannot miss the drain's result.
-		let shutdown = self.shutdown.lock().unwrap().clone();
-		match shutdown {
-			Some(shutdown) => shutdown.finished().await,
-			None => terminal,
-		}
+		let shutdown = match &*self.ending.lock().unwrap() {
+			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
+			// A driver panic still outranks the cancel, as it would a drain's result.
+			Ending::Cancelled { err, drain: true } => {
+				return self
+					.publisher
+					.inner()
+					.driver
+					.check()
+					.and(self.consumer.driver.check())
+					.and(Err(err.clone()));
+			}
+			Ending::Draining { shutdown, .. } => shutdown.clone(),
+		};
+		shutdown.finished().await
 	}
 
 	/// Read the connection lifecycle fields together without advancing any watcher.
@@ -1082,10 +1115,27 @@ impl MoqSession {
 		.await
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		self.teardown(moq_net::SessionError::from_code(code).into());
+		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
+		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
+		let mut ending = self.ending.lock().unwrap();
+		match &mut *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: err.clone().into(),
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } | Ending::Draining { cancelled: true, .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining { cancelled, .. } => *cancelled = true,
+		}
+		drop(ending);
+		self.teardown(err);
 		// NOTE: we don't abort the closed Task; the teardown above resolves it
 		// (with the close reason, or Ok once the connection loop stops).
 	}
@@ -1094,16 +1144,22 @@ impl MoqSession {
 	///
 	/// Finish or abort live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
-	/// `cancel` stays immediate. The name avoids Kotlin's generated
-	/// `AutoCloseable.close()`, which releases the handle.
+	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
+	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases
+	/// the handle.
 	/// `moq-lite-05` and newer wait for the peer to receive the tail; older Lite
 	/// versions and IETF wait only for transport ACKs.
 	/// A drain that takes longer than one second ends with a delivery timeout.
 	pub fn shutdown(&self) {
 		let _guard = crate::ffi::enter();
-		let mut shutdown = self.shutdown.lock().unwrap();
-		if shutdown.is_some() {
-			return;
+		let mut ending = self.ending.lock().unwrap();
+		match &mut *ending {
+			Ending::Open => {}
+			Ending::Cancelled { drain, .. } => {
+				*drain = true;
+				return;
+			}
+			Ending::Draining { .. } => return,
 		}
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
@@ -1126,7 +1182,10 @@ impl MoqSession {
 				.write()
 				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
 		});
-		*shutdown = Some(Shutdown { result: receiver, task });
+		*ending = Ending::Draining {
+			shutdown: Shutdown { result: receiver, task },
+			cancelled: false,
+		};
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised

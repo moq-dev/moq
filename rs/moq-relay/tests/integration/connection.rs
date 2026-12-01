@@ -66,7 +66,7 @@ async fn largest_quic_sequence_reaches_the_subscriber() {
 				false => moq_net::Timestamp::from_micros(sequence.min((1 << 61) - 1)).unwrap(),
 			};
 			let key = timestamp.value();
-			let group = track.create_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
+			let group = track.append_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut got = kio::clock::timeout(TIMEOUT, sub.recv_group())
 				.await

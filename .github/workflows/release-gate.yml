@@ -251,7 +251,7 @@ jobs:
               - "rs/moq-rtmp/**"
               - "rs/moq-rtsp/**"
               - "rs/moq-shaper/**"
-              - "rs/moq-sock/**"
+              - "rs/kuic-sock/**"
               - "rs/moq-srt/**"
               - "rs/moq-stats/**"
               - "rs/moq-tokio/**"

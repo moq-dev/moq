@@ -127,7 +127,10 @@ async fn a_fetch_waits_for_a_feed_opened_with_it() {
 	for version in VERSIONS {
 		let relay = relay(version).await;
 		let err = fetch_err(&relay, 0).await;
-		assert!(matches!(err, moq_net::Error::NotFound), "{version}: no feed: {err}");
+		assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+			"{version}: no feed: {err}"
+		);
 
 		let track = relay.remote.track("video").unwrap();
 		let subscribing = track.subscribe(None);
@@ -156,13 +159,16 @@ async fn an_unfed_fetch_is_a_miss() {
 	for version in VERSIONS {
 		let relay = relay(version).await;
 		let err = fetch_err(&relay, 0).await;
-		assert!(matches!(err, moq_net::Error::NotFound), "{version}: no feed: {err}");
+		assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+			"{version}: no feed: {err}"
+		);
 
 		write(&relay.track, b"1");
 		// The publisher skips group 2, so the feed goes past it.
 		let skipped = relay
 			.track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(3), &b"3"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(3), &b"3"[..]))
 			.unwrap();
 		skipped.finish().unwrap();
 		let mut subscriber = kio::clock::timeout(TIMEOUT, relay.remote.track("video").unwrap().subscribe(None))
@@ -177,6 +183,9 @@ async fn an_unfed_fetch_is_a_miss() {
 			.start;
 		assert_eq!(first, 3, "{version}");
 		let err = fetch_err(&relay, 2).await;
-		assert!(matches!(err, moq_net::Error::NotFound), "{version}: passed: {err}");
+		assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+			"{version}: passed: {err}"
+		);
 	}
 }

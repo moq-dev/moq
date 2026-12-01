@@ -1,17 +1,21 @@
-# [M] moq-vaapi moves to kodecs as kaapi
+# [M] moq-vaapi moves to kodecs as kodecs-vaapi
 
 ## Goal
 
-`rs/moq-vaapi` lives in moq-dev/kodecs as `kaapi`, with its history,
+`rs/moq-vaapi` lives in moq-dev/kodecs as `kodecs-vaapi`, with its history,
 published on crates.io with a trusted publisher. moq-video and moq-transcode
-depend on `kaapi` by version, `moq-vaapi` gets a final pointer release, and
-the old moq-dev/vaapi repository is archived with a README pointing at kaapi.
+depend on `kodecs-vaapi` by version, `moq-vaapi` gets a final pointer release, and
+the old moq-dev/vaapi repository is archived with a README pointing at kodecs-vaapi.
 
 ## Plan
 
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ the
+crate is named `kodecs-vaapi` and restarts at 0.1.0 (rejected: `kaapi`).
+
 Agent decisions (2026-11-29, /quest-plan):
 
-- Move after k264 and k265 land, so kaapi arrives using them instead of
+- Move after kodecs-h264 and kodecs-h265 land, so kodecs-vaapi arrives using them instead of
   carrying its cros-codecs parsers.
 - Move with history (`git filter-repo --path rs/moq-vaapi`), keep
   `bindgen.sh` and the checked-in bindings, and restart at `0.1.0`.
@@ -31,13 +35,12 @@ Agent decisions (2026-11-29, /quest-plan):
   [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
   kodecs's quest tree; delete them here, carrying their Plans over.
 - [h265-min-width](/quest/m3/h265-min-width.md), if still open, stays here
-  when the fix is in moq-video, or moves when it is in kaapi.
+  when the fix is in moq-video, or moves when it is in kodecs-vaapi.
 - moq-dev/vaapi still receives automated quest bumps; archive it so they stop.
 
-Public API: `moq-vaapi` is replaced by `kaapi`, with the same API under the
+Public API: `moq-vaapi` is replaced by `kodecs-vaapi`, with the same API under the
 new crate name. Wire: none.
 
 ## Required
 
-- [k264](/quest/m2/kodecs/k264.md) - replaces kaapi's H.264 parser
 - [k265](/quest/m2/kodecs/k265.md) - replaces kaapi's H.265 parser

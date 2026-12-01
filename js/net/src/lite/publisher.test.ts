@@ -1319,7 +1319,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
 			const cut = hooks.createEmpty(sub.track, 1n);
-			cut.abort(new StreamError(StreamCode(70), { message: "cut" }));
+			cut.abort(new StreamError(StreamCode.app(6), { message: "cut" }));
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
@@ -1363,7 +1363,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
@@ -1385,12 +1385,12 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 3n]);
 
-			sub.track.skipGroups(1n, 3n);
+			hooks.skipTrackGroups(sub.track, 1n, 3n);
 			sub.track.finish();
 			sub.track.close();
 			const holes: unknown[] = [];
@@ -1449,7 +1449,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 				await flush();
 				// Only a declared skip says groups 2 through 4 were never produced; a gap alone
 				// might have held them, so it is not found.
-				if (declared) sub.track.skipGroups(2n, 6n);
+				if (declared) hooks.skipTrackGroups(sub.track, 2n, 6n);
 				sub.track.finish();
 				sub.track.close();
 				const codes: number[] = [];
@@ -1521,7 +1521,7 @@ for (const compression of [undefined, "deflate"] as const) {
 	test(`lite-07 serves a metadata subscription each frame's header alone (${compression ?? "plain"})`, async () => {
 		const sub = await servedSubscription({ version: Version.DRAFT_07, ranges: [{}], meta: true, compression });
 		try {
-			const group = sub.track.createGroup(textFrame("a".repeat(300), Timestamp.fromMillis(2)));
+			const group = sub.track.appendGroup(textFrame("a".repeat(300), Timestamp.fromMillis(2)));
 			group.writeFrame(textFrame("", Timestamp.fromMillis(3)));
 			group.writeFrame(textFrame("hello", Timestamp.fromMillis(4)));
 			group.finishAt(5n);
@@ -1561,14 +1561,14 @@ test("lite-07 GROUP_END counts from the last frame", async () => {
 test("lite-07 GROUP_END may end a group at its last frame or a stream at its start", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n });
 	try {
-		sub.track.createGroup(textFrame("x", Timestamp.fromMillis(1040))).finishAt(1040n);
+		sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(1040))).finishAt(1040n);
 		expect(await sub.servedGroup()).toMatchObject({ key: 1040n, times: [1040n], endDelta: 0n, end: 1040n });
 	} finally {
 		await sub.close();
 	}
 	const later = await servedSubscription({ version: Version.DRAFT_07, startGroup: 2000n, startFrame: 1 });
 	try {
-		later.track.createGroup(textFrame("x", Timestamp.fromMillis(2000))).finishAt(2000n);
+		later.track.appendGroup(textFrame("x", Timestamp.fromMillis(2000))).finishAt(2000n);
 		expect(await later.servedGroup()).toMatchObject({
 			key: 2000n,
 			frameStart: 1,
@@ -1598,7 +1598,7 @@ test("lite draft-07: a group falls to the history range once it ages past the li
 	const groups: GroupProducer[] = [];
 	// A group starts at its first frame's millisecond.
 	const write = async (ms: number) => {
-		groups.push(sub.track.createGroup(textFrame("x", Timestamp.fromMillis(ms))));
+		groups.push(sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(ms))));
 		expect(await sub.servedHeader()).toBe(BigInt(ms));
 	};
 	const orders = () => sub.quic.sendStreams.uni.map((stream) => stream.sendOrder);
@@ -1634,7 +1634,7 @@ test("lite draft-07: a retuned range moves its in-flight groups", async () => {
 			{ start: { absolute: 100n }, priority: 9 },
 		],
 	});
-	const group = sub.track.createGroup(textFrame("x", Timestamp.fromMillis(0)));
+	const group = sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(0)));
 	try {
 		expect(await sub.servedHeader()).toBe(0n);
 		await clock.advance(Duration.ZERO);
@@ -1666,7 +1666,7 @@ test("lite draft-07: an edit moves the in-flight groups it covers", async () => 
 		version: Version.DRAFT_07,
 		ranges: [{ start: { time: 0n }, priority: 2 }],
 	});
-	const group = sub.track.createGroup(textFrame("x", Timestamp.fromMillis(0)));
+	const group = sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(0)));
 	const edit = async (remove: bigint[], priority: number) => {
 		const before = sub.track.subscription.peek();
 		await new SubscribeUpdate({ priority: 1, remove, ranges: [{ start: { time: 0n }, priority }] }).encode(
@@ -1701,7 +1701,7 @@ test("lite draft-07: a retune keeps a time range where it resolved", async () =>
 		version: Version.DRAFT_07,
 		ranges: [{ start: { time: 4500n }, priority: 2 }],
 	});
-	const groups = [4000, 5000].map((ms) => sub.track.createGroup(textFrame("x", Timestamp.fromMillis(ms))));
+	const groups = [4000, 5000].map((ms) => sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(ms))));
 	try {
 		expect([await sub.servedHeader(), await sub.servedHeader()].sort()).toEqual([4000n, 5000n]);
 		await clock.advance(Duration.ZERO);
@@ -1770,7 +1770,7 @@ test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", asy
 		sub.serve(0n);
 		expect(await sub.servedSequence()).toBe(0n);
 		sub.serve(3n);
-		sub.track.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(sub.track, 1n, 3n);
 		expect(await sub.servedSequence()).toBe(3n);
 		sub.track.finish();
 		sub.track.close();
@@ -1862,7 +1862,7 @@ test("lite-07 sends a skip ahead of a drop of the group above it", async () => {
 		// Left open, so only the stop ends its stream.
 		const above = hooks.createEmpty(sub.track, 3n);
 		above.writeFrame(textFrame("hello", Timestamp.fromMillis(3)));
-		sub.track.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(sub.track, 1n, 3n);
 		await sub.stopServed(StreamCode.Evicted);
 		expect(await holesToFinish(sub.client.reader, 2)).toEqual([
 			["skip", 1n, 3n],
@@ -1881,7 +1881,7 @@ test("lite-07 skips a huge run at once", async () => {
 	try {
 		sub.serve(0n);
 		expect(await sub.servedSequence()).toBe(0n);
-		sub.track.skipGroups(1n, FAR);
+		hooks.skipTrackGroups(sub.track, 1n, FAR);
 		sub.track.finish();
 		sub.track.close();
 		const codes: number[] = [];
@@ -2031,7 +2031,7 @@ test.each([
 		await flush();
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 
-		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 		await update(budget * 100, 1n);
 		await flush();
 		sub.serve(3n);
@@ -2382,7 +2382,7 @@ test("lite draft-07: drops wait for the first SUBSCRIBE_START", async () => {
 	try {
 		hooks.receiveTrack(sub.track);
 		hooks.startTrack(sub.track, { start: 0n });
-		sub.track.skipGroups(0n, 2n);
+		hooks.skipTrackGroups(sub.track, 0n, 2n);
 		sub.serve(2n);
 		expect(await sub.servedSequence()).toBe(2n);
 		hooks.answerEdge(sub.track);
@@ -3507,7 +3507,7 @@ test("lite draft-05: subscribe end is 0 when no groups were produced", async () 
 
 // Lite-07 forwards an errored end's error with its boundary, so the subscriber keeps the history.
 test("lite draft-07: subscribe end carries the track's error", async () => {
-	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode(71)));
+	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
 	expect([end.group, end.error]).toEqual([2n, 71]);
 	expect((await subscribeEnd([0, 1], Version.DRAFT_07)).error).toBeUndefined();
 });
@@ -3590,7 +3590,7 @@ test("lite draft-06: an errored end is not declared early", async () => {
 		first.finish();
 		// An errored end past the live edge, which only a received copy forwards: group 1 is still
 		// to come below it.
-		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode(71)));
+		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
 
 		const start = await decodeSubscribeResponse(client.reader, Version.DRAFT_06);
 		expect("start" in start).toBe(true);
@@ -3612,7 +3612,7 @@ test("lite draft-06: a subscription capped short of an errored end gets its boun
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
 	try {
 		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
-		sub.track.fail(new StreamError(StreamCode(71)));
+		sub.track.fail(new StreamError(StreamCode.app(7)));
 		for (;;) {
 			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
 			if (!("end" in resp)) continue;
@@ -3733,7 +3733,7 @@ test("lite draft-07: a group whose close fails is dropped", async () => {
 	);
 
 	try {
-		track.createGroup(textFrame("hello", Timestamp.fromMillis(0))).finish();
+		track.appendGroup(textFrame("hello", Timestamp.fromMillis(0))).finish();
 		track.finish();
 		track.close();
 
@@ -4290,7 +4290,7 @@ test("lite draft-06: a skip below the start leaves the drop it covers", async ()
 	try {
 		hooks.dropTrackGroups(sub.track, 5n, 6n, { error: new StreamError(StreamCode.NotFound) });
 		await flush();
-		sub.track.skipGroups(3n, 8n);
+		hooks.skipTrackGroups(sub.track, 3n, 8n);
 		await flush();
 		sub.serve(8n);
 		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
@@ -4852,7 +4852,7 @@ test("lite draft-07: a relayed fetch sent whole resets as too old when it goes s
 	const broadcast = publish(source, Path.from("live"));
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }));
 	const frame = (ms: number) => ({ payload: new TextEncoder().encode("x"), timestamp: Timestamp.fromMillis(ms) });
-	track.createGroup(frame(0)).finish();
+	track.appendGroup(frame(0)).finish();
 	const url = new URL("https://localhost:4443/test");
 	const [session, upstreamServer] = await Promise.all([
 		connectSession({ url, transport: upstream.client }),
@@ -4904,7 +4904,7 @@ test("lite draft-07: a relayed fetch sent whole resets as too old when it goes s
 		expect(reset).toBeUndefined();
 
 		// Then the track runs a second past its successor upstream, with the FIN still unacknowledged.
-		for (const ms of [1000, 2000]) track.createGroup(frame(ms)).finish();
+		for (const ms of [1000, 2000]) track.appendGroup(frame(ms)).finish();
 		await serving;
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 	} finally {
@@ -6259,7 +6259,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		const pastGroup = readGroup();
 		const past = oneShot(7n, { absolute: 2000n, frame: 0 }, { absolute: 2001n, frame: 0 }, true);
 		for (let i = 0; i < 5; i++) await yieldNow();
-		const g2 = track.createGroup(textFrame("live", Timestamp.fromMillis(2000)));
+		const g2 = track.appendGroup(textFrame("live", Timestamp.fromMillis(2000)));
 		g2.finishAt(3000n);
 		const live = await pastGroup;
 		expect(live.header.key).toBe(2000n);
@@ -6312,7 +6312,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 				fill?.close();
 			});
 			for (let i = 0; i < 5; i++) await yieldNow();
-			const g5 = track.createGroup(textFrame("timed", Timestamp.fromMillis(5000)));
+			const g5 = track.appendGroup(textFrame("timed", Timestamp.fromMillis(5000)));
 			g5.finishAt(6000n);
 			expect((await timedGroup).frames).toEqual(["timed"]);
 			await timed;
@@ -6372,7 +6372,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 			const pinnedGroup = readGroup();
 			// Nothing asked for the groups past the edge before one is written.
 			expect(askedMore).toEqual([8000n]);
-			const g10 = track.createGroup(textFrame("live10", Timestamp.fromMillis(10000)));
+			const g10 = track.appendGroup(textFrame("live10", Timestamp.fromMillis(10000)));
 			g10.finishAt(10500n);
 			const pinned = await pinnedGroup;
 			expect(pinned.header.key).toBe(10000n);
@@ -6457,8 +6457,9 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		})();
 		return { responses };
 	};
+	// Created, not appended, so the keys below stay unskipped for the fill in step 2.
 	const write = (key: bigint) => {
-		const group = track.createGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
+		const group = hooks.createGroup(track, textFrame(`${key}`, Timestamp.unscaled(key)));
 		group.writeFrame({ payload: new TextEncoder().encode(`${key}b`), timestamp: Timestamp.unscaled(key) });
 		group.finish();
 	};
@@ -6515,7 +6516,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
 	const write = (key: bigint) => {
-		const group = track.createGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
+		const group = track.appendGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
 		group.finish();
 	};
 	write(0n);

@@ -2919,14 +2919,14 @@ fn raw_track_supports_sparse_groups_and_known_end() {
 	let track = broadcast.publish_track("sparse".into(), None).unwrap();
 	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
 
-	let group = track.create_group(at(2)).unwrap();
+	let group = track.append_group(at(2)).unwrap();
 	assert_eq!(group.start(), 2);
 	group.finish().unwrap();
 
 	track.finish_at(5).unwrap();
-	let group = track.create_group(at(4)).unwrap();
+	let group = track.append_group(at(4)).unwrap();
 	group.finish().unwrap();
-	assert!(track.create_group(at(5)).is_err());
+	assert!(track.append_group(at(5)).is_err());
 	track.finish().unwrap();
 }
 
@@ -2936,13 +2936,87 @@ fn raw_track_skips_are_final() {
 	let track = broadcast.publish_track("skipped".into(), None).unwrap();
 	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
 
-	track.create_group(at(0)).unwrap().finish().unwrap();
-	track.skip_groups(0, 3).unwrap();
+	let requests = track.requests().unwrap();
+	requests.create_group(at(0)).unwrap().finish().unwrap();
+	requests.skip_groups(0, 3).unwrap();
 	// The written group keeps what it is; the rest of the range is final.
-	assert!(track.create_group(at(2)).is_err());
-	track.create_group(at(3)).unwrap().finish().unwrap();
+	assert!(requests.create_group(at(2)).is_err());
+	requests.create_group(at(3)).unwrap().finish().unwrap();
+	track.skip_to(5).unwrap();
+	assert!(track.append_group(at(4)).is_err());
 	track.abort(1).unwrap();
-	assert!(matches!(track.skip_groups(4, 5), Err(MoqError::Closed)));
+	assert!(matches!(track.skip_to(6), Err(MoqError::Closed)));
+}
+
+/// Every item a moq-net reader of `name` from the oldest group returns until one would block,
+/// as `group 3` or `gap 0..3 (error)`: the bindings pass gaps over, so a test reads them here.
+/// The caller runs on a paused clock, so the wait for a blocked read costs no time.
+async fn raw_items(broadcast: &MoqBroadcastProducer, name: &str) -> Vec<String> {
+	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+	let track = broadcast.consume_inner().unwrap().track(name).unwrap();
+	let mut ordered = track.subscribe(Some(subscription)).await.unwrap().ordered();
+	let mut items = Vec::new();
+	loop {
+		let next = kio::clock::timeout(Duration::from_millis(50), ordered.next_item()).await;
+		match next {
+			Ok(Ok(Some(moq_net::track::Item::Group(group)))) => items.push(format!("group {}", group.start)),
+			Ok(Ok(Some(moq_net::track::Item::Gap { range, error, .. }))) => {
+				items.push(format!("gap {range:?} ({error})"))
+			}
+			Ok(Ok(Some(_))) => items.push("unknown".into()),
+			Ok(Ok(None)) => return items,
+			Ok(Err(err)) => panic!("read failed: {err}"),
+			Err(_) => return items,
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_track_drops_below_its_first_group() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
+
+	let skipped = broadcast.publish_track("skipped".into(), None).unwrap();
+	skipped.skip_to(3).unwrap();
+	skipped.append_group(at(3)).unwrap().finish().unwrap();
+
+	let dropped = broadcast.publish_track("dropped".into(), None).unwrap();
+	dropped.drop_to(3).unwrap();
+	dropped.append_group(at(3)).unwrap().finish().unwrap();
+
+	let skips = raw_items(&broadcast, "skipped").await;
+	let drops = raw_items(&broadcast, "dropped").await;
+	// Skipped groups never existed, so they leave no gap.
+	assert_eq!(skips, ["group 3"]);
+	let not_found = moq_net::Error::Stream(moq_net::StreamError::NotFound).to_string();
+	assert_eq!(drops, [format!("gap 0..3 ({not_found})"), "group 3".into()]);
+
+	// Unlike a skip, a drop is not final.
+	assert!(skipped.requests().unwrap().create_group(at(1)).is_err());
+	dropped
+		.requests()
+		.unwrap()
+		.create_group(at(1))
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	dropped.abort(1).unwrap();
+	assert!(matches!(dropped.drop_to(6), Err(MoqError::Closed)));
+}
+
+#[test]
+fn track_requests_drops_are_not_final() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("dropped".into(), None).unwrap();
+	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
+
+	let requests = track.requests().unwrap();
+	requests.drop_groups(0, 3).unwrap();
+	// Unlike a skip, a dropped group may still be created.
+	requests.create_group(at(2)).unwrap().finish().unwrap();
+	requests.cancel();
+	assert!(matches!(requests.drop_groups(3, 4), Err(MoqError::Cancelled)));
 }
 
 #[tokio::test]
@@ -6099,13 +6173,15 @@ fn raw_track_largest_follows_writes() {
 	let (_broadcast, track, _consumer) = raw_track();
 	assert_eq!(track.largest().unwrap(), None);
 
-	let group = track.create_group(frame(us(3), b"one")).unwrap();
+	// Created, as an append would skip the older keys.
+	let requests = track.requests().unwrap();
+	let group = requests.create_group(frame(us(3), b"one")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 0 }));
 	group.write_frame(frame(us(3), b"two")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 1 }));
 
 	// An older group never moves it back.
-	track.create_group(frame(us(1), b"old")).unwrap();
+	requests.create_group(frame(us(1), b"old")).unwrap();
 	assert_eq!(track.largest().unwrap(), Some(MoqPosition { group: 3, frame: 1 }));
 }
 
@@ -6498,7 +6574,7 @@ async fn server_client_run_end(version: &str) {
 		.publish_track("unfinished".into(), Some(timed_info()))
 		.unwrap();
 	let unfinished_consumer = bc.subscribe_track("unfinished".into(), None).await.unwrap();
-	let group = unfinished.create_group(group_frame(b"still live")).unwrap();
+	let group = unfinished.append_group(group_frame(b"still live")).unwrap();
 	group.finish().unwrap();
 	assert_eq!(
 		kio::clock::timeout(TIMEOUT, unfinished_consumer.read_frame())
@@ -9347,7 +9423,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 		let mut config = moq_net::origin::Config::default();
 		config.pool = moq_net::cache::Pool::unbounded();
 		let (inner, driver) = moq_net::origin::Producer::new(config);
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		crate::origin::Origin {
 			inner,
 			driver: Default::default(),
@@ -9368,7 +9444,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.connect(kio::clock::Instant::now(), client)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Arc::new(MoqSession::accepted(session, a.clone(), a))
 	};
 	let accept = async {
@@ -9379,7 +9455,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.accept(kio::clock::Instant::now(), server)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Arc::new(MoqSession::accepted(session, b.clone(), b))
 	};
 	tokio::join!(connect, accept)
@@ -9457,6 +9533,80 @@ async fn a_closed_session_ends_its_tracks_as_closed() {
 				matches!(error, MoqError::Closed),
 				"{version}, publisher_closes={publisher_closes}: {error:?}"
 			);
+		}
+	}
+}
+
+/// An accepted session's grant watch ends as a shutdown when the session closes cleanly,
+/// whichever side closed it.
+#[tokio::test(start_paused = true)]
+async fn a_clean_close_ends_the_grant_watch_as_a_shutdown() {
+	for closes_watched in [false, true] {
+		let (a, b) = memory_pair("moq-lite-07-wip").await;
+		let grants = a.grants();
+		// The watch reports whatever the session grants first, then ends with the session.
+		let ended = tokio::spawn(async move {
+			loop {
+				if let Err(error) = grants.changed().await {
+					return error;
+				}
+			}
+		});
+		tokio::task::yield_now().await;
+		match closes_watched {
+			true => a.cancel(0),
+			false => b.cancel(0),
+		}
+		let error = kio::clock::timeout(TIMEOUT, ended)
+			.await
+			.expect("the watch ends")
+			.unwrap();
+		assert!(error.is_shutdown(), "closes_watched={closes_watched}: {error:?}");
+	}
+}
+
+/// A group read cut by a clean session close is a shutdown too, whichever side closed it.
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
+	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+		for publisher_closes in [false, true] {
+			let (publisher, subscriber) = memory_pair(version).await;
+			let broadcast = create_announced(&publisher.publish(), "live");
+			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
+			let remote = await_announced(&subscriber.consume(), "live").await;
+			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let open = track
+				.append_group(MoqFrame {
+					timestamp: us(1_000),
+					payload: b"first".to_vec(),
+				})
+				.unwrap();
+			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("the open group arrives")
+				.expect("recv_group")
+				.expect("a group");
+			let first = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.expect("first frame")
+				.expect("read")
+				.expect("frame");
+			assert_eq!(first.payload, b"first");
+			match publisher_closes {
+				true => publisher.cancel(0),
+				false => subscriber.cancel(0),
+			}
+			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.expect("the read ends");
+			let Err(error) = read else {
+				panic!("{version}: the open group outlived its session");
+			};
+			assert!(
+				error.is_shutdown(),
+				"{version}, publisher_closes={publisher_closes}: {error:?}"
+			);
+			drop(open);
 		}
 	}
 }
@@ -10079,7 +10229,7 @@ async fn range_times_select_the_containing_groups() {
 	for timestamp_us in [0, 1_000, 2_000, 3_000] {
 		// Each group starts at its frame's time, in the track's microseconds.
 		let group = track
-			.create_group(MoqFrame {
+			.append_group(MoqFrame {
 				payload: b"x".to_vec(),
 				timestamp: us(timestamp_us),
 			})
@@ -10375,7 +10525,7 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	assert_eq!(taken.start(), 0);
 
 	let later = track
-		.create_group(Frame::new(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(1).unwrap(),
 			b"later".as_slice(),
 		))
@@ -10492,7 +10642,7 @@ async fn raw_track_concurrent_reads_take_every_group_once() {
 	ffi_caught_up().await;
 
 	for start in 0..GROUPS {
-		let group = track.create_group(frame(us(start), &start.to_be_bytes())).unwrap();
+		let group = track.append_group(frame(us(start), &start.to_be_bytes())).unwrap();
 		group.finish().unwrap();
 		if start % 8 == 0 {
 			tokio::task::yield_now().await;
@@ -11083,4 +11233,64 @@ async fn subscribe_meta_reads_headers() {
 	track.finish().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();
 	assert!(end.is_none(), "the track finished");
+}
+
+/// A drain requested after `cancel` reports the cancel, however far the abort got first.
+#[tokio::test]
+async fn shutdown_after_cancel_reports_the_cancel() {
+	let server = MoqServer::new(MoqServerConfig {
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = server.listen().await.expect("listen failed");
+	let url = format!("https://{addr}");
+	let client = MoqClient::new(MoqClientConfig {
+		tls: insecure_tls(),
+		bind: Some("127.0.0.1:0".into()),
+		..Default::default()
+	})
+	.unwrap();
+
+	let accept_server = server.clone();
+	let accept = tokio::spawn(async move {
+		let request = accept_server
+			.accept()
+			.await
+			.expect("accept errored")
+			.expect("accept returned None");
+		request.accept(None, None).await.expect("accept failed")
+	});
+	let session = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
+	let server_session = kio::clock::timeout(TIMEOUT, accept)
+		.await
+		.expect("accept timed out")
+		.expect("accept task panicked");
+
+	let client_code = 0;
+	let server_code = 7;
+	session.cancel(client_code);
+	server_session.cancel(server_code);
+	for session in [&session, &server_session] {
+		session.shutdown();
+	}
+	for _ in 0..2 {
+		let closed = kio::clock::timeout(TIMEOUT, session.closed())
+			.await
+			.expect("closed timed out");
+		// Code 0 is a clean close, which reads as `Closed`, a shutdown.
+		assert!(matches!(closed, Err(MoqError::Closed)), "{closed:?}");
+		let closed = kio::clock::timeout(TIMEOUT, server_session.closed())
+			.await
+			.expect("closed timed out");
+		assert!(
+			matches!(&closed, Err(MoqError::Protocol { details }) if details.code == server_code),
+			"{closed:?}"
+		);
+	}
+	server.cancel();
 }

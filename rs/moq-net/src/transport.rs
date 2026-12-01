@@ -257,8 +257,8 @@ pub trait Metrics {
 		None
 	}
 
-	/// Estimated available send bandwidth, in bits per second.
-	fn estimated_send_rate(&self) -> Option<u64> {
+	/// Estimated available send bandwidth.
+	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
 		None
 	}
 
@@ -333,16 +333,31 @@ pub enum LimitsError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeepAlive {
-	/// How long the peer may go unheard before it counts as stale.
-	pub soft: std::time::Duration,
-	/// How long the peer may go unheard before the session closes.
-	pub hard: std::time::Duration,
+	soft: std::time::Duration,
+	hard: std::time::Duration,
 }
 
 impl KeepAlive {
 	/// Stale after `soft` unheard, closed after `hard`.
-	pub fn new(soft: std::time::Duration, hard: std::time::Duration) -> Self {
-		Self { soft, hard }
+	///
+	/// Refuses a `soft` too short to halve into a probe interval (under 2 ns) or longer than
+	/// `hard`.
+	pub fn new(soft: std::time::Duration, hard: std::time::Duration) -> Result<Self, KeepAliveError> {
+		// Half of `soft` is the probe interval, which must not round to zero and rearm at once.
+		if (soft / 2).is_zero() || soft > hard {
+			return Err(KeepAliveError::Order);
+		}
+		Ok(Self { soft, hard })
+	}
+
+	/// How long the peer may go unheard before it counts as stale.
+	pub fn soft(&self) -> std::time::Duration {
+		self.soft
+	}
+
+	/// How long the peer may go unheard before the session closes.
+	pub fn hard(&self) -> std::time::Duration {
+		self.hard
 	}
 }
 
@@ -360,10 +375,14 @@ pub enum Liveness {
 	Stale,
 }
 
-/// Why a transport refused a [`KeepAlive`].
+/// Why a [`KeepAlive`] cannot run: [`KeepAlive::new`] refused its limits ([`Self::Order`]),
+/// or a transport refused it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeepAliveError {
+	/// `soft` is too short to halve into a probe interval, or longer than `hard`.
+	#[error("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit")]
+	Order,
 	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
 	#[error("the transport cannot probe its peer")]
 	Unsupported,

@@ -90,16 +90,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kopus" = rec {
-      packageId = "kopus";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kopus";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic" = rec {
       packageId = "kuic";
       build = internal.buildRustCrateWithFeatures {
@@ -114,6 +104,26 @@ rec {
       packageId = "kuic-fuzz";
       build = internal.buildRustCrateWithFeatures {
         packageId = "kuic-fuzz";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
+    "kuic-sock" = rec {
+      packageId = "kuic-sock";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "kuic-sock";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
+    "kuic-sock-fuzz" = rec {
+      packageId = "kuic-sock-fuzz";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "kuic-sock-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -360,16 +370,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-rtmp-fuzz" = rec {
-      packageId = "moq-rtmp-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-rtmp-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-rtsp" = rec {
       packageId = "moq-rtsp";
       build = internal.buildRustCrateWithFeatures {
@@ -384,26 +384,6 @@ rec {
       packageId = "moq-shaper";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-shaper";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-sock" = rec {
-      packageId = "moq-sock";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-sock";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-sock-fuzz" = rec {
-      packageId = "moq-sock-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-sock-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -464,16 +444,6 @@ rec {
       packageId = "moq-uring-fuzz";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-uring-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-v4l" = rec {
-      packageId = "moq-v4l";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-v4l";
       };
 
       # Debug support which might change between releases.
@@ -15992,7 +15962,7 @@ rec {
       };
       "kio" = rec {
         crateName = "kio";
-        version = "0.6.2";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16176,6 +16146,25 @@ rec {
         ];
 
       };
+      "kodecs-h264" = rec {
+        crateName = "kodecs-h264";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        libName = "kodecs_h264";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
         version = "0.1.0";
@@ -16200,6 +16189,98 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
+      "kodecs-opus" = rec {
+        crateName = "kodecs-opus";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "1sxqwg5hfzd8iipm8j4vq7ll698y7h1prl488r2jx3pfhgbnbpvp";
+        libName = "kodecs_opus";
+        dependencies = [
+          {
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+          "ent-dump" = [ "dep:hex" ];
+        };
+      };
+      "kodecs-rtmp" = rec {
+        crateName = "kodecs-rtmp";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        libName = "kodecs_rtmp";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "rind";
+            packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+        ];
+        features = {
+        };
+      };
+      "kodecs-v4l" = rec {
+        crateName = "kodecs-v4l";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0lx3qqi1yzkr6nm6g06m8r89s46cszlf15dg0wkfmglpzq6q6yqb";
+        libName = "kodecs_v4l";
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
           }
         ];
 
@@ -16254,48 +16335,6 @@ rec {
           "lab" = [ "dep:tracing" ];
         };
         resolvedDefaultFeatures = [ "lab" ];
-      };
-      "kopus" = rec {
-        crateName = "kopus";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/kopus;
-        };
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-            optional = true;
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "dep:hex" ];
-        };
-        resolvedDefaultFeatures = [ "ent-dump" ];
       };
       "kqueue" = rec {
         crateName = "kqueue";
@@ -16599,6 +16638,136 @@ rec {
             name = "kuic";
             packageId = "kuic";
             usesDefaultFeatures = false;
+            features = [ "fuzz" ];
+          }
+          {
+            name = "libfuzzer-sys";
+            packageId = "libfuzzer-sys";
+          }
+        ];
+
+      };
+      "kuic-sock" = rec {
+        crateName = "kuic-sock";
+        version = "0.1.0";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/kuic-sock;
+        };
+        libName = "kuic_sock";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "arc-swap";
+            packageId = "arc-swap";
+          }
+          {
+            name = "core_affinity";
+            packageId = "core_affinity";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "async" ];
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+          {
+            name = "socket2";
+            packageId = "socket2 0.6.5";
+            features = [ "all" ];
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
+          {
+            name = "windows-sys";
+            packageId = "windows-sys 0.61.2";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_Foundation"
+              "Win32_System_IO"
+              "Win32_Networking_WinSock"
+            ];
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "cfg_aliases";
+            packageId = "cfg_aliases";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "bench-harness";
+            packageId = "bench-harness";
+            rename = "criterion";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.32.0";
+            target = { target, features }: ("apple" == target."vendor" or null);
+            features = [
+              "net"
+              "socket"
+              "uio"
+            ];
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "fuzz" ];
+      };
+      "kuic-sock-fuzz" = rec {
+        crateName = "kuic-sock-fuzz";
+        version = "0.0.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "sock_cmsg";
+            path = "fuzz_targets/sock_cmsg.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/kuic-sock/fuzz;
+        };
+        dependencies = [
+          {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
             features = [ "fuzz" ];
           }
           {
@@ -18050,8 +18219,8 @@ rec {
             ];
           }
           {
-            name = "kopus";
-            packageId = "kopus";
+            name = "kodecs-opus";
+            packageId = "kodecs-opus";
           }
           {
             name = "moq-mux";
@@ -18444,6 +18613,10 @@ rec {
             "dep:tracing"
             "tokio/net"
           ];
+          "test-support" = [
+            "client"
+            "kio/sim"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -18451,6 +18624,7 @@ rec {
           "default"
           "fuzz"
           "serve"
+          "test-support"
         ];
       };
       "moq-auth-fuzz" = rec {
@@ -20031,10 +20205,6 @@ rec {
             packageId = "ebml-iterable";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -20042,6 +20212,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "memchr";
@@ -20371,6 +20545,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "model"
               "runtime"
               "sim"
             ];
@@ -20654,6 +20829,11 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -20669,11 +20849,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-sock";
-            packageId = "moq-sock";
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "moq-stats";
@@ -20989,10 +21164,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "byteorder";
-            packageId = "byteorder";
-          }
-          {
             name = "bytes";
             packageId = "bytes";
           }
@@ -21010,6 +21181,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-rtmp";
+            packageId = "kodecs-rtmp";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21021,11 +21196,6 @@ rec {
           {
             name = "rand";
             packageId = "rand 0.10.4";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21068,11 +21238,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -21097,36 +21262,6 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-rtmp-fuzz" = rec {
-        crateName = "moq-rtmp-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "amf0";
-            path = "fuzz_targets/amf0.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-rtmp/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-rtmp";
-            packageId = "moq-rtmp";
-            features = [ "fuzz" ];
           }
         ];
 
@@ -21335,122 +21470,6 @@ rec {
         features = {
         };
         resolvedDefaultFeatures = [ "test" ];
-      };
-      "moq-sock" = rec {
-        crateName = "moq-sock";
-        version = "0.2.0";
-        edition = "2024";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-sock;
-        };
-        libName = "moq_sock";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "arc-swap";
-            packageId = "arc-swap";
-          }
-          {
-            name = "core_affinity";
-            packageId = "core_affinity";
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-          }
-          {
-            name = "socket2";
-            packageId = "socket2 0.6.5";
-            features = [ "all" ];
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
-          }
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
-            target = { target, features }: (target."windows" or false);
-            features = [
-              "Win32_Foundation"
-              "Win32_System_IO"
-              "Win32_Networking_WinSock"
-            ];
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "cfg_aliases";
-            packageId = "cfg_aliases";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
-            name = "nix";
-            packageId = "nix 0.32.0";
-            target = { target, features }: ("apple" == target."vendor" or null);
-            features = [
-              "net"
-              "socket"
-              "uio"
-            ];
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.10.4";
-          }
-          {
-            name = "tracing-test";
-            packageId = "tracing-test";
-          }
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-sock-fuzz" = rec {
-        crateName = "moq-sock-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "sock_cmsg";
-            path = "fuzz_targets/sock_cmsg.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-sock/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-sock";
-            packageId = "moq-sock";
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-srt" = rec {
         crateName = "moq-srt";
@@ -21710,6 +21729,10 @@ rec {
             features = [ "_quiesce" ];
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target."unix" or false);
@@ -21729,10 +21752,6 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [ "async" ];
-          }
-          {
-            name = "moq-sock";
-            packageId = "moq-sock";
           }
           {
             name = "notify";
@@ -22223,6 +22242,11 @@ rec {
             features = [ "_quiesce" ];
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22240,11 +22264,6 @@ rec {
             packageId = "moq-net";
             target = { target, features }: ("linux" == target."os" or null);
             features = [ "async" ];
-          }
-          {
-            name = "moq-sock";
-            packageId = "moq-sock";
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "rustc-hash";
@@ -22310,6 +22329,12 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+            target = { target, features }: ("linux" == target."os" or null);
+            features = [ "fuzz" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22322,12 +22347,6 @@ rec {
             name = "moq-shaper";
             packageId = "moq-shaper";
             target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
-            name = "moq-sock";
-            packageId = "moq-sock";
-            target = { target, features }: ("linux" == target."os" or null);
-            features = [ "fuzz" ];
           }
           {
             name = "moq-tokio";
@@ -22420,7 +22439,7 @@ rec {
         features = {
           "_manual" = [ "kio/manual" ];
           "default" = [ "quic" ];
-          "fuzz" = [ "moq-sock/fuzz" ];
+          "fuzz" = [ "kuic-sock/fuzz" ];
           "quic" = [
             "dep:kongest"
             "dep:moq-crypto"
@@ -22465,33 +22484,6 @@ rec {
         ];
 
       };
-      "moq-v4l" = rec {
-        crateName = "moq-v4l";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-v4l;
-        };
-        libName = "moq_v4l";
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-vaapi" = rec {
         crateName = "moq-vaapi";
         version = "0.2.1";
@@ -22514,6 +22506,10 @@ rec {
           {
             name = "bitflags";
             packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "libloading";
@@ -22608,10 +22604,6 @@ rec {
             packageId = "fast_image_resize";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -22621,8 +22613,18 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
             name = "kodecs-nvenc";
             packageId = "kodecs-nvenc";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
+            name = "kodecs-v4l";
+            packageId = "kodecs-v4l";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
           }
@@ -22656,12 +22658,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "moq-v4l";
-            packageId = "moq-v4l";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "moq-vaapi";
@@ -22879,7 +22875,7 @@ rec {
         ];
         features = {
           "capture" = [
-            "dep:moq-v4l"
+            "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
           ];
@@ -22914,7 +22910,7 @@ rec {
             "objc2-core-video/CVMetalTextureCache"
             "objc2-core-video/objc2-metal"
           ];
-          "v4l2" = [ "dep:moq-v4l" ];
+          "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:moq-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
         };
@@ -59074,6 +59070,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -60533,6 +60551,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {

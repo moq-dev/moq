@@ -6,7 +6,7 @@ Fix the non-breaking correctness, validation, and leak bugs uncovered by the pre
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit): ✅ keep breaking API changes in [m2/api-audit](/quest/m2/api-audit/README.md) and place non-breaking bug and validation fixes in `m3` (rejected: bundling non-breaking fixes into `m2`; dropping non-breaking fixes).
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit): ✅ keep breaking API changes in `m2/api-audit` and place non-breaking bug and validation fixes in `m3` (rejected: bundling non-breaking fixes into `m2`; dropping non-breaking fixes).
 
 Items:
 
@@ -24,7 +24,3 @@ Items:
 12. **Connect retry verdicts (`rs/moq-tokio`, `rs/moq-ffi`, `rs/libmoq`; added 2026-11-29, from the libmoq API audit PR's review):** `moq_error_retry` and moq-ffi's `MoqRetry` answer `Same` for every connect failure, including a URL the client's transports cannot dial (moq-tokio's private `Verdict::Unusable`, such as `wss://` with WebSocket disabled) and a refused or pinned GOAWAY redirect (`RefusedRedirect`, `PinnedRedirect`). Expose a retry verdict on `moq_tokio::Error` so both bindings answer `Never` there without matching on error variants.
 
 Public API: additive only (trait impls and `moq_stats::consume::Consumer::bucket`). Wire: none. Add unit tests covering each fix.
-
-## Related
-
-- [Pre-0.22 public API audit fixes](/quest/m2/api-audit/README.md) - breaking API counterpart in m2

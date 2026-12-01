@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude moq-rtmp-fuzz --exclude moq-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
 
 default:
     just check
@@ -137,7 +137,7 @@ windows-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock -p moq-relay
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
     finish
 
@@ -161,7 +161,7 @@ uring *args:
     # Needs a second IPv6 address on lo, which the io_uring CI lanes add.
     bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring --test integration --run-ignored only -E 'test(=local_addr::a_v6_wildcard_answers_from_the_address_reached)' "$@"
 
-# The Apple-gated code in moq-video, moq-audio, and moq-sock, which
+# The Apple-gated code in moq-video, moq-audio, and kuic-sock, which
 # platform.yml compiles on a Mac runner alongside `windows`.
 
 # Compile what the branch changed since BASE on a macOS host, or everything with `--all`.
@@ -174,7 +174,7 @@ macos-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
@@ -218,7 +218,6 @@ capture-test *args:
 # first); without one the tests skip, or fail under CI_STRICT.
 v4l2:
     just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
-    just rs test -p moq-v4l --lib --run-ignored only -E 'test(/::tests::vivid::/)'
 
 # Compare SHM and GetImage through production capture on the current X11 display.
 x11-bench:
@@ -430,11 +429,12 @@ tsan:
 sweep:
     for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
 
-# Prove rs/kio/src/log.rs's Verus proof. Needs Verus: run it in `nix develop .#verus`
-# (Linux only). The `verify` package builds kio's sources with `vstd`, which kio itself
-# never depends on.
+# Prove the Verus proofs: rs/kio/src/log.rs's, and moq-net's timestamp arithmetic. Needs
+# Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
+# sources with `vstd`, which the crate itself never depends on.
 verify:
     cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+    cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
 # Run the kuic simulation's random workloads from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
 quic-sim:
@@ -617,11 +617,6 @@ instructions *args:
 [positional-arguments]
 bench-tests *args:
     bash sh/rs/nextest.sh cargo nextest run --locked --release --success-output immediate "$@"
-
-# Sweep retained RTMP chunk-stream IDs independently of message and chunk sizes.
-[positional-arguments]
-bench-rtmp *args:
-    bash sh/local.sh cargo bench --locked -p moq-rtmp --bench chunk_interleaving -- "$@"
 
 # Refresh one credential across unrelated sessions and held token counts.
 [positional-arguments]

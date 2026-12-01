@@ -22,7 +22,7 @@ pub fn spawn_config(config: moq_net::origin::Config) -> moq_net::origin::Produce
 
 	let (producer, driver) = moq_net::origin::Producer::new(config);
 	crate::runtime::Spawner::current().spawn(async move {
-		if let Err(payload) = std::panic::AssertUnwindSafe(moq_net::time::run(driver))
+		if let Err(payload) = std::panic::AssertUnwindSafe(moq_net::clock::run(driver))
 			.catch_unwind()
 			.await
 		{

@@ -3671,7 +3671,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kio"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "bench-harness",
  "crossbeam-epoch",
@@ -3702,6 +3702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h264"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-nvenc"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3710,6 +3719,42 @@ dependencies = [
  "cudarc",
  "libloading 0.9.1",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-opus"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77df65d783ee8e2e454688d07c033c1e2543e9c19b48546f8ca87d07cbe3b8eb"
+dependencies = [
+ "arrayref",
+ "num-complex",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-rtmp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c4db2e42bd2a834247403ca335e167a7332fd81ec06ee17cffd192cb7edfbd"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "kio",
+ "rand 0.10.4",
+ "rind",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-v4l"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b7b830dfe97beea2607af95e0e8d7cc109d5046d58067aa35797e1f22c6a353"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
 ]
 
 [[package]]
@@ -3722,18 +3767,6 @@ dependencies = [
  "rand_pcg",
  "stats_alloc",
  "tracing",
- "workspace-hack",
-]
-
-[[package]]
-name = "kopus"
-version = "0.1.0"
-dependencies = [
- "arrayref",
- "hex",
- "num-complex",
- "num-traits",
- "thiserror 2.0.21",
  "workspace-hack",
 ]
 
@@ -3806,6 +3839,35 @@ name = "kuic-fuzz"
 version = "0.0.0"
 dependencies = [
  "kuic",
+ "libfuzzer-sys",
+]
+
+[[package]]
+name = "kuic-sock"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bench-harness",
+ "cfg_aliases",
+ "core_affinity",
+ "futures",
+ "kio",
+ "libc",
+ "nix 0.32.0",
+ "rand 0.10.4",
+ "socket2 0.6.5",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-test",
+ "windows-sys 0.61.2",
+ "workspace-hack",
+]
+
+[[package]]
+name = "kuic-sock-fuzz"
+version = "0.0.0"
+dependencies = [
+ "kuic-sock",
  "libfuzzer-sys",
 ]
 
@@ -4196,7 +4258,7 @@ dependencies = [
  "dispatch2",
  "hang",
  "kio",
- "kopus",
+ "kodecs-opus",
  "moq-hls",
  "moq-mux",
  "moq-net",
@@ -4564,9 +4626,9 @@ dependencies = [
  "crc",
  "ebml-iterable",
  "futures",
- "h264-reader",
  "hang",
  "kio",
+ "kodecs-h264",
  "libc",
  "memchr",
  "moq-json",
@@ -4673,11 +4735,11 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "moq-auth",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-stats",
  "moq-tokio",
  "moq-uring",
@@ -4719,17 +4781,15 @@ name = "moq-rtmp"
 version = "0.3.11"
 dependencies = [
  "anyhow",
- "bench-harness",
- "byteorder",
  "bytes",
  "futures",
  "hang",
  "kio",
+ "kodecs-rtmp",
  "moq-mux",
  "moq-net",
  "moq-tokio",
  "rand 0.10.4",
- "rind",
  "rind-rustls",
  "rustls",
  "socket2 0.6.5",
@@ -4740,14 +4800,6 @@ dependencies = [
  "tracing-test",
  "url",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-rtmp-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-rtmp",
 ]
 
 [[package]]
@@ -4786,33 +4838,6 @@ dependencies = [
  "tokio",
  "toml 1.2.2+spec-1.1.0",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-sock"
-version = "0.2.0"
-dependencies = [
- "arc-swap",
- "bench-harness",
- "cfg_aliases",
- "core_affinity",
- "libc",
- "nix 0.32.0",
- "rand 0.10.4",
- "socket2 0.6.5",
- "thiserror 2.0.21",
- "tracing",
- "tracing-test",
- "windows-sys 0.61.2",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-sock-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-sock",
 ]
 
 [[package]]
@@ -4874,12 +4899,12 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "mdns-sd",
  "moq-crypto",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-tokio",
  "notify",
  "pem",
@@ -4957,11 +4982,11 @@ dependencies = [
  "kio",
  "kongest",
  "kuic",
+ "kuic-sock",
  "libc",
  "moq-crypto",
  "moq-net",
  "moq-shaper",
- "moq-sock",
  "moq-tokio",
  "moq-uring",
  "nix 0.32.0",
@@ -4992,20 +5017,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-v4l"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-vaapi"
 version = "0.2.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
+ "kodecs-h264",
  "libloading 0.9.1",
  "thiserror 2.0.21",
  "tracing",
@@ -5028,17 +5045,17 @@ dependencies = [
  "dispatch2",
  "fast_image_resize",
  "futures",
- "h264-reader",
  "hang",
  "kio",
+ "kodecs-h264",
  "kodecs-nvenc",
+ "kodecs-v4l",
  "libc",
  "libloading 0.9.1",
  "libvpx-native-sys",
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
- "moq-v4l",
  "moq-vaapi",
  "ndk",
  "objc2 0.6.5",

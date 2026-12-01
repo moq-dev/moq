@@ -284,10 +284,10 @@ void main() {
     final track = broadcast.publishTrack(name: 'ends', info: null);
     Frame at(int key) =>
         Frame(payload: Uint8List(0), timestamp: Timestamp.unscaled(key));
-    track.createGroup(frame: at(10)).finishAt(end: 20);
+    track.appendGroup(frame: at(10)).finishAt(end: 20);
     // An end below the group's start is refused.
     expect(
-      () => track.createGroup(frame: at(30)).finishAt(end: 25),
+      () => track.appendGroup(frame: at(30)).finishAt(end: 25),
       throwsA(isA<MoqException>()),
     );
     track.finish();
