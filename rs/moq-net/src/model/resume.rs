@@ -386,15 +386,19 @@ impl Producer {
 		}
 	}
 
-	/// Let go of the serving copy: nobody reads the track, so its route goes idle.
+	/// Let go of the serving copy: nobody reads the track, so its route goes idle. Its skips
+	/// are kept now, while the copy still holds them: a parked handle may not.
 	pub(super) fn park(&self) {
+		let mut parked = None;
 		if let Ok(mut route) = self.state.write()
 			&& route.copy.is_some()
 		{
 			route.generation += 1;
 			route.parked = route.copy.take();
+			parked = route.parked.clone();
 			route.spliced = None;
 		}
+		self.keep_skips(parked);
 	}
 
 	/// Stop serving whole groups from the parked copy: its source detached, so a fetch
@@ -404,7 +408,8 @@ impl Producer {
 		self.keep_skips(parked);
 	}
 
-	/// Keep the skips `copy` declared, as the front lets go of it: no reader may hold it.
+	/// Keep the skips `copy` declared, as the front lets go of it: no reader may hold it. The
+	/// front does this for every copy it serves, so a reader leaves the serving one to it.
 	fn keep_skips(&self, copy: Option<track::Consumer>) {
 		if let Some(copy) = copy {
 			self.skips.learn(&copy.skips());
@@ -532,6 +537,11 @@ impl Consumer {
 			Some((generation, copy)) => (generation, Some(copy.clone()), terminal),
 			None => (route.generation, None, terminal),
 		}
+	}
+
+	/// Whether the front serves `copy` now, and so keeps its skips once it lets go of it.
+	fn serves(&self, copy: &track::Consumer) -> bool {
+		(self.state.read().copy.as_ref()).is_some_and(|serving| serving.same_channel(copy))
 	}
 
 	/// The copy the front parked, while it serves none and may still serve one again.
@@ -2422,10 +2432,14 @@ struct Reader {
 }
 
 impl Drop for Reader {
-	/// The skips its copies declared outlive the reader, as they do a copy it lets go of.
+	/// The skips its copies declared outlive the reader, as they do a copy it lets go of. The
+	/// copy the front still serves is left to the front, which keeps its skips as it lets go
+	/// of it: harvesting it here would copy every run once per reader that leaves.
 	fn drop(&mut self) {
 		for copy in &self.copies {
-			self.route.skips.learn(&copy.track.skips());
+			if !self.route.serves(&copy.track) {
+				self.route.skips.learn(&copy.track.skips());
+			}
 		}
 	}
 }
@@ -3079,20 +3093,24 @@ impl Reader {
 		self.window();
 		let (start, end) = self.groups;
 		let span = start..end.unwrap_or(u64::MAX).max(start);
-		let groups = self.window.groups().cloned();
-		let widened = match &self.skips_view {
-			Some((old_span, old)) => *old_span != span || widens(old.as_ref(), groups.as_ref(), &span),
-			None => true,
+		let groups = self.window.groups();
+		// Polled once a group or more, nearly always under the view it last looked with.
+		let (seen, widened) = match &self.skips_view {
+			Some((old_span, old)) if *old_span == span && old.as_ref() == groups => (true, false),
+			Some((old_span, old)) => (false, *old_span != span || widens(old.as_ref(), groups, &span)),
+			None => (false, true),
 		};
+		if !seen {
+			self.skips_view = Some((span.clone(), groups.cloned()));
+		}
 		let all = std::mem::take(&mut record.rescan) || widened;
 		if all {
 			self.skips_queued = RangeSet::new();
 		}
-		let skips = self.route.skips.clone();
+		let skips = &self.route.skips;
 		for run in skips.since(&mut self.skips_seen, all, &span, waiter).iter() {
 			self.skips_queued.insert(run.clone());
 		}
-		self.skips_view = Some((span, groups));
 		while let Some(run) = self.skips_queued.iter().next().cloned() {
 			self.skips_queued.remove(run.clone());
 			// A run shed under pool pressure since is unknown again, not skipped.
@@ -8376,6 +8394,24 @@ mod test {
 		b.finish_at(Position::group(5)).unwrap();
 		assert!(late.is_skipped(1..3));
 		assert!(drain_skips(&mut late).contains(&(1..3)));
+	}
+
+	/// A reader leaving the copy the front serves leaves that copy's skips to the front, which
+	/// keeps them as it parks the copy, so a reader joining while it is parked knows of them.
+	#[test]
+	fn a_parked_copys_skips_reach_a_reader_joining_while_parked() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let first = unlimited(&logical);
+		write(&a, 0);
+		a.skip_groups(1..3);
+		write(&a, 3);
+		drop(first);
+		routes.park();
+		let late = history(&logical);
+		assert!(late.is_skipped(1..3));
 	}
 
 	/// A copy that learned of a skip while parked keeps it once the front lets go of it, as a

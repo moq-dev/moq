@@ -475,35 +475,40 @@ Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport
 
 Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
 
-Accepted 2026-12-01 (agent recommendation, for review): the five paired regressions
+Settled 2026-12-01: the five paired regressions
 [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) confirmed against
 `3be969a376`. No scheduled Nightly had run since. Counted in user instructions per call of each
 case's timed routine on one pinned core (`perf stat --control` enabled around each call only), at
 both ends and bisected over the commits that touched moq-net, moq-stats, or moq-mux:
 
-- `stats/tick/1000p_4t_10pct`, `stats/prefix/10000p_2d_0h`, and `stats/roots/10000p_1r`: all from
-  [moq-dev/moq#10013](https://github.com/moq-dev/moq/pull/10013), which puts each path's
-  `announced` start on its bucket track. Per tick, `tick` went from 120.3M to 134.7M (+12.0%),
-  `prefix` from 302.4M to 338.4M (+11.9%), and `roots` from 611.7M to 683.2M (+11.7%). The field
-  adds 40 bytes to each path's entry (the 4,000-entry snapshot grew from 1,205,378 to 1,365,378
-  bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole snapshot, so a tick costs
-  in proportion to its bytes. Leaving the field empty with the rest of #10013 in place counts
-  120.29M, so its locked readout costs nothing measurable. The whole-snapshot rescan predates
-  #10013 and is now [a follow-up](/quest/m4/stats-tick-rescan.md).
-- `annexb-export-bytes/1tracks-64frames/4096` and `annexb-export-queued-groups/64/1`: an export of
-  64 one-frame groups went from 3.747M to 4.164M (+11.1%) in two steps, both costs per group a
-  reader reads (a one-group export moved 0.7%):
-  - [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968), +228k: a reader that drops
-    harvests every skip its copy declared into the logical track's `Skips`, here the 64 runs that
-    frame-0 keys leave between consecutive groups (155k: 46k to collect them, 109k to insert,
-    ledger, and bill them), and each drop poll folds `Skips` in first (79k). The harvest is what
-    keeps those skips once the front parks the copy as a lazy handle, so it is not redundant.
-  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k: the structural coalescing
-    that bounds a reader's records on sparse keys, spread over record `BTreeMap` work and
-    `window::Budget` clones with no single spot to trim.
+- Accepted by the maintainer: `stats/tick/1000p_4t_10pct`, `stats/prefix/10000p_2d_0h`, and
+  `stats/roots/10000p_1r`, all from [moq-dev/moq#10013](https://github.com/moq-dev/moq/pull/10013),
+  which puts each path's `announced` start on its bucket track. Per tick, `tick` went from 120.3M
+  to 134.7M (+12.0%), `prefix` from 302.4M to 338.4M (+11.9%), and `roots` from 611.7M to 683.2M
+  (+11.7%). The field adds 40 bytes to each path's entry (the 4,000-entry snapshot grew from
+  1,205,378 to 1,365,378 bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole
+  snapshot, so a tick costs in proportion to its bytes. Leaving the field empty with the rest of
+  #10013 in place counts 120.29M, so its locked readout costs nothing measurable. The
+  whole-snapshot rescan predates #10013 and is now [a follow-up](/quest/m4/stats-tick-rescan.md).
+- Fixed in part: `annexb-export-bytes/1tracks-64frames/4096` and
+  `annexb-export-queued-groups/64/1`, an export of 64 one-frame groups, went from 3.747M to 4.164M
+  (+11.1%) in two steps, both costs per group a reader reads (a one-group export moved 0.7%):
+  - [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968), +228k, fixed by
+    [moq-dev/moq#10095](https://github.com/moq-dev/moq/pull/10095) but for about 37k. Every
+    resume reader that left copied each skip run of the copy it read into the logical track's
+    `Skips`, here the runs that frame-0 keys leave between groups, though the front still
+    served that copy and keeps its skips when it lets go of it. A reader now leaves the served
+    copy to the front, which also keeps them as it parks the copy. Each drop poll also re-cloned
+    its view of the window to fold `Skips` in, and now keeps it while unchanged. What remains is
+    that poll's lock and waiter registration.
+  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k, open: coalescing each
+    reader's reported runs, which bounds its record on sparse keys. Every handed-out group is told
+    to the copy's record too, and `rangemap` extends a coalesced run by removing and re-inserting
+    it, so each report costs about four `BTreeMap` descents instead of one insert.
 
   [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds
-  179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. Each count above is
-  of the named commit's own build, so the same code reads a few thousand apart between builds.
+  179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. On `main` with it
+  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.347M to 4.160M. Each count is of
+  that commit's own build, so the same code reads tens of thousands apart between builds.
 
-Nightly's next base carries these costs, so it will not flag them again.
+Nightly's next base carries what remains, so it will not flag it again.
