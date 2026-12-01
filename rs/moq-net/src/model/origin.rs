@@ -12463,6 +12463,8 @@ mod tests {
 
 		lister.end();
 		kio::clock::sim::yield_now().await;
+		assert!(tracks.poll_next(&kio::Waiter::noop()).is_pending(), "held until the source closes");
+		assert!(!front.is_closed(), "the listing's end is not the broadcast's");
 		drop(source);
 		assert_eq!(listed(&mut tracks).await, "end");
 	}
