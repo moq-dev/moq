@@ -13,7 +13,6 @@ members = [
     "rs/moq-auth/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
-    "rs/moq-rtmp/fuzz",
     "rs/moq-uring/fuzz",
     "rs/qmux/fuzz",
 ]
@@ -126,12 +125,14 @@ indexmap = "2.14.2"
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
-kio = { version = "0.6.2", path = "rs/kio" }
+kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.0"
+# RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
+kodecs-rtmp = "0.1.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
@@ -256,6 +257,11 @@ wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
+
+# One kio, so the ambient clock kodecs-rtmp's sessions read (from crates.io's kio) is the one
+# the gateway and its simulated tests drive.
+[patch.crates-io]
+kio = { path = "rs/kio" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`

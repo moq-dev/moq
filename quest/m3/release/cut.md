@@ -30,15 +30,17 @@ so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. 
 exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
 `moq-tokio` and `moq-relay` fail to resolve the path dependency.
 `kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check.
-`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
-0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
-`CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
-against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
+`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`;
+[moq-dev/moq#10064](https://github.com/moq-dev/moq/pull/10064)), so kodecs's `kodecs-rtmp` can depend on it,
+and main's `rs/kio` is 0.7.0 too: the release-to-main merge keeps release's `CHANGELOG.md` entry and its
+`0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged against 0.7.0 (checked
+2026-12-01). At the cut, check kio against crates.io like the rest and bump it past 0.7.0 if it changed since.
+crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
 kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
-`kodecs-opus` publishes from moq-dev/kodecs on its own version line; check that the
-`kodecs-opus` version `moq-audio` requires is on crates.io before publishing `moq-audio`.
+`kodecs-opus` and `kodecs-rtmp` publish from moq-dev/kodecs on their own version lines; check that the
+versions `moq-audio` and `moq-rtmp` require are on crates.io before publishing them.
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
 trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those

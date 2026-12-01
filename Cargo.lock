@@ -3671,7 +3671,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kio"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "bench-harness",
  "crossbeam-epoch",
@@ -3719,6 +3719,20 @@ dependencies = [
  "arrayref",
  "num-complex",
  "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-rtmp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c4db2e42bd2a834247403ca335e167a7332fd81ec06ee17cffd192cb7edfbd"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "kio",
+ "rand 0.10.4",
+ "rind",
  "thiserror 2.0.21",
 ]
 
@@ -4766,17 +4780,15 @@ name = "moq-rtmp"
 version = "0.3.11"
 dependencies = [
  "anyhow",
- "bench-harness",
- "byteorder",
  "bytes",
  "futures",
  "hang",
  "kio",
+ "kodecs-rtmp",
  "moq-mux",
  "moq-net",
  "moq-tokio",
  "rand 0.10.4",
- "rind",
  "rind-rustls",
  "rustls",
  "socket2 0.6.5",
@@ -4787,14 +4799,6 @@ dependencies = [
  "tracing-test",
  "url",
  "workspace-hack",
-]
-
-[[package]]
-name = "moq-rtmp-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-rtmp",
 ]
 
 [[package]]

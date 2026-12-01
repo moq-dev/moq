@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude moq-rtmp-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
 
 default:
     just check
@@ -617,11 +617,6 @@ instructions *args:
 [positional-arguments]
 bench-tests *args:
     bash sh/rs/nextest.sh cargo nextest run --locked --release --success-output immediate "$@"
-
-# Sweep retained RTMP chunk-stream IDs independently of message and chunk sizes.
-[positional-arguments]
-bench-rtmp *args:
-    bash sh/local.sh cargo bench --locked -p moq-rtmp --bench chunk_interleaving -- "$@"
 
 # Refresh one credential across unrelated sessions and held token counts.
 [positional-arguments]

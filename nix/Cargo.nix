@@ -380,16 +380,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-rtmp-fuzz" = rec {
-      packageId = "moq-rtmp-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-rtmp-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-rtsp" = rec {
       packageId = "moq-rtsp";
       build = internal.buildRustCrateWithFeatures {
@@ -15982,7 +15972,7 @@ rec {
       };
       "kio" = rec {
         crateName = "kio";
-        version = "0.6.2";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16211,6 +16201,52 @@ rec {
         ];
         features = {
           "ent-dump" = [ "dep:hex" ];
+        };
+      };
+      "kodecs-rtmp" = rec {
+        crateName = "kodecs-rtmp";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        libName = "kodecs_rtmp";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "rind";
+            packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+        ];
+        features = {
         };
       };
       "kodecs-v4l" = rec {
@@ -21147,10 +21183,6 @@ rec {
             features = [ "backtrace" ];
           }
           {
-            name = "byteorder";
-            packageId = "byteorder";
-          }
-          {
             name = "bytes";
             packageId = "bytes";
           }
@@ -21168,6 +21200,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-rtmp";
+            packageId = "kodecs-rtmp";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21179,11 +21215,6 @@ rec {
           {
             name = "rand";
             packageId = "rand 0.10.4";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21226,11 +21257,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -21255,36 +21281,6 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-rtmp-fuzz" = rec {
-        crateName = "moq-rtmp-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "amf0";
-            path = "fuzz_targets/amf0.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-rtmp/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-rtmp";
-            packageId = "moq-rtmp";
-            features = [ "fuzz" ];
           }
         ];
 

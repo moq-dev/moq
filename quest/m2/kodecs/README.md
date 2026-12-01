@@ -51,7 +51,7 @@ placeholder to reserve the name).
 | `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
 | `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
-| `ktmp` | `kodecs-rtmp` | [ktmp](/quest/m2/kodecs/ktmp.md) |
+| `ktmp` | `kodecs-rtmp` | done in [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) |
 | `kopus` | `kodecs-opus` | [moq-dev/moq#10050](https://github.com/moq-dev/moq/pull/10050) |
 
 Decided 2026-11-29 (maintainer, /quest-plan):
