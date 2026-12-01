@@ -7025,6 +7025,32 @@ impl Producer {
 		self.state.read().reached(subscription)
 	}
 
+	/// The end, exclusive, of the history this copy reached; see [`Self::reached`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached_end(&self) -> Option<u64> {
+		self.state.read().reached_end()
+	}
+
+	/// The groups the cache holds and still serves in `span` that are still open and owed to
+	/// a reader: one holds it, or none has yet and a cursor admits it (see
+	/// [`group::Handle::poll_released`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn owed_groups(&self, span: ops::Range<u64>) -> Vec<group::Handle> {
+		let groups: Vec<_> = {
+			let state = self.state.read();
+			(state.lookup.range(span))
+				.filter(|(_, slot)| slot.serves_end())
+				.map(|(_, slot)| slot.serving().clone())
+				.collect()
+		};
+		// Judged unlocked: owing a group polls this track's state.
+		let waiter = kio::Waiter::noop();
+		groups
+			.into_iter()
+			.filter(|group| group.poll_released(&waiter).is_pending())
+			.collect()
+	}
+
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -17379,6 +17405,45 @@ mod test {
 	fn track_producer(name: impl Into<Arc<str>>, info: impl Into<Option<Info>>) -> Producer {
 		let info = info.into().unwrap_or_else(|| Info::default().with_max_age(None));
 		Producer::new(Arc::new(broadcast::Info::default()), name, info)
+	}
+
+	/// A group a cursor admits is owed to it before the cursor picks it up, and to nobody once
+	/// the cursor took it and let it go.
+	#[test]
+	fn a_group_a_cursor_waits_for_is_owed_until_taken_and_left() {
+		let producer = track_producer("test", Info::timed());
+		let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::groups(1..2)]));
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		assert_eq!(
+			producer.owed_groups(0..3).len(),
+			1,
+			"the cursor has not picked it up yet"
+		);
+
+		let Poll::Ready(Ok(Some(taken))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
+			panic!("the cursor never took the group");
+		};
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		drop(taken);
+		assert!(producer.owed_groups(0..3).is_empty(), "its reader left");
+	}
+
+	/// A finished group is owed to nobody, though a reader still holds it: nothing more
+	/// arrives for it.
+	#[test]
+	fn a_finished_group_is_owed_to_nobody() {
+		let producer = track_producer("test", Info::timed());
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		let _reader = group.consume();
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		group.finish().unwrap();
+		assert!(producer.owed_groups(0..3).is_empty(), "it finished");
 	}
 
 	/// The runs of a range outside every whole group's span: a span that reaches past the

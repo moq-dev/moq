@@ -63,7 +63,6 @@ After #8635 landed, run
 failed the firefox resume, now on audio arriving late rather than trailing:
 [moq-dev/moq#8799](https://github.com/moq-dev/moq/pull/8799) fixed that.
 
-
 Decided 2026-11-17 (maintainer, /quest-plan), from the triage of runs
 [43909101837](https://github.com/moq-dev/moq/actions/runs/43909101837) and
 [44127032469](https://github.com/moq-dev/moq/actions/runs/44127032469): two
@@ -515,3 +514,20 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
   that commit's own build, so the same code reads tens of thousands apart between builds.
 
 Nightly's next base carries what remains, so it will not flag it again.
+
+Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since 11-30's
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
+The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
+[the bursty audio rows](/quest/m0/nightly/audio-bursty-regression.md). No new child.
+
+Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
+them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
+and this fix doesn't change it. Nix 2.36 (NixOS/nix `1a80bcab43`) stopped
+retrying curl timeouts, so `download-attempts 8` never covered the nine. Decided (maintainer):
+✅ `infra/nix/justfile` passes `--option connect-timeout 0`, lifting Nix's 15 s cap to curl's 300 s
+(rejected: a shell retry around `nix copy`; waiting for [the shared cache move](/quest/m3/ci/retire-infra-nix.md)).
+Re-check the Cache failure rate at the next triage.
+
+Fixed on `main` since: scheduled Interop [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)'s
+`open-gop.browser.ts` `Decoding error.`, by [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)
+(24 of 24 local runs pass at `8572a2bda7`, 8 of them pinned to one core).

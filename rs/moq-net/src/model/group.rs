@@ -4004,6 +4004,17 @@ impl Handle {
 		self.state.wanted() || (!held && self.cache.admits().admits(self.info.start))
 	}
 
+	/// Ready once the group's outcome is final, finished included, or no reader is owed the
+	/// rest of it (see [`Self::poll_unowed`]): a cursor that admits it but has not picked it up
+	/// yet counts as one.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn poll_released(&self, waiter: &kio::Waiter) -> Poll<()> {
+		if self.poll_closed(waiter).is_ready() {
+			return Poll::Ready(());
+		}
+		self.poll_unowed(waiter)
+	}
+
 	/// Poll until no reader is owed the rest of the group: none holds it, and either one did
 	/// and left, or none has yet and no cursor of its track admits it, the track gone or
 	/// closed included. Ready once the group closes too.
