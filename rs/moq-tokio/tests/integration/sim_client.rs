@@ -363,7 +363,9 @@ fn bounce(
 ) {
 	drop(kio::clock::sim::spawn(async move {
 		for n in 0.. {
-			let Ok(session) = server.sessions.recv().await else { return };
+			let Ok(session) = server.sessions.recv().await else {
+				return;
+			};
 			let _ = log.unbounded_send(Instant::now());
 			let uri = uri(n);
 			drop(kio::clock::sim::spawn(async move {
@@ -395,7 +397,10 @@ async fn ping_pong(
 	network: &Network,
 	rotate: bool,
 	backoff: moq_tokio::Backoff,
-) -> (moq_tokio::Connecting, futures::channel::mpsc::UnboundedReceiver<Instant>) {
+) -> (
+	moq_tokio::Connecting,
+	futures::channel::mpsc::UnboundedReceiver<Instant>,
+) {
 	let [a, b] = [0, 1].map(fleet_addr);
 	let tls = identity();
 	let server_a = Server::with_identity(network, a, tls.clone()).await;
@@ -438,10 +443,7 @@ fn redialer(
 
 /// How long the client took to redial after each of `hops` GOAWAYs: the time between two
 /// accepts, less the [`LIFE`] the first one served before its GOAWAY.
-async fn redial_waits(
-	accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>,
-	hops: usize,
-) -> Vec<Duration> {
+async fn redial_waits(accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>, hops: usize) -> Vec<Duration> {
 	let mut last = kio::clock::timeout(TIMEOUT, accepts.recv())
 		.await
 		.expect("never connected")
