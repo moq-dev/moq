@@ -29,8 +29,8 @@ web-transport's `^0.3` never resolves to the new API.
 `MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
-`kopus` publishes from moq-dev/kodecs on its own version line; check that the
-`kopus` version `moq-audio` requires is on crates.io before publishing `moq-audio`.
+`kodecs-opus` publishes from moq-dev/kodecs on its own version line; check that the
+`kodecs-opus` version `moq-audio` requires is on crates.io before publishing `moq-audio`.
 Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
 `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
 placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC

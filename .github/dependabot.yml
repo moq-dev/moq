@@ -77,7 +77,7 @@ updates:
         - "k265"
         - "k4l"
         - "kaapi"
-        - "kopus"
+        - "kodecs-opus"
         - "ktmp"
         - "nvenk"
     groups:

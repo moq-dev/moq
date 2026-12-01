@@ -183,7 +183,7 @@ jobs:
           name: dart-assets
           path: artifacts
 
-      # The libraries link Opus (kopus), whose BSD notice ships beside them.
+      # The libraries link Opus (kodecs-opus), whose BSD notice ships beside them.
       - name: Add the Opus notice
         run: cp LICENSE-OPUS artifacts/LICENSE-OPUS
 

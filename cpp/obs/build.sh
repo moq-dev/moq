@@ -163,7 +163,7 @@ else
 fi
 
 cp "$SCRIPT_DIR/LICENSE" "$STAGE/"
-# The plugin statically links moq-ffi, whose Opus (kopus) requires its BSD notice.
+# The plugin statically links moq-ffi, whose Opus (kodecs-opus) requires its BSD notice.
 cp "$SCRIPT_DIR/../../LICENSE-OPUS" "$STAGE/LICENSE-OPUS"
 cp "$SCRIPT_DIR/README.md" "$STAGE/"
 

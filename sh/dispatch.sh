@@ -275,7 +275,7 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# The notice every kopus-linking artifact ships against the resolved kopus's.
+# The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
 # A verify-* skill's Coverage table against the source it names, so a rename

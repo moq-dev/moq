@@ -112,7 +112,7 @@ in
       # keeps build.rs's OUT_DIR, where it writes the header.
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
-      # libmoq links Opus (kopus) through moq-audio; its BSD notice must ship.
+      # libmoq links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
       install -Dm644 ${../LICENSE-OPUS} $out/share/doc/libmoq/LICENSE-OPUS
 
       # Rendered here rather than by build.rs: the template's paths are relative
@@ -164,7 +164,7 @@ in
       mkdir -p $out/lib/gstreamer-1.0
       cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
-      # The plugin links Opus (kopus) through moq-audio; its BSD notice must ship.
+      # The plugin links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
       install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-gst/LICENSE-OPUS
       runHook postInstall
     '';

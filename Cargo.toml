@@ -125,8 +125,8 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+kodecs-opus = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
-kopus = "0.1.0"
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 libc = "0.2"

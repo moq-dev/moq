@@ -34,7 +34,7 @@ versions stay independent per package, including Rust: release-plz has no
 `kio`, `kio-macros`, `kongest`, `kuic`, `qmux`, and npm `@moq/qmux` keep
 their own version lines, since a generic crate's version should move with its
 own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
-moq-dev/kodecs publishes `kopus` on its own version line too. New experiments start at `0.0.x`.
+moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 Dart's `moq` wrapper keeps its own 0.x version too, since Dart is
 experimental: no interop client runs it and nobody has loaded it on iOS. An
 interop client or a passing iOS run ends the exemption. `moq_ffi` stays on the

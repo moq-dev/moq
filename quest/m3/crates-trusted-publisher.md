@@ -26,7 +26,7 @@ remain. Corrected 2026-11-27: `kio` and `kio-macros` moved back into `rs/kio`,
 so `release-rs.yml` publishes them again. Done 2026-11-27 (maintainer):
 `kio` and `kio-macros` trust `moq-dev/moq`, `release-rs.yml`, environment
 `publish`, and no longer `kixel-ai/kio`; seven crates remain. Corrected
-2026-11-30: `kopus` moved to moq-dev/kodecs, which owns its trusted
+2026-11-30: `kopus` moved to moq-dev/kodecs (as `kodecs-opus`), which owns its trusted
 publisher; six crates remain.
 
 ## Waiting

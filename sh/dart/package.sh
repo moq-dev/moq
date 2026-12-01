@@ -57,10 +57,10 @@ if [[ "$PACKAGE" == moq_ffi ]]; then
     sed -i.bak "s/^## 0\.0\.0-dev$/## $VERSION/" "$destination/CHANGELOG.md"
     rm -f "$destination/CHANGELOG.md.bak"
 
-    # The native library links Opus (kopus), whose BSD notice
+    # The native library links Opus (kodecs-opus), whose BSD notice
     # binary redistributions must carry; pub shows only the package's LICENSE.
     {
-        printf '\n---\n\nThe native library links the Opus codec (kopus) under this license:\n\n'
+        printf '\n---\n\nThe native library links the Opus codec (kodecs-opus) under this license:\n\n'
         cat "$DART_DIR/../LICENSE-OPUS"
     } >>"$destination/LICENSE"
 else

@@ -81,7 +81,7 @@ rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 
-# The native libs link Opus (kopus), whose BSD notice binary
+# The native libs link Opus (kodecs-opus), whose BSD notice binary
 # redistributions must carry: ship it in the JAR's and the AAR's META-INF.
 for dir in jvmMain androidMain; do
     mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
