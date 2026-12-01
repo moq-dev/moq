@@ -239,8 +239,10 @@ mod tests {
 		use std::sync::Arc;
 
 		let generator: Arc<dyn kuic::CidGenerator> = Arc::new(kuic::RandomConnectionIdGenerator::new(12));
-		let mut config = crate::quic::endpoint::Config::default();
-		config.cid_generator = Some(generator.clone());
+		let config = crate::quic::endpoint::Config {
+			cid_generator: Some(generator.clone()),
+			..Default::default()
+		};
 		let endpoint = super::endpoint_config(None, &config, None);
 		assert!(!endpoint.grease_quic_bit);
 		assert!(Arc::ptr_eq(endpoint.cid_generator.as_ref().unwrap(), &generator));
