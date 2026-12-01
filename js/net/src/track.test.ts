@@ -1558,7 +1558,8 @@ test("a scale-less join reaches back by arrival", () => {
 
 // A scale-less track's starts and ends are bare numbers, never milliseconds, so groups whose
 // starts jump age by arrival alone, anywhere in the key range, and a group finished whole waits
-// for a successor. Mirrors the Rust `a_scale_less_track_ages_by_arrival_alone`.
+// for a successor. Groups are frameless, since no unscaled timestamp names a frame past 2^53-1.
+// Mirrors the Rust `a_scale_less_track_ages_by_arrival_alone`.
 test("a scale-less track ages by arrival alone", () => {
 	const clock = manualTime(0);
 	try {
@@ -1566,9 +1567,7 @@ test("a scale-less track ages by arrival alone", () => {
 			clock.set(i * 1000);
 			const producer = new TrackProducer("test").accept({ maxAge: null });
 			for (const offset of [0n, 10_000n, 20_000n]) {
-				const group = hooks.createEmpty(producer, base + offset);
-				group.writeFrame(textFrame("x", Timestamp.unscaled(base + offset)));
-				group.finishAt(base + offset + 1n);
+				hooks.createEmpty(producer, base + offset).finishAt(base + offset + 1n);
 			}
 			const subscribe = () => producer.subscribe(withMax({ delay: { max: Duration.millis(5) } }));
 			// All three arrived at once, so however far apart their starts, none is stale yet.

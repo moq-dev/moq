@@ -6,6 +6,7 @@
  * @module
  */
 import { Instant, now } from "@moq/clock";
+import { StreamCode, Stream as StreamError } from "./error.ts";
 import { toNumber } from "./util/bigint.ts";
 
 /** Units per second for a {@link Timestamp}'s value, e.g. `1000` for milliseconds. */
@@ -170,14 +171,18 @@ export class Timestamp {
 
 /**
  * A received frame's timestamp: the one its wire carried, or on a scale-less track, which
- * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key). Throws a
- * `RangeError` for a key past `Number.MAX_SAFE_INTEGER`.
- * Mirrors Rust's `Timestamp::received`.
+ * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key). A key past
+ * `Number.MAX_SAFE_INTEGER` is a valid group this side cannot hold, so it fails only that
+ * stream, with `NotSupported`. Mirrors Rust's `Timestamp::received`.
  *
  * @internal
  */
 export function received(timestamp: Timestamp | undefined, key: bigint): Timestamp {
-	return timestamp ?? Timestamp.unscaled(key);
+	if (timestamp) return timestamp;
+	if (key > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new StreamError(StreamCode.NotSupported, { message: `no unscaled timestamp holds key ${key}` });
+	}
+	return Timestamp.unscaled(key);
 }
 
 // `timestamp`'s scale, or a `RangeError` when unscaled: a group key has no time to convert.
