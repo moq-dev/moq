@@ -349,8 +349,8 @@ candidate:
   `Restart::Wait` for cluster dials ([f1e8cb6fc9](https://github.com/moq-dev/moq/commit/f1e8cb6fc9),
   from [moq-dev/moq#6423](https://github.com/moq-dev/moq/pull/6423)) holds a peer on a draining relay
   until it closes. Main replaced it with `Restart::Handoff`
-  ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), per the 2026-11-11 and 2026-11-14
-  decisions) and then deleted `Wait`
+  ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), whose Decisions record the
+  maintainer's choice) and then deleted `Wait`
   ([moq-dev/moq#8954](https://github.com/moq-dev/moq/pull/8954)). Under `Handoff`, a healthy peer
   redials exactly once, which `tests/integration/cluster_drain.rs` asserts, so the redial storm #6423
   fixed stays fixed. The merge takes main's `rs/moq-relay/src/cluster.rs`,
