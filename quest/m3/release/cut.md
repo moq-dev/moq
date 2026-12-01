@@ -15,26 +15,33 @@ minor up per later API or wire cut, following
 [Versions](/RELEASE.md#versions), including packages that did not change. `@moq/qmux` and the Rust `qmux` crate are
 exempt from that version (`version.json`), so check each against its
 registry by hand: npm already has `@moq/qmux` 0.3.3 and 0.3.4, published
-from moq-dev/web-transport, and 0.3.5 for
-[the release line's credit fix](https://github.com/moq-dev/moq/pull/8808), while `js/qmux` is at 0.3.3. Publishing 0.3.3
+from moq-dev/web-transport, 0.3.5 for
+[the release line's credit fix](https://github.com/moq-dev/moq/pull/8808), and 0.3.6 (2026-11-22, from
+web-transport again), while `js/qmux` is at 0.3.3. Publishing 0.3.3
 fails, and `workspace:^` would resolve `@moq/net`'s dependency to
 web-transport's latest 0.3.x, a different API. `js/qmux` must publish above that;
 the maintainer picks the version (found 2026-11-07 by the API shape audit).
 Recommended 2026-11-12 (/quest-audit): 0.4.0, so a consumer of
 web-transport's `^0.3` never resolves to the new API.
-`kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check: crates.io has
-`kio` 0.6.4, published from the release line while `main` stayed at 0.6.2, and
-`kio-macros` 0.1.0, published from kixel-ai/kio before kio moved back
-([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio's Unreleased
-`MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
+The Rust crate has the same collision: crates.io's newest `qmux` is 0.7.0, published from
+web-transport on 2026-11-23, and `rs/qmux` is also 0.7.0 with an API break against it (`just
+api-diff`, checked 2026-12-01), so `rs/qmux` must publish above 0.7.0.
+`kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check.
+`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
+0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
+`CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
+against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
+kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
 `kopus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
 c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at its own
 `0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
-Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
-`@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
-placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
+Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
+`0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
+trusted publish would fail. Then recreate the npm trusted publishers of `@moq/clock`,
+`@moq/libav`, `@moq/obs`, `@moq/stats`, and `@moq/video` (the others were claimed as `0.0.0`
+placeholders on 2026-11-24). npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
 package's Settings page shows it as Expired. Revoke each (`npm trust list`,
 `npm trust revoke --id`) and run `npm trust github @moq/<name> --file
@@ -317,6 +324,16 @@ candidate:
 - Widen the two-relay smoke above: keep a reader attached through each roll, in both directions
   (last published relay to candidate and back), and check it keeps receiving the same frames
   after the roll and after a withdrawal and return.
+- The 2026-12-01 readiness rehearsal (main `fdfa3c95ea` merged with release `9f19149795`: 344
+  conflicted paths, 209 release-only non-merge commits) found no release-only shipped behavior that
+  main lacks, so behavior conflicts take main's side, and all 28 deleted-on-main paths stay deleted.
+  The merge must still keep release's published versions and CHANGELOG entries (such as moq-net
+  0.3.24, moq-relay 0.17.18, `@moq/net` 0.4.8, Kotlin 0.5.3, and kio 0.7.0). It must also delete what
+  merges cleanly but breaks main: release-only tests on main's deleted `mod support`
+  (`rs/moq-net/tests/{announce_allocs,control_stats,fetch_from_feed,idle_cancel_refetch,idle_session,late_lower_group,relay_restart,restart_lingering,stream_credit}.rs`,
+  `rs/moq-net/tests/support/production.rs`, and `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`,
+  each covered under `tests/integration/` on main), and API reports for packages main deleted
+  (such as `js/flate/api/` and `js/binary/api/`).
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's
   PR). Read both results on the cut PR rather than repeating them by hand.
