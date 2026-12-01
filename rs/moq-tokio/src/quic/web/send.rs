@@ -45,6 +45,8 @@ struct Ended {
 	offset: send::Offset,
 	/// How many leading bytes the peer acknowledged, header included.
 	acked: u64,
+	/// How many leading bytes went out at least once, header included.
+	sent: u64,
 }
 
 /// The mutable terminal state required by moq-net's poll trait.
@@ -67,6 +69,7 @@ impl Stream {
 			ended: Ended {
 				offset: stream.offset(),
 				acked: 0,
+				sent: 0,
 			},
 			state: State::Open(stream),
 			close,
@@ -125,10 +128,12 @@ impl Stream {
 			State::Open(stream) => Ended {
 				offset: stream.offset(),
 				acked: stream.acked_len(),
+				sent: stream.sent_len(),
 			},
 			State::Finished(stream) => Ended {
 				offset: stream.offset(),
 				acked: stream.acked_len(),
+				sent: stream.sent_len(),
 			},
 			State::Reset(_) | State::Unsent => return,
 		};
@@ -375,6 +380,16 @@ impl moq_net::transport::poll::SendStream for Stream {
 			Ok(()) => Poll::Ready(Ok(())),
 			Err(err) => poll_error(&self.close, waiter, err).map(Err),
 		}
+	}
+
+	/// Once reset, answers from the prefix sent by then.
+	fn unsent(&self, offset: &send::Offset) -> u64 {
+		let sent = match &self.state {
+			State::Open(stream) => stream.sent_len(),
+			State::Finished(stream) => stream.sent_len(),
+			State::Reset(_) | State::Unsent => self.ended.sent,
+		};
+		u64::from(*offset).saturating_sub(sent)
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, mut buf: &[u8]) -> Poll<Result<usize, Self::Error>> {

@@ -957,6 +957,18 @@ pub mod poll {
 			Poll::Ready(Ok(()))
 		}
 
+		/// How many of the bytes below `offset` have yet to go out on the wire once.
+		///
+		/// Bytes still queued in the transport have not; a byte that went out stays so after a
+		/// reset or a stop, whether or not it ever arrives, and a retransmit sends nothing new.
+		/// It never waits: [`poll_acked`](Self::poll_acked) waits on what follows. The default,
+		/// for a transport that cannot see transmissions, is zero: the bytes it took are all it
+		/// knows. An offset minted by another stream may panic.
+		fn unsent(&self, offset: &Self::Offset) -> u64 {
+			let _ = offset;
+			0
+		}
+
 		/// Poll to write some of the buffer to the stream, returning how many bytes were
 		/// written. See [`poll_write_buf`](Self::poll_write_buf) for the partial-write
 		/// contract, which this shares.

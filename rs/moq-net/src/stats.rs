@@ -76,7 +76,16 @@
 //! * `sent_bytes` / `received_bytes` ([`Presence`]): cumulative payload bytes
 //!   this node sent to, or received from, the sessions and requests under a
 //!   label. Each session counts its own bytes, so a write touches no shared
-//!   row; a readout sums them.
+//!   row; a readout sums them. Sent bytes count as egress `bytes` do: once acknowledged.
+//! * `transmitted_bytes` ([`Presence`]): cumulative payload bytes sent, each counted once it
+//!   first went out on the wire rather than once acknowledged
+//!   ([`SendStream::sent`](crate::transport::poll::SendStream::sent)). Payload on a stream reset
+//!   before its acknowledgment still counts, payload still queued in the transport does not, and
+//!   a retransmit counts nothing, so `wire_tx - transmitted_bytes` is transport overhead alone:
+//!   framing, acknowledgments, control, and retransmits. It is `None` on a readout that sums a
+//!   node too old to report it, since overhead from part of the sessions behind `wire_tx` would
+//!   read as overhead; take overhead only from a readout where it is `Some`. Elsewhere it
+//!   matches `sent_bytes`.
 //! * `sessions_started` / `sessions_ended` ([`Presence`]): cumulative count of
 //!   sessions connected/disconnected under a label on this tier.
 //!   Driven by [`Handle::session`] (the [`Session`] context); a
@@ -376,10 +385,10 @@ impl SessionCounters {
 		let sessions_failed = self.sessions_failed.snapshot();
 		let sessions_ended = self.sessions_ended.load(Ordering::Acquire);
 		let sessions_started = self.sessions_started.load(Ordering::Relaxed);
-		let (sent_bytes, received_bytes, activity, empty) = {
+		let (payload, activity, empty) = {
 			let mut bytes = self.bytes();
-			let (sent, received, activity) = bytes.read(now);
-			(sent, received, activity, bytes.live.is_empty())
+			let (payload, activity) = bytes.read(now);
+			(payload, activity, bytes.live.is_empty())
 		};
 		let routes = self.routes.snapshot();
 		let mut presence = Presence {
@@ -388,8 +397,9 @@ impl SessionCounters {
 			requests: self.requests.load(Ordering::Relaxed),
 			sessions_started,
 			sessions_ended,
-			sent_bytes,
-			received_bytes,
+			sent_bytes: payload.sent,
+			received_bytes: payload.received,
+			transmitted_bytes: Some(payload.transmitted),
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
 			routes,
@@ -419,19 +429,47 @@ impl SessionCounters {
 #[derive(Default, Debug)]
 struct SessionBytes {
 	/// Bytes recorded here by sessions that have since ended or retagged away.
-	sent: u64,
-	received: u64,
+	folded: Payload,
 	/// The sessions recording here, keyed by identity so a retag leaves in constant time,
 	/// each with its counters as of when it arrived.
 	live: HashMap<usize, Arrival>,
+}
+
+/// A session's payload counters, or a sum of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Payload {
+	/// Acknowledged payload sent, [`Presence::sent_bytes`].
+	sent: u64,
+	/// Payload received, [`Presence::received_bytes`].
+	received: u64,
+	/// Payload sent at least once, [`Presence::transmitted_bytes`].
+	transmitted: u64,
+}
+
+impl Payload {
+	fn add(self, other: Self) -> Self {
+		Self {
+			sent: self.sent + other.sent,
+			received: self.received + other.received,
+			transmitted: self.transmitted + other.transmitted,
+		}
+	}
+
+	/// What was counted since `before`, which the counters never go below.
+	fn since(self, before: Self) -> Self {
+		Self {
+			sent: self.sent - before.sent,
+			received: self.received - before.received,
+			transmitted: self.transmitted - before.transmitted,
+		}
+	}
 }
 
 /// A session recording on a row, and its byte counters when it arrived there.
 #[derive(Debug)]
 struct Arrival {
 	traffic: Arc<SessionTraffic>,
-	sent: u64,
-	received: u64,
+	start: Payload,
 	sample: Sample,
 }
 
@@ -440,7 +478,7 @@ struct Arrival {
 #[derive(Clone, Copy, Debug)]
 struct Sample {
 	/// The counters as of the last readout, to notice payload moving between readouts.
-	seen: (u64, u64),
+	seen: Payload,
 	/// The first readout that saw the counters move since the one before it.
 	moved: Option<Instant>,
 }
@@ -452,41 +490,32 @@ impl SessionBytes {
 		Arc::as_ptr(traffic) as usize
 	}
 
-	/// Count `traffic` here from `(sent, received)` on, continuing `sample`.
-	fn join(&mut self, traffic: Arc<SessionTraffic>, (sent, received): (u64, u64), sample: Sample) {
-		self.live.insert(
-			Self::key(&traffic),
-			Arrival {
-				traffic,
-				sent,
-				received,
-				sample,
-			},
-		);
+	/// Count `traffic` here from `start` on, continuing `sample`.
+	fn join(&mut self, traffic: Arc<SessionTraffic>, start: Payload, sample: Sample) {
+		self.live.insert(Self::key(&traffic), Arrival { traffic, start, sample });
 	}
 
 	/// Stop counting `traffic` here, keeping what it recorded so far, and return the
 	/// counters at that cut, where a concurrent write lands on one side of the single
 	/// load, with the session's sample for its next row.
-	fn leave(&mut self, traffic: &Arc<SessionTraffic>) -> ((u64, u64), Sample) {
-		let (sent, received) = traffic.load();
+	fn leave(&mut self, traffic: &Arc<SessionTraffic>) -> (Payload, Sample) {
+		let cut = traffic.load();
 		let arrival = self
 			.live
 			.remove(&Self::key(traffic))
 			.expect("a session is live on its current row");
-		self.sent += sent - arrival.sent;
-		self.received += received - arrival.received;
-		((sent, received), arrival.sample)
+		self.folded = self.folded.add(cut.since(arrival.start));
+		(cut, arrival.sample)
 	}
 
-	/// The row's `(sent, received)` totals and its connected sessions' [`Activity`] at `now`.
+	/// The row's payload totals and its connected sessions' [`Activity`] at `now`.
 	/// Folds in each session that no handle can write through anymore, since its count is final.
 	///
 	/// Every readout samples each session, so how precisely a move is dated depends on
 	/// how often the registry is read, by anyone.
-	fn read(&mut self, now: Instant) -> (u64, u64, Activity) {
-		let Self { sent, received, live } = self;
-		let (mut live_sent, mut live_received) = (0, 0);
+	fn read(&mut self, now: Instant) -> (Payload, Activity) {
+		let Self { folded, live } = self;
+		let mut live_total = Payload::default();
 		let mut activity = Activity::default();
 		live.retain(|_, arrival| {
 			// No Weak<SessionTraffic> exists, so a unique arrival cannot gain another writer.
@@ -495,10 +524,10 @@ impl SessionBytes {
 				// Pair with the last writer's Arc drop before loading its final relaxed counters.
 				fence(Ordering::Acquire);
 			}
-			let (now_sent, now_received) = arrival.traffic.load();
+			let current = arrival.traffic.load();
 			let sample = &mut arrival.sample;
-			if (now_sent, now_received) != sample.seen {
-				sample.seen = (now_sent, now_received);
+			if current != sample.seen {
+				sample.seen = current;
 				sample.moved = Some(now);
 			}
 			if arrival.traffic.connected.load(Ordering::Relaxed) {
@@ -507,17 +536,14 @@ impl SessionBytes {
 					_ => activity.idle += 1,
 				}
 			}
-			let (delta_sent, delta_received) = (now_sent - arrival.sent, now_received - arrival.received);
-			if ended {
-				*sent += delta_sent;
-				*received += delta_received;
-			} else {
-				live_sent += delta_sent;
-				live_received += delta_received;
+			let delta = current.since(arrival.start);
+			match ended {
+				true => *folded = folded.add(delta),
+				false => live_total = live_total.add(delta),
 			}
 			!ended
 		});
-		(*sent + live_sent, *received + live_received, activity)
+		(folded.add(live_total), activity)
 	}
 }
 
@@ -624,7 +650,7 @@ fn is_zero(value: &u64) -> bool {
 ///
 /// Like [`Traffic`], this is also the wire shape of one entry on a published
 /// sessions, presence, or totals track.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Presence {
@@ -638,10 +664,17 @@ pub struct Presence {
 	pub sessions_started: u64,
 	/// Cumulative sessions disconnected.
 	pub sessions_ended: u64,
-	/// Cumulative payload bytes sent by sessions under this label.
+	/// Cumulative payload bytes sent by sessions under this label, each once the peer
+	/// acknowledged it.
 	pub sent_bytes: u64,
 	/// Cumulative payload bytes received by sessions under this label.
 	pub received_bytes: u64,
+	/// Cumulative payload bytes sent by sessions under this label, each once it first went out,
+	/// whether or not it then arrived. `None` when a readout it sums lacks it, as from an older
+	/// node, so `wire_tx` minus it is transport overhead only while it is `Some`.
+	// Absent from an older publisher's frame, which a field default keeps apart from zero.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub transmitted_bytes: Option<u64>,
 	/// The most broadcasts (moq-transport: namespaces) any one session has held announced
 	/// to us at once.
 	pub announces_peak: u64,
@@ -685,6 +718,34 @@ pub struct Presence {
 	pub routes: Routes,
 }
 
+impl Default for Presence {
+	/// A readout of nothing, which counts every field, `transmitted_bytes` included, at zero.
+	fn default() -> Self {
+		Self {
+			sessions_refused: Default::default(),
+			sessions_failed: Default::default(),
+			requests: 0,
+			sessions_started: 0,
+			sessions_ended: 0,
+			sent_bytes: 0,
+			received_bytes: 0,
+			transmitted_bytes: Some(0),
+			announces_peak: 0,
+			subscriptions_peak: 0,
+			wire_tx: 0,
+			wire_rx: 0,
+			wire_lost: 0,
+			credit_stalls: 0,
+			credit_stalled_us: 0,
+			credit_held_readers_us: 0,
+			credit_held_evicted_us: 0,
+			cwnd_blocked_us: 0,
+			pacing_blocked_us: 0,
+			routes: Default::default(),
+		}
+	}
+}
+
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
 	pub(crate) const WIRE_FIELDS: usize = 9;
@@ -712,7 +773,8 @@ impl Presence {
 		]
 	}
 
-	/// Fold another readout into this one. The peaks are per session, so they take the larger.
+	/// Fold another readout into this one. The peaks are per session, so they take the larger,
+	/// and `transmitted_bytes` is unknown once either side lacks it.
 	pub fn add(&mut self, other: Presence) {
 		self.sessions_refused.add(other.sessions_refused);
 		self.sessions_failed.add(other.sessions_failed);
@@ -730,6 +792,10 @@ impl Presence {
 		self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
 		self.sent_bytes = self.sent_bytes.saturating_add(other.sent_bytes);
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
+		self.transmitted_bytes = match (self.transmitted_bytes, other.transmitted_bytes) {
+			(Some(a), Some(b)) => Some(a.saturating_add(b)),
+			_ => None,
+		};
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
 		self.routes.add(other.routes);
@@ -1515,10 +1581,10 @@ impl Handle {
 		});
 		if let Some(presence) = &presence {
 			let sample = Sample {
-				seen: (0, 0),
+				seen: Payload::default(),
 				moved: None,
 			};
-			presence.bytes().join(traffic.clone(), (0, 0), sample);
+			presence.bytes().join(traffic.clone(), Payload::default(), sample);
 		}
 		Session {
 			inner: Some(SendCell::new(Arc::new(SessionInner {
@@ -1722,13 +1788,18 @@ struct Current {
 struct SessionTraffic {
 	sent: AtomicU64,
 	received: AtomicU64,
+	transmitted: AtomicU64,
 	/// A connected session that has not ended: its [`Activity`] counts. Requests never set it.
 	connected: AtomicBool,
 }
 
 impl SessionTraffic {
-	fn load(&self) -> (u64, u64) {
-		(self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed))
+	fn load(&self) -> Payload {
+		Payload {
+			sent: self.sent.load(Ordering::Relaxed),
+			received: self.received.load(Ordering::Relaxed),
+			transmitted: self.transmitted.load(Ordering::Relaxed),
+		}
 	}
 }
 
@@ -2073,6 +2144,7 @@ impl Meter {
 			counters.bytes.fetch_add(n, Ordering::Relaxed);
 		}
 		self.session_bytes(n);
+		self.transmitted(n);
 	}
 
 	/// Whether this meter attributes anything, i.e. the broadcast is tracked and the
@@ -2096,8 +2168,15 @@ impl Meter {
 		}
 	}
 
-	/// Bump `bytes` by `n`.
+	/// Bump `bytes` by `n`, transmitted at once when this side publishes.
 	pub(crate) fn bytes(&self, n: u64) {
+		self.delivered(n);
+		self.transmitted(n);
+	}
+
+	/// Bump `bytes` by `n` without counting them transmitted, for a [`Delivery`] that does so
+	/// apart.
+	fn delivered(&self, n: u64) {
 		if n == 0 || self.delegated {
 			return;
 		}
@@ -2107,6 +2186,7 @@ impl Meter {
 		self.session_bytes(n);
 	}
 
+	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
 		if let Some(traffic) = &self.traffic {
 			match self.side {
@@ -2116,13 +2196,24 @@ impl Meter {
 			.fetch_add(n, Ordering::Relaxed);
 		}
 	}
+
+	/// Count `n` payload bytes this publishing session put on the wire for the first time.
+	fn transmitted(&self, n: u64) {
+		if n == 0 || self.delegated || !matches!(self.side, Side::Publisher) {
+			return;
+		}
+		if let Some(traffic) = &self.traffic {
+			traffic.transmitted.fetch_add(n, Ordering::Relaxed);
+		}
+	}
 }
 
 /// The payload a wire stream carries, billed to a delegated [`Meter`] as the transport delivers
 /// it, so egress never counts bytes a reset or a lost session discarded.
 ///
 /// Offsets are the stream's. A frame's bytes count as they are delivered, and the frame once
-/// its last byte is.
+/// its last byte is. Separately, the session's `transmitted_bytes` counts each byte once it first
+/// went out, delivered or not.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
@@ -2130,6 +2221,8 @@ pub(crate) struct Delivery {
 	frames: std::collections::VecDeque<(u64, u64)>,
 	/// The stream offset billed through.
 	through: u64,
+	/// The stream offset counted as transmitted through, never behind `through`.
+	sent: u64,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -2139,6 +2232,7 @@ impl Delivery {
 			meter,
 			frames: Default::default(),
 			through: 0,
+			sent: 0,
 		}
 	}
 
@@ -2166,11 +2260,13 @@ impl Delivery {
 			.is_some_and(|&(_, end)| end > after)
 	}
 
-	/// Bill the payload before stream offset `through`, which never goes back.
+	/// Bill the payload before stream offset `through`, which never goes back. Delivered bytes
+	/// went out, so they count as transmitted too.
 	pub(crate) fn deliver(&mut self, through: u64) {
 		if through <= self.through {
 			return;
 		}
+		self.transmit(through);
 		let (mut bytes, mut frames) = (0, 0);
 		while let Some(&(start, end)) = self.frames.front() {
 			bytes += end.min(through).saturating_sub(start.max(self.through));
@@ -2182,7 +2278,29 @@ impl Delivery {
 		}
 		self.through = through;
 		self.meter.frames(frames);
-		self.meter.bytes(bytes);
+		self.meter.delivered(bytes);
+	}
+
+	/// Whether a frame's payload the stream took before offset `written` has yet to count as
+	/// transmitted.
+	pub(crate) fn untransmitted(&self, written: u64) -> bool {
+		self.sent < written && self.frames.back().is_some_and(|&(_, end)| end > self.sent)
+	}
+
+	/// Count the session's payload before stream offset `through` as transmitted, which never
+	/// goes back.
+	pub(crate) fn transmit(&mut self, through: u64) {
+		if through <= self.sent {
+			return;
+		}
+		let bytes: u64 = self
+			.frames
+			.iter()
+			.take_while(|&&(start, _)| start < through)
+			.map(|&(start, end)| end.min(through).saturating_sub(start.max(self.sent)))
+			.sum();
+		self.sent = through;
+		self.meter.transmitted(bytes);
 	}
 }
 
@@ -3839,6 +3957,7 @@ mod tests {
 		Presence {
 			sessions_started: 3,
 			sessions_ended: 1,
+			transmitted_bytes: Some(5),
 			..Default::default()
 		}
 	}
@@ -3886,5 +4005,13 @@ mod tests {
 		let missing: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
 		assert_eq!(missing.sessions_started, 3);
 		assert_eq!(missing.sessions_ended, 0);
+		// An older node never counted transmitted payload, which a sum then no longer knows.
+		assert_eq!(missing.transmitted_bytes, None);
+		assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
+		let mut sum = Presence::default();
+		sum.add(expected);
+		assert_eq!(sum.transmitted_bytes, expected.transmitted_bytes);
+		sum.add(missing);
+		assert_eq!(sum.transmitted_bytes, None);
 	}
 }

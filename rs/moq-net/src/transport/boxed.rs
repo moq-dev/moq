@@ -854,6 +854,7 @@ trait ErasedSend: Send + Sync {
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 	fn offset(&self) -> Offset;
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>>;
+	fn unsent(&self, offset: &Offset) -> u64;
 }
 
 trait ErasedRecv: Send + Sync {
@@ -1054,6 +1055,10 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		poll::SendStream::poll_acked(self, waiter, own_offset::<T>(offset)).map_err(Error::new)
+	}
+
+	fn unsent(&self, offset: &Offset) -> u64 {
+		poll::SendStream::unsent(self, own_offset::<T>(offset))
 	}
 }
 
@@ -1310,6 +1315,10 @@ impl poll::SendStream for SendStream {
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		self.get().poll_acked(waiter, offset)
+	}
+
+	fn unsent(&self, offset: &Offset) -> u64 {
+		self.get().unsent(offset)
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {

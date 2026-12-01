@@ -596,6 +596,12 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
+	/// What has yet to go into the link, which a reset no longer takes back once it did.
+	fn unsent(&self, offset: &send::Offset) -> u64 {
+		let sent = self.inner.lock().conn.send_stream(self.id).sent_len();
+		u64::from(*offset).saturating_sub(sent)
+	}
+
 	fn poll_write(&mut self, waiter: &kio::Waiter, mut buf: &[u8]) -> Poll<Result<usize, Error>> {
 		self.poll_write_buf(waiter, &mut buf)
 	}

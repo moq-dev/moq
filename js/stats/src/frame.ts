@@ -80,6 +80,9 @@ export const PresenceSchema = zeros({
 	sessions_ended: counter,
 	sent_bytes: counter,
 	received_bytes: counter,
+	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node
+	// behind the readout predates it, so `wire_tx - transmitted_bytes` is overhead only when present.
+	transmitted_bytes: z.optional(z.number()),
 	announces_peak: counter,
 	subscriptions_peak: counter,
 	wire_tx: counter,

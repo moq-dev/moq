@@ -30,6 +30,9 @@ pub(super) struct Send {
 	/// The acknowledged prefix past what `pending` still tracks: what was acknowledged before a
 	/// reset truncated it, extended by data sent before the reset and acknowledged after
 	pub(super) truncated_acked: u64,
+	/// The transmitted prefix past what `pending` still tracks: what went out before a reset
+	/// truncated it
+	pub(super) truncated_sent: u64,
 }
 
 impl Send {
@@ -45,6 +48,7 @@ impl Send {
 			notify: None,
 			released: false,
 			truncated_acked: 0,
+			truncated_sent: 0,
 		})
 	}
 
@@ -342,9 +346,15 @@ impl Send {
 		self.pending.acked().max(self.truncated_acked)
 	}
 
-	/// Drop the data from `end` on, remembering the acknowledged prefix
+	/// The end of the prefix transmitted at least once, including what a reset discarded after it
+	pub(super) fn sent_len(&self) -> u64 {
+		self.pending.sent().max(self.truncated_sent)
+	}
+
+	/// Drop the data from `end` on, remembering the acknowledged and transmitted prefixes
 	fn truncate(&mut self, end: u64) {
 		self.truncated_acked = self.acked_len();
+		self.truncated_sent = self.sent_len();
 		self.pending.truncate(end);
 	}
 
@@ -568,7 +578,7 @@ impl<'a> Stream<'a> {
 				.state
 				.ends
 				.get(&self.id)
-				.map(|&(end, _)| Some(end))
+				.map(|&(end, ..)| Some(end))
 				.ok_or(Error::Closed),
 		}
 	}
@@ -646,7 +656,20 @@ impl<'a> Stream<'a> {
 		match self.state.send.get(&self.id) {
 			Some(Some(stream)) => stream.acked_len(),
 			Some(None) => 0,
-			None => self.state.ends.get(&self.id).map_or(0, |&(_, acked)| acked),
+			None => self.state.ends.get(&self.id).map_or(0, |&(_, acked, _)| acked),
+		}
+	}
+
+	/// How many leading bytes of the stream went out at least once, retransmits counted once
+	///
+	/// Bytes written but still queued are not part of it, and a reset keeps what went out before
+	/// it. After a reset, the prefix transmitted before the stream was freed. Zero once the stream
+	/// is gone.
+	pub fn sent_len(&self) -> u64 {
+		match self.state.send.get(&self.id) {
+			Some(Some(stream)) => stream.sent_len(),
+			Some(None) => 0,
+			None => self.state.ends.get(&self.id).map_or(0, |&(.., sent)| sent),
 		}
 	}
 
@@ -670,8 +693,8 @@ impl<'a> Stream<'a> {
 			Some(Some(_)) => Err(Error::Closed),
 			// A reset keeps answering for the prefix the peer acknowledged before it freed the stream.
 			None => match self.state.ends.get(&self.id) {
-				Some((End::Finished, _)) => Ok(true),
-				Some((End::Reset(_), acked)) if offset <= *acked => Ok(true),
+				Some((End::Finished, ..)) => Ok(true),
+				Some((End::Reset(_), acked, _)) if offset <= *acked => Ok(true),
 				_ => Err(Error::Closed),
 			},
 		};

@@ -40,9 +40,9 @@ pub(crate) struct StreamsState {
 	pub(super) side: Side,
 	// Set of streams that are currently open, or could be immediately opened by the peer
 	pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
-	/// How each send stream whose state is gone ended, and the end of its acknowledged prefix,
-	/// until the application releases its ID
-	pub(super) ends: FxHashMap<StreamId, (End, u64)>,
+	/// How each send stream whose state is gone ended, and the ends of its acknowledged and
+	/// transmitted prefixes, until the application releases its ID
+	pub(super) ends: FxHashMap<StreamId, (End, u64, u64)>,
 	/// Receive state by stream, `None` until a frame or the application first touches it
 	pub(super) recv: FxHashMap<StreamId, Option<Box<Recv>>>,
 	pub(super) next: [u64; 2],
@@ -1562,7 +1562,7 @@ impl StreamsState {
 		if !stream.released
 			&& let Some(end) = stream.end()
 		{
-			self.ends.insert(id, (end, stream.acked_len()));
+			self.ends.insert(id, (end, stream.acked_len(), stream.sent_len()));
 		}
 	}
 

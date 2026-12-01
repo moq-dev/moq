@@ -374,6 +374,8 @@ impl Mergeable for Presence {
 			|| self.sessions_ended < prev.sessions_ended
 			|| self.sent_bytes < prev.sent_bytes
 			|| self.received_bytes < prev.received_bytes
+			// Lost to a node without it is no reset: the merged readout only stops knowing it.
+			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
 			|| self.routes.regressed(&prev.routes)

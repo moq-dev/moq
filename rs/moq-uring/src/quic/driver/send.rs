@@ -159,6 +159,11 @@ impl Stream {
 		self.0.acked_len()
 	}
 
+	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.0.sent_len()
+	}
+
 	/// Wait for the peer to acknowledge every byte before `offset`.
 	///
 	/// Fails with the peer's stop code once it stopped the stream before acknowledging them, or the
@@ -223,6 +228,11 @@ impl Finished {
 	/// How many leading bytes the peer acknowledged. See [`Stream::acked_len()`].
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.0.acked_len()
+	}
+
+	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.0.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`. See [`Stream::poll_acked()`].
@@ -310,6 +320,11 @@ impl Half {
 	/// How many leading bytes the peer acknowledged, each counted once.
 	fn acked_len(&self) -> u64 {
 		self.shared.conn.borrow_mut().send_stream(self.id).acked_len()
+	}
+
+	/// How many leading bytes went out at least once.
+	fn sent_len(&self) -> u64 {
+		self.shared.conn.borrow_mut().send_stream(self.id).sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`.

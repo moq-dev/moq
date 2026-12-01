@@ -418,8 +418,19 @@ impl<O> Billing<O> {
 		ask && asked.len() == 1
 	}
 
+	/// Count what `stream` put on the wire of its `written` bytes as transmitted. Checked before
+	/// an acknowledgment can fail, since a reset keeps what went out.
+	///
+	/// The transport is asked nothing while no payload waits on it, since it may lock to answer.
+	fn transmit<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
+		if self.delivery.untransmitted(written) {
+			let unsent = stream.unsent(&stream.offset());
+			self.delivery.transmit(written.saturating_sub(unsent));
+		}
+	}
+
 	/// Bill what `stream` acknowledged of its `written` bytes, and register `waiter` for the
-	/// oldest offset still waiting.
+	/// oldest offset still waiting. Payload it transmitted counts as such meanwhile.
 	///
 	/// The transport is asked nothing while no frame waits, since it may lock to answer.
 	fn poll<S: crate::transport::poll::SendStream<Offset = O>>(
@@ -428,6 +439,7 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
+		self.transmit(stream, written);
 		loop {
 			let Ack::Asking(asked) = &mut self.ack else {
 				return;
@@ -649,14 +661,15 @@ mod tests {
 		);
 	}
 
-	/// A stream that takes every write, acknowledging a prefix the test moves, or that cannot
-	/// see acknowledgments. It counts the polls waiting on acknowledgment, which stay pending.
+	/// A stream that takes every write, sending and acknowledging prefixes the test moves, or that
+	/// cannot see either. It counts the polls waiting on acknowledgment, which stay pending.
 	#[derive(Clone, Default)]
 	struct Acking(std::sync::Arc<std::sync::Mutex<AckingState>>);
 
 	#[derive(Default)]
 	struct AckingState {
 		written: u64,
+		sent: u64,
 		acked: u64,
 		unsupported: bool,
 		reset: bool,
@@ -670,8 +683,14 @@ mod tests {
 			stream
 		}
 
+		fn send(&self, through: u64) {
+			self.0.lock().unwrap().sent = through;
+		}
+
 		fn ack(&self, through: u64) {
-			self.0.lock().unwrap().acked = through;
+			let mut state = self.0.lock().unwrap();
+			state.acked = through;
+			state.sent = state.sent.max(through);
 		}
 
 		fn waits(&self) -> usize {
@@ -698,6 +717,15 @@ mod tests {
 					state.waits += 1;
 					Poll::Pending
 				}
+			}
+		}
+
+		fn unsent(&self, offset: &u64) -> u64 {
+			let state = self.0.lock().unwrap();
+			match state.unsupported {
+				// As the trait's default answers.
+				true => 0,
+				false => offset.saturating_sub(state.sent),
 			}
 		}
 
@@ -746,6 +774,32 @@ mod tests {
 		writer.bill(registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default()));
 		writer.buffer_varint(0).unwrap();
 		(writer, registry)
+	}
+
+	/// A writer over `stream` billing to a session's egress on a fresh registry, past a one-byte
+	/// header, with the session's readout.
+	fn session_billing(
+		stream: &Acking,
+	) -> (
+		Writer<Acking, crate::lite::Version>,
+		impl Fn() -> crate::stats::Presence + use<>,
+		crate::stats::Session,
+	) {
+		use crate::stats::{Registry, SessionInfo, Tier};
+		let registry = Registry::new(crate::stats::Config::new());
+		let session = registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("demo")));
+		let mut meter = session.egress(crate::Path::from_static("demo/live")).meter();
+		let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
+		writer.bill(meter.delegate());
+		writer.buffer_varint(0).unwrap();
+		let readout = move || {
+			let mut sessions = registry.snapshot().sessions();
+			assert_eq!(sessions.len(), 1, "one tier");
+			sessions.pop().unwrap().1
+		};
+		(writer, readout, session)
 	}
 
 	/// Buffer and flush a frame of `size`, writing only its first `written` bytes of payload.
@@ -819,6 +873,55 @@ mod tests {
 		write_frame(&mut writer, 100, 60);
 		writer.poll_settle(&kio::Waiter::noop());
 		assert_eq!(billed(&registry), (160, 1));
+	}
+
+	/// Payload counts as transmitted once the transport sent it, to the byte, ahead of its
+	/// acknowledgment: a reset keeps what went out unacknowledged as transmitted while billing
+	/// none of it, and what was still queued counts neither way.
+	#[test]
+	fn egress_counts_transmitted_payload() {
+		let stream = Acking::default();
+		let (mut writer, readout, _session) = session_billing(&stream);
+		let waiter = &kio::Waiter::noop();
+		let counts = || {
+			let presence = readout();
+			(presence.sent_bytes, presence.transmitted_bytes)
+		};
+
+		// The header, then two 100-byte frames, each behind a two-byte size.
+		write_frame(&mut writer, 100, 100);
+		write_frame(&mut writer, 100, 100);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!(counts(), (0, Some(0)), "queued in the transport is not sent");
+
+		// Into the second frame: its sent half counts, though no frame is acknowledged.
+		stream.send(1 + 102 + 2 + 50);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!(counts(), (0, Some(150)));
+
+		// An acknowledgment bills what was transmitted already, and counts it once.
+		stream.ack(1 + 102);
+		assert!(writer.poll_closed(waiter).is_pending());
+		assert_eq!(counts(), (100, Some(150)));
+
+		// A reset: the sent part of the third frame stays transmitted, the queued rest does not.
+		write_frame(&mut writer, 100, 100);
+		stream.send(1 + 2 * 102 + 2 + 30);
+		writer.abort(&Error::Stream(StreamError::Cancel));
+		stream.ack(u64::MAX);
+		assert_eq!(counts(), (100, Some(230)));
+	}
+
+	/// A transport that cannot see transmissions counts the payload the stream took as sent.
+	#[test]
+	fn egress_counts_taken_payload_transmitted_without_visibility() {
+		let stream = Acking::unsupported();
+		let (mut writer, readout, _session) = session_billing(&stream);
+		write_frame(&mut writer, 100, 100);
+		write_frame(&mut writer, 100, 60);
+		writer.poll_settle(&kio::Waiter::noop());
+		let presence = readout();
+		assert_eq!((presence.sent_bytes, presence.transmitted_bytes), (160, Some(160)));
 	}
 
 	/// Writes some bytes, then errors: the shape of a partial encode.
