@@ -9,15 +9,15 @@ use std::rc::Rc;
 
 use tracing::debug;
 
-use crate::codec::h264::parser::MaxLongTermFrameIdx;
-use crate::codec::h264::parser::RefPicMarkingInner;
-use crate::codec::h264::parser::Sps;
 use crate::codec::h264::picture::Field;
 use crate::codec::h264::picture::FieldRank;
 use crate::codec::h264::picture::IsIdr;
 use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::RcPictureData;
 use crate::codec::h264::picture::Reference;
+use kodecs_h264::MaxLongTermFrameIdx;
+use kodecs_h264::RefPicMarkingInner;
+use kodecs_h264::Sps;
 
 pub type DpbPicRefList<'a, H> = Vec<&'a DpbEntry<H>>;
 

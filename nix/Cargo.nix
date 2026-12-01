@@ -16186,6 +16186,25 @@ rec {
         ];
 
       };
+      "kodecs-h264" = rec {
+        crateName = "kodecs-h264";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        libName = "kodecs_h264";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -20143,10 +20162,6 @@ rec {
             packageId = "ebml-iterable";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -20154,6 +20169,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "memchr";
@@ -22550,6 +22569,10 @@ rec {
             packageId = "bitflags 2.13.2";
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
             name = "libloading";
             packageId = "libloading 0.9.1";
           }
@@ -22642,10 +22665,6 @@ rec {
             packageId = "fast_image_resize";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -22653,6 +22672,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "libc";

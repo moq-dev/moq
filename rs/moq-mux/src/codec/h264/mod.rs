@@ -23,8 +23,6 @@ pub use import::*;
 pub use split::*;
 
 use bytes::{Buf, Bytes, BytesMut};
-use h264_reader::nal::sps::{FrameMbsFlags, SeqParameterSet};
-use h264_reader::rbsp::{BitRead, BitReaderError};
 
 use crate::codec::annexb::{InBandCodec, ParameterSets};
 
@@ -153,7 +151,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Parsed H.264 SPS (Sequence Parameter Set) NAL.
 ///
-/// Reads the SPS with [`h264_reader`] and keeps the codec-config fields that the hang
+/// Reads the SPS with [`kodecs_h264`] and keeps the codec-config fields that the hang
 /// catalog records: profile_idc, level_idc, and the packed constraint_set
 /// flags. The first byte of `nal` must be the NAL header.
 #[derive(Debug, Clone)]
@@ -177,15 +175,24 @@ impl Sps {
 			return Err(Error::SpsTooShort);
 		}
 		let sps = read_sps(nal).ok_or(Error::SpsParse)?;
-		let (coded_width, coded_height) = sps.pixel_dimensions().map_err(|_| Error::SpsParse)?;
-		// A crop that removes the whole picture leaves nothing to decode.
-		if coded_width == 0 || coded_height == 0 {
-			return Err(Error::SpsParse);
-		}
+		// kodecs-h264 refuses a crop that leaves nothing visible.
+		let visible = sps.visible_rectangle();
+		let (coded_width, coded_height) = (visible.max.x - visible.min.x, visible.max.y - visible.min.y);
+		let constraints = [
+			sps.constraint_set0_flag,
+			sps.constraint_set1_flag,
+			sps.constraint_set2_flag,
+			sps.constraint_set3_flag,
+			sps.constraint_set4_flag,
+			sps.constraint_set5_flag,
+		];
 		Ok(Self {
-			profile: sps.profile_idc.into(),
+			profile: sps.profile_idc,
 			// constraint_set0..5_flag; the two reserved bits after them stay clear.
-			constraints: u8::from(sps.constraint_flags) & 0xfc,
+			constraints: constraints
+				.iter()
+				.enumerate()
+				.fold(0, |bits, (i, &set)| bits | u8::from(set) << (7 - i)),
 			level: sps.level_idc,
 			coded_width,
 			coded_height,
@@ -195,82 +202,15 @@ impl Sps {
 
 /// Parse an SPS NAL unit (header included), `None` when it is malformed.
 ///
-/// h264-reader refuses the whole SPS when its VUI is cut short or breaks a constraint, but the
-/// codec string and coded size only need the fields before it. So a refused SPS is read again
-/// without its VUI, as though `vui_parameters_present_flag` were 0, and declares nothing the VUI
-/// would have.
-fn read_sps(nal: &[u8]) -> Option<SeqParameterSet> {
-	use crate::codec::annexb::rbsp;
-
-	SeqParameterSet::from_bits(rbsp(nal, 1)).ok().or_else(|| {
-		let sps = SeqParameterSet::from_bits(WithoutVui(rbsp(nal, 1))).ok()?;
-		tracing::debug!("H.264 SPS VUI refused by h264-reader; using the SPS without it");
+/// kodecs-h264 refuses the whole SPS when its VUI is cut short or breaks a constraint, but the codec
+/// string and coded size only need the fields before it. So a refused SPS is read again without
+/// its VUI, and declares nothing the VUI would have.
+fn read_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
+	kodecs_h264::Sps::parse(nal).ok().or_else(|| {
+		let sps = kodecs_h264::Sps::parse_without_vui(nal).ok()?;
+		tracing::debug!("H.264 SPS VUI refused; using the SPS without it");
 		Some(sps)
 	})
-}
-
-/// A reader that reports `vui_parameters_present_flag` as 0 and leaves the rest of the RBSP
-/// unread, so h264-reader parses an SPS up to its VUI.
-struct WithoutVui<R>(R);
-
-impl<R: BitRead> BitRead for WithoutVui<R> {
-	fn read_ue(&mut self, name: &'static str) -> std::result::Result<u32, BitReaderError> {
-		self.0.read_ue(name)
-	}
-
-	fn read_se(&mut self, name: &'static str) -> std::result::Result<i32, BitReaderError> {
-		self.0.read_se(name)
-	}
-
-	fn read_bit(&mut self, name: &'static str) -> std::result::Result<bool, BitReaderError> {
-		match name {
-			"vui_parameters_present_flag" => Ok(false),
-			_ => self.0.read_bit(name),
-		}
-	}
-
-	fn read<const BITS: u32, I: h264_reader::rbsp::Integer>(
-		&mut self,
-		name: &'static str,
-	) -> std::result::Result<I, BitReaderError> {
-		self.0.read::<BITS, I>(name)
-	}
-
-	fn read_var<I: h264_reader::rbsp::Integer>(
-		&mut self,
-		bit_count: u32,
-		name: &'static str,
-	) -> std::result::Result<I, BitReaderError> {
-		self.0.read_var(bit_count, name)
-	}
-
-	fn read_to<V: h264_reader::rbsp::Primitive>(
-		&mut self,
-		name: &'static str,
-	) -> std::result::Result<V, BitReaderError> {
-		self.0.read_to(name)
-	}
-
-	fn skip(&mut self, bit_count: u32, name: &'static str) -> std::result::Result<(), BitReaderError> {
-		self.0.skip(bit_count, name)
-	}
-
-	fn byte_aligned(&self) -> bool {
-		self.0.byte_aligned()
-	}
-
-	fn has_more_rbsp_data(&mut self, name: &'static str) -> std::result::Result<bool, BitReaderError> {
-		self.0.has_more_rbsp_data(name)
-	}
-
-	/// The VUI and the trailing bits after it go unread.
-	fn finish_rbsp(self) -> std::result::Result<(), BitReaderError> {
-		Ok(())
-	}
-
-	fn finish_sei_payload(self) -> std::result::Result<(), BitReaderError> {
-		self.0.finish_sei_payload()
-	}
 }
 
 /// The reordering an SPS NAL unit declares in its VUI: `max_num_reorder_frames` from the
@@ -292,8 +232,7 @@ pub(crate) fn sps_hrd(nal: &[u8]) -> Option<crate::codec::video::Hrd> {
 
 /// Whether an SPS NAL unit codes field pictures or field macroblock pairs (`frame_mbs_only_flag` 0).
 pub(crate) fn sps_interlaced(nal: &[u8]) -> Option<bool> {
-	let sps = read_sps(nal)?;
-	Some(!matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames))
+	Some(!read_sps(nal)?.frame_mbs_only_flag)
 }
 
 /// What an SPS VUI declares about picture timing, sample shape, and colour.
@@ -314,40 +253,50 @@ struct Vui {
 
 impl Vui {
 	/// Read the VUI of a parsed SPS (ITU-T H.264 E.1.1), `None` when it carries none.
-	fn new(sps: &SeqParameterSet) -> Option<Self> {
-		let vui = sps.vui_parameters.as_ref()?;
-		let sample_aspect = vui
-			.aspect_ratio_info
-			.as_ref()
-			.and_then(|info| info.get())
-			.map(|(width, height)| (u32::from(width), u32::from(height)));
-		let color = vui.video_signal_type.as_ref().and_then(|signal| {
-			let (primaries, transfer, matrix) = match &signal.colour_description {
-				Some(c) => (c.colour_primaries, c.transfer_characteristics, c.matrix_coefficients),
-				None => (2, 2, 2),
+	fn new(sps: &kodecs_h264::Sps) -> Option<Self> {
+		if !sps.vui_parameters_present_flag {
+			return None;
+		}
+		let vui = &sps.vui_parameters;
+		// Table E-1: 255 is Extended_SAR, and the rest are predefined or unspecified.
+		let sample_aspect = match vui.aspect_ratio_idc {
+			_ if !vui.aspect_ratio_info_present_flag => None,
+			// E.2.1: a zero in either makes the ratio unspecified.
+			255 if vui.sar_width != 0 && vui.sar_height != 0 => {
+				Some((u32::from(vui.sar_width), u32::from(vui.sar_height)))
+			}
+			255 => None,
+			idc => crate::codec::video::sample_aspect(idc),
+		};
+		let color = vui.video_signal_type_present_flag.then_some(()).and_then(|()| {
+			let (primaries, transfer, matrix) = match vui.colour_description_present_flag {
+				true => (
+					vui.colour_primaries,
+					vui.transfer_characteristics,
+					vui.matrix_coefficients,
+				),
+				false => (2, 2, 2),
 			};
-			crate::codec::color::cicp(primaries, transfer, matrix, Some(signal.video_full_range_flag))
+			crate::codec::color::cicp(primaries, transfer, matrix, Some(vui.video_full_range_flag))
 		});
 		// With a fixed rate, a frame lasts two ticks (E.2.1).
-		let period = vui
-			.timing_info
-			.as_ref()
-			.filter(|t| t.fixed_frame_rate_flag && t.num_units_in_tick > 0 && t.time_scale > 0)
-			.map(|t| (2 * u64::from(t.num_units_in_tick), u64::from(t.time_scale)));
+		let period = (vui.timing_info_present_flag && vui.fixed_frame_rate_flag)
+			.then(|| (2 * u64::from(vui.num_units_in_tick), u64::from(vui.time_scale)));
 		// The last schedule is the one a decoder conforms to (E.2.2).
-		let hrd = vui.nal_hrd_parameters.as_ref().and_then(|hrd| {
-			let spec = hrd.cpb_specs.last()?;
-			Some(crate::codec::video::Hrd {
-				bit_rate: (u64::from(spec.bit_rate_value_minus1) + 1) << (6 + hrd.bit_rate_scale),
-				cpb_size: (u64::from(spec.cpb_size_value_minus1) + 1) << (4 + hrd.cpb_size_scale),
-			})
+		let hrd = vui.nal_hrd_parameters_present_flag.then(|| {
+			let hrd = &vui.nal_hrd_parameters;
+			let last = usize::from(hrd.cpb_cnt_minus1);
+			crate::codec::video::Hrd {
+				bit_rate: (u64::from(hrd.bit_rate_value_minus1[last]) + 1) << (6 + hrd.bit_rate_scale),
+				cpb_size: (u64::from(hrd.cpb_size_value_minus1[last]) + 1) << (4 + hrd.cpb_size_scale),
+			}
 		});
 		Some(Self {
 			sample_aspect,
 			color,
-			frame_only: matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames),
+			frame_only: sps.frame_mbs_only_flag,
 			period,
-			depth: vui.bitstream_restrictions.as_ref().map(|b| b.max_num_reorder_frames),
+			depth: vui.bitstream_restriction_flag.then_some(vui.max_num_reorder_frames),
 			hrd,
 		})
 	}
@@ -786,7 +735,7 @@ mod tests {
 			0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07, 0xd0, 0x00,
 			0x01, 0xd4, 0xc0, 0x80,
 		];
-		assert!(SeqParameterSet::from_bits(crate::codec::annexb::rbsp(sps, 1)).is_err());
+		assert!(kodecs_h264::Sps::parse(sps).is_err());
 		let parsed = Sps::parse(sps).unwrap();
 		assert_eq!((parsed.profile, parsed.constraints, parsed.level), (0x42, 0xc0, 0x1f));
 		assert_eq!((parsed.coded_width, parsed.coded_height), (1280, 720));
