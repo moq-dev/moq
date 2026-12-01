@@ -473,7 +473,7 @@ None.
 
 #### moq-room is retired ([#8450](https://github.com/moq-dev/moq/pull/8450))
 
-The Rust `moq-room` crate (`Room`, `Event`, `chat`, `claims`, and the path helpers) is deleted and gets no 0.22 release; 0.2.25 stays on crates.io. There is no Rust replacement: a room is a path prefix, so follow its participants with `origin::Consumer::announced` under that prefix and subscribe to each `{identity}/camera.hang` or `{identity}/screen.hang` broadcast with moq-net and hang directly. `@moq/room` remains the JavaScript room API.
+The Rust `moq-room` crate (`Room`, `Event`, `chat`, `claims`, and the path helpers) is deleted and gets no 0.22 release; 0.2.25 stays on crates.io. There is no Rust replacement: a room is a path prefix, so follow its participants with `origin::Consumer::announced` under that prefix and subscribe to each participant broadcast with moq-net and hang directly. Accept both spellings 0.2.25 did, a last segment of `camera` or `screen` with or without a `.hang` suffix, and subscribe to the path as announced. `@moq/room` remains the JavaScript room API.
 
 ### Disposition
 

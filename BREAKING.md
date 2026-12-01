@@ -253,7 +253,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-hls`: `Import`.
   - `moq-video`: `decode::Consumer`.
   - `moq-relay`: `Cache`, `cluster::Options`, `auth::Lease`.
-- **`UnwindSafe` / `RefUnwindSafe` lost**: `moq-mux` exports, `moq-tokio::Connection`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
+- **`UnwindSafe` / `RefUnwindSafe` lost**: `moq-mux` exports and `container::fmp4::Import`, `moq-tokio::{Connection, mdns::Discovery}`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
 
 ---
 
