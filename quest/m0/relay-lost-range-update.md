@@ -12,7 +12,7 @@ edit may still fold into a later one, as long as the folded result keeps every r
 wanted.
 
 Non-goals: a downstream app's workaround, and cache parity between a warmed copy and a cold one
-(landed in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)).
+([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) owns that).
 
 ## Plan
 
@@ -91,4 +91,4 @@ Public API: none expected. Wire: none expected. If the fix needs a wire change, 
 
 ## Related
 
-- Make unaccounted producer groups impossible and unify local and relay cache parity - #9961, which this hang survives
+- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - #9961, which this hang survives

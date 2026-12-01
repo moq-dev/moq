@@ -8,7 +8,7 @@ Non-goals: changing the `moq-lite-07-wip` wire framing (handled in [wire](/quest
 
 ## Plan
 
-Follows the settled decisions in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) on top of moq-net-publisher-accounting, which landed in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961).
+Follows the settled decisions in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) on top of [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), which landed the append-only `Producer` and `Requests` split of [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md); that quest's Remains don't block this one.
 
 Scope:
 
