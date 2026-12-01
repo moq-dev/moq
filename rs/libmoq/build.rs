@@ -40,14 +40,14 @@ fn replace_once(header: &str, from: &str, to: &str) -> String {
 
 /// Deprecates the 0.6 struct fields cbindgen can't mark: the old `kind` shares `backend`'s
 /// storage through an anonymous union, and `moq_datagram.sequence` gets the attribute.
-/// Anonymous unions are C11 and C++ (MSVC's C flags them, C4201), so C99 and MSVC C see
+/// Anonymous unions are C11 and C++, so pre-C11 C (MSVC without `/std:c11` included) sees
 /// only `backend`, which keeps the header building under `-std=c99 -pedantic-errors`.
 fn compat(header: &str) -> String {
 	let header = replace_once(
 		header,
 		"  uint32_t backend;\n",
 		"\
-#if defined(__cplusplus) || (!defined(_MSC_VER) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
   union {
     uint32_t backend;
     /**
