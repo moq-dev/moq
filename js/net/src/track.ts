@@ -2229,7 +2229,8 @@ export class Producer {
 		if (start >= end || this.#state.closed.peek() !== undefined) return;
 		for (const [key, entry] of this.#cached) {
 			if (key < start || key >= end || entry.fetched) continue;
-			if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
+			if (entry.group.closed.peek() === undefined)
+				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on

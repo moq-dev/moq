@@ -3034,8 +3034,10 @@ async fn abort_after_finish_keeps_the_track_handle() {
 	track.abort(409).unwrap();
 }
 
+/// A finished group was produced: aborting it only releases the handle, so its readers still
+/// read it whole.
 #[tokio::test]
-async fn abort_after_finish_reaches_group_consumer() {
+async fn abort_after_finish_keeps_the_group() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("aborted".into(), Some(timed_info())).unwrap();
 	let group = track.append_group(frame(us(0), b"late abort")).unwrap();
@@ -3044,7 +3046,9 @@ async fn abort_after_finish_reaches_group_consumer() {
 	group.finish().unwrap();
 	group.abort().unwrap();
 
-	assert!(consumer.read_frame().await.is_err());
+	let read = consumer.read_frame().await.unwrap().expect("the finished frame");
+	assert_eq!(read.payload, b"late abort");
+	assert!(consumer.read_frame().await.unwrap().is_none());
 }
 
 #[tokio::test]

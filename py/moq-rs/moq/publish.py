@@ -90,8 +90,8 @@ class GroupProducer:
         """Give up this copy of the group for now.
 
         Its readers end with a cancel, and a reader still owed it asks the track's requests for it
-        again. A finished group only releases its cached frames. Use :meth:`skip` for a group that
-        will never exist.
+        again. A finished group only releases this handle. Use :meth:`skip` for a group that will
+        never exist.
         """
         self._inner.abort()
 

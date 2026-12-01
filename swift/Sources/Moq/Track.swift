@@ -342,8 +342,8 @@ public final class GroupProducer: Sendable {
     }
 
     /// Give up this copy of the group for now: its readers end with a cancel, and a reader still
-    /// owed it asks the track's requests for it again. A finished group only releases its cached
-    /// frames. Use `skip()` for a group that will never exist.
+    /// owed it asks the track's requests for it again. A finished group only releases this
+    /// handle. Use `skip()` for a group that will never exist.
     public func abort() throws {
         try ffi.abort()
     }

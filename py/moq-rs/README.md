@@ -185,7 +185,7 @@ client = moq.Client(
   - `.finish()` ends at the live edge; the handle remains so `.abort()` can still run.
   - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
   - `.finish_at(final_start)` declares the first group that will never be produced; lower groups stay writable through `.requests().create_group(...)`.
-  - `.abort(error_code)` terminates the track or group with an application error.
+  - `.abort(error_code)` (`TrackProducer`) terminates the track with an application error.
   - `.largest() -> Position | None` (`TrackProducer`) reports the newest group written, at its newest frame. Datagrams are numbered apart from groups and never move it.
 
 ### Media

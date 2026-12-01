@@ -64,7 +64,7 @@ pub(crate) enum Item {
 /// [`Delay::max`] behind the newest content, and reports what it gives up as a gap. With the
 /// default max delay of zero it gives up at once: any group that has a newer alternative is
 /// dropped. [`Delay::min`] only sets where the reader starts. A run the publisher declared
-/// skipped ([`skip_to`](moq_net::track::Producer::skip_to), which appending does, or
+/// skipped (by appending past it, [`group::Producer::skip`](moq_net::group::Producer::skip), or
 /// [`skip_groups`](moq_net::track::Requests::skip_groups)) holds no group, and the consumer steps
 /// over it at once, as it does over keys the subscription's ranges leave out.
 ///
@@ -5897,7 +5897,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		group.abort();
+		moq_net::fuzz::evict(group);
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -6643,7 +6643,7 @@ mod tests {
 		assert_eq!(first.timestamp, ts(0));
 
 		// Expiry aborts the finished group while the reader is still inside it.
-		group0.abort();
+		moq_net::fuzz::evict(group0);
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");

@@ -8,7 +8,7 @@ Non-goals: changing `moq-lite-05/06` or `moq-transport` wire formats; changing `
 
 ## Plan
 
-Follows the settled wire decision in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) once [model-and-api](/quest/m2/group-skip-and-drop/model-and-api.md) reduces `track::Hole` and `DropSet` to `Skip`, `Drop`, and `Old(max_age)`.
+Follows the settled wire decision in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) now that [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) reduced `track::Hole` and `DropSet` to `Skip`, `Drop`, and `Old(max_age)`.
 
 Wire layout on `moq-lite-07-wip` (Subscribe Stream publisher responses, alongside `0x1` `SUBSCRIBE_END` and `0x4` `SUBSCRIBE_START`):
 
@@ -33,8 +33,4 @@ Validation:
 - `verify-subscribe` TLA+ model check
 - `just test interop --all` (verifying Rust/JS `lite-07-wip` interop and `lite-06` backward compatibility)
 
-Public API: none (wire-only; public API already changed in [model-and-api](/quest/m2/group-skip-and-drop/model-and-api.md)). Wire: breaking on unpublished `moq-lite-07-wip` only (`0x2` `SUBSCRIBE_DROP`, `0x3` `SUBSCRIBE_SKIP`, `0x5` `SUBSCRIBE_OLD`); `lite-01` through `lite-06` and `moq-transport` unchanged.
-
-## Required
-
-- [Drop per-group error codes and tombstones in moq-net, @moq/net, and bindings](/quest/m2/group-skip-and-drop/model-and-api.md) - removes per-group error codes and tombstones so `Hole` and `DropSet` map 1:1 to `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD`
+Public API: none (wire-only; public API already changed in [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112)). Wire: breaking on unpublished `moq-lite-07-wip` only (`0x2` `SUBSCRIBE_DROP`, `0x3` `SUBSCRIBE_SKIP`, `0x5` `SUBSCRIBE_OLD`); `lite-01` through `lite-06` and `moq-transport` unchanged.

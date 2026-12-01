@@ -4575,7 +4575,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.abort();
+		moq_net::fuzz::evict(lost);
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

@@ -1214,13 +1214,14 @@ impl MoqGroupProducer {
 	}
 
 	/// Give up this copy of the group for now: its readers end with a cancel, and a reader still
-	/// owed it asks the track's requests for it again. A finished group only releases its cached
-	/// frames. Use [`skip`](Self::skip) for a group that will never exist.
+	/// owed it asks the track's requests for it again. A finished group only releases this
+	/// handle: the cache keeps it as long as its policy does. Use [`skip`](Self::skip) for a
+	/// group that will never exist.
 	pub fn abort(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		match std::mem::take(&mut *self.inner.lock()) {
 			GroupPhase::Writing(group) => group.abort(),
-			GroupPhase::Finished(group) => group.abort(),
+			GroupPhase::Finished(_) => {}
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
 		Ok(())

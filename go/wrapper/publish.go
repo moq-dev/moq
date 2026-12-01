@@ -310,7 +310,7 @@ func (g *GroupProducer) FinishAt(end uint64) error {
 
 // Abort gives up this copy of the group for now: its readers end with a cancel, and a
 // reader still owed it asks the track's requests for it again. A finished group only
-// releases its cached frames. Use Skip for a group that will never exist.
+// releases this handle. Use Skip for a group that will never exist.
 func (g *GroupProducer) Abort() error {
 	return g.inner.Abort()
 }

@@ -381,11 +381,6 @@ export function staleHole(budget: number, cap?: bigint): Hole {
 	return { reason: "old", maxAge: budget, cap };
 }
 
-/** Whether `hole` is a staleness verdict judged under a budget, which a wider reader takes back. */
-export function isStale(hole: Hole): boolean {
-	return hole.maxAge !== undefined;
-}
-
 /**
  * The verdict a reader's own refusal or failure with `error` reaches: `old` for a superseded
  * group, `skip` for one never produced, else not found. Mirrors the Rust `Hole::missed`.

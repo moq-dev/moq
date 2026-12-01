@@ -19819,6 +19819,11 @@ rec {
             packageId = "moq-json";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "fuzz" ];
+          }
+          {
             name = "moq-tokio";
             packageId = "moq-tokio";
           }

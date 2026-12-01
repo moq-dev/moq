@@ -8114,12 +8114,15 @@ mod tests {
 		);
 		assert_eq!(
 			producer.skipped(1..3).iter().cloned().collect::<Vec<_>>(),
-			[2..3],
+			vec![2..3],
 			"the arriving group is skipped, the finished one kept"
 		);
 		assert_eq!(first.read_frame().await.unwrap().unwrap().payload.as_ref(), b"1");
 		// The contradiction the warning names: a skip of the finished group keeps it.
-		assert_eq!(producer.skip_received(1..3).iter().cloned().collect::<Vec<_>>(), [1..2]);
+		assert_eq!(
+			producer.skip_received(1..3).iter().cloned().collect::<Vec<_>>(),
+			vec![1..2]
+		);
 	}
 
 	/// A finished copy still serving fetches while our FIN waits for the publisher ends once
