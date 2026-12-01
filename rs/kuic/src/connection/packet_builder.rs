@@ -2,7 +2,7 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Connection, SentFrames, spaces::SentPacket};
+use super::{Conn, Route, SentFrames, spaces::SentPacket};
 use crate::{
 	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
 	connection::ConnectionSide,
@@ -36,7 +36,7 @@ impl PacketBuilder {
 		clippy::too_many_arguments,
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
 	)]
-	pub(super) fn new(
+	pub(super) fn new<R: Route>(
 		now: Instant,
 		space_id: SpaceId,
 		dst_cid: ConnectionId,
@@ -44,7 +44,7 @@ impl PacketBuilder {
 		buffer_capacity: usize,
 		datagram_start: usize,
 		ack_eliciting: bool,
-		conn: &mut Connection,
+		conn: &mut Conn<R>,
 	) -> Option<Self> {
 		let version = conn.version.wire();
 		// Initiate key update if we're approaching the confidentiality limit
@@ -176,10 +176,10 @@ impl PacketBuilder {
 		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
 	}
 
-	pub(super) fn finish_and_track(
+	pub(super) fn finish_and_track<R: Route>(
 		self,
 		now: Instant,
-		conn: &mut Connection,
+		conn: &mut Conn<R>,
 		sent: Option<SentFrames>,
 		buffer: &mut Vec<u8>,
 	) {
@@ -249,7 +249,7 @@ impl PacketBuilder {
 	}
 
 	/// Encrypt packet, returning the length of the packet and whether padding was added
-	pub(super) fn finish(self, conn: &mut Connection, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
+	pub(super) fn finish<R: Route>(self, conn: &mut Conn<R>, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
 		let pad = buffer.len() < self.min_size;
 		if pad {
 			trace!("PADDING * {}", self.min_size - buffer.len());
