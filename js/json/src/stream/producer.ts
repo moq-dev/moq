@@ -1,5 +1,5 @@
 import type * as Moq from "@moq/net";
-import { Error as NetError } from "@moq/net";
+import { Errors as NetError } from "@moq/net";
 
 import { frameTime } from "../time.ts";
 import { type Config as CodecConfig, Encoder, type Pending } from "./encoder.ts";

@@ -10,7 +10,7 @@ here; the cut after m2's sorts them by kind into m1, m2, and m3.
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` full-codebase API audit): ✅ placed the audit's non-breaking bug and validation fixes ([api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), [api-audit-js-fixes](/quest/m3/api-audit-js-fixes.md)) and deferred `moq-tokio` binary scaffolding split ([moq-tokio-bin-split](/quest/m3/moq-tokio-bin-split.md)) in `m3`, keeping only breaking `0.22.0` API changes in [m2/api-audit](/quest/m2/api-audit/README.md) (rejected: bundling non-breaking fixes into `m2`; splitting `moq-tokio` before `0.22.0`).
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` full-codebase API audit): ✅ placed the audit's non-breaking bug and validation fixes ([api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), [api-audit-js-fixes](/quest/m3/api-audit-js-fixes.md)) and deferred `moq-tokio` binary scaffolding split ([moq-tokio-bin-split](/quest/m3/moq-tokio-bin-split.md)) in `m3`, keeping only breaking `0.22.0` API changes in `m2/api-audit` (rejected: bundling non-breaking fixes into `m2`; splitting `moq-tokio` before `0.22.0`).
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus

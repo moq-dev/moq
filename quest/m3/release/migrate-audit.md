@@ -57,7 +57,7 @@ The delta pass, once m2 has landed:
   file's brief is its `## Disposition` shape), and amend the ledger entries
   they overturn. Each ledger file's "Notes for the cut" names the entries
   open m2 work will touch, notably
-  [net-and-clock](/quest/m2/api-audit/net-and-clock.md) (`moq_net::time` to
+  `net-and-clock` (`moq_net::time` to
   `clock`, `Versions`, `Error` variants, `@moq/clock` `until()`), the
   `moq-sock` to `kuic-sock` rename, the kodecs crate moves to
   `kodecs-<codec>` names (`kopus`, `moq-v4l`, `moq-nvenc`, the RTMP module;

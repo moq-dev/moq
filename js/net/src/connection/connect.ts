@@ -13,10 +13,10 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { isWebTransportSupported } from "./browser.ts";
+import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, DEFAULT_TIMEOUT, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
+import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
 import * as KeepAlive from "./keep_alive.ts";
 import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
@@ -107,6 +107,12 @@ export interface CertificateHash {
  * The subprotocols come from {@link ConnectProps.versions}, shared with the WebSocket fallback.
  */
 export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
+	/**
+	 * Race WebTransport where the runtime supports it. Defaults to `true`; `false` dials only the
+	 * WebSocket fallback, which can carry a {@link ConnectProps.keepAlive}.
+	 */
+	enabled?: boolean;
+
 	/**
 	 * Pin the server to one or more certificate hashes. Each `value` may be raw
 	 * bytes or a hex string; the algorithm defaults to `sha-256`.
@@ -330,16 +336,17 @@ export interface ConnectProps {
 	/**
 	 * Probe a quiet peer and report it through the session's `liveness` before closing on it.
 	 * WebTransport cannot probe, so the connect throws wherever it would dial WebTransport (any
-	 * browser that supports it) or is handed one as `transport`. See {@link KeepAlive.KeepAlive}.
+	 * browser that supports it, unless `webtransport.enabled` is `false`) or is handed one as
+	 * `transport`. See {@link KeepAlive.KeepAlive}.
 	 */
 	keepAlive?: KeepAlive.KeepAlive;
 
 	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
-	 * deadline of its own (default: 30000ms). `0` waits forever. Past it, the connect rejects
+	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
 	 */
-	timeout?: Duration;
+	timeout?: Duration | null;
 
 	/**
 	 * Aborts the connection attempt with the signal's reason. An already-aborted
@@ -413,7 +420,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
 	KeepAlive.check(props);
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
+	const limit = connectTimeout(props.timeout);
 
 	// Resolves on abort or timeout so every in-flight transport tears itself down.
 	const { promise: abort, resolve } = Promise.withResolvers<void>();
@@ -421,12 +428,13 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	signal.addEventListener("abort", onAbort, { once: true });
 
 	let expired: ConnectTimeout | undefined;
-	const disarm = !limit.isZero()
-		? after(limit, () => {
-				expired = new ConnectTimeout(limit);
-				resolve();
-			})
-		: () => {};
+	const disarm =
+		limit !== null
+			? after(limit, () => {
+					expired = new ConnectTimeout(limit);
+					resolve();
+				})
+			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
 	const pending = connectInner(url, tokens, props, abort, reached?.transport);
@@ -479,7 +487,7 @@ export async function reachable(
 	props: Pick<ConnectProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
 	signal: AbortSignal,
 ): Promise<Reached | undefined> {
-	if (!isWebTransportSupported() || signal.aborted) return undefined;
+	if (!webTransportDialed(props.webtransport) || signal.aborted) return undefined;
 	const tokens = props.tokens ?? [];
 	const offered = offer(normalizeVersions(props));
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
@@ -487,8 +495,8 @@ export async function reachable(
 	const { promise: cancel, resolve } = Promise.withResolvers<void>();
 	const onAbort = () => resolve();
 	signal.addEventListener("abort", onAbort, { once: true });
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
-	const disarm = !limit.isZero() ? after(limit, resolve) : () => {};
+	const limit = connectTimeout(props.timeout);
+	const disarm = limit !== null ? after(limit, resolve) : () => {};
 	try {
 		const target = await resolveWebTransport(dialUrl, cancel, offered.alpns, props.webtransport);
 		const quic = target && (await dialWebTransport(target, cancel));
@@ -553,10 +561,12 @@ async function connectInner(
 	void abort.then(() => session.close());
 
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
+	// A dial that left WebTransport out raced nothing, so it records nothing.
 	const websocket = transportOf(session) === "websocket";
+	const raced = webTransportDialed(props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
-		websocketWon.add(server);
+		if (raced) websocketWon.add(server);
 	} else {
 		console.debug(show(parse(url)), "connected via WebTransport");
 		websocketWon.delete(server);
@@ -586,7 +596,7 @@ async function connectInner(
 		{ ...wiring(won), liveness },
 		offered.setup,
 	);
-	if (websocket) {
+	if (websocket && raced) {
 		const forget = () => websocketWon.delete(server);
 		void connection.closed.then(forget, forget);
 	}
@@ -606,7 +616,7 @@ async function dialRace(
 	const { promise: raced, resolve: done } = Promise.withResolvers<void>();
 	const cancel = Promise.race([raced, abort]);
 
-	const webtransport = isWebTransportSupported()
+	const webtransport = webTransportDialed(props.webtransport)
 		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport)
 		: undefined;
 
@@ -635,7 +645,7 @@ async function dialRace(
 			: undefined;
 
 	if (!websocket && !webtransport) {
-		throw new Error("no transport available; WebTransport not supported and WebSocket is disabled");
+		throw new Error("no transport available; WebTransport is unsupported or disabled, and WebSocket is disabled");
 	}
 
 	// Race the available transports, using `.any` to ignore if one participant has an error.
@@ -899,7 +909,12 @@ async function resolveWebTransport(
 	let finalUrl = url;
 
 	// Our custom pinning fields are normalized separately; the rest are DOM options.
-	const { serverCertificate: _cert, serverCertificateHashes: _hashes, ...webtransport } = options ?? {};
+	const {
+		enabled: _enabled,
+		serverCertificate: _cert,
+		serverCertificateHashes: _hashes,
+		...webtransport
+	} = options ?? {};
 
 	const finalOptions: WebTransportOptions = {
 		allowPooling: false,

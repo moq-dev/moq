@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Error as NetError, Time, Track, Varint } from "@moq/net";
+import { Errors as NetError, Time, Track, Varint } from "@moq/net";
 import { Format, Producer } from "./legacy.ts";
 
 // Frozen: nothing here waits on time.

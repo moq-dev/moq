@@ -434,7 +434,7 @@ impl poll::Session for Session {
 
 	/// QX_PING probes the peer, so draft-00, which has none, refuses it.
 	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), net::KeepAliveError> {
-		let keep_alive = kuic::KeepAlive::new(keep_alive.soft, keep_alive.hard);
+		let keep_alive = kuic::KeepAlive::new(keep_alive.soft(), keep_alive.hard());
 		let mut inner = self.inner.lock();
 		if !inner.conn.version().uses_records() {
 			return Err(net::KeepAliveError::Unsupported);
@@ -475,8 +475,8 @@ impl net::Metrics for Metrics {
 		self.rtt
 	}
 
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.rate
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.rate.map(moq_net::bandwidth::Rate::from_bps)
 	}
 
 	fn streams_evicted(&self) -> Option<u64> {

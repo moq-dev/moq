@@ -585,7 +585,7 @@ mod tests {
 			.await
 			.expect("the export follows the listed path")
 			.unwrap();
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 
 		let good = publish(&origin, "live/b", Timescale::MILLI);
 		let good_end = format!("live/b/@{}/.end", moq_hls::export::token(&good.0.identity()));
@@ -614,7 +614,9 @@ mod tests {
 			.await
 			.expect("the export subscribes")
 			.unwrap();
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		drop(gone);
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!recording.is_finished(), "a dropped publisher ended the export");

@@ -1561,7 +1561,7 @@ mod tests {
 	fn origin() -> moq_net::origin::Producer {
 		let config = moq_net::origin::Config::default();
 		let (producer, driver) = moq_net::origin::Producer::new(config);
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		producer
 	}
 
@@ -1585,18 +1585,18 @@ mod tests {
 		tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		)

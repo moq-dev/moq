@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Loc from "@moq/loc";
-import { type Group, Error as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
+import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
@@ -2258,7 +2258,7 @@ test("audio discontinuity writes no duration marker", async () => {
 	producer.finish();
 });
 
-for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, StreamCode.Evicted, StreamCode(1234)]) {
+for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, StreamCode.Evicted, StreamCode.app(1170)]) {
 	test(`Consumer preserves frames and continues after group reset ${code}`, async () => {
 		const track = micro("test");
 		const consumer = new Consumer(replay(track), {

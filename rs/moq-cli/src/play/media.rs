@@ -3301,7 +3301,7 @@ mod tests {
 		let recorder = Recorder::default();
 		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
 		let request = handler.requested().await.unwrap();
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		kio::clock::timeout(Duration::from_secs(1), player)
 			.await
 			.expect("a refusal held the player")

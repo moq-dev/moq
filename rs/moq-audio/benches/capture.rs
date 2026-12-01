@@ -6,7 +6,7 @@ use std::sync::Arc;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use moq_audio::capture::{Device, Source};
 use moq_audio::{Error, Layout, encode};
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 // Exercise the actual history implementation without opening hardware or
 // exporting a synthetic device API solely for the benchmark.

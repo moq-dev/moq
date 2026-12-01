@@ -41,7 +41,7 @@ async fn admit(observer: &shutdown::Observer, version: moq_net::Version, stalled
 	drop(kio::clock::sim::spawn(async move {
 		let server = moq_net::Server::new().with_versions(version.into());
 		let handshake = server
-			.handshake(moq_net::time::Instant::now(), relay_link)
+			.handshake(moq_net::clock::Instant::now(), relay_link)
 			.await
 			.expect("relay handshake");
 		let request = Accepted::new(handshake, moq_auth::Transport::Quic);
@@ -58,7 +58,7 @@ async fn admit(observer: &shutdown::Observer, version: moq_net::Version, stalled
 	}));
 	let (client, driver) = moq_net::Client::new()
 		.with_versions(version.into())
-		.connect(moq_net::time::Instant::now(), client_link)
+		.connect(moq_net::clock::Instant::now(), client_link)
 		.await
 		.expect("client handshake");
 
@@ -68,7 +68,7 @@ async fn admit(observer: &shutdown::Observer, version: moq_net::Version, stalled
 	drop(kio::clock::sim::spawn({
 		let reading = reading.clone();
 		async move {
-			let mut driver = std::pin::pin!(moq_net::time::run(driver));
+			let mut driver = std::pin::pin!(moq_net::clock::run(driver));
 			std::future::poll_fn(|cx| match reading.load(Ordering::Relaxed) {
 				true => driver.as_mut().poll(cx),
 				false => Poll::Pending,

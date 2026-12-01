@@ -2160,7 +2160,7 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// publishes it again, as when an HLS import replaces this init segment's importer.
 	fn drop(&mut self) {
 		if let Some(Body::Media(mdat)) = &mut self.body {
-			mdat.abort(moq_net::Error::Cancel);
+			mdat.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		for track in self.text.values_mut() {
 			if let Err(err) = track.producer.end() {

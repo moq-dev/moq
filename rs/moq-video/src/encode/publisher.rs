@@ -534,7 +534,7 @@ mod tests {
 
 		let finished = producer.finish().unwrap();
 		assert!(subscriber.recv_group().await.unwrap().is_some());
-		finished.abort(moq_net::Error::Cancel);
+		finished.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test]

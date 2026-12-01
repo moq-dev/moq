@@ -166,7 +166,7 @@ struct Serving(Option<moq_net::track::Producer>);
 impl Drop for Serving {
 	fn drop(&mut self) {
 		if let Some(producer) = self.0.take() {
-			let _ = producer.abort(moq_net::Error::Cancel);
+			let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -209,7 +209,7 @@ impl std::ops::DerefMut for Writing {
 impl Drop for Writing {
 	fn drop(&mut self) {
 		if let Some(producer) = self.0.take() {
-			let _ = producer.abort(moq_net::Error::Cancel);
+			let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -384,7 +384,7 @@ async fn live(
 			},
 			() = rung.broadcast.closed() => {
 				// A broadcast end carries no error; stop the idle rung explicitly.
-				producer.clone().abort(moq_net::Error::Cancel)?;
+				producer.clone().abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 				return Ok(Ended::Unfinished);
 			}
 			() = retire.fired() => {
@@ -408,7 +408,7 @@ async fn live(
 				continue;
 			}
 			() = rung.broadcast.closed() => {
-				producer.clone().abort(moq_net::Error::Cancel)?;
+				producer.clone().abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 				return Ok(Ended::Unfinished);
 			}
 			() = retire.fired() => {
@@ -452,7 +452,7 @@ async fn live(
 					}
 					// Between groups, or the track closed: nothing to finish.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Cancel)?;
+						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					}
 					break 'session;
 				}
@@ -464,7 +464,7 @@ async fn live(
 					}
 					// The track closed under the group.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Cancel)?;
+						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					}
 					break 'session;
 				}
@@ -506,7 +506,7 @@ async fn live(
 						// The group we were riding out never ended, so it is
 						// incomplete however long we wait.
 						if let Some(output) = current.take() {
-							output.abort(moq_net::Error::Cancel)?;
+							output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 						}
 						break 'session;
 					}
@@ -518,7 +518,7 @@ async fn live(
 					while encoder.receive()?.is_some() {}
 					if let Some(output) = current.take() {
 						// A group boundary without an end: treat as incomplete.
-						output.abort(moq_net::Error::Cancel)?;
+						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					}
 					// A subscriber has to be able to start at this group, so its first
 					// frame must be an IDR. The request waits for the next frame, so a
@@ -594,7 +594,7 @@ async fn live(
 					// The source lost this group, or this rung fell behind the feed:
 					// abandon it and resume at the next boundary.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Cancel)?;
+						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					}
 					if retiring || leaving {
 						break 'session;
@@ -603,16 +603,18 @@ async fn live(
 				Some(Item::Finished) => {
 					// The source track ended: the derivative ends with it.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Cancel)?;
+						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					}
 					return Ok(Ended::Finished);
 				}
 				None => {
 					// The feed died mid-stream (a source error, or a decoder that would not open).
 					if let Some(output) = current.take() {
-						let _ = output.abort(moq_net::Error::Cancel);
+						let _ = output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 					}
-					producer.clone().abort(moq_net::Error::Cancel)?;
+					producer
+						.clone()
+						.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 					return Ok(Ended::Unfinished);
 				}
 			}
@@ -707,7 +709,7 @@ async fn fetches(
 					_ = finishing.wait_for(|finished| *finished) => break,
 					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Cancel),
+						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 						Err(_) => break,
 					},
 				}
@@ -814,7 +816,7 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 		// newest group on the source producing it, which a retired rung's drain can't. Nothing
 		// says the source lacks it, so it is refused, not dropped.
 		() = retire.fired(), if time || ahead => {
-			refuse(moq_net::Error::Cancel);
+			refuse(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			return Ok(());
 		}
 	};
@@ -900,7 +902,7 @@ async fn locate(
 		let options = moq_net::group::Fetch::default().with_priority(fill.priority());
 		return match track.fetch_group(sequence, options).await {
 			Ok(group) => Ok(Some((sequence, group, None))),
-			Err(moq_net::Error::NotFound) => Ok(None),
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => Ok(None),
 			Err(err) => Err(err),
 		};
 	}
@@ -1063,7 +1065,7 @@ async fn drop_gap(
 		() = retire.fired() => {
 			// Nothing says the source lost the rest, so it is refused rather than named lost: a
 			// later reader asks the rung that replaces this one.
-			fill.refuse_groups(rest, moq_net::Error::Cancel);
+			fill.refuse_groups(rest, moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			return Ok(());
 		}
 	};
@@ -1102,7 +1104,7 @@ async fn transcode_group(
 			Ok(())
 		}
 		Err(err) => {
-			let _ = output.abort(moq_net::Error::Cancel);
+			let _ = output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			Err(err)
 		}
 	}
@@ -1712,7 +1714,7 @@ mod tests {
 			.expect("the fetch is answered")
 			.unwrap();
 		assert!(
-			matches!(fetched, Err(moq_net::Error::Cancel)),
+			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"refused, not lost: {fetched:?}"
 		);
 		drop((asked, video));
@@ -2180,7 +2182,10 @@ mod tests {
 		while !demand.wanted_changed().await.unwrap() {}
 		running.abort();
 		assert!(running.await.unwrap_err().is_cancelled());
-		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			track.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2200,7 +2205,10 @@ mod tests {
 		);
 		source.close();
 		assert!(matches!(running.await, Ok(Ended::Unfinished)));
-		assert!(matches!(observed.closed().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			observed.closed().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 	}
 
 	/// The track is admitted before the serving future is spawned, so it also owns cleanup
@@ -2216,7 +2224,10 @@ mod tests {
 		let running = serve(rung, request);
 		let mut track = subscribing.await.unwrap();
 		drop(running);
-		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			track.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 	}
 
 	/// A source switching color space mid-stream (an SDR insert in an HDR

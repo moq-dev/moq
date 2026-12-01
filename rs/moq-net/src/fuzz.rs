@@ -1708,6 +1708,8 @@ pub fn path(data: &[u8]) -> bool {
 			|| s.contains("//")
 		{
 			Err(crate::path::Error::EmptySegment)
+		} else if escaped_segments(s).len() > Path::MAX_PARTS && !s.is_empty() {
+			Err(crate::path::Error::TooDeep)
 		} else {
 			Ok(())
 		};
@@ -1757,7 +1759,8 @@ pub fn path(data: &[u8]) -> bool {
 	match target.join(&base) {
 		Ok(joined) => assert!(joined.has_prefix(&target), "join escaped its base"),
 		Err(_) => assert!(
-			target.len() + 1 + base.len() > Path::MAX_BYTES,
+			target.len() + 1 + base.len() > Path::MAX_BYTES
+				|| target.parts().count() + base.parts().count() > Path::MAX_PARTS,
 			"a join within the limit failed"
 		),
 	}
@@ -2462,8 +2465,8 @@ mod tests {
 
 		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
 		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let entry = report
 			.traffic
 			.iter()

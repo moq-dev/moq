@@ -28,7 +28,8 @@ export interface Datagram {
  * - `datagram`: authenticated plaintext.
  * - `authentication`: the datagram failed to authenticate; dropped, track continues.
  * - `duplicate`: the timestamp was already opened inside the retained window; dropped, track continues.
- * - `identity`: the timestamp's value is above `2^53-1`; dropped, track continues.
+ * - `identity`: the key is above `2^53-1`; dropped, track continues. Kept to mirror the other
+ *   cores: `@moq/net` drops such a datagram before it gets here, since no timestamp holds its key.
  * - `oversize`: the payload is shorter than the tag or longer than the datagram cap; dropped, track continues.
  */
 export type Event =
@@ -77,7 +78,7 @@ export class Producer {
 	async write(timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<void> {
 		if (this.#finished || this.#aborted) throw this.#aborted ?? new Error("datagram track is closed");
 		const at = NetTrack.rescale(this.#info, timestamp);
-		const key = at.key ?? BigInt(at.value);
+		const key = BigInt(at.value);
 		checkGroup(key);
 		if (key < this.#next) throw new Failure("reuse");
 		const iv = this.#key.admitSeal(key, 0, plaintext.byteLength, MAX_DATAGRAM_PAYLOAD);
@@ -151,7 +152,7 @@ export class Consumer {
 		const datagram = await this.#inner.recv();
 		if (!datagram || this.#closed) return;
 		const { timestamp, payload } = datagram;
-		const key = timestamp.key ?? BigInt(timestamp.value);
+		const key = BigInt(timestamp.value);
 		if (this.#window.isDuplicate(key)) return { kind: "duplicate", timestamp: key };
 		let plaintext: Uint8Array;
 		try {
