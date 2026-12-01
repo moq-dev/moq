@@ -110,6 +110,24 @@ fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
 	group.finish();
 }
 
+/// [`bench_handshake`]'s handshakes negotiating multipath with a limit of 1 or 4 paths, the
+/// many-path route's own budget (`rs/kuic/README.md`)
+fn bench_handshake_negotiated(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 64;
+	let mut group = c.benchmark_group("endpoint_handshake_negotiated");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	for paths in [1, 4] {
+		group.bench_function(format!("paths_{paths}"), |b| {
+			b.iter_batched(
+				|| (),
+				|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(Setup::negotiated(paths))),
+				BatchSize::PerIteration,
+			);
+		});
+	}
+	group.finish();
+}
+
 /// TLS 1.3 on the default rustls provider: handshakes, and 1-RTT packets sealed and opened on a
 /// warmed connection, since the other benches run plaintext crypto.
 fn bench_tls(c: &mut Criterion<ThreadCpu>) {
@@ -170,6 +188,6 @@ fn stream(pair: &mut Pair, data: &bytes::Bytes) {
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_route, bench_handshake, bench_tls
+	targets = bench_route, bench_handshake, bench_handshake_negotiated, bench_tls
 }
 criterion_main!(benches);

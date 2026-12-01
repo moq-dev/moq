@@ -371,6 +371,37 @@ fn bench_write_counted(c: &mut Criterion<ThreadCpu>) {
 	group.finish();
 }
 
+/// [`bench_write_counted`]'s workload on a connection that negotiated multipath with a limit of 1
+/// or 4 paths and runs on one, the many-path route's own budget (`rs/kuic/README.md`)
+fn bench_write_negotiated(c: &mut Criterion<ThreadCpu>) {
+	const SIZE: usize = 16 << 10;
+	const WARM: usize = 64;
+	const COUNTED: usize = 16;
+	let mut group = c.benchmark_group("send_write_negotiated");
+	group.throughput(Throughput::Bytes((COUNTED * WRITE_BYTES) as u64));
+	for paths in [1, 4] {
+		let mut pair = None;
+		group.bench_function(
+			BenchmarkId::new(format!("paths_{paths}/streams_1"), format!("bytes_{SIZE}")),
+			|b| {
+				let pair = pair.get_or_insert_with(|| {
+					let mut pair = Pair::new(Setup::negotiated(paths));
+					for _ in 0..WARM {
+						send(&mut pair, 1, 1, WRITE_BYTES / SIZE, SIZE);
+					}
+					pair
+				});
+				b.iter(|| {
+					for _ in 0..COUNTED {
+						send(pair, 1, 1, WRITE_BYTES / SIZE, SIZE);
+					}
+				});
+			},
+		);
+	}
+	group.finish();
+}
+
 /// Keep `live` writers blocked while `churn` others block and reset, with MAX_DATA spent and never raised.
 /// A fresh connection per sample bounds even the unfixed implementation's retained history.
 fn bench_connection_blocked(c: &mut Criterion<ThreadCpu>) {
@@ -453,6 +484,6 @@ fn bench_probe(c: &mut Criterion<ThreadCpu>) {
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_schedule, bench_priority, bench_reprioritize, bench_group_churn, bench_write_size, bench_write_counted, bench_connection_blocked, bench_probe
+	targets = bench_schedule, bench_priority, bench_reprioritize, bench_group_churn, bench_write_size, bench_write_counted, bench_write_negotiated, bench_connection_blocked, bench_probe
 }
 criterion_main!(benches);

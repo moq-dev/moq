@@ -183,6 +183,43 @@ fn bench_lease_counted(c: &mut Criterion<ThreadCpu>) {
 	group.finish();
 }
 
+/// [`bench_lease_counted`]'s workloads on a connection that negotiated multipath with a limit of
+/// 1 or 4 paths and runs on one, the many-path route's own budget (`rs/kuic/README.md`)
+fn bench_lease_negotiated(c: &mut Criterion<ThreadCpu>) {
+	const WARM: usize = 256;
+	const COUNTED: usize = 64;
+	let mut group = c.benchmark_group("receive_lease_negotiated");
+	for paths in [1, 4] {
+		for (streams, packets) in [(1, 2), (16, 16)] {
+			let mut pair = None;
+			let data = payload(packets * PACKET);
+			group.throughput(Throughput::Bytes((COUNTED * streams * data.len()) as u64));
+			group.bench_function(
+				BenchmarkId::new(
+					format!("paths_{paths}/read/streams_{streams}"),
+					format!("packets_{packets}"),
+				),
+				|b| {
+					let pair = pair.get_or_insert_with(|| {
+						let mut pair = Pair::new(Setup::negotiated(paths));
+						pair.server.sink = Sink::Read;
+						for _ in 0..WARM {
+							receive(&mut pair, &data, streams);
+						}
+						pair
+					});
+					b.iter(|| {
+						for _ in 0..COUNTED {
+							receive(pair, &data, streams);
+						}
+					});
+				},
+			);
+		}
+	}
+	group.finish();
+}
+
 /// A stuck receive window: every stream holds one packet of a unit that never completes, the
 /// last one fills the window, and the server evicts one stream to free it.
 ///
@@ -396,6 +433,6 @@ fn bench_stop(c: &mut Criterion<ThreadCpu>) {
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_loss, bench_lease, bench_lease_counted, bench_evict, bench_evict_churn, bench_reset, bench_reset_debt, bench_stop
+	targets = bench_loss, bench_lease, bench_lease_counted, bench_lease_negotiated, bench_evict, bench_evict_churn, bench_reset, bench_reset_debt, bench_stop
 }
 criterion_main!(benches);

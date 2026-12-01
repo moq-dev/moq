@@ -10,7 +10,7 @@
 use std::{
 	collections::{HashMap, VecDeque},
 	net::{Ipv6Addr, SocketAddr},
-	num::NonZeroU64,
+	num::{NonZeroU8, NonZeroU64},
 	sync::{Arc, Mutex},
 	task::{Poll, Waker},
 	time::Duration,
@@ -92,6 +92,22 @@ pub(crate) struct Setup {
 	/// Run TLS 1.3 on the default rustls provider rather than plaintext crypto, to count the
 	/// handshake's and the packet protection's real cost.
 	pub(crate) tls: bool,
+	/// The server's path limit, which a client that sets one too negotiates multipath with.
+	pub(crate) server_paths: Option<NonZeroU8>,
+	/// The client's path limit.
+	pub(crate) client_paths: Option<NonZeroU8>,
+}
+
+impl Setup {
+	/// Both ends negotiating multipath with a limit of `paths`, the connection still on one path.
+	pub(crate) fn negotiated(paths: u8) -> Self {
+		let paths = NonZeroU8::new(paths);
+		Self {
+			server_paths: paths,
+			client_paths: paths,
+			..Self::default()
+		}
+	}
 }
 
 impl Default for Setup {
@@ -103,6 +119,8 @@ impl Default for Setup {
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
 			tls: false,
+			server_paths: PATHS.0,
+			client_paths: PATHS.1,
 		}
 	}
 }
@@ -481,6 +499,7 @@ impl Pair {
 		if setup.tls {
 			server_config = tls::server(server_config.transport);
 		}
+		server_config.transport.max_paths = setup.server_paths;
 		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
@@ -500,10 +519,8 @@ impl Pair {
 			client_config = tls::client(client_config.transport);
 		}
 		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
-		// empty ones stays on one path whatever `MOQ_QUIC_BENCH_PATHS` asks
-		if setup.client_cid_len == 0 {
-			client_config.transport.max_paths = None;
-		}
+		// empty ones stays on one path whatever its setup asks
+		client_config.transport.max_paths = setup.client_paths.filter(|_| setup.client_cid_len != 0);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -542,6 +559,14 @@ impl Pair {
 					.all(|c| !kuic::fuzz::is_handshaking(c))
 		});
 		pair.settle();
+		// A row that asks for multipath measures a connection that negotiated it
+		let negotiated = setup.server_paths.is_some() && client_config.transport.max_paths.is_some();
+		assert!(
+			pair.server
+				.conns
+				.values()
+				.all(|c| c.max_paths().is_some() == negotiated)
+		);
 		pair
 	}
 
@@ -801,19 +826,28 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport.limits.send_window = Some(NonZeroU64::new(send_window).expect("zero send window"));
 	transport.datagram.receive_buffer = Some(DATAGRAM_BUFFER);
 	transport.datagram.send_buffer = DATAGRAM_BUFFER;
-	transport.max_paths = *MAX_PATHS;
 	transport
 }
 
-/// `MOQ_QUIC_BENCH_PATHS` negotiates multipath with that path limit, to measure what it costs a
-/// connection on one path; unset, both ends refuse it, as by default. Read once, so a benchmark
-/// that builds connections times none of it.
-static MAX_PATHS: std::sync::LazyLock<Option<std::num::NonZeroU8>> = std::sync::LazyLock::new(|| {
-	std::env::var("MOQ_QUIC_BENCH_PATHS").ok().map(|paths| {
-		paths
-			.parse()
-			.expect("MOQ_QUIC_BENCH_PATHS is a path count from 1 to 255")
-	})
+/// The path limits every row's [`Setup`] starts from, server's then client's, to run a whole
+/// suite with multipath advertised or negotiated: `MOQ_QUIC_BENCH_PATHS=4` sets both ends',
+/// `server:4` the server's alone, which advertises it to a client that refuses it. Unset, both
+/// refuse it, as by default. Read once, so a benchmark that builds connections times none of it.
+static PATHS: std::sync::LazyLock<(Option<NonZeroU8>, Option<NonZeroU8>)> = std::sync::LazyLock::new(|| {
+	let Ok(paths) = std::env::var("MOQ_QUIC_BENCH_PATHS") else {
+		return (None, None);
+	};
+	let parse = |paths: &str| -> Option<NonZeroU8> {
+		Some(
+			paths
+				.parse()
+				.expect("MOQ_QUIC_BENCH_PATHS is a path count from 1 to 255, or server: and one"),
+		)
+	};
+	match paths.strip_prefix("server:") {
+		Some(paths) => (parse(paths), None),
+		None => (parse(&paths), parse(&paths)),
+	}
 });
 
 fn server_config(receive_window: VarInt) -> server::Config {
