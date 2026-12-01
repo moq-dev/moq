@@ -791,7 +791,34 @@ impl StreamsState {
 			.is_some_and(|s| s.reliable_size().is_some())
 	}
 
+	// The check for nothing to write inline, the frames out of line: every packet asks, and a
+	// control frame is rare (`receive_stop`, counted)
+	#[inline]
 	pub(in crate::connection) fn write_control_frames(
+		&mut self,
+		buf: &mut impl FrameBuf,
+		pending: &mut Retransmits,
+		retransmits: &mut ThinRetransmits,
+		stats: &mut FrameStats,
+		max_size: usize,
+	) {
+		if pending.reset_stream.is_empty()
+			&& pending.stop_sending.is_empty()
+			&& !pending.max_data
+			&& pending.max_stream_data.is_empty()
+			&& pending.max_stream_id == [false; 2]
+			&& pending.streams_blocked == [false; 2]
+			&& self.streams_blocked == [false; 2]
+			&& !pending.data_blocked
+			&& pending.stream_data_blocked.is_empty()
+		{
+			return;
+		}
+		self.write_pending_control_frames(buf, pending, retransmits, stats, max_size);
+	}
+
+	#[inline(never)]
+	fn write_pending_control_frames(
 		&mut self,
 		buf: &mut impl FrameBuf,
 		pending: &mut Retransmits,
@@ -973,29 +1000,38 @@ impl StreamsState {
 	/// [`Self::can_send_frames`] promised a frame and control frames alone would leave the
 	/// packet short.
 	pub(crate) fn write_frames(&mut self, buf: &mut impl FrameBuf, payload: Range<usize>, fair: bool) -> WrittenFrames {
-		let max_buf_size = payload.end;
 		let mut written = WrittenFrames::default();
+		written.datagrams = self.write_frames_into(buf, payload, fair, &mut written.streams);
+		written
+	}
+
+	/// [`Self::write_frames`], recording each STREAM frame in `streams` where it lies rather than
+	/// returning them, and returning how many DATAGRAM frames it wrote
+	// Inline: a packet's frames are written once per route's packet path, and out of line the
+	// records went through a copy (`send_write_size`, counted)
+	#[inline]
+	pub(crate) fn write_frames_into(
+		&mut self,
+		buf: &mut impl FrameBuf,
+		payload: Range<usize>,
+		fair: bool,
+		streams: &mut frame::StreamMetaVec,
+	) -> u64 {
+		let max_buf_size = payload.end;
+		let mut datagrams = 0;
 		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
 			// Pop the next frame to send. A stream leaves the schedule once it has nothing
 			// left to send, so a reset one stays only for data below its Reliable Size.
 			let id = match self.pending.pop() {
 				None => break,
 				Some(Next::Stream(id)) => id,
-				Some(Next::Datagram(group)) => {
-					let (_, frame) = self.pending.datagram(group);
-					if buf.len() + frame > max_buf_size {
-						if payload.start + frame <= max_buf_size {
-							break;
-						}
-						self.pending.defer_datagram(group);
+				Some(Next::Datagram(group)) => match self.write_datagram(buf, &payload, group) {
+					Some(written) => {
+						datagrams += written;
 						continue;
 					}
-					let datagram = self.pending.sent_datagram(group);
-					trace!(len = datagram.len(), "DATAGRAM");
-					datagram.encode(buf);
-					written.datagrams += 1;
-					continue;
-				}
+					None => break,
+				},
 			};
 			let stream = self
 				.send
@@ -1031,11 +1067,30 @@ impl StreamsState {
 			let requeue = stream.is_pending().then_some(stream.priority);
 			self.pending
 				.sent(id, &mut stream.slot, buf.len() - start, requeue, fair);
-			written.streams.push(meta);
+			streams.push(meta);
 		}
 
 		self.pending.restore();
-		written
+		datagrams
+	}
+
+	/// Write group `group`'s next datagram if it fits, returning how many it wrote, or `None` to
+	/// end the packet and lead the next with it
+	#[inline(never)]
+	fn write_datagram(&mut self, buf: &mut impl FrameBuf, payload: &Range<usize>, group: Option<usize>) -> Option<u64> {
+		let max_buf_size = payload.end;
+		let (_, frame) = self.pending.datagram(group);
+		if buf.len() + frame > max_buf_size {
+			if payload.start + frame <= max_buf_size {
+				return None;
+			}
+			self.pending.defer_datagram(group);
+			return Some(0);
+		}
+		let datagram = self.pending.sent_datagram(group);
+		trace!(len = datagram.len(), "DATAGRAM");
+		datagram.encode(buf);
+		Some(1)
 	}
 
 	/// Whether STREAM `frame`, sent earlier, still has data a duplicate may carry
