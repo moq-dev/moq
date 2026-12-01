@@ -1854,13 +1854,13 @@ export class Publisher {
 			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
 				? answer.from
 				: undefined;
-		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
-		// the old start from there up, within the last group `last` the ranges name, which the scan left
-		// untold. Mirrors the Rust `TrackRun::lower_from`.
-		const lowerFrom = (start: bigint, last = bounds.endGroup) => {
+		// Lower where delivery starts to `start`, once resolved, owing the final drops the track holds
+		// below the old start from there up, within the last group `last` the ranges name (`undefined`
+		// for none), which the scan left untold. Mirrors the Rust `TrackRun::lower_from`.
+		const lowerFrom = (start: bigint, last: bigint | undefined) => {
 			if (record && answer.kind === "started" && start < answer.from) {
 				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
-				for (const run of start < end ? hooks.heldDrops(track, start, end) : [])
+				for (const run of start < end ? hooks.finalDrops(track, start, end) : [])
 					for (const gap of record.untold(run.start, run.skip ? run.end : reach(run.end))) {
 						record.tell(gap.start, gap.end);
 						released.push({ ...run, ...gap });
@@ -1966,7 +1966,7 @@ export class Publisher {
 					budget !== undefined ? hooks.joinStart(track, range.start, budget) : max(range.start, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
-				if (at !== undefined) lowerFrom(at);
+				if (at !== undefined) lowerFrom(at, bounds.endGroup);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2119,7 +2119,7 @@ export class Publisher {
 						start = max(range.start, source === "pending" ? from : (source ?? from));
 					} else start = max(range.start, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
-					else lowerFrom(start);
+					else lowerFrom(start, bounds.endGroup);
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
@@ -2675,7 +2675,7 @@ export class Publisher {
 					if ((await resolveServed(largest)) === false) return false;
 				}
 				// A group a wider budget re-offers below the start starts delivery there.
-				if (dropFloor() !== undefined) lowerFrom(group.start);
+				if (dropFloor() !== undefined) lowerFrom(group.start, bounds.endGroup);
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 

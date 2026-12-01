@@ -4119,12 +4119,15 @@ export class Subscriber {
 		return from;
 	}
 
-	// The drops of `[start, end)` this track holds, with why, read on the copy a front's reader
-	// serves from. Mirrors the Rust `Subscriber::held_drops`.
-	#heldDrops(start: bigint, end: bigint): DropRun[] {
-		if (this.#resume) return this.#resume.heldDrops(start, end);
+	// The final drops of `[start, end)` this track holds, with why, which a start lowered to them
+	// owes once untold: a stale one is the reader's to judge again under its own budget. A front's
+	// reader reads its serving copy's, less what another copy may still deliver. Mirrors the Rust
+	// `Subscriber::final_drops`.
+	#finalDrops(start: bigint, end: bigint): DropRun[] {
+		if (this.#resume) return this.#resume.finalDrops(start, end);
 		return this.#state.drops
 			.overlapping(start, end)
+			.filter((run) => run.stale === undefined)
 			.map((run) => ({ ...run, start: max(run.start, start), end: min(run.end, end) }));
 	}
 
@@ -5949,7 +5952,7 @@ export class Subscriber {
 		};
 		hooks.joinStart = (subscriber, placed, budget) => subscriber.#joinStart(placed, budget);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
-		hooks.heldDrops = (subscriber, start, end) => subscriber.#heldDrops(start, end);
+		hooks.finalDrops = (subscriber, start, end) => subscriber.#finalDrops(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);
 			if (resumed) return resumed;

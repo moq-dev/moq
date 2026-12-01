@@ -1822,12 +1822,7 @@ class Reader implements ResumeSource {
 		}
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
-		const feeding: Run[] = [];
-		for (const copy of this.#copies) {
-			if (copy === serving || !this.#feeds(copy)) continue;
-			const start = max(cursor.start, copy.floor ?? 0n);
-			insertRun(feeding, start, copyEnd(copy) ?? UNBOUNDED);
-		}
+		const feeding = this.#feeding(serving);
 		for (const run of this.#drops) {
 			const end = min(run.end, cursor.end ?? run.end);
 			for (const gap of delivered.gaps(max(run.start, cursor.start), end)) {
@@ -1843,6 +1838,39 @@ class Reader implements ResumeSource {
 			}
 		}
 		return undefined;
+	}
+
+	// The groups a copy other than `serving` may still deliver, whose drops wait on it.
+	#feeding(serving: Copy | undefined): Run[] {
+		const cursor = this.#shell.cursor.peek();
+		const feeding: Run[] = [];
+		for (const copy of this.#copies) {
+			if (copy === serving || !this.#feeds(copy)) continue;
+			const start = max(cursor.start, copy.floor ?? 0n);
+			insertRun(feeding, start, copyEnd(copy) ?? UNBOUNDED);
+		}
+		return feeding;
+	}
+
+	/**
+	 * The final drops of `[start, end)` the serving copy holds that no copy may still deliver and
+	 * the reader has not been handed, as `#tryDrop` would report them. Mirrors the Rust
+	 * `Reader::final_drops`.
+	 */
+	finalDrops(start: bigint, end: bigint): DropRun[] {
+		this.sync();
+		const serving = this.#serving();
+		const delivered = this.#delivered;
+		if (!serving || !delivered) return [];
+		const cursor = this.#shell.cursor.peek();
+		start = max(start, cursor.start);
+		end = min(end, cursor.end ?? end);
+		const feeding = this.#feeding(serving);
+		const owed: DropRun[] = [];
+		for (const run of start < end ? hooks.finalDrops(serving.sub, start, end) : [])
+			for (const gap of delivered.gaps(run.start, run.end))
+				for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
+		return owed;
 	}
 
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
@@ -2725,14 +2753,6 @@ class Reader implements ResumeSource {
 		this.sync();
 		const serving = this.#serving();
 		return serving ? hooks.freshStart(serving.sub, placed, budget, cap) : placed;
-	}
-
-	// The drops of `[start, end)` the serving copy holds, with why. Mirrors the Rust
-	// `Subscriber::held_drops` on a reader following route copies.
-	heldDrops(start: bigint, end: bigint): DropRun[] {
-		this.sync();
-		const serving = this.#serving();
-		return serving ? hooks.heldDrops(serving.sub, start, end) : [];
 	}
 
 	// The reader's ranges as its window resolved them, whichever copy serves.

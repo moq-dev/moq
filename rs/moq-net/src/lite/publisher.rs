@@ -6300,8 +6300,9 @@ impl TrackRun {
 		}
 	}
 
-	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
-	/// below the old start from there up, within the ranges, which the scan left untold.
+	/// Before lite-07: start delivery no higher than `group`, owing the final drops the track
+	/// holds below the old start from there up, within the ranges, which the scan left untold.
+	/// A stale one the reader judges again under its own budget.
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
@@ -6314,7 +6315,7 @@ impl TrackRun {
 		if owed.is_empty() {
 			return;
 		}
-		for (range, hole) in self.track.held_drops(owed) {
+		for (range, hole) in self.track.final_drops(owed) {
 			let range = range.start..self.track.span_end(range.end);
 			let record = self.track.record_mut();
 			for gap in record.untold(range).iter() {

@@ -781,8 +781,8 @@ export interface ResumeSource {
 	joinStart(placed: bigint, budget: number): bigint;
 	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
 	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
-	/** The drops of `[start, end)` the serving copy holds, with why. */
-	heldDrops(start: bigint, end: bigint): DropRun[];
+	/** The final drops of `[start, end)` the serving copy holds that no copy may still deliver. */
+	finalDrops(start: bigint, end: bigint): DropRun[];
 	/** The runs of `[start, end)` the reader's ranges name, across every copy. */
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
@@ -1273,10 +1273,10 @@ export const hooks: {
 	 */
 	freshStart: (subscriber: Subscriber, placed: bigint, budget: number, cap: bigint | undefined) => bigint;
 	/**
-	 * The drops of `[start, end)` a subscriber's track holds, with why, read on the copy a front's
-	 * reader serves from. Mirrors the Rust `Subscriber::held_drops`; assigned by `track.ts`.
+	 * The final drops of `[start, end)` a subscriber's track holds, with why; none on a front's
+	 * reader. Mirrors the Rust `Subscriber::final_drops`; assigned by `track.ts`.
 	 */
-	heldDrops: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun[];
+	finalDrops: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun[];
 	/**
 	 * Edit a subscriber's preferences by key, costing the ranges the edit names rather than every
 	 * range: lite-07's SUBSCRIBE_UPDATE, by Range ID. Mirrors the Rust `Subscriber::edit`. Assigned
@@ -1858,7 +1858,7 @@ export const hooks: {
 	freshStart: () => {
 		throw new Error("track.ts not loaded");
 	},
-	heldDrops: () => {
+	finalDrops: () => {
 		throw new Error("track.ts not loaded");
 	},
 	editSubscriber: () => {

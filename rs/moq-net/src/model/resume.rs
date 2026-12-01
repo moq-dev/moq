@@ -1831,6 +1831,17 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
+	/// The final drops of `run` the serving copy holds that no copy may still deliver; see
+	/// [`track::Subscriber::final_drops`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn final_drops(
+		&self,
+		run: std::ops::Range<u64>,
+		delivered: &Delivered,
+	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		self.reader().final_drops(run, delivered)
+	}
+
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
@@ -3916,19 +3927,8 @@ impl Reader {
 		// Judged as the group path judges it, so a copy kept only for a group still read
 		// holds nothing back, and letting one go wakes this too.
 		self.let_go(delivered, waiter);
-		let serving = self.generation;
 		let (start, end) = self.groups;
-		let mut feeding = RangeSet::new();
-		for copy in &self.copies {
-			if Some(copy.generation) == serving || !copy.feeds {
-				continue;
-			}
-			let from = copy.start(start);
-			let until = copy.end().unwrap_or(u64::MAX);
-			if from < until {
-				feeding.insert(from..until);
-			}
-		}
+		let feeding = self.feeding();
 		let mut passed = Vec::new();
 		let next = self.drops.iter().find_map(|(run, err)| {
 			// Declared skips pass through even when `delivered` covers them (for example after
@@ -3961,6 +3961,57 @@ impl Reader {
 		// up) may still land, and is handed out if it does.
 		self.remove_drop(open.clone());
 		Poll::Ready((open, err))
+	}
+
+	/// The groups a copy other than the serving one may still deliver, whose drops wait on it.
+	fn feeding(&self) -> RangeSet<u64> {
+		let serving = self.generation;
+		let (start, _) = self.groups;
+		let mut feeding = RangeSet::new();
+		for copy in &self.copies {
+			if Some(copy.generation) == serving || !copy.feeds {
+				continue;
+			}
+			let from = copy.start(start);
+			let until = copy.end().unwrap_or(u64::MAX);
+			if from < until {
+				feeding.insert(from..until);
+			}
+		}
+		feeding
+	}
+
+	/// The final drops of `run` the serving copy holds that no copy may still deliver and the
+	/// reader has not been handed, as [`Self::poll_drop`] would report them.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn final_drops(
+		&self,
+		run: std::ops::Range<u64>,
+		delivered: &Delivered,
+	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		let Some(copy) = self
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == self.generation)
+		else {
+			return Vec::new();
+		};
+		let Sub::Ready(sub) = &copy.sub else {
+			return Vec::new();
+		};
+		let (start, end) = self.groups;
+		let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
+		if run.is_empty() {
+			return Vec::new();
+		}
+		let feeding = self.feeding();
+		let mut owed = Vec::new();
+		for (held, hole) in sub.final_drops(run) {
+			for gap in delivered.gaps(held) {
+				owed.extend(feeding.gaps(&gap).map(|open| (open, hole.clone())));
+			}
+		}
+		owed
 	}
 
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask

@@ -3285,9 +3285,11 @@ impl TrackState {
 		from
 	}
 
-	/// The drops of `run` this track holds, with why.
-	fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+	/// The final drops of `run` this track holds, with why: a stale one is the reader's to judge
+	/// again under its own budget.
+	fn final_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
 		(self.drops.overlapping(&run))
+			.filter(|(_, hole)| hole.stale_budget().is_none())
 			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole.clone()))
 			.collect()
 	}
@@ -9332,15 +9334,6 @@ impl Consumer {
 		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
 	}
 
-	/// The drops of `run` the copy this handle reads holds, with why.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
-		if let Some(serving) = self.serving() {
-			return serving.held_drops(run);
-		}
-		self.with_state(|state| state.map_or(Vec::new(), |state| state.read().held_drops(run)))
-	}
-
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn final_key(&self) -> Option<u64> {
@@ -15183,16 +15176,15 @@ impl Subscriber {
 		}
 	}
 
-	/// The drops of `run` this subscriber's track holds, with why, read on the copy a front's
-	/// reader serves from.
+	/// The final drops of `run` this subscriber's track holds, with why, which a start lowered
+	/// to them owes once [`Self::untell`] forgot them: a stale one is the reader's to judge again
+	/// under its own budget. A front's reader reads its serving copy's, less what another copy
+	/// may still deliver, as its drop poll reports them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+	pub(crate) fn final_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().held_drops(run),
-			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
-				Some(routes) => routes.serving().map_or_else(Vec::new, |copy| copy.held_drops(run)),
-				None => Vec::new(),
-			},
+			Inner::Plain(cursor) => cursor.state.read().final_drops(run),
+			Inner::Resume(resume, logical) => resume.final_drops(run, &logical.record.delivered),
 		}
 	}
 
