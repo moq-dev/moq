@@ -2926,30 +2926,21 @@ enum GroupLookup {
 
 impl GroupLookup {
 	/// The group starting at `sequence`, or the error saying it is unservable, as
-	/// [`Span::poll_group`] does. A `refetched` lookup, the one retry after a read was cut, also
-	/// reads a CANCELLED that survived it as unservable: the track keeps cancelling the group,
-	/// as a publisher aborting its track with CANCELLED does, so it is a missing row, not a 500.
+	/// [`Span::poll_group`] does.
 	fn poll_group(
 		&mut self,
 		waiter: &kio::Waiter,
 		sequence: u64,
 		broadcast: &moq_net::broadcast::Consumer,
-		refetched: bool,
 	) -> Poll<Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>>> {
-		let cancelled =
-			|err: &moq_net::Error| refetched && matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		let result = match self {
-			Self::Fetch(fetching) => match ready!(kio::Task::poll(fetching, waiter)) {
+		match self {
+			Self::Fetch(fetching) => Poll::Ready(match ready!(kio::Task::poll(fetching, waiter)) {
 				Ok(group) => Ok(Ok(group)),
-				Err(err) if is_unservable(&err, broadcast) || cancelled(&err) => Ok(Err(err)),
-				Err(err) => Err(err),
-			},
-			Self::Subscribe(span) => match ready!(span.poll_read(waiter, sequence, broadcast)) {
-				Err(err) if cancelled(&err) => Ok(Err(err)),
-				result => result,
-			},
-		};
-		Poll::Ready(result.map_err(Into::into))
+				Err(err) if is_unservable(&err, broadcast) => Ok(Err(err)),
+				Err(err) => Err(err.into()),
+			}),
+			Self::Subscribe(span) => span.poll_group(waiter, sequence, broadcast),
+		}
 	}
 }
 
@@ -3027,20 +3018,9 @@ impl Span {
 		sequence: u64,
 		broadcast: &moq_net::broadcast::Consumer,
 	) -> Poll<Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>>> {
-		Poll::Ready(ready!(self.poll_read(waiter, sequence, broadcast)).map_err(Into::into))
-	}
-
-	/// [`poll_group`](Self::poll_group), with the failure that is not unservable left a
-	/// `moq_net::Error`, so a lookup can judge it too.
-	fn poll_read(
-		&mut self,
-		waiter: &kio::Waiter,
-		sequence: u64,
-		broadcast: &moq_net::broadcast::Consumer,
-	) -> Poll<std::result::Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>, moq_net::Error>> {
 		let unservable = |err: moq_net::Error| match is_unservable(&err, broadcast) {
 			true => Ok(Err(err)),
-			false => Err(err),
+			false => Err(err.into()),
 		};
 		if let Self::Subscribing { pending, keys } = self {
 			match ready!(pending.poll_ok(waiter)) {
@@ -3070,7 +3050,7 @@ impl Span {
 				// The publisher dropped it, which is final: unavailable media is a missing row,
 				// while a drop that denies the group stays a denial.
 				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => match error {
-					moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Err(error),
+					moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Err(error.into()),
 					error => Ok(Err(error)),
 				},
 				// Past it, or the span ended without it: it is gone.
@@ -3160,8 +3140,7 @@ impl GroupRead {
 		let GroupReading::Looking(lookup) = &mut self.state else {
 			return Poll::Ready(Ok(Ok(())));
 		};
-		let refetched = self.retry.is_none();
-		let group = match ready!(lookup.poll_group(waiter, self.sequence, broadcast, refetched))? {
+		let group = match ready!(lookup.poll_group(waiter, self.sequence, broadcast))? {
 			Ok(group) => group,
 			Err(miss) => return Poll::Ready(Ok(Err(miss))),
 		};

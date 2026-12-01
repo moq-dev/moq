@@ -118,8 +118,9 @@ export function presented(
 	const out = new Map<Path.Valid, Advertised>();
 	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
 	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
+	// The wire also counts escaped `/`s while the previous release lives, which a request checks.
 	const at = Path.tryJoin(root, prefix);
-	if (at === undefined) return out;
+	if (at === undefined || Path.check(at) !== undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific
 	// tier, ranked across the prefixes its claims are filed at, each by its absolute filing.
 	const covering: Filed<Advertised>[] = [];

@@ -3253,6 +3253,24 @@ test("a prefix too deep under the root presents nothing", () => {
 	expect(presented(deep, new Map(), () => true, { root: Path.from("src") }).size).toBe(0);
 });
 
+// The wire still counts an escaped `/` while the previous release lives, so a prefix that fits
+// the parts under the root but not the wire count presents nothing under a covering claim either.
+test("a prefix too deep on the wire under the root presents nothing", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.empty());
+	await settle();
+	const table = wireOf(origin.consume()).advertised.peek();
+	if (!table) throw new Error("expected a table");
+	const parts = Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `p${i}`);
+	const fits = Path.from(["a", ...parts].join("/"));
+	const escaped = Path.from(["a\\/b", ...parts].join("/"));
+	const root = Path.from("src");
+	expect(presented(fits, table, () => true, { root }).size).toBe(1);
+	expect(presented(escaped, table, () => true, { root }).size).toBe(0);
+	claim.close();
+	origin.close();
+});
+
 test("supersession only counts routes the reader can see", async () => {
 	const origin = new Producer();
 	const identity = Identity.random();

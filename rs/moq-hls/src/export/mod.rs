@@ -4501,43 +4501,6 @@ mod tests {
 		assert!(matches!(got, Ok(Some((0, true)))), "{got:?}");
 	}
 
-	// A CANCELLED that survives the one refetch, as a publisher aborting its track with CANCELLED
-	// keeps answering, leaves the group a missing row rather than failing the read.
-	#[tokio::test(start_paused = true)]
-	async fn a_group_still_cancelled_when_fetched_again_is_a_missing_row() {
-		let test = Groups::with(&["video0"], &[]);
-		let mut video0 = test.publish("video0");
-		let cut = video0.open(0);
-		video0.at(2_000);
-		video0.at(4_000);
-		video0.finish();
-		test.finished("video0").await;
-		let requests = video0.track.requests();
-		let mut cursor = test.rendition("video0").segments();
-		let next = tokio::spawn(async move {
-			cursor
-				.next()
-				.await
-				.map(|segment| segment.map(|s| (s.segment, s.media.is_some())))
-		});
-		kio::clock::sleep(Duration::from_millis(10)).await;
-		assert!(!next.is_finished(), "the read waits on the open group");
-		cut.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)).unwrap();
-
-		// Other readers ask for the keys between groups, which this test leaves unanswered.
-		let mut others = Vec::new();
-		let fill = loop {
-			let fill = requests.requested_fill().await.expect("the group is fetched again");
-			match fill.start().group {
-				0 => break fill,
-				_ => others.push(fill),
-			}
-		};
-		fill.refuse_groups(0..1, moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		let got = next.await.unwrap();
-		assert!(matches!(got, Ok(Some((1, true)))), "{got:?}");
-	}
-
 	// A group whose GROUP_END reaches the next line completes its segment at once, so a pause after
 	// it leaves nothing waiting for the content to resume. One ending short of the line waits, since
 	// a later group may still join its segment.
