@@ -3273,6 +3273,11 @@ test("a listing updated per changed path matches one built from scratch", async 
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/c", "x"]))
 			.consume()
 			.routes(),
+		origin
+			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
+			.consume()
+			.routes(Path.from("a"), { covering: true }),
+		origin.consume().routes(Path.from("a/b/c"), { exact: true }),
 	];
 	const view = async (stream: ReturnType<Producer["routes"]>) => {
 		const value = new Map<Path.Valid, WireRoute>();
@@ -3339,7 +3344,18 @@ test("a listing updated per changed path matches one built from scratch", async 
 		const rebuilt = new Producer();
 		for (const item of live) open(rebuilt, item);
 		expect(kept.map(({ value }) => value)).toEqual(await fresh(rebuilt));
+		// A write while no listing is open still reaches the next one.
 		await Promise.all(kept.map(({ close }) => close()));
+		await settle();
+		const last = live.pop();
+		if (last) {
+			last.handle.close();
+			rebuilt.close();
+			const again = new Producer();
+			for (const item of live) open(again, item);
+			expect(await fresh(origin)).toEqual(await fresh(again));
+			again.close();
+		}
 		origin.close();
 		rebuilt.close();
 	};

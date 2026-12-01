@@ -554,7 +554,7 @@ interface Presented extends Advertised {
 interface ListingView {
 	/** Where the absolute `path` presents, relative to the listing's root; undefined if nowhere. */
 	key(path: Path.Valid): Path.Valid | undefined;
-	/** Every path the listing presents, in the table's order. */
+	/** Every path the listing presents. */
 	all(): Map<Path.Valid, Presented>;
 	/** What the listing presents now where the absolute `path` {@link key}s, undefined if nothing. */
 	at(path: Path.Valid): Presented | undefined;
@@ -612,20 +612,28 @@ class OriginState {
 	advertisedLocal = new Signal(new Map<Path.Valid, WireRoute>());
 	routes = new Signal(new Map<Path.Valid, RouteEntry[]>());
 
-	// The candidate table announcement listings share, rebuilt only at the paths a write
-	// {@link changed}, so an announce costs its own path however many routes the origin holds.
-	#snapshot = new Map<Path.Valid, readonly Candidate[]>();
-	#stale = new Set<Path.Valid>();
+	// The candidate table announcement listings share, kept only while one is open and then
+	// patched at each path a write {@link changed}, so an announce costs its own path however many
+	// routes the origin holds. Undefined while no listing is open.
+	#snapshot: Map<Path.Valid, readonly Candidate[]> | undefined;
 	// Each open listing's changed paths it has yet to present.
 	#listings = new Set<Set<Path.Valid>>();
 
 	/**
 	 * Record that the candidates at `paths` changed. Every write to `local`, `advertisedLocal`,
-	 * `routes`, or a filed entry's route calls this before its notification lands.
+	 * `routes`, or a filed entry's route calls this after the write, before its notification lands.
 	 */
-	changed(...paths: Path.Valid[]): void {
+	changed(paths: Iterable<Path.Valid>): void {
+		if (this.#listings.size === 0) {
+			this.#snapshot = undefined;
+			return;
+		}
 		for (const path of paths) {
-			this.#stale.add(path);
+			if (this.#snapshot) {
+				const list = this.#candidatesAt(path);
+				if (list.length > 0) this.#snapshot.set(path, list);
+				else this.#snapshot.delete(path);
+			}
 			for (const pending of this.#listings) pending.add(path);
 		}
 	}
@@ -639,18 +647,12 @@ class OriginState {
 
 	/** Drop the candidate table along with the tables it reads, once the origin closes. */
 	clearSnapshot(): void {
-		this.#snapshot.clear();
-		this.#stale.clear();
+		this.#snapshot = undefined;
 	}
 
 	/** The candidate table, shared by announcement listings, current as of every {@link changed} write. */
 	snapshot(): ReadonlyMap<Path.Valid, readonly Candidate[]> {
-		for (const path of this.#stale) {
-			const list = this.#candidatesAt(path);
-			if (list.length > 0) this.#snapshot.set(path, list);
-			else this.#snapshot.delete(path);
-		}
-		this.#stale.clear();
+		this.#snapshot ??= this.candidates();
 		return this.#snapshot;
 	}
 
@@ -1761,7 +1763,7 @@ export class Producer implements Table {
 		this.#state.advertisedLocal.mutate((advertised) => {
 			advertised.set(path, route);
 		});
-		this.#state.changed(path);
+		this.#state.changed([path]);
 		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
@@ -1774,7 +1776,7 @@ export class Producer implements Table {
 		this.#state.advertisedLocal.mutate((advertised) => {
 			advertised.delete(path);
 		});
-		this.#state.changed(path);
+		this.#state.changed([path]);
 		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
@@ -1842,6 +1844,7 @@ export class Producer implements Table {
 			return { at, below, entry };
 		});
 		if (filed.length === 0) throw new Error("prefix is outside the origin scope");
+		const filings = filed.map(({ at }) => at);
 		server.onReject = (path, err) => {
 			const place = filed.find(({ at }) => Path.hasPrefix(at, path));
 			if (place) this.#state.refuse(path, place.entry, err);
@@ -1871,7 +1874,7 @@ export class Producer implements Table {
 					else routes.set(at, [entry]);
 				}
 			});
-			this.#state.changed(...filed.map(({ at }) => at));
+			this.#state.changed(filings);
 			// Newest at each filing, so newest across them too, as Rust files a new entry each time.
 			receive(ref);
 			inserted = true;
@@ -1892,7 +1895,7 @@ export class Producer implements Table {
 						if (entries.length === 0) routes.delete(at);
 					}
 				});
-				this.#state.changed(...filed.map(({ at }) => at));
+				this.#state.changed(filings);
 			}
 			server();
 			refresh();
@@ -1947,7 +1950,7 @@ export class Producer implements Table {
 					entries.unshift(entry);
 				}
 			});
-			this.#state.changed(...filed.map(({ at }) => at));
+			this.#state.changed(filings);
 			refresh();
 		};
 
@@ -2808,18 +2811,37 @@ export class Consumer implements Reader {
 	/** What one announcement listing presents of the table, by path or in full. */
 	#view(listed: Path.Prefixes, hidden: boolean, reach: Reach): ListingView {
 		const root = this.#scope.root;
+		// The members are disjoint, so at most one lies at or above a path: found among the path's
+		// own prefixes. Those beneath a path are a contiguous run of the sorted texts.
 		const heads = listed.toArray().map((member) => member.text as Path.Valid);
+		const named = new Set(heads);
+		const sorted = [...heads].sort();
+		const covering = (path: Path.Valid): Path.Valid | undefined => {
+			for (const prefix of coveringPrefixes(path)) if (named.has(prefix)) return prefix;
+			return undefined;
+		};
+		const beneath = (path: Path.Valid) => {
+			if (path === Path.empty() || named.has(path)) return sorted.length > 0;
+			const below = `${path}/`;
+			let lo = 0;
+			let hi = sorted.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (sorted[mid] < below) lo = mid + 1;
+				else hi = mid;
+			}
+			return sorted[lo]?.startsWith(below) ?? false;
+		};
 		// Every candidate is a claim on the subtree it is filed at, a broadcast included, so a
-		// covering reader sees each one whose subtree overlaps its scope, as Rust's cursor does.
-		// The sorted members turn away a path nowhere near them before the scan.
-		const seen = (path: Path.Valid) =>
-			listed.overlaps(path) &&
-			heads.some(
-				(head) =>
-					((reach !== "above" && Path.hasPrefix(head, path)) ||
-						(reach !== "beneath" && Path.hasPrefix(path, head))) &&
-					(hidden || !hiddenBelow(head, path)),
-			);
+		// covering reader sees each one whose subtree overlaps its scope, as Rust's cursor does. A
+		// segment hidden beneath the member the path falls under hides it; a member beneath the path
+		// sees it whole.
+		const seen = (path: Path.Valid) => {
+			if (reach !== "beneath" && beneath(path)) return true;
+			if (reach === "above") return false;
+			const head = covering(path);
+			return head !== undefined && (hidden || !hiddenBelow(head, path));
+		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			// Draining is this node's selection state: readers, and the peers a relay forwards to, see

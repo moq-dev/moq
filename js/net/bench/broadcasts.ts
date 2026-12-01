@@ -447,20 +447,31 @@ for (const routeCount of routeCounts) {
 
 // One announce and its withdrawal reach every listing, however many routes the origin holds.
 console.log("listing,routes,observers,announce_and_withdraw_us");
-for (const scope of ["unscoped", "producer-scopes"] as const) {
+for (const scope of ["unscoped", "producer-scopes", "wide-scopes"] as const) {
 	for (const routeCount of [128, 1_000, 10_000]) {
 		for (const observerCount of observerCounts) {
 			const origin = new Producer();
-			const held = Array.from({ length: routeCount }, (_, index) => origin.route(Path.from(`room/${index}`)));
-			// Each producer scope reaches the touched subtree and one held route of its own.
+			const routes = Array.from({ length: routeCount }, (_, index) => origin.route(Path.from(`room/${index}`)));
+			// Each producer scope reaches the touched subtree and one held route of its own, or 127
+			// of them in a wide scope.
+			const members = scope === "wide-scopes" ? 127 : 1;
 			const listings = Array.from({ length: observerCount }, (_, index) =>
 				(scope === "unscoped"
 					? origin
-					: origin.scope(Path.empty(), Path.Prefixes.parse(["new", `room/${index}`]))
+					: origin.scope(
+							Path.empty(),
+							Path.Prefixes.parse([
+								"new",
+								...Array.from(
+									{ length: members },
+									(_, k) => `room/${(index * members + k) % routeCount}`,
+								),
+							]),
+						)
 				).announced(),
 			);
 			// Past each listing's initial set.
-			const initial = scope === "unscoped" ? routeCount : 1;
+			const initial = scope === "unscoped" ? routeCount : members;
 			for (const listing of listings) {
 				for (let index = 0; index < initial; index++) await listing.next();
 			}
@@ -484,7 +495,7 @@ for (const scope of ["unscoped", "producer-scopes"] as const) {
 				`${scope},${routeCount},${observerCount},${(((performance.now() - start) * 1000) / announces).toFixed(1)}`,
 			);
 			for (const listing of listings) listing.close();
-			for (const route of held) route.close();
+			for (const route of routes) route.close();
 			origin.close();
 		}
 	}
