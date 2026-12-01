@@ -516,9 +516,11 @@ impl<R: Route> Path<R> {
 
 /// A small map keyed by path ID, kept in ID order, never empty
 ///
+/// The many-path route's map; the one-path route holds its one value in a [`OnePath`](super::route::OnePath).
+///
 /// It holds no more entries than the local path limit, so a scan beats hashing. The lowest ID's
-/// entry sits inline: without multipath it is the only one, and the send and receive paths look
-/// a path up dozens of times per packet, so finding it costs one comparison and no indirection.
+/// entry sits inline: on one path it is the only one, and the send and receive paths look a path
+/// up dozens of times per packet, so finding it costs one comparison and no indirection.
 /// A connection keeps an open path, and that path's connection IDs, for as long as it lives, so
 /// neither of its maps ever empties.
 #[derive(Debug)]
