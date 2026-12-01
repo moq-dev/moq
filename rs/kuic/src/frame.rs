@@ -156,6 +156,11 @@ pub(crate) enum Frame {
 	Padding,
 	Ping,
 	Ack(Ack),
+	/// A PATH_ACK, boxed so the path a frame names leaves `Frame` the size every ACK has
+	PathAck {
+		path: VarInt,
+		ack: Box<Ack>,
+	},
 	ResetStream(ResetStream),
 	StopSending(StopSending),
 	Crypto(Crypto),
@@ -225,6 +230,10 @@ impl Frame {
 			RetireConnectionId { path: None, .. } => FrameType::RETIRE_CONNECTION_ID,
 			RetireConnectionId { path: Some(_), .. } => FrameType::PATH_RETIRE_CONNECTION_ID,
 			Ack(x) => x.ty(),
+			PathAck { ack, .. } => match ack.ecn {
+				None => FrameType::PATH_ACK,
+				Some(_) => FrameType::PATH_ACK_ECN,
+			},
 			Stream(x) => {
 				let mut ty = *STREAM_TYS.start();
 				if x.fin {
@@ -256,7 +265,10 @@ impl Frame {
 	}
 
 	pub(crate) fn is_ack_eliciting(&self) -> bool {
-		!matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
+		!matches!(
+			*self,
+			Self::Ack(_) | Self::PathAck { .. } | Self::Padding | Self::Close(_)
+		)
 	}
 }
 
@@ -394,9 +406,6 @@ impl ApplicationClose {
 
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Ack {
-	/// The path whose packets a PATH_ACK acknowledges, or `None` for an ACK, which acknowledges
-	/// path 0's
-	pub path: Option<VarInt>,
 	pub largest: u64,
 	pub delay: u64,
 	pub additional: Bytes,
@@ -419,7 +428,6 @@ impl fmt::Debug for Ack {
 		ranges.push(']');
 
 		f.debug_struct("Ack")
-			.field("path", &self.path)
 			.field("largest", &self.largest)
 			.field("delay", &self.delay)
 			.field("ecn", &self.ecn)
@@ -490,13 +498,11 @@ impl Ack {
 	}
 
 	fn ty(&self) -> FrameType {
-		match (self.path.is_some(), self.ecn.is_some(), self.timestamps.is_some()) {
-			(true, false, _) => FrameType::PATH_ACK,
-			(true, true, _) => FrameType::PATH_ACK_ECN,
-			(false, false, false) => FrameType::ACK,
-			(false, true, false) => FrameType::ACK_ECN,
-			(false, false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
-			(false, true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
+		match (self.ecn.is_some(), self.timestamps.is_some()) {
+			(false, false) => FrameType::ACK,
+			(true, false) => FrameType::ACK_ECN,
+			(false, true) => FrameType::ACK_RECEIVE_TIMESTAMPS,
+			(true, true) => FrameType::ACK_RECEIVE_TIMESTAMPS_ECN,
 		}
 	}
 
@@ -904,14 +910,20 @@ impl Iter {
 					}
 					_ => None,
 				};
-				Frame::Ack(Ack {
-					path,
+				let ack = Ack {
 					delay,
 					largest,
 					additional,
 					ecn,
 					timestamps,
-				})
+				};
+				match path {
+					None => Frame::Ack(ack),
+					Some(path) => Frame::PathAck {
+						path,
+						ack: Box::new(ack),
+					},
+				}
 			}
 			FrameType::PATH_CHALLENGE => Frame::PathChallenge(self.bytes.get()?),
 			FrameType::PATH_RESPONSE => Frame::PathResponse(self.bytes.get()?),
@@ -1728,10 +1740,10 @@ mod test {
 		let frames = frames(buf);
 		assert_eq!(frames.len(), 10);
 		for (i, frame) in frames[..2].iter().enumerate() {
-			let Frame::Ack(ack) = frame else {
+			let Frame::PathAck { path, ack } = frame else {
 				panic!("incorrect frame {frame:?}")
 			};
-			assert_eq!(ack.path, Some(VarInt(7)));
+			assert_eq!(*path, VarInt(7));
 			assert_eq!(ack.ecn, (i == 0).then_some(ecn));
 			assert_eq!(ack.iter().collect::<Vec<_>>(), [12..=12, 3..=8]);
 			assert!(!frame.is_ack_eliciting());

@@ -3993,7 +3993,7 @@ impl<R: Route> Conn<R> {
 				Frame::Crypto(frame) => {
 					self.read_crypto(packet.header.space(), &frame, payload_len)?;
 				}
-				Frame::Ack(ack) if ack.timestamps.is_none() && ack.path.is_none() => {
+				Frame::Ack(ack) if ack.timestamps.is_none() => {
 					self.on_ack_received(now, R::ZERO, packet.header.space(), ack)?;
 				}
 				// Per RFC 9000 §12.4 Table 3, only a CONNECTION_CLOSE frame of type 0x1c may
@@ -4114,11 +4114,11 @@ impl<R: Route> Conn<R> {
 					{
 						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
 					}
-					let acked = match ack.path {
-						None => R::ZERO,
-						Some(id) => self.path_named(id)?,
-					};
-					self.on_ack_received(now, acked, SpaceId::Data, ack)?;
+					self.on_ack_received(now, R::ZERO, SpaceId::Data, ack)?;
+				}
+				Frame::PathAck { path, ack } => {
+					let acked = self.path_named(path)?;
+					self.on_ack_received(now, acked, SpaceId::Data, *ack)?;
 				}
 				Frame::Padding | Frame::Ping => {}
 				Frame::Close(reason) => {

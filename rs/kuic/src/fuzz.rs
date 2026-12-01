@@ -245,7 +245,12 @@ pub fn frame(data: &[u8]) -> bool {
 		};
 		decoded = true;
 
-		if let Frame::Ack(ack) = &frame {
+		let ack = match &frame {
+			Frame::Ack(ack) => Some(ack),
+			Frame::PathAck { ack, .. } => Some(&**ack),
+			_ => None,
+		};
+		if let Some(ack) = ack {
 			let mut floor = ack.largest + 1;
 			for range in ack.iter() {
 				assert!(range.end() < &floor, "ACK ranges overlap or ascend");

@@ -70,7 +70,7 @@ impl FrameStats {
 		match frame {
 			Frame::Padding => {}
 			Frame::Ping => self.ping += 1,
-			Frame::Ack(_) => self.acks += 1,
+			Frame::Ack(_) | Frame::PathAck { .. } => self.acks += 1,
 			Frame::ResetStream(_) => self.reset_stream += 1,
 			Frame::StopSending(_) => self.stop_sending += 1,
 			Frame::Crypto(_) => self.crypto += 1,
