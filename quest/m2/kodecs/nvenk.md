@@ -3,8 +3,7 @@
 ## Goal
 
 `moq-nvenc`'s final pointer release (`0.1.3`) is on crates.io, naming
-`kodecs-nvenc` as its replacement, and `kodecs-nvenc` has a crates.io trusted publisher for
-moq-dev/kodecs's `release.yml`.
+`kodecs-nvenc` as its replacement.
 
 ## Plan
 
@@ -26,11 +25,3 @@ also carries moq-dev/moq#9363's and moq-dev/moq#8693's breaks, listed in kodecs-
 [MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md),
 and moq-dev/moq#8461's dropped Windows support, which the 0.22 release notes carry.
 Wire: none.
-
-## Waiting
-
-- Maintainer (action): add kodecs-nvenc's crates.io trusted publisher
-  (repository moq-dev/kodecs, workflow `release.yml`, environment `publish`).
-  kodecs-nvenc 0.1.0 is on crates.io, published with a token, so its next
-  release needs this; crates.io settings need the owner's login (an agent can
-  drive the maintainer's browser). Check: https://crates.io/crates/kodecs-nvenc/settings lists it.
