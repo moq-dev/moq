@@ -30,5 +30,12 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
   channel, a wake), and it rejects wakes from other threads, so a test that
   hands work to a host thread fails the probe rather than finding a bug. Keep
   such tests on one thread.
+- `KIO_SIM_PROBE=1` fails every integration test that sets the mock
+  transport's `latency` (`fetch_fanout::a_cold_relay_asks_upstream_once_for_an_older_group`,
+  `claim_refused_exact_route`), blaming a task spawned through
+  `tests/integration/support/schedule.rs`, even at the `fifo` schedule. Find
+  whether the mock's delivery timer progresses without a wake or the probe
+  misreads it before sweeping those suites (found on
+  [moq-dev/moq#10102](https://github.com/moq-dev/moq/pull/10102)).
 
 Public API: none. Wire: none.
