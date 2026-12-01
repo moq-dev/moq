@@ -77,6 +77,7 @@ import {
 	removeRun,
 	runGaps,
 	settles,
+	skipHole,
 	staleHole,
 	type Within,
 } from "./internal.ts";
@@ -1872,6 +1873,12 @@ class Reader implements ResumeSource {
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
 		const owed: DropRun[] = [];
+		// The skips this reader keeps from copies it let go, as #trySkip reports them first and within
+		// its window: the serving copy may never have learned them.
+		const window = this.#window();
+		for (const skip of start < end ? this.route.skips.skippedIn(start, end) : [])
+			for (const clipped of window.runs(skip.start, skip.end))
+				for (const gap of delivered.gaps(clipped.start, clipped.end)) owed.push({ ...skipHole(), ...gap });
 		// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
 		for (const run of start < end ? hooks.settledDrops(serving.sub, start, end) : [])
 			if (!routeFailed(run.error))
@@ -2747,11 +2754,12 @@ class Reader implements ResumeSource {
 	}
 
 	// Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the
-	// serving copy. Mirrors the Rust `Subscriber::join_start` on a reader following route copies.
-	joinStart(placed: bigint, budget: number): bigint {
+	// serving copy, from what its feed vouches for when `vouch`. Mirrors the Rust
+	// `Subscriber::join_start` on a reader following route copies.
+	joinStart(placed: bigint, budget: number, vouch = false): bigint {
 		this.sync();
 		const serving = this.#serving();
-		return serving ? hooks.joinStart(serving.sub, placed, budget) : placed;
+		return serving ? hooks.joinStart(serving.sub, placed, budget, vouch) : placed;
 	}
 
 	// The first group the serving copy holds from `placed` up that `budget` milliseconds leave

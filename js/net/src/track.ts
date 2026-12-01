@@ -1057,6 +1057,8 @@ let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint
 let awaitedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
 let fillEdge: (producer: Producer) => bigint | undefined;
 let sourceStart: (producer: Producer) => bigint | "pending" | undefined;
+// The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
+let vouchedFeed: (producer: Producer) => bigint | "pending" | undefined;
 let knowsEdge: (producer: Producer) => boolean;
 // The lowest group a reader naming `named` asks a fill for; see `Producer.#fillFloor`.
 let fillFloor: (producer: Producer, named: bigint | undefined) => bigint | undefined;
@@ -1807,6 +1809,7 @@ export class Producer {
 				(key) => producer.#cached.get(key)?.group.closed.peek() === undefined,
 			);
 		sourceStart = (producer) => producer.#wire?.served && producer.#feedStart();
+		vouchedFeed = (producer) => producer.#wire?.served && producer.#vouchedFeed();
 		fillFloor = (producer, named) => producer.#fillFloor(named);
 		keysOf = (producer) => producer.#keys;
 		departedOf = (producer) => producer.#departed;
@@ -3368,6 +3371,15 @@ export class Producer {
 		return this.#state.closed.peek() === undefined ? "pending" : requested;
 	}
 
+	// The first group this copy's feed vouches for. A restated feed reaches below the START, whose
+	// publisher re-offers what lies there, which may still be on its way: it vouches only from the
+	// START, so a fill still asks nothing below it. As the Rust feed start, which an update leaves.
+	#vouchedFeed(): bigint | "pending" | undefined {
+		const restated = this.#wire?.served?.restated ? this.#wire.served : undefined;
+		if (restated) return typeof restated.start === "bigint" ? restated.start : restated.requested;
+		return this.#feedStart();
+	}
+
 	// The lowest group a reader whose ranges name `named` (undefined for one reaching back to
 	// the oldest group) asks a fill for, or undefined for no bound. Below a start resolved from
 	// the budget, each reader fills what its own budget reaches; otherwise only what its ranges
@@ -3376,14 +3388,7 @@ export class Producer {
 	#fillFloor(named: bigint | undefined): bigint | undefined {
 		const wire = this.#wire;
 		if (!wire) return undefined;
-		// A restated feed reaches below the START, whose publisher re-offers what lies there: a fill
-		// still asks nothing below the START.
-		const restated = wire.served?.restated ? wire.served : undefined;
-		const feed = restated
-			? typeof restated.start === "bigint"
-				? restated.start
-				: restated.requested
-			: this.#feedStart();
+		const feed = this.#vouchedFeed();
 		const start = feed === "pending" ? wire.served?.requested : feed;
 		if (start === undefined || start === 0n) return undefined;
 		if (wire.starts.fillsFromStart) return start;
@@ -4070,17 +4075,18 @@ export class Subscriber {
 	// A copy whose upstream answers joins reports the answer that placed it, given under a max at
 	// least as wide: its upstream judged the groups, and those owed from there may not have arrived
 	// yet. Any other copy starts no lower than where its upstream said its feed starts, that wire's
-	// answer for the whole subscription unless an update placed it afresh since, and skips a stale
+	// answer for the whole subscription unless an update placed it afresh since (`vouch` keeps that
+	// answer, for what the copy vouches for), and skips a stale
 	// group only once every key below it is given up for the reader, since a group still on its way
 	// there may be fresh. Mirrors the Rust `TrackState::join_start`.
-	#joinStart(placed: bigint, budget: number): bigint {
-		if (this.#resume) return this.#resume.joinStart(placed, budget);
+	#joinStart(placed: bigint, budget: number, vouch = false): bigint {
+		if (this.#resume) return this.#resume.joinStart(placed, budget, vouch);
 		const producer = this.#state.producer;
 		if (producer === undefined || timeAnchors(producer).answersJoins) return placed;
 		const whole = this.#drift(WHOLE);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		const received = receivedCopy(producer);
-		const feed = received ? sourceStart(producer) : undefined;
+		const feed = received ? (vouch ? vouchedFeed(producer) : sourceStart(producer)) : undefined;
 		let from = typeof feed === "bigint" ? max(placed, feed) : placed;
 		const timeline = this.#state.timeline;
 		for (let i = timelineIndex(timeline, from); i < timeline.length; i++) {
@@ -5953,7 +5959,7 @@ export class Subscriber {
 			const end = subscriber.#resume.servingEnd();
 			return end === undefined ? undefined : min(end, cursor.end ?? end);
 		};
-		hooks.joinStart = (subscriber, placed, budget) => subscriber.#joinStart(placed, budget);
+		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
 		hooks.settledDrops = (subscriber, start, end) => subscriber.#settledDrops(start, end);
 		hooks.servingStarts = (subscriber, from) => {

@@ -4009,6 +4009,15 @@ impl Reader {
 		}
 		let feeding = self.feeding();
 		let mut owed = Vec::new();
+		// The skips this reader keeps from copies it let go, as its skip poll reports them first
+		// and within its window: the serving copy may never have learned them.
+		for skip in self.route.skips.clipped(&run).iter() {
+			let mut rest = skip.clone();
+			while let Some(clipped) = self.window.clip(rest.clone()) {
+				owed.extend(delivered.gaps(clipped.clone()).map(|gap| (gap, track::Hole::Skip)));
+				rest = clipped.end..rest.end;
+			}
+		}
 		for (held, hole) in sub.settled_drops(run) {
 			// A route failing is no verdict, as the drop poll judges it: another route may deliver.
 			if Error::Stream(hole.error()).retryable() {
@@ -8977,6 +8986,29 @@ mod test {
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();
 		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
+	}
+
+	/// A lowered start owes a front's reader the skips it kept from a copy it let go, which the
+	/// serving copy never learned, as its skip poll would report them.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_owes_a_let_go_copys_skips() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		a.skip_groups(0..3);
+		let b = wire_copy();
+		routes.serve(b.consume());
+		write(&b, 3);
+		assert_eq!(drain(&mut sub, false), [3]);
+		let skipped: Vec<_> = (sub.settled_drops(0..3).into_iter())
+			.filter(|(_, hole)| matches!(hole, track::Hole::Skip))
+			.map(|(run, _)| run)
+			.collect();
+		assert_eq!(skipped, [0..3]);
 	}
 
 	/// A front's delivery starts at a group it holds below the first one out when any copy can

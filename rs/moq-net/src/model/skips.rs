@@ -137,6 +137,12 @@ impl Skips {
 		found
 	}
 
+	/// The parts of `span` declared skipped.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn clipped(&self, span: &Range<u64>) -> RangeSet<u64> {
+		clip(&self.lock().runs, span)
+	}
+
 	/// The first part of `run` still declared skipped: a run shed since is unknown again.
 	pub(super) fn held(&self, run: &Range<u64>) -> Option<Range<u64>> {
 		clip(&self.lock().runs, run).iter().next().cloned()

@@ -777,8 +777,11 @@ export interface ResumeSource {
 	starts(from: bigint): (bigint | undefined)[] | undefined;
 	/** Each range as the reader's window resolved it, whichever copy serves. */
 	resolved(): (Resolved | undefined)[];
-	/** Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the serving copy. */
-	joinStart(placed: bigint, budget: number): bigint;
+	/**
+	 * Where a live join this reader placed at `placed` starts under `budget` milliseconds, on the serving copy, from only
+	 * what the copy's feed vouches for when `vouch`.
+	 */
+	joinStart(placed: bigint, budget: number, vouch?: boolean): bigint;
 	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
 	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
 	/** The drops of `[start, end)` the serving copy holds that settle it and no copy may still deliver. */
@@ -1265,7 +1268,7 @@ export const hooks: {
 	 * publisher reports it: past the groups the budget expired, unless an upstream's answer placed
 	 * it. Mirrors the Rust `Subscriber::join_start`; assigned by `track.ts`.
 	 */
-	joinStart: (subscriber: Subscriber, placed: bigint, budget: number) => bigint;
+	joinStart: (subscriber: Subscriber, placed: bigint, budget: number, vouch?: boolean) => bigint;
 	/**
 	 * The first group a subscriber's copy holds from `placed` up that `budget` milliseconds leave
 	 * fresh, whatever keys it has not accounted for. Mirrors the Rust `Subscriber::fresh_start`;

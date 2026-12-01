@@ -7,7 +7,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -5912,9 +5912,9 @@ struct TrackRun {
 	refused: Option<Error>,
 	// Where delivery starts, which SUBSCRIBE_START reports.
 	answer: Answer,
-	/// Before lite-07: the history an update named, told already, to go out as drops; see
-	/// [`Self::name_history`].
-	history: Vec<(Range<u64>, Hole)>,
+	/// Before lite-07: the history an update named, told already, to go out as drops one per
+	/// step; see [`Self::name_history`].
+	history: VecDeque<(Range<u64>, Hole)>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6078,7 +6078,7 @@ impl TrackRun {
 			steer_tx,
 			groups,
 			answer,
-			history: Vec::new(),
+			history: VecDeque::new(),
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6330,7 +6330,7 @@ impl TrackRun {
 			let record = self.track.record_mut();
 			for gap in record.untold(range).iter() {
 				record.tell(gap.clone(), Report::Final);
-				self.history.push((gap.clone(), hole.clone()));
+				self.history.push_back((gap.clone(), hole.clone()));
 			}
 		}
 	}
@@ -6714,10 +6714,10 @@ impl TrackRun {
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		if !self.history.is_empty() {
-			for (range, hole) in std::mem::take(&mut self.history) {
-				self.buffer_hole(range, hole, writer)?;
-			}
+		// One per step, each once the last one flushed: a start lowered over a long history owes a
+		// drop per run, which the subscriber's credit paces rather than a backlog buffered at once.
+		if let Some((range, hole)) = self.history.pop_front() {
+			self.buffer_hole(range, hole, writer)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		let dropped = std::mem::take(&mut *self.ctx.outcomes.dropped.lock().unwrap());
@@ -7067,11 +7067,15 @@ impl TrackRun {
 		let Poll::Ready((mut range, hole)) = polled else {
 			return Ok(false);
 		};
+		// Below where delivery starts, only a run reaching up to it is named, as [`Self::name_skipped`]
+		// names it at the join: one learned after the start resolved still tells the subscriber the
+		// start's group has nothing before it. The rest stays untold until a start lowered to it
+		// owes it.
 		if let Some(floor) = self.drop_floor()
-			&& range.start < floor
+			&& range.end < floor
 		{
-			self.track.untell(range.start..range.end.min(floor));
-			range.start = floor;
+			self.track.untell(range.clone());
+			range.end = range.start;
 		}
 		match self.answer.is_unresolved() {
 			_ if range.is_empty() => {}
@@ -14233,8 +14237,14 @@ mod serve_group_test {
 			.flat_map(|v| [(v, false), (v, true)])
 		{
 			let mut join = GappedJoin::new(version, routed).await;
-			join.update(Some(1), 100);
+			let steps = join.update(Some(1), 100);
 			let lowered = join.drops().await;
+			// Each goes out in a step of its own, once the last one flushed.
+			assert!(
+				steps >= lowered.len(),
+				"{version:?} routed {routed}: {steps} steps for {} drops",
+				lowered.len()
+			);
 			for key in (0..join.start - 20).step_by(20) {
 				assert!(
 					lowered.contains(&(key + 1, key + 19)),
@@ -14242,6 +14252,43 @@ mod serve_group_test {
 				);
 			}
 		}
+	}
+
+	/// A drop learned after the start resolved, reaching up to it, is named as the join names
+	/// that run: the start's group has nothing before it there. One further below is not.
+	#[kio::test]
+	async fn a_drop_reaching_the_start_after_it_resolved_is_named() {
+		let version = Version::Lite06;
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		for key in (0..1000).step_by(20) {
+			write_group(&mut track, key, key);
+			if key != 860 && key != 820 {
+				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+			}
+		}
+		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
+		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert_eq!(run.answer.resolved(), Some(880));
+		// Restated with no start, as a player asks.
+		run.replace(lite::SubscribeUpdate {
+			wanted_group: None,
+			order: crate::track::Order::Descending,
+			priority: 1,
+			max_delay: Some(Duration::from_millis(100)),
+			ranges: vec![lite::Range::span(None, 0, None, None)],
+		});
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let named = drops(&mut writer, &log, version).await.len();
+		track.drop_groups(821..840, crate::StreamError::NotFound);
+		track.drop_groups(861..880, crate::StreamError::NotFound);
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let late = drops(&mut writer, &log, version).await.split_off(named);
+		assert_eq!(late, [(861, 879)]);
 	}
 
 	/// A start lowered by an update that also ends the subscription owes only the drops up to

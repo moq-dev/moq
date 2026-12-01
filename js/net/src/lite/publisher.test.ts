@@ -4249,6 +4249,8 @@ for (const routed of [false, true, "nested"] as const) {
 	for (const widen of [false, true]) {
 		const on = `${routed === "nested" ? " on a front of a front" : routed ? " on a front" : ""}${widen ? " widened" : ""}`;
 		test(`lite draft-06: a join names no gap past a skipped group${on}`, async () => {
+			// Frozen, so no group goes stale by its arrival while the test runs.
+			const installed = new Manual().install();
 			const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 			const sub = await servedSubscription({
 				version: Version.DRAFT_06,
@@ -4312,16 +4314,53 @@ for (const routed of [false, true, "nested"] as const) {
 				expect(await drop()).toEqual([1041n, 1060n]);
 			} finally {
 				await sub.close();
+				installed.close();
 			}
 		});
 	}
 }
+
+// A drop learned after the start resolved, reaching up to it, is named as the join names that run:
+// the start's group has nothing before it there. One further below is not. Mirrors the Rust
+// `a_drop_reaching_the_start_after_it_resolved_is_named`.
+test("lite draft-06: a drop reaching the start after it resolved is named", async () => {
+	// Frozen, so no group goes stale by its arrival while the test runs.
+	const installed = new Manual().install();
+	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+	const sub = await servedSubscription({
+		version: Version.DRAFT_06,
+		prefill: keys,
+		dropped: keys.filter((key) => key !== 820n && key !== 860n).map((key) => [key + 1n, key + 20n]),
+		maxDelay: 100,
+	});
+	try {
+		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+		expect(response.start.start).toBe(880n);
+		const drop = async () => {
+			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+			return [response.drop.start, response.drop.end];
+		};
+		for (let key = 880n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
+		hooks.dropTrackGroups(sub.track, 821n, 840n, { error: new StreamError(StreamCode.NotFound) });
+		hooks.dropTrackGroups(sub.track, 861n, 880n, { error: new StreamError(StreamCode.NotFound) });
+		hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+		expect(await drop()).toEqual([861n, 880n]);
+		expect(await drop()).toEqual([1001n, 1020n]);
+	} finally {
+		await sub.close();
+		installed.close();
+	}
+});
 
 // A start lowered by an update that also ends the subscription owes only the drops up to that end,
 // not every one held below where delivery started. Mirrors the Rust
 // `a_lowered_start_names_only_the_drops_within_its_end`.
 for (const routed of [false, true] as const) {
 	test(`lite draft-06: a lowered start names only the drops within its end${routed ? " on a front" : ""}`, async () => {
+		// Frozen, so no group goes stale by its arrival while the test runs.
+		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4363,6 +4402,7 @@ for (const routed of [false, true] as const) {
 			]);
 		} finally {
 			await sub.close();
+			installed.close();
 		}
 	});
 }
@@ -4372,6 +4412,8 @@ for (const routed of [false, true] as const) {
 // again, as nothing else would while the track stays live. Mirrors the Rust
 // `a_lowered_start_names_a_stale_verdict_it_passes`.
 test("lite draft-06: a lowered start names a stale verdict it passes", async () => {
+	// Frozen, so no group goes stale by its arrival while the test runs.
+	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4400,6 +4442,7 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 		expect(named).toContain(stale);
 	} finally {
 		await sub.close();
+		installed.close();
 	}
 });
 
@@ -4408,6 +4451,8 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 // than settling a key the new end leaves fetchable. Mirrors the Rust
 // `a_lowered_start_judges_its_drops_within_the_raised_end`.
 test("lite draft-06: a lowered start judges its drops within the raised end", async () => {
+	// Frozen, so no group goes stale by its arrival while the test runs.
+	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4447,6 +4492,7 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 		expect(named).not.toContain(String([key, key + 1n]));
 	} finally {
 		await sub.close();
+		installed.close();
 	}
 });
 
@@ -4454,46 +4500,54 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 // of that history, so a wider budget names what the copy vouches for once and none of the rest: the
 // scan holds it below where delivery starts. Mirrors the Rust
 // `a_widened_budget_names_no_history_below_a_copys_feed`.
-test("lite draft-06: a widened budget names no history below a copy's feed", async () => {
-	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		prefill: keys,
-		dropped: keys.map((key) => [key + 1n, key + 20n]),
-		maxDelay: 100,
-		routed: true,
-		received: { start: 500n },
-	});
-	try {
-		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
-		const start = response.start.start;
-		if (start === undefined) throw new Error("expected a start");
-		expect(start).toBeGreaterThan(600n);
-		const drop = async () => {
+// A copy whose upstream subscription a widening restated still vouches only from the START it got:
+// its upstream re-offers what lies below, which may still be on its way.
+for (const restated of [false, true]) {
+	test(`lite draft-06: a widened budget names no history below a copy's feed${restated ? " restated" : ""}`, async () => {
+		// Frozen, so no group goes stale by its arrival while the test runs.
+		const installed = new Manual().install();
+		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+		const sub = await servedSubscription({
+			version: Version.DRAFT_06,
+			prefill: keys,
+			dropped: keys.map((key) => [key + 1n, key + 20n]),
+			maxDelay: 100,
+			routed: true,
+			received: { start: 500n },
+		});
+		try {
 			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
-			return [response.drop.start, response.drop.end];
-		};
-		for (let key = start - 20n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
+			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+			const start = response.start.start;
+			if (start === undefined) throw new Error("expected a start");
+			expect(start).toBeGreaterThan(600n);
+			const drop = async () => {
+				const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+				if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+				return [response.drop.start, response.drop.end];
+			};
+			for (let key = start - 20n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
 
-		await new SubscribeUpdate({ priority: 1, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
-		while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-		const covered = new Set<string>([String([500n, start - 100n])]);
-		for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
-		const named = new Set<string>();
-		while (named.size < covered.size) {
-			const next = String(await drop());
-			expect(covered).toContain(next);
-			named.add(next);
+			if (restated) hooks.restateTrack(sub.track);
+			await new SubscribeUpdate({ priority: 1, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
+			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
+			const covered = new Set<string>([String([500n, start - 100n])]);
+			for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+			const named = new Set<string>();
+			while (named.size < covered.size) {
+				const next = String(await drop());
+				expect(covered).toContain(next);
+				named.add(next);
+			}
+			// Nothing more: the next drop is a new one.
+			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+			expect(await drop()).toEqual([1001n, 1020n]);
+		} finally {
+			await sub.close();
+			installed.close();
 		}
-		// Nothing more: the next drop is a new one.
-		hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
-		expect(await drop()).toEqual([1001n, 1020n]);
-	} finally {
-		await sub.close();
-	}
-});
+	});
+}
 
 // A skip a reader reports over a run it already gave up, both before the start, goes out over none
 // of it: every report is final. The final runs reaching up to the start are still named, each as

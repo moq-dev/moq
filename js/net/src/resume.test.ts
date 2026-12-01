@@ -8354,6 +8354,36 @@ function drainSkips(sub: track.Subscriber): [bigint, bigint][] {
  * skip after the front switched routes, as a reader of the copy alone is. Mirrors the Rust
  * `a_skip_on_a_replaced_copy_reaches_its_reader`.
  */
+// A lowered start owes a front's reader the skips it kept from a copy it let go, which the serving
+// copy never learned, as its skip poll would report them. Mirrors the Rust
+// `a_lowered_start_owes_a_let_go_copys_skips`.
+test("a lowered start owes a let-go copy's skips", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		ta.producer.skipGroups(0n, 3n);
+		front.serve(b.consume());
+		tb.write(3n);
+		await settle();
+		expect(drain(sub)).toEqual([3n]);
+		const skipped = hooks
+			.settledDrops(sub, 0n, 3n)
+			.filter((run) => run.skip)
+			.map(({ start, end }) => [start, end]);
+		expect(skipped).toEqual([[0n, 3n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
 test("a skip on a replaced copy reaches its reader", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();

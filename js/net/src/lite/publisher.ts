@@ -2416,7 +2416,7 @@ export class Publisher {
 								const budget = update.maxDelay ?? NO_MAX_DELAY;
 								const cap = update.endGroup === undefined ? undefined : update.endGroup + 1n;
 								const placed = min(hooks.freshStart(track, floor, budget, cap), answer.from);
-								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY);
+								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY, true);
 								if (vouched < placed) {
 									// The scan leaves what it reached below the start untold, so it is named with
 									// the rest and the drop is one run per stretch untold. The wire is told, so these
@@ -2475,11 +2475,16 @@ export class Publisher {
 					case "error":
 						throw recv.error;
 					case "drop": {
-						// Below where delivery starts it stays untold until a start lowered to it owes it.
+						// Below where delivery starts, only a run reaching up to it is named, as at the join: one
+						// learned after the start resolved still tells the subscriber the start's group has
+						// nothing before it. The rest stays untold until a start lowered to it owes it. Mirrors the
+						// Rust `TrackRun::poll_forward_drop`.
 						const floor = dropFloor();
-						if (floor !== undefined && recv.start < floor) record?.untell(recv.start, min(recv.end, floor));
-						const start = floor !== undefined ? max(recv.start, floor) : recv.start;
-						if (start >= recv.end) continue;
+						if (floor !== undefined && recv.end < floor) {
+							record?.untell(recv.start, recv.end);
+							continue;
+						}
+						const start = recv.start;
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
 							holdSkipped(answer.skipped, start, recv.end, recv);
 						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, recv))) return false;

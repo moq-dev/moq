@@ -10,7 +10,8 @@ that fails without the fix.
 ## Plan
 
 Seen once on [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037)
-(2026-12-01, lite-07-wip, a local `just test interop --all`); three
+(lite-07-wip, a local `just test interop --all`, relay log in UTC on
+2026-12-01); three
 `just test interop --tail` reruns of the same tree passed. The relay log
 of the failed case:
 
