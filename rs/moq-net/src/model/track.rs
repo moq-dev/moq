@@ -9414,6 +9414,40 @@ impl Consumer {
 			.unwrap_or_default()
 	}
 
+	/// The runs below `below` declared skipped that changed since `seen` (every one from
+	/// [`SkipsSeen::default`]), moving `seen` to now, without subscribing. Parks `waiter` until
+	/// that may change. A front's logical track answers from the skips it kept and the copy it
+	/// answers with, and wakes `waiter` when that copy changes.
+	pub(super) fn skips_since(&self, seen: &mut SkipsSeen, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		if let Some(routes) = self.routes() {
+			routes.register(waiter);
+			let mut found = routes.skips().since(&mut seen.revision, false, &(0..below), waiter);
+			if let (generation, Some(serving), _) = routes.answering() {
+				let mut read = match seen.serving.take() {
+					Some((read_at, read)) if read_at == generation => read,
+					_ => Box::default(),
+				};
+				found.extend(serving.skips_since(&mut read, below, waiter).iter().cloned());
+				seen.serving = Some((generation, read));
+			}
+			return found;
+		}
+		self.with_state(|state| {
+			// Read once under the lock: a closed channel still runs this before it says so.
+			let mut found = RangeSet::new();
+			let _ = state?.poll(waiter, |state| {
+				found = (state.drops_changes.since(seen.revision))
+					.filter(|run| run.start < below && state.skipped(run.start))
+					.map(|run| run.start..run.end.min(below))
+					.collect();
+				seen.revision = state.drops_changes.revision();
+				Poll::<()>::Pending
+			});
+			Some(found)
+		})
+		.unwrap_or_default()
+	}
+
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
 	/// `waiter` until a change here while some of `groups` is not.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
@@ -17318,6 +17352,15 @@ impl Subscriber {
 	pub fn assert_not_clone(&self, other: &Self) {
 		assert!(!self.is_clone(other), "should not be clone");
 	}
+}
+
+/// How far [`Consumer::skips_since`] read, so the next call reads only what changed.
+#[derive(Default)]
+pub(super) struct SkipsSeen {
+	/// A plain track's drop revision, or a front's kept-skips revision.
+	pub(super) revision: u64,
+	/// A front's serving copy, by generation, and how far it was read.
+	pub(super) serving: Option<(u64, Box<SkipsSeen>)>,
 }
 
 /// Read into `found` the parts of `groups` `state` holds skipped: ready once they cover
