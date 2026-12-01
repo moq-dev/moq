@@ -3039,8 +3039,8 @@ test("a short close below the frames read fails with the next route's verdict", 
 	hooks.dropTrackGroups(tc.producer, 0n, 1n, { reason: "drop" });
 	await settle();
 	const err = await reading;
-	expect(toStreamCode(err)).toBe(StreamCode.DeliveryTimeout);
-	expect(toStreamCode(await group.closed)).toBe(StreamCode.DeliveryTimeout);
+	expect(toStreamCode(err)).toBe(StreamCode.NotFound);
+	expect(toStreamCode(await group.closed)).toBe(StreamCode.NotFound);
 	expect(first).toBeDefined();
 
 	sub.close();

@@ -92,6 +92,12 @@ function tap() {
 				.filter((entry) => entry.hop === hop)
 				.map((entry) => [entry.kind, entry.start, entry.end, entry.error]);
 		},
+		/** {@link on}, but only the chain's own subscriptions, no recovery's. */
+		main(hop: Hop): unknown[][] {
+			return heard
+				.filter((entry) => entry.hop === hop && !entry.recovery)
+				.map((entry) => [entry.kind, entry.start, entry.end, entry.error]);
+		},
 		hold(fn: ((heard: Heard) => boolean) | undefined) {
 			hold = fn;
 		},
@@ -349,11 +355,7 @@ test("an origin's dropped groups reach a relay reader not found, and no update r
 		["drop", 201n, 400n, StreamCode.NotFound],
 	];
 	expect(got.filter((row) => row[0] !== "group")).toEqual(notFound);
-	const main = (hop: Hop) =>
-		wire.heard
-			.filter((heard) => heard.hop === hop && !heard.recovery)
-			.map((heard) => [heard.kind, heard.start, heard.end, heard.error]);
-	for (const hop of ["up", "down"] as const) expect(main(hop)).toEqual(notFound);
+	for (const hop of ["up", "down"] as const) expect(wire.main(hop)).toEqual(notFound);
 
 	// A widening and a narrowing each reach the publisher, and neither drops nor offers them again.
 	const heard = wire.heard.length;
@@ -618,15 +620,11 @@ test("a run of billions of sequences is settled by each reader in one step, drop
 		);
 	}
 	// Each run goes out as it was learned, as one message.
-	const main = (hop: Hop) =>
-		wire.heard
-			.filter((heard) => heard.hop === hop && !heard.recovery)
-			.map((heard) => [heard.kind, heard.start, heard.end, heard.error]);
-	expect(main("up")).toEqual([
+	expect(wire.main("up")).toEqual([
 		["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
 		["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
 	]);
-	expect(main("down")).toEqual(
+	expect(wire.main("down")).toEqual(
 		expect.arrayContaining([
 			["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
 			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],

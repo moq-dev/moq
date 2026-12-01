@@ -471,7 +471,7 @@ test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {
 		await group.handled;
 	}
 	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n, error: 0 }) });
+	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n, error: StreamCode.Skip }) });
 	await fin();
 
 	expect((await reader.recvGroup())?.start).toBe(2n);

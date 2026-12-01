@@ -692,10 +692,10 @@ const LOST_KEPT = 16;
 
 // Record that `sink`'s timeline lost group `key`, or gained it or saw it start below its newest, for its
 // reader's fill probe: each moves the reach of the keys below it.
-function lose(sink: TrackState, key: bigint): void {
+function lose(sink: TrackState, key: bigint, end = key + 1n): void {
 	const lost = sink.lost;
 	if (!lost) return;
-	insertRun(lost, key, key + 1n);
+	insertRun(lost, key, end);
 	if (lost.length > LOST_KEPT) lost.splice(0, lost.length, { start: lost[0].start, end: (lost.at(-1) as Run).end });
 	sink.lostChanged.update((revision) => revision + 1);
 }
@@ -2228,6 +2228,12 @@ export class Producer {
 			if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, error);
 		}
 		this.#arrive(start, end);
+		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
+		// the feed for one looks again, rather than on its next change.
+		for (const sink of this.#sinks) {
+			lose(sink, start, end);
+			if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
+		}
 		this.#endLargest();
 	}
 
