@@ -152,18 +152,23 @@ The seam's PR cannot show this cost, so this one gates it, with
   562 KB (15%).
 - `connection_blocked` and the 64-byte write rows are where the public
   forwards show: 1% to 2.3% for the second route in the prototype.
-- The seam keeps the connection inline in `Connection`. With one route,
-  `Box<Conn<One>>` cut the handshake 2.95% but put seven rows over 1%,
-  each in glibc's allocator: `endpoint_route` at 256 connections 9.6%, and
-  `connection_blocked` at churn 16 3.3%. Two routes of different sizes may
-  want a box; count it both ways before choosing.
+- ✅ `Conn<One>` stays inline in `Connection`, and this PR measures it
+  beside a boxed `Many` (rejected: boxing `One`, as the seam's plan
+  sketched; decided on
+  [moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049#issuecomment-7297240401)).
+  With one route, `Box<Conn<One>>` cut the handshake 2.95% but put seven
+  rows over 1%, each in glibc's allocator: `endpoint_route` at 256
+  connections 9.6%, and `connection_blocked` at churn 16 3.3%. Count the
+  boxed `Many` against an inline one too, on both routes' rows.
 - Attribute a hardware row before tuning it, against an A/A copy of each
   side. On the seam, the send rows read 9% to 11% more cycles per
   instruction than the merge-base with 0.6% more instructions, yet a
   byte-identical copy of the head's binary read 9% fewer than the head
   itself, and the refills had moved into code the seam never touched
   (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
-  9% here, not the 1.5% the baseline assumes.
+  9% here, not the 1.5% the baseline assumes, so compare several copies a
+  side until [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021)'s
+  rule says how ([its finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
 - Run the relay over QUIC against the merge-base (`just bench-relay
   <merge-base> quic`): its instruction footprint is many times a kuic
   bench's, so it is where a larger hot path would cost cycles first.
