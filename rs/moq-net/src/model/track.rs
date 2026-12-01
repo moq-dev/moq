@@ -6180,7 +6180,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in open {
-			group.abort_dropped();
+			group.abort_dropped(Error::Stream(StreamError::Cancel));
 		}
 	}
 
@@ -6242,7 +6242,7 @@ impl Writer<'_> {
 		};
 		// Settle the readers of a group still arriving now, with the track guard released.
 		for group in open {
-			group.abort_open(error.clone());
+			group.abort_dropped(error.clone());
 		}
 		runs
 	}
@@ -21902,6 +21902,24 @@ mod test {
 		assert_eq!(held_next(&mut ordered), None, "the join may start at group 2");
 		drop(producer.finish().unwrap());
 		assert!(matches!(ordered.next_item().now_or_never(), Some(Ok(None))));
+	}
+
+	/// A publisher's skip records its group skipped for good, while one given after the copy
+	/// already ended, such as by eviction, is a no-op, as in JS.
+	#[test]
+	fn a_skip_records_its_group_unless_the_copy_already_ended() {
+		let producer = untimed_producer();
+		framed(&producer, 0, 1).skip();
+		assert_eq!(producer.skipped(0..1).iter().cloned().collect::<Vec<_>>(), vec![0..1]);
+		assert!(matches!(
+			producer.create_empty(group::Info { start: 0 }),
+			Err(Error::Skipped)
+		));
+
+		let evicted = framed(&producer, 1, 1);
+		evicted.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
+		evicted.skip();
+		assert!(producer.skipped(1..2).is_empty());
 	}
 
 	/// Once the track closes, a held group's unplaced live join holds back none of the groups

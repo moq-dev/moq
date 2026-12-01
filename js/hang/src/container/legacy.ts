@@ -433,8 +433,9 @@ export class Producer {
 	 */
 	// fallow-ignore-next-line unused-class-member
 	abort(err: Error) {
+		// The track's abort ends the open group with `err` first, so its readers see the cause.
+		this.#track.abort(err);
 		this.#group?.abort();
 		this.#group = undefined;
-		this.#track.abort(err);
 	}
 }

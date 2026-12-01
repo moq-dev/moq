@@ -2830,10 +2830,12 @@ impl Producer {
 	/// Give up the group for good: it will never be produced. Its readers end with
 	/// [`StreamError::Skip`], its cached frames are freed, and the track records its start
 	/// skipped, as [`track::Requests::skip_groups`] does: creating it again is refused with
-	/// [`Error::Skipped`], and a relay serving the track forwards the skip.
+	/// [`Error::Skipped`], and a relay serving the track forwards the skip. A no-op once the copy
+	/// already ended, such as by eviction, as in JS.
 	pub fn skip(self) {
-		self.handle.abort_unfinished(Error::Stream(StreamError::Skip));
-		if let Some(track) = self.handle.cache.track() {
+		if self.handle.abort_unfinished(Error::Stream(StreamError::Skip))
+			&& let Some(track) = self.handle.cache.track()
+		{
 			track::TrackState::skip_group(&track, self.start);
 		}
 	}
@@ -3129,19 +3131,22 @@ impl Handle {
 		self.abort_unfinished(err);
 	}
 
-	/// Give up this copy for now, as [`Producer::abort`] does, for a drop the subscription
-	/// delivering it reported: received rather than this node's cache policy, so the copy
-	/// lends its frames on.
-	pub(super) fn abort_dropped(&self) {
-		self.abort_unfinished(Abort::Received(Error::Stream(StreamError::Cancel)));
+	/// [`abort_open`](Self::abort_open) for a drop the subscription delivering it reported, as
+	/// [`Abort::Received`]: a policy code it names is the publisher's word on the group, not
+	/// this node's cache policy, so the copy lends its frames on.
+	pub(super) fn abort_dropped(&self, err: Error) {
+		self.abort_unfinished(Abort::Received(err));
 	}
 
-	fn abort_unfinished(&self, abort: impl Into<Abort>) {
+	/// Abort the copy unless it already ended, returning whether it did.
+	fn abort_unfinished(&self, abort: impl Into<Abort>) -> bool {
 		if let Ok(state) = self.state.write()
 			&& state.outcome.frames().is_none()
 		{
 			self.commit_abort(state, abort);
+			return true;
 		}
+		false
 	}
 
 	pub(super) fn content(&self) -> Option<Arc<Content>> {

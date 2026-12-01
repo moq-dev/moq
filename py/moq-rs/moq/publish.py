@@ -359,7 +359,8 @@ class TrackRequests(_Stream[Fill]):
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
 
         Below the newest group or not: readers move past them. A skip is final: creating a group
-        there then fails, while a group already written keeps what it is.
+        there then fails, while a group already finished keeps what it is and one still being
+        written ends skipped.
         """
         self._inner.skip_groups(start, end)
 

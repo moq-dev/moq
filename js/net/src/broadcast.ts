@@ -370,8 +370,10 @@ async function fetchGroup(
 					).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
-					// A copy that failed says nothing of the group, so a caller may ask again or elsewhere.
-					if (recv.failed) throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
+					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
+					// the group, so a caller may ask again or elsewhere.
+					if (recv.failed && recv.reason === "drop")
+						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
 					throw holeError(recv);

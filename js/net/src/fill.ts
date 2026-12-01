@@ -679,8 +679,9 @@ export class Requests {
 
 	/**
 	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
-	 * {@link Skipped}. A group already cached keeps what it is, since it was produced after all.
-	 * Mirrors the Rust `Requests::skip_groups`.
+	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
+	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
+	 * Rust `Requests::skip_groups`.
 	 */
 	skipGroups(start: bigint, end: bigint): void {
 		checkKey(start);

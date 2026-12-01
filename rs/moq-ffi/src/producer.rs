@@ -593,7 +593,8 @@ impl MoqTrackRequests {
 	/// newest group or not.
 	///
 	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
-	/// final: creating a group there is then refused. A group already written keeps what it is.
+	/// final: creating a group there is then refused. A group already finished keeps what it is,
+	/// and one still being written ends skipped.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
@@ -1219,7 +1220,9 @@ impl MoqGroupProducer {
 	/// group that will never exist.
 	pub fn abort(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		match std::mem::take(&mut *self.inner.lock()) {
+		// Taken before ending it, so a call the abort wakes inline can lock the phase.
+		let phase = std::mem::take(&mut *self.inner.lock());
+		match phase {
 			GroupPhase::Writing(group) => group.abort(),
 			GroupPhase::Finished(_) => {}
 			GroupPhase::Closed => return Err(MoqError::Closed),
@@ -1232,15 +1235,19 @@ impl MoqGroupProducer {
 	/// with `Closed`.
 	pub fn skip(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock();
-		match std::mem::take(&mut *guard) {
-			GroupPhase::Writing(group) => group.skip(),
-			GroupPhase::Finished(group) => {
-				*guard = GroupPhase::Finished(group);
-				return Err(MoqError::Closed);
+		// Taken before ending it, so a call the skip wakes inline can lock the phase.
+		let group = {
+			let mut guard = self.inner.lock();
+			match std::mem::take(&mut *guard) {
+				GroupPhase::Writing(group) => group,
+				GroupPhase::Finished(group) => {
+					*guard = GroupPhase::Finished(group);
+					return Err(MoqError::Closed);
+				}
+				GroupPhase::Closed => return Err(MoqError::Closed),
 			}
-			GroupPhase::Closed => return Err(MoqError::Closed),
-		}
+		};
+		group.skip();
 		Ok(())
 	}
 }

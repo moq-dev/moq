@@ -11200,6 +11200,12 @@ async fn group_calls_wake_ready_after_unlocking() {
 	group.abort().unwrap();
 	let result = parked.result.lock().unwrap().take();
 	assert!(matches!(result, Some(Err(MoqError::Closed))), "{result:?}");
+
+	let group = track.append_group(frame(MoqTimestamp::unscaled(2), b"")).unwrap();
+	let parked = Inline::park(&group);
+	group.skip().unwrap();
+	let result = parked.result.lock().unwrap().take();
+	assert!(matches!(result, Some(Err(MoqError::Closed))), "{result:?}");
 }
 
 /// A metadata subscription reads each frame's declared size and timestamp, an empty frame as

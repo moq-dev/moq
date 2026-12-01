@@ -3122,9 +3122,14 @@ export class Subscriber {
 						// its own.
 						const hole = staleHole(resp.drop.maxAge ?? NO_MAX_DELAY, entry.staleCap);
 						hooks.dropTrackGroups(entry.track, start, end, hole);
+					} else if (!hasSkip(this.version)) {
+						// Before lite-07 a drop carries no code and only ever names staleness, judged under no
+						// budget this side can see: superseded, as it always read. Mirrors the Rust
+						// `ServeLoop::apply_response`.
+						hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
 					} else {
 						// Any other drop is this subscription's alone, which says nothing of whether the groups
-						// exist: a copy of one still arriving on it ends with the drop's error now, and a reader
+						// exist: a copy of one still arriving on it is given up for now, and a reader
 						// that still wants one asks a fill, which another request or route may answer.
 						hooks.loseTrackGroups(entry.track, start, end);
 					}

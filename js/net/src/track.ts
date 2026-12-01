@@ -1639,7 +1639,7 @@ export class Producer {
 				this.#drop(start, end, dropHole(), true);
 			},
 			skipGroups: (start, end) => {
-				this.#skipReceived(start, end);
+				this.#skipReceived(start, end, true);
 			},
 			skipUnclaimed: (taken) => this.#skipUnclaimed(taken),
 		});
@@ -3141,11 +3141,11 @@ export class Producer {
 		return group;
 	}
 
-	// Skip any `[start, end)`, returning the cached keys it left alone. A local skip leaves every
-	// cached group: it was produced after all. A skip received from upstream (`supersede`)
-	// supersedes a copy that has not finished the original group, open or aborted, as the
-	// publisher retracting it mid-group leaves it; only a finished copy contradicts it, which a
-	// subscriber reports. Mirrors the Rust `TrackState::skip_received`.
+	// Skip any `[start, end)`, returning the cached keys it left alone. A skip from a publisher's
+	// `Requests` or from upstream (`supersede`) supersedes a copy that has not finished the original
+	// group, open or aborted, as the publisher retracting it mid-group leaves it; only a finished
+	// copy contradicts it, which a subscriber reports. A group end's inner starts leave every cached
+	// group. Mirrors the Rust `TrackState::skip_groups`.
 	#skipReceived(start: bigint, end: bigint, supersede = false): Run[] {
 		if (this.#state.closed.peek() !== undefined) return [];
 		const cached: Run[] = [];

@@ -359,7 +359,8 @@ func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
 
 // SkipGroups declares that groups start up to the exclusive end, below the newest group
 // or not, will never be produced, so readers move past them. A skip is final: creating a
-// group there then fails, while a group already written keeps what it is.
+// group there then fails, while a group already finished keeps what it is and one still
+// being written ends skipped.
 func (d *TrackRequests) SkipGroups(start, end uint64) error {
 	return d.inner.SkipGroups(start, end)
 }

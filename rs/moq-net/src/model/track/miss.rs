@@ -2324,8 +2324,10 @@ impl Lost {
 	}
 
 	/// Record `run`, which the subscription feeding the copy dropped for itself alone at `now`.
+	/// A run already recorded whole keeps its first record, so a peer repeating a drop costs
+	/// no entry per message.
 	pub fn dropped(&mut self, run: ops::Range<u64>, now: crate::clock::Instant) {
-		if run.is_empty() {
+		if run.is_empty() || self.dropped.gaps(&run).next().is_none() {
 			return;
 		}
 		self.dropped.insert(run.clone(), now);
@@ -3065,6 +3067,21 @@ mod tests {
 		assert!(given_up.is_empty(), "a delivered group is never given up as unsent");
 		assert!(asks.contains(&2), "the evicted group is asked again");
 		assert!(!misses.refused.contains(&2), "its arrival lifted the refusal");
+	}
+
+	/// A peer repeating a drop of the same run costs one entry, not one per message, and a
+	/// wider repeat records what it adds.
+	#[test]
+	fn a_repeated_drop_costs_one_entry() {
+		let start = crate::clock::Instant::ZERO;
+		let mut lost = Lost::default();
+		for _ in 0..100 {
+			lost.dropped(0..1, start);
+		}
+		assert_eq!(lost.len(), 1);
+		lost.dropped(0..2, start.saturating_add(Duration::from_millis(1)));
+		assert_eq!(lost.len(), 2);
+		assert!(lost.holds(0..=1));
 	}
 
 	/// What the pool evicted, and what the feed's subscription dropped, is kept a grace, so a
