@@ -198,6 +198,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`moq-transcode` (`0.1.24` -> `0.22.0`)**:
   - Clockless source catalog mirroring (`#9714`); from `#9923`: `Config` nested under `decoder.*` / `encoder.*` / `resize`, `Error: Clone`, `active::Update: Clone + Debug + #[non_exhaustive]`, `ladder::Error` uses `Rate`.
 - **`moq-nvenc` / `moq-v4l` / `moq-vaapi`**:
+  - `moq-nvenc` left this repository as `kodecs-nvenc` (moq-dev/kodecs), whose `MIGRATE.md` carries its `#9363` breaks; the cut writes no `moq-nvenc` MIGRATE section.
   - Soundness fixes (`#9363`, `#9366`, `#9367`) and API trimming (`#8921`: `moq-vaapi` exports only what `moq-video` uses, explaining its 1,538-line diff of removed raw bindgen items). **Justification**: eliminates UB and massive bindgen leakage.
 - **`moq-gst` (`0.4.28` -> `0.22.0`)**:
   - `tls-disable-verify` -> `connect-tls-insecure` (`#9360`), `encoder` request pad property removed, and `quic-idle-timeout` / `quic-ping-interval` keep their 0 = off / derived spelling, the GStreamer convention, in [moq-dev/moq#9970](https://github.com/moq-dev/moq/pull/9970); migrating from `release`, `quic-keep-alive=0` disabled keep-alives while `quic-ping-interval=0` now derives the PING interval from the idle timeout, so record both the rename and that change in what `0` means (note: `api-diff` reports `unchanged` because GStreamer properties are runtime strings, not Rust symbols).

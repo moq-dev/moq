@@ -20,8 +20,11 @@ What remains:
   existing trusted publisher for `release-rs.yml`. Check: `cargo info
   moq-nvenc` shows `0.1.3` and names kodecs-nvenc.
 
-Public API: `moq-nvenc` is replaced by `kodecs-nvenc`, with the same API under the
-new crate name. Wire: none.
+Public API: `moq-nvenc` is replaced by `kodecs-nvenc`. Its API matches this
+repository's last in-tree moq-nvenc; against the published moq-nvenc 0.1.2 it
+also carries moq-dev/moq#9363's breaks, listed in kodecs-nvenc's
+[MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md).
+Wire: none.
 
 ## Waiting
 
