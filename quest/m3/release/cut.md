@@ -31,7 +31,9 @@ breaking kio with its ambient clock, publishes ahead of the cut from `release`
 2026-11-30, so kodecs's `ktmp` can depend on it), and main's `rs/kio` is 0.7.0. At
 the cut, check kio against crates.io like the rest: bump it past 0.7.0 if it
 changed since, set `kio-macros` above 0.1.0 if it changed, and keep the workspace
-`kio` and `kio-macros` requirements matching.
+`kio` and `kio-macros` requirements matching. Carry release's `rs/kio/MIGRATE.md` and
+`CHANGELOG.md` from #10064 to main, since main's lack its passive-rename,
+`is_clone`, and `Producer::close` migration entries.
 `kopus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
 c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at its own
 `0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
