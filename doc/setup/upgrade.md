@@ -80,9 +80,13 @@ These land with the next breaking release.
   session as `webtransport` instead of `quic`, and older auth servers reject the
   new value, so upgrade auth servers before relays.
 
-- **Auth roles are pattern arrays.** Uncapped tokens and grants keep their
-  format. An object role, including one with a `rate` cap, is refused; use
-  pattern arrays for `publish` and `subscribe`.
+- **Auth roles are prefixes.** Each `publish` and `subscribe` member is a path
+  prefix covering its subtree, so `alice` now covers `alice/cam` too. `alice/**`
+  and `**` still parse, as `alice` and the empty prefix, and new tokens are
+  written that way, so older verifiers read the same subtree. Any other
+  wildcard (`*/chat`, `cam-*.hang`) is refused: mint those tokens again. Older
+  verifiers refuse a role with a `rate` cap, so upgrade verifiers before
+  minting one.
 
 - **The join interval replaces archive timelines.** The hang catalog's root
   `archive` section is gone, and the root `clock` moved to `sync.clock`. The
@@ -98,7 +102,7 @@ These land with the next breaking release.
 
 - **Publisher identities ride the route.** moq-lite 07 carries the identity and
   epoch after the path in `ANNOUNCE_START`, and the
-  pinned identity in `TRACK`, `TRACKS`, `SUBSCRIBE`, and `FETCH`. Older wires
+  pinned identity in `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`. Older wires
   carry none, so the receiving session mints an identity per announcement:
   default lite-06 sessions, including cluster GOAWAY redials, lose seamless
   cross-route failover until lite-07 is the default.

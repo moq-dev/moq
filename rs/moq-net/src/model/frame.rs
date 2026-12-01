@@ -37,7 +37,7 @@ pub struct Info {
 	pub timestamp: Timestamp,
 }
 
-/// A completed frame: an optional timestamp, its full, contiguous payload, and when it
+/// A completed frame: its timestamp, its full, contiguous payload, and when it
 /// was created in this node's cache.
 ///
 /// Reading a frame whole is a zero-copy slice of what its group stores, except for a
