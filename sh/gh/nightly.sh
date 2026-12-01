@@ -158,7 +158,7 @@ case "$1" in
         # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
         # only Criterion estimates enter the trend report.
         criterion extra --no-fail-fast -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
-            -p kuic -p moq-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
+            -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \

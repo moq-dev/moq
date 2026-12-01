@@ -12,7 +12,7 @@ use std::{
 	slice,
 };
 
-use moq_sock::udp::{EcnCodepoint, RecvMeta, Transmit, UdpSockRef, UdpSocketState};
+use kuic_sock::udp::{EcnCodepoint, RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 #[cfg(apple)]
 use socket2::MsgHdr;
 use socket2::Socket;

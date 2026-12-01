@@ -20,7 +20,7 @@ Decided 2026-12-01 (maintainer, /quest-run, from the landed-so-far migration aud
 
 Decided 2026-12-01 (maintainer, /quest-run, https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ the kodecs crates take `kodecs-<codec>` names before they publish (`kodecs-opus`, `kodecs-vaapi`, `kodecs-nvenc`, `kodecs-v4l`, `kodecs-rtmp`, `kodecs-h264`, `kodecs-h265`), superseding the kodecs names in the 2026-11-29 line above; [kodecs](/quest/m2/kodecs/README.md) maps old to new.
 
-Decided 2026-11-30 (maintainer, `/quest-plan`): ✅ added [kuic-sock](/quest/m2/kuic-sock.md), renaming `moq-sock` in place so the `0.22.0` line publishes the final name, while the QUIC stack stays in this repository (rejected: moving it to moq-dev/kuic after the cut; renaming `kongest` to `kuic-congest`).
+Decided 2026-11-30 (maintainer, `/quest-plan`): ✅ rename `moq-sock` to `kuic-sock` in place ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)) so the `0.22.0` line publishes the final name, while the QUIC stack stays in this repository (rejected: moving it to moq-dev/kuic after the cut; renaming `kongest` to `kuic-congest`).
 
 Decided 2026-12-01 (maintainer, `/quest-run`): ✅ added `fetch-join-frame-offset` (now done), so the cut waits on a fetch that joins an in-flight history fill keeping its starting frame when its group isn't the fill's first, a bug review of [moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066) found (rejected: `m3` after the cut).
 

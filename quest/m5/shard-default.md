@@ -37,7 +37,7 @@ way until a measurement justifies the flip.
 - Shard only where a group serves the same listener the shared runtime would
   open. A stream-only relay, or one with a QUIC-LB `lb_id`, stays shared
   unless a count is set. A count sized from `available_parallelism`, capped at
-  `moq_sock::shard::MAX_SHARDS`, follows cgroup quotas.
+  `kuic_sock::shard::MAX_SHARDS`, follows cgroup quotas.
 - With the default flipped, `runtime.io_uring` no longer needs an explicit
   count.
 - Worker mode must deliver at least what the shared runtime does. A

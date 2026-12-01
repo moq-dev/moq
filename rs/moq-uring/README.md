@@ -63,7 +63,7 @@ local (`!Send`) task set, and the UDP sockets bound through it.
   `Handle::metrics`. `moq-relay` publishes them at `/metrics` on its internal
   listener.
 - **Identity**: the socket names its worker. `Handle::udp` adopts a lone
-  `UdpSocket` or a member of a completed `moq-sock` steered `SO_REUSEPORT`
+  `UdpSocket` or a member of a completed `kuic-sock` steered `SO_REUSEPORT`
   group (`udp::Bound`), and a `quic::Endpoint` built on it runs its demux and
   every connection driver on that worker, whichever handle built it. A member
   brings its slot along, so every issued connection id leads with the group's
@@ -132,7 +132,7 @@ just rs bench-echo
 
 `benchmark_socket_queues` (ignored integration tests, run nightly) attributes
 UDP loss between a sender and a steered worker group, on this ring and on
-moq-sock's `recvmmsg` under Tokio. It sweeps the kernel queue, the receive pool
+kuic-sock's `recvmmsg` under Tokio. It sweeps the kernel queue, the receive pool
 depth, workers, flows and GSO one at a time across worker stalls, CPU
 contention, sustained overload, and a rate-limited path with a deep finite
 queue (moq-shaper). Each row accounts for every datagram: delivered, dropped

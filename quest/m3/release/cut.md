@@ -22,7 +22,7 @@ web-transport's latest 0.3.x, a different API. `js/qmux` must publish above that
 the maintainer picks the version (found 2026-11-07 by the API shape audit).
 Recommended 2026-11-12 (/quest-audit): 0.4.0, so a consumer of
 web-transport's `^0.3` never resolves to the new API.
-`kuic` and `kongest` are exempt too, but crates.io has neither (checked 2026-11-29), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kio` and `kio-macros` are exempt too and need the same check: crates.io has
+`kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check: crates.io has
 `kio` 0.6.4, published from the release line while `main` stayed at 0.6.2, and
 `kio-macros` 0.1.0, published from kixel-ai/kio before kio moved back
 ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio's Unreleased
