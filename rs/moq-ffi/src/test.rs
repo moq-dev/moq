@@ -9461,6 +9461,80 @@ async fn a_closed_session_ends_its_tracks_as_closed() {
 	}
 }
 
+/// An accepted session's grant watch ends as a shutdown when the session closes cleanly,
+/// whichever side closed it.
+#[tokio::test(start_paused = true)]
+async fn a_clean_close_ends_the_grant_watch_as_a_shutdown() {
+	for closes_watched in [false, true] {
+		let (a, b) = memory_pair("moq-lite-07-wip").await;
+		let grants = a.grants();
+		// The watch reports whatever the session grants first, then ends with the session.
+		let ended = tokio::spawn(async move {
+			loop {
+				if let Err(error) = grants.changed().await {
+					return error;
+				}
+			}
+		});
+		tokio::task::yield_now().await;
+		match closes_watched {
+			true => a.cancel(0),
+			false => b.cancel(0),
+		}
+		let error = kio::clock::timeout(TIMEOUT, ended)
+			.await
+			.expect("the watch ends")
+			.unwrap();
+		assert!(error.is_shutdown(), "closes_watched={closes_watched}: {error:?}");
+	}
+}
+
+/// A group read cut by a clean session close is a shutdown too, whichever side closed it.
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
+	for version in ["moq-lite-07-wip", "moq-transport-18"] {
+		for publisher_closes in [false, true] {
+			let (publisher, subscriber) = memory_pair(version).await;
+			let broadcast = create_announced(&publisher.publish(), "live");
+			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
+			let remote = await_announced(&subscriber.consume(), "live").await;
+			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let open = track
+				.append_group(MoqFrame {
+					timestamp: us(1_000),
+					payload: b"first".to_vec(),
+				})
+				.unwrap();
+			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("the open group arrives")
+				.expect("recv_group")
+				.expect("a group");
+			let first = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.expect("first frame")
+				.expect("read")
+				.expect("frame");
+			assert_eq!(first.payload, b"first");
+			match publisher_closes {
+				true => publisher.cancel(0),
+				false => subscriber.cancel(0),
+			}
+			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.expect("the read ends");
+			let Err(error) = read else {
+				panic!("{version}: the open group outlived its session");
+			};
+			assert!(
+				error.is_shutdown(),
+				"{version}, publisher_closes={publisher_closes}: {error:?}"
+			);
+			drop(open);
+		}
+	}
+}
+
 /// Real sockets exercise the FFI runtime and both accepted/client session handles.
 async fn shutdown_pair() -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 	session_pair("moq-lite-07-wip").await

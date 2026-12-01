@@ -298,9 +298,10 @@ impl StreamError {
 ///
 /// A condition a registry names is [`Self::Session`] or [`Self::Stream`], whichever side
 /// found it: a cancelled read and a peer's CANCELLED reset are both
-/// `Stream(StreamError::Cancel)`, and so is the clean close `Session::closed` reports. A
-/// stream reads its session ending cleanly, whichever side closed it, as
-/// `Session(SessionError::Cancel)`: to the stream that is the session failing under it.
+/// `Stream(StreamError::Cancel)`. A clean close, whichever side closed it, is
+/// `Session(SessionError::Cancel)` from [`crate::Session::closed`], and a stream reads it as
+/// `Stream(StreamError::Session(SessionError::Cancel))`: to the stream that is the session
+/// failing under it.
 /// The flat variants are conditions only this side can find, such as [`Self::Lagged`],
 /// which a reader can recover from where a peer's TOO_FAR_BEHIND is final.
 /// [`Self::Remote`] is an unrecognized request-rejection code (the IETF request registry),

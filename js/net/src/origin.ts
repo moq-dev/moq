@@ -146,8 +146,8 @@ class Scope {
 	covers(prefix: Path.Valid): boolean {
 		if (!this.allowed) return true;
 		// A peer's prefix may fit the wire alone and overflow once joined: nothing allowed lies there.
-		const path = Path.join(this.root, prefix);
-		return !Path.check(path) && this.allowed.matches(path);
+		const path = Path.tryJoin(this.root, prefix);
+		return path !== undefined && this.allowed.matches(path);
 	}
 
 	/** Whether this scope allows anything beneath the absolute `prefix`. */
@@ -1507,9 +1507,14 @@ export class Producer implements Table {
 					for (const [prefix, count] of wants) for (let i = 0; i < count; i++) listener(prefix, false);
 				});
 			},
-			// A peer's route holding a `*` is skipped: `receive` would refuse it (see `nameable`),
-			// and that throw would end discovery for the whole session.
-			accepts: (prefix) => !prefix.includes("*") && this.#scope.overlaps(Path.join(this.#scope.root, prefix)),
+			// A peer's route holding a `*`, or one that overflows the path bounds once rooted, is
+			// skipped: `receive` would refuse it (see `nameable`), and that throw would end
+			// discovery for the whole session.
+			accepts: (prefix) => {
+				if (prefix.includes("*")) return false;
+				const path = Path.tryJoin(this.#scope.root, prefix);
+				return path !== undefined && this.#scope.overlaps(path);
+			},
 			attach: (discovery) => this.#attach(discovery),
 			snapshot: (prefix) =>
 				this.#borrowed?.closed ? () => {} : this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix))),

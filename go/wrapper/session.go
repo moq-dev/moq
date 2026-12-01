@@ -18,8 +18,8 @@ type Session struct {
 // close reports an error for which IsShutdown returns true. After Shutdown, it
 // waits for the drain and reports delivery failures. Cancelling ctx gives
 // up waiting and shuts the session down, so a caller that no longer cares about
-// the connection can tear it down by cancelling. That teardown is a Cancel(0), so a
-// later Shutdown or Client.Close reports ErrCancelled.
+// the connection can tear it down by cancelling. That teardown is a Cancel(0), a
+// clean close, so a later Shutdown or Client.Close reports ErrClosed.
 func (s *Session) Closed(ctx context.Context) error {
 	return bridge.CallErr(ctx, s.abort, s.inner.Closed)
 }
@@ -392,7 +392,7 @@ func (s *Session) Consume() *OriginConsumer {
 
 // Shutdown requests a draining close now; wait for its result with Closed.
 // After Cancel there is nothing to drain, and Closed returns the cancel's error
-// (ErrCancelled for code 0).
+// (ErrClosed for code 0, a clean close).
 // moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 // versions and IETF wait only for transport ACKs.
 // Finish or abort live tracks first; the drain times out after one second.
