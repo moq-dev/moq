@@ -426,7 +426,7 @@ impl Server {
 		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
 
 		let mut moq = config.server()?.with_stats(stats);
-		if let Some(keep_alive) = resolved.liveness {
+		if let Some(keep_alive) = resolved.keep_alive {
 			moq = moq.with_keep_alive(keep_alive);
 		}
 		if let Some(window) = window {
@@ -859,7 +859,7 @@ pub(crate) async fn accept_websocket(
 		active: options.active,
 	};
 	// The `[quic]` keep-alive covers WebSocket sessions too, whichever HTTP server upgraded them.
-	let server = match options.quic.liveness {
+	let server = match options.quic.keep_alive {
 		Some(keep_alive) => options.server.with_keep_alive(keep_alive),
 		None => options.server,
 	};

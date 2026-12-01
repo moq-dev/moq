@@ -190,7 +190,11 @@ impl Quic {
 
 	/// The keep-alive a peer link runs, or `None` for none.
 	pub(crate) fn keep_alive(&self) -> anyhow::Result<Option<moq_net::transport::KeepAlive>> {
-		Ok(moq_tokio::quic::liveness(self.keep_alive_soft, self.keep_alive_hard)?)
+		Ok(moq_tokio::quic::keep_alive(
+			"limits.peer.quic",
+			self.keep_alive_soft,
+			self.keep_alive_hard,
+		)?)
 	}
 
 	/// Apply these limits to the `[quic]` section a peer link is dialed with.

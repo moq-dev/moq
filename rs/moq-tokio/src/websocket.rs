@@ -450,6 +450,17 @@ impl Config {
 	}
 }
 
+/// `config` for a client whose sessions run `keep_alive`: a dialed session's idle timeout, which
+/// replaces QMux's, rises to its `hard` as an accepted one's does (see
+/// [`quic::Resolved::qmux_idle_timeout`](crate::quic::Resolved::qmux_idle_timeout)), so it never
+/// closes a quiet peer before the keep-alive does. Off stays off.
+pub(crate) fn dialed(mut config: Config, keep_alive: Option<moq_net::transport::KeepAlive>) -> Config {
+	if let (Some(keep_alive), Some(idle)) = (keep_alive, config.resolve().idle_timeout) {
+		config.idle_timeout = Some(idle.max(crate::quic::qmux_hard(keep_alive)).into());
+	}
+	config
+}
+
 /// The fallback knobs with defaults filled in, produced by [`Config::resolve`].
 ///
 /// Non-exhaustive because it gains a field for every knob [`Config`] gains, so build
@@ -1829,6 +1840,26 @@ mod idle_timeout_tests {
 		let session = off.resolve().session(&session);
 		assert_eq!(session.config.idle_timeout, None);
 		assert!(session.ping.is_none());
+	}
+
+	/// A keep-alive raises a dialed session's idle timeout and ping deadline to its `hard`, rounded
+	/// up to whole milliseconds, as an accepted session's, never lowers it, and leaves off alone.
+	#[test]
+	fn a_keep_alive_raises_the_dialed_idle_timeout() {
+		let secs = time::Duration::from_secs;
+		let keep_alive = |hard| Some(moq_net::transport::KeepAlive::new(secs(2), hard).unwrap());
+		let session = crate::qmux_default();
+		let hard = secs(45) + time::Duration::from_micros(500);
+		let raised = dialed(Config::default(), keep_alive(hard)).resolve().session(&session);
+		assert_eq!(raised.config.idle_timeout, Some(time::Duration::from_millis(45_001)));
+		assert_eq!(raised.ping.unwrap().timeout, time::Duration::from_millis(45_001));
+		let kept = dialed(Config::default(), keep_alive(secs(10))).resolve();
+		assert_eq!(kept.idle_timeout, Some(secs(30)));
+		let off = Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		assert_eq!(dialed(off, keep_alive(hard)).resolve().idle_timeout, None);
 	}
 
 	/// IO that counts the bytes written through it.

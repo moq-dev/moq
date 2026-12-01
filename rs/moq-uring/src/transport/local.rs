@@ -122,7 +122,7 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.set_limits(limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), moq::KeepAliveError> {
+	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> bool {
 		self.0.set_keep_alive(keep_alive)
 	}
 

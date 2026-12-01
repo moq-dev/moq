@@ -615,13 +615,17 @@ impl Config {
 		if self.keylog.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
 			return Err(crate::Error::KeylogUnset);
 		}
-		let liveness = liveness(self.keep_alive_soft, self.keep_alive_hard)?;
+		let keep_alive = keep_alive("quic", self.keep_alive_soft, self.keep_alive_hard)?;
 		let idle_timeout = self.resolve().idle_timeout;
-		if let (Some(liveness), Some(idle_timeout)) = (liveness, idle_timeout)
-			&& liveness.hard() > idle_timeout
+		// The transport runs a longer `hard`, since a peer's shorter idle timeout can't be known,
+		// but this one is: the idle timer would close a quiet peer first, so `hard` would never
+		// be reached.
+		if let (Some(keep_alive), Some(idle_timeout)) = (keep_alive, idle_timeout)
+			&& keep_alive.hard() > idle_timeout
 		{
 			return Err(crate::Error::KeepAlive(
-				"quic.keep_alive_hard must not exceed quic.idle_timeout",
+				"quic.keep_alive_hard would never be reached past quic.idle_timeout, which closes a quiet peer first"
+					.to_string(),
 			));
 		}
 		self.validate_limits()
@@ -689,7 +693,9 @@ impl Config {
 			gso: self.gso,
 			idle_timeout,
 			ping_interval,
-			liveness: liveness(self.keep_alive_soft, self.keep_alive_hard).ok().flatten(),
+			keep_alive: keep_alive("quic", self.keep_alive_soft, self.keep_alive_hard)
+				.ok()
+				.flatten(),
 			mtu_discovery: self.mtu_discovery.unwrap_or(false),
 			congestion_control: self.congestion_control.unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
@@ -701,9 +707,17 @@ impl Config {
 	}
 }
 
-/// The session keep-alive `soft` and `hard` describe: both or neither, each nonzero, and
-/// `hard` past `soft`.
-pub fn liveness(
+/// `keep_alive`'s `hard`, rounded up to the whole milliseconds a QMux idle timeout carries, since
+/// QMux truncates it.
+pub(crate) fn qmux_hard(keep_alive: moq_net::transport::KeepAlive) -> Duration {
+	let millis = keep_alive.hard().as_nanos().div_ceil(1_000_000);
+	Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
+}
+
+/// The session keep-alive the `<section>.keep_alive_soft` and `keep_alive_hard` keys describe:
+/// both or neither, each nonzero, and `hard` past `soft`.
+pub fn keep_alive(
+	section: &str,
 	soft: Option<crate::cli::Duration>,
 	hard: Option<crate::cli::Duration>,
 ) -> crate::Result<Option<moq_net::transport::KeepAlive>> {
@@ -711,18 +725,22 @@ pub fn liveness(
 		(None, None) => return Ok(None),
 		(Some(soft), Some(hard)) => (Duration::from(soft), Duration::from(hard)),
 		_ => {
-			return Err(crate::Error::KeepAlive(
-				"quic.keep_alive_soft and quic.keep_alive_hard are set together",
-			));
+			return Err(crate::Error::KeepAlive(format!(
+				"{section}.keep_alive_soft and {section}.keep_alive_hard are set together"
+			)));
 		}
 	};
-	const ORDER: &str = "quic.keep_alive_soft must be nonzero and shorter than quic.keep_alive_hard";
+	let order = || {
+		crate::Error::KeepAlive(format!(
+			"{section}.keep_alive_soft must be nonzero and shorter than {section}.keep_alive_hard"
+		))
+	};
 	if hard <= soft {
-		return Err(crate::Error::KeepAlive(ORDER));
+		return Err(order());
 	}
 	moq_net::transport::KeepAlive::new(soft, hard)
 		.map(Some)
-		.map_err(|_| crate::Error::KeepAlive(ORDER))
+		.map_err(|_| order())
 }
 
 /// Every knob at its default, which is what an untouched [`Config`] resolves to.
@@ -757,7 +775,7 @@ pub struct Resolved {
 	pub ping_interval: Option<Duration>,
 	/// The keep-alive every session built from this section runs, reporting a quiet peer
 	/// stale; `None` (the default) for none.
-	pub liveness: Option<moq_net::transport::KeepAlive>,
+	pub keep_alive: Option<moq_net::transport::KeepAlive>,
 	/// Whether to run path MTU discovery.
 	pub mtu_discovery: bool,
 	/// Congestion control algorithm, defaulting to [`CongestionControl::Bbr`].
@@ -788,13 +806,10 @@ impl Resolved {
 	/// QMux's default, raised to the keep-alive's `hard` so the keep-alive closes a quiet peer.
 	pub fn qmux_idle_timeout(&self) -> Option<Duration> {
 		let idle = qmux::Config::default().idle_timeout;
-		let Some(keep_alive) = self.liveness else {
+		let Some(keep_alive) = self.keep_alive else {
 			return idle;
 		};
-		// QMux carries the idle timeout in whole milliseconds, truncating, so round `hard` up to fit.
-		let millis = keep_alive.hard().as_nanos().div_ceil(1_000_000);
-		let hard = Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX));
-		idle.map(|idle| idle.max(hard))
+		idle.map(|idle| idle.max(qmux_hard(keep_alive)))
 	}
 
 	/// The flow-control limits as kuic and qmux spell them.
@@ -1053,11 +1068,11 @@ mod tests {
 			keep_alive_hard: Some(Duration::from_secs(hard).into()),
 			..Default::default()
 		};
-		assert_eq!(Config::default().resolve().liveness, None);
+		assert_eq!(Config::default().resolve().keep_alive, None);
 		let fits = keep_alive(2, 10);
 		fits.validate().unwrap();
 		assert_eq!(
-			fits.resolve().liveness,
+			fits.resolve().keep_alive,
 			Some(moq_net::transport::KeepAlive::new(Duration::from_secs(2), Duration::from_secs(10)).unwrap())
 		);
 		assert!(matches!(keep_alive(2, 11).validate(), Err(crate::Error::KeepAlive(_))));

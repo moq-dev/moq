@@ -89,7 +89,7 @@ pub enum Error {
 
 	/// A session keep-alive that cannot run, saying why.
 	#[error("invalid keep-alive: {0}")]
-	KeepAlive(&'static str),
+	KeepAlive(String),
 
 	/// A zero `Backoff::healthy`, which would count every session as healthy.
 	#[error("the healthy backoff bar must be non-zero")]

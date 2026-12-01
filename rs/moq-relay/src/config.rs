@@ -386,15 +386,17 @@ impl Config {
 		let mut peer = self.quic.clone();
 		self.limits.peer.quic.dial(&mut peer);
 		peer.validate().context("invalid [limits.peer.quic]")?;
-		// An accepted QMux session's idle timeout is fixed from `[quic]` alone, before its peer
-		// grant is known, so a peer link accepted that way must fit it too, or it closes early.
+		// The transport runs a `hard` past the idle timeout, since a peer's shorter one can't be
+		// known, but this relay's own is: an accepted QMux session's is fixed from `[quic]` alone,
+		// before its peer grant is known, and would close a quiet link first, so a longer `hard`
+		// would never be reached there.
 		if let (Some(keep_alive), Some(idle)) = (
 			self.limits.peer.quic.keep_alive()?,
 			self.quic.resolve().qmux_idle_timeout(),
 		) {
 			anyhow::ensure!(
 				keep_alive.hard() <= idle,
-				"invalid [limits.peer.quic]: keep_alive_hard {:?} exceeds the {idle:?} idle timeout of accepted QMux sessions (WebSocket, TCP); lower it, or raise [quic] keep_alive_hard to match",
+				"invalid [limits.peer.quic]: keep_alive_hard {:?} would never be reached on a peer link accepted over QMux (WebSocket, TCP), whose {idle:?} idle timeout closes a quiet link first; set it to at most {idle:?}",
 				keep_alive.hard(),
 			);
 		}
@@ -722,10 +724,10 @@ mod tests {
 			(keep_alive.soft(), keep_alive.hard()),
 			(std::time::Duration::from_secs(2), std::time::Duration::from_secs(8))
 		);
-		assert_eq!(config.quic.resolve().liveness, None, "[quic] stays unprobed");
+		assert_eq!(config.quic.resolve().keep_alive, None, "[quic] stays unprobed");
 		let mut dialed = config.quic.clone();
 		peer.dial(&mut dialed);
-		assert_eq!(dialed.resolve().liveness, Some(keep_alive));
+		assert_eq!(dialed.resolve().keep_alive, Some(keep_alive));
 
 		let half: Config = toml::from_str("[limits.peer.quic]\nkeep_alive_soft = \"2s\"\n").unwrap();
 		assert!(half.limits.peer.quic.validate().is_err());
@@ -744,7 +746,7 @@ mod tests {
 		let peer = "[limits.peer.quic]\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n";
 		let past_qmux: Config = toml::from_str(&format!("[quic]\nidle_timeout = \"60s\"\n{peer}")).unwrap();
 		let err = format!("{:#}", past_qmux.resolve().expect_err("past QMux's idle timeout"));
-		assert!(err.contains("accepted QMux sessions"), "{err}");
+		assert!(err.contains("accepted over QMux"), "{err}");
 		let raised: Config = toml::from_str(&format!(
 			"[quic]\nidle_timeout = \"60s\"\nkeep_alive_soft = \"2s\"\nkeep_alive_hard = \"40s\"\n{peer}"
 		))

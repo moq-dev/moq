@@ -430,9 +430,9 @@ impl Client {
 		// Only a previous release's peer negotiates a transport that cannot probe (qmux
 		// draft-00), so serve it unprobed rather than refuse a session it would otherwise run.
 		if let Some(keep_alive) = self.keep_alive
-			&& let Err(err) = session.set_keep_alive(keep_alive)
+			&& !session.set_keep_alive(keep_alive)
 		{
-			tracing::warn!(%err, "session runs without a keep-alive");
+			crate::transport::unprobed();
 		}
 		let peer_node = self.assigned_hop();
 		let (publish, subscribe) = self.origins(peer_node);

@@ -130,8 +130,9 @@ impl Client {
 		// transports must not require a rustls crypto provider.
 		let tls = config.tls.build()?;
 
-		let liveness = quic.resolve().liveness;
+		let keep_alive = quic.resolve().keep_alive;
 		let qmux = crate::qmux_config(&quic.resolve());
+		let websocket = crate::websocket::dialed(config.websocket.clone(), keep_alive);
 		// A provider that can't run QUIC still dials the stream transports.
 		let quic = match kuic::crypto::runs_quic(tls.crypto_provider()) {
 			#[cfg(not(feature = "test-support"))]
@@ -172,7 +173,7 @@ impl Client {
 		if let Some(implementation) = &config.implementation {
 			moq = moq.with_implementation(implementation);
 		}
-		if let Some(keep_alive) = liveness {
+		if let Some(keep_alive) = keep_alive {
 			moq = moq.with_keep_alive(keep_alive);
 		}
 
@@ -187,7 +188,7 @@ impl Client {
 			client_cert,
 			failover_delay,
 			resolution_delay,
-			websocket: config.websocket,
+			websocket,
 			tls_host_name,
 			tls,
 			quic,

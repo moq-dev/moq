@@ -979,7 +979,16 @@ describe("Session integration (scripted peer)", () => {
 			await waitFor(() => peer.has("transport_parameters"));
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
-			session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(60) });
+			// Limits read through getters, as a class instance's may be, keep their `hard`.
+			const limits = {
+				get soft() {
+					return Duration.secs(2);
+				},
+				get hard() {
+					return Duration.secs(60);
+				},
+			};
+			expect(session.keepAlive(limits)).toBe(true);
 
 			// It still probes and turns stale at soft. The idle timer, which the first probe after
 			// the last frame rearms, ends the session long before the 60s asked for.
@@ -1032,11 +1041,11 @@ describe("Session integration (scripted peer)", () => {
 		session.close();
 	});
 
-	test("keep-alive is refused on qmux-00, which has no QX_PING", async () => {
+	test("keep-alive reports that qmux-00, which has no QX_PING, cannot probe", async () => {
 		const { session, peer } = accept({ protocol: "qmux-00.moq-lite-04" });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
-		expect(() => session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(10) })).toThrow("qmux-00");
+		expect(session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(10) })).toBe(false);
 		session.close();
 	});
 

@@ -15,7 +15,7 @@ use bytes::{Buf, Bytes};
 
 use super::open::{self, Dir, Open};
 use super::poll::{self, SendOptions};
-use super::{Address, CloseKind, KeepAliveError, Limits, LimitsError, Probe, ReceiveWindow, Wire};
+use super::{Address, CloseKind, Limits, LimitsError, Probe, ReceiveWindow, Wire};
 use super::{KeepAlive, Liveness};
 
 /// A boxed [`poll::Boxable`] session, shared by every task that uses it.
@@ -846,7 +846,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn receive_window(&self) -> Option<ReceiveWindow>;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError>;
+	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool;
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness>;
 }
 
@@ -999,7 +999,7 @@ impl<S: poll::Boxable> ErasedSession for S {
 		poll::Session::set_limits(self, limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
+	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool {
 		poll::Session::set_keep_alive(self, keep_alive)
 	}
 
@@ -1301,8 +1301,10 @@ impl poll::Session for Session {
 		self.inner.session.set_limits(limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		self.inner.session.set_keep_alive(keep_alive)?;
+	fn set_keep_alive(&self, keep_alive: KeepAlive) -> bool {
+		if !self.inner.session.set_keep_alive(keep_alive) {
+			return false;
+		}
 		self.inner.liveness.get_or_init(|| {
 			let producer = kio::Producer::new(Liveness::Live);
 			Watch {
@@ -1310,7 +1312,7 @@ impl poll::Session for Session {
 				producer: Mutex::new(Some(producer)),
 			}
 		});
-		Ok(())
+		true
 	}
 
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness> {

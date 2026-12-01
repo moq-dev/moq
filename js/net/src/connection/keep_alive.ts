@@ -10,7 +10,7 @@ import { webTransportDialed } from "./browser.ts";
  * counts as hearing it, so a busy session pays nothing. Only qmux-01 and newer (the WebSocket
  * transport) can probe: WebTransport has no ping, so a connect that would use it refuses the
  * keep-alive, as does a supplied WebTransport. A session that negotiates qmux-00, which only a
- * previous release's peer does, runs without it, logging a warning. The negotiated idle timeout
+ * previous release's peer does, runs without it, the first one logging a warning. The negotiated idle timeout
  * stays in force as a backstop, closing first when `hard` is longer, and caps `soft`.
  */
 export interface KeepAlive {
@@ -29,10 +29,27 @@ export type Liveness = "live" | "stale";
 /** The part of a qmux session that runs a keep-alive, read without loading `@moq/qmux`. */
 interface Probing {
 	readonly ready: Promise<void>;
-	keepAlive(config: KeepAlive): void;
+	/** Returns whether the session can probe; false on qmux-00. */
+	keepAlive(config: KeepAlive): boolean;
 	readonly stale: boolean;
 	staleChanged(): Promise<void>;
 	readonly closed: Promise<unknown>;
+}
+
+let warned = false;
+
+/**
+ * Note a session that runs unprobed: a warning the first time, since a fleet of previous-release
+ * peers would otherwise bury every other warning, and at debug after.
+ */
+function unprobed() {
+	const message = "session runs without a keep-alive: qmux-00 cannot probe its peer";
+	if (warned) {
+		console.debug(message);
+	} else {
+		warned = true;
+		console.warn(`${message}; later ones log at debug`);
+	}
 }
 
 /**
@@ -70,12 +87,10 @@ export async function start(quic: WebTransport, config: KeepAlive): Promise<Gett
 	const probing = quic as unknown as Probing;
 	// A qmux session refuses a keep-alive until it knows the negotiated idle timeout.
 	await probing.ready;
-	try {
-		probing.keepAlive(config);
-	} catch (err) {
-		// The limits are checked above, so only a previous release's peer gets here, by
-		// negotiating qmux-00, which has no ping: serve it rather than refuse the session.
-		console.warn("session runs without a keep-alive:", err);
+	if (!probing.keepAlive(config)) {
+		// Only a previous release's peer negotiates qmux-00, which has no ping: serve it rather
+		// than refuse the session.
+		unprobed();
 		return undefined;
 	}
 

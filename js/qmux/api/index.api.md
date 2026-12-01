@@ -60,7 +60,7 @@ export class Session implements WebTransport {
 	}>;
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
 	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	keepAlive(config: KeepAlive): void;
+	keepAlive(config: KeepAlive): boolean;
 	get protocol(): string;
 	readonly ready: Promise<void>;
 	get reliability(): "reliable-only";

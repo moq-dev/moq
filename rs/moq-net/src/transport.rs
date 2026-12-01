@@ -328,7 +328,7 @@ pub enum LimitsError {
 /// sends counts as hearing it, so a busy session pays nothing. Set it with
 /// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
 /// Native QUIC and qmux (draft-01 and newer) can probe; on any other transport the session runs
-/// without it, logging a warning. The transport's negotiated idle timeout, which can be the
+/// without it, the first one in the process logging a warning. The transport's negotiated idle timeout, which can be the
 /// peer's shorter one, stays in force as a backstop: it closes the session first when `hard` is
 /// longer, harmlessly earlier than asked, and caps `soft` so probes still go out in time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,17 +376,28 @@ pub enum Liveness {
 	Stale,
 }
 
-/// Why a [`KeepAlive`] cannot run: [`KeepAlive::new`] refused its limits ([`Self::Order`]),
-/// or the transport cannot probe ([`Self::Unsupported`]).
+/// Why [`KeepAlive::new`] refused its limits.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeepAliveError {
 	/// `soft` is too short to halve into a probe interval, or longer than `hard`.
 	#[error("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit")]
 	Order,
-	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
-	#[error("the transport cannot probe its peer")]
-	Unsupported,
+}
+
+/// Note a session that runs unprobed because its transport cannot probe: a warning the first
+/// time in this process, since only a previous release's peer does this and a fleet of them
+/// would otherwise bury every other warning, and at debug after.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) fn unprobed() {
+	static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+	if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+		tracing::debug!("session runs without a keep-alive: the transport cannot probe its peer");
+	} else {
+		tracing::warn!(
+			"session runs without a keep-alive: the transport cannot probe its peer (qmux draft-00); later ones log at debug"
+		);
+	}
 }
 
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB
@@ -616,12 +627,11 @@ pub mod poll {
 		/// peer sends counts as hearing it, so a busy session sends no probe. A peer already
 		/// unheard for `soft` when this is called is reported stale at once.
 		///
-		/// Errors with [`KeepAliveError::Unsupported`](super::KeepAliveError::Unsupported) when
-		/// the transport cannot probe its peer, which is the default, so the option never passes
-		/// silently.
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
+		/// Returns whether the transport can probe its peer, changing nothing when it cannot,
+		/// which is the default: the session then runs unprobed.
+		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> bool {
 			let _ = keep_alive;
-			Err(super::KeepAliveError::Unsupported)
+			false
 		}
 
 		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever
@@ -844,7 +854,7 @@ pub mod poll {
 			(**self).set_limits(limits)
 		}
 
-		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
+		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> bool {
 			(**self).set_keep_alive(keep_alive)
 		}
 

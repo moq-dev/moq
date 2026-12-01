@@ -1136,15 +1136,11 @@ impl moq_net::transport::poll::Session for Session {
 			.map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
 	/// The connection's keep-alive, which every WebTransport session on it shares.
-	fn set_keep_alive(
-		&self,
-		keep_alive: moq_net::transport::KeepAlive,
-	) -> Result<(), moq_net::transport::KeepAliveError> {
+	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> bool {
+		// QUIC always probes: kuic refuses only an order `KeepAlive::new` already ruled out.
 		self.conn
 			.set_keep_alive(kuic::KeepAlive::new(keep_alive.soft(), keep_alive.hard()))
-			// QUIC probes, and caps limits past the idle timeout, so kuic refuses only an order
-			// that `KeepAlive::new` already did.
-			.map_err(|_| moq_net::transport::KeepAliveError::Order)
+			.is_ok()
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
 		let stale = last == moq_net::transport::Liveness::Stale;

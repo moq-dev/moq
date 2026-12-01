@@ -1246,26 +1246,29 @@ export class Session implements WebTransport {
 	 *
 	 * The negotiated idle timeout, which can be the peer's shorter one, stays in force as a
 	 * backstop: it closes the session first when `hard` is longer, harmlessly earlier than asked,
-	 * and caps `soft` so probes still go out in time. Throws before
-	 * {@link ready} resolves, on qmux-00, which has no QX_PING, and on a `soft` under 2 ns or
+	 * and caps `soft` so probes still go out in time.
+	 *
+	 * Returns whether the session can probe: false on qmux-00, which has no QX_PING, changing
+	 * nothing. Throws once closed, before {@link ready} resolves, and on a `soft` under 2 ns or
 	 * longer than `hard`.
 	 */
-	keepAlive(config: KeepAlive): void {
+	keepAlive(config: KeepAlive): boolean {
 		if (this.#closed) throw this.#closed;
 		if (!this.#paramsReceived) throw new Error("keep-alive needs the peer's transport parameters; await ready");
-		if (!usesRecords(this.#version)) throw new Error("qmux-00 has no QX_PING to probe the peer with");
 		// Mirrors Rust, where half of a 1 ns `soft` rounds to a zero probe interval.
 		if (config.soft.lt(Duration.nanos(2)) || config.soft.gt(config.hard)) {
 			throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
 		}
+		if (!usesRecords(this.#version)) return false;
 		const idle = this.#effectiveIdleTimeoutMs();
-		if (idle !== 0n) config = { ...config, soft: config.soft.min(Duration.millis(Number(idle))) };
+		if (idle !== 0n) config = { soft: config.soft.min(Duration.millis(Number(idle))), hard: config.hard };
 		const previous = this.#liveness;
 		previous?.stop.abort();
 		const liveness: Liveness = { config, stale: false, stop: new AbortController() };
 		this.#liveness = liveness;
 		if (previous?.stale) this.#notifyStale();
 		void this.#keepAliveLoop(liveness);
+		return true;
 	}
 
 	/** Whether the peer went unheard for the {@link keepAlive}'s `soft` limit. */

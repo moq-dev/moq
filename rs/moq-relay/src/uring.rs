@@ -163,7 +163,7 @@ impl Workers {
 		let moq = server.listen.server()?;
 		let quic = &server.quic;
 		// The `[quic]` keep-alive, as the tokio listeners apply it.
-		let moq = match quic.resolve().liveness {
+		let moq = match quic.resolve().keep_alive {
 			Some(keep_alive) => moq.with_keep_alive(keep_alive),
 			None => moq,
 		};

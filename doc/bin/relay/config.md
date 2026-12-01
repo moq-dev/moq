@@ -154,9 +154,11 @@ route yet still serving when nothing else does, until the peer is heard again;
 the session itself stays open. Set in `[quic]`, every connection probes,
 including each viewer's, so a relay usually sets them under `[limits.peer.quic]`
 for its peer links alone. A peer with a shorter idle timeout closes a quiet link
-by that timeout instead, and caps `keep_alive_soft` at it. A connection that cannot be probed, which only a previous release's qmux
-draft-00 WebSocket negotiates, runs unprobed with a warning and is never
-reported stale.
+by that timeout instead, and caps `keep_alive_soft` at it. A connection that
+cannot be probed, which only a previous release's qmux draft-00 WebSocket
+negotiates, runs unprobed and is never reported stale; the first one logs a
+warning. A dialed WebSocket's `connect.websocket.idle_timeout` rises to
+`keep_alive_hard`, as an accepted one's does.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB
@@ -215,7 +217,10 @@ default), and data sent to it but not yet acknowledged by `send_window`.
 With `keep_alive_soft` set, a link that goes quiet, such as one stuck behind a
 full queue, ranks its routes as draining until it is heard again, so requests
 move to another link within `keep_alive_soft` instead of waiting out
-`keep_alive_hard`. Peers take the `[quic]` `stream_receive_window`
+`keep_alive_hard`. Startup refuses a `keep_alive_hard` that would never be
+reached: one longer than `[quic]`'s `idle_timeout`, or than the idle timeout a
+peer link accepted over WebSocket or TCP runs (30s, or `[quic]`'s
+`keep_alive_hard` when that is longer). Peers take the `[quic]` `stream_receive_window`
 like every other connection, so one group stream carries at most about 4 MiB per
 round trip.
 

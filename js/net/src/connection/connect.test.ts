@@ -608,6 +608,7 @@ test("accept reads a qmux session's protocol once the keep-alive waits for its p
 		stale: false,
 		keepAlive() {
 			if (!ready) throw new Error("keep-alive needs the peer's transport parameters; await ready");
+			return true;
 		},
 		staleChanged: () => new Promise(() => {}),
 	});

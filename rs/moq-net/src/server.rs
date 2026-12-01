@@ -1390,8 +1390,8 @@ fn start_keep_alive(server: &Server, paused: &PausedHandshake) {
 	let Some(keep_alive) = server.keep_alive else {
 		return;
 	};
-	if let Err(err) = paused.transport().0.set_keep_alive(keep_alive) {
-		tracing::warn!(%err, "session runs without a keep-alive");
+	if !paused.transport().0.set_keep_alive(keep_alive) {
+		crate::transport::unprobed();
 	}
 }
 
