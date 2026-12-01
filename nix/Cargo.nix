@@ -16176,6 +16176,25 @@ rec {
         ];
 
       };
+      "kodecs-h264" = rec {
+        crateName = "kodecs-h264";
+        version = "0.1.0";
+        edition = "2024";
+        sha256 = "1vlw774hskfkjmv3wy9pv0p199kppf820swyk3gac60s6nvyi3b5";
+        libName = "kodecs_h264";
+        authors = [
+          "The ChromiumOS Authors"
+          "Discord"
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+
+      };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
         version = "0.1.0";
@@ -18532,6 +18551,10 @@ rec {
             "dep:tracing"
             "tokio/net"
           ];
+          "test-support" = [
+            "client"
+            "kio/sim"
+          ];
         };
         resolvedDefaultFeatures = [
           "async"
@@ -18539,6 +18562,7 @@ rec {
           "default"
           "fuzz"
           "serve"
+          "test-support"
         ];
       };
       "moq-auth-fuzz" = rec {
@@ -20119,10 +20143,6 @@ rec {
             packageId = "ebml-iterable";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -20130,6 +20150,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "memchr";
@@ -22526,6 +22550,10 @@ rec {
             packageId = "bitflags 2.13.2";
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+          }
+          {
             name = "libloading";
             packageId = "libloading 0.9.1";
           }
@@ -22618,10 +22646,6 @@ rec {
             packageId = "fast_image_resize";
           }
           {
-            name = "h264-reader";
-            packageId = "h264-reader";
-          }
-          {
             name = "hang";
             packageId = "hang";
           }
@@ -22629,6 +22653,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
           }
           {
             name = "libc";
@@ -59108,6 +59136,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -60591,6 +60641,28 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "std" ];
+          }
+          {
+            name = "futures-task";
+            packageId = "futures-task";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {

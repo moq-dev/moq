@@ -15,28 +15,38 @@ minor up per later API or wire cut, following
 [Versions](/RELEASE.md#versions), including packages that did not change. `@moq/qmux` and the Rust `qmux` crate are
 exempt from that version (`version.json`), so check each against its
 registry by hand: npm already has `@moq/qmux` 0.3.3 and 0.3.4, published
-from moq-dev/web-transport, and 0.3.5 for
-[the release line's credit fix](https://github.com/moq-dev/moq/pull/8808), while `js/qmux` is at 0.3.3. Publishing 0.3.3
+from moq-dev/web-transport, 0.3.5 for
+[the release line's credit fix](https://github.com/moq-dev/moq/pull/8808), and 0.3.6 (2026-11-22, from
+web-transport again), while `js/qmux` is at 0.3.3. Publishing 0.3.3
 fails, and `workspace:^` would resolve `@moq/net`'s dependency to
 web-transport's latest 0.3.x, a different API. `js/qmux` must publish above that;
 the maintainer picks the version (found 2026-11-07 by the API shape audit).
 Recommended 2026-11-12 (/quest-audit): 0.4.0, so a consumer of
 web-transport's `^0.3` never resolves to the new API.
-`kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check: crates.io has
-`kio` 0.6.4, published from the release line while `main` stayed at 0.6.2, and
-`kio-macros` 0.1.0, published from kixel-ai/kio before kio moved back
-([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio's Unreleased
-`MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
+The Rust crate has the same collision: crates.io's newest `qmux` is 0.7.0, published from
+web-transport on 2026-11-23, and `rs/qmux` is also 0.7.0 with an API break against it (`just
+api-diff`, checked 2026-12-01), so `rs/qmux` publishes at 0.8.0 or higher, a minor bump like `@moq/qmux`'s,
+so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. `just version` skips
+exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
+`moq-tokio` and `moq-relay` fail to resolve the path dependency.
+`kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check.
+`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
+0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
+`CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
+against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
+kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
 `kodecs-opus` publishes from moq-dev/kodecs on its own version line; check that the
 `kodecs-opus` version `moq-audio` requires is on crates.io before publishing `moq-audio`.
-Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
-`@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
+Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
+`0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
+trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
+of `@moq/clock`, `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
 placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
-package's Settings page shows it as Expired. Revoke each (`npm trust list`,
-`npm trust revoke --id`) and run `npm trust github @moq/<name> --file
+package's Settings page shows it as Expired. Revoke each existing one (`npm trust list`,
+`npm trust revoke --id`; `@moq/obs` has none yet) and, for all five, run `npm trust github @moq/<name> --file
 release-js.yml --repository moq-dev/moq --environment npm --allow-publish
 --allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer
@@ -316,6 +326,42 @@ candidate:
 - Widen the two-relay smoke above: keep a reader attached through each roll, in both directions
   (last published relay to candidate and back), and check it keeps receiving the same frames
   after the roll and after a withdrawal and return.
+- The 2026-12-01 readiness rehearsal (main `fdfa3c95ea` merged with release `9f19149795`: 344
+  conflicted paths, 209 release-only non-merge commits) found one release-only shipped behavior that
+  main lacked: release's MSF catalog size limit (`98aa7a5763`, 32 MiB), which
+  [moq-dev/moq#10101](https://github.com/moq-dev/moq/pull/10101) forward-ported. Check that the
+  merge keeps that port. For every other release-only fix, it found main already has the behavior,
+  so those conflicts can take main's side. The tests the bullet above names still run on the
+  candidate. All 28 deleted-on-main paths stay deleted.
+  The merge must still keep release's published versions and CHANGELOG entries (such as moq-net
+  0.3.24, moq-relay 0.17.18, `@moq/net` 0.4.8, Kotlin 0.5.3, and kio 0.7.0). It must also delete what
+  merges cleanly but breaks main or duplicates its tests. That covers moq-net's release-only tests,
+  which import main's deleted `mod support`
+  (`rs/moq-net/tests/{announce_allocs,control_stats,fetch_from_feed,idle_cancel_refetch,idle_session,late_lower_group,relay_restart,restart_lingering,stream_credit}.rs`
+  and `rs/moq-net/tests/support/production.rs`). It also covers moq-relay's top-level
+  `rs/moq-relay/tests/{cluster_drain,control_stats}.rs`, which main replaced with
+  `tests/integration/cluster_drain.rs` and `tests/integration/wire_stats.rs`.
+  Most of the moq-net ones have no same-named test under main's `tests/integration/`, so before deleting
+  one, name the main test covering its behavior or port it there. Also delete the API reports for packages main deleted
+  (such as `js/flate/api/` and `js/binary/api/`).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ the cut keeps main's cluster drain. Release's
+  `Restart::Wait` for cluster dials ([f1e8cb6fc9](https://github.com/moq-dev/moq/commit/f1e8cb6fc9),
+  from [moq-dev/moq#6423](https://github.com/moq-dev/moq/pull/6423)) holds a peer on a draining relay
+  until it closes. Main replaced it with `Restart::Handoff`
+  ([moq-dev/moq#8596](https://github.com/moq-dev/moq/pull/8596), whose Decisions record the
+  maintainer's choice) and then deleted `Wait`
+  ([moq-dev/moq#8954](https://github.com/moq-dev/moq/pull/8954)). Under `Handoff`, a peer redials only
+  from a session that is already healthy (up past `backoff.healthy`, 1 s by default) when the
+  GOAWAY arrives; a redial drained before it is healthy waits for the close instead. Session age
+  limits how often a peer redials rather than capping the count: if a redial's GOAWAY arrives
+  after the threshold (such as behind authorization slower than 1 s, while no replacement listens),
+  the peer redials again, at most once per `backoff.healthy`, until the drain deadline. Cluster
+  peers authorize locally in milliseconds, so in practice the GOAWAY arrives promptly, which is the
+  case `tests/integration/cluster_drain.rs` covers with one redial per peer. The merge takes main's `rs/moq-relay/src/cluster.rs`,
+  `rs/moq-tokio/src/connection.rs`, and `doc/bin/relay/cluster.md`, and drops release's
+  `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
+  notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
+  0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
 - The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
   compatibility in its Release gate, which a backport PR still skips (planned by the audit's
   PR). Read both results on the cut PR rather than repeating them by hand.

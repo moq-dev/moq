@@ -46,7 +46,7 @@ placeholder to reserve the name).
 
 | Old name | New name | Child |
 |---|---|---|
-| `k264` | `kodecs-h264` | [k264](/quest/m2/kodecs/k264.md) |
+| `k264` | `kodecs-h264` | done in [moq-dev/moq#10054](https://github.com/moq-dev/moq/pull/10054) |
 | `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
 | `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
 | `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
