@@ -2165,7 +2165,7 @@ impl<R: Route> Conn<R> {
 					// The path delivered it this far behind a later packet, so a gap that deep is
 					// reordering there, not loss. The time threshold still bounds detection.
 					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-					let overtaken = u32::try_from(overtaken).unwrap_or(u32::MAX);
+					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
 					self.path.reordering = cmp::max(self.path.reordering, overtaken);
 				}
 			}
@@ -5197,6 +5197,14 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// The most a late ACK raises a path's packet threshold to; a configured threshold may start higher
+///
+/// Past it, a gap is left to the time threshold. Uncapped, one packet the peer acknowledges late,
+/// or a path that delivers a burst late, could raise the threshold past the packets a congestion
+/// window holds, where packet threshold detection never fires and every loss waits out 9/8 RTT.
+/// 20 is Cloudflare quiche's `MAX_PACKET_THRESHOLD`: about a 30 KB window at a 1,500-byte MTU.
+const MAX_REORDERING: u32 = 20;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;

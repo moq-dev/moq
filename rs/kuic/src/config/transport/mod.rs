@@ -95,8 +95,8 @@ pub struct Config {
 	pub(crate) send_fairness: bool,
 
 	/// Reordering in packet number space before FACK style loss detection considers a packet
-	/// lost, until a late ACK shows the path reorders farther and raises it there. Should not be
-	/// less than 3, the default, per RFC 5681.
+	/// lost, until a late ACK shows the path reorders farther and raises it there, to at most 20.
+	/// Should not be less than 3, the default, per RFC 5681.
 	pub(crate) packet_threshold: u32,
 
 	/// Maximum reordering in time space before time based loss detection considers a packet lost,

@@ -59,8 +59,8 @@ pub(super) struct PathData {
 	pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
 	pub(super) in_flight: InFlight,
 	/// How far past a packet an acknowledgement may reach before the packet counts as lost: the
-	/// configured packet threshold, raised to the farthest reordering a late ACK showed here
-	/// (RFC 9002 section 6.1.1)
+	/// configured packet threshold, raised to the farthest reordering a late ACK showed here, up
+	/// to `MAX_REORDERING` (RFC 9002 section 6.1.1)
 	pub(super) reordering: u32,
 	/// Number of the first packet sent on this path
 	///
