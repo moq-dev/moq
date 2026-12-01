@@ -120,77 +120,131 @@ async fn a_relay_keeps_the_subscription_a_pending_fetch_rides() {
 	);
 }
 
+/// A publisher paused after group 0's first frame, with group 1 whole, behind a relay, and a
+/// viewer behind that relay whose fetch of group 0 rode the relay's upstream subscription into
+/// the paused group and read that frame.
+struct Paused {
+	track: moq_net::track::Producer,
+	group: moq_net::group::Producer,
+	relay: moq_net::origin::Producer,
+	viewer: moq_net::group::Consumer,
+	_sessions: [support::harness::MockPair; 2],
+}
+
+impl Paused {
+	async fn new() -> Self {
+		let version: Version = "moq-lite-07-wip".parse().unwrap();
+
+		let publisher = produce_origin(1);
+		let route = publisher
+			.route("bcast", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let track = route
+			.broadcast()
+			.create_track(
+				"tail",
+				moq_net::track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(None),
+			)
+			.unwrap();
+		route.announce().unwrap();
+		let group = track.append_group(Frame::new(at(0), b"paused".as_slice())).unwrap();
+		track
+			.append_group(Frame::new(at(1), b"whole".as_slice()))
+			.unwrap()
+			.finish()
+			.unwrap();
+
+		let relay = produce_origin(2);
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(relay.clone());
+		let upstream = connect_mock(options).await;
+
+		let client = produce_origin(3);
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(relay.consume());
+		options.client_subscribe = Some(client.clone());
+		let downstream = connect_mock(options).await;
+
+		let viewer = follow(&client).await;
+		let mut viewer = kio::clock::timeout(TIMEOUT, viewer.track("tail").unwrap().fetch_group(0, None))
+			.await
+			.expect("the paused group never arrived")
+			.unwrap();
+		let frame = kio::clock::timeout(TIMEOUT, viewer.read_frame())
+			.await
+			.expect("the paused group's frame never arrived")
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.payload.as_ref(), b"paused");
+
+		Self {
+			track,
+			group,
+			relay,
+			viewer,
+			_sessions: [upstream, downstream],
+		}
+	}
+
+	/// Group `key`, fetched by a reader on the relay itself that never reads it.
+	async fn hold(&self, key: u64) -> moq_net::group::Consumer {
+		let local = follow(&self.relay).await;
+		kio::clock::timeout(TIMEOUT, local.track("tail").unwrap().fetch_group(key, None))
+			.await
+			.expect("the relay never handed out the group")
+			.unwrap()
+	}
+}
+
+/// Wait for the relay to cancel its upstream subscription to `track`.
+async fn cancelled(track: &moq_net::track::Producer, why: &str) {
+	kio::clock::timeout(TIMEOUT, support::unwanted(track.demand()))
+		.await
+		.expect(why)
+		.unwrap();
+}
+
 /// A paused publisher's open group holds the relay's upstream subscription only while that
 /// group has readers: a reader of another group in the same track never keeps it.
 #[kio::test]
 async fn a_relay_releases_a_paused_group_once_its_readers_leave() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
-
-	// Group 0 stays open, its publisher paused after one frame; group 1 is whole.
-	let publisher = produce_origin(1);
-	let route = publisher
-		.route("bcast", moq_net::origin::RouteOptions::hidden())
-		.unwrap();
-	let track = route
-		.broadcast()
-		.create_track(
-			"tail",
-			moq_net::track::Info::default()
-				.with_timescale(moq_net::Timescale::MILLI)
-				.with_max_age(None),
-		)
-		.unwrap();
-	route.announce().unwrap();
-	let _paused = track.append_group(Frame::new(at(0), b"paused".as_slice())).unwrap();
-	track
-		.append_group(Frame::new(at(1), b"whole".as_slice()))
-		.unwrap()
-		.finish()
-		.unwrap();
-
-	let relay = produce_origin(2);
-	let mut options = MockConnectOptions::new(version);
-	options.server_publish = Some(publisher.consume());
-	options.client_subscribe = Some(relay.clone());
-	let _upstream = connect_mock(options).await;
-
-	let client = produce_origin(3);
-	let mut options = MockConnectOptions::new(version);
-	options.server_publish = Some(relay.consume());
-	options.client_subscribe = Some(client.clone());
-	let _downstream = connect_mock(options).await;
-
-	// The viewer's fetch rides the relay's upstream subscription into the paused group.
-	let viewer = follow(&client).await;
-	let mut paused = kio::clock::timeout(TIMEOUT, viewer.track("tail").unwrap().fetch_group(0, None))
-		.await
-		.expect("the paused group never arrived")
-		.unwrap();
-	let frame = kio::clock::timeout(TIMEOUT, paused.read_frame())
-		.await
-		.expect("the paused group's frame never arrived")
-		.unwrap()
-		.unwrap();
-	assert_eq!(frame.payload.as_ref(), b"paused");
-
-	// A reader of the other group, on the relay itself, keeps the track wanted there.
-	let local = follow(&relay).await;
-	let _other = kio::clock::timeout(TIMEOUT, local.track("tail").unwrap().fetch_group(1, None))
-		.await
-		.expect("the whole group never arrived")
-		.unwrap();
-
+	let paused = Paused::new().await;
+	let _other = paused.hold(1).await;
 	assert!(
-		track.demand().wanted(),
+		paused.track.demand().wanted(),
 		"the relay cut the paused group while the viewer still read it"
 	);
 
 	// The paused group's only reader leaves, so the relay cancels upstream.
-	drop(paused);
-	kio::clock::timeout(TIMEOUT, support::unwanted(track.demand()))
-		.await
-		.expect("the relay kept the upstream subscription for a group nobody reads")
-		.unwrap();
+	drop(paused.viewer);
+	cancelled(
+		&paused.track,
+		"the relay kept the upstream subscription for a group nobody reads",
+	)
+	.await;
+}
+
+/// A paused group that finishes upstream holds the relay's upstream subscription no longer,
+/// though a reader still holds it: nothing more arrives for it.
+#[kio::test]
+async fn a_relay_releases_a_held_group_once_it_finishes() {
+	let paused = Paused::new().await;
+	let _slow = paused.hold(0).await;
+	drop(paused.viewer);
+	assert!(
+		paused.track.demand().wanted(),
+		"the relay cut the paused group while a reader still held it"
+	);
+
+	paused.group.finish().unwrap();
+	cancelled(
+		&paused.track,
+		"the relay kept the upstream subscription for a finished group",
+	)
+	.await;
 }
 
 async fn follow(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Consumer {

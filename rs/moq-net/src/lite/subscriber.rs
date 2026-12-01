@@ -15664,16 +15664,6 @@ fn withdrawn(serve: &TrackServe, waiter: &kio::Waiter) -> bool {
 		.is_some_and(|route| route.poll_closed(waiter).is_ready())
 }
 
-/// Whether `group` is open and has readers, registering `waiter` for when either changes.
-fn still_read(group: &mut group::Demand, waiter: &kio::Waiter) -> bool {
-	while let Poll::Ready(wanted) = group.poll_wanted_changed(waiter) {
-		if !wanted.unwrap_or(false) {
-			return false;
-		}
-	}
-	true
-}
-
 /// An answered TRACK stream, kept open as interest in the track: the publisher holds the
 /// track for us until we FIN it, which dropping this does. Held until the SUBSCRIBE that
 /// follows has its first response, or until nobody wants this copy, so demand never
@@ -15726,9 +15716,9 @@ struct ServeLoop {
 	/// that one is on the wire.
 	deferred: bool,
 	/// History groups the subscription is still delivering to their own readers when
-	/// nothing asks for it any more: its cancel waits until they close or those readers
-	/// leave, since it would cut them mid-stream.
-	draining: Vec<group::Demand>,
+	/// nothing asks for it any more: its cancel waits until each is final or owed to no
+	/// reader, since it would cut them mid-stream.
+	draining: Vec<group::Handle>,
 }
 
 #[expect(
@@ -16112,12 +16102,13 @@ impl ServeLoop {
 		pref.is_none() && self.range_fills.ask.is_empty()
 	}
 
-	/// Whether the active subscription is still delivering a history group that has readers,
-	/// within the history the copy reached, which cancelling it would cut: such a read
-	/// leaves the demand once the copy reached it, but waits on the stream already
-	/// arriving. Only the group's own readers count, so a reader elsewhere in the track never
-	/// holds the subscription for it. Keeps those groups in `draining`. Costs the groups the
-	/// cache holds in what the subscription feeds.
+	/// Whether the active subscription is still delivering an open history group owed to a
+	/// reader, within the history the copy reached, which cancelling it would cut: such a
+	/// read leaves the demand once the copy reached it, but waits on the stream already
+	/// arriving. Only the group's own readers count, a cursor that admits it but has not
+	/// picked it up yet included, so a reader elsewhere in the track never holds the
+	/// subscription for it. Keeps those groups in `draining`. Costs the groups the cache
+	/// holds in what the subscription feeds.
 	fn drains(&mut self) -> bool {
 		self.draining.clear();
 		let Sub::Active(active) = &self.sub else {
@@ -16131,8 +16122,7 @@ impl ServeLoop {
 			track::Fed::Groups(fed) => fed,
 		};
 		for run in fed.overlapping(&(0..reached)) {
-			let groups = self.serving.group_demands(run.start..run.end.min(reached));
-			self.draining.extend(groups.into_iter().filter(group::Demand::wanted));
+			(self.draining).extend(self.serving.owed_groups(run.start..run.end.min(reached)));
 		}
 		!self.draining.is_empty()
 	}
@@ -16765,10 +16755,10 @@ impl ServeLoop {
 						}
 					}
 
-					// A cancel waiting on the history groups still arriving goes once each closes or
-					// its readers leave.
+					// A cancel waiting on the history groups still arriving goes once each is final
+					// or owed to no reader.
 					if !self.draining.is_empty() {
-						self.draining.retain_mut(|group| still_read(group, waiter));
+						(self.draining).retain(|group| group.poll_released(waiter).is_pending());
 						if self.draining.is_empty() {
 							let pref = self.serving.subscription();
 							if let Err(err) = self.begin(serve, pref) {
