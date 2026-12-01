@@ -670,7 +670,7 @@ mod tests {
 
 		let track = broadcast.create_track("video", info).unwrap();
 		for sequence in 0..groups {
-			let group = media_group(&track, Open::Create, testing::frames(sequence * frames, frames));
+			let group = media_group(&track, Open::Append, testing::frames(sequence * frames, frames));
 			group.finish().unwrap();
 		}
 
@@ -722,7 +722,7 @@ mod tests {
 		}
 
 		for sequence in 0..3 {
-			let group = media_group(&source._track, Open::Create, frames(sequence * 5, 5));
+			let group = media_group(&source._track, Open::Append, frames(sequence * 5, 5));
 			let timestamps: Vec<_> = (0..5).map(|index| (sequence * 5 + index) * FRAME).collect();
 			group.finish().unwrap();
 
@@ -1158,7 +1158,7 @@ mod tests {
 		let source_fetches = source._track.requests();
 		// The live edge, left open: a live encode that opened its copy would hold the session
 		// until it ends, which it never does here.
-		let live = media_group(&source._track, Open::Create, frames(9, 1));
+		let live = media_group(&source._track, Open::Create(&source_fetches), frames(9, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -1330,7 +1330,7 @@ mod tests {
 		let mut rung = subscribe(&consumer, "video/120p").await;
 		let mut catalogs =
 			moq_mux::catalog::hang::Consumer::<()>::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 		let mut output = rung.recv_group().await.unwrap().expect("the rung's first group");
 
 		// The source ends its catalog while its media is still mid-group.
@@ -1810,7 +1810,7 @@ mod tests {
 	#[tokio::test]
 	async fn retirement_rides_out_an_open_live_group() {
 		let mut source = source_catalog(320, 240);
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -2152,7 +2152,7 @@ mod tests {
 		let _source_fetches = source._track.requests();
 
 		// Two frames, so the output's largest moves once both are encoded.
-		let group = media_group(&source._track, Open::Create, frames(0, 2));
+		let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -2228,7 +2228,7 @@ mod tests {
 			// demand for as long as the caller holds it and nothing else serves it.
 			let _source_fetches = source._track.requests();
 
-			let group = media_group(&source._track, Open::Create, frames(0, 2));
+			let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 			let config = Config {
 				ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -2272,7 +2272,7 @@ mod tests {
 
 			// Queue the next source group first, so it is waiting for the live
 			// path by the time it sees the demand go.
-			let _next = media_group(&source._track, Open::Create, frames(2, 1));
+			let _next = media_group(&source._track, Open::Append, frames(2, 1));
 			drop(fetching);
 
 			// Race the two outcomes rather than bound the wait: the decoder and
@@ -2372,7 +2372,7 @@ mod tests {
 		assert!(max.is_some(), "the feed asks for its publisher's history");
 
 		// The live path opens output group 0 on the source's first frame.
-		let lost = media_group(&source._track, Open::Create, frames(0, 2));
+		let lost = media_group(&source._track, Open::Append, frames(0, 2));
 		let rung = consumer.track("video/120p").unwrap();
 		let mut edge = rung.clone();
 		while edge.largest().await.map(|position| (position.group, position.frame)) != Some((0, 1)) {}
@@ -2389,7 +2389,7 @@ mod tests {
 		assert!(partial.await.is_err(), "the lost group was finished short");
 
 		// The next group arrives whole.
-		let next = media_group(&source._track, Open::Create, frames(2, 2));
+		let next = media_group(&source._track, Open::Append, frames(2, 2));
 		next.finish().unwrap();
 
 		loop {
@@ -3061,7 +3061,7 @@ mod tests {
 			let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
 
 			let mut rung = subscribe(&consumer, "video/120p").await;
-			let group = media_group(&source._track, Open::Create, frames(0, 1));
+			let group = media_group(&source._track, Open::Append, frames(0, 1));
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),

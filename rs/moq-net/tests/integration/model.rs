@@ -28,7 +28,7 @@ fn origin_front_serves_media_with_only_explicit_polls() {
 		)
 		.unwrap();
 	let group = track
-		.create_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"media"))
+		.append_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"media"))
 		.unwrap();
 	group.finish().unwrap();
 	broadcast.announce().unwrap();

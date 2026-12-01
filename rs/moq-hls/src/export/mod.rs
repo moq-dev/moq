@@ -714,7 +714,7 @@ mod tests {
 	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {
 		let mut buf = bytes::BytesMut::new();
 		frame.encode(&mut buf).unwrap();
-		track.create_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
+		track.append_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
 	}
 
 	/// A millisecond track: the frames written here carry timestamps.
@@ -4306,7 +4306,7 @@ mod tests {
 				.collect();
 			let bytes = muxer.fragment(sequence as u32, &frames, None).unwrap();
 			track
-				.create_group(Frame::new(frames[0].timestamp, bytes))
+				.append_group(Frame::new(frames[0].timestamp, bytes))
 				.unwrap()
 				.finish()
 				.unwrap();

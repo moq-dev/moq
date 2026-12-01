@@ -753,8 +753,6 @@ export namespace Track {
 		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
-		createFrame(info: Frame.Info): Frame.Producer;
-		createGroup(frame: Group.Frame): Group.Producer;
 		info(): Promise<Track.Info>;
 		readonly name: string;
 		requests(): Track.Requests;
@@ -829,10 +827,8 @@ export namespace Track {
 		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
-		createFrame(info: Frame.Info): Frame.Producer;
-		createGroup(frame: Group.Frame): Group.Producer;
 		demand(): Track.Demand;
-		dropGroups(start: bigint, end: bigint, error: Error): void;
+		dropTo(end: bigint, error: Error): void;
 		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
@@ -841,7 +837,7 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		requests(): Track.Requests;
-		skipGroups(start: bigint, end: bigint): void;
+		skipTo(end: bigint): void;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		get timescale(): Time.Timescale | null | undefined;
@@ -863,8 +859,12 @@ export namespace Track {
 	export class Requests {
 		[Symbol.dispose](): void;
 		close(): void;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
+		dropGroups(start: bigint, end: bigint, error: Error): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
+		skipGroups(start: bigint, end: bigint): void;
 	}
 	export type Start = bigint | {
 		live: Track.Live;

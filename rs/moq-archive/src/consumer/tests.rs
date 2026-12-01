@@ -212,7 +212,7 @@ async fn a_recording_round_trips() {
 		let pts = |index: u64| Timestamp::from_millis(sequence * 10_000 + index).unwrap();
 		let payload = |index: u64| Bytes::from(vec![sequence as u8, index as u8, 0xff]);
 		let mut group = video
-			.create_group(moq_net::frame::Frame::new(pts(0), payload(0)))
+			.append_group(moq_net::frame::Frame::new(pts(0), payload(0)))
 			.unwrap();
 		for index in 1..3 {
 			group
@@ -222,7 +222,7 @@ async fn a_recording_round_trips() {
 		group.finish().unwrap();
 		sleep(Duration::from_millis(10)).await;
 	}
-	log.create_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), "a"))
+	log.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), "a"))
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -758,7 +758,7 @@ async fn a_re_added_track_replays_both_runs() {
 		for sequence in sequences {
 			let pts = Timestamp::from_millis(sequence * 1000).unwrap();
 			track
-				.create_group(moq_net::frame::Frame::new(pts, format!("run{run}/{sequence}")))
+				.append_group(moq_net::frame::Frame::new(pts, format!("run{run}/{sequence}")))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -1296,7 +1296,7 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	let write = |sequence: u64| {
 		let pts = Timestamp::from_millis(sequence * 1000).unwrap();
 		video
-			.create_group(moq_net::frame::Frame::new(pts, Bytes::from(format!("{sequence}"))))
+			.append_group(moq_net::frame::Frame::new(pts, Bytes::from(format!("{sequence}"))))
 			.unwrap()
 			.finish()
 			.unwrap();

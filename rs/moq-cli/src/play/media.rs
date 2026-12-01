@@ -2110,8 +2110,7 @@ mod tests {
 		for index in 110..120 {
 			let packet = packet(index, 0.5);
 			if lost && index == 110 {
-				// Created rather than appended, so nothing declares the starts between it and the
-				// marker skipped: a group there may have been lost.
+				// A group there was lost, which no append declares skipped.
 				let mut buf = bytes::BytesMut::new();
 				hang::container::Frame {
 					timestamp: packet.timestamp,
@@ -2119,9 +2118,7 @@ mod tests {
 				}
 				.encode(&mut buf)
 				.unwrap();
-				track
-					.create_group(Frame::new(packet.timestamp, buf.freeze()))
-					.unwrap()
+				super::super::fake::create_after_loss(&track, Frame::new(packet.timestamp, buf.freeze()))
 					.finish()
 					.unwrap();
 			} else {

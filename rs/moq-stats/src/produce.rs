@@ -41,9 +41,9 @@ pub struct Config {
 	/// nest under a shared region key. An empty path is treated as unset.
 	/// Default none.
 	pub node: Option<Path>,
-	/// How long the publish task waits between drains. Default 1s. Non-zero:
-	/// it is the timescale of every track's group numbers, so a track opens at
-	/// most one group per interval.
+	/// How long the publish task waits between drains. Default 1s. At least a
+	/// millisecond: group numbers are wall-clock milliseconds, so a track opens at
+	/// most one group per interval and two drains never share a group number.
 	pub interval: Duration,
 	/// How many leading broadcast-path segments to use as a bucket key, each
 	/// bucket a [`bucket_track`](crate::bucket_track) on the node's broadcast.
@@ -182,11 +182,12 @@ impl Producer {
 	/// so the caller decides what a panic in it ends. With no origin the producer
 	/// is a no-op: its registry is disabled and the publisher returns at once.
 	///
-	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero, and
-	/// [`Error::InvalidPrefix`](crate::Error::InvalidPrefix) if `config.prefix` is no broadcast path.
+	/// Returns [`Error::ShortInterval`](crate::Error::ShortInterval) if `config.interval` is under a
+	/// millisecond, and [`Error::InvalidPrefix`](crate::Error::InvalidPrefix) if `config.prefix` is no
+	/// broadcast path.
 	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
-		if config.interval.is_zero() {
-			return Err(crate::Error::ZeroInterval);
+		if config.interval < Duration::from_millis(1) {
+			return Err(crate::Error::ShortInterval);
 		}
 		let Config {
 			origin,
@@ -553,11 +554,12 @@ impl<V: Serialize> Serialize for Frame<V> {
 }
 
 /// Writes encoded snapshots, starting each group at its drain's timestamp (see
-/// [`Stamp`]). A recreated track (an on-demand track asked for again) opens in a
-/// later interval than its predecessor's last group, so it resumes past any group
-/// a subscriber has cached, with nothing kept for names that left. A track opens
-/// at most one group per interval: a snapshot due in an interval that already has
-/// one waits for the next.
+/// [`Stamp`]). A recreated track (an on-demand track asked for again) opens past
+/// its predecessor's last group, so it resumes past any group a subscriber has
+/// cached, and drops what it holds below its first group rather than skipping it:
+/// a relay may still serve the predecessor's groups there. A track opens at most
+/// one group per interval: a snapshot due in an interval that already has one
+/// waits for the next.
 ///
 /// The interval rule is why this wraps the encoder rather than a
 /// `moq_json::snapshot::Producer`, which opens a group whenever the encoder asks.
@@ -569,8 +571,9 @@ struct Snapshot<T> {
 	largest: Option<u64>,
 	/// The interval the newest group opened in, which the next group has to pass.
 	opened: Option<u64>,
-	/// The track's name is new, so nothing comes before its first group, and it says so.
-	fresh: bool,
+	/// Whether an earlier track may have published under this name, so the first group drops
+	/// the keys below it: see [`Output::adopt`].
+	recreated: bool,
 	deltas: bool,
 	/// The newest snapshot payload written, and what the last update wrote
 	/// (zero when nothing). Bench builds only.
@@ -589,22 +592,12 @@ impl<T: Serialize> Snapshot<T> {
 			group: None,
 			largest: None,
 			opened: None,
-			fresh: false,
+			recreated: false,
 			#[cfg(feature = "bench")]
 			held: 0,
 			#[cfg(feature = "bench")]
 			wrote: 0,
 		}
-	}
-
-	/// Declare every start below the first group skipped, for a track whose name no earlier
-	/// run used: a reader then knows the first group it reads opens the track
-	/// ([`moq_net::track::Subscriber::is_skipped`]). A reader the skip hasn't reached, in
-	/// flight or forgotten by this relay's cache, reads the first group as a later one, so
-	/// a meter that bills a run from zero only on its first group never counts it twice.
-	fn fresh(mut self) -> Self {
-		self.fresh = true;
-		self
 	}
 
 	/// Write one frame, stamped by its drain. `Some(len)` is the payload written; `None`
@@ -663,16 +656,14 @@ impl<T: Serialize> Snapshot<T> {
 			if let Some(group) = self.group.take() {
 				group.finish_at(start)?;
 			}
-			// Appending the first group skips every start below it, which only a fresh name may
-			// claim; otherwise it is created, and later appends skip from it.
-			let group = match self.fresh || self.largest.is_some() {
-				true => self
-					.track
-					.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
-				false => self
-					.track
-					.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
-			};
+			// An append skips what it leaves below, which would contradict a relay still serving
+			// an earlier track's group there; a drop leaves the relay's copy readable.
+			if self.recreated && self.opened.is_none() {
+				self.track.drop_to(start, moq_net::StreamError::NotFound);
+			}
+			let group = self
+				.track
+				.append_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
 			self.group = Some(group);
 			self.largest = Some(start);
 			self.opened = Some(stamp.group);
@@ -753,16 +744,23 @@ impl<V: Serialize> Output<V> {
 		))
 	}
 
-	/// Publish on the track `request` asked for, or create `name` without one.
+	/// Publish on the track `request` asked for, or create `name` without one: an on-demand
+	/// track whose name an earlier hold, of this publisher or one before it, may have published
+	/// under. Its first group drops the keys below it, and opens past `retired`, the newest group
+	/// a hold of the name this drain released wrote.
 	fn adopt(
 		broadcast: &broadcast::Producer,
 		name: &str,
 		request: Option<track::Request>,
+		retired: Option<u64>,
 	) -> Result<Self, moq_net::Error> {
-		match request {
-			Some(request) => Ok(Self::new(request.accept(info()))),
-			None => Self::create(broadcast, name),
-		}
+		let mut output = match request {
+			Some(request) => Self::new(request.accept(info())),
+			None => Self::create(broadcast, name)?,
+		};
+		output.snapshot.recreated = true;
+		output.snapshot.largest = retired;
+		Ok(output)
 	}
 
 	fn new(track: track::Producer) -> Self {
@@ -866,6 +864,11 @@ struct NodePublisher {
 	prefixes: HashMap<String, PrefixTrack>,
 	/// Each live bucket's track, keyed by bucket.
 	buckets: HashMap<String, BucketTrack>,
+	/// The newest group of each presence or prefix track this drain released, keyed by name: a
+	/// hold of the name adopted in the same drain shares its timestamp, so it waits a drain
+	/// rather than reuse the group. Later drains stamp later milliseconds, so it is cleared on
+	/// each.
+	retired: HashMap<String, u64>,
 }
 
 /// One cumulative value per tier: the readouts of entries that ended, plus
@@ -1121,7 +1124,7 @@ impl BucketTrack {
 			.ok_or(moq_net::Error::Duplicate)?;
 		Ok(Self {
 			name,
-			snapshot: Snapshot::new(track, config()).fresh(),
+			snapshot: Snapshot::new(track, config()),
 			body: BucketBody {
 				epoch,
 				tiers: Frame::default(),
@@ -1319,6 +1322,7 @@ impl NodePublisher {
 			presence: HashMap::new(),
 			prefixes: HashMap::new(),
 			buckets,
+			retired: HashMap::new(),
 		})
 	}
 
@@ -1455,8 +1459,13 @@ impl NodePublisher {
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
 		// Drop the unwanted before adopting, so a reader that joined as one dropped is
 		// served again by this very drain.
-		self.presence.retain(|_, track| !track.output.unwanted());
-		self.prefixes.retain(|_, track| !track.output.unwanted());
+		self.retired.clear();
+		let presence = self.presence.extract_if(|_, track| track.output.unwanted());
+		let released = presence.map(|(_, track)| (track.name, track.output.snapshot.largest));
+		let prefixes = self.prefixes.extract_if(|_, track| track.output.unwanted());
+		let released = released.chain(prefixes.map(|(_, track)| (track.name, track.output.snapshot.largest)));
+		self.retired
+			.extend(released.filter_map(|(name, largest)| Some((name, largest?))));
 
 		// Pop everything queued, keeping one request per name so each track is
 		// built from an actual request.
@@ -1499,7 +1508,8 @@ impl NodePublisher {
 			return;
 		}
 		let name = presence_track(&label);
-		let output = match Output::adopt(self.route.broadcast(), &name, request) {
+		let retired = self.retired.get(&name).copied();
+		let output = match Output::adopt(self.route.broadcast(), &name, request, retired) {
 			Ok(output) => output,
 			Err(err) => {
 				tracing::warn!(?err, name, "stats: failed to adopt presence track");
@@ -1535,7 +1545,8 @@ impl NodePublisher {
 			return;
 		}
 		let name = prefix_track(&path);
-		let output = match Output::adopt(self.route.broadcast(), &name, request) {
+		let retired = self.retired.get(&name).copied();
+		let output = match Output::adopt(self.route.broadcast(), &name, request, retired) {
 			Ok(output) => output,
 			Err(err) => {
 				tracing::warn!(?err, name, "stats: failed to adopt prefix track");
@@ -1724,9 +1735,11 @@ mod tests {
 	}
 
 	#[test]
-	fn a_zero_interval_is_refused() {
+	fn an_interval_under_a_millisecond_is_refused() {
 		let built = Producer::new(Config::new().with_interval(Duration::ZERO));
-		assert!(matches!(built, Err(crate::Error::ZeroInterval)));
+		assert!(matches!(built, Err(crate::Error::ShortInterval)));
+		let built = Producer::new(Config::new().with_interval(Duration::from_micros(999)));
+		assert!(matches!(built, Err(crate::Error::ShortInterval)));
 	}
 
 	/// A group closed because the next one starts ends where that one begins, so a
@@ -1862,6 +1875,8 @@ mod tests {
 			let broadcast = consumer.request(".stats/node", None).await.unwrap();
 			let name = presence_track(moq_net::Path::from_static("room"));
 			let mut previous = None;
+			// The earlier hold's first group, which it finished.
+			let mut earlier = None;
 			for (reading, delta) in [(40, 11), (1_000, 7)] {
 				store(reading);
 				let track = broadcast.track(&name).unwrap();
@@ -1873,6 +1888,33 @@ mod tests {
 				let group = pumping(&mut drain, cursor.recv_group()).await.unwrap().unwrap();
 				if let Some(old) = previous {
 					assert!(group.start > old, "re-hold must have a fresh group identity");
+				}
+				// lite-06 carries a drop as OLD, which no history reader is owed.
+				if let Some(old) = earlier.replace(group.start)
+					&& version.to_string() != "moq-lite-06"
+				{
+					// The edge still caches the earlier hold's finished groups. The re-hold drops
+					// the keys below its first group rather than skipping them, so a history reader
+					// still gets one, and no skip contradicts it.
+					let history = track::Subscription::default().with_ranges([track::Range {
+						start: track::Start::Time(old),
+						order: track::Order::Ascending,
+						..Default::default()
+					}]);
+					let mut ordered = pumping(&mut drain, broadcast.track(&name).unwrap().subscribe(history))
+						.await
+						.unwrap()
+						.ordered();
+					let item = match pumping(&mut drain, ordered.next_item()).await.unwrap().unwrap() {
+						track::Item::Group(cached) => format!("group {}", cached.start),
+						track::Item::Gap { range, error, .. } => format!("gap {range:?} {error}"),
+						_ => "another item".to_string(),
+					};
+					assert_eq!(
+						item,
+						format!("group {old}"),
+						"{version}: the earlier hold's cached group"
+					);
 				}
 				drop(group);
 				drop(cursor);
@@ -3072,6 +3114,47 @@ mod tests {
 			tokio::task::yield_now().await;
 		}
 		assert_eq!(tick(), 0, "reclaimed");
+
+		// A hold of the name adopted in the drain that released it, as when a reader joins just
+		// as the drain drops the track, shares that drain's timestamp: it opens no group there,
+		// rather than reuse the released hold's identity.
+		let label = moq_net::Path::from_static("");
+		let last = drain.node.retired[&presence_track(label.clone())];
+		let mut stamp = drain.stamp(kio::clock::now());
+		stamp.timestamp = Timestamp::from_millis(last).unwrap();
+		drain.node.adopt_presence(&drain.report, label.clone(), None, stamp);
+		let held = &drain.node.presence[&label].output.snapshot;
+		assert_eq!((held.largest, held.opened), (Some(last), None), "no group yet");
+
+		// The next drain opens its group, and drops rather than skips the keys below it, where a
+		// relay may still serve the released hold's groups.
+		let history = track::Subscription::default().with_ranges([track::Range {
+			start: track::Start::Time(0),
+			order: track::Order::Ascending,
+			..Default::default()
+		}]);
+		let mut reader = broadcast
+			.track(&presence_track(label.clone()))
+			.expect("track")
+			.subscribe(history)
+			.await
+			.expect("subscribe")
+			.ordered();
+		tokio::time::advance(Duration::from_secs(1)).await;
+		drain.collect();
+		drain.publish(kio::clock::now());
+		let first = drain.node.presence[&label].output.snapshot.largest.expect("a group");
+		assert!(first > last);
+		let mut items = Vec::new();
+		for _ in 0..2 {
+			let item = kio::clock::timeout(Duration::from_secs(10), reader.next_item()).await;
+			items.push(match item.expect("an item").unwrap().unwrap() {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {}..{} {error}", range.start, range.end),
+				_ => "another item".to_string(),
+			});
+		}
+		assert_eq!(items, [format!("gap 0..{first} not found"), format!("group {first}")]);
 	}
 
 	/// Every label is held, whichever bucket it falls in.

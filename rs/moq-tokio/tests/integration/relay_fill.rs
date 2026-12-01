@@ -255,7 +255,7 @@ async fn relay() -> anyhow::Result<()> {
 		)
 		.expect("a free name");
 	for sequence in 0..GROUPS {
-		let group = track.create_group(Frame::new(
+		let group = track.append_group(Frame::new(
 			Timestamp::from_millis(sequence * 1000)?,
 			format!("group {sequence}").into_bytes(),
 		))?;
@@ -399,7 +399,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 		let time = Timestamp::from_millis(start)?;
 		let mut group = match append {
 			true => track.append_group(Frame::new(time, b"x".to_vec()))?,
-			false => track.create_group(Frame::new(time, b"x".to_vec()))?,
+			false => track.append_group(Frame::new(time, b"x".to_vec()))?,
 		};
 		for frame in 1..frames {
 			group.write_frame(Frame::new(Timestamp::from_millis(start + frame)?, b"x".to_vec()))?;

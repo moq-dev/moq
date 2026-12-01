@@ -459,7 +459,7 @@ export function retry(err: unknown): Retry {
  * A group was created at a start its track declared skipped.
  *
  * A skip says the start will never be produced, so it is final. See the track producer's
- * `skipGroups`. Mirrors the Rust `Error::Skipped`.
+ * `skipTo` and its `Requests.skipGroups`. Mirrors the Rust `Error::Skipped`.
  *
  * @public
  */

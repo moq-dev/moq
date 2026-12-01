@@ -1074,7 +1074,7 @@ mod tests {
 
 		// A truncated varint where the legacy frame's timestamp belongs.
 		let group = track
-			.create_group(moq_net::frame::Frame::new(
+			.append_group(moq_net::frame::Frame::new(
 				Timestamp::from_micros(0).unwrap(),
 				Bytes::from_static(&[0xFF]),
 			))
