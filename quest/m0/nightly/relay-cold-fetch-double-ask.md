@@ -6,6 +6,8 @@ A lite-07 fetch through a relay whose copy of the track is still cold asks the u
 
 ## Plan
 
+Decided 2026-12-01 (maintainer, /quest-run): ✅ count the establishing SUBSCRIBE's own ranges as fed, so a cold relay asks upstream once per group, as moq-dev/moq#9889's older-group test already promises (rejected: accept the extra fill and loosen the bench).
+
 Found in the 11-30 Nightly ([run 46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170)); bisected to [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889) (`91599df5d7` good, `1db84f856e` bad). It still fails on `main` at `ffeff63f93`:
 
 ```
@@ -18,9 +20,3 @@ What a debug print in the lite subscriber showed: the bench's first round, a vie
 The likely cause: while the relay's subscription is still establishing without demand, `TrackServe::poll` (`rs/moq-net/src/lite/subscriber.rs`, the `fed` match) sets the copy's feed to `Fed::none()`. `TrackState::bounded_misses` (`rs/moq-net/src/model/track/miss.rs`) then judges the fetched group a miss at once and asks a fill, even though the establishing `SUBSCRIBE` names that group. The older-group test passes because the copy there already knows a newer group.
 
 Confirm that, then let the establishing request's own ranges count as fed while it opens. If subscribe accounting changes, run the `verify-subscribe` skill's model.
-
-## Waiting
-
-- Maintainer: how should a cold relay's fetch of the newest group reach upstream?
-  - Count the establishing SUBSCRIBE's ranges as fed (Recommended) - one request per group, as #9889's older-group test already promises
-  - Accept the extra fill and change the bench to expect one extra request per cold track - keeps the engine as is, at one wasted upstream request per cold fetch
