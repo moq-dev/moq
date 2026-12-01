@@ -75,11 +75,13 @@ pub struct Config {
 	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
 	/// on, so a lost PING and its probe land before either times out, and it follows a peer
 	/// that advertises a shorter timeout than ours. Without an idle timeout it uses the
-	/// default idle timeout instead.
+	/// default idle timeout instead. A negotiated timeout counts as no less than three probe
+	/// timeouts, the least the idle timer waits (RFC 9000 section 10.1), so a peer advertising
+	/// a tiny one draws no more PINGs than the path's round trip allows.
 	///
 	/// An explicit interval wins, for a NAT binding that lives shorter than the idle timeout,
-	/// except one no shorter than the negotiated idle timeout, which could never keep the
-	/// connection up and is capped at the derived interval. See [`ping_interval`].
+	/// except one no shorter than that timeout, which could never keep the connection up and is
+	/// capped at the derived interval. See [`ping_interval`].
 	///
 	/// A [`KeepAlive`](crate::KeepAlive) a connection starts replaces it.
 	pub ping_interval: Option<Duration>,
@@ -268,8 +270,9 @@ impl Config {
 
 /// The PING interval a connection runs with
 ///
-/// `configured` is [`Config::ping_interval`] and `idle_timeout` the negotiated idle timeout
-/// (RFC 9000 section 10.1), the smaller of both peers' `max_idle_timeout`.
+/// `configured` is [`Config::ping_interval`] and `idle_timeout` the effective idle timeout
+/// (RFC 9000 section 10.1): the smaller of both peers' `max_idle_timeout`, and no less than
+/// three probe timeouts.
 pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
 	// 3/10 leaves a lost PING room for another and its probe retransmits.
 	let derived = (idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT) * 3 / 10).max(Duration::from_nanos(1));
