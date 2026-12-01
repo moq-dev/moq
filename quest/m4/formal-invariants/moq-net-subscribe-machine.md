@@ -20,11 +20,9 @@ Scope:
    - Cross-session isolation (a misbehaving peer or broken broadcast never panics, leaks unbounded state, or stalls unrelated broadcasts).
 3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
+Liveness (`SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks `SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement liveness without TLC
 
 ## Related
 

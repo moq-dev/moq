@@ -26,11 +26,9 @@ Guidance:
 - Keep fast `kio::model` checks in `cargo nextest` (`just check`); place Verus proofs under Nightly `just rs verify` (`nix develop .#verus`, Linux only), preserving zero Verus build cost for plain builds.
 - For any `unsafe` block whose invariant is simpler to eliminate by switching to safe Rust at equal measured performance, prefer removing the `unsafe` block (or file a follow-up if non-trivial).
 
+Liveness (lost-wakeup freedom and park/unpark) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check lost-wakeup freedom and park/unpark liveness without TLC
 
 ## Related
 

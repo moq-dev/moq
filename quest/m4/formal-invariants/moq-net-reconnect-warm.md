@@ -21,11 +21,9 @@ Scope:
 2. **Implicit routing/reconnect invariants outside `route-algebra`:** Extract and prove implicit invariants in `route::node` / `route::relay` state machines around the Agda-proved rank/extend/refuse core (claim lifecycle, loop freedom during transitions, stale-session demotion, two sessions to one neighbour, saturated claim costs).
 3. Delete `rs/moq-net/verify/reconnect/` and `.agents/skills/verify-reconnect/` once `kio::model` matches or exceeds their coverage.
 
+Liveness (`PullsQuiet`, `EventuallyFed`, and handover progress) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks `PullsQuiet`, `EventuallyFed`, and handover progress without TLC
 
 ## Related
 

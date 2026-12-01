@@ -22,11 +22,9 @@ Implicit invariants to extract and check beyond existing `.tla` rules:
 - Copy retention, backfill boundaries, and `Ended` / track-finish ordering under concurrent route loss and recovery.
 - Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kio::model` liveness checking replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
 
+Liveness (`ResumeReader.tla`'s `PROPERTIES` and failover/recovery) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `ResumeReader.tla`'s `PROPERTIES` and failover/recovery liveness without TLC
 
 ## Related
 

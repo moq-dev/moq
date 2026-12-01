@@ -44,9 +44,6 @@ Guidance from kio#26's report:
 - The spike's driver cost +266 instructions per event (+87%). Measure the
   port with the session benches; the cost is per credit event, not per frame.
 
+Liveness (`SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs, before `SendCredit.tla` retires) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
-

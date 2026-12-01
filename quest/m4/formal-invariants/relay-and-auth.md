@@ -25,11 +25,9 @@ Scope of implicit invariants to extract and check:
 Guidance:
 - Keep fast `kio::model` checks in `cargo nextest` (`just check`); place Verus proofs in a verify-only package wired into `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly checks them and plain builds compile no Verus crate.
 
+Liveness (auth-refresh propagation, cluster handoff, and drain termination) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
+
 Public API: none. Wire: none.
-
-## Required
-
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check auth-refresh propagation, cluster handoff, and drain termination liveness
 
 ## Related
 

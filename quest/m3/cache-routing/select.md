@@ -410,18 +410,19 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - If [kio-model-liveness](/quest/m4/formal-invariants/kio-model-liveness.md)
-    has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kio::model` liveness proof
+  - If moq's model checks can use `kla::live` (the fairness-based liveness
+    checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of
+    `kio::model`), replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
+    `.agents/skills/verify-warm/` with a pure `kla::live` liveness proof
     (`PullsQuiet` / `EventuallyFed` over bounded topologies including
     `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching the
     rejected `Pick` and `Orderless` rules).
-  - If `kio-model-liveness` has not landed yet when this port runs (since `m3`
-    cannot require an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in
+  - If moq cannot use `kla` yet when this port runs (an open decision under
+    [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`), keep `verify-warm` (`WarmSettle.tla`) in
     step with the port and move its Coverage table from the simulator onto the
     port; [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing
     work then replaces `WarmSettle.tla` and retires `verify-warm` once
-    `kio-model-liveness` lands.
+    moq can.
   - If the maintainer drops this quest under Waiting, retire
     `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
