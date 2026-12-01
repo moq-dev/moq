@@ -3,9 +3,9 @@
 ## Goal
 
 moq-dev/kodecs holds and publishes on crates.io the media crates that are
-useful without MoQ: `kopus` (Opus), `kaapi` (VA-API), `nvenk` (NVENC), `k4l`
-(Video4Linux), `ktmp` (RTMP), and `k264` and `k265` (H.264 and H.265 bitstream
-parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
+useful without MoQ: `kodecs-opus` (Opus), `kodecs-vaapi` (VA-API),
+`kodecs-nvenc` (NVENC), `kodecs-v4l` (Video4Linux), `kodecs-rtmp` (RTMP), and
+`kodecs-h264` and `kodecs-h265` (H.264 and H.265 bitstream parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
 crates.io version, nothing in this repository vendors their code anymore,
 and each retired published name points at its replacement.
 
@@ -19,6 +19,27 @@ moq-mux's 150 source files used MoQ crates). `moq-msf` keeps its name: MSF is
 a MoQ format, and `msf` is taken on crates.io by an unrelated crate.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
+every kodecs crate to `kodecs-<codec>` before it is published, then lift the
+publish hold (rejected: keeping `kopus`'s published name; other naming
+schemes). The new crates start at 0.1.0 under their new names. `kopus`, already
+published from this repository, gets a final pointer release naming
+`kodecs-opus`, like the `moq-v4l` and `moq-nvenc` pointers. Each move still
+lands by admin merge with a merge commit. The hold lasts until the renamed
+crates are ready; publish nothing before then. The decisions below predate the
+rename and keep the old names; each child quest keeps its file and branch name.
+
+| Old name | New name | Child |
+|---|---|---|
+| `k264` | `kodecs-h264` | [k264](/quest/m2/kodecs/k264.md) |
+| `k265` | `kodecs-h265` | [k265](/quest/m2/kodecs/k265.md) |
+| `nvenk` | `kodecs-nvenc` | [nvenk](/quest/m2/kodecs/nvenk.md) |
+| `kaapi` | `kodecs-vaapi` | [kaapi](/quest/m2/kodecs/kaapi.md) |
+| `k4l` | `kodecs-v4l` | [k4l](/quest/m2/kodecs/k4l.md) |
+| `ktmp` | `kodecs-rtmp` | [ktmp](/quest/m2/kodecs/ktmp.md) |
+| `kopus` | `kodecs-opus` | [kopus](/quest/m2/kodecs/kopus.md) |
 
 Decided 2026-11-29 (maintainer, /quest-plan):
 
@@ -104,5 +125,5 @@ to `SQUASH` (`gh api repos/moq-dev/kodecs/rulesets/28369443 --jq
 ## Related
 
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
-- [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with nvenk
+- [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with kodecs-nvenc
 - [SRT fork](/quest/m3/srt-fork.md) - adds `kodecs-srt` to kodecs after the cut's moves
