@@ -43,7 +43,7 @@ impl Held {
 						max: Some(Duration::from_secs(3600)),
 					},
 				)]));
-				track.start_at(0).unwrap();
+				moq_net::fuzz::start_at(&mut track, 0).unwrap();
 				let end = track::Position::group(groups as u64 + 1);
 				moq_net::fuzz::received(&track);
 				track.finish_at(end).unwrap();

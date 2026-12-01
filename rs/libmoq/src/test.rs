@@ -2785,6 +2785,86 @@ fn raw_track_skips_are_final() {
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
 
+/// A drop at the head reaches a raw reader as a not-found gap, where skipped groups never existed
+/// and leave none, and unlike a skip it is not final: a request handler may create a dropped
+/// group again.
+#[test]
+fn raw_track_drops_are_not_found_gaps() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"raw-track-drops-are-not-found-gaps");
+	let consume = consume_local(broadcast);
+	// From the oldest group, so a reader waits on the groups below the head.
+	let ranges = [moq_range {
+		start: time(0),
+		start_present: true,
+		..moq_range::default()
+	}];
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_unlimited: true,
+			..moq_delay::default()
+		},
+		ranges: ranges.as_ptr(),
+		ranges_len: ranges.len(),
+	};
+	let publish = |name: &[u8], cb: &Callback| {
+		let track =
+			id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+		let reader = id(unsafe {
+			moq_consume_track(
+				consume,
+				name.as_ptr() as *const c_char,
+				name.len(),
+				&subscription,
+				Some(channel_callback),
+				cb.ptr,
+			)
+		});
+		(track, reader)
+	};
+	let group_cb = Callback::new();
+
+	let dropped_cb = Callback::new();
+	let (dropped, _dropped_reader) = publish(b"dropped", &dropped_cb);
+	assert_eq!(moq_publish_track_drop_to(dropped, 3), 0);
+	assert_eq!(moq_publish_group_finish(id(append_group(dropped, 3))), 0);
+	let not_found = moq_protocol_kind::MOQ_PROTOCOL_KIND_NOT_FOUND as u32;
+	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
+	let (range, code, protocol) = raw_gap(id(dropped_cb.recv()));
+	assert_eq!((range, code), (0..3, MOQ_ERROR_MOQ));
+	assert_eq!(
+		protocol.map(|(scope, _, kind)| (scope, kind)),
+		Some((stream, not_found))
+	);
+	// The drop is not final.
+	let dynamic = id(unsafe { moq_publish_track_requests(dropped, Some(channel_callback), group_cb.ptr) });
+	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 1))), 0);
+	assert_eq!(moq_publish_requests_drop(dynamic, 4, 6), 0);
+	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 5))), 0);
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert!(
+		moq_publish_requests_drop(dynamic, 6, 7) < 0,
+		"a cancelled handler drops nothing"
+	);
+
+	let skipped_cb = Callback::new();
+	let (skipped, _skipped_reader) = publish(b"skipped", &skipped_cb);
+	assert_eq!(moq_publish_track_skip_to(skipped, 3), 0);
+	assert_eq!(moq_publish_group_finish(id(append_group(skipped, 3))), 0);
+	// The skipped groups never existed, so the reader's first read is group 3.
+	let read = id(skipped_cb.recv());
+	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { raw_frame(read, &mut frame) }, 0);
+	assert_eq!(read_timestamp(frame.timestamp), micros(3));
+	assert_eq!(moq_consume_track_read_free(read), 0);
+
+	assert_eq!(moq_publish_track_finish(dropped), 0);
+	assert_eq!(moq_publish_track_finish(skipped), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 #[test]
 fn raw_track_and_group_abort_consume_their_handles() {
 	let origin = id(moq_origin_create());
@@ -5703,7 +5783,6 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		let reader = producer.subscribe(ascending(7, None));
-		producer.start_at(10).unwrap();
 		// Created, so the handler still owes the history below it.
 		let group = writer
 			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
@@ -5770,7 +5849,6 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 			let mut state = State::lock();
 			let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 			let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
-			producer.start_at(held[0]).unwrap();
 			// Created, so the handler still owes the history below them.
 			for &key in held {
 				let group = writer
@@ -5878,7 +5956,6 @@ fn a_rejected_group_request_binds_only_its_readers() {
 		let mut state = State::lock();
 		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
-		producer.start_at(10).unwrap();
 		// Created, so the handler still owes the history below it.
 		let group = writer
 			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))

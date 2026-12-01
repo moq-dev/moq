@@ -601,6 +601,20 @@ impl MoqTrackRequests {
 			.ok_or(MoqError::Cancelled)
 	}
 
+	/// Declare that groups `start` up to the exclusive `end` will not be produced by this
+	/// publisher, below the newest group or not: each drops as not found.
+	///
+	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
+	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
+	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
+	/// again. A group already written keeps what it is.
+	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		self.reads
+			.peek(|requests| requests.drop_groups(start..end, moq_net::StreamError::NotFound))
+			.ok_or(MoqError::Cancelled)
+	}
+
 	/// Cancel all current and future `requested_fill()` calls.
 	///
 	/// Terminal: the dynamic track is released here, not when the handle is, so any pending
@@ -1001,6 +1015,23 @@ impl MoqTrackProducer {
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
 		raw.skip_to(end);
+		Ok(())
+	}
+
+	/// Declare that this track has no group below `end` it has not already produced: each drops
+	/// as not found at the head, the counterpart of [`skip_to`](Self::skip_to).
+	///
+	/// Readers waiting on those groups move past without ending, and a relay forwards the drop.
+	/// Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
+	/// one keeps serving it: a publisher re-created under a name an earlier one wrote drops below
+	/// its first group this way. A drop is not final: [`MoqTrackRequests::create_group`] may
+	/// create one again. Appends then skip only from `end`. A group already skipped or dropped
+	/// keeps its verdict, and an `end` at or below an earlier append, skip, or drop drops nothing.
+	pub fn drop_to(&self, end: u64) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		let mut phase = self.phase.lock().unwrap();
+		let raw = phase.raw()?;
+		raw.drop_to(end, moq_net::StreamError::NotFound);
 		Ok(())
 	}
 

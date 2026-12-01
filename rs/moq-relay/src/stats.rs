@@ -183,7 +183,10 @@ impl Config {
 		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();
 		// Checked here too, so the error names the config key.
-		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
+		anyhow::ensure!(
+			interval.is_none_or(|interval| interval >= Duration::from_millis(1)),
+			"stats.interval must be at least 1ms"
+		);
 		let node = self
 			.node
 			.as_deref()

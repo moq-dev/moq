@@ -134,6 +134,7 @@ int32_t moq_publish_media_frame(uint32_t media, const uint8_t *payload, uintptr_
 int32_t moq_publish_track(uint32_t broadcast, const char *name, uintptr_t name_len, const moq_track_info *info);
 int32_t moq_publish_track_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_track_skip_to(uint32_t track, uint64_t end);
+int32_t moq_publish_track_drop_to(uint32_t track, uint64_t end);
 int32_t moq_publish_track_frame(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_frame(uint32_t group, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_start(uint32_t group, uint64_t *dst);
@@ -162,6 +163,7 @@ int32_t moq_track_request_requests(uint32_t request, moq_status_callback on_grou
 int32_t moq_publish_requests_cancel(uint32_t dynamic);
 int32_t moq_publish_requests_create_group(uint32_t dynamic, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_requests_skip(uint32_t dynamic, uint64_t start, uint64_t end);
+int32_t moq_publish_requests_drop(uint32_t dynamic, uint64_t start, uint64_t end);
 int32_t moq_track_request_name(uint32_t request, moq_string *dst);
 int32_t moq_track_request_accept(uint32_t request, const moq_track_info *info);
 int32_t moq_track_request_video(uint32_t request, const moq_video_init *config);

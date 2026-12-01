@@ -1970,11 +1970,10 @@ struct Fills {
 impl Fills {
 	fn new(readers: usize, runs: u64) -> Self {
 		let broadcast = broadcast::Info::default().produce();
-		let mut track = broadcast.create_track("bench", timed()).unwrap();
+		let track = broadcast.create_track("bench", timed()).unwrap();
 		let dynamic = track.requests();
 		// The feed starts past every run, so each is a miss.
 		let start = runs * 2;
-		track.start_at(start).unwrap();
 		let group = dynamic
 			.create_group(Frame::new(
 				Timestamp::from_millis(start).unwrap(),
@@ -2076,12 +2075,11 @@ struct RangeFills {
 impl RangeFills {
 	fn new(readers: usize, ranges: u64, width: u64) -> Self {
 		let broadcast = broadcast::Info::default().produce();
-		let mut track = broadcast.create_track("bench", timed()).unwrap();
+		let track = broadcast.create_track("bench", timed()).unwrap();
 		let dynamic = track.requests();
 		// The feed starts past every range, so each is a miss. A gap before each range keeps
 		// it its own fill, and has every range start at a time no group held places.
 		let start = ranges * (width + 1) + 1;
-		track.start_at(start).unwrap();
 		let group = dynamic
 			.create_group(Frame::new(
 				Timestamp::from_millis(start).unwrap(),
@@ -2192,9 +2190,8 @@ impl RefusedFill {
 
 	fn new(readers: usize) -> Self {
 		let broadcast = broadcast::Info::default().produce();
-		let mut track = broadcast.create_track("bench", timed()).unwrap();
+		let track = broadcast.create_track("bench", timed()).unwrap();
 		let dynamic = track.requests();
-		track.start_at(Self::START).unwrap();
 		let group = dynamic
 			.create_group(Frame::new(at(Self::START), Bytes::from_static(b"x")))
 			.unwrap();

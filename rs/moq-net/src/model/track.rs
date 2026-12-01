@@ -2316,9 +2316,9 @@ impl TrackState {
 	}
 
 	/// Settle an append at `key`: skip every key below it that this track's own
-	/// publisher never produced, from just past its previous append (or 0 before the first,
-	/// even when groups were created earlier), since appending says it will not go back. The
-	/// skip replaces a drop given there, as [`Self::skip_groups`] does.
+	/// publisher never produced or dropped, from just past its previous append (or 0 before the
+	/// first, even when groups were created earlier), since appending says it will not go back.
+	/// A drop given there stays a drop.
 	///
 	/// A reader asking from the oldest group is owed every key from 0, so a time-keyed track
 	/// whose first group starts at its wall-clock time would otherwise leave it waiting on keys
@@ -2374,6 +2374,14 @@ impl TrackState {
 	/// previous append or skip (or 0 before the first): a gap appended at the head. A group
 	/// created at or past `end` stays produced, for an append that must pass it.
 	fn skip_to(&mut self, end: u64) {
+		self.settle_head(end, Hole::Skip);
+	}
+
+	/// [`Self::skip_to`] with `hole` for what it settles: every key below `end` this track's own
+	/// publisher never produced, skipped, or dropped, from just past its previous append, skip, or
+	/// drop (or 0 before the first). A drop given there stays a drop: settling the head says
+	/// nothing new of a key the publisher already named.
+	fn settle_head(&mut self, end: u64, hole: Hole) {
 		let own = (!self.anchors.received()).then_some(0);
 		let Some(from) = self.appended.or(own) else {
 			return;
@@ -2386,8 +2394,18 @@ impl TrackState {
 		for run in self.produced.iter() {
 			left.remove(run.clone());
 		}
+		for (run, _) in self.drops.overlapping(&(from..end)) {
+			left.remove(run.clone());
+		}
 		for run in left.iter().cloned().collect::<Vec<_>>() {
-			self.skip_groups(run);
+			match &hole {
+				Hole::Skip => {
+					self.skip_groups(run);
+				}
+				_ => {
+					self.drop_groups(run, hole.clone());
+				}
+			}
 		}
 		self.produced.remove(0..end);
 		self.appended = Some(end);
@@ -6555,8 +6573,10 @@ impl Producer {
 	/// still promised. Pass `None` to clear it, for demand at the live edge:
 	/// its floor is unknown until the feed declares one.
 	///
-	/// Resolves a start a subscriber session left pending.
-	pub fn start_at(&mut self, key: impl Into<Option<u64>>) -> Result<()> {
+	/// Resolves a start a subscriber session left pending. A publisher's own track declares
+	/// nothing this way: it drops what it no longer has with [`Self::drop_to`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	pub(crate) fn start_at(&mut self, key: impl Into<Option<u64>>) -> Result<()> {
 		let start = key.into().map_or(FeedStart::Unknown, FeedStart::Declared);
 		self.modify()?.set_start(start);
 		Ok(())
@@ -6760,14 +6780,35 @@ impl Producer {
 	/// drop, it ends no reader.
 	///
 	/// A skip is final: creating a group at a skipped start is refused with [`Error::Skipped`],
-	/// and a later drop of it is ignored. It replaces any drop of the same starts: a reader the
-	/// drop already ended stays ended, and every later reader and relay sees the skip. An `end`
-	/// at or below an earlier append or skip skips nothing.
+	/// and a later drop of it is ignored. A start this producer already dropped stays dropped. An
+	/// `end` at or below an earlier append, skip, or drop skips nothing.
 	pub fn skip_to(&self, end: u64) {
 		let Ok(mut state) = self.modify() else {
 			return;
 		};
 		state.skip_to(end);
+		state.charge_debt();
+		let deferred = state.deferred();
+		drop(state);
+		deferred.wake();
+	}
+
+	/// Declare that this producer no longer has any group below `end` it has not produced: each
+	/// is dropped with `err` at the head, the counterpart of [`Self::skip_to`], as a lite-07
+	/// SUBSCRIBE_DROP says. Readers waiting on those starts stop with `err`, and a relay serving
+	/// this track forwards the drop, but unlike a skip it says nothing of whether the group ever
+	/// existed: a relay still caching one keeps serving it. A publisher re-created under a name an
+	/// earlier one wrote drops below its first group this way rather than appending, which would
+	/// claim the earlier groups were never produced.
+	///
+	/// A drop is not final: a [`Requests`] handle may create a dropped start again. Appends then
+	/// skip only from `end`. A start already skipped or dropped keeps its verdict, and an `end` at
+	/// or below an earlier append, skip, or drop drops nothing.
+	pub fn drop_to(&self, end: u64, err: StreamError) {
+		let Ok(mut state) = self.modify() else {
+			return;
+		};
+		state.settle_head(end, Hole::drop(err));
 		state.charge_debt();
 		let deferred = state.deferred();
 		drop(state);
@@ -40144,11 +40185,11 @@ mod test {
 		);
 	}
 
-	/// An append's skip replaces a drop below it, whatever its error: the key was never
-	/// produced, which is the most authoritative verdict.
+	/// An append's skip leaves a drop below it alone, whatever its error: the publisher already
+	/// named that key, and the skip covers only what it left unsaid.
 	#[test]
 	#[cfg(feature = "async")]
-	fn appending_replaces_a_drop_with_a_skip() {
+	fn appending_keeps_a_drop_below_it() {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
 		write_group(&producer, 4);
@@ -40161,7 +40202,43 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(drops, [(1..4, Hole::Skip)]);
+		assert_eq!(drops, [(1..2, Hole::drop(StreamError::Cancel)), (2..4, Hole::Skip)]);
+	}
+
+	/// `drop_to` drops at the head what this producer never produced, from just past its last
+	/// append, and `skip_to` then skips only from there; at or below the head neither settles
+	/// anything. A drop at the head is not final.
+	#[test]
+	#[cfg(feature = "async")]
+	fn drop_to_drops_at_the_head() {
+		let producer = track_producer("test", Info::timed());
+		write_group(&producer, 0);
+		write_group(&producer, 4);
+		producer.append_next().unwrap().finish().unwrap();
+		producer.drop_to(8, StreamError::NotFound);
+		producer.skip_to(9);
+		producer.drop_to(7, StreamError::Cancel);
+		producer.skip_to(9);
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(
+			drops,
+			[
+				(1..4, Hole::Skip),
+				(6..8, Hole::drop(StreamError::NotFound)),
+				(8..9, Hole::Skip)
+			]
+		);
+		producer
+			.create_empty(group::Info { start: 6 })
+			.unwrap()
+			.finish()
+			.unwrap();
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`

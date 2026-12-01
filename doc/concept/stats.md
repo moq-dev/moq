@@ -300,7 +300,9 @@ at least an interval apart, even after a late one, so a track opens at most one
 group per interval. A presence or prefix track keeps its plain name across
 holds: a track held again opens its first group at the current wall-clock time,
 past every group an earlier hold wrote, so no hold reuses another's group, even
-once the producer forgot the earlier one.
+once the producer forgot the earlier one. A hold reports the keys below its first
+group not found rather than never produced, since a relay may still serve an
+earlier hold's groups there. The interval is at least a millisecond.
 
 ### Totals
 

@@ -1462,7 +1462,7 @@ mod tests {
 		let timed =
 			hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output.create_track("video/120p", timed).unwrap();
+		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
 		let mut reader =
 			track.subscribe(
@@ -1473,7 +1473,6 @@ mod tests {
 				}]),
 			);
 		// A live group past it, so the reader asks for the history before it.
-		track.start_at(10).unwrap();
 		fills
 			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap()
@@ -1522,7 +1521,7 @@ mod tests {
 		let source_fills = source.create_track("video", timed.clone()).unwrap().requests();
 
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output.create_track("video/120p", timed).unwrap();
+		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
 		let ascending = |from| {
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
@@ -1533,7 +1532,6 @@ mod tests {
 			.with_order(moq_net::track::Order::Ascending)])
 		};
 		let mut reader = track.subscribe(ascending(7));
-		track.start_at(10).unwrap();
 		let live = fills
 			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -1782,7 +1780,7 @@ mod tests {
 		live.finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output.create_track("video/120p", info).unwrap();
+		let track = output.create_track("video/120p", info).unwrap();
 		let fills = track.requests();
 		// Between the first group's second and third frames.
 		let time = FRAME + FRAME / 2;
@@ -1792,7 +1790,6 @@ mod tests {
 			order: Order::Ascending,
 			..Range::default()
 		}]));
-		track.start_at(60 * FRAME).unwrap();
 		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
@@ -1888,7 +1885,7 @@ mod tests {
 		stand_in(&video, &source_fills, HOUR).finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output.create_track("video/120p", info).unwrap();
+		let track = output.create_track("video/120p", info).unwrap();
 		let fills = track.requests();
 		let mut reader = track.subscribe(Subscription::default().with_ranges([Range {
 			start: Start::Time(1),
@@ -1896,7 +1893,6 @@ mod tests {
 			order: Order::Descending,
 			..Range::default()
 		}]));
-		track.start_at(HOUR).unwrap();
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
@@ -1965,7 +1961,7 @@ mod tests {
 		}
 
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output
+		let track = output
 			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let fills = track.requests();
@@ -1977,7 +1973,6 @@ mod tests {
 			}
 			.with_order(order)]),
 		);
-		track.start_at(HOUR).unwrap();
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
@@ -2047,7 +2042,7 @@ mod tests {
 		let source_fills = source.create_track("video", timed.clone()).unwrap().requests();
 
 		let output = moq_net::broadcast::Info::default().produce();
-		let mut track = output.create_track("video/120p", timed).unwrap();
+		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
 		let mut reader = track.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
@@ -2057,7 +2052,6 @@ mod tests {
 			}
 			.with_order(moq_net::track::Order::Ascending)]),
 		);
-		track.start_at(10).unwrap();
 		let live = fills
 			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();

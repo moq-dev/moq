@@ -168,6 +168,17 @@ class TrackProducer:
         """
         self._inner.skip_to(end)
 
+    def drop_to(self, end: int) -> None:
+        """Declare that this track has no group below ``end`` it has not already produced.
+
+        Each drops as not found at the head, the counterpart of :meth:`skip_to`: readers move past
+        it. Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
+        one keeps serving it, and a drop is not final: :meth:`TrackRequests.create_group` may
+        create one again. Appends then skip only from ``end``. A group already skipped or dropped
+        keeps its verdict, and an ``end`` at or below an earlier append, skip, or drop drops nothing.
+        """
+        self._inner.drop_to(end)
+
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.
 
@@ -359,6 +370,15 @@ class TrackRequests(_Stream[Fill]):
         there then fails, while a group already written keeps what it is.
         """
         self._inner.skip_groups(start, end)
+
+    def drop_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will not be produced.
+
+        Below the newest group or not: each drops as not found, so readers move past it. Unlike a
+        skip it says nothing of whether a group ever existed, and a drop is not final:
+        :meth:`create_group` may create one again. A group already written keeps what it is.
+        """
+        self._inner.drop_groups(start, end)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""

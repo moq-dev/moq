@@ -163,7 +163,7 @@ impl FillsOut {
 		// The feed starts past every range, with a key between each that no range asks
 		// for, so each range is a fill of its own.
 		let start = ranges * 2;
-		track.start_at(start).unwrap();
+		moq_net::fuzz::start_at(&mut track, start).unwrap();
 		land(&track, start);
 		let subscription =
 			track::Subscription::default().with_ranges((0..ranges).map(|i| span(i * 2, i * 2)).chain([track::Range {

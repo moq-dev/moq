@@ -30,7 +30,8 @@ export function totalsTrack(): string {
 /**
  * The presence track for a stats label: `<label>/presence.json`, served only while requested and
  * keyed by wall-clock milliseconds, so each hold opens its first group past every group an earlier
- * hold of the name wrote. Mirrors the Rust `presence_track`.
+ * hold of the name wrote, and drops the keys below it as not found. Mirrors the Rust
+ * `presence_track`.
  */
 export function presenceTrack(label: string): string {
 	return keyed(label, PRESENCE);

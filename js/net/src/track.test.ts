@@ -6303,8 +6303,8 @@ test("declared skips up to the end settle the track", async () => {
 });
 
 // A skip is final: creating at a sequence an append or skip skipped throws, and a later drop
-// leaves it skipped, while a dropped sequence may be created again. A skip leaves cached
-// sequences alone and replaces every drop, final or stale. Mirrors Rust.
+// leaves it skipped, while a dropped sequence may be created again. A skip from a Requests
+// handle leaves cached sequences alone and replaces every drop, final or stale. Mirrors Rust.
 test("creating a skipped sequence throws Skipped", () => {
 	const producer = new TrackProducer("test");
 	producer.accept({});
@@ -6335,7 +6335,9 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.createEmpty(other, 1n).finish();
 	hooks.dropTrackGroups(other, 3n, 4n, { error: DROPPED });
 	hooks.dropTrackGroups(other, 4n, 5n, staleHole(1000));
-	other.skipTo(5n);
+	const skipper = other.requests();
+	skipper.skipGroups(0n, 5n);
+	skipper.close();
 	hooks.supersedeStale(other);
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
@@ -6345,6 +6347,39 @@ test("creating a skipped sequence throws Skipped", () => {
 		[0n, 1n, true],
 		[2n, 5n, true],
 	]);
+});
+
+// An append or `skipTo` keeps a drop below it, and `dropTo` drops at the head what it never
+// produced: each settles only what no earlier verdict covers. Mirrors Rust
+// `appending_keeps_a_drop_below_it` and `drop_to_drops_at_the_head`.
+test("the head keeps a drop below it", () => {
+	const producer = new TrackProducer("test");
+	producer.accept({ maxAge: null });
+	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+	hooks.createEmpty(producer, 0n).finish();
+	hooks.createEmpty(producer, 4n).finish();
+	hooks.dropTrackGroups(producer, 1n, 2n, { error: DROPPED });
+	hooks.appendNext(producer).finish();
+	producer.dropTo(8n, DROPPED);
+	producer.skipTo(9n);
+	// At or below the head settles nothing.
+	producer.dropTo(7n, DROPPED);
+	producer.skipTo(9n);
+	const drops: unknown[] = [];
+	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
+		if (next.kind === "drop") drops.push([next.start, next.end, next.skip === true]);
+	}
+	expect(drops).toEqual([
+		[1n, 2n, false],
+		[2n, 4n, true],
+		[6n, 8n, false],
+		[8n, 9n, true],
+	]);
+	// A drop at the head is not final.
+	producer
+		.requests()
+		.createGroup(textFrame("six", Timestamp.unscaled(6n)))
+		.finish();
 });
 
 // Skips are kept and reported as runs: a huge skip or append gap costs one run and one

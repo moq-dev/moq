@@ -274,6 +274,16 @@ public final class TrackProducer: Sendable {
         try ffi.skipTo(end: end)
     }
 
+    /// Declare that this track has no group below `end` it has not already produced: each drops
+    /// as not found at the head, the counterpart of `skip(to:)`, so readers move past it. Unlike a
+    /// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
+    /// serving it, and a drop is not final: `TrackRequests.createGroup` may create one again.
+    /// Appends then skip only from `end`. A group already skipped or dropped keeps its verdict,
+    /// and an `end` at or below an earlier append, skip, or drop drops nothing.
+    public func drop(to end: UInt64) throws {
+        try ffi.dropTo(end: end)
+    }
+
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
     /// so there the timestamp is `Timestamp.unscaled(key)`, naming the new group's key.
     public func writeFrame(_ payload: Data, timestamp: Timestamp) throws {

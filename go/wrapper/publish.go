@@ -222,6 +222,16 @@ func (t *TrackProducer) SkipTo(end uint64) error {
 	return t.inner.SkipTo(end)
 }
 
+// DropTo declares that the track has no group below end it has not already produced:
+// each drops as not found at the head, the counterpart of SkipTo, so readers move past
+// it. Unlike a skip it says nothing of whether a group ever existed, so a relay still
+// caching one keeps serving it, and a drop is not final: TrackRequests.CreateGroup may
+// create one again. Appends then skip only from end. A group already skipped or dropped
+// keeps its verdict, and an end at or below an earlier append, skip, or drop drops nothing.
+func (t *TrackProducer) DropTo(end uint64) error {
+	return t.inner.DropTo(end)
+}
+
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
 // scale-less track, moq.Unscaled at the new group's key.
 func (t *TrackProducer) WriteFrame(frame Frame) error {
@@ -361,6 +371,14 @@ func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
 // group there then fails, while a group already written keeps what it is.
 func (d *TrackRequests) SkipGroups(start, end uint64) error {
 	return d.inner.SkipGroups(start, end)
+}
+
+// DropGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will not be produced: each drops as not found, so readers move past it. Unlike
+// a skip it says nothing of whether a group ever existed, and a drop is not final:
+// CreateGroup may create one again. A group already written keeps what it is.
+func (d *TrackRequests) DropGroups(start, end uint64) error {
+	return d.inner.DropGroups(start, end)
 }
 
 // Cancel stops current and future requested-fill waits.

@@ -3605,7 +3605,7 @@ mod tests {
 	async fn play(events: &[(u64, u64, u64)], read: impl Fn(u64) -> bool) -> (f64, bool) {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 8_000, 1);
 		let broadcast = moq_net::broadcast::Info::new().produce();
-		let mut track = broadcast
+		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		// Held, so the late groups below the newest may still be created. Nothing serves one
@@ -3617,7 +3617,6 @@ mod tests {
 				fill.drop_groups(fill.start().group..fill.end());
 			}
 		});
-		track.start_at(events[0].1).unwrap();
 		let subscriber = broadcast.consume();
 		// The estimate's 2 s ceiling past the delay, as `moq play` subscribes.
 		let options = Options {

@@ -3784,6 +3784,25 @@ pub extern "C" fn moq_publish_track_skip_to(track: u32, end: u64) -> i32 {
 	})
 }
 
+/// Declare that a raw track has no group below `end` it has not already produced: each drops as
+/// not found at the head, the counterpart of [moq_publish_track_skip_to].
+///
+/// Readers waiting on those groups move past without ending, and a raw reader reports them as a
+/// not-found gap. Unlike a skip it says nothing of whether a group ever existed, so a relay still
+/// caching one keeps serving it: a publisher re-created under a name an earlier one wrote drops
+/// below its first group this way. The drop is not final: [moq_publish_requests_create_group]
+/// may create one again. Groups then skip only from `end`. A group already skipped or dropped
+/// keeps its verdict, and an `end` at or below an earlier group, skip, or drop drops nothing.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_track_drop_to(track: u32, end: u64) -> i32 {
+	ffi::enter(move || {
+		let track = ffi::parse_id(track)?;
+		State::lock().publish.track_drop_to(track, end)
+	})
+}
+
 /// Write a single-frame group to a raw track with a timestamp.
 ///
 /// Convenience for the common one-frame-per-group pattern. Equivalent to
@@ -4052,6 +4071,23 @@ pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) 
 	ffi::enter(move || {
 		let dynamic = ffi::parse_id(dynamic)?;
 		State::lock().publish.requests_skip(dynamic, start, end)
+	})
+}
+
+/// Declare through a handler from [moq_publish_track_requests] or [moq_track_request_requests]
+/// that its track will not produce groups `start` up to the exclusive `end`, below the newest
+/// group or not: each drops as not found.
+///
+/// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
+/// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
+/// one again. A group already written stays.
+///
+/// Returns a zero on success, or a negative code on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_publish_requests_drop(dynamic: u32, start: u64, end: u64) -> i32 {
+	ffi::enter(move || {
+		let dynamic = ffi::parse_id(dynamic)?;
+		State::lock().publish.requests_drop(dynamic, start, end)
 	})
 }
 

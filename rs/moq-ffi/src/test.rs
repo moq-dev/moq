@@ -2948,6 +2948,77 @@ fn raw_track_skips_are_final() {
 	assert!(matches!(track.skip_to(6), Err(MoqError::Closed)));
 }
 
+/// Every item a moq-net reader of `name` from the oldest group returns until one would block,
+/// as `group 3` or `gap 0..3 (error)`: the bindings pass gaps over, so a test reads them here.
+/// The caller runs on a paused clock, so the wait for a blocked read costs no time.
+async fn raw_items(broadcast: &MoqBroadcastProducer, name: &str) -> Vec<String> {
+	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+	let track = broadcast.consume_inner().unwrap().track(name).unwrap();
+	let mut ordered = track.subscribe(Some(subscription)).await.unwrap().ordered();
+	let mut items = Vec::new();
+	loop {
+		let next = kio::clock::timeout(Duration::from_millis(50), ordered.next_item()).await;
+		match next {
+			Ok(Ok(Some(moq_net::track::Item::Group(group)))) => items.push(format!("group {}", group.start)),
+			Ok(Ok(Some(moq_net::track::Item::Gap { range, error, .. }))) => {
+				items.push(format!("gap {range:?} ({error})"))
+			}
+			Ok(Ok(Some(_))) => items.push("unknown".into()),
+			Ok(Ok(None)) => return items,
+			Ok(Err(err)) => panic!("read failed: {err}"),
+			Err(_) => return items,
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_track_drops_below_its_first_group() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
+
+	let skipped = broadcast.publish_track("skipped".into(), None).unwrap();
+	skipped.skip_to(3).unwrap();
+	skipped.append_group(at(3)).unwrap().finish().unwrap();
+
+	let dropped = broadcast.publish_track("dropped".into(), None).unwrap();
+	dropped.drop_to(3).unwrap();
+	dropped.append_group(at(3)).unwrap().finish().unwrap();
+
+	let skips = raw_items(&broadcast, "skipped").await;
+	let drops = raw_items(&broadcast, "dropped").await;
+	// Skipped groups never existed, so they leave no gap.
+	assert_eq!(skips, ["group 3"]);
+	let not_found = moq_net::Error::Stream(moq_net::StreamError::NotFound).to_string();
+	assert_eq!(drops, [format!("gap 0..3 ({not_found})"), "group 3".into()]);
+
+	// Unlike a skip, a drop is not final.
+	assert!(skipped.requests().unwrap().create_group(at(1)).is_err());
+	dropped
+		.requests()
+		.unwrap()
+		.create_group(at(1))
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	dropped.abort(1).unwrap();
+	assert!(matches!(dropped.drop_to(6), Err(MoqError::Closed)));
+}
+
+#[test]
+fn track_requests_drops_are_not_final() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("dropped".into(), None).unwrap();
+	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
+
+	let requests = track.requests().unwrap();
+	requests.drop_groups(0, 3).unwrap();
+	// Unlike a skip, a dropped group may still be created.
+	requests.create_group(at(2)).unwrap().finish().unwrap();
+	requests.cancel();
+	assert!(matches!(requests.drop_groups(3, 4), Err(MoqError::Cancelled)));
+}
+
 #[tokio::test]
 async fn abort_after_finish_keeps_the_track_handle() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();

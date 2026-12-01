@@ -38,6 +38,10 @@ type Step =
 	// Create a group through the publisher's held `Requests` handle, below the head or not.
 	| { create: number }
 	| { append: number }
+	// Drop at the head every key below this one the publisher never produced, as not found.
+	| { dropTo: number }
+	// Drop `[start, end)` as not found through the publisher's held `Requests` handle.
+	| { dropGroups: [number, number] }
 	// Close the `Requests` handle `create` holds, the last one in cases with no handler.
 	| "release"
 	| "finish"
@@ -88,6 +92,12 @@ class Publisher {
 			if (typeof step === "object" && "create" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				this.writer.createGroup(frame(step.create)).finish();
+			} else if (typeof step === "object" && "dropTo" in step) {
+				defined(this.producer).dropTo(BigInt(step.dropTo), new NotFound("group"));
+			} else if (typeof step === "object" && "dropGroups" in step) {
+				this.writer ??= (this.producer ?? defined(this.finished)).requests();
+				const [start, end] = step.dropGroups;
+				this.writer.dropGroups(BigInt(start), BigInt(end), new NotFound("group"));
 			} else if (typeof step === "object") {
 				defined(this.producer).appendGroup(frame(step.append)).finish();
 			} else if (step === "release") {
@@ -332,6 +342,32 @@ const cases: Case[] = [
 		after: [{ create: 4 }, "finish", "release"],
 		early: [],
 		ordered: ["group 2", "group 4", "group 5", "end"],
+	},
+	// A publisher dropping what it no longer has below its first append, as a stats track re-held
+	// under a name an earlier hold used does: the drop is a not-found gap on every path, and the
+	// append skips only from its end.
+	{
+		name: "drop before first append",
+		before: [{ dropTo: 10 }, { append: 12 }, { append: 13 }],
+		after: ["finish"],
+		early: ["gap 0..10 not found", "group 12", "group 13"],
+		ordered: ["gap 0..10 not found", "group 12", "group 13", "end"],
+	},
+	// A drop at the head between appends: the next append skips only past it.
+	{
+		name: "drop between appends",
+		before: [{ append: 1 }, { dropTo: 5 }, { append: 7 }],
+		after: ["finish"],
+		early: ["group 1", "gap 2..5 not found", "group 7"],
+		ordered: ["group 1", "gap 2..5 not found", "group 7", "end"],
+	},
+	// An append keeps a drop its `Requests` handle gave below it, rather than skipping over it.
+	{
+		name: "append keeps a drop",
+		before: [{ dropGroups: [2, 4] }, { append: 6 }],
+		after: ["release", "finish"],
+		early: ["gap 2..4 not found", "group 6"],
+		ordered: ["gap 2..4 not found", "group 6", "end"],
 	},
 	// A fill handler dropping every key is what a reader learns of each missed key.
 	{
