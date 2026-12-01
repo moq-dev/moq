@@ -1,8 +1,8 @@
-# [L] Prove lite-07 wire-affecting implicit invariants or fix counterexamples
+# Prove lite-07 wire-affecting implicit invariants or fix counterexamples
 
 ## Goal
 
-The four wire-affecting implicit invariant families in `rs/moq-net` for `moq-lite-07` listed below (cache and proven-gap soundness; non-overlapping `[Group Start, End)` spans and nondecreasing reconstructed timestamps below `2^61`; per-range subscription, drop, and reset accounting; and peer-reachable wire bounds) are each either proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
+The four wire-affecting implicit invariant families in `rs/moq-net` for `moq-lite-07`, one child quest each (cache and proven-gap soundness; non-overlapping `[Group Start, End)` spans and nondecreasing reconstructed timestamps below `2^61`; per-range subscription, drop, and reset accounting; and peer-reachable wire bounds) are each either proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
 
 Boundaries and non-goals: completion is defined by those four bounded families rather than an open-ended audit; covers only strict wire-affecting invariants whose counterexample could require a `lite-07` wire change before freeze; no new standalone TLA+ models; Rust proofs only (relying on `AGENTS.md` Cross-Package Sync and `just test interop --all` for any `lite-07` wire fix synced to `js/net` until `rust2` ships `@moq/net`); non-wire `moq-net` lifecycles, `kuic`, `kio`, `moq-uring`, `moq-tokio`, `moq-relay`, and `moq-auth` wait in [formal invariants](/quest/m4/formal-invariants/README.md).
 
@@ -17,22 +17,16 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 
 Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): ✅ gate this quest (and therefore [lite07-finalize](/quest/m2/lite07-finalize.md)) on the three core `moq-net` correctness quests ([moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md), moq-net-proven-tail-and-idle (landed in [moq-dev/moq#9958](https://github.com/moq-dev/moq/pull/9958)), and `moq-net-logical-track-skips`) so formal verification checks the fixed state machine and catches any wire flaw before `lite-07` freezes (rejected: running them in parallel inside `m2`).
 
-Scope of wire-affecting implicit invariants to extract and check in `rs/moq-net`:
-1. **Cache and proven-gap soundness** (`src/ledger.rs`, `src/model/track/{hole,miss,fill,held}.rs`, `src/model/cache.rs`): what a subscription delivers never depends on what a copy happens to hold, and proven gap ledgers never forge missing-group proof or suppress valid fills.
-2. **Non-overlapping group spans and timestamp monotonicity** (`src/time.rs`, `src/model/group.rs`, `src/lite/group.rs`): `[Group Start, End)` spans never overlap, frame timestamp deltas are unsigned, reconstructed timestamps are nondecreasing and below `2^61` (valid variable-cadence deltas such as `100, 140, 150` with deltas `40, 10` are accepted), and scale conversions never overflow or reorder groups.
-3. **Per-range subscription, drop, and reset contracts** (`src/model/subscription/{cover,window}.rs`, `src/lite/{publisher,subscriber}.rs`, `src/tail.rs`): `Priority`, `Group Order`, `Max Age`, `SUBSCRIBE_DROP`/`SKIP`, `GROUP_END`, and `RESET_STREAM_AT` accounting stay consistent across updates, age expiry, and plain resets without dropping owed groups or stranding credit.
-4. **Peer-reachable wire bounds and framing** (`src/lite/{setup,auth,announce,tracks,subscribe,group,identity}.rs`, `src/coding/`): every peer-supplied length, count, path, identity, and control/route update is bounded by design so no peer can force unbounded memory or state per message.
+Decided 2026-11-30 (maintainer, `/quest-run`): ✅ split out the invariant families that don't touch the track accounting [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) rewrites, and prove them now; only the families that depend on it keep waiting (rejected: waiting for #9961 to land and starting the whole quest then).
+
+#9961 rewrites `rs/moq-net/src/model/track.rs` (`Producer` accounting with crate-private `start_at`, new `Producer::drop_to`/`skip_to`, `append_group` no longer overwriting drops, `TrackState::drops`, `Holdings`, `Cursor`, `TrackRun` history starts, and `SubFillRun`'s forwarding of upstream drops) and `src/model/track/{fill,hole,miss}.rs`. So the cache and proven-gap soundness and the per-range accounting children each require it, while the group span and timestamp child (`time.rs`, `model/{time,group}.rs`, `lite/group.rs`, `track::Neighbors::admit`) and the wire bounds child (`coding/` and the `lite/` control codecs) touch none of that code and start now. [lite07-finalize](/quest/m2/lite07-finalize.md) requires this epic, so it still waits on every child.
 
 Guidance:
 - Start from `debug_assert!`, comments stating assumptions, unchecked indexing/arithmetic, cross-module contracts, and wire-boundary invariants not already covered by `route-algebra` (Agda) or existing `rs/moq-net/verify/` specs.
-- Enable `kio`'s `model` feature in `rs/moq-net/Cargo.toml`'s `[dev-dependencies]` so fast `kio::model` checks run in `cargo nextest` (`just check`). Where this quest adds Verus proofs on `rs/moq-net`, add a verify-only `rs/moq-net/verify-verus/` (or workspace verify) package matching `rs/kio/verify/`'s attribute-syntax layout so plain builds compile no Verus crate, and extend `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly's `kio-verify` job checks it.
+- Enable `kio`'s `model` feature in `rs/moq-net/Cargo.toml`'s `[dev-dependencies]` so fast `kio::model` checks run in `cargo nextest` (`just check`); whichever child needs it first adds it. Where a child adds Verus proofs on `rs/moq-net`, add a verify-only `rs/moq-net/verify-verus/` (or workspace verify) package matching `rs/kio/verify/`'s attribute-syntax layout so plain builds compile no Verus crate, and extend `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly's `kio-verify` job checks it; the first child to add Verus proofs creates the package and later children add modules to it.
 - If any counterexample requires a `lite-07` wire change, file an `m2` fix quest (requiring `lite07-finalize` to wait on it) with the minimal failing trace and keep `drafts/draft-lcurley-moq-lite.md` and `js/net` in sync when fixed.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
-
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - fixes `handlers == 0` auto-`NotFound` and local/relay cache parity before invariant checking
 
 ## Related
 

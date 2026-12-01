@@ -4,7 +4,7 @@
 
 `moq-net`'s subscription accounting, relay N-to-1 deduplication, and session/announce/discovery lifecycles (`rs/moq-net/src/lite/{publisher,subscriber,session,announce,tracks}.rs`, `src/tail.rs`, `src/model/track/demand.rs`) are checked directly as pure `kio::model` state machines in `cargo nextest` (plus Verus where unbounded arithmetic or data-structure invariants warrant it), every unverified non-wire implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/subscribe/` (`SubscribeAccounting.tla`, `SubscribeDedup.tla`) plus `.agents/skills/verify-subscribe/` are deleted.
 
-Boundaries and non-goals: strict `lite-07` wire-affecting invariants run before freeze in [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md); Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); Verus proof of the full Rust subscription code stays speculative in [verus-subscribe](/quest/m5/verus-subscribe.md).
+Boundaries and non-goals: strict `lite-07` wire-affecting invariants run before freeze in [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md); Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); Verus proof of the full Rust subscription code stays speculative in [verus-subscribe](/quest/m5/verus-subscribe.md).
 
 ## Plan
 
@@ -28,6 +28,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants.md) - pre-freeze wire accounting checks
+- [Prove lite-07 per-range subscription, drop, and reset accounting or fix counterexamples](/quest/m2/lite07-wire-invariants/range-accounting.md) - pre-freeze wire accounting checks
 - [Verus proves moq-net's subscription accounting](/quest/m5/verus-subscribe.md) - optional unbounded Verus proof on the same Rust code
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - touches the serving loop covered here
