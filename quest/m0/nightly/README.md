@@ -518,7 +518,8 @@ Nightly's next base carries what remains, so it will not flag it again.
 Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since 11-30's
 [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
 The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
-[the bursty audio rows](/quest/m0/nightly/audio-bursty-regression.md). No new child.
+the bursty audio rows, which [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037) finished,
+moving the 20 ms bisect to [the opus 20 ms groups](/quest/m3/opus-20ms-groups.md). No new child.
 
 Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
 them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
