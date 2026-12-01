@@ -127,6 +127,7 @@ impl Rendition {
 	///
 	/// Counts across all of the rendition's pipelines, including time waiting in the shared live
 	/// feed. Snapshots stay readable while idle and never create demand for the rendition.
+	/// An output with no unambiguous pending input timestamp contributes no sample.
 	pub fn lateness(&self) -> Lateness {
 		self.0.counts.lock().lateness.clone()
 	}

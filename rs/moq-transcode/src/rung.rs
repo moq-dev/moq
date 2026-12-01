@@ -1244,8 +1244,9 @@ impl Pipeline {
 
 	/// Hand every decoded frame to the encoder.
 	async fn transfer(&mut self) -> Result<(), Error> {
+		let ready = Instant::now();
 		while let Some(raw) = self.decoder.receive()? {
-			self.encoder.encode(&self.rung, raw, Instant::now()).await?;
+			self.encoder.encode(&self.rung, raw, ready).await?;
 		}
 		Ok(())
 	}
@@ -1270,7 +1271,7 @@ struct Encoder {
 	tail: VecDeque<Encoded>,
 	/// Pending input times, matched by presentation timestamp because an encoder can buffer,
 	/// reorder, or skip pictures. Kept only as far back as the live feed can buffer a rung.
-	timing: VecDeque<(moq_net::Timestamp, Instant)>,
+	timing: VecDeque<(moq_net::Timestamp, Option<Instant>)>,
 	/// A cut asked for while no encoder was open, applied when one opens.
 	pending_cut: bool,
 	/// This encoder's place in the session budget, taken by its owner before the first open
@@ -1343,10 +1344,7 @@ impl Encoder {
 		};
 		let timestamp = frame.timestamp;
 		sink.encode(frame).await?;
-		if self.timing.len() == crate::feed::CAPACITY {
-			self.timing.pop_front();
-		}
-		self.timing.push_back((timestamp, ready));
+		self.remember(timestamp, ready);
 		Ok(())
 	}
 
@@ -1382,13 +1380,26 @@ impl Encoder {
 		Ok(())
 	}
 
+	fn remember(&mut self, timestamp: moq_net::Timestamp, ready: Instant) {
+		let mut ready = Some(ready);
+		for (_, previous) in self.timing.iter_mut().filter(|(key, _)| *key == timestamp) {
+			// If one of two overlapping pictures is skipped, their PTS cannot tell us which.
+			*previous = None;
+			ready = None;
+		}
+		if self.timing.len() == crate::feed::CAPACITY {
+			self.timing.pop_front();
+		}
+		self.timing.push_back((timestamp, ready));
+	}
+
 	fn stamp(&mut self, frame: moq_video::encode::Encoded) -> Encoded {
 		let ready = self
 			.timing
 			.iter()
 			.position(|(timestamp, _)| *timestamp == frame.timestamp)
 			.and_then(|i| self.timing.remove(i))
-			.map(|(_, ready)| ready);
+			.and_then(|(_, ready)| ready);
 		Encoded { frame, ready }
 	}
 }
@@ -1404,6 +1415,26 @@ mod tests {
 	use crate::testing::*;
 	use moq_net::frame::Frame;
 	use moq_video::Output;
+
+	#[test]
+	fn an_ambiguous_timestamp_does_not_pollute_other_frame_timings() {
+		use std::time::Duration;
+
+		let duplicate = moq_net::Timestamp::from_millis(20).unwrap();
+		let other = moq_net::Timestamp::from_millis(10).unwrap();
+		let first = Instant::ZERO;
+		let second = first.saturating_add(Duration::from_millis(1));
+		let third = second.saturating_add(Duration::from_millis(1));
+		let encoded = |timestamp| moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
+
+		let mut encoder = Encoder::default();
+		encoder.remember(duplicate, first);
+		encoder.remember(other, second);
+		encoder.remember(duplicate, third);
+		assert_eq!(encoder.stamp(encoded(other)).ready, Some(second));
+		// Only one of the two pictures made it through. We cannot tell which.
+		assert_eq!(encoder.stamp(encoded(duplicate)).ready, None);
+	}
 
 	/// A 160x120 software rung of an idle source, with the source and the
 	/// retirement trigger that keep it alive.
