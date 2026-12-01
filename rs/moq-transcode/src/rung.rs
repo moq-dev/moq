@@ -1280,9 +1280,16 @@ impl Pipeline {
 	}
 
 	/// Hand every decoded frame to the encoder.
+	///
+	/// Each picture is stamped once `receive()` returns, as the live feed does, so a
+	/// decoder's conversion to CPU pixels stays out of its lateness. All are stamped
+	/// before any encode, so time queued behind earlier pictures still counts.
 	async fn transfer(&mut self) -> Result<(), Error> {
-		let ready = Instant::now();
+		let mut pictures = Vec::new();
 		while let Some(raw) = self.decoder.receive()? {
+			pictures.push((raw, Instant::now()));
+		}
+		for (raw, ready) in pictures {
 			self.encoder.encode(&self.rung, raw, ready).await?;
 		}
 		Ok(())
