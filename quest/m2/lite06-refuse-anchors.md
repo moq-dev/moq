@@ -18,13 +18,18 @@ Decided 2026-11-29 (maintainer, `/quest-plan` on legacy lite support and `/quest
 - ✅ `m2`, before `0.22.0`, starting after [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) makes `lite-07` the default so `main`'s own sessions speak `lite-07` first and only released peers still speak `lite-05/06` (rejected: `m3`). Dropping `lite-05/06` timestamps and `Rekey` was split into drop-lite06-rekey-and-timestamps so the Smoke Nightly `interop-runner` failure can be fixed immediately without waiting for `lite07-finalize`.
 - ✅ Supersedes and closes [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (`lite-06` sparse timestamp-key drops).
 
+Decided 2026-11-30 (maintainer, /quest-run, on [#9965](https://github.com/moq-dev/moq/pull/9965)):
+
+- ✅ Keep the `lite-05/06` datagram bridge as it stands when a stream group and a different datagram on separate same-name tracks share a key through a `lite-05/06` hop and a moq-transport relay emits both as object `(key, 0)`: it needs equal timestamps on same-named tracks over a legacy hop, and the fix would redesign the bridge (rejected: serving the stream alone at the first legacy bridge; an m3 follow-up quest).
+- ✅ Send a `lite-05/06` datagram key above 2^53-1, or whose exclusive end is exactly 2^53, as it is, though a released JS reader rejects it (rejected: capping `lite-05/06` datagram keys at 2^53-1, which would also drop them for released Rust readers, which take 62-bit sequences).
+
 Deletions and changes in Rust (`rs/moq-net`) and JS (`js/net`):
 1. **Drop `lite-05/06` `FETCH` (client and server):**
    - Delete `rs/moq-net/src/lite/fetch.rs`, `FetchServe` (`rs/moq-net/src/lite/publisher.rs`), `FetchServeRun` / `supports_fetch` (`rs/moq-net/src/lite/subscriber.rs`), `js/net/src/lite/fetch.ts`, server `FETCH` in `js/net/src/lite/publisher.ts`, and `#runFetch` in `js/net/src/lite/subscriber.ts`.
    - Refuse incoming `FETCH` streams (`0x3`) on `lite-05/06` with `NOT_SUPPORTED`, keep the `lite-05/06` fetch cells in `test/interop/compat.sh` so `--remeasure` still tracks them, pin only the measured failures as a planned break in `test/interop/compat/planned-breaks.json`, and record the migration note in PR `## Impact` for `MIGRATE.md`.
 2. **Delete `lite-05/06` anchor and single-span emulation:**
    - Delete the `lite-05/06` branches of `Anchors::Refused`, `starts_at_keys` (keeping only what `moq-transport` needs), `edge_from_groups`, `fills_from_start`, `set_live_from` in `rs/moq-net/src/model/track.rs`, `Bounds::legacy` and `Frames::floor` in `rs/moq-net/src/lite/publisher.rs`, the `resolves_start` / `has_largest` / `resolves_anchors` / `has_ranges` branches that exist only for `lite-05/06` emulation, and their JS mirrors.
-   - Keep `moq-transport` (IETF) full interop (`ietf/` `FETCH`, filters, `ID_TIMESCALE`, `TIMESTAMP_TIE`, datagrams) and keep the `lite-05/06` datagram bridge per [datagram-drop-sequence](/quest/m2/datagram-drop-sequence.md).
+   - Keep `moq-transport` (IETF) full interop (`ietf/` `FETCH`, filters, `ID_TIMESCALE`, `TIMESTAMP_TIE`, datagrams) and keep the `lite-05/06` datagram bridge per datagram-drop-sequence ([#9965](https://github.com/moq-dev/moq/pull/9965)).
 
 Validation:
 - Report lines removed in Rust and JS.
@@ -37,4 +42,3 @@ Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05
 ## Required
 
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes `lite-07` the default, so only released peers still speak `lite-05/06`
-- [Export HLS from lite-05/06 copies as untimed tracks](/quest/m2/hls-export-untimed.md) - keeps HLS export and recording of lite-05/06 publishers working once their time-addressed reads are refused

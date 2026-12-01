@@ -128,10 +128,10 @@ void datagram_tracks()
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
 	CHECK(!ok(stream->demand(), "stream demand")->wanted());
-	// A scale-less datagram track has no time: its timestamp is the unscaled sequence.
-	ok(producer->insert({7, moq::Timestamp{7, std::nullopt}, bytes("seven")}), "insert datagram");
+	// A scale-less datagram track has no time: its key is the bare unscaled timestamp.
+	ok(producer->write({moq::Timestamp{7, std::nullopt}, bytes("seven")}), "write datagram");
 	auto received = ok(consumer->recv().get(), "receive datagram");
-	CHECK(received && received->sequence == 7 && received->payload == bytes("seven"));
+	CHECK(received && received->payload == bytes("seven"));
 	CHECK(received->timestamp.value == 7 && !received->timestamp.scale);
 	consumer->cancel();
 	CHECK(!ok(producer->priority_changed(12).get(), "released demand"));
@@ -182,8 +182,8 @@ void group_finish_at()
 	auto at = [](uint64_t key) {
 		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
 	};
-	ok(ok(track->create_group(at(10)), "create group 10")->finish_at(20), "finish group at 20");
-	CHECK(!ok(track->create_group(at(30)), "create group 30")->finish_at(25));
+	ok(ok(track->append_group(at(10)), "append group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->append_group(at(30)), "append group 30")->finish_at(25));
 	ok(track->finish(), "finish ends track");
 	ok(broadcast->close(), "close finish_at broadcast");
 }

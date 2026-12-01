@@ -13,8 +13,15 @@ use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
-	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, cid_queue::CidQueue, congestion,
-	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet, shared::IssuedCid,
+	Dir, Duration, Instant, SocketAddr, StreamId, TransportError,
+	cid_queue::CidQueue,
+	congestion,
+	connection::StreamsState,
+	crypto::Keys,
+	frame,
+	packet::{PacketNumber, SpaceId},
+	range_set::ArrayRangeSet,
+	shared::IssuedCid,
 };
 
 pub(super) struct PacketSpace {
@@ -72,6 +79,20 @@ pub(super) struct PacketSpace {
 }
 
 impl PacketSpace {
+	/// The bytes a 1-RTT packet spends on its header and AEAD tag, for this space's keys,
+	/// `rem_cids`' active CID, and `pn`, or the largest packet number encoding without one
+	pub(super) fn overhead_1rtt(&self, rem_cids: &CidQueue, pn: Option<u64>) -> usize {
+		let pn_len = match pn {
+			Some(pn) => PacketNumber::new(pn, self.largest_acked_packet.unwrap_or(0)).len(),
+			// Upper bound
+			None => 4,
+		};
+		// All supported cipher suites use 16-byte tags before negotiation chooses one.
+		let tag_len = self.crypto.as_ref().map_or(16, |keys| keys.packet.local.tag_len());
+		// 1 byte for flags
+		1 + rem_cids.active().len() + pn_len + tag_len
+	}
+
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
 			crypto: None,

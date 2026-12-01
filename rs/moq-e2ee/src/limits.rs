@@ -43,10 +43,11 @@ pub(crate) const MAX_GROUPED_PAYLOAD: usize = 32 * 1024 * 1024;
 /// Largest plaintext a grouped frame can carry: 32 MiB minus the tag.
 pub const MAX_GROUPED_PLAINTEXT: usize = MAX_GROUPED_PAYLOAD - TAG_LEN;
 
-/// moq-lite datagram body cap, including Type, Subscribe ID, Sequence, and Timestamp.
+/// moq-lite datagram body cap, including its header.
 pub(crate) const MAX_DATAGRAM_BODY: usize = 1200;
 
-/// Widest moq-lite datagram header: lite-07's one-byte Type and three 9-byte leading-ones varints.
+/// The header bytes a datagram's cap reserves: a fixed 28, more than any version's widest
+/// header, so a hop's choice never changes the cap.
 pub(crate) const MAX_DATAGRAM_HEADER: usize = 28;
 
 /// Largest protected datagram payload: the body cap minus the widest header.
@@ -55,7 +56,7 @@ pub(crate) const MAX_DATAGRAM_PAYLOAD: usize = MAX_DATAGRAM_BODY - MAX_DATAGRAM_
 /// Largest plaintext a datagram can carry: 1156 bytes.
 pub const MAX_DATAGRAM_PLAINTEXT: usize = MAX_DATAGRAM_PAYLOAD - TAG_LEN;
 
-/// Datagram duplicate suppression window, in sequences below the greatest opened.
+/// Datagram duplicate suppression window: how many of the greatest opened timestamps are held.
 pub(crate) const DATAGRAM_WINDOW: u64 = 1024;
 
 /// Maximum length of a `bytes` field: context, epoch, or semantic name.

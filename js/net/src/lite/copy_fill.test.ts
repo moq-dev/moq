@@ -84,7 +84,7 @@ async function peers(alpn: string, timed = false, answered?: Promise<unknown>) {
 }
 
 // Group `sequence` presents at `sequence` seconds, with its origin in its payload.
-function write(group: ReturnType<Producer["createGroup"]>, key: bigint, kind: string): void {
+function write(group: ReturnType<Producer["appendGroup"]>, key: bigint, kind: string): void {
 	group.writeFrame({
 		payload: enc.encode(`${kind} ${key}`),
 		timestamp: Timestamp.fromMillis(Number(key)),

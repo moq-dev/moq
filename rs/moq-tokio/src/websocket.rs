@@ -121,7 +121,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Options {
 	pub(crate) url: Url,
 	pub(crate) server: moq_net::Server,
-	pub(crate) active: moq_net::server::Admitted,
+	pub(crate) active: kuic_sock::admission::Admitted,
 	/// The addresses and negotiated subprotocol captured before the upgrade.
 	pub link: crate::server::Link,
 	/// The verified TLS peer, when the HTTP server requested a certificate.
@@ -136,7 +136,7 @@ pub struct Options {
 
 impl Options {
 	/// Carry an accepted connection's guard, URL, and MoQ policy through its upgrade.
-	pub fn new(url: Url, server: moq_net::Server, active: moq_net::server::Admitted) -> Self {
+	pub fn new(url: Url, server: moq_net::Server, active: kuic_sock::admission::Admitted) -> Self {
 		Self {
 			url,
 			server,
@@ -492,9 +492,25 @@ pub(crate) async fn race_handle(
 		_ => return None,
 	}
 
-	let res = connect(config, tls, tls_host_name, addr, alpns, session).await;
-	if let Err(err) = &res {
-		tracing::warn!(%err, "WebSocket connection failed");
+	// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
+	// unless we've already had to fall back to WebSockets for this server.
+	let key = match won_key(url) {
+		Ok(key) => key,
+		Err(err) => return Some(Err(err)),
+	};
+	let delay = config.resolve().delay;
+	if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) {
+		kio::clock::sleep(delay).await;
+		tracing::debug!(peer = %crate::connect::Endpoint(url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
+	}
+
+	let res = connect(config, tls, tls_host_name, addr.clone(), alpns, session).await;
+	match &res {
+		Ok(_) => {
+			tracing::warn!(peer = %crate::connect::Endpoint(url), "using WebSocket fallback");
+			WEBSOCKET_WON.lock().unwrap().insert(key);
+		}
+		Err(err) => tracing::warn!(%err, "WebSocket connection failed"),
 	}
 	Some(res)
 }
@@ -530,8 +546,7 @@ pub(crate) async fn connect(
 		_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 	};
 
-	let key = won_key(&url)?;
-	let (host, port) = key.clone();
+	let (host, port) = won_key(&url)?;
 
 	// A secure dial presents this name on every attempt; the override was checked when the client was built.
 	if needs_tls && tls_host_name.is_none() {
@@ -540,17 +555,6 @@ pub(crate) async fn connect(
 			Some(url::Host::Ipv6(ip)) => crate::tls::server_name(&ip.to_string())?,
 			_ => crate::tls::server_name(&host)?,
 		}
-	}
-
-	// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
-	// unless we've already had to fall back to WebSockets for this server.
-	// TODO if let chain
-	match resolved.delay {
-		delay if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) => {
-			kio::clock::sleep(delay).await;
-			tracing::debug!(peer = %crate::connect::Endpoint(&url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
-		}
-		_ => {}
 	}
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via WebSocket");
@@ -597,9 +601,6 @@ pub(crate) async fn connect(
 				.map_err(Error::connect)?
 		}
 	};
-
-	tracing::warn!(peer = %crate::connect::Endpoint(&url), "using WebSocket fallback");
-	WEBSOCKET_WON.lock().unwrap().insert(key);
 
 	Ok(session)
 }
@@ -1247,10 +1248,10 @@ mod tests {
 			stream_receive_window: Some(256 * 1024),
 			..Default::default()
 		};
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1261,9 +1262,9 @@ mod tests {
 		tokio::spawn(driver);
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
 		let client = tokio::spawn(async move {
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await?;
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await?;
+			moq_net::clock::run(driver).await;
 			moq_net::Result::Ok(())
 		});
 
@@ -1326,10 +1327,10 @@ mod tests {
 
 		let alpn = supported_subprotocols(moq_net::ALPNS).remove(0);
 		let (server_ws, client_ws) = tokio::io::duplex(1 << 20);
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/room".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1338,9 +1339,9 @@ mod tests {
 		let client = tokio::spawn(async move {
 			let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
 			tokio::spawn(driver);
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await.unwrap();
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await.unwrap();
+			moq_net::clock::run(driver).await;
 		});
 
 		let worker = tokio::task::LocalSet::new();
@@ -1553,7 +1554,7 @@ mod timeout_tests {
 	#[tokio::test(start_paused = true)]
 	async fn silent_qmux_peer_is_refused_at_the_deadline() {
 		const ALPN: &str = "qmux-01.moq-lite-06";
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let timeout = time::Duration::from_secs(1);
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
@@ -1577,7 +1578,7 @@ mod timeout_tests {
 		const ALPN: &str = "qmux-01.moq-lite-06";
 		let short = time::Duration::from_secs(1);
 		for (timeout, expires) in [(Some(short), true), (None, false)] {
-			let admission = moq_net::server::Admission::default();
+			let admission = kuic_sock::admission::Admission::default();
 			let mut options = Options::new(
 				"ws://localhost/".parse().unwrap(),
 				moq_net::Server::new().with_timeout(timeout),
@@ -1697,6 +1698,28 @@ mod idle_timeout_tests {
 		let advertised = server.await.unwrap();
 		client.abort();
 		advertised
+	}
+
+	/// A direct dial names its transport, so it skips the head start a race gives QUIC.
+	#[tokio::test]
+	async fn a_direct_dial_skips_the_head_start() {
+		kio::clock::host_time(); // real sockets over loopback
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let config = Config {
+			delay: Some(time::Duration::from_secs(60).into()),
+			..Default::default()
+		};
+		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
+		let tls = crate::tls::Connect::default().build().unwrap();
+		let client = tokio::spawn(async move {
+			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
+		});
+		kio::clock::timeout(time::Duration::from_secs(5), listener.accept())
+			.await
+			.expect("the dial waited out the head start")
+			.unwrap();
+		client.abort();
 	}
 
 	/// The dial carries `idle_timeout` into QMux: unset is the 30s default, and zero is off.

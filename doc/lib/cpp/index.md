@@ -128,7 +128,7 @@ anywhere, so a raw byte stream needs no other importer.
 Media times are exact `moq::Timestamp{value, scale}` records, `value` units at `scale` units
 per second, and read back at the track's timescale, so a 90 kHz tick republishes unchanged.
 An untimed track has no time: its frames carry `moq::Timestamp{key, std::nullopt}`, the
-frame's group key (a datagram's sequence), and every write takes one.
+frame's group key (a datagram's key), and every write takes one.
 
 ```cpp
 // Publish encoded frames, or raw pixels with the codec inside the binding.
@@ -258,7 +258,7 @@ Set `ClientConfig::tokens` instead of putting the credential in the URL. The fir
 
 ## Shutdown
 
-`session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result.
+`session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result. After `session->cancel()`, it reports the cancel's error instead.
 moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 versions and IETF wait only for transport ACKs. Finish or abort live tracks first.
 

@@ -33,7 +33,7 @@ pub(super) mod routed;
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.
-	pub runtime: crate::time::Deadlines,
+	pub runtime: crate::clock::Deadlines,
 	pub session: Transport,
 	/// The origin we read local broadcasts from. Traffic stats are attributed
 	/// through this handle: tag it with [`origin::Consumer::with_stats`] first.
@@ -90,8 +90,6 @@ struct Shared {
 	subscriptions: crate::session::Slots,
 	/// Holds this session's listings: one per broadcast, the newest replacing the rest.
 	lister: crate::broadcast::Owner,
-	// The clock the session's timers and auth replies read.
-	runtime: crate::time::Deadlines,
 	estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// The peer's latest PROBE target, which the session's sender probes up to.
 	peer_target: kio::Producer<crate::bandwidth::Rate>,
@@ -256,7 +254,7 @@ impl Shared {
 pub(super) struct Publisher {
 	shared: Arc<Shared>,
 	// Cloned into each control-stream child that arms timers (PROBE, announce linger).
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	// A dedicated accept handle: the poll interface takes `&mut self`, and the
 	// shared context stays behind the Arc for the per-stream children.
 	accept: Transport,
@@ -296,7 +294,6 @@ impl Publisher {
 				owed: AtomicUsize::new(0),
 				subscriptions: config.subscriptions,
 				lister: crate::broadcast::Owner::new(),
-				runtime: config.runtime.clone(),
 				estimate: config.estimate,
 				peer_target: kio::Producer::new(crate::bandwidth::Rate::ZERO),
 				peer_targets: Default::default(),
@@ -394,7 +391,7 @@ impl Publisher {
 struct Control {
 	shared: Arc<Shared>,
 	// Handed to the children that arm timers (PROBE, announce linger).
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	state: ControlState,
 }
 
@@ -572,10 +569,10 @@ impl AuthServe {
 		let res = ready!(self.poll_serve(waiter)).map_err(crate::auth::protocol_error);
 		let err = match res {
 			Ok(()) if self.unsupported => Error::Unsupported,
-			Ok(()) => Error::Cancel,
+			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
 				match &err {
-					Error::Cancel
+					Error::Stream(StreamError::Cancel)
 					| Error::Unsupported
 					| Error::Stream(_)
 					| Error::Session(_)
@@ -657,7 +654,7 @@ impl AuthServe {
 				}
 				// That is why the token ended, whether or not our own FIN reaches a
 				// presenter that left.
-				issue.lock().peer.get_or_insert(Error::Cancel);
+				issue.lock().peer.get_or_insert(Error::Stream(StreamError::Cancel));
 				stream.writer.finish()?;
 				self.finished = true;
 				continue;
@@ -679,7 +676,7 @@ impl AuthServe {
 			match state.next() {
 				Some(reply) => {
 					drop(state);
-					if !Self::write(&self.shared, stream, reply)? {
+					if !Self::write(stream, reply)? {
 						self.unsupported = true;
 						issue.lock().refused();
 					}
@@ -694,14 +691,10 @@ impl AuthServe {
 		}
 	}
 
-	fn write(
-		shared: &Shared,
-		stream: &mut Stream<Transport, Version>,
-		reply: crate::auth::Reply,
-	) -> Result<bool, Error> {
+	fn write(stream: &mut Stream<Transport, Version>, reply: crate::auth::Reply) -> Result<bool, Error> {
 		let msg = match reply {
 			crate::auth::Reply::Grant(grant) => {
-				let now = shared.runtime.now();
+				let now = kio::clock::wall();
 				lite::AuthReply::Ok(lite::AuthOk {
 					publish: grant.publish,
 					subscribe: grant.subscribe,
@@ -751,7 +744,7 @@ impl Enforce {
 			broadcast = %crate::path::Rooted(shared.origin.root(), &path),
 			"publishing outside our grant; closing the session"
 		);
-		let err = Error::Unauthorized;
+		let err = Error::Stream(StreamError::Unauthorized);
 		shared.session.clone().close(
 			crate::lite::error::to_session_code(&SessionError::from(&err)),
 			&crate::auth::unauthorized_reason(&path),
@@ -766,15 +759,15 @@ impl Enforce {
 /// last report ages out, rather than on a timer: an idle session costs nothing.
 struct ProbeServe {
 	shared: Arc<Shared>,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	stream: Option<Stream<Transport, Version>>,
 	/// The supervisor's estimate. Holding it is what keeps the supervisor sampling.
 	estimate: kio::Consumer<crate::session::Estimate>,
 	/// The estimate last weighed, so only a new one wakes this stream.
 	seen: Option<crate::session::Estimate>,
-	last_sent: Option<(lite::Probe, crate::time::Instant)>,
+	last_sent: Option<(lite::Probe, crate::clock::Instant)>,
 	/// When the unsent change becomes worth reporting by age alone.
-	due: crate::time::Deadline,
+	due: crate::clock::Deadline,
 	/// A peer streaming targets still lets the session's other tasks run.
 	budget: kio::coop::Budget,
 	/// This stream's key in the session's `peer_targets`.
@@ -828,7 +821,7 @@ impl ProbeServe {
 		Self::PROBE_MAX_AGE - range.mul_f64(delta / Self::PROBE_MAX_DELTA)
 	}
 
-	fn new(shared: Arc<Shared>, runtime: crate::time::Deadlines, stream: Stream<Transport, Version>) -> Self {
+	fn new(shared: Arc<Shared>, runtime: crate::clock::Deadlines, stream: Stream<Transport, Version>) -> Self {
 		Self {
 			id: shared.probe_streams.fetch_add(1, Ordering::Relaxed) + 1,
 			estimate: shared.estimate.consume(),
@@ -836,7 +829,7 @@ impl ProbeServe {
 			shared,
 			stream: Some(stream),
 			last_sent: None,
-			due: crate::time::Deadline::new(&runtime),
+			due: crate::clock::Deadline::new(&runtime),
 			runtime,
 			budget: kio::coop::Budget::new(32),
 		}
@@ -853,9 +846,9 @@ impl ProbeServe {
 				self.stream.take().expect("stream present").writer.abort(&err);
 				match err {
 					// The session or the peer ended it cleanly: not an error for the control stream.
-					Error::Cancel
-					| Error::Stream(crate::StreamError::Cancel)
-					| Error::Session(crate::SessionError::Cancel) => tracing::debug!(%err, "probe stream cancelled"),
+					Error::Stream(StreamError::Cancel) | Error::Session(crate::SessionError::Cancel) => {
+						tracing::debug!(%err, "probe stream cancelled")
+					}
 					err => {
 						tracing::warn!(%err, "probe stream error");
 						return Poll::Ready(Err(err));
@@ -1043,8 +1036,7 @@ impl AnnounceServe {
 	/// End the stream on an error, quietly when the session is only closing.
 	fn abort(stream: &mut Option<Stream<Transport, Version>>, prefix: &crate::Path, err: Error) {
 		match &err {
-			Error::Cancel
-			| Error::Stream(crate::StreamError::Cancel)
+			Error::Stream(StreamError::Cancel)
 			| Error::Session(crate::SessionError::Cancel)
 			| Error::Transport(_)
 			| Error::IdleTimeout => {
@@ -1582,8 +1574,7 @@ fn is_cancel(err: &Error) -> bool {
 	// TODO better classify WebTransport errors.
 	matches!(
 		err,
-		Error::Cancel
-			| Error::Stream(crate::StreamError::Cancel)
+		Error::Stream(StreamError::Cancel)
 			| Error::Session(crate::SessionError::Cancel)
 			| Error::Transport(_)
 			| Error::IdleTimeout
@@ -1869,10 +1860,10 @@ impl<R: Request> RequestServe<R> {
 					err if is_cancel(err) => {
 						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} cancelled", R::KIND)
 					}
-					Error::Unauthorized | Error::Stream(crate::StreamError::Unauthorized) => {
+					Error::Stream(StreamError::Unauthorized) => {
 						tracing::info!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} unauthorized", R::KIND)
 					}
-					Error::Old => {
+					Error::Stream(StreamError::Old) => {
 						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} expired", R::KIND)
 					}
 					err => {
@@ -1889,7 +1880,7 @@ impl<R: Request> RequestServe<R> {
 		if let Some(gate) = &mut self.gate
 			&& gate.poll_denied(waiter).is_ready()
 		{
-			return Poll::Ready(Err(Error::Unauthorized));
+			return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
 		}
 		loop {
 			if self.budget.poll_yield(waiter).is_pending() {
@@ -1921,7 +1912,7 @@ impl<R: Request> RequestServe<R> {
 							continue;
 						}
 						if !R::GRACEFUL {
-							return Poll::Ready(Err(Error::Cancel));
+							return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 						}
 						// Drop the reply mid-flight: anything half-sent is cancelled rather than
 						// completed for nobody. A request that never started moves its name into
@@ -1939,7 +1930,7 @@ impl<R: Request> RequestServe<R> {
 				} else if let Poll::Ready(closed) =
 					self.stream.as_mut().expect("stream present").writer.poll_closed(waiter)
 				{
-					return Poll::Ready(Err(closed.err().unwrap_or(Error::Cancel)));
+					return Poll::Ready(Err(closed.err().unwrap_or(Error::Stream(StreamError::Cancel))));
 				}
 			}
 
@@ -1962,7 +1953,7 @@ impl<R: Request> RequestServe<R> {
 					self.gate = Some(gate);
 					self.state = RequestState::Resolve { msg, requesting: None };
 					if denied {
-						return Poll::Ready(Err(Error::Unauthorized));
+						return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
 					}
 				}
 				RequestState::Resolve { msg, requesting } => {
@@ -2044,7 +2035,7 @@ impl<R: Request> RequestServe<R> {
 								stale: None,
 							};
 							closed?;
-							return Poll::Ready(Err(Error::Cancel));
+							return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 						}
 						stream.writer.finish()?;
 						*finished = true;
@@ -2120,7 +2111,7 @@ impl<R: Request> RequestServe<R> {
 			return Poll::Pending;
 		};
 		match group.poll_expired(waiter) {
-			true => Poll::Ready(Err(Error::Old)),
+			true => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			false => Poll::Pending,
 		}
 	}
@@ -2388,8 +2379,6 @@ enum SubscribeServe {
 		priority: i8,
 		/// Set once the track's info is known.
 		send: Option<DatagramSend>,
-		/// One past the highest key served, which SUBSCRIBE_END declares as the end.
-		end: u64,
 	},
 	/// The track finished: draining the in-flight group streams before the FIN.
 	Drain {
@@ -2627,11 +2616,7 @@ impl Request for SubscribeServe {
 					// One datagram a step, beside the groups.
 					let sent = match &mut run.datagrams {
 						Some(datagrams) => match datagrams.poll_send(shared, waiter) {
-							Poll::Ready(true) => true,
-							Poll::Ready(false) => {
-								run.datagrams = None;
-								false
-							}
+							Poll::Ready(sent) => sent,
 							Poll::Pending => false,
 						},
 						None => false,
@@ -2672,26 +2657,35 @@ impl Request for SubscribeServe {
 					id,
 					priority,
 					send,
-					end,
 				} => {
 					if send.is_none() {
 						let info = ready!(consumer.poll_info(waiter))?;
 						let stats = consumer.delegate();
 						*send = Some(DatagramSend::new(shared, *id, info, *priority, stats));
 					}
-					let send = send.as_ref().expect("set above");
-					return match ready!(consumer.poll_recv(waiter))? {
-						Some(datagram) => {
-							let next = datagram.sequence.saturating_add(1);
-							send.send(datagram)?;
-							*end = (*end).max(next);
+					let send = send.as_mut().expect("set above");
+					return match ready!(consumer.poll_recv_wire(waiter))? {
+						Some((datagram, wire)) => {
+							send.send(datagram, wire)?;
 							Poll::Ready(Ok(ControlFlow::Continue(())))
 						}
 						None => {
 							// A lite-05/06 subscriber reads a FIN as the end only after
-							// SUBSCRIBE_END declared it, as a stream track's does.
+							// SUBSCRIBE_END declared it, as a stream track's does. No stream
+							// track holds groups below it, so every key is dropped, and the
+							// subscriber settles without its tail grace.
+							let (end, span) = DatagramEnd(send.end).settle(0);
+							if let Some(span) = span {
+								let hole = crate::track::Hole::drop(crate::error::StreamError::NotFound);
+								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop::given_up(
+									span,
+									&hole,
+									None,
+									shared.version,
+								)))?;
+							}
 							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd {
-								group: *end,
+								group: end,
 								error: None,
 							}))?;
 							Poll::Ready(Ok(ControlFlow::Break(())))
@@ -2809,7 +2803,7 @@ impl Legacy {
 		let Some(mut legacy) = legacy else {
 			return Err(err);
 		};
-		if !matches!(err, Error::NotFound | Error::Stream(StreamError::NotFound)) {
+		if !matches!(err, Error::Stream(StreamError::NotFound)) {
 			return Err(err);
 		}
 		let asked = match legacy.datagrams.take() {
@@ -2885,14 +2879,25 @@ impl Drop for DatagramHold {
 /// one subscription carries both kinds there. A subscriber keeps the kind it asked for.
 struct LegacyDatagrams {
 	demand: bool,
-	consumer: datagram::Consumer,
 	id: u64,
 	priority: i8,
 	/// The stream track's timescale, which TRACK_INFO declared for the subscription and so
 	/// stamps its datagrams too.
 	timescale: Option<crate::Timescale>,
-	/// Set once the track's info is known.
-	send: Option<DatagramSend>,
+	phase: DatagramPhase,
+}
+
+enum DatagramPhase {
+	/// The track's info is not known yet.
+	Waiting(datagram::Consumer),
+	Sending {
+		consumer: datagram::Consumer,
+		send: DatagramSend,
+	},
+	/// None will come, such as a name whose track ended or a key the wire cannot carry. The
+	/// track is released, so its demand goes, while the end of the keys sent stays for the
+	/// subscription's own.
+	Ended { end: u64 },
 }
 
 impl LegacyDatagrams {
@@ -2910,42 +2915,76 @@ impl LegacyDatagrams {
 		}
 		Some(Self {
 			demand,
-			consumer,
 			id,
 			priority,
 			timescale,
-			send: None,
+			phase: DatagramPhase::Waiting(consumer),
 		})
+	}
+
+	/// SUBSCRIBE_END's exclusive end given the stream track's own, and the span above the
+	/// stream's end to drop first; see [`DatagramEnd::settle`].
+	fn settle(&self, stream_end: u64) -> (u64, Option<Range<u64>>) {
+		let sent = match &self.phase {
+			DatagramPhase::Waiting(_) => 0,
+			DatagramPhase::Sending { send, .. } => send.end,
+			DatagramPhase::Ended { end } => *end,
+		};
+		DatagramEnd(sent).settle(stream_end)
 	}
 
 	/// Move the datagrams to the subscriber's new `priority`.
 	fn steer(&mut self, priority: i8) {
 		self.priority = priority;
-		if self.demand {
-			self.consumer.set_priority(priority);
-		}
-		if let Some(send) = &mut self.send {
-			send.steer(priority);
+		match &mut self.phase {
+			DatagramPhase::Waiting(consumer) if self.demand => consumer.set_priority(priority),
+			DatagramPhase::Sending { consumer, send } => {
+				if self.demand {
+					consumer.set_priority(priority);
+				}
+				send.steer(priority);
+			}
+			_ => {}
 		}
 	}
 
-	/// Send the next datagram: `true` once one went, `false` once none will come, such as a
-	/// name with no datagram track or a sequence the wire cannot carry. The subscription
-	/// goes on either way.
+	/// Send the next datagram: `true` once one went, `false` once none will come. The
+	/// subscription goes on either way.
 	fn poll_send(&mut self, shared: &Shared, waiter: &kio::Waiter) -> Poll<bool> {
-		if self.send.is_none() {
-			let Ok(info) = ready!(self.consumer.poll_info(waiter)) else {
+		if let DatagramPhase::Waiting(consumer) = &mut self.phase {
+			let info = ready!(consumer.poll_info(waiter));
+			let DatagramPhase::Waiting(mut consumer) =
+				std::mem::replace(&mut self.phase, DatagramPhase::Ended { end: 0 })
+			else {
+				return Poll::Ready(false);
+			};
+			let Ok(info) = info else {
 				return Poll::Ready(false);
 			};
 			let info = info.with_timescale(self.timescale);
-			let stats = self.consumer.delegate();
-			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
+			let stats = consumer.delegate();
+			self.phase = DatagramPhase::Sending {
+				consumer,
+				send: DatagramSend::new(shared, self.id, info, self.priority, stats),
+			};
 		}
-		let send = self.send.as_ref().expect("set above");
-		match ready!(self.consumer.poll_recv(waiter)) {
-			Ok(Some(datagram)) => Poll::Ready(send.send(datagram).is_ok()),
-			Ok(None) | Err(_) => Poll::Ready(false),
+		self.poll_next(waiter)
+	}
+
+	/// [`Self::poll_send`] once the sender is set.
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<bool> {
+		let DatagramPhase::Sending { consumer, send } = &mut self.phase else {
+			return Poll::Ready(false);
+		};
+		let sent = match ready!(consumer.poll_recv_wire(waiter)) {
+			Ok(Some((datagram, wire))) => send.send(datagram, wire).is_ok(),
+			Ok(None) | Err(_) => false,
+		};
+		if !sent {
+			let end = send.end;
+			self.phase = DatagramPhase::Ended { end };
 		}
+		Poll::Ready(sent)
 	}
 }
 
@@ -2963,6 +3002,30 @@ struct DatagramSend {
 	group: Option<GroupOf<Transport>>,
 	/// Counts each datagram the transport takes, under the session's current tier.
 	stats: crate::stats::Scope,
+	/// Lite-05/06: one past the highest sequence the transport took, which SUBSCRIBE_END must
+	/// cover.
+	end: u64,
+}
+
+/// One past the highest sequence a lite-05/06 subscription carried a datagram under, so its end
+/// can declare it.
+///
+/// A datagram's sequence is its timestamp key, in the groups' space and sparse beside a stream
+/// track's groups. A released client counts it as a group and rejects an end at or below it, so
+/// the end rises above every datagram sent. It drops everything above the stream's own end too:
+/// the stream owes nothing there, and a subscriber waits out its tail grace for every key below
+/// SUBSCRIBE_END it was neither sent nor told was dropped. A drop over a key a datagram already
+/// took is a no-op for the subscriber.
+struct DatagramEnd(u64);
+
+impl DatagramEnd {
+	/// SUBSCRIBE_END's exclusive end given the stream track's own, `floor`, and the span
+	/// `floor..end` to drop. Keys below `floor` are the stream track's, which may still be in
+	/// flight, so none is dropped there.
+	fn settle(&self, floor: u64) -> (u64, Option<Range<u64>>) {
+		let end = self.0.max(floor);
+		(end, (end > floor).then_some(floor..end))
+	}
 }
 
 impl DatagramSend {
@@ -2979,6 +3042,7 @@ impl DatagramSend {
 			publisher: info.priority,
 			group,
 			stats,
+			end: 0,
 		}
 	}
 
@@ -2996,15 +3060,17 @@ impl DatagramSend {
 	/// Fails on a key the version's varints cannot carry (2^62 and up before lite-07):
 	/// every datagram its source produces later is at least as far, so the subscription can
 	/// deliver no more. One the network reordered below it is lost, as any datagram may be.
-	fn send(&self, datagram: crate::datagram::Datagram) -> Result<(), Error> {
+	fn send(&mut self, datagram: crate::datagram::Datagram, wire: Option<u64>) -> Result<(), Error> {
+		// The key before any rescaling, so datagrams a microsecond apart keep distinct
+		// sequences on a version that carries one.
+		let sequence = wire.unwrap_or(datagram.timestamp.value());
 		let Ok(timestamp) = self.stamp.wire(datagram.timestamp) else {
 			return Ok(());
 		};
-		let sequence = datagram.sequence;
 		let size = datagram.payload.len();
 		let body = lite::Datagram {
 			subscribe: self.id,
-			sequence,
+			sequence: Some(sequence),
 			timestamp,
 			payload: datagram.payload,
 		};
@@ -3020,6 +3086,9 @@ impl DatagramSend {
 		};
 		if self.session.send_datagram(body, options).is_ok() {
 			self.stats.meter().datagram(size as u64);
+			if !self.version.has_datagram_tracks() {
+				self.end = self.end.max(sequence.saturating_add(1));
+			}
 		}
 		Ok(())
 	}
@@ -3103,10 +3172,10 @@ impl Request for DatagramServe {
 			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
 		}
 		ready!(writer.poll_flush(waiter))?;
-		let send = self.send.as_ref().expect("set above");
-		match ready!(self.consumer.poll_recv(waiter))? {
-			Some(datagram) => {
-				send.send(datagram)?;
+		let send = self.send.as_mut().expect("set above");
+		match ready!(self.consumer.poll_recv_wire(waiter))? {
+			Some((datagram, wire)) => {
+				send.send(datagram, wire)?;
 				Poll::Ready(Ok(ControlFlow::Continue(())))
 			}
 			None => Poll::Ready(Ok(ControlFlow::Break(()))),
@@ -3148,7 +3217,6 @@ impl SubscribeServe {
 			id: msg.id,
 			priority,
 			send: None,
-			end: 0,
 		}
 	}
 }
@@ -3281,7 +3349,7 @@ impl Request for FetchServe {
 					// Only a track a moq-transport publisher made carries records.
 					let records = (ietf && group.ietf().is_some()).then(|| lite::ietf::Records::new(capped));
 
-					let clock = resume_clock(shared.version, stamp, group.start, &group, msg.start_frame);
+					let clock = lite::Clock::new(shared.version, group.start, msg.start_frame);
 					*self = Self::Serve {
 						group,
 						stamp,
@@ -4778,30 +4846,6 @@ impl Body {
 			},
 			false => Self::Payload { size, inflated },
 		}
-	}
-}
-
-/// The clock of a stream serving `group` from `frame_start`. On lite-07 a resumed stream raises a
-/// frame below those it omits to the highest of them, so a lite-05/06 copy's frame goes out at
-/// one time whatever its stream's start (see [`lite::Clock::resume_above`]).
-fn resume_clock(
-	version: Version,
-	stamp: Option<Stamp>,
-	start: u64,
-	group: &group::Consumer,
-	frame_start: u64,
-) -> lite::Clock {
-	let clock = lite::Clock::new(version, start, frame_start);
-	if !version.has_group_end() || frame_start == 0 {
-		return clock;
-	}
-	// A frame that can't be stamped fails where it is sent; an omitted one raises nothing.
-	match (stamp, group.highest_below(frame_start)) {
-		(Some(stamp), Some(high)) => match stamp.wire(high) {
-			Ok(high) => clock.resume_above(high),
-			Err(_) => clock,
-		},
-		_ => clock,
 	}
 }
 
@@ -6837,7 +6881,13 @@ impl TrackRun {
 			_ => None,
 		};
 		if let Some(holding) = unresolved {
-			let source = match self.track.poll_start(waiter) {
+			// A pre-06 join that named no group is at the latest group: only a start the source
+			// declared reaches below its first, not a fill of history this hop owes some reader.
+			let polled = match self.requested.start().is_none() && !self.ctx.version.resolves_start() {
+				true => self.track.poll_declared_start(waiter),
+				false => self.track.poll_start(waiter),
+			};
+			let source = match polled {
 				Poll::Ready(source) => Some(source),
 				// Delivery starts at the floor, at or below where any range still unplaced starts,
 				// so its answer later is never raised past its own start.
@@ -6941,12 +6991,29 @@ impl TrackRun {
 						}
 					}
 				}
-				Recv::Boundary(end) => {
+				Recv::Boundary(mut end) => {
 					// The track declared its exclusive final key. Forward it now,
 					// even if trailing groups (below it) are still in flight, then
 					// keep serving them until the live edge reaches the boundary.
 					self.end_sent = true;
 					self.rerank = reranked;
+					// Lite-05/06 carry the name's datagrams on this subscription, keyed in the
+					// groups' space: the end covers the highest datagram sent, everything above
+					// the stream's own end is dropped, and no later datagram is sent. Keys below
+					// that end stay open, since the stream's groups may be in flight.
+					if let Some(datagrams) = self.datagrams.take() {
+						let (combined, span) = datagrams.settle(end.group);
+						end.group = combined;
+						if let Some(span) = span {
+							let hole = Hole::drop(StreamError::NotFound);
+							match self.answer.is_unresolved() {
+								true => self.hold_hole(span, hole),
+								false => {
+									self.drop_range(span, &hole, writer)?;
+								}
+							}
+						}
+					}
 					match &mut self.answer {
 						Answer::Single(Single::Waiting { held_end, .. }) => *held_end = Some(end),
 						_ => writer.buffer(&lite::SubscribeResponse::End(end))?,
@@ -7335,6 +7402,11 @@ impl TrackRun {
 				Some(resolved) => match asked.joins {
 					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
 					None if reaches && !resolved.floored => continue,
+					None if resolved.end.is_some_and(|end| end <= start)
+						&& self.track.reads_source(&kio::Waiter::noop()) =>
+					{
+						(resolved.start, resolved.end)
+					}
 					None => (resolved.start.max(start), resolved.end),
 				},
 				// A time start still waiting at or below the floor, as an update before the start
@@ -8090,7 +8162,7 @@ enum Rank {
 /// edge already pays: each of its pending reads judges the budget too.
 fn poll_given_up(group: &mut group::Consumer, waiter: &kio::Waiter) -> Option<Error> {
 	if group.poll_expired(waiter) {
-		return Some(Error::Old);
+		return Some(Error::Stream(StreamError::Old));
 	}
 	match group.poll_finished(waiter) {
 		Poll::Ready(Err(err)) => Some(err),
@@ -8256,7 +8328,7 @@ impl GroupServe {
 			false => group,
 		};
 		let meter = group.delegate();
-		let clock = resume_clock(ctx.version, ctx.stamp, key, &group, frame_start);
+		let clock = lite::Clock::new(ctx.version, key, frame_start);
 		let stops = ctx.outcomes.stops.consume();
 		let policy = ctx.steer_seen.whole();
 		Self {
@@ -8500,7 +8572,7 @@ impl GroupServe {
 						// The stream closing first cancels the group, or fails it with the reason
 						// it was reset for.
 						if let Poll::Ready(closed) = writer.poll_closed(waiter) {
-							break 'serve Err(closed.err().unwrap_or(Error::Cancel));
+							break 'serve Err(closed.err().unwrap_or(Error::Stream(StreamError::Cancel)));
 						}
 						loop {
 							ready!(self.budget.poll_yield(waiter));
@@ -8749,8 +8821,8 @@ impl GroupServe {
 								unreachable!()
 							};
 							self.settle_reset(&mut writer, ended);
-							writer.abort(&Error::Old);
-							return Poll::Ready(Err(Error::Old));
+							writer.abort(&Error::Stream(StreamError::Old));
+							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}
 						Poll::Pending => return Poll::Pending,
 					};
@@ -8841,7 +8913,7 @@ impl GroupServe {
 
 /// A group that fails mid-stream must reset with its own error code. The subscriber uses
 /// that code to tell a truncated group (Old, Lagged, Evicted) from a routine cancel, so a
-/// blanket [`Error::Cancel`] from the writer's drop fallback loses the reason.
+/// blanket `Error::Stream(StreamError::Cancel)` from the writer's drop fallback loses the reason.
 #[cfg(test)]
 mod serve_group_test {
 	use super::*;
@@ -9247,9 +9319,9 @@ mod serve_group_test {
 		assert!(futures::poll!(serve.as_mut()).is_pending());
 
 		// The group is dropped from the cache mid-stream: a truncated group, not a cancel.
-		group.abort(Error::Old).unwrap();
+		group.abort(Error::Stream(StreamError::Old)).unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 	}
 
@@ -9301,7 +9373,7 @@ mod serve_group_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 	}
 
@@ -9741,7 +9813,7 @@ mod serve_group_test {
 		old.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"more".as_slice()))
 			.unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), [StreamError::Old.to_code()]);
 		let (bytes, fin) = first_stream(&log);
 		assert!(!fin, "FIN");
@@ -10073,9 +10145,9 @@ mod serve_group_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
-		old.abort(Error::Cancel).unwrap();
+		old.abort(Error::Stream(StreamError::Cancel)).unwrap();
 	}
 
 	/// The final payload remains guarded after its frame has advanced the group cursor.
@@ -10142,7 +10214,7 @@ mod serve_group_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 	}
 
@@ -10193,7 +10265,7 @@ mod serve_group_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serve.await, Err(Error::Old)));
+		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 	}
 
 	/// Step `run` until it has nothing ready, yielding between steps so a long drain stays
@@ -10267,7 +10339,7 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.machines(), 1, "group 0 waits for credit");
 
-		group.abort(Error::Evicted).unwrap();
+		group.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.machines(), 0, "the evicted group leaves without credit");
 		assert_eq!(drops(&mut writer, &log, version).await, [(0, 0)]);
@@ -10364,10 +10436,10 @@ mod serve_group_test {
 			"transport write is blocked"
 		);
 
-		producer.abort(Error::Evicted).unwrap();
+		producer.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		assert!(matches!(
 			futures::poll!(serve.as_mut()),
-			Poll::Ready(Err(Error::Evicted))
+			Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
 		));
 		assert_eq!(log.resets(), vec![crate::StreamError::Evicted.to_code()]);
 	}
@@ -10470,7 +10542,10 @@ mod serve_group_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(futures::poll!(serve.as_mut()), Poll::Ready(Err(Error::Old))));
+		assert!(matches!(
+			futures::poll!(serve.as_mut()),
+			Poll::Ready(Err(Error::Stream(StreamError::Old)))
+		));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 	}
 
@@ -10718,6 +10793,7 @@ mod serve_group_test {
 			publisher: 0,
 			group,
 			stats: crate::stats::Scope::default(),
+			end: 0,
 		}
 	}
 
@@ -10729,14 +10805,14 @@ mod serve_group_test {
 				for size in [899usize, 900, 901, 1199, 1200, 1201] {
 					let session = SinkSession::new(Log::default()).with_datagrams(transport);
 					let log = session.log.clone();
-					// Lite-07's type adds one byte to the three one-byte fields.
-					let header = if version.has_datagram_tracks() { 4 } else { 3 };
+					// Three one-byte fields: lite-07's type, subscribe, and timestamp, or the
+					// older subscribe, sequence, and timestamp.
+					let header = 3;
 					datagram_send(version, session)
-						.send(crate::datagram::Datagram {
-							sequence: 1,
-							timestamp: Timestamp::ZERO,
-							payload: bytes::Bytes::from(vec![0; size - header]),
-						})
+						.send(
+							crate::datagram::Datagram::new(Timestamp::ZERO, vec![0; size - header]),
+							None,
+						)
 						.unwrap();
 					assert_eq!(
 						log.datagrams.lock().unwrap().len(),
@@ -10748,21 +10824,89 @@ mod serve_group_test {
 		}
 	}
 
-	/// A key past QUIC's varints fails the send before lite-07, which carries any.
+	/// A datagram a lite-05/06 hop delivered under a sequence goes out under it again, so two
+	/// payloads at one tick stay distinct; any other takes its unrescaled timestamp key, so
+	/// microsecond datagrams never collide on one millisecond.
 	#[kio::test]
-	async fn a_datagram_past_the_wire_s_sequences_fails() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+	async fn legacy_sequences_survive_a_hop_and_derive_from_the_unrescaled_key() {
+		for version in [Version::Lite05, Version::Lite06] {
 			let session = SinkSession::new(Log::default()).with_datagrams(1200);
 			let log = session.log.clone();
-			let sent = datagram_send(version, session).send(crate::datagram::Datagram {
-				sequence: 1 << 62,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			});
-			let carried = version == Version::Lite07;
-			assert_eq!(sent.is_ok(), carried, "{version}");
-			assert_eq!(log.datagrams.lock().unwrap().len(), usize::from(carried), "{version}");
+			let mut send = datagram_send(version, session);
+			let tick = Timestamp::new(7, crate::Timescale::MILLI).unwrap();
+			for (payload, wire) in [("a", Some(1)), ("b", Some(2))] {
+				send.send(crate::datagram::Datagram::new(tick, payload), wire).unwrap();
+			}
+			let micros = Timestamp::new(1_234_567, crate::Timescale::MICRO).unwrap();
+			send.send(crate::datagram::Datagram::new(micros, "c"), None).unwrap();
+
+			let sent: Vec<_> = log
+				.datagrams
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|body| lite::Datagram::decode(body.clone(), version).unwrap())
+				.map(|body| (body.sequence, body.timestamp))
+				.collect();
+			assert_eq!(
+				sent,
+				[(Some(1), 7), (Some(2), 7), (Some(1_234_567), 1_234)],
+				"{version}"
+			);
+			// The end declares the highest sequence, and drops everything below it.
+			let (end, span) = DatagramEnd(send.end).settle(0);
+			assert_eq!(end, 1_234_568);
+			assert_eq!(span, Some(0..1_234_568));
 		}
+	}
+
+	/// A datagram track that ends before its stream track keeps the keys it sent for the
+	/// stream's end, so a client that took a datagram never sees an end at or below it.
+	#[kio::test]
+	async fn legacy_datagram_keys_outlive_their_track() {
+		let mut producer = datagram::Info::default()
+			.with_timescale(crate::Timescale::MILLI)
+			.produce("events");
+		let session = SinkSession::new(Log::default()).with_datagrams(1200);
+		let mut legacy = LegacyDatagrams {
+			demand: false,
+			id: 0,
+			priority: 0,
+			timescale: Some(crate::Timescale::MILLI),
+			phase: DatagramPhase::Sending {
+				consumer: producer.consume(),
+				send: datagram_send(Version::Lite06, session),
+			},
+		};
+		producer
+			.write(crate::datagram::Datagram::new(
+				Timestamp::new(20, crate::Timescale::MILLI).unwrap(),
+				"d",
+			))
+			.unwrap();
+		let waiter = kio::Waiter::noop();
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(true));
+		producer.finish();
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
+		assert!(
+			matches!(legacy.phase, DatagramPhase::Ended { end: 21 }),
+			"the ended track's demand is released"
+		);
+		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
+		// The stream ends at 5 while key 20 went out: the end covers it, and drops what's above 5.
+		assert_eq!(legacy.settle(5), (21, Some(5..21)));
+	}
+
+	/// SUBSCRIBE_END covers the highest datagram key, and drops everything above the stream's own
+	/// end, but never a key below it, which the stream's groups may still be in flight at.
+	#[test]
+	fn datagram_end_settles_above_the_streams_end() {
+		assert_eq!(DatagramEnd(0).settle(4), (4, None));
+		assert_eq!(DatagramEnd(13).settle(4), (13, Some(4..13)));
+		// A key below the stream's end opens nothing above it.
+		assert_eq!(DatagramEnd(3).settle(4), (4, None));
+		// A stream end past every datagram key stays the end, with nothing to drop.
+		assert_eq!(DatagramEnd(13).settle(20), (20, None));
 	}
 
 	/// A datagram goes in its subscription's send group, newest first.
@@ -10770,13 +10914,12 @@ mod serve_group_test {
 	async fn datagrams_rank_within_their_subscription() {
 		let session = SinkSession::new(Log::default()).with_groups().with_datagrams(1200);
 		let log = session.log.clone();
-		let send = datagram_send(Version::Lite07, session);
+		let mut send = datagram_send(Version::Lite07, session);
 		for key in [4, 9] {
-			send.send(crate::datagram::Datagram {
-				sequence: key,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			})
+			send.send(
+				crate::datagram::Datagram::new(Timestamp::new(key, crate::Timescale::MILLI).unwrap(), "d"),
+				None,
+			)
 			.unwrap();
 		}
 		assert_eq!(
@@ -10788,11 +10931,10 @@ mod serve_group_test {
 		let session = SinkSession::new(Log::default()).with_datagrams(1200);
 		let log = session.log.clone();
 		datagram_send(Version::Lite07, session)
-			.send(crate::datagram::Datagram {
-				sequence: 4,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			})
+			.send(
+				crate::datagram::Datagram::new(Timestamp::new(4, crate::Timescale::MILLI).unwrap(), "d"),
+				None,
+			)
 			.unwrap();
 		assert_eq!(
 			log.datagram_ranks(),
@@ -12328,7 +12470,7 @@ mod serve_group_test {
 		let mut open = Vec::new();
 		let mut write_open = |track: &mut track::Producer, key: u64| {
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 		};
@@ -12666,7 +12808,11 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
 		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(2), "group 1 gave way");
 
-		first.finish().unwrap().abort(Error::Evicted).unwrap();
+		first
+			.finish()
+			.unwrap()
+			.abort(Error::Stream(StreamError::Evicted))
+			.unwrap();
 		*gate.write().ok().unwrap() = true;
 		second.finish().unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
@@ -12707,7 +12853,7 @@ mod serve_group_test {
 		let Ok(track::Received::Held(hold)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		first.abort(Error::Cancel).unwrap();
+		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [], "group 1 is not given up");
 
@@ -12988,7 +13134,7 @@ mod serve_group_test {
 				*gate.write().ok().unwrap() = false;
 			}
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 			while run.poll_step(&mut writer, &waiter).is_ready() {}
@@ -14125,7 +14271,7 @@ mod serve_group_test {
 				.unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 
-			group.abort(Error::Evicted).unwrap();
+			group.abort(Error::Stream(StreamError::Evicted)).unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			match (written, plain) {
 				(true, false) => {
@@ -15408,9 +15554,9 @@ mod serve_group_test {
 	/// A long-budget reader warms the relay without changing a live reader's resolved start.
 	#[kio::test]
 	async fn cold_and_warm_relays_resolve_the_same_start() {
-		fn drive<D: crate::time::Driver + Send + Unpin + 'static>(mut driver: D) {
+		fn drive<D: crate::clock::Driver + Send + Unpin + 'static>(mut driver: D) {
 			drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-				crate::time::Driver::poll(&mut driver, now, waiter)
+				crate::clock::Driver::poll(&mut driver, now, waiter)
 			})));
 		}
 
@@ -16354,7 +16500,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 			origin: origin.consume(),
 			version: Version::Lite06,
@@ -16561,7 +16707,7 @@ mod tests {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let mut publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(local.clone()),
 			origin: Hop::random().produce().consume(),
 			version: Version::Lite07,
@@ -16598,7 +16744,7 @@ mod tests {
 		let origin = Hop::random().produce();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session,
 			origin: origin.consume(),
 			version,
@@ -16627,7 +16773,7 @@ mod tests {
 		let estimate = kio::Producer::default();
 		let old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 		let stream = Stream::open(&transport, version).await.unwrap();
-		let new = ProbeServe::new(old.shared.clone(), crate::time::sim(), stream);
+		let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
 		let shared = old.shared.clone();
 		let target = shared.peer_target.consume();
 
@@ -16661,7 +16807,7 @@ mod tests {
 			let stream = probe.stream.expect("probe stream");
 			let mut control = Control {
 				shared: probe.shared,
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Goaway { stream },
 			};
 			assert!(control.poll(&kio::Waiter::noop()).is_ready());
@@ -16702,7 +16848,7 @@ mod tests {
 			let stream = probe.stream.expect("probe stream");
 			let mut control = Control {
 				shared: probe.shared,
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Start { stream },
 			};
 			assert!(control.poll(&kio::Waiter::noop()).is_ready());
@@ -16933,7 +17079,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -17084,7 +17230,7 @@ mod tests {
 			let (_, goaway) = crate::goaway::Handle::new(true);
 			let publisher = Publisher::new(PublisherConfig {
 				estimate: kio::Producer::default().passive(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 				origin: scoped,
 				version,
@@ -17151,7 +17297,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -17203,7 +17349,7 @@ mod tests {
 		let log = sink.log.datagrams.clone();
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(sink),
 			origin: origin.consume(),
 			version,
@@ -17292,7 +17438,10 @@ mod tests {
 				assert!(!drive(&mut track_info).await, "{case}: the TRACK stream is held");
 
 				datagrams
-					.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+					.write(crate::datagram::Datagram::new(
+						crate::Timestamp::unscaled(0),
+						b"between".as_slice(),
+					))
 					.unwrap();
 
 				let mut subscribe = legacy_request::<SubscribeServe>(&publisher, version, &legacy_subscribe(-5)).await;
@@ -17318,7 +17467,7 @@ mod tests {
 		for version in [Version::Lite05, Version::Lite06] {
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 			let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
-			let _relayed = crate::model::broadcast::SourceGuard::new(broadcast.broadcast().clone());
+			let _relayed = crate::model::broadcast::SourceGuard::new(broadcast.broadcast().clone(), false);
 			let mut datagrams = broadcast
 				.broadcast()
 				.create_datagrams("events", datagram::Info::default())
@@ -17335,7 +17484,10 @@ mod tests {
 			let _track = reserved.accept(crate::track::Info::timed());
 			assert!(!drive(&mut track_info).await, "{version:?}: the TRACK stream is held");
 			datagrams
-				.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+				.write(crate::datagram::Datagram::new(
+					crate::Timestamp::unscaled(0),
+					b"between".as_slice(),
+				))
 				.unwrap();
 			assert!(!drive(&mut subscribe).await, "{version:?}: the subscription is live");
 			assert_eq!(log.lock().unwrap().len(), 1, "{version:?}");
@@ -17359,7 +17511,10 @@ mod tests {
 			let mut older = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut older).await, "{version:?}: the older TRACK stream is held");
 			datagrams
-				.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+				.write(crate::datagram::Datagram::new(
+					crate::Timestamp::unscaled(0),
+					b"between".as_slice(),
+				))
 				.unwrap();
 			let mut newer = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut newer).await, "{version:?}: the newer TRACK stream is held");
@@ -17387,7 +17542,10 @@ mod tests {
 			let mut older = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut older).await, "{version:?}: the older TRACK stream is held");
 			first
-				.append(crate::Timestamp::unscaled(0), b"first".as_slice())
+				.write(crate::datagram::Datagram::new(
+					crate::Timestamp::unscaled(0),
+					b"first".as_slice(),
+				))
 				.unwrap();
 			first.finish();
 
@@ -17398,7 +17556,10 @@ mod tests {
 			let mut track_info = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut track_info).await, "{version:?}: the TRACK stream is held");
 			current
-				.append(crate::Timestamp::unscaled(0), b"current".as_slice())
+				.write(crate::datagram::Datagram::new(
+					crate::Timestamp::unscaled(0),
+					b"current".as_slice(),
+				))
 				.unwrap();
 
 			let mut subscribe = legacy_request::<SubscribeServe>(&publisher, version, &legacy_subscribe(0)).await;
@@ -17431,7 +17592,7 @@ mod tests {
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let publisher = Publisher::new(PublisherConfig {
 						estimate: kio::Producer::default().passive(),
-						runtime: crate::time::sim(),
+						runtime: crate::clock::sim(),
 						session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 						origin: origin.consume(),
 						version,
@@ -17581,7 +17742,7 @@ mod tests {
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let log = Log::default();
 					let publisher = Publisher::new(PublisherConfig {
-						runtime: crate::time::sim(),
+						runtime: crate::clock::sim(),
 						session: crate::driver::Transport::new(SinkSession::new(log.clone())),
 						origin: origin.consume(),
 						version,
@@ -17692,7 +17853,7 @@ mod tests {
 						}
 					};
 					assert_eq!(keys, expected, "{version}, start={start:?}");
-					track.abort(Error::Cancel).unwrap();
+					track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				}
 			}
 		}
@@ -17714,7 +17875,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -17879,7 +18040,7 @@ mod tests {
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -18139,7 +18300,7 @@ mod tests {
 		let groups = ScriptedSession::new(Vec::new()).with_groups();
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(groups.clone()),
 			origin: origin.consume(),
 			version,
@@ -18246,7 +18407,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version: Version::Lite07,
@@ -18318,7 +18479,7 @@ mod tests {
 			.tier(crate::stats::Tier::default())
 			.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer")));
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume().with_stats(session),
 			version: VERSION,
@@ -18404,7 +18565,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version: VERSION,
@@ -18577,7 +18738,7 @@ mod tests {
 			Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 			let mut control = Control {
 				shared: shared.clone(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 			};
 			assert!(
@@ -18633,7 +18794,7 @@ mod tests {
 		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 		let control = |stream| Control {
 			shared: shared.clone(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			state: ControlState::Tracks(RequestServe::new(shared.clone(), stream)),
 		};
 
@@ -18691,7 +18852,7 @@ mod tests {
 			Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 			let mut control = Control {
 				shared: shared.clone(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 			};
 			let pending = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| control.poll(waiter))).await;
@@ -18770,7 +18931,7 @@ mod tests {
 		}
 		let mut control = Control {
 			shared: shared.clone(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 		};
 		let serving = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| control.poll(waiter))).await;
@@ -18825,7 +18986,7 @@ mod tests {
 				let probe = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 				let mut control = Control {
 					shared: probe.shared,
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					state: ControlState::Goaway {
 						stream: probe.stream.unwrap(),
 					},
@@ -18849,7 +19010,7 @@ mod tests {
 				let probe = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 				let mut control = Control {
 					shared: probe.shared,
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					state: ControlState::Goaway {
 						stream: probe.stream.unwrap(),
 					},
@@ -18868,7 +19029,7 @@ mod tests {
 		let session = ScriptedSession::new(Vec::new()).with_groups();
 		let log = session.log.clone();
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session),
 			origin,
 			version: Version::Lite07,

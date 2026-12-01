@@ -131,7 +131,7 @@ and an outside review of both):
   that case to the 1% bound; a third route).
 - **Cargo feature.** ✅ none (rejected: a feature on by default; off by
   default).
-- **Landing.** ✅ [the route seam](/quest/m3/quic-multipath/routes.md) first,
+- **Landing.** ✅ [the route seam](https://github.com/moq-dev/moq/pull/10049) first,
   as its own PR, then PR 9897 merges `main` and adds the many-path route
   (rejected: everything in PR 9897; a new PR replacing it). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
@@ -170,10 +170,10 @@ has the numbers behind each rule. This section is interim: the rule
 supersedes it when it lands, and whichever of the two PRs lands second
 replaces this section with a pointer to `rs/kuic/AGENTS.md`.
 
-- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
-  build `mbx` did not touch, over every counted row of kuic's `receive`,
-  `streams`, `sent_packets`, and `endpoint` targets, the
-  [warmed rows](/quest/m3/quic-multipath/counted-rows.md) included. No row
+- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` bypasses
+  `mbx` for both builds. Count every row registered with the counter in kuic's
+  `receive`, `streams`, `sent_packets`, and `endpoint` targets, including
+  the warmed rows, the handshake, and `connection_blocked`. No row
   is more than 1% over for a connection that did not negotiate multipath.
   A row a PR adds has no count at its merge-base. Where the merge-base
   can run the workload, as it can a one-path connection on real TLS, count
@@ -197,9 +197,12 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   - Count the instruction cache as `ic_cache_fill_l2` plus
     `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
     and differ by up to 13% on `L1-icache-load-misses`.
-  - Run the base from a second copy of its binary as the A/A. Two copies of
-    one binary differ by up to 1.5% in cycles per instruction, the same way
-    on every run, so repetitions alone understate the noise.
+  - Run each side from several copies of its binary as the A/A. Two copies
+    of one binary differed by up to 1.5% in cycles per instruction while
+    planning, the same way on every run, so repetitions alone understate the
+    noise; on [the route seam](https://github.com/moq-dev/moq/pull/10049)
+    they differed by up to 9%, and refills by up to 12%, from where the
+    binary's pages landed. Compare copies of both the base and the head.
   - Cycles and instruction-cache refills per 1,000 instructions stay within
     that A/A noise. `stalled-cycles-frontend` (8% between copies),
     `branch-misses`, `L1-icache-load-misses`, and `iTLB-load-misses` (a few
@@ -221,9 +224,7 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   also measures a handshake and a packet seal and open with real TLS, since
   kuic's benches run on `fuzz::Plaintext`.
 
-The children run in order:
-[the counted rows](/quest/m3/quic-multipath/counted-rows.md),
-[the route seam](/quest/m3/quic-multipath/routes.md),
+The remaining children run in order:
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

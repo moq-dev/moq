@@ -663,7 +663,9 @@ export class Subscriber {
 							if (initial > 0) initial -= 1;
 							if (released) break;
 
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 							const params = entry.params ?? {};
 							const held = live.get(path);
 
@@ -691,7 +693,9 @@ export class Subscriber {
 						} else if (msgType === SubscribeNamespaceEntryDone.id) {
 							const entry = await SubscribeNamespaceEntryDone.decode(framed.reader, version);
 							if (released) break;
-							const path = Path.join(prefix, entry.suffix);
+							const path = Path.tryJoin(prefix, entry.suffix);
+							if (path === undefined)
+								throw new ProtocolViolation("announced namespace exceeds the path limits");
 
 							const held = live.get(path);
 							live.delete(path);
@@ -2432,16 +2436,13 @@ export class Subscriber {
 				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
-				`dropping a datagram whose sequence is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,
 			);
 			return;
 		}
 		try {
-			binding.producer.insert({
-				sequence: datagram.groupId,
-				timestamp,
-				payload: datagram.body.payload,
-			});
+			// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+			hooks.writeDatagramWire(binding.producer, { timestamp, payload: datagram.body.payload }, datagram.groupId);
 		} catch (err) {
 			console.debug(`dropping a datagram the track refused: ${reason(err)}`);
 		}

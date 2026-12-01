@@ -157,7 +157,7 @@ impl SessionController {
 		let join = RUNTIME.spawn(STREAMING.scope(element.clone(), async move {
 			let result = task.await;
 			// A session that ends on its own releases the transport now rather than at stop.
-			task_connection.abort(moq_net::Error::Cancel);
+			task_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			// Stopping cuts the session short, which is not a failure.
 			if let Err(err) = result
 				&& !*shutdown_rx.borrow()
@@ -215,7 +215,7 @@ impl SessionController {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
 			let monitor = connection.monitor();
-			connection.abort(moq_net::Error::Cancel);
+			connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
@@ -1795,8 +1795,7 @@ impl Play {
 				return;
 			};
 			match read {
-				Ok(Some(moq_mux::container::Read::Gap { .. } | moq_mux::container::Read::End { .. })) => {}
-				Ok(Some(moq_mux::container::Read::Frame { frame, group })) => {
+				Ok(Some(moq_mux::container::Read::Frame { frame, group, .. })) => {
 					// A frame yields to a cancel, so a backlog never keeps a stopped reader playing.
 					if cancel.has_changed().unwrap_or(true) {
 						return;
@@ -1870,6 +1869,8 @@ impl Play {
 						Err(_) => return,
 					}
 				}
+				// Gaps, ends, and read kinds added later carry no buffer.
+				Ok(Some(_)) => {}
 				// Recorded before the actor takes the next play, so a reshape on this identity
 				// does not replay it, even when the identity closed before the end was read: the
 				// same identity announced again would hand a new subscription its last group.
@@ -2598,8 +2599,8 @@ mod session_tests {
 		for err in [
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::WrongSize,
-			moq_net::Error::NotFound,
-			moq_net::Error::Unauthorized,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
@@ -2609,7 +2610,7 @@ mod session_tests {
 		}
 		for err in [
 			moq_net::Error::Closed,
-			moq_net::Error::Cancel,
+			moq_net::Error::Stream(moq_net::StreamError::Cancel),
 			moq_net::Error::Unroutable,
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
@@ -3748,7 +3749,7 @@ mod session_tests {
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
 		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Cancel);
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -4508,7 +4509,7 @@ mod session_tests {
 		});
 		let mut new = Publisher::new(&origin, Default::default(), video_rendition());
 		recorder.written(&mut new, 2);
-		pending.reject(moq_net::Error::Unauthorized);
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		recorder.written(&mut new, 3);
 		stop(session);
 		recorder.assert_one_pad_held();
@@ -4785,7 +4786,11 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first.video.take().unwrap().abort(moq_net::Error::Cancel);
+		first
+			.video
+			.take()
+			.unwrap()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {
@@ -5690,7 +5695,9 @@ mod session_tests {
 		assert!(
 			matches!(
 				err.downcast_ref::<moq_mux::Error>(),
-				Some(moq_mux::Error::Moq(moq_net::Error::NotFound))
+				Some(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotFound
+				)))
 			),
 			"{err:?}"
 		);
@@ -5797,14 +5804,14 @@ mod session_tests {
 	}
 
 	/// `moqsrc` playing `room` from `url`, its first video pad linked by name to a synced sink
-	/// that drops anything more than 100ms late, on a test clock that moves only when the test
-	/// moves it.
+	/// that drops anything more than 100ms late, posting a QoS message for each drop, on a test
+	/// clock that moves only when the test moves it.
 	fn pipeline(url: &url::Url) -> (gst::Pipeline, gst::Element) {
 		register();
 		let first = NEXT_VIDEO_PAD_ID.load(Ordering::Relaxed);
 		let pipeline = gst::parse::launch(&format!(
 			"moqsrc name=src url={url} broadcast=room \
-			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000"
+			 src.video_{first} ! appsink name=sink sync=true max-lateness=100000000 qos=true"
 		))
 		.unwrap()
 		.downcast::<gst::Pipeline>()
@@ -5825,6 +5832,12 @@ mod session_tests {
 			.unwrap()
 	}
 
+	/// What the sink did with a buffer the test clock released.
+	enum Outcome {
+		Rendered { tagged: bool, pts: Option<gst::ClockTime> },
+		Dropped { pts: Option<gst::ClockTime> },
+	}
+
 	/// Keep writing `tag` until the sink renders it, then check it renders every frame after.
 	/// A sink renders a late frame when nothing rendered for a second, so one frame proves
 	/// nothing about lateness.
@@ -5837,9 +5850,39 @@ mod session_tests {
 		const FRAMES: usize = 10;
 		let clock = test_clock(sink);
 		publisher.follow(clock.upcast_ref());
-		// Release the clock wait the next buffer starts, then report whether the sample it
-		// rendered carries `tag`, and its pts. A test clock releases no wait on its own.
-		let pull = |timeout: Duration| {
+
+		// A test clock holds every wait, even a late one, until the test releases it, and the
+		// sink then renders the buffer or drops it as late. Each release waits for that outcome:
+		// a sample awaited for a fixed time is missed whenever the host is slow, which pairs every
+		// later release with the sample before its own.
+		let (outcome, outcomes) = std::sync::mpsc::channel();
+		let rendering = outcome.clone();
+		sink.set_property("emit-signals", true);
+		let samples = sink.connect("new-sample", false, move |args| {
+			let sink = args[0].get::<gst::Element>().unwrap();
+			let sample = sink.emit_by_name::<Option<gst::Sample>>("pull-sample", &[]).unwrap();
+			let buffer = sample.buffer().unwrap();
+			let tagged = buffer.map_readable().unwrap()[0] == tag;
+			let _ = rendering.send(Outcome::Rendered {
+				tagged,
+				pts: buffer.pts(),
+			});
+			Some(gst::FlowReturn::Ok.to_value())
+		});
+		let bus = sink.parent().and_downcast::<gst::Pipeline>().unwrap().bus().unwrap();
+		let dropping = sink.clone();
+		bus.set_sync_handler(move |_, message| {
+			if let gst::MessageView::Qos(qos) = message.view()
+				&& qos.src() == Some(dropping.upcast_ref())
+			{
+				let (_, _, _, pts, _) = qos.get();
+				let _ = outcome.send(Outcome::Dropped { pts });
+			}
+			gst::BusSyncReply::Pass
+		});
+
+		// Release the clock wait the next buffer starts, then report what the sink did with it.
+		let release = |timeout: Duration| {
 			let (waiting, _) = clock.timed_wait_for_multiple_pending_ids(1, timeout.as_millis() as u32);
 			if !waiting {
 				return None;
@@ -5848,17 +5891,17 @@ mod session_tests {
 				clock.set_time(due);
 			}
 			clock.process_next_clock_id().unwrap();
-			let sample =
-				sink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&(timeout.as_nanos() as u64)])?;
-			let buffer = sample.buffer()?;
-			Some((buffer.map_readable().unwrap()[0] == tag, buffer.pts()))
+			let outcome = outcomes
+				.recv_timeout(Duration::from_secs(10))
+				.expect("the sink neither rendered nor dropped a released buffer");
+			Some(outcome)
 		};
 
 		let mut reached = false;
 		for _ in 0..200 {
 			publisher.write(tag);
-			while let Some((tagged, _)) = pull(Duration::from_millis(50)) {
-				reached |= tagged;
+			while let Some(outcome) = release(Duration::from_millis(50)) {
+				reached |= matches!(outcome, Outcome::Rendered { tagged: true, .. });
 			}
 			if reached {
 				break;
@@ -5868,13 +5911,23 @@ mod session_tests {
 
 		for frame in 0..FRAMES {
 			clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
-			let pts = publisher.write(tag);
-			// Earlier frames still arriving render before it. The bound is reached only when the sink
-			// dropped the frame as late.
-			let on_time =
-				std::iter::from_fn(|| pull(Duration::from_secs(10))).any(|(tagged, at)| tagged && at == Some(pts));
-			assert!(on_time, "the sink dropped {tag} as late: {frame} of {FRAMES} rendered");
+			let pts = Some(publisher.write(tag));
+			// Earlier frames still arriving reach the sink before it, rendered or dropped.
+			loop {
+				match release(Duration::from_secs(10)) {
+					None => panic!("{tag} never reached the sink: {frame} of {FRAMES} rendered"),
+					Some(Outcome::Rendered { tagged: true, pts: at }) if at == pts => break,
+					Some(Outcome::Dropped { pts: at }) if at == pts => {
+						panic!("the sink dropped {tag} as late: {frame} of {FRAMES} rendered")
+					}
+					Some(_) => {}
+				}
+			}
 		}
+
+		bus.unset_sync_handler();
+		sink.disconnect(samples);
+		sink.set_property("emit-signals", false);
 	}
 
 	/// The pipeline played on one video pad with nothing on the bus.

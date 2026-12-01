@@ -222,7 +222,7 @@ async fn an_explicit_start_holds_on_an_untimed_track() {
 	}
 }
 
-/// An untimed datagram track's datagram arrives untimed, carrying its sequence.
+/// An untimed datagram track's datagram arrives untimed, keyed as published.
 #[kio::test]
 async fn datagrams_arrive_as_published() {
 	for version in ["moq-lite-05", "moq-lite-07-wip"] {
@@ -250,19 +250,18 @@ async fn datagrams_arrive_as_published() {
 		let timescale = consumer.info().await.unwrap().timescale;
 
 		producer
-			.append(moq_net::Timestamp::unscaled(0), &b"untimed"[..])
+			.write(moq_net::datagram::Datagram::new(
+				moq_net::Timestamp::unscaled(0),
+				&b"untimed"[..],
+			))
 			.unwrap();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await
 			.expect("datagram timeout")
 			.unwrap()
 			.expect("a datagram");
-		// A scale-less datagram's time is its sequence.
-		assert_eq!(
-			datagram.timestamp,
-			moq_net::Timestamp::unscaled(datagram.sequence),
-			"{version}"
-		);
+		// A scale-less datagram's time is its bare key; lite-05 carries it as its sequence.
+		assert_eq!(datagram.timestamp, moq_net::Timestamp::unscaled(0), "{version}");
 		assert_eq!(timescale, None, "{version}");
 	}
 }

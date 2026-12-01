@@ -990,6 +990,20 @@ five times and records the median, with the least and most beside it; once the
 benches move to swole's own harness ([quest](/quest/m5/bench-harness.md)), one
 that runs alone counts once. Nothing gates on it.
 
+Instruction builds bypass the `mbx` Cargo shim, including both sides of a
+comparison and in the nightly workflow. They build into `target/instructions`
+(under `CARGO_TARGET_DIR` if set) to keep earlier shim-built objects out. The
+shim's learned incremental builds could change a count by up to 0.7% after a
+comment-only edit. Existing nightly instruction series rebaseline at the switch
+to plain Cargo, so a one-time shift at that commit can come from the build
+change alone.
+
+kuic's counted receive and send rows batch operations on warmed connections.
+The endpoint handshake row starts 64 fresh client/server pairs with plaintext
+crypto, with pair teardown outside the count. Compare the full counted
+`endpoint`, `receive`, `sent_packets`, and `streams` targets, including
+`connection_blocked`, against the PR's merge-base with `main`.
+
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
 simulated CPU, glibc's tunables, the Valgrind version, the library swole preloads

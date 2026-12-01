@@ -219,7 +219,7 @@ fn flapping(c: &mut Criterion) {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};

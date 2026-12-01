@@ -351,7 +351,7 @@ async fn transport_fetch_roundtrip(version: &str) {
 		.await
 		.expect("fetch timed out");
 	assert!(
-		matches!(refused, Err(moq_net::Error::NotFound)),
+		matches!(refused, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 		"expected the publisher's refusal, got {:?}",
 		refused.err()
 	);
@@ -776,7 +776,7 @@ async fn broadcast_route_migration() {
 		.expect("create track");
 	for sequence in 0..2u64 {
 		let group = track_a
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("a{sequence}").into_bytes(),
 			))
@@ -799,7 +799,7 @@ async fn broadcast_route_migration() {
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let group = track_b
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("b{sequence}").into_bytes(),
 			))
@@ -893,7 +893,7 @@ async fn broadcast_route_migration() {
 	// The new subscription is live: what B produces from here on flows through it.
 	{
 		let group = standby_track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -948,7 +948,7 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 	// A group keyed by its frame's millisecond.
 	let write = |track: &moq_net::track::Producer, at: u64| {
 		let group = track
-			.create_group(Frame::new(ms(at), b"frame".as_ref()))
+			.append_group(Frame::new(ms(at), b"frame".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	};
@@ -1221,7 +1221,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 		.expect("create track");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1292,7 +1292,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1813,7 +1813,7 @@ async fn broadcast_websocket_fallback() {
 
 /// The newest moq-lite version both sides advertise by default.
 ///
-/// Bump this whenever [`moq_net::Versions::all`] gains a newer Lite variant
+/// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
 /// so the regression tests below keep tracking "the newest", not a frozen value.
 /// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
 /// set, so they don't count as "the newest" here until promoted.
@@ -2415,7 +2415,7 @@ async fn one_shot_connect_surfaces_the_session_close() {
 			server_accepts.fetch_add(1, Ordering::SeqCst);
 			let session = request.with_publisher(&pub_origin).ok().await?;
 			wait_established.recv().await;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -2508,7 +2508,7 @@ async fn a_dead_session_unannounces_while_the_reconnect_retries() {
 		.await
 		.expect("server session timed out")
 		.expect("server task gone");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 	// The retraction lands promptly, while the connection is still retrying.
 	let (update, active) = next_announce(&mut announcements).await;
@@ -2602,7 +2602,7 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.expect("server task panicked")
 		.expect("server task failed");
 	assert!(
-		matches!(reason, moq_net::Error::Cancel),
+		matches!(reason, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"session closed after unauthorized announce interest: {reason}"
 	);
 }
@@ -2711,7 +2711,13 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 	let refused = sub_consumer.request("room/bob/chat", None).await.err();
 	assert!(matches!(refused, Some(moq_net::Error::Unroutable)), "{refused:?}");
 	let refused = sub_consumer.request("lobby/alice/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unauthorized)), "{refused:?}");
+	assert!(
+		matches!(
+			refused,
+			Some(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+		),
+		"{refused:?}"
+	);
 
 	// Ending the session retracts alice's chat after every announcement the session
 	// delivered, so anything outside the grants shows up before that retraction.
@@ -3153,7 +3159,7 @@ async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
 		// Accept and immediately sever, over and over.
 		while let Ok(request) = server.accept().await {
 			let session = request.with_publisher(&pub_origin).ok().await?;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -3261,7 +3267,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 		let first = server.accept().await.expect("no first session").ok().await?;
 		let _ = accepted.send(());
 		let _ = first_ended.await;
-		first.abort(moq_net::Error::Cancel);
+		first.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		while let Ok(request) = server.accept().await {
 			let _ = accepted.send(());
 			request.reject(moq_net::SessionError::Unauthorized);

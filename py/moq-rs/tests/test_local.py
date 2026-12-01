@@ -128,7 +128,7 @@ async def test_fetch_of_a_dropped_group_is_not_found():
     await task
 
 
-async def test_datagram_tracks_have_independent_sequences_and_priority():
+async def test_datagram_tracks_are_keyed_by_timestamp_with_independent_priority():
     broadcast = moq.BroadcastProducer()
     stream = broadcast.publish_track("events")
     track = broadcast.create_datagrams("events")
@@ -136,12 +136,12 @@ async def test_datagram_tracks_have_independent_sequences_and_priority():
     consumer.set_priority(7)
     assert track.priority() == 7
     assert not stream.demand().wanted()
-    track.insert(moq.Datagram(sequence=7, payload=b"seven", timestamp=moq.Timestamp.unscaled(7)))
+    track.write(b"seven", timestamp=moq.Timestamp.unscaled(7))
     datagram = await asyncio.wait_for(consumer.recv(), 5)
     assert datagram is not None
-    assert (datagram.sequence, datagram.payload) == (7, b"seven")
-    assert track.append(b"next", timestamp=moq.Timestamp.unscaled(8)) == 8
-    # Datagrams are numbered apart from groups, so they never move `largest`.
+    assert (datagram.timestamp, datagram.payload) == (moq.Timestamp.unscaled(7), b"seven")
+    track.write(b"next", timestamp=moq.Timestamp.unscaled(8))
+    # Datagrams are keyed apart from groups, so they never move `largest`.
     assert stream.largest() is None
     consumer.cancel()
     assert await track.priority_changed(7) is None
@@ -1190,18 +1190,15 @@ def test_raw_sparse_groups_and_known_end():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("sparse")
 
-    group = track.create_group(b"", moq.Timestamp.unscaled(2))
+    group = track.append_group(b"", moq.Timestamp.unscaled(2))
     assert group.start == 2
     group.finish()
 
     track.finish_at(5)
-    track.create_group(b"", moq.Timestamp.unscaled(4)).finish()
-    with pytest.raises(Exception):
-        track.create_group(b"", moq.Timestamp.unscaled(5))
-    track.finish()
-
+    track.append_group(b"", moq.Timestamp.unscaled(4)).finish()
     with pytest.raises(Exception):
         track.append_group(b"", moq.Timestamp.unscaled(5))
+    track.finish()
 
 
 def test_raw_parallel_groups():
@@ -1380,7 +1377,7 @@ async def test_range_time_starts_at_the_group_containing_it():
     track = broadcast.publish_track("timed", moq.TrackInfo(max_age=None, timescale=1_000))
     for second in range(3):
         # Each group starts at its frame's time, in the track's milliseconds.
-        group = track.create_group(b"x", moq.Timestamp(second, 1))
+        group = track.append_group(b"x", moq.Timestamp(second, 1))
         group.finish()
 
     start = moq.Timestamp.unscaled(1_500)
@@ -1400,7 +1397,7 @@ async def test_delay_min_places_a_range_with_no_start():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("joined", moq.TrackInfo(max_age=None, timescale=1_000))
     for second in range(3):
-        group = track.create_group(b"x", moq.Timestamp(second, 1))
+        group = track.append_group(b"x", moq.Timestamp(second, 1))
         group.finish()
 
     async def first(min: timedelta | None) -> int:
@@ -1494,9 +1491,12 @@ async def test_default_iteration_is_start_order():
     seq_consumer = raw.consume(subscription)
     arr_consumer = raw.consume(subscription)
 
-    for start in (5, 3):
-        group = raw.create_group(f"group-{start}".encode(), moq.Timestamp.unscaled(start))
-        group.finish()
+    # Group 3 is created after 5, so it goes through a requests handle; cancelling it skips the
+    # keys neither group took.
+    async with raw.requests() as requests:
+        for start in (5, 3):
+            group = requests.create_group(f"group-{start}".encode(), moq.Timestamp.unscaled(start))
+            group.finish()
 
     # Arrival order sees them as produced, newest start first.
     assert [g.start async for g in _take(arr_consumer.groups_as_arrived(), 2)] == [5, 3]
@@ -2165,7 +2165,7 @@ async def test_datagram_only_request_reaches_its_handler():
     assert request.name == "events"
     track = request.accept()
     assert (await consumer.info()).timescale is None
-    track.append(b"payload", timestamp=moq.Timestamp.unscaled(0))
+    track.write(b"payload", timestamp=moq.Timestamp.unscaled(0))
     datagram = await consumer.recv()
     assert datagram is not None
     assert datagram.payload == b"payload"

@@ -32,7 +32,7 @@ pub use super::driver::Endpoint;
 #[non_exhaustive]
 pub struct Config {
 	/// Tracks accepted connections from admission until transport closure.
-	pub admission: moq_net::server::Admission,
+	pub admission: kuic_sock::admission::Admission,
 	/// Accept incoming connections with this configuration. Without it the
 	/// endpoint only dials, and inbound handshakes are dropped.
 	pub server: Option<server::Config>,
@@ -56,6 +56,14 @@ pub struct Config {
 	/// endpoints sharing it reset each other's, so only share it behind one
 	/// address that routes by connection ID.
 	pub reset_secret: Option<[u8; 32]>,
+
+	/// The provider the endpoint's reset and connection ID keys run on, or `None` for the
+	/// [`server`](Self::server) config's, else the process default, which rind becomes when
+	/// none is installed.
+	///
+	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
+	/// endpoint's dials use.
+	pub provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -67,6 +75,7 @@ impl std::fmt::Debug for Config {
 			.field("backlog", &self.backlog)
 			.field("handshake", &self.handshake)
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
+			.field("provider", &self.provider)
 			.finish()
 	}
 }
@@ -79,6 +88,7 @@ impl Default for Config {
 			backlog: 1024,
 			handshake: Default::default(),
 			reset_secret: None,
+			provider: None,
 		}
 	}
 }

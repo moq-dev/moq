@@ -1,4 +1,6 @@
 use crate::coding::*;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use super::{Message, Version};
 
@@ -26,17 +28,13 @@ impl Group {
 /// from, and what GROUP_END's `End` counts from, as raw wire values.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
-	/// The previous FRAME's timestamp, or what the first counts from. On lite-07 that is the
-	/// highest so far, since a lower one rides at it, so this is also what GROUP_END counts from.
+	/// The previous FRAME's timestamp, or what the first counts from, also used by GROUP_END.
 	prev: u64,
 	/// Whether deltas are unsigned (lite-07) rather than zigzag-encoded signed values.
 	unsigned: bool,
 	/// Whether the next FRAME is lite-07's frame 0, which carries no delta: a group starts at
 	/// its first frame's timestamp.
 	implicit: bool,
-	/// Lite-07: the lowest timestamp the next FRAME goes out at, the highest so far, including
-	/// the frames a stream from a later Frame Start omits.
-	floor: u64,
 }
 
 impl Clock {
@@ -54,45 +52,24 @@ impl Clock {
 			prev,
 			unsigned,
 			implicit: unsigned && frame_start == 0,
-			floor: prev,
 		}
-	}
-
-	/// Raise the next FRAME to at least `high`, the highest timestamp of the frames a stream
-	/// from a later Frame Start omits, so a lower frame goes out at the same time as on a
-	/// stream from frame 0. Only lite-07 raises, and a group never decreases but on a lite-05/06
-	/// copy.
-	pub fn resume_above(mut self, high: u64) -> Self {
-		if self.unsigned && !self.implicit {
-			self.floor = self.floor.max(high);
-		}
-		self
 	}
 
 	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock: `None`
 	/// for lite-07's frame 0, which carries none.
 	///
-	/// On lite-07 a later frame below the highest before it rides at that timestamp, since deltas
-	/// are unsigned: only a lite-05/06 copy holds one (see [`crate::group::Producer::write_frame`]),
-	/// whose B-frames may decrease, and its other viewers keep the times it received. See
-	/// [`Self::resume_above`] for a stream from a later Frame Start.
-	///
-	/// [`Error::TimestampMismatch`] for frame 0 away from its group's start;
+	/// [`Error::TimestampMismatch`] on lite-07 for frame 0 away from its group's start or a negative delta.
 	/// [`Error::BoundsExceeded`] outside `i64` before lite-07.
 	pub fn encode_delta(&mut self, timestamp: u64) -> Result<Option<u64>, crate::Error> {
-		let (delta, timestamp) = match (self.implicit, self.unsigned) {
+		let delta = match (self.implicit, self.unsigned) {
 			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
-			(true, _) => (None, timestamp),
-			(false, true) => {
-				let timestamp = timestamp.max(self.floor);
-				self.floor = timestamp;
-				(Some(timestamp - self.prev), timestamp)
-			}
+			(true, _) => None,
+			(false, true) => Some(since(self.prev, timestamp).ok_or(crate::Error::TimestampMismatch)?),
 			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()
 					.map_err(|_| crate::Error::BoundsExceeded(BoundsExceeded))?;
-				(Some(crate::coding::varint::zigzag(signed)), timestamp)
+				Some(crate::coding::varint::zigzag(signed))
 			}
 		};
 		self.prev = timestamp;
@@ -122,7 +99,7 @@ impl Clock {
 	/// when it falls outside 64 bits.
 	pub fn decode_delta(&mut self, delta: u64) -> Option<u64> {
 		let timestamp = match self.unsigned {
-			true => self.prev.checked_add(delta)?,
+			true => advance(self.prev, delta)?,
 			false => {
 				let delta = crate::coding::varint::unzigzag(delta);
 				(self.prev as i128 + delta as i128).try_into().ok()?
@@ -136,12 +113,44 @@ impl Clock {
 	/// GROUP_END's delta for a group ending at `end`; `None` when `end` is below the last
 	/// timestamp, which a group never is (see [`crate::group::Producer::finish_at`]).
 	pub fn end_delta(&self, end: u64) -> Option<u64> {
-		end.checked_sub(self.prev)
+		since(self.prev, end)
 	}
 
 	/// Where a group ends whose GROUP_END carries `delta`; `None` past 64 bits.
 	pub fn end(&self, delta: u64) -> Option<u64> {
-		self.prev.checked_add(delta)
+		advance(self.prev, delta)
+	}
+}
+
+/// `prev` advanced by an unsigned lite-07 `delta`: never below `prev`, and `None` past 64
+/// bits. Proved with Verus, as [`since`] is.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r == (if prev + delta <= u64::MAX { Some((prev + delta) as u64) } else { None::<u64> }),
+		r matches Some(next) ==> next >= prev,
+))]
+const fn advance(prev: u64, delta: u64) -> Option<u64> {
+	if delta <= u64::MAX - prev {
+		Some(prev + delta)
+	} else {
+		None
+	}
+}
+
+/// The unsigned lite-07 delta from `prev` to `timestamp`, `None` below `prev`, which
+/// [`advance`] maps back to `timestamp`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r == (if timestamp >= prev { Some((timestamp - prev) as u64) } else { None::<u64> }),
+		r matches Some(delta) ==> prev + delta == timestamp,
+))]
+const fn since(prev: u64, timestamp: u64) -> Option<u64> {
+	if timestamp >= prev {
+		Some(timestamp - prev)
+	} else {
+		None
 	}
 }
 

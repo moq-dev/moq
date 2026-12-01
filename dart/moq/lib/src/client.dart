@@ -316,7 +316,9 @@ final class Moq {
   ///
   /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
   /// Lite versions and IETF wait only for transport ACKs. Handles this returned
-  /// earlier, such as [tokens] or [announced], stay yours to release.
+  /// earlier, such as [tokens] or [announced], stay yours to release. After
+  /// `session.cancel()` there is nothing to drain, and this throws the cancel's
+  /// error once the handles are released.
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {

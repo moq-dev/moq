@@ -131,10 +131,10 @@ async fn setup_served(
 	let (client, driver) = moq_net::Client::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.connect(moq_net::time::Instant::now(), session)
+		.connect(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("client handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 
 	Setup {
 		broadcast,
@@ -414,7 +414,10 @@ async fn lite_frame_past_the_window_gives_way() {
 			Ok(Some(_)) => {}
 			Ok(None) => panic!("a frame larger than the window completed"),
 			Err(err) => {
-				assert!(matches!(err, moq_net::Error::Evicted), "{err}");
+				assert!(
+					matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+					"{err}"
+				);
 				break;
 			}
 		}
@@ -511,20 +514,20 @@ async fn reversed(version: &str) -> Reversed {
 			let (client, driver) = moq_net::Client::new()
 				.with_versions(version.into())
 				.with_publisher(publisher)
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			client
 		}
 	});
 	let (server_session, server_driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.accept(moq_net::time::Instant::now(), session(accepted))
+		.accept(moq_net::clock::Instant::now(), session(accepted))
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(server_driver));
+	tokio::spawn(moq_net::clock::run(server_driver));
 	let client_session = client_session.await.expect("client task");
 
 	Reversed {
@@ -707,7 +710,7 @@ async fn groups_waiting_for_track_info_give_way_first() {
 				break;
 			}
 			// Stopped to make room for the urgent frame.
-			Err(moq_net::Error::Evicted) => continue,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => continue,
 			other => panic!("group {} ended with {other:?}", group.start),
 		}
 	}
@@ -857,7 +860,10 @@ async fn javascript_exhausts(
 		.await
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
-	assert!(matches!(err, moq_net::Error::Evicted), "{version}: {err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+		"{version}: {err}"
+	);
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
@@ -938,10 +944,10 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }
@@ -990,10 +996,10 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }
@@ -1147,7 +1153,7 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 							latency.push(sent.elapsed());
 						}
 						// The stuck window evicted the group's stream, and it is not fetched again.
-						Err(moq_net::Error::Evicted) => {}
+						Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => {}
 						other => panic!("group {} ended with {other:?}", group.start),
 					}
 					inflight.add_permits(1);
@@ -1452,14 +1458,18 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	let mut group = next_group(&mut sub).await;
 	let mut caught_up = None;
 	let mut lag = Vec::new();
-	while let Some(frame) = kio::clock::timeout(TIMEOUT, group.read_frame())
+	// A lite-06 copy carries no frame timestamps, so match each frame to its send time by
+	// position: the one group's frames arrive in the order they were written.
+	let mut index = 0;
+	while kio::clock::timeout(TIMEOUT, group.read_frame())
 		.await
 		.expect("live frame timed out")
 		.expect("live frame")
+		.is_some()
 	{
 		let now = kio::clock::now();
-		let index = (frame.timestamp.as_millis().unwrap() / LIVE_PERIOD.as_millis()) as usize;
 		let behind = now - sent.lock().unwrap()[index];
+		index += 1;
 		if caught_up.is_none() && behind < PEER_DELAY + LIVE_PERIOD * 2 {
 			caught_up = Some(now - subscribed);
 		}

@@ -102,12 +102,12 @@ class SmokeTest {
             val producer = request.accept(null)
             assertEquals(12.toByte(), producer.priority())
             assertFalse(stream.demand().wanted())
-            producer.insert(Datagram(7uL, Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
+            producer.write(Datagram(Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
             val datagram = assertNotNull(consumer.recv())
-            assertEquals(7uL, datagram.sequence)
+            assertEquals(Timestamp.unscaled(7uL), datagram.timestamp)
             assertEquals("seven", datagram.payload.decodeToString())
-            // An unscaled append writes at the sequence it names.
-            assertEquals(9uL, producer.append(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
+            // A scale-less datagram's key is its bare unscaled timestamp.
+            producer.write(Datagram(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
             assertEquals(Timestamp.unscaled(9uL), assertNotNull(consumer.recv()).timestamp)
             consumer.cancel()
             assertNull(producer.priorityChanged(12))
@@ -1280,11 +1280,11 @@ class SmokeTest {
     fun `raw track supports sparse groups and a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("sparse", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
             track.finishAt(5uL)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
             }
             track.finish()
         }
@@ -1295,9 +1295,9 @@ class SmokeTest {
     fun `raw group finishes at a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("ends", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
             }
             track.finish()
         }

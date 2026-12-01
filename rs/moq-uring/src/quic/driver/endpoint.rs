@@ -37,7 +37,7 @@ struct Accepting {
 /// State shared by the handles, the demux task, and the per-connection
 /// teardown tasks.
 pub(crate) struct Inner {
-	admission: moq_net::server::Admission,
+	admission: kuic_sock::admission::Admission,
 	/// The socket's worker, where every task of this endpoint runs.
 	owner: Owner,
 	socket: Rc<udp::Socket>,
@@ -110,7 +110,7 @@ impl Endpoint {
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
 		let endpoint = kuic::endpoint::Endpoint::new(
-			super::endpoint_config(socket.shard(), config.reset_secret, server),
+			super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider),
 			true,
 		)?;
 
@@ -142,6 +142,16 @@ impl Endpoint {
 	/// The socket's bound local address.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.inner.local
+	}
+
+	/// The rustls provider every dial's TLS config must be built on.
+	///
+	/// The server config's, else the process default.
+	/// [`connect`](Self::connect) refuses a config built on another `Arc`,
+	/// even one with the same algorithms, so a connection never splits across
+	/// two backends.
+	pub fn provider(&self) -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+		self.inner.endpoint.borrow().provider().clone()
 	}
 
 	/// The next handshaken incoming connection.

@@ -142,6 +142,10 @@ struct BroadcastState {
 	datagram_source: Option<Option<Consumer>>,
 	// A session's source, relaying a peer's broadcast; see [`Consumer::has_local_datagrams`].
 	relayed: bool,
+	// Whether that peer names which kind a track is (moq-lite 07), rather than serving a name's
+	// stream and datagram tracks as one (moq-lite 05/06, moq-transport); see
+	// [`Consumer::distinguishes_kinds`].
+	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
 	// [`Consumer::track_meta`].
 	meta: bool,
@@ -784,8 +788,11 @@ pub(crate) struct SourceGuard(Producer);
 
 impl SourceGuard {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn new(producer: Producer) -> Self {
-		producer.state.lock().relayed = true;
+	pub fn new(producer: Producer, kinds: bool) -> Self {
+		let mut state = producer.state.lock();
+		state.relayed = true;
+		state.kinds = kinds;
+		drop(state);
 		Self(producer)
 	}
 }
@@ -976,7 +983,7 @@ impl Requests {
 	}
 
 	/// A handler for the datagram tracks consumers ask for. Until one exists, asking for a
-	/// datagram track nothing publishes fails with [`Error::NotFound`].
+	/// datagram track nothing publishes fails with `Error::Stream(StreamError::NotFound)`.
 	pub fn datagrams(&self) -> DatagramRequests {
 		DatagramRequests::new(self.alive.clone(), self.state.clone(), self.stats.clone())
 	}
@@ -1153,7 +1160,7 @@ impl Consumer {
 	///
 	/// Nothing is requested until the handle queries, subscribes, or fetches, each of
 	/// which looks the name up again. Fails with [`Error::Unroutable`] once the broadcast
-	/// has ended, and [`Error::NotFound`] when nothing publishes the track and no
+	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
 		self.lookup(name, false)
@@ -1186,7 +1193,7 @@ impl Consumer {
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
 			if current.is_none() && !state.requests.has_handlers() {
-				return Err(Error::NotFound);
+				return Err(Error::Stream(crate::StreamError::NotFound));
 			}
 			(key, current)
 		};
@@ -1201,7 +1208,7 @@ impl Consumer {
 	///
 	/// Joins the track a producer publishes, or asks a [`DatagramRequests`] handler for it,
 	/// whose answer the consumer reads. Fails with [`Error::Unroutable`] once the broadcast
-	/// has ended, and [`Error::NotFound`] when nothing publishes the track and no handler
+	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
 		let mut state = self.state.lock();
@@ -1219,7 +1226,7 @@ impl Consumer {
 			return Ok(consumer);
 		}
 		if state.datagram_handlers == 0 {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 		let request = datagram::Request::new(name.into());
 		let consumer = request
@@ -1268,6 +1275,24 @@ impl Consumer {
 			}
 			Some(None) => false,
 			None => !state.relayed,
+		}
+	}
+
+	/// Whether the source of this broadcast keeps a name's stream track and datagram track
+	/// apart: a local one, or a moq-lite 07 peer's. The others carry a name's two kinds on one
+	/// subscription, so a datagram beside a stream track of that name may be the same
+	/// subscription's.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn distinguishes_kinds(&self) -> bool {
+		let state = self.state.lock();
+		match &state.datagram_source {
+			Some(Some(source)) => {
+				let source = source.clone();
+				drop(state);
+				source.distinguishes_kinds()
+			}
+			Some(None) => false,
+			None => !state.relayed || state.kinds,
 		}
 	}
 
@@ -1334,7 +1359,7 @@ impl Consumer {
 		// With no handler alive to serve it, the request is dropped: `NotFound` beats
 		// handing back a consumer that would only resolve `Dropped`.
 		if state.requests.insert(key.clone(), request).is_err() {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 
 		Ok(resolved)
@@ -1717,7 +1742,10 @@ mod test {
 		let track = producer.unique_track(".opus", crate::track::Info::timed());
 		assert_eq!(track.name(), "0.opus");
 		drop(track);
-		assert!(matches!(consumer.track("0.opus"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.track("0.opus"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		assert_eq!(producer.unique_name(".opus"), "1.opus");
 	}
 
@@ -1944,7 +1972,7 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
-		video.abort(Error::Cancel).unwrap();
+		video.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 		assert!(!demand.wanted());
 	}
@@ -2260,7 +2288,7 @@ mod test {
 
 		// Aborting the producer closes its lookup entry; the next subscribe sees the
 		// stale weak, evicts it, and creates a fresh request.
-		producer1.abort(Error::Cancel).unwrap();
+		producer1.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let c4_fut = subscribe_pending!(bc, "unknown_track");
 		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
@@ -2623,8 +2651,11 @@ mod test {
 		let request = producer.reserve_track("track1").unwrap();
 		let pending = subscribe_pending!(consumer, "track1");
 
-		request.reject(Error::NotFound);
-		assert!(matches!(pending.await, Err(Error::NotFound)));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		producer.close();
 	}
 
@@ -2646,7 +2677,7 @@ mod test {
 		// Demand returns in the gap before it commits.
 		let viewer = consumer.track("video").unwrap().subscribe(None);
 		let track = track
-			.abort_unwanted(Error::Cancel)
+			.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
 			.expect_err("viewer keeps the track alive");
 
 		// So the viewer holds a live track, not a cancelled one.
@@ -2659,8 +2690,11 @@ mod test {
 		// Once the viewer really leaves, the same teardown commits, and the lookup
 		// re-requests the track instead of resolving the closed one.
 		drop(subscriber);
-		assert!(track.abort_unwanted(Error::Cancel).is_ok());
-		assert!(matches!(consumer.track("video"), Err(Error::NotFound)));
+		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
+		assert!(matches!(
+			consumer.track("video"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 
 		producer.close();
 	}
@@ -2893,7 +2927,10 @@ mod test {
 		assert!(held.read_frame().await.unwrap().is_some());
 		drop((track, open));
 
-		assert!(matches!(held.read_frame().await, Err(Error::Old)));
+		assert!(matches!(
+			held.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Old))
+		));
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
 		next.append_next().unwrap().finish().unwrap();
 		assert_eq!(joined.recv_group().await.unwrap().unwrap().start, 1);
@@ -3132,9 +3169,9 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let _viewer = consumer.track("video").unwrap().subscribe(None);
 		assert!(track.demand().is_wanted());
-		track.clone().abort(Error::Cancel).unwrap();
+		track.clone().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(!track.demand().is_wanted());
-		assert!(track.abort_unwanted(Error::Cancel).is_ok());
+		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
 		producer.close();
 	}
 
@@ -3144,7 +3181,7 @@ mod test {
 
 	fn received(consumer: &mut datagram::Consumer) -> u64 {
 		match recv_datagram(consumer) {
-			Poll::Ready(Ok(Some(datagram))) => datagram.sequence,
+			Poll::Ready(Ok(Some(datagram))) => datagram.timestamp.value(),
 			other => panic!("expected a datagram, got {other:?}"),
 		}
 	}
@@ -3159,13 +3196,18 @@ mod test {
 		assert!(producer.create_datagrams("audio", datagram::Info::default()).is_none());
 
 		let mut reader = consumer.datagrams("audio").unwrap();
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 
 		// Once it ends, the name is free again, and a reader no longer joins it.
 		datagrams.finish();
 		assert!(matches!(recv_datagram(&mut reader), Poll::Ready(Ok(None))));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		producer.create_datagrams("audio", datagram::Info::default()).unwrap();
 	}
 
@@ -3175,7 +3217,10 @@ mod test {
 	fn a_datagram_request_resolves_with_its_answer() {
 		let producer = Info::new().produce();
 		let consumer = producer.consume();
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 
 		let mut handler = producer.requests().datagrams();
 		let requested = |handler: &mut DatagramRequests| handler.poll_requested(&kio::Waiter::noop());
@@ -3191,7 +3236,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut served = request.accept(info);
 		assert!(matches!(second.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		served.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		served
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut first), 0);
 		assert_eq!(received(&mut second), 0);
 
@@ -3199,8 +3246,11 @@ mod test {
 		let Poll::Ready(Ok(request)) = requested(&mut handler) else {
 			panic!("expected a request");
 		};
-		request.reject(Error::NotFound);
-		assert!(matches!(recv_datagram(&mut refused), Poll::Ready(Err(Error::NotFound))));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			recv_datagram(&mut refused),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+		));
 	}
 
 	/// Creating a datagram track serves the readers already asking for it, before any
@@ -3214,7 +3264,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut datagrams = producer.create_datagrams("audio", info).unwrap();
 		assert!(matches!(reader.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 		assert!(handler.poll_requested(&kio::Waiter::noop()).is_pending());
 	}
@@ -3272,6 +3324,9 @@ mod test {
 		assert!(recv_datagram(&mut queued).is_pending(), "a clone still handles it");
 		drop(handler);
 		assert!(matches!(recv_datagram(&mut queued), Poll::Ready(Err(Error::Dropped))));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 }

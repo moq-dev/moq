@@ -4022,6 +4022,99 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 	}
 });
 
+test.each(["separate", "buffered"] as const)(
+	"an unanswered time range keeps its floor across %s STARTs",
+	async (mode) => {
+		const version = Version.DRAFT_07;
+		const { quic, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const starts = spyOn(hooks, "startTrack");
+		const broadcast = subscriber.consume(Path.from("room"));
+		const track = broadcast.track("video").subscribe({
+			ranges: [{ start: 3000n, end: 4000n }, { start: 5000n, end: 6000n }, { start: 100_000n }],
+		});
+		try {
+			await answerTrackInfo(await opened(0), version, 1000);
+			const stream = await opened(1);
+			const sent = new Reader(stream.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const asked = await Subscribe.decode(sent, version);
+			expect(asked.ranges?.[2]?.start).toEqual({ time: 100_000n });
+			const replies = [
+				{ start: answer(version, 3000n, 0n, { position: { group: 3000n, frame: 0 }, ended: false }) },
+				{ start: answer(version, 5000n, 1n, { position: { group: 200_000n, frame: 0 }, ended: false }) },
+			];
+			if (mode === "buffered") {
+				const chunks: Uint8Array[] = [];
+				const writer = new Writer(
+					new WritableStream<Uint8Array>({ write: (chunk) => void chunks.push(new Uint8Array(chunk)) }),
+					version,
+				);
+				for (const reply of replies) await encodeSubscribeResponse(writer, reply, version);
+				starts.mockClear();
+				stream.inbound.enqueue(concat(chunks));
+				await drainReactions();
+				expect(starts.mock.calls.filter(([, state]) => state.start !== undefined)).toHaveLength(1);
+			} else {
+				await respond(stream, version, replies.slice(0, 1));
+				await drainReactions();
+				expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+				await respond(stream, version, replies.slice(1));
+			}
+			await drainReactions();
+			expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+		} finally {
+			starts.mockRestore();
+			track.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
+
+test("an empty fill START leaves the same keys owed to the demand range", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = {
+		live: LiveRanges;
+		fillIds: Set<bigint>;
+		tail: { covers(start: bigint, end: bigint): boolean };
+	};
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe({ ranges: [{}] });
+	try {
+		await answerTrackInfo(await opened(0), version, 1000);
+		const stream = await opened(1);
+		await stream.reading;
+		if (!entry) throw new Error("no subscription");
+		const { added } = entry.live.apply(
+			new SubscribeUpdate({ priority: 0, ranges: [{ start: { absolute: 0n }, end: { absolute: 1n } }] }),
+		);
+		const [[fill]] = added;
+		entry.fillIds.add(fill);
+		await respond(stream, version, [{ start: answer(version, 0n) }, { start: answer(version, undefined, fill) }]);
+		await drainReactions();
+		expect(entry.tail.covers(0n, 1n)).toBe(false);
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		expect(entry.tail.covers(0n, 1n)).toBe(true);
+	} finally {
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
 // Before lite-05 the publisher FINs the subscribe stream only once the track is over, so that FIN
 // finishes the track once the tail settles, rather than releasing it for another route.
 test.each(

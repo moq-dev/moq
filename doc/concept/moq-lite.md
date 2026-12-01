@@ -537,7 +537,7 @@ keyframes do not use this mechanism.
 A track is either a stream track, made of groups, or a datagram track, decided
 when the publisher creates it. A datagram track is a series of QUIC datagrams:
 unreliable, unordered, under about 1200 bytes, and never retransmitted. Each
-has the datagram track's own sequence number and a timestamp, and no group. It
+is keyed by its timestamp, as a group is by its start, and has no group. It
 suits real-time audio and sensor data. There is no stream fallback, so a
 datagram that doesn't fit isn't delivered.
 

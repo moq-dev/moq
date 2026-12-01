@@ -61,27 +61,24 @@ void main() {
     final producer = request.accept(info: null);
     expect(producer.priority(), 12);
     expect(stream.demand().wanted(), isFalse);
-    producer.insert(
+    producer.write(
       datagram: Datagram(
-        sequence: 7,
         timestamp: Timestamp.unscaled(7),
         payload: utf8.encode('seven'),
       ),
     );
     final datagram = await consumer.recv().timeout(timeout);
-    expect(datagram?.sequence, 7);
     expect(datagram?.timestamp.scale, isNull);
     expect(datagram?.timestamp.value, 7);
     expect(datagram?.payload, utf8.encode('seven'));
-    // An unscaled timestamp names the sequence an append writes at.
-    expect(
-      producer.append(
+    // A scale-less datagram's key is its bare unscaled timestamp.
+    producer.write(
+      datagram: Datagram(
         timestamp: Timestamp.unscaled(9),
         payload: utf8.encode('nine'),
       ),
-      9,
     );
-    expect((await consumer.recv().timeout(timeout))?.sequence, 9);
+    expect((await consumer.recv().timeout(timeout))?.timestamp.value, 9);
     consumer.cancel();
     expect(await producer.priorityChanged(last: 12).timeout(timeout), isNull);
     producer.finish();
@@ -287,10 +284,10 @@ void main() {
     final track = broadcast.publishTrack(name: 'ends', info: null);
     Frame at(int key) =>
         Frame(payload: Uint8List(0), timestamp: Timestamp.unscaled(key));
-    track.createGroup(frame: at(10)).finishAt(end: 20);
+    track.appendGroup(frame: at(10)).finishAt(end: 20);
     // An end below the group's start is refused.
     expect(
-      () => track.createGroup(frame: at(30)).finishAt(end: 25),
+      () => track.appendGroup(frame: at(30)).finishAt(end: 25),
       throwsA(isA<MoqException>()),
     );
     track.finish();

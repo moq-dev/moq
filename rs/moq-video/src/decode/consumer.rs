@@ -474,7 +474,9 @@ impl Reader {
 				// stays usable and restarts on the next group's keyframe.
 				// The marker is consumed, so a failed drain still queues it and arms recovery
 				// before reporting, or the next read would never see it.
-				Some(Encoded::Gap { timestamp, duration }) => {
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
 					let drained = self.drain().await;
 					self.pending.push_back((Read::Gap { timestamp, duration }, None));
 					self.recover = true;
@@ -488,6 +490,8 @@ impl Reader {
 					drained?;
 					continue;
 				}
+				// A read kind added later carries nothing this decoder shows.
+				Some(_) => continue,
 				None => None,
 			};
 
@@ -597,7 +601,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -1070,7 +1074,7 @@ mod tests {
 
 		// A truncated varint where the legacy frame's timestamp belongs.
 		let group = track
-			.create_group(moq_net::frame::Frame::new(
+			.append_group(moq_net::frame::Frame::new(
 				Timestamp::from_micros(0).unwrap(),
 				Bytes::from_static(&[0xFF]),
 			))

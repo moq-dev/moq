@@ -11,10 +11,10 @@ use moq_net::{Client, Server, Session, Version, origin};
 
 use moq_net::transport::memory;
 
-pub use moq_net::time::run;
+pub use moq_net::clock::run;
 
-pub fn now() -> moq_net::time::Instant {
-	moq_net::time::Instant::now()
+pub fn now() -> moq_net::clock::Instant {
+	moq_net::clock::Instant::now()
 }
 
 /// Options for [`connect_mock`].

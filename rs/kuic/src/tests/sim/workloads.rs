@@ -289,12 +289,10 @@ impl Run {
 		// The last datagram may trail the final stream byte. Drain the network before counting it.
 		pair.drive();
 		self.receive(pair)?;
-		let lossless = [&pair.to_server, &pair.to_client]
-			.iter()
-			.all(|link| link.loss == 0.0 && link.bottleneck.as_ref().is_none_or(|b| b.stats.dropped == 0));
+		let clean = super::is_clean(pair);
 		for side in 0..2 {
-			// Retired addresses can drop in-flight packets even when the links have no loss.
-			if lossless && !self.migrate {
+			// Retired addresses can drop in-flight packets even on a clean path.
+			if clean && !self.migrate {
 				prop_assert_eq!(self.datagrams_received[side].len(), DATAGRAMS);
 			}
 			let conn = conn(pair, self.handles, side);

@@ -266,16 +266,22 @@ public final class TrackProducer: Sendable {
         GroupProducer(try ffi.appendGroup(frame: Frame(payload: payload, timestamp: timestamp)))
     }
 
-    /// Create a group at an explicit start, its first frame's `timestamp`, for sparse or
-    /// replayed groups.
-    public func createGroup(_ payload: Data, timestamp: Timestamp) throws -> GroupProducer {
-        GroupProducer(try ffi.createGroup(frame: Frame(payload: payload, timestamp: timestamp)))
+    /// Declare that no group below `end` the track has not already produced ever will be: a gap
+    /// appended at the head, as `appendGroup` at `end` would leave. Readers move past it, and
+    /// creating a group there then throws. An `end` at or below an earlier append or skip skips
+    /// nothing. To skip groups below the newest one, use `TrackRequests.skipGroups`.
+    public func skip(to end: UInt64) throws {
+        try ffi.skipTo(end: end)
     }
 
-    /// Declare that groups `start` up to the exclusive `end` will never be produced.
-    /// Readers move past them, and creating a group there then throws.
-    public func skipGroups(start: UInt64, end: UInt64) throws {
-        try ffi.skipGroups(start: start, end: end)
+    /// Declare that this track has no group below `end` it has not already produced: each drops
+    /// as not found at the head, the counterpart of `skip(to:)`, so readers move past it. Unlike a
+    /// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
+    /// serving it, and a drop is not final: `TrackRequests.createGroup` may create one again.
+    /// Appends then skip only from `end`. A group already skipped or dropped keeps its verdict,
+    /// and an `end` at or below an earlier append, skip, or drop drops nothing.
+    public func drop(to end: UInt64) throws {
+        try ffi.dropTo(end: end)
     }
 
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,

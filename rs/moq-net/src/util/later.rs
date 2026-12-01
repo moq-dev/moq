@@ -53,7 +53,7 @@ impl<T: Clone> Later<T> {
 		}) {
 			Poll::Ready(Ok(result)) => Poll::Ready(result),
 			// Gone unanswered: the request it waited on was abandoned.
-			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Cancel)),
+			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			Poll::Pending => Poll::Pending,
 		}
 	}
