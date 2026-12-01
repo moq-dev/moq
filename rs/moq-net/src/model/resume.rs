@@ -386,15 +386,19 @@ impl Producer {
 		}
 	}
 
-	/// Let go of the serving copy: nobody reads the track, so its route goes idle.
+	/// Let go of the serving copy: nobody reads the track, so its route goes idle. Its skips
+	/// are kept now, while the copy still holds them: a parked handle may not.
 	pub(super) fn park(&self) {
+		let mut parked = None;
 		if let Ok(mut route) = self.state.write()
 			&& route.copy.is_some()
 		{
 			route.generation += 1;
 			route.parked = route.copy.take();
+			parked = route.parked.clone();
 			route.spliced = None;
 		}
+		self.keep_skips(parked);
 	}
 
 	/// Stop serving whole groups from the parked copy: its source detached, so a fetch
@@ -404,7 +408,9 @@ impl Producer {
 		self.keep_skips(parked);
 	}
 
-	/// Keep the skips `copy` declared, as the front lets go of it: no reader may hold it.
+	/// Keep the skips `copy` declared, as the front lets go of it. The front does this for every
+	/// copy it serves, so a reader leaves the serving one to it. A reader may still hold a copy
+	/// let go of here, as a replaced one, and keeps what it declares later as it lets go too.
 	fn keep_skips(&self, copy: Option<track::Consumer>) {
 		if let Some(copy) = copy {
 			self.skips.learn(&copy.skips());
@@ -534,6 +540,11 @@ impl Consumer {
 		}
 	}
 
+	/// Whether the front serves `copy` now, and so keeps its skips once it lets go of it.
+	fn serves(&self, copy: &track::Consumer) -> bool {
+		(self.state.read().copy.as_ref()).is_some_and(|serving| serving.same_channel(copy))
+	}
+
 	/// The copy the front parked, while it serves none and may still serve one again.
 	pub(super) fn parked(&self) -> Option<track::Consumer> {
 		let route = self.state.read();
@@ -639,6 +650,7 @@ impl Consumer {
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
+				floor_skips: None,
 				declared: None,
 				declared_error: None,
 			})
@@ -686,7 +698,7 @@ impl Consumer {
 
 	/// Register `waiter` for any change to the route, so a read that parked on a path that
 	/// never looked at the route still wakes when it changes.
-	fn register(&self, waiter: &kio::Waiter) {
+	pub(super) fn register(&self, waiter: &kio::Waiter) {
 		let _ = self.state.poll(waiter, |_| Poll::<()>::Pending);
 	}
 
@@ -2419,13 +2431,20 @@ struct Reader {
 	/// Runs of [`Skips`] folded in and not reported yet. Filled only by a drop poll, from what
 	/// [`Skips`] holds, so it never outgrows that.
 	skips_queued: RangeSet<u64>,
+	/// The serving copy (by generation) and its floor whose skips below that floor a drop poll
+	/// last kept, and how far it read them; see [`Reader::keep_floor_skips`].
+	floor_skips: Option<(u64, u64, track::SkipsSeen)>,
 }
 
 impl Drop for Reader {
-	/// The skips its copies declared outlive the reader, as they do a copy it lets go of.
+	/// The skips its copies declared outlive the reader, as they do a copy it lets go of. The
+	/// copy the front still serves is left to the front, which keeps its skips as it lets go
+	/// of it: harvesting it here would copy every run once per reader that leaves.
 	fn drop(&mut self) {
 		for copy in &self.copies {
-			self.route.skips.learn(&copy.track.skips());
+			if !self.route.serves(&copy.track) {
+				self.route.skips.learn(&copy.track.skips());
+			}
 		}
 	}
 }
@@ -3079,20 +3098,25 @@ impl Reader {
 		self.window();
 		let (start, end) = self.groups;
 		let span = start..end.unwrap_or(u64::MAX).max(start);
-		let groups = self.window.groups().cloned();
-		let widened = match &self.skips_view {
-			Some((old_span, old)) => *old_span != span || widens(old.as_ref(), groups.as_ref(), &span),
-			None => true,
+		let groups = self.window.groups();
+		// Polled once a group or more, nearly always under the view it last looked with.
+		let (seen, widened) = match &self.skips_view {
+			Some((old_span, old)) if *old_span == span && old.as_ref() == groups => (true, false),
+			Some((old_span, old)) => (false, *old_span != span || widens(old.as_ref(), groups, &span)),
+			None => (false, true),
 		};
+		if !seen {
+			self.skips_view = Some((span.clone(), groups.cloned()));
+		}
 		let all = std::mem::take(&mut record.rescan) || widened;
 		if all {
 			self.skips_queued = RangeSet::new();
 		}
-		let skips = self.route.skips.clone();
+		self.keep_floor_skips(waiter);
+		let skips = &self.route.skips;
 		for run in skips.since(&mut self.skips_seen, all, &span, waiter).iter() {
 			self.skips_queued.insert(run.clone());
 		}
-		self.skips_view = Some((span, groups));
 		while let Some(run) = self.skips_queued.iter().next().cloned() {
 			self.skips_queued.remove(run.clone());
 			// A run shed under pool pressure since is unknown again, not skipped.
@@ -3116,6 +3140,29 @@ impl Reader {
 			}
 		}
 		Poll::Pending
+	}
+
+	/// Keep in [`Skips`] what the serving copy declared skipped below the floor it was asked
+	/// from: its own drop poll starts at that floor, so a group the reader still owes under it,
+	/// as after a switch, would otherwise never be reported skipped. Reads only the copy's runs
+	/// that changed since the last poll, and parks `waiter` on the copy, subscribed yet or not.
+	fn keep_floor_skips(&mut self, waiter: &kio::Waiter) {
+		let serving = (self.copies.iter().rev()).find(|copy| !copy.replaced && !copy.backfill && !copy.fills);
+		let Some(copy) = serving else {
+			return;
+		};
+		let Some(floor) = copy.floor.filter(|floor| *floor > 0) else {
+			return;
+		};
+		let mut seen = match self.floor_skips.take() {
+			Some((generation, at, seen)) if generation == copy.generation && at == floor => seen,
+			_ => track::SkipsSeen::default(),
+		};
+		let runs = copy.track.skips_since(&mut seen, floor, waiter);
+		self.floor_skips = Some((copy.generation, floor, seen));
+		if !runs.is_empty() {
+			self.route.skips.learn(&runs);
+		}
 	}
 
 	/// What [`Retain::owed`] holds: the gaps [`Self::lacking`] finds, less what a copy still
@@ -8295,6 +8342,109 @@ mod test {
 		assert_eq!(drain_skips(&mut sub), [1..3, 4..6]);
 	}
 
+	/// A skip the serving copy declared below the floor it was asked from reaches a reader still
+	/// owed those groups while it reads a group of the backfill under that floor: the copy's own
+	/// drop poll starts at its floor, and the backfill is let go of, keeping its skips, only
+	/// once that group is done.
+	#[test]
+	fn a_skip_below_the_serving_copys_floor_reaches_its_reader() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		write(&a, 6);
+		recv(&mut sub);
+		let b = wire_copy();
+		write(&b, 6);
+		routes.serve(b.consume());
+		b.skip_groups(1..3);
+		write(&b, 3);
+		b.skip_groups(4..6);
+		let mut held = Vec::new();
+		while let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			held.push(group);
+		}
+		assert!(
+			held.iter().any(|group| group.start == 3),
+			"the backfill's group is read"
+		);
+		let mut skips = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+			if matches!(hole, track::Hole::Skip) {
+				skips.push(run);
+			}
+		}
+		skips.sort_by_key(|run| run.start);
+		assert_eq!(skips, [1..3, 4..6]);
+	}
+
+	/// A skip the new serving copy declared below its floor before the reader resolved that
+	/// copy's subscription is reported by the drop poll that resolves it: nothing wakes the
+	/// reader again for a skip already declared.
+	#[test]
+	fn a_skip_below_an_unresolved_serving_copys_floor_is_reported_at_once() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		write(&a, 6);
+		recv(&mut sub);
+		let b = wire_copy();
+		write(&b, 6);
+		b.skip_groups(1..3);
+		routes.serve(b.consume());
+		let mut skips = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+			if matches!(hole, track::Hole::Skip) {
+				skips.push(run);
+			}
+		}
+		assert!(skips.contains(&(1..3)), "{skips:?}");
+	}
+
+	/// As [`a_skip_below_the_serving_copys_floor_reaches_its_reader`], with the serving copy
+	/// another front's logical track: that front answers from its own serving copy.
+	#[test]
+	fn a_skip_below_a_nested_serving_fronts_floor_reaches_its_reader() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		write(&a, 6);
+		recv(&mut sub);
+		let inner_routes = Producer::new();
+		let inner = self::logical(&inner_routes);
+		let b = wire_copy();
+		inner_routes.serve(b.consume());
+		write(&b, 6);
+		routes.serve(inner.consume());
+		b.skip_groups(1..3);
+		write(&b, 3);
+		b.skip_groups(4..6);
+		let mut held = Vec::new();
+		while let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			held.push(group);
+		}
+		assert!(
+			held.iter().any(|group| group.start == 3),
+			"the backfill's group is read"
+		);
+		let mut skips = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+			if matches!(hole, track::Hole::Skip) {
+				skips.push(run);
+			}
+		}
+		skips.sort_by_key(|run| run.start);
+		assert_eq!(skips, [1..3, 4..6]);
+	}
+
 	/// A switch with nothing held to split at drops the copies it replaces at once, and keeps
 	/// their skips.
 	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
@@ -8376,6 +8526,24 @@ mod test {
 		b.finish_at(Position::group(5)).unwrap();
 		assert!(late.is_skipped(1..3));
 		assert!(drain_skips(&mut late).contains(&(1..3)));
+	}
+
+	/// A reader leaving the copy the front serves leaves that copy's skips to the front, which
+	/// keeps them as it parks the copy, so a reader joining while it is parked knows of them.
+	#[test]
+	fn a_parked_copys_skips_reach_a_reader_joining_while_parked() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let first = unlimited(&logical);
+		write(&a, 0);
+		a.skip_groups(1..3);
+		write(&a, 3);
+		drop(first);
+		routes.park();
+		let late = history(&logical);
+		assert!(late.is_skipped(1..3));
 	}
 
 	/// A copy that learned of a skip while parked keeps it once the front lets go of it, as a
