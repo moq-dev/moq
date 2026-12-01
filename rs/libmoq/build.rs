@@ -4,6 +4,55 @@ use std::path::PathBuf;
 
 const LIB_NAME: &str = "moq";
 
+// Migration shims for the 0.6 names that 0.22 renamed, kept as deprecated aliases so
+// libmoq's C API stays additive. Delete them, and `compat()` below, at the next breaking
+// libmoq release.
+
+/// Defines `MOQ_DEPRECATED(note)`, empty where the compiler has no GNU attributes.
+const DEPRECATED_MACRO: &str = "\
+#if defined(__GNUC__) || defined(__clang__)
+#define MOQ_DEPRECATED(note) __attribute__((deprecated(note)))
+#else
+#define MOQ_DEPRECATED(note)
+#endif";
+
+/// The 0.6 encoder kind enum, a deprecated alias of `moq_video_encoder_backend`.
+const ENCODER_KIND_ALIAS: &str = "\
+/**
+ * Deprecated alias of `moq_video_encoder_backend`.
+ */
+typedef enum moq_video_encoder_kind {
+  MOQ_VIDEO_ENCODER_KIND_AUTO MOQ_DEPRECATED(\"use MOQ_VIDEO_ENCODER_BACKEND_AUTO\") = MOQ_VIDEO_ENCODER_BACKEND_AUTO,
+  MOQ_VIDEO_ENCODER_KIND_HARDWARE MOQ_DEPRECATED(\"use MOQ_VIDEO_ENCODER_BACKEND_HARDWARE\") = MOQ_VIDEO_ENCODER_BACKEND_HARDWARE,
+  MOQ_VIDEO_ENCODER_KIND_SOFTWARE MOQ_DEPRECATED(\"use MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE\") = MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE,
+  MOQ_VIDEO_ENCODER_KIND_NAMED MOQ_DEPRECATED(\"use MOQ_VIDEO_ENCODER_BACKEND_NAMED\") = MOQ_VIDEO_ENCODER_BACKEND_NAMED,
+} moq_video_encoder_kind MOQ_DEPRECATED(\"use moq_video_encoder_backend\");";
+
+/// Rewrites `from`, which must occur exactly once in `header`, to `to`.
+fn replace_once(header: &str, from: &str, to: &str) -> String {
+	assert_eq!(
+		header.matches(from).count(),
+		1,
+		"moq.h has no single {from:?} to rewrite"
+	);
+	header.replacen(from, to, 1)
+}
+
+/// Deprecates the 0.6 struct fields cbindgen can't mark: the old `kind` shares `backend`'s
+/// storage through an anonymous union, and `moq_datagram.sequence` gets the attribute.
+fn compat(header: &str) -> String {
+	let header = replace_once(
+		header,
+		"  uint32_t backend;\n",
+		"  union {\n    uint32_t backend;\n    /**\n     * Deprecated alias of `backend`, sharing its storage.\n     */\n    MOQ_DEPRECATED(\"use backend\") uint32_t kind;\n  };\n",
+	);
+	replace_once(
+		&header,
+		"  uint64_t sequence;\n} moq_datagram;",
+		"  MOQ_DEPRECATED(\"read timestamp\") uint64_t sequence;\n} moq_datagram;",
+	)
+}
+
 /// Every `pub enum moq_*` under `dir`, which the header must declare even when no signature
 /// mentions them.
 fn enums(dir: &std::path::Path, found: &mut Vec<String>) {
@@ -53,6 +102,8 @@ fn main() {
 		// block here saves every C++ consumer from wrapping the include by hand, which
 		// also wraps the system headers moq.h pulls in.
 		cpp_compat: true,
+		after_includes: Some(DEPRECATED_MACRO.into()),
+		trailer: Some(ENCODER_KIND_ALIAS.into()),
 		export: cbindgen::ExportConfig {
 			// These enums cross the ABI as plain `uint32_t`, so that an unknown
 			// discriminant from C is an error rather than UB. That leaves no signature
@@ -65,11 +116,14 @@ fn main() {
 	};
 	// From the source alone: `with_crate` asks `cargo metadata`, which needs the
 	// workspace and the registry, and a per-crate Nix build has neither.
+	let mut generated = Vec::new();
 	cbindgen::Builder::new()
 		.with_src(PathBuf::from(&crate_dir).join("src/lib.rs"))
 		.with_config(config)
 		.with_language(cbindgen::Language::C)
 		.generate()
 		.expect("Unable to generate bindings")
-		.write_to_file(&header);
+		.write(&mut generated);
+	let generated = String::from_utf8(generated).expect("moq.h is not UTF-8");
+	fs::write(&header, compat(&generated)).expect("Failed to write moq.h");
 }
