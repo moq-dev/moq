@@ -547,9 +547,9 @@ let track = track.finish()?; // hold while late readers should find it
 group.finish()?;
 ```
 
-#### `track::Producer::abort_unused` is gone: drop the producer ([#9550](https://github.com/moq-dev/moq/pull/9550))
+#### `track::Producer::abort_unused` is gone ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
-`track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed. Where you called it, drop the producer, and delete the `Err(producer)` retry loop.
+`track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
 Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants it, the broadcast's live `requests()` handler is asked for the track again and its open groups end with `Error::Old`; with no handler, the reader still reads `Error::Dropped`.
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
@@ -587,7 +587,7 @@ A group is the unit of decodability, so nothing public starts one partway: `grou
 
 Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, InvalidPattern}` are gone; use `moq_net::{Prefix, Prefixes, InvalidPrefix}` (also under `moq_net::path`), and `moq_net::path::parts` to split a path into its decoded parts. A `Prefix` covers a path and every path beneath it, the empty prefix covers everything, and parsing one holding a `*` fails with `InvalidPrefix::Wildcard`.
 
-- `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, scope to the enclosing prefix and filter `announce.prefix` yourself.
+- `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, a discovery scope can use the enclosing prefix and filter `announce.prefix` yourself; an authorization scope must list each authorized prefix instead, since the enclosing prefix grants requests and publishing on its whole subtree.
 - `announce::Announce` has no `captures`: derive what they held from `announce.prefix`.
 - `Error::InvalidPath` is a unit variant, for a path holding `*`, and no longer carries an `InvalidPattern`.
 - `stats::Config::with_exclude` takes a `Prefix`, and `stats::Config::exclude` is `Prefixes`.
@@ -761,7 +761,7 @@ moq-pattern publishes no further release. Wildcards never crossed the wire, so g
 | `Pattern::literal(path)` | none: a prefix covers a path and everything beneath it; compare paths, or filter `announce.prefix` |
 | `Pattern::captures`, `Segment`, `Specificity`, `has_globstar`, `IntersectionError`, `InvalidPattern` | none |
 
-A prefix is spelled like a path, with no leading, trailing, or doubled `/`, at most 32 segments, and a `\` escaping `\` or `/`. Parsing or deserializing one holding a `*` fails with `InvalidPrefix::Wildcard`, so serialized patterns such as `["live/**"]` must be rewritten as `["live"]` (`**` alone is the empty prefix `""`). A shape a prefix cannot express (`*/camera`, `cam-*.hang`) has no replacement: scope or grant the enclosing prefix and filter paths yourself.
+A prefix is spelled like a path, with no leading, trailing, or doubled `/`, at most 32 segments, and a `\` escaping `\` or `/`. Parsing or deserializing one holding a `*` fails with `InvalidPrefix::Wildcard`, so serialized patterns such as `["live/**"]` must be rewritten as `["live"]` (`**` alone is the empty prefix `""`). A shape a prefix cannot express (`*/camera`, `cam-*.hang`) has no replacement. To list or discover, scope to the enclosing prefix and filter paths yourself. To grant, list each authorized prefix: an enclosing prefix grants requests and publishing on its whole subtree, which filtering announcements does not narrow.
 moq-auth still reads `foo/**` and `**` in tokens and grants as their prefixes; see its guide.
 
 ### Disposition

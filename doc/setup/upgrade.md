@@ -46,7 +46,9 @@ These land with the next breaking release.
   became patterns widens from one broadcast to its subtree, and any other
   wildcard, such as `*/chat`, is refused, so re-mint those tokens first. The
   next breaking release writes bare prefixes, which only this release onward
-  reads.
+  reads. Released verifiers refuse a role with a `rate` cap, and a relay
+  refuses one on a session with no QUIC pacer, such as WebSocket: upgrade
+  verifiers first, and issue capped grants only to QUIC clients.
 
 - **WebRTC moves to `moq-webrtc`.** The `moq-rtc` crate is renamed
   `moq-webrtc`: replace `moq_rtc::` with `moq_webrtc::`. Its last release stays
@@ -79,14 +81,6 @@ These land with the next breaking release.
 - **Auth requests name `webtransport`** (#5293). Relays report a WebTransport
   session as `webtransport` instead of `quic`, and older auth servers reject the
   new value, so upgrade auth servers before relays.
-
-- **Auth roles are prefixes.** Each `publish` and `subscribe` member is a path
-  prefix covering its subtree, so `alice` now covers `alice/cam` too. `alice/**`
-  and `**` still parse, as `alice` and the empty prefix, and new tokens are
-  written that way, so older verifiers read the same subtree. Any other
-  wildcard (`*/chat`, `cam-*.hang`) is refused: mint those tokens again. Older
-  verifiers refuse a role with a `rate` cap, so upgrade verifiers before
-  minting one.
 
 - **The join interval replaces archive timelines.** The hang catalog's root
   `archive` section is gone, and the root `clock` moved to `sync.clock`. The

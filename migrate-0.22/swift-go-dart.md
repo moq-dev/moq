@@ -436,7 +436,7 @@ Replace with:
 > - `media.TrackConfig` and `media.GroupConfig` take a `Rendition` (`media.VideoRendition(id, video)` or `media.AudioRendition(id, audio)`) and follow its `Broadcast` reference themselves; resolving a reference waits for a sibling nothing announces yet, so bound it with ctx.
 > - `media.TrackConsumer.Next` returns a `media.Read`: `ReadFrame{Frame}`, `ReadGap` (lost media), or `ReadEnd` (the publisher stopped), and nil at the end. `Frames(ctx)` is `All(ctx)`, as for `CatalogConsumer.Updates` and `media.GroupConsumer.Frames`.
 > - Producers drop `Name`, `Used`, `Unused`, `Seek`, and `Flush`; watch `Demand()`, and write the next frame at its timestamp to start a group there.
-> - A fMP4 import now publishes one Legacy frame per sample; there is no CMAF passthrough format.
+> - A fMP4 import now publishes one Legacy frame per sample; there is no CMAF passthrough format; republish CMAF with `moq import fmp4 --cmaf`.
 > - `media.Video.Stalled` is `Enabled` with the meaning inverted. `Video` and `Audio` gain `Track`, `Enabled`, and video `Preference` (higher is preferred); `Audio` gains `Jitter` and `Warmup`. `Catalog` gains `Timestamp`. Update unkeyed literals.
 > - A `media.Container` switch needs cases for `ContainerRaw`, `ContainerCts`, and `ContainerUnknown` (skip an unknown one; subscribing fails with `ErrUnsupportedConfig`).
 > - A catalog that needs a newer reader fails with `ErrUnsupportedCatalog`.
@@ -612,7 +612,7 @@ Replace with:
 > - Format enums are selector objects: `AudioFormat.opus` is `AudioFormat.opus()`, and likewise for `VideoFormat`, `ContainerFormat`, and the pixel format. `VideoFormat.avc3` / `hev1` are `h264()` / `h265()`. Compare with `==`.
 > - A media read is a `media.Read`: `ReadFrame`, `ReadGap`, or `ReadEnd`.
 > - Producers drop `name`, `used`, `unused`, and `seek`; watch `demand()`, and write the next frame at its timestamp to start a group there.
-> - A fMP4 import publishes one Legacy frame per sample; there is no CMAF passthrough format.
+> - A fMP4 import publishes one Legacy frame per sample; there is no CMAF passthrough format; republish CMAF with `moq import fmp4 --cmaf`.
 > - `Video.stalled` is `enabled` with the meaning inverted. `Video` and `Audio` gain `track`, `enabled`, and video `preference`; `Audio` gains `jitter` and `warmup`; `Catalog` gains `timestamp`.
 > - `Container` gains `raw`, `cts`, and `unknown` variants; skip an unknown one.
 >

@@ -35,7 +35,7 @@ Each package section has:
 | [formats.md](formats.md) | moq-mux, hang, LOC, MSF, JSON, moq-archive, retired flate and binary, hang catalog |
 | [relay-cli-gateways.md](relay-cli-gateways.md) | moq-relay, moq-cli, moq-gst, NixOS module, RTMP, HLS, SRT, RTSP, WebRTC |
 | [runtime-auth-stats.md](runtime-auth-stats.md) | kio, moq-tokio, moq-uring, moq-sock, qmux, moq-auth, moq-stats, and their JS counterparts |
-| [media-apps.md](media-apps.md) | moq-audio, moq-video, moq-transcode, GPU crates, `@moq/signals`, `@moq/watch`, `@moq/publish`, `@moq/room`, retired MoQ Boy |
+| [media-apps.md](media-apps.md) | moq-audio, moq-video, moq-transcode, GPU crates, `@moq/signals`, `@moq/watch`, `@moq/publish`, `@moq/room`, retired Rust moq-room and MoQ Boy |
 
 Breaks touching no published package need no note: planning-only PRs, the
 CARLA demo ([#8011](https://github.com/moq-dev/moq/pull/8011),

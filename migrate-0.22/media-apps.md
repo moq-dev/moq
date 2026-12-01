@@ -467,6 +467,18 @@ None.
 - Covered by the Missing note above: #8446.
 - No note needed (package retired, so its later API changes ship nowhere): #8375, #8295, #8296, #8262, #8088, #8115, #8078, #8061, #8008, #7806, #7678, #7736, #7489, #7077, #6906, #6648, #6795, #6477, #6438, #5706, #5099, #5070, #4968, #4916, #4942, #4384, #4261, #4032.
 
+## rs/moq-room (moq-room 0.2.25: retired)
+
+### Missing notes
+
+#### moq-room is retired ([#8450](https://github.com/moq-dev/moq/pull/8450))
+
+The Rust `moq-room` crate (`Room`, `Event`, `chat`, `claims`, and the path helpers) is deleted and gets no 0.22 release; 0.2.25 stays on crates.io. There is no Rust replacement: a room is a path prefix, so follow its participants with `origin::Consumer::announced` under that prefix and subscribe to each `{identity}/camera.hang` or `{identity}/screen.hang` broadcast with moq-net and hang directly. `@moq/room` remains the JavaScript room API.
+
+### Disposition
+
+- Covered by the Missing note above: #8450 (not a `!` PR; found in review).
+
 ## rs/moq-boy (moq-boy 0.5.28: retired)
 
 ### Corrections to `## Unreleased`
@@ -780,22 +792,13 @@ None.
 
 ## Open decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
-
-### moq-video `decode::Consumer` lost `Sync` ([#8857](https://github.com/moq-dev/moq/pull/8857))
-
-0.1.24's `decode::Consumer` was `Sync`; HEAD's is not, because the resumable read keeps `Slot::Busy(Step)` with `type Step = Pin<Box<dyn Future + Send>>`. Nothing in the design needs it to be `!Sync`: the step is only touched through `&mut self`.
-
-- Option A: restore it at the source. Wrap the step in a `SyncWrapper`-style cell (`Sync` because it hands out the inner value only through `&mut`), or require `+ Sync` on the boxed future if every step already is. No API or behavior change; the auto-trait report clears.
-- Option B: accept the loss and ship the moq-video Auto-trait note ("wrap it in a `Mutex`").
-
-Recommendation: A. The loss is accidental, a `Sync` consumer is cheap to keep, and A avoids a breaking note for nothing.
+The moq-video `decode::Consumer` `Sync` loss ([#8857](https://github.com/moq-dev/moq/pull/8857)) is accidental: the boxed read step is only touched through `&mut self`. It moved to [restore-sync](/quest/m3/release/restore-sync.md), under the audit Plan's rule to restore accidental losses.
 
 ## Notes for the cut
 
 - The brief's skip list is stale: #9919, #9920, #9923, #9924, #9930, #9956, #9967, #9970, #9979, and #9996 are all merged on HEAD (`18ec1af051`), so this file dispositions them as landed (including `@moq/signals/react`'s removal by #9956).
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
-- moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases. BREAKING.md section 3.10 attributes it to #9367; that attribution is wrong.
+- moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
 - `moq-opus` was never published; `kopus` is a first publish, so neither needs a note.
 - `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.

@@ -183,8 +183,13 @@ The `Container` enum (`Legacy`, `Cmaf`, `Loc`) is the opaque `catalog::hang::Wir
 
 ### Auto-trait changes
 
-- `container::fmp4::Import` lost `Sync`, `UnwindSafe`, and `RefUnwindSafe`. Cause: [#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 tracks hold a `container::Producer` (`Fmp4Track::output`, `text::Track::producer`), whose `rendition: Option<Box<dyn Rendition<R>>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). Release fMP4 held raw `track::Producer`s. Accidental: the MKV, FLV, and TS importers were already `!Sync` for the same reason. See Waiting. Note if not fixed:
+- `container::fmp4::Import` lost `Sync`, `UnwindSafe`, and `RefUnwindSafe`. Cause: [#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 tracks hold a `container::Producer` (`Fmp4Track::output`, `text::Track::producer`), whose `rendition: Option<Box<dyn Rendition<R>>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). Release fMP4 held raw `track::Producer`s. Accidental: the MKV, FLV, and TS importers were already `!Sync` for the same reason. [restore-sync](/quest/m3/release/restore-sync.md) restores `Sync`; ship this note only if it does not land:
+
   > `container::fmp4::Import` is no longer `Sync`; wrap it in a `Mutex` to share it across threads.
+
+  Restoring `Sync` leaves the unwind-safety loss, which follows the delta pass's `UnwindSafe` decision. Note:
+
+  > `container::fmp4::Import` is no longer `UnwindSafe`; wrap it in `std::panic::AssertUnwindSafe` to move it across `catch_unwind`.
 - fMP4, MKV, H.264, and H.265 `Export` lost `UnwindSafe` and `RefUnwindSafe`; FLV `Export` lost `UnwindSafe`. Not from `Source`'s new fields (std `Mutex` and atomics, both unwind-safe); inherited from a moq-net reader or the generic catalog stream the export holds. Not worth restoring. Note:
   > The exports are no longer `UnwindSafe`; wrap one in `std::panic::AssertUnwindSafe` to move it across `catch_unwind`.
 
@@ -407,7 +412,7 @@ Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a 
 
 ### Auto-trait changes
 
-- `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` lost `Sync` and `RefUnwindSafe`: [#5941](https://github.com/moq-dev/moq/pull/5941) added a `check: RefCell<crate::strict::Scratch>` field to `stream::Decoder` and `window::Decoder` (the consumers own a decoder, and `window::Group` borrows one `&mut`). Accidental: every path that uses it (`stream::Decoder::decode`, `window::Group::decode`) already takes `&mut self`, so a plain `Scratch` passed as `&mut` would do. The snapshot types were already `!Sync` in 0.5.22 (their decoder held a `RefCell` then too). See Waiting. If the loss ships, add under `## Unreleased`:
+- `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` lost `Sync` and `RefUnwindSafe`: [#5941](https://github.com/moq-dev/moq/pull/5941) added a `check: RefCell<crate::strict::Scratch>` field to `stream::Decoder` and `window::Decoder` (the consumers own a decoder, and `window::Group` borrows one `&mut`). Accidental: every path that uses it (`stream::Decoder::decode`, `window::Group::decode`) already takes `&mut self`, so a plain `Scratch` passed as `&mut` would do. The snapshot types were already `!Sync` in 0.5.22 (their decoder held a `RefCell` then too). [restore-sync](/quest/m3/release/restore-sync.md) restores it. If the loss ships, add under `## Unreleased`:
   > ### Stream and window readers are not `Sync`
   >
   > `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` are `Send` but no longer `Sync` or `RefUnwindSafe`. Their reads already take `&mut self`; to share one across threads, move it into the task that reads it, or wrap it in a `Mutex`.
@@ -695,7 +700,7 @@ hang-04 is not a drop-in for a hang-03 peer. Upgrade publishers and readers toge
 
 ## Open decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+The two `Sync` restorations below moved to [restore-sync](/quest/m3/release/restore-sync.md), under the audit Plan's rule to restore accidental losses; `container::Read` is listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md).
 
 - `moq-mux` `container::fmp4::Import` lost `Sync` (and `UnwindSafe`/`RefUnwindSafe`) by accident in [#6250](https://github.com/moq-dev/moq/pull/6250): its tracks now hold a `container::Producer`, whose `Box<dyn Rendition<R>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). The MKV, FLV, and TS importers and moq-hls `Import` are `!Sync` for the same reason.
   - Require `Send + Sync` on `Rendition<R>` (Recommended): restores `Sync` on `fmp4::Import`, `container::Producer`, the other importers, and moq-hls `Import` with no API change, and the cut drops the note.
@@ -716,7 +721,7 @@ Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md
   - \#8977's Impact asks the cut to rewrite the `media.*` notes; done in the join-interval correction.
   - \#8088's Impact asks the cut to change the #6250 entry to `with_cmaf`; done above. #6449's body flags the same entry's `"cmaf"` line.
   - \#8272's Impact asks the cut to say both `timeline` modules are gone; the join-interval correction covers release's.
-  - moq-hls `Import` lost `Sync` from the same `Rendition` bound; the Waiting fix covers it.
+  - moq-hls `Import` lost `Sync` from the same `Rendition` bound; [restore-sync](/quest/m3/release/restore-sync.md) covers it.
   - api-diff noise: `catalog::Stream` gaining `Send` (release bound `kio::MaybeSend` is `Send` on native), and `Binding` tuple to struct (private field).
   - "Catalog edits are fallible" and "Imports are typed" sit under the published `## 0.9 -> 0.10` and were left alone.
 - hang and @moq/hang:
