@@ -140,9 +140,12 @@ impl Timer {
 	/// The interval to probe an unheard peer at, once established on a draft that carries
 	/// QX_PING: the configured one if it is shorter than the idle timeout, else one derived from
 	/// that timeout, as QUIC does ([`transport::ping_interval`])
+	///
+	/// With neither an idle timeout nor a configured interval nothing probes, unlike QUIC, so a
+	/// server that sleeps between messages stays asleep.
 	fn probe_interval(&self) -> Option<Duration> {
-		self.probing
-			.then(|| transport::ping_interval(self.ping_interval, self.idle))
+		let wanted = self.idle.is_some() || self.ping_interval.is_some();
+		(self.probing && wanted).then(|| transport::ping_interval(self.ping_interval, self.idle))
 	}
 
 	/// When the peer turns stale, unless it already is

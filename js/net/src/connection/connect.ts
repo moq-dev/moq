@@ -85,8 +85,10 @@ export interface WebSocketProps {
 	 * `quic.idle_timeout` on its QMux sessions (default: 30 s, longer than QUIC's 10 s because
 	 * TCP's retransmit backoff delays probes after an outage). A quiet session probes its peer
 	 * every 3/10 of it, and the session's `liveness` turns `stale` after two of those unheard.
-	 * `null` turns the close off; the session still probes, every 9 s. Only QMux drafts 01 and
-	 * later negotiate it: a `qmux-00` session runs no idle timer and never probes. Must be positive.
+	 * `null` turns it off: when the server's is off too, a quiet session then sends nothing, so a
+	 * server that sleeps between messages stays asleep, but a proxy with its own idle limit
+	 * (Cloudflare's is about 100 s) closes it. Only QMux drafts 01 and later negotiate it: a
+	 * `qmux-00` session runs no idle timer and never probes. Must be positive.
 	 */
 	idleTimeout?: Duration | null;
 }

@@ -1039,27 +1039,43 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("a disabled idle timeout still probes a quiet peer", async () => {
+	test("with neither side's idle timeout a quiet session sends nothing", async () => {
 		const clock = new Manual();
 		const installed = clock.install();
 		try {
 			const { session, peer } = connect({ idleTimeout: null });
 			await started(peer);
 			await waitFor(() => peer.has("transport_parameters"));
+			// The peer's is off too (zero on the wire).
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
+			await settle();
+			const before = peer.received().length;
 
-			// 3/10 of the 30 s an idle timeout derives from when neither side has one.
-			await clock.advance(Duration.secs(9));
-			await settle();
-			expect(peer.count("ping_request")).toBe(1);
-			await clock.advance(Duration.secs(9));
-			await settle();
-			expect(session.stale).toBe(true);
-			// Nothing closes it.
 			await clock.advance(Duration.secs(300));
 			await settle();
+			expect(peer.received().length).toBe(before);
+			expect(session.stale).toBe(false);
 			expect(peer.has("connection_close")).toBe(false);
+			session.close();
+		} finally {
+			installed.close();
+		}
+	});
+
+	test("our idle timeout off still probes at 3/10 of the peer's", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const { session, peer } = connect({ idleTimeout: null });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 10_000n }) });
+			await session.ready;
+
+			await clock.advance(Duration.secs(3));
+			await settle();
+			expect(peer.count("ping_request")).toBe(1);
 			session.close();
 		} finally {
 			installed.close();

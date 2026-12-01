@@ -942,6 +942,33 @@ fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
 	assert!(pings <= 34, "{pings} pings in 10 s");
 }
 
+/// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
+/// sends nothing, so a server that sleeps between messages stays asleep; configuring an interval
+/// starts probing again
+#[test]
+fn no_idle_timeout_sends_nothing() {
+	let quiet = Config {
+		idle_timeout: None,
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let mut pair = Pair::with(quiet.clone(), quiet);
+	pair.drive();
+	let before = pair.server.next_ping;
+	for _ in 0..100 {
+		pair.advance(Duration::from_secs(10));
+		assert!(pair.server.transmit(pair.now).is_none());
+		assert!(pair.client.transmit(pair.now).is_none());
+	}
+	assert_eq!(pair.server.next_ping, before);
+	assert!(!pair.server.is_stale());
+
+	probe_every(&mut pair.server, Duration::from_secs(1));
+	pair.advance(Duration::from_secs(1));
+	pair.drive();
+	assert_eq!(pair.server.next_ping, before + 1);
+}
+
 /// Draft-00 has no QX_PING, so it never probes or reports a peer stale
 #[test]
 fn draft00_never_probes() {

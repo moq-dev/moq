@@ -144,7 +144,9 @@ it unset to derive it from the idle timeout both ends settle on: 3/10 of it, so
 3s against the 10s default, and shorter against a peer that advertises a
 shorter `max_idle_timeout`, down to a floor the peer can't push below. Changing
 `idle_timeout` then needs no matching change here. If neither end sets an idle
-timeout, probes still run every 9s. Set it for a NAT binding that expires
+timeout, QUIC still probes every 9s, while a QMux session sends nothing, so
+behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
+proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
 sooner than the idle timeout, or to learn sooner that a peer went quiet. A
 value no shorter than the negotiated idle timeout could never keep the
 connection up, so the derived interval runs instead.

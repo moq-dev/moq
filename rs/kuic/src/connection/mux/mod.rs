@@ -445,7 +445,9 @@ impl Connection {
 		self.observe_credit(now);
 	}
 
-	/// Whether the connection probes a quiet peer: on the drafts that carry QX_PING (01 and later)
+	/// Whether the connection can probe a quiet peer: on the drafts that carry QX_PING (01 and
+	/// later). With neither side's idle timeout nor a configured PING interval it never does, and
+	/// the peer stays live.
 	pub fn probes(&self) -> bool {
 		self.config.version.uses_records()
 	}

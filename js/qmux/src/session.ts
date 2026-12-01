@@ -67,9 +67,6 @@ export interface Config {
  */
 const MIN_IDLE_TIMEOUT = Duration.secs(1);
 
-/** The idle timeout the probe interval derives from when neither side has one, as in Rust. */
-const PROBE_IDLE_TIMEOUT = Duration.secs(30);
-
 /** How many probe intervals the peer may go unheard before it counts as stale. */
 const STALE_INTERVALS = 2;
 
@@ -1236,8 +1233,9 @@ export class Session implements WebTransport {
 	}
 
 	/**
-	 * Whether this session probes a quiet peer and so can report it {@link stale}: true once the
-	 * WebSocket opens on qmux-01 or later, false on qmux-00, which has no QX_PING.
+	 * Whether this session can probe a quiet peer and so report it {@link stale}: true once the
+	 * WebSocket opens on qmux-01 or later, false on qmux-00, which has no QX_PING. With neither
+	 * side's idle timeout it never probes, and the peer stays live.
 	 */
 	get probes(): boolean {
 		return usesRecords(this.#version);
@@ -1245,9 +1243,9 @@ export class Session implements WebTransport {
 
 	/**
 	 * Whether the peer went unheard for twice the probe interval; the next frame it sends makes
-	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout (of 30 s when
-	 * neither side has one), so one late or lost probe doesn't turn it stale. Only the idle
-	 * timeout closes the session. Always false when {@link probes} is.
+	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout, so one late
+	 * or lost probe doesn't turn it stale. Only the idle timeout closes the session. Always false
+	 * when {@link probes} is, and when neither side has an idle timeout, since nothing probes.
 	 */
 	get stale(): boolean {
 		return this.#stale;
@@ -1307,11 +1305,12 @@ export class Session implements WebTransport {
 	/**
 	 * How long the peer may go unheard before a probe, or undefined until the peer's parameters
 	 * arrive on a draft that carries QX_PING: 3/10 of the idle timeout, so a lost probe has room
-	 * for another before either side times out, as QUIC derives its PING interval.
+	 * for another before either side times out, as QUIC derives its PING interval. With neither
+	 * side's idle timeout nothing probes, so a server that sleeps between messages stays asleep.
 	 */
 	#probeInterval(): Duration | undefined {
 		if (!this.#paramsReceived || !this.probes) return undefined;
-		return (this.#idleTimeout() ?? PROBE_IDLE_TIMEOUT).mul(3).div(10);
+		return this.#idleTimeout()?.mul(3).div(10);
 	}
 
 	#startIdleTimer() {

@@ -213,7 +213,9 @@ pub struct Config {
 
 	/// Idle timeout before an inactive connection is dropped. Defaults to 10s for QUIC and
 	/// 30s for QMux (WebSocket, TCP, TLS, Unix), whose probes wait behind TCP's retransmit
-	/// backoff; set, it applies to both. `none` turns it off, and zero is refused.
+	/// backoff; set, it applies to both. `none` turns it off, and zero is refused. With it off on
+	/// both ends a quiet QMux session sends nothing, so a proxy with its own idle limit
+	/// (Cloudflare's is about 100s) may close it; QUIC keeps probing.
 	///
 	/// Both ends use the smaller of their timeouts, so either side can shorten it.
 	#[usage(

@@ -1665,4 +1665,83 @@ mod idle_timeout_tests {
 		};
 		assert_eq!(advertised(quic).await, 0);
 	}
+
+	/// IO that counts the bytes written through it.
+	struct Counted(tokio::io::DuplexStream, Arc<std::sync::atomic::AtomicUsize>);
+
+	impl AsyncRead for Counted {
+		fn poll_read(
+			mut self: std::pin::Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+			buf: &mut tokio::io::ReadBuf<'_>,
+		) -> std::task::Poll<std::io::Result<()>> {
+			std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+		}
+	}
+
+	impl AsyncWrite for Counted {
+		fn poll_write(
+			mut self: std::pin::Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+			buf: &[u8],
+		) -> std::task::Poll<std::io::Result<usize>> {
+			let written = std::task::ready!(std::pin::Pin::new(&mut self.0).poll_write(cx, buf))?;
+			self.1.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
+			std::task::Poll::Ready(Ok(written))
+		}
+		fn poll_flush(
+			mut self: std::pin::Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+		) -> std::task::Poll<std::io::Result<()>> {
+			std::pin::Pin::new(&mut self.0).poll_flush(cx)
+		}
+		fn poll_shutdown(
+			mut self: std::pin::Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+		) -> std::task::Poll<std::io::Result<()>> {
+			std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+		}
+	}
+
+	/// Bytes a dialed session under `quic` sends over two quiet minutes, against a server whose
+	/// own idle timeout and probes are off.
+	async fn quiet_bytes(quic: crate::quic::Config, alpn: &str) -> usize {
+		let (client_io, server_io) = tokio::io::duplex(1 << 16);
+		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let client = qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), alpn)
+			.with_session_config(crate::qmux_config(&quic.resolve()));
+		let off = crate::quic::Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		let server = qmux::ws::Upgraded::new(server_io, alpn).with_session_config(crate::qmux_config(&off.resolve()));
+		let (client, server) = tokio::join!(client.connect(), server.accept());
+		let (_client, client_driver) = client.unwrap();
+		let (_server, server_driver) = server.unwrap();
+		tokio::spawn(client_driver);
+		tokio::spawn(server_driver);
+		// Let the handshake's last frames settle before counting.
+		tokio::time::advance(time::Duration::from_millis(1)).await;
+		tokio::task::yield_now().await;
+		let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+		for _ in 0..120 {
+			tokio::time::advance(time::Duration::from_secs(1)).await;
+			tokio::task::yield_now().await;
+		}
+		sent.load(std::sync::atomic::Ordering::Relaxed) - before
+	}
+
+	/// With the idle timeout off on both ends, a quiet session sends nothing at all, on every
+	/// QMux version: no QX_PING, RTT probe, or WebSocket Ping. The default keeps probing.
+	#[tokio::test(start_paused = true)]
+	async fn an_idle_timeout_off_leaves_a_quiet_session_silent() {
+		for alpn in ["qmux-02.moq-lite-06", "qmux-00.moq-lite-06"] {
+			assert!(quiet_bytes(crate::quic::Config::default(), alpn).await > 0, "{alpn}");
+			let off = crate::quic::Config {
+				idle_timeout: Some(crate::cli::Bound::NONE),
+				..Default::default()
+			};
+			assert_eq!(quiet_bytes(off, alpn).await, 0, "{alpn}");
+		}
+	}
 }

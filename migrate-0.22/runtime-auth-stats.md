@@ -267,7 +267,10 @@ A set `quic.idle_timeout` (`--quic-idle-timeout`) now also closes a quiet WebSoc
 before a probe; unset, QMux keeps a 30 s idle timeout rather than QUIC's 10 s, since its probes
 wait behind TCP's retransmit backoff. A WebSocket session no longer pings every 5 s: it probes
 at 3/10 of the idle timeout (9 s at the default), with WebSocket Pings on `qmux-00` and QMux
-`QX_PING` on drafts 01 and later. Set `quic.ping_interval` to probe more often.
+`QX_PING` on drafts 01 and later. Set `quic.ping_interval` to probe more often. With
+`quic.idle_timeout = none` on both ends, a quiet QMux session sends nothing, its 1 s RTT probe
+included, so it reports no RTT; behind a proxy with its own idle limit (Cloudflare's is about
+100 s), expect the proxy to close it.
 
 #### `settings` and the whole-crate re-exports are removed ([#8747](https://github.com/moq-dev/moq/pull/8747), [#8247](https://github.com/moq-dev/moq/pull/8247))
 

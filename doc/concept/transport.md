@@ -61,13 +61,15 @@ QUIC, since MoQ holds one per subscription and per live group. Set it with
 A WebSocket session closes after 30 s without a frame, longer than QUIC's 10 s
 because TCP's retransmit backoff can hold a probe back for seconds after an
 outage. Set `websocket.idleTimeout` in `@moq/net` or `quic.idle_timeout` in
-`moq-tokio` to change it, or to `null` and `none` to turn the close off. Either
-way a quiet session probes its peer, as QUIC does, every 3/10 of the timeout
-(9 s when off) or at `quic.ping_interval` in `moq-tokio`, and reports it stale
-after two probes go unanswered. QMux negotiates the timeout and carries the
-probe only on drafts 01 and later: on a `qmux-00` session `@moq/net` runs no
-idle timer, `moq-tokio` pings at the WebSocket layer instead, and neither
-reports the peer stale.
+`moq-tokio` to change it. A quiet session probes its peer with a QMux PING, as
+QUIC does, every 3/10 of the timeout or at `quic.ping_interval` in `moq-tokio`,
+and reports it stale after two probes go unanswered. Set it to `null` and
+`none` on both ends and a quiet session sends nothing at all, which lets a
+server that sleeps between messages stay asleep; behind a proxy with its own
+idle limit, such as Cloudflare's of about 100 s, expect the proxy to close it
+instead. QMux negotiates the timeout and carries the probe only on drafts 01
+and later: on a `qmux-00` session `@moq/net` runs no idle timer, `moq-tokio`
+pings at the WebSocket layer instead, and neither reports the peer stale.
 
 QUIC gets a head start in the race: 500 ms in `@moq/net` and 200 ms in
 `moq-tokio`. Once WebSocket wins against a server, identified by the host and
