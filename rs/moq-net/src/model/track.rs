@@ -3379,6 +3379,45 @@ impl TrackState {
 		from
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, past every one stale:
+	/// where a join reading only what this copy holds now starts. Unlike [`Self::join_start`],
+	/// a key this copy has not accounted for does not stop it, since a group arriving there
+	/// later is not yet owed.
+	///
+	/// A copy whose upstream answers joins defers to that answer, as [`Self::join_start`] does:
+	/// groups owed from there may not have arrived yet. `cap` is the reader's exclusive end, the
+	/// edge its drift is judged against.
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		if self.joins_answered() {
+			return placed;
+		}
+		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
+		let edge = self.drift_edge(&Servable::ALL.below(cap));
+		let mut from = placed;
+		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
+			if !self.is_stale(key, &edge, budget) {
+				return key;
+			}
+			from = key.saturating_add(1);
+		}
+		from
+	}
+
+	/// The first drop of `run` this track holds that settles a reader within `budget` reading
+	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
+	/// scan does.
+	fn next_settled_drop(
+		&self,
+		run: ops::Range<u64>,
+		budget: &Budget,
+		coverage: &Coverage,
+	) -> Option<(ops::Range<u64>, Hole)> {
+		(self.drops.overlapping(&run))
+			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
+			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
+			.map(|(held, hole)| (held, hole.clone()))
+	}
+
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
 	/// bound. Unlimited history still owes it, and one-shot fetches judge their own budget.
 	fn cache_floor(&self, budget: Duration) -> u64 {
@@ -9646,6 +9685,16 @@ impl Consumer {
 		self.with_state(|state| state.map_or(placed, |state| state.read().join_start(placed, budget)))
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, on the copy this handle
+	/// reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.fresh_start(placed, budget, cap);
+		}
+		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
+	}
+
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn final_key(&self) -> Option<u64> {
@@ -15531,6 +15580,45 @@ impl Subscriber {
 				Some(routes) => routes.serving().map_or(placed, |copy| copy.join_start(placed, budget)),
 				None => placed,
 			},
+		}
+	}
+
+	/// The first group held from `placed` up that `budget` leaves fresh, read on the copy this
+	/// subscriber reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
+			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
+				Some(routes) => routes
+					.serving()
+					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
+				None => placed,
+			},
+		}
+	}
+
+	/// The first drop of `run` this subscriber's track holds that settles it, with why, which a
+	/// start lowered to it owes once [`Self::untell`] forgot it: a stale one only under the
+	/// budget and coverage its drop scan judges by. A front's reader reads its retained skips and
+	/// its serving copy's drops, less what another copy may still deliver, as its polls report
+	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
+	/// Pending, parking `waiter`, while a front's serving route has yet to answer: no verdict is
+	/// known there yet, which is not the same as none.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn next_settled_drop(
+		&self,
+		run: ops::Range<u64>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<(ops::Range<u64>, Hole)>> {
+		match &self.inner {
+			Inner::Plain(cursor) => {
+				let coverage = cursor.coverage();
+				let state = cursor.state.read();
+				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
+				Poll::Ready(state.next_settled_drop(run, &budget, &coverage))
+			}
+			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
 		}
 	}
 

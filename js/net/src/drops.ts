@@ -37,6 +37,11 @@ export class Runs<R extends Run> {
 		return run && run.start <= key ? run : undefined;
 	}
 
+	/** The runs overlapping `[start, end)`, lowest first, found as they are read. */
+	*walk(start: bigint, end: bigint): Generator<R> {
+		for (let i = this.#above(start); i < this.#runs.length && this.#runs[i].start < end; i++) yield this.#runs[i];
+	}
+
 	/** The runs overlapping `[start, end)`, lowest first. */
 	overlapping(start: bigint, end: bigint): R[] {
 		const found: R[] = [];
@@ -174,6 +179,11 @@ export class DropSet {
 	/** The runs overlapping `[start, end)`, lowest first. */
 	overlapping(start: bigint, end: bigint): DropRun[] {
 		return this.#runs.overlapping(start, end);
+	}
+
+	/** The runs overlapping `[start, end)`, lowest first, found as they are read. */
+	walk(start: bigint, end: bigint): Generator<DropRun> {
+		return this.#runs.walk(start, end);
 	}
 
 	/** The run of keys given up holding `key`, whatever the reason, coalesced across reasons. */
