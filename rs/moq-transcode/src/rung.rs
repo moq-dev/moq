@@ -1489,12 +1489,13 @@ mod tests {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		let active = rung.active.attach(&rung.rendition);
-		let encoded = |ms| {
-			moq_video::encode::Encoded::new(
+		let encoded = |ms| Encoded {
+			ready: None,
+			frame: moq_video::encode::Encoded::new(
 				moq_net::Timestamp::from_millis(ms).unwrap(),
 				bytes::Bytes::from_static(b"x"),
 				false,
-			)
+			),
 		};
 		write(&mut group, &active, encoded(7)).unwrap();
 		write(&mut group, &active, encoded(6)).unwrap();
