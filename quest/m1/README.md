@@ -11,6 +11,12 @@ through quests its `Required` names.
 ## Plan
 
 Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest,
+[SRT handshake panics](/quest/m1/srt-handshake-panics.md), turns the
+srt-protocol panics any caller can reach into refusals ahead of the
+[SRT fork](/quest/m3/srt-fork.md)'s trim (rejected: leaving them in
+`srt-fork.md` in m3). It is the second exception to the 2026-11-28 rule.
+
+Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest,
 [liveness knobs](/quest/m1/liveness-knobs.md), gates the `0.22.0` cut, so
 the cut never publishes the unreleased soft/hard keep-alive surface, and the
 claimed [stale-route demotion](/quest/m1/stale-route-demotion.md) builds on

@@ -32,9 +32,11 @@ and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
 claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
-moves to m3 once the claim ends. The one exception is
+moves to m3 once the claim ends. The exceptions are
 [liveness knobs](/quest/m1/liveness-knobs.md), which the cut requires
-(decided 2026-12-01, maintainer). Every other quest, additive API included,
+(decided 2026-12-01, maintainer), and
+[SRT handshake panics](/quest/m1/srt-handshake-panics.md), which any caller
+can reach to take an SRT listener down (decided 2026-12-01, maintainer). Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)
 

@@ -2,13 +2,14 @@
 
 ## Goal
 
-`moq-srt` depends on neither `srt-protocol` nor `srt-tokio`. The parts it
-uses are forked into `kodecs-srt`, a crate in moq-dev/kodecs published on crates.io,
-keeping the Apache-2.0 notice: listener, caller, stream id, latency,
-live-mode ARQ, TSBPD, too-late drop, and statistics. Unused parts are
-deleted. `moq-srt` depends on `kodecs-srt` by crates.io version, its public API and
-behaviour are unchanged, and its existing tests and interop with real
-encoders still pass.
+`kodecs-srt`, the crate in moq-dev/kodecs that
+[SRT handshake panics](/quest/m1/srt-handshake-panics.md) forks from
+srt-protocol, and the srt-tokio driver it copies into `moq-srt`, hold only the
+parts `moq-srt` uses: listener, caller, stream id, latency, live-mode ARQ,
+TSBPD, too-late drop, and statistics. Unused parts are deleted. `moq-srt`
+depends on `kodecs-srt` by crates.io version, its public API and behaviour
+are unchanged, and its existing tests and interop with real encoders still
+pass.
 
 ## Plan
 
@@ -38,12 +39,15 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
 
 Guidance:
 
-- Follow the [kodecs](/quest/m2/kodecs/README.md) move pattern: `kodecs-srt`
-  publishes by token first, then adds its crates.io trusted publisher; it
-  keeps its own version line from `0.1.0`; and a change spanning both
-  repositories lands in kodecs first, developed locally with a
-  `[patch.crates-io]` override that never lands. Since the fork starts from
-  srt-rs rather than from code here, there is no history to carry.
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ fix the handshake panics
+  any caller can reach before this trim, in
+  [SRT handshake panics](/quest/m1/srt-handshake-panics.md) in m1 (rejected:
+  leaving them here). They can't be fixed without owning the code, so that
+  quest makes the fork, copied from srt-rs with only those fixes, and this
+  quest trims what it copies.
+- A change spanning both repositories lands in kodecs first, developed
+  locally with a `[patch.crates-io]` override that never lands, and reaches
+  `moq-srt` through a version bump.
 - `kodecs-srt` ships only the sans-io state machines; the small `tokio`
   driver below stays in `moq-srt`, so
   [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) points it at
@@ -63,7 +67,11 @@ Guidance:
   against `srt-live-transmit` or `ffmpeg` (libsrt) as both caller and
   listener.
 
-Public API: a new crate, `kodecs-srt`; `moq-srt`'s API is unchanged. Wire: none.
+Public API: none, `moq-srt`'s API is unchanged. Wire: none.
+
+## Required
+
+- [SRT handshake panics](/quest/m1/srt-handshake-panics.md) - forks the stack this trims
 
 ## Related
 
