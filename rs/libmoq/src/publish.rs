@@ -1002,6 +1002,9 @@ impl Publish {
 			|state| &mut state.publish.dynamic,
 			|close| async move { driver.watch(Self::run_dynamic(callback, dynamic, close)).await },
 		)?;
+		// A handler whose task ended on its own leaves a dead entry; dropping them here keeps
+		// the map to the live handlers.
+		self.writers.retain(|_, writer| writer.strong_count() > 0);
 		match writer {
 			Some(writer) => self.writers.insert(id, writer),
 			None => self.writers.remove(&id),

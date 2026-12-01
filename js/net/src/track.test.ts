@@ -6380,6 +6380,14 @@ test("the head keeps a drop below it", () => {
 		.requests()
 		.createGroup(textFrame("six", Timestamp.unscaled(6n)))
 		.finish();
+	// The head does not rewind: an append below it throws.
+	expect(() => producer.appendGroup(textFrame("eight", Timestamp.unscaled(8n)))).toThrow(Skipped);
+	producer.dropTo(12n, DROPPED);
+	expect(() => producer.appendGroup(textFrame("ten", Timestamp.unscaled(10n)))).toThrow(TimestampMismatch);
+	producer.appendGroup(textFrame("twelve", Timestamp.unscaled(12n))).finish();
+	// The reserved skip code skips.
+	producer.dropTo(15n, new StreamError(StreamCode.Skip));
+	expect(() => producer.requests().createGroup(textFrame("fourteen", Timestamp.unscaled(14n)))).toThrow(Skipped);
 });
 
 // Skips are kept and reported as runs: a huge skip or append gap costs one run and one

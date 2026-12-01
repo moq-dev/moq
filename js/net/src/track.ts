@@ -35,6 +35,7 @@ import {
 	type FillStarts,
 	type FoldTerms,
 	finalKey,
+	givenHole,
 	groupBounds,
 	type Held,
 	type Hole,
@@ -1634,7 +1635,15 @@ export class Producer {
 				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
 				return opened(group, () => group.createFrame(info));
 			},
-			dropGroups: (start, end, error) => this.#drop(start, end, { error }, true),
+			dropGroups: (start, end, error) => {
+				const hole = givenHole(error);
+				if (hole.skip) {
+					this.#skipReceived(start, end);
+					return;
+				}
+				this.#keepSettled(start, end);
+				this.#drop(start, end, hole, true);
+			},
 			skipGroups: (start, end) => {
 				this.#skipReceived(start, end);
 			},
@@ -3047,6 +3056,8 @@ export class Producer {
 	 * {@link dropTo} (from 0 before the first, even after {@link Requests.createGroup}), as
 	 * {@link skipTo} would: consecutive appends name the span between their starts. A drop given
 	 * there stays a drop. The skipped starts are then final: creating one throws {@link Skipped}.
+	 * Appending below an earlier {@link skipTo} or {@link dropTo} throws {@link TimestampMismatch}
+	 * (or {@link Skipped} at a skipped start).
 	 *
 	 * The same broadcast, track, and group start always name the same content, and nothing
 	 * checks it: the broadcast remembers nothing of an earlier producer of the name. A recreated
@@ -3091,6 +3102,8 @@ export class Producer {
 		if (key < this.#received) throw new TimestampMismatch();
 		this.#writable(key);
 		this.#refuseSkipped(key);
+		// Below a head `dropTo` settled: the producer said it will not go back.
+		if (this.#appended !== undefined && key < this.#appended) throw new TimestampMismatch();
 		const group = this.#newGroup(key);
 		this.#bind(group);
 		this.#cap(group);
@@ -3124,14 +3137,15 @@ export class Producer {
 	 * Unlike a skip it says nothing of whether the group ever existed, so a relay still caching one
 	 * keeps serving it. A publisher re-created under a track name an earlier one used drops below
 	 * its first group this way. A drop is not final: a {@link Requests} handle may create the start
-	 * again. Appends then skip only from `end`. A start already skipped or dropped keeps its
-	 * verdict, and an `end` at or below an earlier append, skip, or drop drops nothing. Mirrors the
-	 * Rust `drop_to`.
+	 * again. Appends then skip only from `end`, and one below it throws {@link TimestampMismatch}.
+	 * A start already skipped or dropped keeps its verdict, and an `end` at or below an earlier
+	 * append, skip, or drop drops nothing. The reserved `StreamCode.Skip` code skips
+	 * instead, as {@link skipTo} does. Mirrors the Rust `drop_to`.
 	 */
 	dropTo(end: bigint, error: Error): void {
 		checkEnd(end);
 		if (this.#state.closed.peek() !== undefined) return;
-		this.#settleHead(end, { error });
+		this.#settleHead(end, givenHole(error));
 	}
 
 	// Skip any `[start, end)`, returning the cached keys it left alone: a skip naming a group
@@ -3158,8 +3172,15 @@ export class Producer {
 
 	// Record a key this track's own publisher produced, for the next append to skip around.
 	#produce(key: bigint): void {
-		if (this.#wire || (this.#appended !== undefined && key < this.#appended)) return;
-		insertRun(this.#produced, key, key + 1n);
+		this.#keepSettled(key, key + 1n);
+	}
+
+	// Record `[start, end)` this track's own publisher produced or dropped, so a later append,
+	// skip, or closed handle never skips it, even once the cache forgets the drop.
+	#keepSettled(start: bigint, end: bigint): void {
+		if (this.#wire) return;
+		const from = this.#appended !== undefined && start < this.#appended ? this.#appended : start;
+		if (from < end) insertRun(this.#produced, from, end);
 	}
 
 	// Settle an append at `key`: skip what below it this track's own publisher never produced or
@@ -3168,8 +3189,8 @@ export class Producer {
 	#settleAppend(key: bigint): void {
 		// The append's own group is among the produced already.
 		this.#settleHead(key, skipHole());
-		this.#produced = [];
 		this.#appended = key + 1n;
+		this.#produced = removeRun(this.#produced, 0n, key + 1n);
 	}
 
 	// Give up with `hole` every key below `end` this track's own publisher never produced, skipped,

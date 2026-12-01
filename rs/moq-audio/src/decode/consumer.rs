@@ -1514,8 +1514,8 @@ mod tests {
 		group.finish().unwrap();
 	}
 
-	/// [`create_packet`] for a track that appends after it: a later append's skip replaces a drop
-	/// of starts nothing produced, so the source loses a group produced just past the newest one.
+	/// [`create_packet`] for a track that appends after it: the source loses a group produced
+	/// just past the newest one.
 	fn create_after_loss(track: &moq_net::track::Producer, timestamp: Timestamp, payload: Bytes) {
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		let writer = track.requests();

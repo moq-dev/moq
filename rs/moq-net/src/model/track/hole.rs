@@ -34,6 +34,15 @@ impl Hole {
 		}
 	}
 
+	/// The verdict a publisher gives with `error`: a drop, except that the reserved
+	/// [`StreamError::Skip`] code is a skip, as a lite-07 relay forwards it.
+	pub fn given(error: StreamError) -> Self {
+		match error {
+			StreamError::Skip => Self::Skip,
+			error => Self::drop(error),
+		}
+	}
+
 	/// A group judged stale under `budget`.
 	pub fn stale(budget: Duration) -> Self {
 		Self::Drop {

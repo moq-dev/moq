@@ -364,6 +364,15 @@ export function skipHole(): Hole {
 	return { error: new StreamError(StreamCode.NotFound, { message: "group never produced" }), skip: true };
 }
 
+/**
+ * The verdict a publisher gives with `error`: a drop, except that the reserved
+ * `StreamCode.Skip` code is a skip, as a lite-07 relay forwards it. Mirrors the Rust
+ * `Hole::given`.
+ */
+export function givenHole(error: Error): Hole {
+	return error instanceof StreamError && error.code === StreamCode.Skip ? skipHole() : { error };
+}
+
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
 	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };

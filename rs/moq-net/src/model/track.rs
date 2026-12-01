@@ -987,10 +987,11 @@ pub(crate) struct TrackState {
 	// The keys in `drops` no budget takes back, skips and final drops, as coalesced runs: a
 	// stale drop says nothing of a reader wider than the budget it was judged under.
 	gone: RangeSet<u64>,
-	// What this track's own publisher produced since its last `append_group`, which skips
-	// every key below it that never arrived and was not given up: the producer moved on.
-	// Arrivals cannot say so, since a gap folds into them once nobody waits for it. Only
-	// keys at or above `appended` are kept, so it holds the runs created since then.
+	// What this track's own publisher produced or dropped since its last `append_group`, which
+	// skips every key below it that never arrived and was not given up: the producer moved on.
+	// Arrivals cannot say so, since a gap folds into them once nobody waits for it, and a drop
+	// the cache let go of says nothing either. Only keys at or above `appended` are kept, so it
+	// holds the runs created or dropped since then.
 	produced: RangeSet<u64>,
 	// One past the last `append_group`, or the end of the last `skip_to`: every key below it
 	// arrived, was given up, or was skipped.
@@ -2327,8 +2328,10 @@ impl TrackState {
 	fn appended(&mut self, key: u64) {
 		// The append's own group is in `produced` already.
 		self.skip_to(key);
-		self.produced.clear();
 		self.appended = key.checked_add(1);
+		if let Some(appended) = self.appended {
+			self.produced.remove(0..appended);
+		}
 	}
 
 	/// Once no [`Requests`] handle is left to create them, skip the keys below the newest group
@@ -3870,11 +3873,22 @@ impl TrackState {
 	/// Record that this track's own publisher produced `key`, live or as a fill answered, so
 	/// skipping what a handle left unclaimed never takes it, cached or not.
 	pub(super) fn record_produced(&mut self, key: u64) {
-		if !self.anchors.received()
-			&& self.appended.is_none_or(|appended| key >= appended)
-			&& let Some(end) = key.checked_add(1)
-		{
-			self.produced.insert(key..end);
+		if let Some(end) = key.checked_add(1) {
+			self.record_settled(key..end);
+		}
+	}
+
+	/// Record that this track's own publisher produced or dropped `groups`, so a later append,
+	/// `skip_to`, or released handle never skips them, even once the cache forgets the drop.
+	fn record_settled(&mut self, groups: ops::Range<u64>) {
+		if self.anchors.received() {
+			return;
+		}
+		let start = self
+			.appended
+			.map_or(groups.start, |appended| groups.start.max(appended));
+		if start < groups.end {
+			self.produced.insert(start..groups.end);
 		}
 	}
 
@@ -6354,11 +6368,13 @@ impl Producer {
 	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
-	/// group that it never produced, from just past its previous append (from 0 before the
-	/// first, even after [`Requests::create_group`]), as [`Self::skip_to`] would, replacing any
-	/// drop there: consecutive appends name the span
-	/// between their starts. Those starts are then final: creating one is refused. A start at
-	/// or before a group this track holds is [`Error::TimestampMismatch`], like a rewound frame.
+	/// group that it never produced or dropped, from just past its previous append, skip, or
+	/// drop (from 0 before the first, even after [`Requests::create_group`]), as
+	/// [`Self::skip_to`] would: consecutive appends name the span between their starts. A drop
+	/// given there stays a drop. The skipped starts are then final: creating one is refused. A
+	/// start at or before a group this track holds, or below an earlier [`Self::skip_to`] or
+	/// [`Self::drop_to`], is [`Error::TimestampMismatch`], like a rewound frame (a skipped start
+	/// is [`Error::Skipped`]).
 	///
 	/// The same broadcast, track, and group start always name the same content, and nothing
 	/// checks it: the broadcast remembers nothing of an earlier producer of the name. A
@@ -6406,6 +6422,10 @@ impl Producer {
 		}
 		if state.skipped(start) {
 			return Err(Error::Skipped);
+		}
+		// Below a head `drop_to` settled: the producer said it will not go back.
+		if state.appended.is_some_and(|head| start < head) {
+			return Err(Error::TimestampMismatch);
 		}
 
 		let track = state.info.clone().unwrap();
@@ -6802,13 +6822,14 @@ impl Producer {
 	/// claim the earlier groups were never produced.
 	///
 	/// A drop is not final: a [`Requests`] handle may create a dropped start again. Appends then
-	/// skip only from `end`. A start already skipped or dropped keeps its verdict, and an `end` at
-	/// or below an earlier append, skip, or drop drops nothing.
+	/// skip only from `end`, and an append below it is refused. A start already skipped or
+	/// dropped keeps its verdict, and an `end` at or below an earlier append, skip, or drop drops
+	/// nothing. The reserved [`StreamError::Skip`] code skips instead, as [`Self::skip_to`] does.
 	pub fn drop_to(&self, end: u64, err: StreamError) {
 		let Ok(mut state) = self.modify() else {
 			return;
 		};
-		state.settle_head(end, Hole::drop(err));
+		state.settle_head(end, Hole::given(err));
 		state.charge_debt();
 		let deferred = state.deferred();
 		drop(state);
@@ -7604,15 +7625,29 @@ impl Requests {
 	///
 	/// For a producer that knows a group existed but cannot produce it, such as a replay whose
 	/// copy was pruned; one that never will produce it says so with [`Self::skip_groups`].
+	///
+	/// The reserved [`StreamError::Skip`] code skips them, as [`Self::skip_groups`] does. Before
+	/// the request is accepted it records nothing, as [`Self::create_group`] refuses then.
 	pub fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
-		Writer(&self.state).give_up(groups, Hole::drop(err));
+		let Ok(writer) = self.writer() else {
+			return;
+		};
+		let hole = Hole::given(err);
+		if matches!(hole, Hole::Drop { .. })
+			&& let Ok(mut state) = TrackState::modify(&self.state)
+		{
+			state.record_settled(groups.clone());
+		}
+		writer.give_up(groups, hole);
 	}
 
 	/// Declare that the track will never hold `groups`, at any start; at the head,
 	/// [`Producer::skip_to`] says the same. A group already cached keeps what it is, since it
-	/// was produced after all.
+	/// was produced after all. Before the request is accepted it records nothing.
 	pub fn skip_groups(&self, groups: ops::Range<u64>) {
-		Writer(&self.state).skip_received(groups);
+		if let Ok(writer) = self.writer() {
+			writer.skip_received(groups);
+		}
 	}
 }
 
@@ -40239,6 +40274,34 @@ mod test {
 			.unwrap()
 			.finish()
 			.unwrap();
+		// The head does not rewind: an append below it is refused.
+		assert!(matches!(producer.append_key(8), Err(Error::Skipped)));
+		producer.drop_to(12, StreamError::NotFound);
+		assert!(matches!(producer.append_key(10), Err(Error::TimestampMismatch)));
+		producer.append_key(12).unwrap().finish().unwrap();
+		// The reserved skip code skips.
+		producer.drop_to(15, StreamError::Skip);
+		assert_eq!(producer.state.read().drops.get(&14), Some(&Hole::Skip));
+	}
+
+	/// A drop a `Requests` handle gave stays settled once the cache forgets it: an append past
+	/// it does not skip it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_append_keeps_a_drop_the_cache_forgot() {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		requests.drop_groups(2..4, StreamError::NotFound);
+		producer.modify().unwrap().drops.remove(2..4);
+		producer.append_key(6).unwrap().finish().unwrap();
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(drops, [(0..2, Hole::Skip), (4..6, Hole::Skip)]);
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`

@@ -667,8 +667,8 @@ export class Requests {
 	 * a reader waiting on one moves past it, a group still arriving in them ends with `error`, the
 	 * declared end does not wait for them, and a relay serving this track forwards the drop. For a
 	 * producer that knows a group existed but cannot produce it, such as a replay whose copy was
-	 * pruned; one that never will produce it says so with {@link skipGroups}. Mirrors the Rust
-	 * `Requests::drop_groups`.
+	 * pruned; one that never will produce it says so with {@link skipGroups}, as the reserved
+	 * `StreamCode.Skip` code does here. Mirrors the Rust `Requests::drop_groups`.
 	 */
 	dropGroups(start: bigint, end: bigint, error: Error): void {
 		checkKey(start);

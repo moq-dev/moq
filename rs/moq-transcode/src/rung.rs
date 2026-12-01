@@ -626,9 +626,9 @@ async fn live(
 ///
 /// Fill tasks run under a local [`JoinSet`](tokio::task::JoinSet) rather than
 /// detached. Retirement, or the live path ending after the source catalog did, takes
-/// whatever the handler already had queued, closes admission by dropping it (once the live
-/// path, which claims through a clone, has ended too), and drains those fetches before the
-/// track ends. Until then each fill keeps pace with its readers,
+/// whatever the handler already had queued, refuses later fills until the live path, which
+/// claims through a clone, has ended too, then closes admission by dropping the handler,
+/// and drains those fetches before the track ends. Until then each fill keeps pace with its readers,
 /// even once the catalog has ended, since the live path may still be serving. Other
 /// teardown aborts them, so no source subscription or encoder session survives a failed
 /// track. A semaphore bounds how many groups transcode at once; a fill waiting on its
@@ -695,32 +695,36 @@ async fn fetches(
 			}
 		}
 		// The live path's `claims` clone keeps admission open until it ends, so refuse what
-		// arrives meanwhile, without holding up the drain: a fill nobody takes would leave its
-		// fetch waiting on the open live group.
+		// arrives meanwhile, beside the drain rather than after it: a fill nobody takes would
+		// leave its fetch waiting on the open live group. The handler drops once the live path
+		// ends, before `serve` ends the track, and its release skips the keys below the newest
+		// group that no fill produced, as any last handle's does.
 		let mut finishing = finishing.clone();
-		tokio::spawn(async move {
+		let refuse = async move {
 			loop {
 				tokio::select! {
 					biased;
 					_ = finishing.wait_for(|finished| *finished) => break,
-					// Refused for now, not named lost: a later reader asks again, and the
-					// rung that replaces this one can serve it.
+					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
 						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Cancel),
 						Err(_) => break,
 					},
 				}
 			}
-		});
+		};
 
 		// Finish every group the handler accepted, or its producer stays open and
 		// the fetch stalls forever. `serve` ends the track only once this returns,
 		// which is what leaves every one of these groups writable.
-		while let Some(result) = tasks.join_next().await {
-			if let Err(err) = result {
-				tracing::warn!(%err, "transcode fetch task panicked");
+		let drain = async {
+			while let Some(result) = tasks.join_next().await {
+				if let Err(err) = result {
+					tracing::warn!(%err, "transcode fetch task panicked");
+				}
 			}
-		}
+		};
+		tokio::join!(refuse, drain);
 	} else {
 		// A closed or failed track has no result left to preserve.
 		tasks.shutdown().await;
@@ -2103,6 +2107,8 @@ mod tests {
 		// The source no longer has it. It holds no group to place the gap after it by, and the
 		// drain can't wait for one, so the rest of the fill is refused with it, not named lost.
 		requested.drop_groups(8..9);
+		// The live path ends too, as it does beside the drain in `serve`, which ends the refusals.
+		finished.send(true).unwrap();
 		kio::clock::timeout(wait, &mut running)
 			.await
 			.expect("the drain finishes")
