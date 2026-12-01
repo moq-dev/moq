@@ -252,7 +252,7 @@ impl<S: ObjectStore> Consumer<S> {
 				name,
 				Track {
 					index,
-					live: track::Live::new(producer),
+					live: track::Live::new(producer, dynamic.clone()),
 					dynamic,
 				},
 			);

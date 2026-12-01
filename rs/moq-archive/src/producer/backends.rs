@@ -35,7 +35,7 @@ fn source(groups: u64, chat: &[(u64, &[&str])]) -> (broadcast::Producer, [track:
 	for sequence in 0..groups {
 		let pts = |frame: u64| Timestamp::from_millis(sequence * 1_000 + frame * 500).unwrap();
 		let mut group = video
-			.create_group(Frame::new(pts(0), format!("v{sequence}.0")))
+			.append_group(Frame::new(pts(0), format!("v{sequence}.0")))
 			.unwrap();
 		group.write_frame(Frame::new(pts(1), format!("v{sequence}.1"))).unwrap();
 		group.finish().unwrap();
@@ -46,7 +46,7 @@ fn source(groups: u64, chat: &[(u64, &[&str])]) -> (broadcast::Producer, [track:
 	for (sequence, frames) in chat {
 		let at = moq_net::Timestamp::unscaled(*sequence);
 		let (first, rest) = frames.split_first().expect("a group holds a frame");
-		let mut group = text.create_group(Frame::new(at, first.to_string())).unwrap();
+		let mut group = text.append_group(Frame::new(at, first.to_string())).unwrap();
 		for frame in rest {
 			group.write_frame(Frame::new(at, frame.to_string())).unwrap();
 		}

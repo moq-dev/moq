@@ -185,10 +185,10 @@ test("the observer reads the publisher's largest group as its subscription began
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		track.createGroup(frame(7));
+		track.appendGroup(frame(7));
 		while (capture.largest() === undefined) await yieldNow();
 		// Live groups landing after the answer raise the track's largest, not the join's.
-		track.createGroup(frame(12));
+		track.appendGroup(frame(12));
 		const seen: Arrival[] = [];
 		while (seen.length < 2) {
 			seen.push(...capture.drain());

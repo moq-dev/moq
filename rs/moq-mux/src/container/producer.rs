@@ -3160,10 +3160,13 @@ mod tests {
 	/// the copy then refuses, as the relay's subscription does.
 	fn copy(groups: &[Published], order: impl IntoIterator<Item = usize>) -> moq_net::Result<()> {
 		let copy = track_producer("copy", hang::container::track_info(hang::catalog::PRIORITY.video));
+		// Out of order, so through a fill handler, as a relay's copy takes what arrives.
+		let requests = copy.requests();
 		for index in order {
 			let (start, frames, end) = &groups[index];
 			let (first, rest) = frames.split_first().expect("a group holds its first frame");
-			let mut group = copy.create_group(moq_net::frame::Frame::new(first.timestamp, first.payload.clone()))?;
+			let mut group =
+				requests.create_group(moq_net::frame::Frame::new(first.timestamp, first.payload.clone()))?;
 			assert_eq!(group.start, *start, "a group is keyed by its first frame");
 			for frame in rest {
 				group.write_frame(moq_net::frame::Frame::new(frame.timestamp, frame.payload.clone()))?;
@@ -3171,7 +3174,7 @@ mod tests {
 			match end {
 				Some(end) => {
 					group.finish_at(*end)?;
-					copy.skip_groups(start + 1..*end);
+					requests.skip_groups(start + 1..*end);
 				}
 				None => drop(group.finish()?),
 			}
