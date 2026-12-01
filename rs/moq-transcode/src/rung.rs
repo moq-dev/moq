@@ -171,8 +171,6 @@ impl Drop for Serving {
 	}
 }
 
-/// An incomplete group is cancelled even when its async writer is abandoned.
-///
 /// `None` is a live group not claimed yet: it is created with its first encoded frame, so
 /// until then there is nothing to end.
 /// The output group once claimed, and the source group's start it mirrors, which frame 0 is
@@ -188,8 +186,10 @@ impl Writing {
 		self.0.take().map_or(Ok(()), |group| group.finish_at(end).map(drop))
 	}
 
-	fn abort(mut self, err: moq_net::Error) -> moq_net::Result<()> {
-		self.0.take().map_or(Ok(()), |group| group.abort(err))
+	fn abort(self) {
+		if let Some(group) = self.0 {
+			group.abort();
+		}
 	}
 }
 
@@ -206,13 +206,6 @@ impl std::ops::DerefMut for Writing {
 	}
 }
 
-impl Drop for Writing {
-	fn drop(&mut self) {
-		if let Some(producer) = self.0.take() {
-			let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
-	}
-}
 
 /// How the live path ended, which decides how the output track ends.
 enum Ended {
@@ -452,7 +445,7 @@ async fn live(
 					}
 					// Between groups, or the track closed: nothing to finish.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+						output.abort();
 					}
 					break 'session;
 				}
@@ -464,7 +457,7 @@ async fn live(
 					}
 					// The track closed under the group.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+						output.abort();
 					}
 					break 'session;
 				}
@@ -506,7 +499,7 @@ async fn live(
 						// The group we were riding out never ended, so it is
 						// incomplete however long we wait.
 						if let Some(output) = current.take() {
-							output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+							output.abort();
 						}
 						break 'session;
 					}
@@ -518,7 +511,7 @@ async fn live(
 					while encoder.receive()?.is_some() {}
 					if let Some(output) = current.take() {
 						// A group boundary without an end: treat as incomplete.
-						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+						output.abort();
 					}
 					// A subscriber has to be able to start at this group, so its first
 					// frame must be an IDR. The request waits for the next frame, so a
@@ -594,7 +587,7 @@ async fn live(
 					// The source lost this group, or this rung fell behind the feed:
 					// abandon it and resume at the next boundary.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+						output.abort();
 					}
 					if retiring || leaving {
 						break 'session;
@@ -603,14 +596,14 @@ async fn live(
 				Some(Item::Finished) => {
 					// The source track ended: the derivative ends with it.
 					if let Some(output) = current.take() {
-						output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
+						output.abort();
 					}
 					return Ok(Ended::Finished);
 				}
 				None => {
 					// The feed died mid-stream (a source error, or a decoder that would not open).
 					if let Some(output) = current.take() {
-						let _ = output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+						output.abort();
 					}
 					producer
 						.clone()
@@ -1104,7 +1097,7 @@ async fn transcode_group(
 			Ok(())
 		}
 		Err(err) => {
-			let _ = output.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			output.abort();
 			Err(err)
 		}
 	}

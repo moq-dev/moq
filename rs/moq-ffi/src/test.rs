@@ -2942,10 +2942,14 @@ fn raw_track_skips_are_final() {
 	// The written group keeps what it is; the rest of the range is final.
 	assert!(requests.create_group(at(2)).is_err());
 	requests.create_group(at(3)).unwrap().finish().unwrap();
-	track.skip_to(5).unwrap();
+	requests.skip_groups(4, 5).unwrap();
 	assert!(track.append_group(at(4)).is_err());
+	// A group skipped mid-write is final too.
+	let group = track.append_group(at(5)).unwrap();
+	group.skip().unwrap();
+	assert!(requests.create_group(at(5)).is_err());
+	assert!(matches!(group.skip(), Err(MoqError::Closed)));
 	track.abort(1).unwrap();
-	assert!(matches!(track.skip_to(6), Err(MoqError::Closed)));
 }
 
 /// Every item a moq-net reader of `name` from the oldest group returns until one would block,
@@ -2976,12 +2980,13 @@ async fn raw_track_drops_below_its_first_group() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let at = |key| frame(MoqTimestamp::unscaled(key), b"");
 
+	// The first append skips every group below it.
 	let skipped = broadcast.publish_track("skipped".into(), None).unwrap();
-	skipped.skip_to(3).unwrap();
 	skipped.append_group(at(3)).unwrap().finish().unwrap();
 
 	let dropped = broadcast.publish_track("dropped".into(), None).unwrap();
-	dropped.drop_to(3).unwrap();
+	let requests = dropped.requests().unwrap();
+	requests.drop_groups(0, 3).unwrap();
 	dropped.append_group(at(3)).unwrap().finish().unwrap();
 
 	let skips = raw_items(&broadcast, "skipped").await;
@@ -2993,16 +2998,9 @@ async fn raw_track_drops_below_its_first_group() {
 
 	// Unlike a skip, a drop is not final.
 	assert!(skipped.requests().unwrap().create_group(at(1)).is_err());
-	dropped
-		.requests()
-		.unwrap()
-		.create_group(at(1))
-		.unwrap()
-		.finish()
-		.unwrap();
+	requests.create_group(at(1)).unwrap().finish().unwrap();
 
 	dropped.abort(1).unwrap();
-	assert!(matches!(dropped.drop_to(6), Err(MoqError::Closed)));
 }
 
 #[test]
@@ -3044,7 +3042,7 @@ async fn abort_after_finish_reaches_group_consumer() {
 	let consumer = group.consume().unwrap();
 
 	group.finish().unwrap();
-	group.abort(409).unwrap();
+	group.abort().unwrap();
 
 	assert!(consumer.read_frame().await.is_err());
 }
@@ -3056,7 +3054,7 @@ async fn raw_group_abort_reaches_consumer() {
 	let group = track.append_group(frame(MoqTimestamp::unscaled(0), b"head")).unwrap();
 	let consumer = group.consume().unwrap();
 
-	group.abort(409).unwrap();
+	group.abort().unwrap();
 	assert!(consumer.read_frame().await.is_err());
 }
 
@@ -3073,7 +3071,7 @@ async fn track_read_frame_passes_an_aborted_group() {
 		spawn_parked(async move { consumer.read_frame().await }).await
 	};
 	wait_group_acquired(cut.group().demand()).await;
-	cut.abort(moq_net::Error::App(409)).unwrap();
+	cut.abort();
 	let next = track
 		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(1).unwrap(),
@@ -6222,8 +6220,7 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 	// The read holds the group when the reset lands, as one arriving over the wire does.
 	let read = spawn_parked(async move { consumer.read_frame().await }).await;
 	expired
-		.abort(moq_net::Error::Stream(moq_net::StreamError::Old))
-		.unwrap();
+		.abort();
 	let _later = track
 		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(1).unwrap(),
@@ -11068,7 +11065,7 @@ async fn ready_after_abort_is_closed() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("tcp".into(), None).unwrap();
 	let group = track.append_group(frame(MoqTimestamp::unscaled(0), b"")).unwrap();
-	group.abort(1).unwrap();
+	group.abort().unwrap();
 	assert!(matches!(group.ready(1).await, Err(MoqError::Closed)));
 }
 
@@ -11140,7 +11137,7 @@ async fn a_waiting_ready_ends_on_abort() {
 		spawn_parked(async move { group.ready(1).await }).await
 	};
 	assert!(!wait.is_finished());
-	group.abort(1).unwrap();
+	group.abort().unwrap();
 	let result = kio::clock::timeout(TIMEOUT, wait)
 		.await
 		.expect("ready stranded")
@@ -11197,7 +11194,7 @@ async fn group_calls_wake_ready_after_unlocking() {
 
 	let group = track.append_group(frame(MoqTimestamp::unscaled(1), b"")).unwrap();
 	let parked = Inline::park(&group);
-	group.abort(1).unwrap();
+	group.abort().unwrap();
 	let result = parked.result.lock().unwrap().take();
 	assert!(matches!(result, Some(Err(MoqError::Closed))), "{result:?}");
 }

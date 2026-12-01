@@ -327,17 +327,11 @@ async fn a_decreasing_stored_group_is_refused() {
 	let fetched = fetch(&broadcast, "video", 0).await;
 	assert!(refused(&fetched), "{fetched:?}");
 
-	// A subscription moves past the refused fill and gets the live group, which ends refused.
+	// The live feed gives up its copy of group 4000 for now, so a fill asked for it again
+	// refuses it too, and a subscription moves past both to the track's end.
+	let fetched = fetch(&broadcast, "video", 4000).await;
+	assert!(refused(&fetched), "{fetched:?}");
 	let mut reader = subscribe(&broadcast, "video").await;
-	let mut group = group(&mut reader).await.unwrap();
-	assert_eq!(group.start, 4000);
-	let read = loop {
-		match timeout(Duration::from_secs(10), group.read_frame()).await.unwrap() {
-			Ok(Some(_)) => continue,
-			done => break done.map(|_| Vec::new()),
-		}
-	};
-	assert!(refused(&read), "{read:?}");
 	assert!(next(&mut reader).await.is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4001));
 }

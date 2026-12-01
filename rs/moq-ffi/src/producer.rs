@@ -611,7 +611,7 @@ impl MoqTrackRequests {
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
-			.peek(|requests| requests.drop_groups(start..end, moq_net::StreamError::NotFound))
+			.peek(|requests| requests.drop_groups(start..end))
 			.ok_or(MoqError::Cancelled)
 	}
 
@@ -1003,38 +1003,6 @@ impl MoqTrackProducer {
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
-	/// Declare that no group below `end` this track has not already produced ever will be: a
-	/// gap appended at the head, as [`append_group`](Self::append_group) at `end` would leave.
-	///
-	/// Readers waiting on those groups move past without ending, and a relay forwards the skip. A
-	/// skip is final: creating a group there is then refused. An `end` at or below an earlier
-	/// append or skip skips nothing. To skip groups below the newest one, use
-	/// [`MoqTrackRequests::skip_groups`].
-	pub fn skip_to(&self, end: u64) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		raw.skip_to(end);
-		Ok(())
-	}
-
-	/// Declare that this track has no group below `end` it has not already produced: each drops
-	/// as not found at the head, the counterpart of [`skip_to`](Self::skip_to).
-	///
-	/// Readers waiting on those groups move past without ending, and a relay forwards the drop.
-	/// Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
-	/// one keeps serving it: a publisher re-created under a name an earlier one wrote drops below
-	/// its first group this way. A drop is not final: [`MoqTrackRequests::create_group`] may
-	/// create one again. Appends then skip only from `end`. A group already skipped or dropped
-	/// keeps its verdict, and an `end` at or below an earlier append, skip, or drop drops nothing.
-	pub fn drop_to(&self, end: u64) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		raw.drop_to(end, moq_net::StreamError::NotFound);
-		Ok(())
-	}
-
 	/// Write `frame` as a single-frame group.
 	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
@@ -1134,11 +1102,8 @@ enum GroupPhase {
 impl Drop for MoqGroupProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		if let GroupPhase::Writing(group) = std::mem::take(self.inner.get_mut())
-			&& group.poll_closed(&kio::Waiter::noop()).is_pending()
-		{
-			let _ = group.abort(moq_net::Error::Dropped);
-		}
+		// An unfinished group is given up for now, as an explicit abort does.
+		drop(std::mem::take(self.inner.get_mut()));
 	}
 }
 
@@ -1248,13 +1213,31 @@ impl MoqGroupProducer {
 		Ok(())
 	}
 
-	/// Abort this group with an application error code.
-	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
+	/// Give up this copy of the group for now: its readers end with a cancel, and a reader still
+	/// owed it asks the track's requests for it again. A finished group only releases its cached
+	/// frames. Use [`skip`](Self::skip) for a group that will never exist.
+	pub fn abort(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let err = moq_net::Error::App(error_code);
 		match std::mem::take(&mut *self.inner.lock()) {
-			GroupPhase::Writing(group) => group.abort(err)?,
-			GroupPhase::Finished(group) => group.abort(err)?,
+			GroupPhase::Writing(group) => group.abort(),
+			GroupPhase::Finished(group) => group.abort(),
+			GroupPhase::Closed => return Err(MoqError::Closed),
+		}
+		Ok(())
+	}
+
+	/// Give up the group for good: it will never be produced. Its readers end with a skip, and
+	/// creating it again is refused. A finished group was produced after all, so it is refused
+	/// with `Closed`.
+	pub fn skip(&self) -> Result<(), MoqError> {
+		let _guard = crate::ffi::enter();
+		let mut guard = self.inner.lock();
+		match std::mem::take(&mut *guard) {
+			GroupPhase::Writing(group) => group.skip(),
+			GroupPhase::Finished(group) => {
+				*guard = GroupPhase::Finished(group);
+				return Err(MoqError::Closed);
+			}
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
 		Ok(())
@@ -1278,7 +1261,7 @@ mod metadata_tests {
 		drop(binding);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(moq_net::Error::Dropped))
+			std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 	}
 

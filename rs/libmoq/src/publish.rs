@@ -1302,24 +1302,7 @@ impl Publish {
 	/// Declare through track request handler `dynamic` that its track will not produce groups
 	/// `start..end`, below the newest group or not: each drops as not found.
 	pub fn requests_drop(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
-		self.writer(dynamic)?
-			.drop_groups(start..end, moq_net::StreamError::NotFound);
-		Ok(())
-	}
-
-	/// Declare that a raw track will never produce a group below `end` it has not already: a gap
-	/// at the head.
-	pub fn track_skip_to(&mut self, track: Id, end: u64) -> Result<(), Error> {
-		let raw = self.tracks.get(track).ok_or(Error::TrackNotFound)?;
-		raw.inner.skip_to(end);
-		Ok(())
-	}
-
-	/// Declare that a raw track has no group below `end` it has not already produced: each drops
-	/// as not found at the head.
-	pub fn track_drop_to(&mut self, track: Id, end: u64) -> Result<(), Error> {
-		let raw = self.tracks.get(track).ok_or(Error::TrackNotFound)?;
-		raw.inner.drop_to(end, moq_net::StreamError::NotFound);
+		self.writer(dynamic)?.drop_groups(start..end);
 		Ok(())
 	}
 
@@ -1660,14 +1643,25 @@ impl Publish {
 		Ok(())
 	}
 
-	/// Abort a raw group with an application error code.
-	pub fn group_abort(&mut self, group: Id, error_code: u16) -> Result<(), Error> {
+	/// Give up a raw group for now; see [`moq_net::group::Producer::abort`].
+	pub fn group_abort(&mut self, group: Id) -> Result<(), Error> {
 		let group = self
 			.groups
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
-		group.abort(moq_net::Error::App(error_code))?;
+		group.abort();
+		Ok(())
+	}
+
+	/// Give up a raw group for good; see [`moq_net::group::Producer::skip`].
+	pub fn group_skip(&mut self, group: Id) -> Result<(), Error> {
+		let group = self
+			.groups
+			.remove(group)
+			.and_then(|group| group.inner.take())
+			.ok_or(Error::GroupNotFound)?;
+		group.skip();
 		Ok(())
 	}
 }

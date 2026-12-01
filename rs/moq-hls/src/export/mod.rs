@@ -4338,8 +4338,7 @@ mod tests {
 		video1.finish();
 		test.finished("video0").await;
 		// Group 2 fails once listed, so segment 1, from groups 1 to 3, can't be served whole.
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 
 		let rendition = test.rendition("video0");
 		let mut cursor = rendition.segments();
@@ -4383,8 +4382,7 @@ mod tests {
 			video0.at(pts);
 		}
 		test.listed("video0", 2).await;
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 1);
@@ -4406,10 +4404,8 @@ mod tests {
 		video0.finish();
 		test.finished("video0").await;
 		dropped
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+			.abort();
+		lost.abort();
 
 		assert!(matches!(
 			cursor.next().await,
@@ -4434,7 +4430,7 @@ mod tests {
 				video0
 					.track
 					.requests()
-					.drop_groups(lost.start..lost.start + 1, moq_net::StreamError::Cancel)
+					.drop_groups(lost.start..lost.start + 1)
 			};
 			if !mid_read {
 				drop();
@@ -4474,7 +4470,7 @@ mod tests {
 		});
 		kio::clock::sleep(Duration::from_millis(10)).await;
 		assert!(!next.is_finished(), "the read waits on the open group");
-		cut.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+		cut.abort();
 
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
@@ -4585,8 +4581,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(
@@ -5153,7 +5148,7 @@ mod tests {
 		media.finish();
 		// The track has ended, so the watcher reads the last group for its content's end.
 		kio::clock::sleep(Duration::from_millis(100)).await;
-		last.abort(moq_net::Error::Transport("stream reset".into())).unwrap();
+		last.abort();
 		let rendition = test.rendition("video0");
 		let failed = kio::clock::timeout(Duration::from_secs(5), async {
 			loop {

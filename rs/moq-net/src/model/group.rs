@@ -2979,6 +2979,13 @@ impl Finished {
 		self.handle.clone()
 	}
 
+	/// Release the group's cached frames: a reader that has not drained it ends with
+	/// [`StreamError::Cancel`], as one whose copy was given up does. The group stays finished, so
+	/// a reader that took every frame still ends cleanly.
+	pub fn abort(self) {
+		let _ = self.handle.close_aborted(Error::Stream(StreamError::Cancel));
+	}
+
 	/// The number of frames the group holds, counting any it started past.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
