@@ -2201,7 +2201,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => drop(frame.abort(err.clone())),
+								true => frame.abort_with(err.clone()),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -4410,7 +4410,7 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		fetches.poll(&sub, start, &waiter);
 		let polled = fetches.polled;
-		track.drop_groups(1..2, crate::StreamError::Old);
+		track.drop_groups(1..2);
 		fetches.poll(&sub, start, &waiter);
 		assert_eq!(fetches.polled - polled, 1);
 		assert!(!fetches.held.contains_key(&1));
@@ -6429,7 +6429,7 @@ mod tests {
 
 			// The reset lands: the reader already handed the original waits on the held stream
 			// rather than failing, and continues on it from its frame once it takes the group.
-			first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+			first.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 			assert!(original.poll_read_frame(&waiter).is_pending());
 			let res = kio::wait(|waiter| duplicate.poll_serve(waiter)).await;
 			assert!(res.is_ok(), "{res:?}");
@@ -16328,11 +16328,12 @@ impl ServeLoop {
 					tail.account(requested..served, serve.subscriber.runtime.now());
 				}
 			}
-			// The publisher will never send these groups, so they
-			// are accounted for without a stream. On lite-07, SKIP names starts never produced:
-			// it ends no reader and replaces any drop of the same groups. Any other drop ends a
-			// reader of one still arriving with the drop's error now. Every drop is final on the
-			// subscription, a stale one included.
+			// The publisher will never send these groups on this subscription, so they are
+			// accounted for without a stream. On lite-07, SKIP names starts never produced: it
+			// ends no reader, replaces any drop of the same groups, and supersedes a copy that
+			// did not finish the group. OLD is a stale verdict under its max age. Any other drop
+			// is this subscription's alone: it ends the copy it was delivering, and a reader
+			// still owed the group asks for it afresh. Every drop is final on the subscription.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
@@ -16345,15 +16346,15 @@ impl ServeLoop {
 				if serve.subscriber.version.has_skip() && error == crate::StreamError::Skip {
 					// A fill owing them is answered: the source never had them.
 					self.range_fills.refuse(groups.clone(), crate::StreamError::NotFound);
-					// A group that arrived was produced after all, so the skip contradicts it: it
-					// keeps the group, and the session goes on, since the draft requires no more.
+					// A group that finished here was produced after all, so the skip contradicts it:
+					// it keeps the group, and the session goes on, since the draft requires no more.
 					let cached = self.serving.skip_received(groups);
 					if let Some(first) = cached.iter().next() {
 						tracing::warn!(
 							track = %serve.name,
 							groups = ?dropped.groups,
 							cached = first.start,
-							"protocol error: SUBSCRIBE_DROP(SKIP) names a group that arrived; keeping the group"
+							"protocol error: SUBSCRIBE_DROP(SKIP) names a group that finished; keeping the group"
 						);
 					}
 					return Ok(());
@@ -16378,7 +16379,7 @@ impl ServeLoop {
 						}
 					}
 					false => {
-						self.serving.give_up(groups.clone(), track::Hole::drop(error.clone()));
+						self.serving.drop_received(groups.clone(), Error::Stream(error.clone()));
 					}
 				}
 				self.range_fills.refuse(groups, error);
@@ -17833,13 +17834,10 @@ impl kio::Task for SubFillRun {
 								let err = dropped.error(version);
 								match err {
 									crate::StreamError::Skip if version.has_skip() => req.skip(),
-									// A stale verdict holds only under the max age it was judged by,
-									// as does every drop of a version with no drop code.
-									crate::StreamError::Skip | crate::StreamError::Old => req.reject(Error::from(err)),
-									// A failure asking again may cure refuses this request only; the
-									// rest say the source will never deliver the group.
-									_ if Error::Stream(err.clone()).retryable() => req.reject(Error::from(err)),
-									_ => req.drop_groups(dropped.groups.clone(), err),
+									// Any other drop refuses this request only: a stale verdict holds
+									// only under the max age it was judged by, and any other drop is
+									// this subscription's alone, which asking again may cure.
+									_ => req.reject(Error::from(err)),
 								}
 							}
 						}

@@ -1166,7 +1166,7 @@ impl FillGroups {
 		self.inner.drop_groups(
 			&owed,
 			Error::Stream(StreamError::NotFound),
-			super::Hole::drop(StreamError::NotFound),
+			super::Hole::Drop,
 		);
 	}
 
@@ -1925,7 +1925,7 @@ impl Drop for Inner {
 			{
 				// Unanswered is a miss downstream, as an explicit `drop_groups` would say.
 				for groups in left.iter() {
-					state.drop_unfed(groups.clone(), super::Hole::drop(StreamError::NotFound));
+					state.drop_unfed(groups.clone(), super::Hole::Drop);
 				}
 			}
 			if let Ok(mut outcome) = self.result.write() {
@@ -1933,7 +1933,7 @@ impl Drop for Inner {
 					outcome.refuse(
 						groups.clone(),
 						Error::Dropped,
-						Some(super::Hole::drop(StreamError::NotFound)),
+						Some(super::Hole::Drop),
 					);
 				}
 			}
@@ -2096,27 +2096,6 @@ impl GroupFill {
 	/// is recorded, as a stale verdict under that age.
 	pub(crate) fn reject(self, err: Error) {
 		self.inner.reject(self.key..self.key + 1, err);
-	}
-
-	/// Answer the source's drop of `groups` with `err`, which this group's one-shot request
-	/// named. A whole group's drop is the source's word that it has none of it, recorded on the
-	/// track as a subscription's own drop is, so a copy answers its later readers as its first:
-	/// one asking the frames of a slice says nothing of the rest of that group, so only this
-	/// request is refused for it.
-	pub(crate) fn drop_groups(self, groups: ops::Range<u64>, err: StreamError) {
-		let mut whole = self.inner.owed(groups);
-		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {
-			let bounds = self.inner.bounds(key);
-			if (bounds.start > 0 || bounds.end.is_some())
-				&& let Some(next) = key.checked_add(1)
-			{
-				whole.remove(key..next);
-			}
-		}
-		let error = Error::from(err.clone());
-		self.inner.drop_groups(&whole, error.clone(), super::Hole::drop(err));
-		let slice = self.inner.unresolved(self.key..self.key + 1);
-		self.inner.refuse(&slice, error);
 	}
 
 	/// Declare the group never produced (SUBSCRIBE_DROP with SKIP), so waiting readers pass

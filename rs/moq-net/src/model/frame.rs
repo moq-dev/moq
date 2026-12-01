@@ -1269,7 +1269,7 @@ impl FrameBuf {
 /// the payload streams in. [`Self::group`] still reads the group meanwhile.
 ///
 /// The total bytes written must exactly match [`Info::size`]; call [`Self::finish`] to
-/// commit the frame (or [`Self::abort`] to fail it). Dropping it without either aborts
+/// commit the frame (or [`Self::abort`] to give it up). Dropping it without either aborts
 /// the group, since an unfinished frame leaves the group's stream broken.
 ///
 /// A single whole-frame [`write`](Self::write) keeps the caller's allocation
@@ -1283,8 +1283,6 @@ pub struct Producer {
 	info: Info,
 	// Set once the frame is committed (finished) or aborted, so Drop is a no-op.
 	done: bool,
-	// A receive handler's cancellation cleanup, carried across polls.
-	cancel_on_drop: bool,
 	// Ingress payload meter, inherited from the parent group. Counts each written
 	// chunk's bytes. Empty (no-op) for an untagged group.
 	stats: stats::Meter,
@@ -1307,7 +1305,6 @@ impl Producer {
 			buf,
 			info,
 			done: false,
-			cancel_on_drop: false,
 			stats: stats::Meter::default(),
 			admission,
 		}
@@ -1316,14 +1313,6 @@ impl Producer {
 	/// Attach the parent group's ingress meter, so written chunks bump `bytes`.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter;
-		self
-	}
-
-	/// Transfer a receive handler's cancellation cleanup into its in-flight frame.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	// A dropped receive handler cannot name its error; a public driver aborts explicitly.
-	pub(crate) fn cancel_on_drop(mut self) -> Self {
-		self.cancel_on_drop = true;
 		self
 	}
 
@@ -1424,11 +1413,20 @@ impl Producer {
 		Ok(group)
 	}
 
-	/// Abort the frame (and its group) with the given error.
-	pub fn abort(mut self, err: Error) -> Result<()> {
-		self.group.as_mut().expect("frame owns its group").frame_abort(err);
+	/// Give up the frame and its group, as [`group::Producer::abort`] does, and as dropping
+	/// the frame unfinished does.
+	pub fn abort(mut self) {
+		self.group.as_mut().expect("frame owns its group").frame_abort();
 		self.done = true;
-		Ok(())
+	}
+
+	/// Abort the frame and its group with `err`, for a session tearing down a frame whose
+	/// stream failed here rather than at the peer.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort_with(mut self, err: Error) {
+		let group = self.group.as_mut().expect("frame owns its group");
+		let _ = group.handle().abort(err);
+		self.done = true;
 	}
 
 	/// Abort with the error the peer reset the stream with, as the group's
@@ -1452,21 +1450,12 @@ impl Producer {
 
 impl Drop for Producer {
 	fn drop(&mut self) {
-		// An unfinished frame leaves the group stream broken; fail the group so
-		// consumers surface an error instead of hanging on the partial forever.
-		// A group already aborted (superseded, evicted, cancelled) carries its own
-		// reason, so cutting its in-flight frame short is expected.
+		// An unfinished frame leaves the group stream broken, so the group is given up as
+		// `abort` does, rather than its readers hanging on the partial forever.
 		if !self.done
 			&& let Some(group) = self.group.as_mut()
 		{
-			if !group.is_aborted() && !self.cancel_on_drop {
-				tracing::warn!(group = group.start, "frame::Producer dropped before writing all bytes");
-			}
-			group.frame_abort(if self.cancel_on_drop {
-				Error::Stream(crate::StreamError::Cancel)
-			} else {
-				Error::Dropped
-			});
+			group.frame_abort();
 		}
 		if let Some(admission) = self.admission.take() {
 			self.buf.release(admission);

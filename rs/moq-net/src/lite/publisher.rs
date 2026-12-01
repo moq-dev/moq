@@ -2676,7 +2676,7 @@ impl Request for SubscribeServe {
 							// subscriber settles without its tail grace.
 							let (end, span) = DatagramEnd(send.end).settle(0);
 							if let Some(span) = span {
-								let hole = crate::track::Hole::drop(crate::error::StreamError::NotFound);
+								let hole = crate::track::Hole::Drop;
 								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop::given_up(
 									span,
 									&hole,
@@ -6794,7 +6794,7 @@ impl TrackRun {
 						// a stream that can only be reset; the next servable group resolves
 						// the start.
 						tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "skipping group with a missing head");
-						let hole = Hole::drop(StreamError::NotFound);
+						let hole = Hole::Drop;
 						match self.answer.is_unresolved() {
 							true => self.hold_hole(key..key + 1, hole),
 							false => {
@@ -6833,7 +6833,7 @@ impl TrackRun {
 						let (combined, span) = datagrams.settle(end.group);
 						end.group = combined;
 						if let Some(span) = span {
-							let hole = Hole::drop(StreamError::NotFound);
+							let hole = Hole::Drop;
 							match self.answer.is_unresolved() {
 								true => self.hold_hole(span, hole),
 								false => {
@@ -7058,7 +7058,7 @@ impl TrackRun {
 		}
 		let range = match hole {
 			Hole::Skip => range,
-			Hole::Drop { .. } => range.start..self.track.span_end(range.end),
+			Hole::Drop | Hole::Old { .. } => range.start..self.track.span_end(range.end),
 		};
 		self.track.record_mut().tell(range.clone(), Report::Final);
 		self.buffer_hole(range, hole.clone(), writer)?;
@@ -7178,7 +7178,7 @@ impl TrackRun {
 		let end = self.track.subscription().end().map_or(fin, |end| end.min(fin));
 		// A key the publisher declared skipped went out as a skip already; one it never
 		// declared might have existed, so it is not found.
-		let hole = Hole::drop(StreamError::NotFound);
+		let hole = Hole::Drop;
 		let mut dropped = false;
 		for run in self.track.runs_in_range(start, end) {
 			dropped |= self.drop_range(run, &hole, writer)?;
@@ -7667,7 +7667,7 @@ pub struct CoverageBench {
 	writer: Writer<crate::transport::boxed::SendStream, Version>,
 	track: track::Producer,
 	/// The drops not given up yet, the next one last.
-	drops: Vec<(Range<u64>, StreamError)>,
+	drops: Vec<(Range<u64>, Hole)>,
 	_peer: crate::transport::memory::Session,
 }
 
@@ -7691,14 +7691,14 @@ impl CoverageBench {
 	pub fn spread(ranges: u64, drops: u64) -> Self {
 		// Every other group, so no two ranges merge into one run.
 		let wire = (0..ranges).map(|range| 2 * range..2 * range + 1);
-		// Alternating errors keep adjacent drops separate entries in the skipped record.
+		// Alternating drops and skips keep adjacent ones separate entries in the skipped record.
 		let drops = (0..drops.min(ranges))
 			.map(|range| {
-				let err = match range % 2 {
-					0 => StreamError::NotFound,
-					_ => StreamError::Cancel,
+				let hole = match range % 2 {
+					0 => Hole::Drop,
+					_ => Hole::Skip,
 				};
-				((2 * range).saturating_sub(1)..2 * range + 1, err)
+				((2 * range).saturating_sub(1)..2 * range + 1, hole)
 			})
 			.collect();
 		Self::build(wire, drops)
@@ -7707,22 +7707,23 @@ impl CoverageBench {
 	/// Give up the next `count` drops, each followed by every wake it causes.
 	pub fn give_up(&mut self, count: u64) {
 		for _ in 0..count {
-			let (groups, err) = self.drops.pop().expect("a drop left to give up");
-			self.track.drop_groups(groups, err);
+			let (groups, hole) = self.drops.pop().expect("a drop left to give up");
+			self.track.give_up(groups, hole);
 			while self.step().is_ready() {}
 		}
 	}
 
 	/// Subscribe to one range of `skipped + 1` groups, then give up all but the last, one
-	/// wake each. Alternating errors keep each group its own entry in the skipped record.
+	/// wake each. Alternating drops and skips keep each group its own entry in the skipped
+	/// record.
 	pub fn adjacent(skipped: u64) -> Self {
 		let drops = (0..skipped)
 			.map(|group| {
-				let err = match group % 2 {
-					0 => StreamError::NotFound,
-					_ => StreamError::Cancel,
+				let hole = match group % 2 {
+					0 => Hole::Drop,
+					_ => Hole::Skip,
 				};
-				(group..group + 1, err)
+				(group..group + 1, hole)
 			})
 			.collect();
 		let mut this = Self::build(std::iter::once(0..skipped + 1), drops);
@@ -7731,7 +7732,7 @@ impl CoverageBench {
 		this
 	}
 
-	fn build(wire: impl Iterator<Item = Range<u64>>, drops: Vec<(Range<u64>, StreamError)>) -> Self {
+	fn build(wire: impl Iterator<Item = Range<u64>>, drops: Vec<(Range<u64>, Hole)>) -> Self {
 		let version = Version::Lite07;
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = Transport::new(local);
@@ -8708,9 +8709,13 @@ impl GroupServe {
 	}
 
 	/// Account for a group that failed with `err`: one that never got a stream, or whose
-	/// header a reset may lose, is named on the control stream with that error.
+	/// header a reset may lose, is named on the control stream, superseded when it went stale
+	/// and dropped otherwise.
 	fn settle_failed(&mut self, err: &Error) {
-		self.settle(Hole::drop(StreamError::from(err)));
+		self.settle(match StreamError::from(err) {
+			StreamError::Old => Hole::superseded(),
+			_ => Hole::Drop,
+		});
 	}
 
 	/// Name the group in a drop as `hole` says, unless it went stale, which names the budget it
@@ -9133,7 +9138,7 @@ mod serve_group_test {
 		assert!(futures::poll!(serve.as_mut()).is_pending());
 
 		// The group is dropped from the cache mid-stream: a truncated group, not a cancel.
-		group.abort(Error::Stream(StreamError::Old)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::Old)).unwrap();
 
 		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
@@ -9961,7 +9966,7 @@ mod serve_group_test {
 
 		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 		assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
-		old.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		old.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	}
 
 	/// The final payload remains guarded after its frame has advanced the group cursor.
@@ -10153,7 +10158,7 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.machines(), 1, "group 0 waits for credit");
 
-		group.abort(Error::Stream(StreamError::Evicted)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.machines(), 0, "the evicted group leaves without credit");
 		assert_eq!(drops(&mut writer, &log, version).await, [(0, 0)]);
@@ -10250,7 +10255,7 @@ mod serve_group_test {
 			"transport write is blocked"
 		);
 
-		producer.abort(Error::Stream(StreamError::Evicted)).unwrap();
+		producer.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 		assert!(matches!(
 			futures::poll!(serve.as_mut()),
 			Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
@@ -11985,7 +11990,7 @@ mod serve_group_test {
 		track.request_start(Some(0)).unwrap();
 		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
 		write_group(&mut track, 0, 0);
-		track.drop_groups(1..2, StreamError::Old);
+		track.drop_groups(1..2);
 		track.start_resolved(0).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(starts(&responses(&mut writer, &log).await), [], "the edge is unknown");
@@ -12025,7 +12030,7 @@ mod serve_group_test {
 			};
 			let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(100)]);
 			write_group(&mut track, 0, 0);
-			track.drop_groups(1..2, StreamError::Old);
+			track.drop_groups(1..2);
 			// Resolved, the drop waits for the first START, which the unknown edge holds back;
 			// unresolved, it waits for delivery to resolve.
 			if resolved {
@@ -12488,7 +12493,7 @@ mod serve_group_test {
 			kio::clock::sim::advance(Duration::from_secs(2)).await;
 			*gate.write().ok().unwrap() = credit;
 			if upstream_drop {
-				track.drop_groups(3..4, StreamError::Old);
+				track.drop_groups(3..4);
 			}
 			while run.poll_step(&mut writer, &waiter).is_ready() {}
 			let first = log.orders().first().map(|(_, order)| *order);
@@ -12625,7 +12630,7 @@ mod serve_group_test {
 		first
 			.finish()
 			.unwrap()
-			.abort(Error::Stream(StreamError::Evicted))
+			.handle().abort(Error::Stream(StreamError::Evicted))
 			.unwrap();
 		*gate.write().ok().unwrap() = true;
 		second.finish().unwrap();
@@ -12667,7 +12672,7 @@ mod serve_group_test {
 		let Ok(track::Received::Held(hold)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
 			panic!("the re-offer waits on the copy still arriving");
 		};
-		first.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [], "group 1 is not given up");
 
@@ -13431,7 +13436,7 @@ mod serve_group_test {
 			.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish_at(6).unwrap();
-		forward(&mut run, 3..4, &Hole::drop(StreamError::Cancel), &mut writer);
+		forward(&mut run, 3..4, &Hole::Drop, &mut writer);
 		assert_eq!(holes(&mut writer, &log).await, [("drop", 3..6)]);
 		// A skip names only the starts it covers.
 		forward(&mut run, 1..3, &Hole::Skip, &mut writer);
@@ -13520,7 +13525,7 @@ mod serve_group_test {
 			.dropped
 			.lock()
 			.unwrap()
-			.push((0..4, Hole::drop(StreamError::Old)));
+			.push((0..4, Hole::Drop));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		write_group(&mut track, 6, 6);
 		let _track = track.finish().unwrap();
@@ -13550,7 +13555,7 @@ mod serve_group_test {
 			write_group(&mut track, 0, 0);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			assert!(run.answer.resolved().is_some(), "{version}: started");
-			track.give_up(1..3, Hole::drop(StreamError::Cancel));
+			track.give_up(1..3, Hole::Drop);
 			write_group(&mut track, 3, 3);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			track.skip_groups(0..4);
@@ -13755,7 +13760,7 @@ mod serve_group_test {
 			assert!(run.answer.resolved().is_some(), "{version}: started");
 			let stale = Hole::stale(Duration::from_secs(1));
 			forward(&mut run, 1..3, &stale, &mut writer);
-			forward(&mut run, 1..2, &Hole::drop(StreamError::Cancel), &mut writer);
+			forward(&mut run, 1..2, &Hole::Drop, &mut writer);
 			write_group(&mut track, 2, 2);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 
@@ -13792,7 +13797,7 @@ mod serve_group_test {
 					.dropped
 					.lock()
 					.unwrap()
-					.push((3..4, Hole::drop(StreamError::Old)));
+					.push((3..4, Hole::Drop));
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				let case = format!("{version:?}, widen={widen}");
 				assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");
@@ -13926,7 +13931,7 @@ mod serve_group_test {
 				assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 			}
 
-			track.drop_groups(1..2, crate::StreamError::NotFound);
+			track.drop_groups(1..2);
 			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 			assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)], "{version:?}");
 
@@ -13957,7 +13962,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::App(1)).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -14085,7 +14090,7 @@ mod serve_group_test {
 				.unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 
-			group.abort(Error::Stream(StreamError::Evicted)).unwrap();
+			group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			match (written, plain) {
 				(true, false) => {
@@ -14124,11 +14129,11 @@ mod serve_group_test {
 			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 		}
 
-		track.drop_groups(2..WIDE, crate::StreamError::NotFound);
+		track.drop_groups(2..WIDE);
 		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 		assert_eq!(drops(&mut writer, &log, version).await, [(2, WIDE - 1)]);
 
-		track.drop_groups(1..WIDE + 2, crate::StreamError::NotFound);
+		track.drop_groups(1..WIDE + 2);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(
 			drops(&mut writer, &log, version).await,
@@ -14163,7 +14168,7 @@ mod serve_group_test {
 			};
 			for key in (0..1000).step_by(20) {
 				write_group(track, key, key);
-				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+				track.drop_groups(key + 1..key + 20);
 			}
 			let subscription = track::Subscription::default().with_max(Duration::from_millis(100));
 			let subscriber = match &front {
@@ -14237,7 +14242,7 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.answer.resolved(), Some(5));
 
-		track.drop_groups(2..3, crate::StreamError::NotFound);
+		track.drop_groups(2..3);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, []);
 
@@ -14268,7 +14273,7 @@ mod serve_group_test {
 
 		// Recorded as a drop on the track, as a relay does for an upstream SUBSCRIBE_DROP,
 		// before this run looks.
-		track.drop_groups(1..2, crate::StreamError::NotFound);
+		track.drop_groups(1..2);
 		write_group(&mut track, 1, 1);
 		track.finish_at(track::Position::group(2)).unwrap();
 		drop(track);
@@ -14293,7 +14298,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::App(1)).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -14418,7 +14423,7 @@ mod serve_group_test {
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
 		// Given up and re-created whole after its DROP, it stays dropped.
-		headless.abort(Error::App(1)).unwrap();
+		headless.handle().abort(Error::App(1)).unwrap();
 		write_group(&mut track, 1, 1);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(
@@ -15047,7 +15052,7 @@ mod serve_group_test {
 			track.start_at(0).unwrap();
 			let subscriber = track.subscribe(track::Subscription::default());
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-			track.drop_groups(0..1_000_000, crate::StreamError::NotFound);
+			track.drop_groups(0..1_000_000);
 			write_group(&mut track, 1_000_000, 0);
 			assert!(
 				kio::wait(|waiter| run.poll(&mut writer, waiter))
@@ -15077,7 +15082,7 @@ mod serve_group_test {
 			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::ZERO));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			// The newer group beats the older ones, so the start resolves at the source's 0.
-			track.drop_groups(2..4, crate::StreamError::NotFound);
+			track.drop_groups(2..4);
 			write_group(&mut track, 5, 0);
 			assert!(
 				kio::wait(|waiter| run.poll(&mut writer, waiter))
@@ -15104,7 +15109,7 @@ mod serve_group_test {
 			);
 			track.start_at(0).unwrap();
 			write_group(&mut track, 5, 0);
-			track.drop_groups(11..12, crate::StreamError::NotFound);
+			track.drop_groups(11..12);
 			let first = if pipelined { 0 } else { 10 };
 			let subscriber = track.subscribe(track::Subscription::default().with_start(first));
 			let (run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
@@ -15156,7 +15161,7 @@ mod serve_group_test {
 			bench.wake();
 			bench.wake();
 			assert!(bench.run.answer.resolved().is_none(), "a range is still open");
-			bench.track.drop_groups(last, StreamError::NotFound);
+			bench.track.drop_groups(last);
 			loop {
 				match bench.run.poll_step(&mut bench.writer, &kio::Waiter::noop()) {
 					Poll::Ready(Ok(ControlFlow::Continue(()))) => continue,
@@ -15711,7 +15716,7 @@ mod serve_group_test {
 		);
 		let mut relay = RelayRun::new(&mut track, 4);
 
-		track.drop_groups(4..5, StreamError::Old);
+		track.drop_groups(4..5);
 		// Group 5's first frame is gone.
 		let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
 		headless.start_at(1).unwrap();

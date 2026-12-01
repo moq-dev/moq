@@ -2787,9 +2787,9 @@ mod tests {
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
-			.abort(Error::Stream(crate::StreamError::Cancel))
+			.handle().abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
-		track.drop_groups(2..3, crate::StreamError::Old);
+		track.drop_groups(2..3);
 		track.modify().unwrap().uncache(2);
 		let state = track.state.read();
 		assert!(state.drops.contains_key(&2));
@@ -2927,7 +2927,7 @@ mod tests {
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
-			.abort(Error::Stream(crate::StreamError::Cancel))
+			.handle().abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
 		assert!(state.lookup.get(&2).is_some_and(|slot| slot.is_aborted()));
@@ -3391,7 +3391,7 @@ mod tests {
 						if let Some(index) = groups.iter().position(|group| group.start == key) {
 							let _ = groups
 								.swap_remove(index)
-								.abort(Error::Stream(crate::StreamError::Cancel));
+								.handle().abort(Error::Stream(crate::StreamError::Cancel));
 						}
 					}
 					4 => {

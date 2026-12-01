@@ -17317,7 +17317,7 @@ mod tests {
 			.unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&reading.read_frame().await.unwrap().unwrap().payload[..], b"head");
-		aborted.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		aborted.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let end = kio::clock::timeout(Duration::from_secs(1), reading.read_frame()).await;
 		assert!(matches!(end, Ok(Err(_))), "the group should fail: {end:?}");
@@ -17573,7 +17573,7 @@ mod tests {
 		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
 
 		// The route loses the rest of the group and refuses to fill it.
-		open.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		open.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(fetched.read_frame().now_or_never().is_none());
 		let request = kio::clock::timeout(Duration::from_secs(1), fills.requested_fill_group())
 			.await

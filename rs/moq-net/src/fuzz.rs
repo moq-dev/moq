@@ -60,7 +60,7 @@ impl DropSet {
 		// One run short: subscribing adds it.
 		let built = runs.saturating_sub(1);
 		for run in 0..built {
-			track.drop_groups(run * (span + 1)..run * (span + 1) + span, crate::StreamError::Old);
+			track.drop_groups(run * (span + 1)..run * (span + 1) + span);
 		}
 		let mut set = Self {
 			_broadcast: broadcast,
@@ -110,7 +110,7 @@ impl DropSet {
 		let span = self.shape.3;
 		let start = self.next;
 		self.next += span + 1;
-		self.track.drop_groups(start..start + span, crate::StreamError::Old);
+		self.track.drop_groups(start..start + span);
 		for reader in &mut self.readers {
 			assert!(reader.poll_drop(&self.waiter).is_ready(), "the new run is owed");
 			assert!(reader.poll_drop(&self.waiter).is_pending(), "nothing else is");
@@ -547,6 +547,11 @@ impl AnnounceWriter {
 		msg.encode(&mut Encoder::new(data, self.version.into()), self.version)
 			.expect("could not encode an announcement");
 	}
+}
+
+/// Free a finished group's cached frames, as the pool's eviction does.
+pub fn evict(group: group::Finished) {
+	let _ = group.handle().abort(crate::Error::Stream(crate::StreamError::Evicted));
 }
 
 /// Mark `track` as a copy received from a remote publisher, as a subscriber session does, for
