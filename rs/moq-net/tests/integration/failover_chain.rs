@@ -106,8 +106,8 @@ impl Chain {
 		links.push(link(version, &relay_b, &relay_e).await);
 		settle().await;
 
-		a_to_e.server.abort(Error::Cancel);
-		a_to_e.client.abort(Error::Cancel);
+		a_to_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+		a_to_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		settle().await;
 
 		Self {
@@ -126,8 +126,8 @@ impl Chain {
 	/// `A` dies: its sessions to `P` and `B` end.
 	async fn kill_a(&mut self) {
 		for link in self.a_links.drain(..) {
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		settle().await;
 	}

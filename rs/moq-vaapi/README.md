@@ -106,8 +106,8 @@ advisories checked, not a guarantee that no undisclosed vulnerabilities exist.
 ## Layout
 
 - `src/`: libva bindings (`bindings`, `display`, `surface`, `buffer`, ...), the
-  H.264 and H.265 bitstream layers (`bitstream_utils`, `codec::h264`,
-  `codec::h265`), the H.265 header writer (`encode/h265.rs`), the thin encode
+  H.264 DPB (`codec::h264`; kodecs-h264 parses and writes the H.264 syntax),
+  the H.265 bitstream layer (`bitstream_utils`, `codec::h265`), the H.265 header writer (`encode/h265.rs`), the thin encode
   and decode drivers (`encode`, `decode`), DMA-BUF import (`dmabuf`), video
   post-processing (`vpp`), and the color space both share (`color`).
 - `libva-wrapper.h` and [`bindgen.sh`](./bindgen.sh): what generates

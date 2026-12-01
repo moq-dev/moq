@@ -785,7 +785,7 @@ impl ExportSource {
 					// Only an orderly shutdown of the identity is its end: malformed media or a
 					// failed transport still fails the export.
 					Poll::Ready(Err(crate::Error::Moq(
-						moq_net::Error::Cancel
+						moq_net::Error::Stream(moq_net::StreamError::Cancel)
 						| moq_net::Error::Closed
 						| moq_net::Error::GoingAway
 						| moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel))
@@ -1733,7 +1733,7 @@ mod tests {
 		assert_eq!(read(&mut export), (0, 0, 0));
 		assert_eq!(read(&mut export), (40_000, 1, 0), "group 1 is missing whole");
 		assert_eq!(read(&mut export), (60_000, 1, 0));
-		cut.abort(moq_net::Error::Old).unwrap();
+		cut.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 		assert_eq!(read(&mut export), (80_000, 2, 1), "group 3 was cut short");
 	}
 
@@ -1756,7 +1756,7 @@ mod tests {
 				Poll::Ready(Ok(Some(Event::Frame { .. })))
 			));
 		}
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 		while !matches!(export.poll_event(&waiter), Poll::Ready(Ok(Some(Event::Cut { .. })))) {}
 		assert_eq!(export.resume().cursor, Some(Cursor::Within { group: 0, taken: 2 }));
 		drop(track);

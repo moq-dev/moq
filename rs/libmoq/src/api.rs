@@ -1525,7 +1525,7 @@ pub extern "C" fn moq_error_retry() -> i32 {
 /// [moq_client_config]'s `versions` expects. Built once; the slices are valid for the life of
 /// the process.
 static VERSION_NAMES: std::sync::LazyLock<Vec<String>> =
-	std::sync::LazyLock::new(|| moq_net::Versions::all().iter().map(|v| v.to_string()).collect());
+	std::sync::LazyLock::new(|| moq_net::Versions::default().iter().map(|v| v.to_string()).collect());
 
 /// List the protocol versions offered during the handshake by default.
 ///

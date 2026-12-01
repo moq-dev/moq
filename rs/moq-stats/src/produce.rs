@@ -391,7 +391,7 @@ struct Stamp {
 /// never moves a timestamp back.
 fn since_epoch(at: Instant) -> Duration {
 	let (instant, wall) = kio::clock::origin();
-	let base = wall.saturating_duration_since(moq_net::time::EPOCH);
+	let base = wall.saturating_duration_since(moq_net::clock::EPOCH);
 	match at.checked_duration_since(instant) {
 		Some(after) => base + after,
 		None => base.saturating_sub(instant.saturating_duration_since(at)),
@@ -439,7 +439,7 @@ impl Drain {
 	fn collect(&mut self) {
 		self.task
 			.registry
-			.report(&mut self.report, moq_net::time::Instant::now());
+			.report(&mut self.report, moq_net::clock::Instant::now());
 		self.tick += 1;
 		self.node.collect(&self.report, self.tick, self.task.depth);
 		if self.task.roots {
@@ -954,7 +954,7 @@ struct PresenceTrack {
 	sums: Cumulative<Presence>,
 	/// Wire collection starts at the current reading on every hold. Other presence
 	/// fields keep their existing live-session seeding behavior.
-	wire_start: HashMap<Path, [u64; Presence::WIRE_FIELDS]>,
+	wire_start: HashMap<Path, Presence>,
 }
 
 impl PresenceTrack {
@@ -962,9 +962,7 @@ impl PresenceTrack {
 		self.sums.fill(&mut self.output.frame);
 		for (tier, presence) in &mut self.output.frame.entries {
 			if let Some(start) = self.wire_start.get(tier) {
-				for (value, start) in presence.wire_mut().into_iter().zip(start) {
-					*value = value.saturating_sub(*start);
-				}
+				presence.rebase_wire(*start);
 			}
 		}
 		self.output.publish(&self.name, stamp);
@@ -1481,7 +1479,7 @@ impl NodePublisher {
 					.map(|path| (&mut paths, path)),
 			};
 			let Some((held, key)) = keyed else {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				continue;
 			};
 			// A duplicate is dropped into a retry, which finds the live track.
@@ -1503,7 +1501,7 @@ impl NodePublisher {
 		// live one here means it ended and cannot update.
 		if self.presence.contains_key(&label) {
 			if let Some(request) = request {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}
 			return;
 		}
@@ -1525,10 +1523,7 @@ impl NodePublisher {
 		for entry in report.sessions.iter().filter(|entry| entry.label == label) {
 			track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
 			let start = track.wire_start.entry(entry.tier.label().clone()).or_default();
-			let mut presence = entry.presence;
-			for (start, field) in start.iter_mut().zip(presence.wire_mut()) {
-				*start += *field;
-			}
+			start.add(entry.presence);
 		}
 		track.publish(stamp);
 		self.presence.insert(label, track);
@@ -1540,7 +1535,7 @@ impl NodePublisher {
 		// Defensive only, as in `adopt_presence`.
 		if self.prefixes.contains_key(path.as_str()) {
 			if let Some(request) = request {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}
 			return;
 		}
@@ -1777,7 +1772,7 @@ mod tests {
 		config.proxy = true;
 		let pool = config.pool.clone();
 		let (origin, driver) = origin::Producer::new(config);
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		(origin, pool)
 	}
 
@@ -1818,12 +1813,12 @@ mod tests {
 			.with_publisher(upstream.consume().with_hidden(true));
 		let client = async {
 			let (session, driver) = client.connect(kio::clock::now(), client_transport).await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let server = async {
 			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let (a, b) = tokio::join!(client, server);
@@ -2085,7 +2080,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -3265,11 +3260,15 @@ mod tests {
 		assert_eq!(frame[""].publisher.bytes, 5);
 		let deep = ["acme"; Path::MAX_PARTS + 1].join("/");
 		let subscribing = acme
-			.track(&prefix_track(moq_net::Path::new(deep.as_str()).unwrap()))
+			// No `Path` holds it, so the name is spelled as `prefix_track` would.
+			.track(&format!("{deep}/{}", prefix_track(Path::empty())))
 			.expect("track")
 			.subscribe(None);
 		drive_tick().await;
-		assert!(matches!(subscribing.await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			subscribing.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// Counters follow presence: a prefix held while 300 subscriptions are

@@ -25,7 +25,7 @@ impl From<moq_net::auth::Grant> for MoqGrant {
 			subscribe: prefixes(&grant.subscribe),
 			expires: grant
 				.expires
-				.map(|expires| crate::ffi::duration(expires.saturating_duration_since(moq_net::time::Instant::now()))),
+				.map(|expires| crate::ffi::duration(expires.saturating_duration_since(kio::clock::wall()))),
 		}
 	}
 }
@@ -69,7 +69,13 @@ impl MoqGrantConsumer {
 	pub async fn changed(&self) -> Result<Option<MoqGrant>, MoqError> {
 		self.changed
 			.wait(|watch, waiter| {
-				std::task::Poll::Ready(Ok(std::task::ready!(watch.poll_changed(waiter))?.map(Into::into)))
+				std::task::Poll::Ready(match std::task::ready!(watch.poll_changed(waiter)) {
+					Ok(grant) => Ok(grant.map(Into::into)),
+					// The session-wide watch ends with CANCELLED when its session closed cleanly,
+					// which is the session's shutdown, not one stream's code.
+					Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => Err(MoqError::Closed),
+					Err(err) => Err(err.into()),
+				})
 			})
 			.await
 	}

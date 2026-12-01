@@ -249,7 +249,7 @@ fn publish(
 /// Finish `group`, or abort it as evicted if it is one of the `cut`.
 fn end(sequence: u64, group: Lazy, cut: &[u64]) {
 	match cut.contains(&sequence) {
-		true => group.abort(moq_net::Error::Old).unwrap(),
+		true => group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap(),
 		false => {
 			group.finish().unwrap();
 		}

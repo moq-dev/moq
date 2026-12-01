@@ -1,11 +1,11 @@
 [package]
-name = "moq-sock"
+name = "kuic-sock"
 description = "Socket and thread-per-core listener plumbing shared by the native MoQ runtimes"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -20,6 +20,7 @@ fuzz = []
 [dependencies]
 arc-swap = "1.9"
 core_affinity = "0.8"
+kio = { workspace = true, features = ["async"] }
 libc = { workspace = true }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
@@ -33,6 +34,8 @@ cfg_aliases = "0.2"
 
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
+futures = "0.3"
+kio = { path = "../kio", features = ["sim"] }
 rand = "0.10"
 tracing-test = "0.2"
 workspace-hack = { path = "../workspace-hack" }
@@ -46,6 +49,10 @@ nix = { workspace = true }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
+
+[[bench]]
+name = "admission"
+harness = false
 
 [[bench]]
 name = "demux"

@@ -16,7 +16,7 @@ use std::{
 };
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use moq_sock::demux::{Flows, Route};
+use kuic_sock::demux::{Flows, Route};
 
 /// Datagrams one shard routes per iteration, as one receive batch would hold.
 const BATCH: usize = 64;

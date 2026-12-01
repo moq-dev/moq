@@ -122,7 +122,9 @@ impl Publisher {
 							let groups = fill.start().group..fill.end();
 							match step {
 								Step::Drop => fill.drop_groups(groups),
-								Step::Refuse => fill.refuse_groups(groups, moq_net::Error::NotFound),
+								Step::Refuse => {
+									fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
+								}
 								_ => drop(fill),
 							}
 						}

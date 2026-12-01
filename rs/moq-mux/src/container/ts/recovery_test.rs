@@ -973,7 +973,7 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 					(true, None) => {
 						group.finish().unwrap();
 					}
-					(false, _) => group.abort(moq_net::Error::Old).unwrap(),
+					(false, _) => group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap(),
 				}
 				continue;
 			};

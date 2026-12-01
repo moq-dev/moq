@@ -203,8 +203,8 @@ async def test_viewers_watch_update_and_target():
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
         serve_task = asyncio.create_task(server.serve())
         try:
-            # The body cancels, so the clean exit's drain reports that cancel.
-            with pytest.raises(moq.Error.Cancelled):
+            # The body closes with code 0, so the clean exit's drain reports that clean close.
+            with pytest.raises(moq.Error.Closed):
                 async with moq.Client(
                     f"https://{server.local_addr}",
                     tls=moq.ClientTls(insecure=True),

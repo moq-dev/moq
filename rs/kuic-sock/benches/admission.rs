@@ -9,7 +9,7 @@
 use std::{sync::Barrier, time::Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use moq_net::server::Admission;
+use kuic_sock::admission::Admission;
 
 fn admission(c: &mut Criterion) {
 	let mut group = c.benchmark_group("server_admission");

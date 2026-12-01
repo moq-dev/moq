@@ -59,7 +59,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				if (alpn === ALPN_07_WIP) expect(received?.timestamp?.asMicros()).toBe(1234567);
 				else {
 					expect(received?.timestamp?.scale).toBeUndefined();
-					expect(received?.timestamp?.key).toBe(1234567n);
+					expect(received?.timestamp?.value).toBe(1234567);
 				}
 				expect(received?.payload).toEqual(new Uint8Array([7, 8]));
 				if (track) {
@@ -147,7 +147,7 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		// The publisher opens a track's queue after writing its DATAGRAMS_INFO, so the reader can
 		// see the info first: a datagram through each queue is what proves both are open.
 		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([0]) });
-		expect((await reader.recv())?.timestamp.key).toBe(0n);
+		expect((await reader.recv())?.timestamp.value).toBe(0);
 		await second.info();
 		other.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([1]) });
 		await second.recv();
@@ -165,7 +165,7 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		// Type, Subscribe ID, and the bare Timestamp each occupy one byte here.
 		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: new Uint8Array(898) });
 		datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: new Uint8Array(897) });
-		expect((await reader.recv())?.timestamp.key).toBe(2n);
+		expect((await reader.recv())?.timestamp.value).toBe(2);
 	} finally {
 		second.close();
 		reader.close();

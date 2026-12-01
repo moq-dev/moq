@@ -704,7 +704,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 
 - `Sync` losses in moq-mux, moq-hls (through moq-mux), and moq-json are accidental and restored by [restore-sync](/quest/m3/release/restore-sync.md); ship their "not `Sync`" notes only if it does not land. Their unwind-safety losses are documented, not restored.
 - `container::Read` is marked `#[non_exhaustive]` before the cut; its note above says to match with a wildcard arm.
-- The MSF catalog size limit is forward-ported in [msf-catalog-limit](/quest/m2/msf-catalog-limit.md).
+- The MSF catalog size limit is forward-ported by [#10101](https://github.com/moq-dev/moq/pull/10101).
 
 ## Notes for the cut
 
@@ -729,6 +729,6 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
   - [#9550](https://github.com/moq-dev/moq/pull/9550)'s Impact lists moq-json among crates losing `abort_unwanted`; it was added by [#8906](https://github.com/moq-dev/moq/pull/8906) after 0.5.22, so moq-json's guide gets nothing from either.
   - The retired packages have no guide on `main`. Put their four notes in moq-net's and `@moq/net`'s 0.22 sections (the replacement API lives there), under a "Retired packages" heading beside `moq-pattern`/`@moq/pattern`, and point moq-json's and `@moq/json`'s compression entries at them.
   - `moq_json::bench::{diff, Diff}` exists behind the `bench` feature as test support; don't offer it as the replacement for the removed `moq_json::diff`.
-- moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses would parse on 0.22. Decided 2026-12-01: forward-port a catalog size limit before the cut, in [msf-catalog-limit](/quest/m2/msf-catalog-limit.md). moq-msf needs no note, since published 0.5.2 has the same limit. `@moq/msf` needs one, since published 0.3.1 has no byte limit: take it from that quest's PR Impact into the `js/msf` section, telling publishers to bring existing catalogs within 32 MiB before upgrading readers.
+- moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses would parse on 0.22. Decided 2026-12-01: forward-port a catalog size limit before the cut, by [#10101](https://github.com/moq-dev/moq/pull/10101). moq-msf needs no note, since published 0.5.2 has the same limit. `@moq/msf` needs one, since published 0.3.1 has no byte limit: take it from [#10101](https://github.com/moq-dev/moq/pull/10101)'s Impact into the `js/msf` section, telling publishers to bring existing catalogs within 32 MiB before upgrading readers.
 - moq-archive stays on the experimental 0.0.x line, so its section heading uses the next 0.0.x version, not 0.22.
 - moq-loc and @moq/loc: `## Unreleased` in moq-loc is empty; the cut writes the Missing note above (from #9924's Impact).

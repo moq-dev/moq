@@ -20,7 +20,7 @@ use kuic::{
 	connection::Error as ConnectionError,
 	endpoint::{ConnectionHandle, DatagramEvent, Received},
 };
-use moq_sock::udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
+use kuic_sock::udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc;
 use tracing::{Instrument, Span};
@@ -775,11 +775,11 @@ fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 }
 
 #[inline]
-fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
+fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 	match ecn {
-		moq_sock::udp::EcnCodepoint::Ect0 => kuic::EcnCodepoint::Ect0,
-		moq_sock::udp::EcnCodepoint::Ect1 => kuic::EcnCodepoint::Ect1,
-		moq_sock::udp::EcnCodepoint::Ce => kuic::EcnCodepoint::Ce,
+		kuic_sock::udp::EcnCodepoint::Ect0 => kuic::EcnCodepoint::Ect0,
+		kuic_sock::udp::EcnCodepoint::Ect1 => kuic::EcnCodepoint::Ect1,
+		kuic_sock::udp::EcnCodepoint::Ce => kuic::EcnCodepoint::Ce,
 	}
 }
 
@@ -1186,7 +1186,7 @@ struct PollProgress {
 mod tests {
 	use std::net::UdpSocket;
 
-	use moq_sock::udp::Transmit;
+	use kuic_sock::udp::Transmit;
 
 	use super::*;
 

@@ -19,7 +19,7 @@ use crate::quic::driver::runtime::{AsyncUdpSocket, wrap_udp_socket};
 use bytes::{Buf, Bytes};
 use kio::clock::{sleep, timeout};
 use kuic::RandomConnectionIdGenerator;
-use moq_sock::udp::RecvMeta;
+use kuic_sock::udp::RecvMeta;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
 	RootCertStore,
@@ -263,7 +263,7 @@ fn server_endpoint(config: server::Config, addr: SocketAddr) -> Result<Endpoint,
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
-	moq_sock::bind::udp(moq_sock::bind::Udp::new(addr))
+	kuic_sock::bind::udp(kuic_sock::bind::Udp::new(addr))
 }
 
 fn endpoint_with_config(transport_config: transport::Config) -> Endpoint {
@@ -418,7 +418,7 @@ impl AsyncUdpSocket for FailingSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		self.inner.try_send(transmit)
 	}
 
@@ -854,7 +854,7 @@ fn run_echo(args: EchoArgs) {
 			// Note for anyone modifying the platform support in this test:
 			// If `local_ip` gets available on additional platforms - which
 			// requires modifying this test - please update the list of supported
-			// platforms in the doc comment of `moq_sock::udp::RecvMeta::dst_ip`.
+			// platforms in the doc comment of `kuic_sock::udp::RecvMeta::dst_ip`.
 			if cfg!(target_os = "linux")
 				|| cfg!(target_os = "android")
 				|| cfg!(target_os = "freebsd")
@@ -2707,7 +2707,7 @@ impl AsyncUdpSocket for UnreachableSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		if self.outage.active.load(Ordering::SeqCst) {
 			self.outage.dropped.notify_one();
 			return Err(io::ErrorKind::NetworkUnreachable.into());
@@ -2869,7 +2869,7 @@ impl AsyncUdpSocket for ControlledSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		{
 			let mut output = self.output.lock().unwrap();
 			if output.blocked {

@@ -91,7 +91,7 @@ impl Version {
 	}
 
 	/// Every version this crate speaks, newest first, including the opt-in `-wip` drafts
-	/// that [`Versions::all`] leaves out.
+	/// that [`Versions::default`] leaves out.
 	pub const ALL: &'static [Version] = &ALL;
 
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -274,26 +274,6 @@ impl From<Vec<Version>> for coding::Versions {
 pub struct Versions(Vec<Version>);
 
 impl Versions {
-	/// All versions exposed by default.
-	///
-	/// `Lite07` is intentionally excluded: its wire format is still work-in-progress,
-	/// so it is not advertised until a caller opts in explicitly (e.g. a pinned
-	/// `version = ["moq-lite-07-wip"]`). An opt-in set that includes it negotiates normally.
-	/// `Draft23` is excluded the same way while its port is incomplete.
-	pub fn all() -> Self {
-		Self(
-			ALL.iter()
-				.filter(|version| {
-					!matches!(
-						version.0,
-						Draft::Lite(lite::Version::Lite07) | Draft::Ietf(ietf::Version::Draft23)
-					)
-				})
-				.copied()
-				.collect(),
-		)
-	}
-
 	/// Compute the unique ALPN strings needed for these versions.
 	pub fn alpns(&self) -> Vec<&'static str> {
 		let mut alpns = Vec::new();
@@ -332,9 +312,26 @@ impl Versions {
 	}
 }
 
+/// The stable versions, newest first.
+///
+/// `Lite07` is intentionally excluded: its wire format is still work-in-progress,
+/// so it is not advertised until a caller opts in explicitly (e.g. a pinned
+/// `version = ["moq-lite-07-wip"]`). An opt-in set that includes it negotiates normally.
+/// `Draft23` is excluded the same way while its port is incomplete. [`Version::ALL`]
+/// includes both.
 impl Default for Versions {
 	fn default() -> Self {
-		Self::all()
+		Self(
+			ALL.iter()
+				.filter(|version| {
+					!matches!(
+						version.0,
+						Draft::Lite(lite::Version::Lite07) | Draft::Ietf(ietf::Version::Draft23)
+					)
+				})
+				.copied()
+				.collect(),
+		)
 	}
 }
 
@@ -372,8 +369,8 @@ mod tests {
 		let newest = Version::lite(lite::Version::Lite06);
 		assert_eq!(newest.alpn(), "moq-lite-06");
 		assert!("moq-lite-06-wip".parse::<Version>().is_err());
-		assert_eq!(Versions::all().iter().next(), Some(&newest));
-		assert_eq!(Versions::all().alpns().first(), Some(&newest.alpn()));
+		assert_eq!(Versions::default().iter().next(), Some(&newest));
+		assert_eq!(Versions::default().alpns().first(), Some(&newest.alpn()));
 		assert_eq!(ALPNS.first(), Some(&newest.alpn()));
 	}
 
@@ -385,7 +382,7 @@ mod tests {
 		assert_eq!("moq-lite-07-wip".parse::<Version>(), Ok(wip));
 		assert!("moq-lite-07".parse::<Version>().is_err());
 
-		assert!(!Versions::all().contains(&wip));
+		assert!(!Versions::default().contains(&wip));
 		assert!(!ALPNS.contains(&wip.alpn()));
 		assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
 	}

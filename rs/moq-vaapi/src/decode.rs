@@ -8,9 +8,9 @@
 
 //! Thin VA-API H.264 and H.265 decoder built on the vendored libva binding.
 //!
-//! The mirror of [`crate::encode`]. It reuses the backend-agnostic bitstream
-//! layers (`codec::h264`, `codec::h265`) from
-//! discord/cros-codecs (BSD-3-Clause) for parameter set and slice parsing,
+//! The mirror of [`crate::encode`]. It parses H.264 parameter sets and slices
+//! with kodecs-h264, and reuses the backend-agnostic layers (`codec::h264`,
+//! `codec::h265`) from discord/cros-codecs (BSD-3-Clause) for H.265 parsing,
 //! reference marking, and DPB bumping, then drives libva directly rather than
 //! vendoring cros-codecs's generic multi-backend decoder framework. The
 //! per-picture and per-slice VA buffer population is ported from cros-codecs's
@@ -48,10 +48,6 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context as _};
 
 use crate::codec::h264::dpb::{Dpb, DpbEntry, DpbPicRefList, MmcoError, ReferencePicLists};
-use crate::codec::h264::parser::{
-	Level, MaxLongTermFrameIdx, Nalu, NaluType, Parser, Pps, Profile, RefPicListModification, Slice, SliceHeader,
-	SliceType, Sps,
-};
 use crate::codec::h264::picture::{Field, IsIdr, PictureData, Reference};
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
@@ -62,6 +58,10 @@ use crate::{
 	VAConfigAttribType, VAEntrypoint, VAProfile, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
 	VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420,
 	VA_SLICE_DATA_FLAG_ALL,
+};
+use kodecs_h264::{
+	Level, MaxLongTermFrameIdx, Nalu, NaluType, Parser, Pps, Profile, RefPicListModification, Slice, SliceHeader,
+	SliceType, Sps,
 };
 
 mod h265;
@@ -456,12 +456,9 @@ impl H264 {
 				NaluType::Pps => {
 					self.parser.parse_pps(&nalu).map_err(|e| anyhow!("parse PPS: {e}"))?;
 				}
-				NaluType::Slice
-				| NaluType::SliceDpa
-				| NaluType::SliceDpb
-				| NaluType::SliceDpc
-				| NaluType::SliceIdr
-				| NaluType::SliceExt => {
+				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
+				// layer decodes.
+				kind if kind.is_slice() => {
 					let slice = self
 						.parser
 						.parse_slice_header(nalu)
@@ -515,7 +512,8 @@ impl H264 {
 		let info = SequenceInfo::new(sps)?;
 		// C.4.5.3: the DPB limits follow the active SPS whether or not the VA
 		// state has to be rebuilt.
-		self.dpb.set_limits(sps.max_dpb_frames(), reorder_limit(sps));
+		self.dpb
+			.set_limits(info.max_dpb_frames, reorder_limit(sps, info.max_dpb_frames));
 
 		let format = Format {
 			codec: Codec::H264,
@@ -540,15 +538,15 @@ impl H264 {
 	/// Starts a picture: computes its order count, updates the DPB's picture
 	/// numbers, and hands the driver the picture parameters.
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<CurrentPicture> {
-		let pps = Rc::clone(
+		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
 		);
-		let sps = Rc::clone(&pps.sps);
+		let sps = Arc::clone(&pps.sps);
 		self.apply_sps(&sps)?;
 
-		if slice.nalu.header.idr_pic_flag {
+		if slice.nalu.header.idr_pic_flag() {
 			self.prev_ref_pic_info.frame_num = 0;
 		}
 
@@ -603,7 +601,7 @@ impl H264 {
 
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same SPS.
-		let pps = Rc::clone(
+		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
@@ -611,12 +609,12 @@ impl H264 {
 		if SequenceInfo::new(&pps.sps)? != SequenceInfo::new(&current.pps.sps)? {
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
-		current.pps = Rc::clone(&pps);
+		current.pps = Arc::clone(&pps);
 
 		let (list0, list1) = self.create_ref_pic_lists(&current.pic, &slice.header, &current.ref_pic_lists)?;
 		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
 
-		let slice_param = build_slice_param(&slice.header, slice.nalu.size, &list0, &list1, &pps.sps, &pps);
+		let slice_param = build_slice_param(&slice.header, slice.nalu.as_ref().len(), &list0, &list1, &pps.sps, &pps);
 		current.picture.add_buffer(create_buffer(context, slice_param)?);
 		current.picture.add_buffer(create_buffer(
 			context,
@@ -946,7 +944,7 @@ impl H264 {
 struct CurrentPicture {
 	pic: PictureData,
 	/// PPS active for the last slice seen.
-	pps: Rc<Pps>,
+	pps: Arc<Pps>,
 	/// Handle to the surface the driver renders into.
 	handle: Handle,
 	picture: Picture<crate::PictureNew, Handle>,
@@ -1032,7 +1030,7 @@ impl SequenceInfo {
 			bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
 			chroma_format_idc: sps.chroma_format_idc,
 			frame_mbs_only_flag: sps.frame_mbs_only_flag,
-			max_dpb_frames: sps.max_dpb_frames(),
+			max_dpb_frames: sps.max_dpb_frames().context("unknown H.264 level_idc")?,
 		})
 	}
 }
@@ -1134,11 +1132,14 @@ fn run(picture: Picture<crate::PictureNew, Handle>) -> anyhow::Result<()> {
 /// streams. An order count derived from `frame_num` (8.2.1.3) makes output
 /// order decoding order, so such a stream reorders nothing whatever its VUI
 /// says. A limit past the DPB size is out of range, and the DPB size bounds it.
-fn reorder_limit(sps: &Sps) -> usize {
+fn reorder_limit(sps: &Sps, max_dpb_frames: usize) -> usize {
 	if sps.pic_order_cnt_type == 2 {
 		return 0;
 	}
-	(sps.max_num_order_frames() as usize).min(sps.max_dpb_frames())
+	// The inference without a VUI limit is the DPB size.
+	sps.max_num_reorder_frames()
+		.map_or(max_dpb_frames, |frames| frames as usize)
+		.min(max_dpb_frames)
 }
 
 /// Exports a decoded surface as a DRM PRIME descriptor, copying nothing.
@@ -1303,6 +1304,7 @@ fn va_profile(sps: &Sps) -> anyhow::Result<VAProfile::Type> {
 		// The bit depth and chroma format are checked separately, so a High10 or
 		// High422 SPS only reaches here when its samples are 8-bit 4:2:0.
 		Profile::High | Profile::High10 | Profile::High422P => VAProfile::VAProfileH264High,
+		other => bail!("unsupported H.264 profile {other:?}"),
 	})
 }
 
@@ -1646,7 +1648,7 @@ fn build_pic_param(
 		sps.mb_adaptive_frame_field_flag as u32,
 		sps.direct_8x8_inference_flag as u32,
 		// See A.3.3.2.
-		(sps.level_idc >= Level::L3_1) as u32,
+		(sps.level_idc >= Level::L3_1 as u8) as u32,
 		sps.log2_max_frame_num_minus4 as u32,
 		sps.pic_order_cnt_type as u32,
 		sps.log2_max_pic_order_cnt_lsb_minus4 as u32,
@@ -1804,6 +1806,8 @@ mod tests {
 			chroma_format_idc: 1,
 			pic_width_in_mbs_minus1: 19,
 			pic_height_in_map_units_minus1: 14,
+			// The DPB size comes from the level, and `Default` leaves `level_idc` at 0, which names none.
+			level_idc: Level::L3 as u8,
 			..Default::default()
 		}
 	}
@@ -2004,7 +2008,7 @@ mod tests {
 
 	#[test]
 	fn maximum_progressive_height_does_not_overflow_va_parameters() {
-		let sps = Rc::new(Sps {
+		let sps = Arc::new(Sps {
 			pic_height_in_map_units_minus1: u16::MAX,
 			..progressive_sps()
 		});
@@ -2014,7 +2018,7 @@ mod tests {
 			VA_INVALID_ID,
 			&Dpb::default(),
 			&sps,
-			&crate::codec::h264::parser::PpsBuilder::new(Rc::clone(&sps)).build(),
+			&kodecs_h264::PpsBuilder::new(Arc::clone(&sps)).build(),
 		);
 		let BufferType::PictureParameter(PictureParameter::H264(params)) = params else {
 			panic!("expected H.264 picture parameters");
@@ -2225,14 +2229,14 @@ mod tests {
 	#[test]
 	fn the_reorder_limit_follows_the_sps() {
 		let sps = || Sps {
-			level_idc: Level::L3,
+			level_idc: Level::L3 as u8,
 			max_num_ref_frames: 1,
 			..progressive_sps()
 		};
 		// 8100 macroblocks over 300 per picture, capped at 16.
-		assert_eq!(sps().max_dpb_frames(), 16);
+		assert_eq!(sps().max_dpb_frames(), Some(16));
 		assert_eq!(
-			reorder_limit(&sps()),
+			reorder_limit(&sps(), 16),
 			16,
 			"without a VUI, the inference is the DPB size"
 		);
@@ -2244,18 +2248,26 @@ mod tests {
 		declared.vui_parameters.bitstream_restriction_flag = true;
 		declared.vui_parameters.max_num_reorder_frames = 0;
 		declared.vui_parameters.max_dec_frame_buffering = 1;
-		assert_eq!(reorder_limit(&declared), 0, "the VUI's limit applies");
+		assert_eq!(
+			reorder_limit(&declared, declared.max_dpb_frames().unwrap()),
+			0,
+			"the VUI's limit applies"
+		);
 
 		declared.vui_parameters.max_num_reorder_frames = 5;
 		declared.vui_parameters.max_dec_frame_buffering = 2;
-		assert_eq!(reorder_limit(&declared), 2, "the DPB size bounds the VUI's limit");
+		assert_eq!(
+			reorder_limit(&declared, declared.max_dpb_frames().unwrap()),
+			2,
+			"the DPB size bounds the VUI's limit"
+		);
 
 		let derived = Sps {
 			pic_order_cnt_type: 2,
 			..sps()
 		};
 		assert_eq!(
-			reorder_limit(&derived),
+			reorder_limit(&derived, 16),
 			0,
 			"an order count from frame_num reorders nothing"
 		);
