@@ -28,5 +28,5 @@ new crate name. Wire: none.
 - Maintainer (action): add kodecs-nvenc's crates.io trusted publisher
   (repository moq-dev/kodecs, workflow `release.yml`, environment `publish`).
   kodecs-nvenc 0.1.0 is on crates.io, published with a token, so its next
-  release needs this; crates.io settings need the owner's login, so no agent
-  can do it. Check: https://crates.io/crates/kodecs-nvenc/settings lists it.
+  release needs this; crates.io settings need the owner's login (an agent can
+  drive the maintainer's browser). Check: https://crates.io/crates/kodecs-nvenc/settings lists it.
