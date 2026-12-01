@@ -1872,11 +1872,11 @@ class Reader implements ResumeSource {
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
 		const owed: DropRun[] = [];
+		// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
 		for (const run of start < end ? hooks.settledDrops(serving.sub, start, end) : [])
-			// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
 			if (!routeFailed(run.error))
 				for (const gap of delivered.gaps(run.start, run.end))
-				for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
+					for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
 		return owed;
 	}
 
