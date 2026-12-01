@@ -22,8 +22,9 @@ What remains:
 
 Public API: `moq-nvenc` is replaced by `kodecs-nvenc`. Its API matches this
 repository's last in-tree moq-nvenc; against the published moq-nvenc 0.1.2 it
-also carries moq-dev/moq#9363's breaks, listed in kodecs-nvenc's
-[MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md).
+also carries moq-dev/moq#9363's and moq-dev/moq#8693's breaks, listed in kodecs-nvenc's
+[MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md),
+and moq-dev/moq#8461's dropped Windows support, which the 0.22 release notes carry.
 Wire: none.
 
 ## Waiting

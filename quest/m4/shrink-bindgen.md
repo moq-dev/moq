@@ -16,7 +16,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 Implementation guidance:
 
 - **`rs/moq-vaapi`**: `mod bindings` is private in `rs/moq-vaapi/src/lib.rs` with only 12 explicit `pub use bindings::{...}` items, so allowlisting `libva.rs` is non-breaking. Add explicit `--allowlist-function`, `--allowlist-type`, and `--allowlist-var` flags in `rs/moq-vaapi/bindgen.sh` matching every symbol used by `moq-vaapi` and those 12 public re-exports, regenerate `rs/moq-vaapi/src/bindings/libva.rs`, and preserve the existing 32/64-bit VPP struct layout handling and `dlopen` `Va` struct.
-- Update [audit-code](/quest/m3/audit-code.md)'s 2026-11-11 vendored-surface baseline note to reflect that `moq-vaapi`'s generated `libva.rs` bindings are allowlisted to used symbols rather than full upstream headers (leaving `moq-nvenc::sys` intact).
+- Update [audit-code](/quest/m3/audit-code.md)'s 2026-11-11 vendored-surface baseline note to reflect that `moq-vaapi`'s generated `libva.rs` bindings are allowlisted to used symbols rather than full upstream headers (leaving `kodecs_nvenc::sys` intact).
 - Validate on Linux (and cross-check where applicable) with `just check`, `just rs api-diff` (confirming zero public API changes in `moq-vaapi`), and `moq-vaapi` / `moq-video` tests, and report before/after line counts in `## Validation`.
 
 Public API: none. Wire: none.
