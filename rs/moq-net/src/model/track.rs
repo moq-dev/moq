@@ -2420,11 +2420,12 @@ impl TrackState {
 	}
 
 	/// Give up `run`, which this track's own publisher never produced, skipped, or dropped, with
-	/// `hole`, except that a skip is a not-found drop inside `dropped_span`.
+	/// `hole`, except inside `dropped_span`, where it is a not-found drop whatever `hole` says: a
+	/// fill's drop there the cache forgot keeps the verdict it had.
 	fn settle_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
-		let lost = match (hole, &self.dropped_span) {
-			(Hole::Skip, Some(span)) => span.start.max(run.start)..span.end.min(run.end),
-			_ => run.end..run.end,
+		let lost = match &self.dropped_span {
+			Some(span) => span.start.max(run.start)..span.end.min(run.end),
+			None => run.end..run.end,
 		};
 		if lost.is_empty() {
 			self.give_up_run(run, hole);
@@ -40367,6 +40368,29 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn an_append_keeps_a_fill_drop_the_cache_forgot() {
+		let producer = fill_dropped_below_five();
+		producer.append_key(8).unwrap().finish().unwrap();
+		assert_eq!(
+			drops_of(&producer),
+			[(0..5, Hole::drop(StreamError::NotFound)), (6..8, Hole::Skip)]
+		);
+
+		// A head drop with another error keeps the fill's not-found verdict too.
+		let producer = fill_dropped_below_five();
+		producer.drop_to(10, StreamError::Cancel);
+		assert_eq!(
+			drops_of(&producer),
+			[
+				(0..5, Hole::drop(StreamError::NotFound)),
+				(6..10, Hole::drop(StreamError::Cancel))
+			]
+		);
+	}
+
+	/// A track whose fill dropped keys 0..5 below a created group 5, with the cache having
+	/// forgotten that drop.
+	#[cfg(feature = "async")]
+	fn fill_dropped_below_five() -> Producer {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		dynamic
@@ -40384,15 +40408,17 @@ mod test {
 		assert_eq!(groups, 0..5);
 		fill.drop_groups(groups);
 		producer.modify().unwrap().drops.remove(0..5);
-		producer.append_key(8).unwrap().finish().unwrap();
-		let drops: Vec<_> = producer
-			.state
-			.read()
+		producer
+	}
+
+	#[cfg(feature = "async")]
+	fn drops_of(producer: &Producer) -> Vec<(ops::Range<u64>, Hole)> {
+		let state = producer.state.read();
+		state
 			.drops
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
-			.collect();
-		assert_eq!(drops, [(0..5, Hole::drop(StreamError::NotFound)), (6..8, Hole::Skip)]);
+			.collect()
 	}
 
 	/// A skip is final: creating or filling a group at a key an append or `skip_groups`

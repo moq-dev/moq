@@ -3219,11 +3219,11 @@ export class Producer {
 		if (span) this.#droppedSpan = span.end > end ? { start: max(span.start, end), end: span.end } : undefined;
 	}
 
-	// Give up `[start, end)` with `hole`, except that a skip is a not-found drop inside
-	// `#droppedSpan`. Mirrors the Rust `TrackState::settle_run`.
+	// Give up `[start, end)` with `hole`, except inside `#droppedSpan`, where it is a not-found
+	// drop whatever `hole` says. Mirrors the Rust `TrackState::settle_run`.
 	#settleRun(start: bigint, end: bigint, hole: Hole): void {
 		const span = this.#droppedSpan;
-		const lost = hole.skip && span ? { start: max(span.start, start), end: min(span.end, end) } : undefined;
+		const lost = span ? { start: max(span.start, start), end: min(span.end, end) } : undefined;
 		if (lost === undefined || lost.start >= lost.end) {
 			this.#drop(start, end, hole);
 			return;
