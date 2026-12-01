@@ -8,7 +8,7 @@ Non-goals: the other three wire-invariant families (sibling quests in this epic)
 
 ## Plan
 
-Waits on moq-net-publisher-accounting ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) per the epic's 2026-11-30 split and on [group-skip-and-drop](/quest/m2/group-skip-and-drop/README.md) (decided 2026-11-30): `#9961` rewrites the cache-parity code (`Holdings::containing()`, `TrackState::reached_end()`, `TrackState::owed()`, `Cursor::passes()`, and `src/model/track/{hole,miss,fill}.rs`), and `group-skip-and-drop` removes per-group error tombstones and splits `lite-07-wip` `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD`, so proving after both avoids proving code about to change.
+Waited on moq-net-publisher-accounting (landed in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) per the epic's 2026-11-30 split, and still waits on [group-skip-and-drop](/quest/m2/group-skip-and-drop/README.md) (decided 2026-11-30): `#9961` rewrites the cache-parity code (`Holdings::containing()`, `TrackState::reached_end()`, `TrackState::owed()`, `Cursor::passes()`, and `src/model/track/{hole,miss,fill}.rs`), and `group-skip-and-drop` removes per-group error tombstones and splits `lite-07-wip` `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD`, so proving after both avoids proving code about to change.
 
 Scope: `src/ledger.rs`, `src/model/track/{hole,miss,fill,held}.rs`, `src/model/cache.rs`, and the cache-facing parts of `src/model/track.rs`. Follow the epic's [shared decisions and guidance](/quest/m2/lite07-wire-invariants/README.md) (tools, counterexample handling, `kio::model`/Verus setup).
 

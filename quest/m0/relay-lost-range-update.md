@@ -12,7 +12,7 @@ edit may still fold into a later one, as long as the folded result keeps every r
 wanted.
 
 Non-goals: a downstream app's workaround, and cache parity between a warmed copy and a cold one
-([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) owns that).
+(landed in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)).
 
 ## Plan
 
