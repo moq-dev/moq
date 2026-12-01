@@ -434,5 +434,12 @@ writing backwards timestamps since [moq-dev/moq#9794](https://github.com/moq-dev
 lite-07 `below the start: got {3,4}`, dropped as a one-night failure after 10 of 10 local passes
 at `f7684041f5` (re-check if it repeats).
 
+Triaged 2026-11-30 (agent, run unattended), scheduled run
+[46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564) (`87254a8bf0`): only the harness step failed,
+`open-gop.browser.ts`'s `Decoding error.` The fixture's `appendGroup`, added in
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848), declared the recorded gap before a created group skipped,
+which reaches the player since [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968) keeps route skips on the
+logical track (fixed in [moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)).
+
 Public API: none. Wire: none.
 
