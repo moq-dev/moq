@@ -27,10 +27,10 @@ use moq_net::clock::Instant;
 use moq_net::origin;
 use moq_net::transport::Wire;
 use srt_tokio::access::{AccessControlList, ConnectionMode, RejectReason, StandardAccessControlEntry};
-use srt_tokio::options::{PacketCount, SocketOptions, StreamId};
+use srt_tokio::options::{KeySize, PacketCount, SocketOptions, StreamId};
 use srt_tokio::{ConnectionRequest, SocketStatistics, SrtIncoming, SrtListener, SrtSocket};
 
-use crate::{Program, Result};
+use crate::{Error, Passphrase, Program, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +334,29 @@ struct Pending {
 	latency: Duration,
 }
 
+impl Pending {
+	/// Complete the handshake, encrypting with `passphrase` when there is one. Fails, and the
+	/// caller is refused, when the caller's encryption does not match.
+	async fn accept(self, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
+		let key_size = self.request.key_size();
+		let keys = match passphrase {
+			Some(passphrase) => Some(passphrase.key_settings(key_size)?),
+			// srt-protocol panics accepting an encrypted caller without a passphrase, so one that
+			// advertises its key size is refused here. A caller advertising none (libsrt without
+			// `pbkeylen`) is indistinguishable from a plaintext one until the panic.
+			None if key_size != KeySize::Unspecified => {
+				let unsecure = RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure);
+				if let Err(err) = self.request.reject(unsecure).await {
+					tracing::debug!(peer = %self.peer, %err, "failed to send SRT rejection");
+				}
+				return Err(Error::Encrypted);
+			}
+			None => None,
+		};
+		Ok(self.request.accept(keys).await?)
+	}
+}
+
 /// What an accepted SRT connection wants: to contribute media ([`Publish`]) or to
 /// view it ([`Play`]).
 ///
@@ -419,15 +442,17 @@ impl Publish {
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
-		let mut socket = self.0.request.accept(None).await?;
-		tracing::info!(peer = %self.0.peer, path = %import.broadcast, "SRT publish accepted");
 		let Import {
 			publisher,
 			broadcast,
 			ingest,
 			program,
 			wire,
+			passphrase,
 		} = import;
+		let peer = self.0.peer;
+		let mut socket = self.0.accept(passphrase.as_ref()).await?;
+		tracing::info!(%peer, path = %broadcast, encrypted = passphrase.is_some(), "SRT publish accepted");
 		let tracking = track(&mut socket, wire);
 		settled(
 			tracking,
@@ -481,11 +506,13 @@ impl Play {
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
 	pub async fn accept(self, export: Export<'_>) -> Result<()> {
-		let mut socket = self.0.request.accept(None).await?;
+		let (peer, latency) = (self.0.peer, self.0.latency);
+		let mut socket = self.0.accept(export.passphrase.as_ref()).await?;
 		let tracking = track(&mut socket, export.wire.clone());
-		tracing::info!(peer = %self.0.peer, path = %export.broadcast, "SRT play accepted");
+		let encrypted = export.passphrase.is_some();
+		tracing::info!(%peer, path = %export.broadcast, encrypted, "SRT play accepted");
 		let options = crate::ts::Options {
-			latency: self.0.latency,
+			latency,
 			follow: export.follow,
 			stitch: export.stitch,
 		};
@@ -523,6 +550,9 @@ pub struct Import<'a> {
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake.
+	pub passphrase: Option<Passphrase>,
 }
 
 impl<'a> Import<'a> {
@@ -535,6 +565,7 @@ impl<'a> Import<'a> {
 			ingest: moq_mux::Ingest::default(),
 			program: None,
 			wire: Wire::new(),
+			passphrase: None,
 		}
 	}
 }
@@ -560,6 +591,9 @@ pub struct Export<'a> {
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake.
+	pub passphrase: Option<Passphrase>,
 }
 
 impl<'a> Export<'a> {
@@ -571,6 +605,7 @@ impl<'a> Export<'a> {
 			follow: Duration::ZERO,
 			stitch: false,
 			wire: Wire::new(),
+			passphrase: None,
 		}
 	}
 }
@@ -1327,6 +1362,7 @@ mod tests {
 				follow,
 				stitch,
 				wire: Wire::new(),
+				passphrase: None,
 			})
 			.await
 		});
@@ -1498,5 +1534,121 @@ mod tests {
 		assert!(parse_stream_id(None).is_none());
 		assert!(parse("").is_none());
 		assert!(parse("#!::").is_none());
+	}
+
+	const PASSPHRASE: &str = "correct horse battery";
+
+	/// Dial `server` with `caller` while it accepts the play with `passphrase`, handing back both
+	/// handshakes. Driven inline, as dial's rejection tests are, so the listener outlives a refusal.
+	async fn handshake(
+		server: &mut Server,
+		passphrase: Option<&str>,
+		caller: srt_tokio::SrtSocketBuilder,
+	) -> (Result<SrtSocket>, std::io::Result<SrtSocket>) {
+		let addr = server.local_addr();
+		let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
+		let handshakes = async {
+			tokio::join!(
+				async {
+					let Some(Request::Play(play)) = server.accept().await else {
+						panic!("m=request must create a play request");
+					};
+					play.0.accept(passphrase.as_ref()).await
+				},
+				caller.call(addr, Some("#!::r=encrypted,m=request")),
+			)
+		};
+		kio::clock::timeout(Duration::from_secs(10), handshakes)
+			.await
+			.expect("the SRT handshake hung")
+	}
+
+	/// TSBPD holds every payload for the negotiated latency, so a short one keeps these quick.
+	const LATENCY: Duration = Duration::from_millis(50);
+
+	async fn loopback() -> Server {
+		kio::clock::host_time(); // real SRT sockets
+		Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap()
+	}
+
+	/// The reason a refused caller saw.
+	fn refusal(caller: std::io::Result<SrtSocket>) -> RejectReason {
+		let err = match caller {
+			Ok(_) => panic!("a refused SRT caller connected"),
+			Err(err) => err,
+		};
+		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+		match err
+			.get_ref()
+			.and_then(|err| err.downcast_ref::<srt_protocol::protocol::pending_connection::ConnectionReject>())
+		{
+			Some(srt_protocol::protocol::pending_connection::ConnectionReject::Rejected(reason)) => *reason,
+			other => panic!("not a rejection: {other:?}"),
+		}
+	}
+
+	/// A caller with the passphrase connects, and what it receives was decrypted with it,
+	/// whether it advertises its key size or leaves it to the listener as libsrt does by default.
+	#[tokio::test]
+	async fn a_passphrase_encrypts_the_connection() {
+		let mut server = loopback().await;
+		for key_size in [0, 16, 32] {
+			let caller = SrtSocket::builder().latency(LATENCY).encryption(key_size, PASSPHRASE);
+			let (sender, receiver) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+			let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
+			sender
+				.send((kio::clock::now().into_std(), Bytes::from_static(b"plaintext")))
+				.await
+				.unwrap();
+			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
+				.await
+				.expect("the encrypted payload never arrived")
+				.expect("the connection closed")
+				.unwrap();
+			assert_eq!(payload.as_ref(), b"plaintext", "key size {key_size}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_caller_without_the_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), SrtSocket::builder()).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_wrong_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(0, "the wrong passphrase");
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::BadSecret)
+		);
+	}
+
+	/// srt-protocol panics accepting an encrypted caller without a passphrase, taking the listener
+	/// down. One that advertises its key size is refused before that, and the listener keeps serving.
+	#[tokio::test]
+	async fn an_encrypted_caller_is_refused_without_a_passphrase() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(16, PASSPHRASE);
+		let (accepted, caller) = handshake(&mut server, None, caller).await;
+		assert!(matches!(accepted, Err(Error::Encrypted)));
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+
+		let (accepted, caller) = handshake(&mut server, None, SrtSocket::builder()).await;
+		accepted.expect("the listener stopped serving");
+		caller.expect("a plaintext caller connects");
 	}
 }
