@@ -24,18 +24,17 @@ Decided 2026-12-01 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
 every kodecs crate to `kodecs-<codec>` before it is published, then lift the
 publish hold (rejected: keeping `kopus`'s published name; other naming
-schemes). The new crates start at 0.1.0 under their new names. The decision
-also gives `kopus`, which it took as already published from this repository, a
-final pointer release naming `kodecs-opus`, like the `moq-v4l` and `moq-nvenc`
-pointers; no agent publishes that pointer until the open item below settles.
-Each move still
+schemes). The new crates start at 0.1.0 under their new names. Each move still
 lands by admin merge with a merge commit. The hold lasts until the renamed
 crates are ready; publish nothing before then. The decisions below predate the
 rename and keep the old names; each child quest keeps its file and branch name.
-Open (maintainer): `kopus` is not on crates.io (checked 2026-12-01: crates.io
-has no `kopus`, and `rs/kopus/CHANGELOG.md` has only `[Unreleased]`), so its
-pointer release would first-publish a name only to retire it. Recommended:
-publish Opus only as `kodecs-opus`, with no `kopus` pointer.
+
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10050#issuecomment-7299794740): ✅ no
+`kopus` pointer release: `kopus` was never published (crates.io has no
+`kopus`), so Opus ships first as `kodecs-opus`. This supersedes the pointer
+part of the rename decision above (rejected: publishing a `kopus`
+placeholder to reserve the name).
 
 | Old name | New name | Child |
 |---|---|---|
