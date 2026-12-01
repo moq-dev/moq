@@ -38,16 +38,6 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   settings. Deleting encryption, above, assumed `moq-srt` never set a
   passphrase; the maintainer's 2026-12-01 decision to encrypt per
   connection is the newer one.
-- Panics to fix, each reachable by any caller and each taking the whole
-  listener down (every connection on it, not just the caller's), found
-  adding encryption: accepting an encrypted caller without a passphrase
-  (`hsv5.rs`, "expected no secrets") when it advertises no key size, as
-  libsrt does without `pbkeylen`, which `moq-srt` cannot tell from a
-  plaintext caller; a key size other than the advertised one ("Key size
-  mismatch", which `moq-srt` avoids by keying at the caller's size); and,
-  by reading, a handshake config extension other than a stream id, such as
-  a congestion or packet filter one ("Implement other kinds"). Each becomes
-  a refusal.
 - m3: [link health](/quest/m3/srt-link-health.md),
   [SRT on the shared socket](/quest/m3/one-port/srt-demux.md), and the
   [rate handle](/quest/m3/srt-rate-handle.md) build on it.
