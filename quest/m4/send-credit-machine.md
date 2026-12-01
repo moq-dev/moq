@@ -4,7 +4,7 @@
 
 moq-net's send credit (`rs/moq-net/src/transport/open.rs` and its cursor)
 becomes a pure `StateMachine` that the I/O code drives. Its `cargo test` runs
-kio's exhaustive BFS and liveness checker over the machine, checks `SendCredit.tla`'s
+kio's exhaustive BFS checker and `kla::live`'s liveness checker over the machine, checks `SendCredit.tla`'s
 invariants and `PROPERTIES`, asserts TLC's distinct-state count on all five configs in
 `rs/moq-net/verify/credit/` (`SendCredit`, `SendCreditPriority`,
 `SendCreditStreams`, `SendCreditLive`, `SendCreditMixed`), and retires `SendCredit.tla`
@@ -47,3 +47,7 @@ Guidance from kio#26's report:
 Liveness (`SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs, before `SendCredit.tla` retires) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
 
 Public API: none. Wire: none.
+
+## Waiting
+
+- Maintainer: this quest's liveness checks need `kla::live` from kixel-ai/rust2's `kla` crate, which moq cannot use yet; settle the open decision on how moq takes `kla` under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting` before starting.

@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kio::model` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
+`moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure machines checked in `cargo nextest` (safety with `kio::model`, liveness with `kla::live`, and and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
 
 Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); no new TLA+ models; coordinate with [resume-track-consolidation](/quest/m3/resume-track-consolidation.md) and [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating their refactors.
 
@@ -20,7 +20,7 @@ Carried forward from deleted `quest/m3/verify-failover-source-closure.md` (cause
 Implicit invariants to extract and check beyond existing `.tla` rules:
 - Ordered reads, budgets/expiry, range edits, drops, refusals, caps, and multi-route group provenance across switches (the exact paths that historically caused multi-PR patch chains).
 - Copy retention, backfill boundaries, and `Ended` / track-finish ordering under concurrent route loss and recovery.
-- Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kio::model` liveness checking replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
+- Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kla::live` liveness checking replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
 
 Liveness (`ResumeReader.tla`'s `PROPERTIES` and failover/recovery) is checked with `kla::live`, the fairness-based checker in kixel-ai/rust2's `kla` crate, moq's model checker moved out of `kio::model`. How moq takes `kla` is an open decision under [formal-invariants](/quest/m4/formal-invariants/README.md)'s `## Waiting`.
 
