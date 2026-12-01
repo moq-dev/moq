@@ -85,7 +85,7 @@ fn answer_from(endpoint: &mut Endpoint, remote: SocketAddr, now: Instant, packet
 			endpoint.ignore(incoming);
 			Answer::NewConnection
 		}
-		Some(DatagramEvent::ConnectionEvent(..) | DatagramEvent::PathEvent(..)) => panic!("no connection exists"),
+		Some(DatagramEvent::ConnectionEvent(..)) => panic!("no connection exists"),
 	}
 }
 
@@ -454,7 +454,10 @@ fn cid_issuance_stops_before_the_space_is_held() {
 	let Some(event) = pair.server.endpoint.handle_event(ch, event) else {
 		panic!("expected identifiers");
 	};
-	let ConnectionEventInner::NewIdentifiers(_, ids, _) = event.0 else {
+	let ConnectionEventInner::Other(event) = event.0 else {
+		panic!("expected identifiers");
+	};
+	let crate::shared::OtherEvent::NewIdentifiers(_, ids, _) = *event else {
 		panic!("expected identifiers");
 	};
 	// 256 IDs, an eighth held in reserve

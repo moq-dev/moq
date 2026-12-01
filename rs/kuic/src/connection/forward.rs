@@ -188,23 +188,6 @@ impl Connection {
 		}
 	}
 
-	/// Process a datagram the `Endpoint` routed to a path other than path 0, which only a
-	/// connection that negotiated multipath has
-	pub fn handle_path_event(&mut self, event: crate::shared::PathEvent) {
-		// A one-path connection issued no connection ID for another path, so one is a peer's
-		// guess, as is one for a path ID the endpoint no longer holds
-		let Inner::Many(c) = &mut self.inner else {
-			return;
-		};
-		let crate::shared::PathDatagram {
-			path,
-			local_ip,
-			datagram,
-		} = *event.0;
-		let promoted = c.handle_datagram(path, local_ip, datagram);
-		debug_assert!(promoted.is_none(), "the handshake runs on path 0");
-	}
-
 	/// Move the connection to the many-path route, whose packet just completed the handshake, and
 	/// hand it the rest of that packet's datagram
 	#[cold]

@@ -1,7 +1,7 @@
 //! The endpoint: one socket's connection routing, and how connections are dialed and accepted.
 
 use std::{
-	collections::{HashMap, hash_map},
+	collections::HashMap,
 	convert::TryFrom,
 	fmt, mem,
 	net::{IpAddr, SocketAddr},
@@ -35,7 +35,7 @@ use crate::{
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner, IssuedCid, PathDatagram, PathEvent,
+		EndpointEventInner, IssuedCid, OtherEvent, PathDatagram,
 	},
 	token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
 	transport,
@@ -230,9 +230,10 @@ impl Endpoint {
 	///
 	/// A response the endpoint sends itself is written to `buf` and described by the
 	/// [`DatagramEvent::Response`].
-	// Out of line: inlined into a driver's loop, it raised the send rows' instruction-cache misses
-	// 40% to 60% (`send_write_size`, counted) and saved the routing rows nothing
-	#[inline(never)]
+	// Inline, as a driver's loop builds the event in place, for the usual datagram: one routed
+	// by a connection ID of path 0. Anything else is handled out of line by
+	// [`Self::handle_rest`], which keeps the inline part small.
+	#[inline]
 	pub fn handle(&mut self, now: Instant, received: Received, buf: &mut Vec<u8>) -> Option<DatagramEvent> {
 		let Received {
 			remote,
@@ -243,24 +244,48 @@ impl Endpoint {
 		} = received;
 		// Partially decode packet or short-circuit if unable
 		let datagram_len = data.len();
-		let mut event = match PartialDecode::new(
+		let (first_decode, remaining) = match PartialDecode::new(
 			data,
 			&FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
 			self.config.grease_quic_bit,
 		) {
-			Ok((first_decode, remaining)) => DatagramConnectionEvent {
-				now,
-				arrival,
-				remote,
-				ecn,
-				first_decode,
-				remaining,
-			},
-			Err(PacketDecodeError::UnsupportedVersion {
+			Ok(decoded) => decoded,
+			Err(error) => return self.undecodable(error, datagram_len, remote, local_ip, buf),
+		};
+		let event = DatagramConnectionEvent {
+			now,
+			arrival,
+			remote,
+			ecn,
+			first_decode,
+			remaining,
+		};
+		match self.index.get(&event.first_decode) {
+			Some(RouteDatagramTo::Connection(ch)) => Some(DatagramEvent::ConnectionEvent(
+				ch,
+				ConnectionEvent(ConnectionEventInner::Datagram(event)),
+			)),
+			route => self.handle_rest(route, event, FourTuple { remote, local_ip }, datagram_len, buf),
+		}
+	}
+
+	/// Answer a datagram whose header does not decode
+	#[cold]
+	#[inline(never)]
+	fn undecodable(
+		&mut self,
+		error: PacketDecodeError,
+		datagram_len: usize,
+		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
+		buf: &mut Vec<u8>,
+	) -> Option<DatagramEvent> {
+		match error {
+			PacketDecodeError::UnsupportedVersion {
 				src_cid,
 				dst_cid,
 				version,
-			}) => {
+			} => {
 				if self.server_config.is_none() {
 					debug!("dropping packet with unsupported version");
 					return None;
@@ -299,19 +324,34 @@ impl Endpoint {
 					local: None,
 				}));
 			}
-			Err(e) => {
-				trace!("malformed header: {}", e);
-				return None;
+			error => {
+				trace!("malformed header: {}", error);
+				None
 			}
-		};
+		}
+	}
 
-		let addresses = FourTuple { remote, local_ip };
+	/// Handle a datagram [`Self::handle`] did not route inline: one for a connection attempt,
+	/// another path of a connection, or no connection at all
+	#[inline(never)]
+	fn handle_rest(
+		&mut self,
+		route: Option<RouteDatagramTo>,
+		mut event: DatagramConnectionEvent,
+		addresses: FourTuple,
+		datagram_len: usize,
+		buf: &mut Vec<u8>,
+	) -> Option<DatagramEvent> {
+		let now = event.now;
 		let dst_cid = event.first_decode.dst_cid();
-
-		if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
+		let found = match route {
+			Some(route) => Some(Found::from(route)),
+			None => self.index.find(&addresses, &event.first_decode),
+		};
+		if let Some(found) = found {
 			// Handle packet on existing connection
-			match route_to {
-				RouteDatagramTo::Incoming(incoming_idx) => {
+			match found {
+				Found::Incoming(incoming_idx) => {
 					let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
 					let config = &incoming_buffer.server_config;
 					let size = buffered_size(datagram_len);
@@ -333,18 +373,19 @@ impl Endpoint {
 
 					None
 				}
-				// Each arm builds its whole event, so path 0's is written straight to the caller
-				RouteDatagramTo::Connection(ch) => Some(DatagramEvent::ConnectionEvent(
+				Found::Connection(ch, PathId::ZERO) => Some(DatagramEvent::ConnectionEvent(
 					ch,
 					ConnectionEvent(ConnectionEventInner::Datagram(event)),
 				)),
-				RouteDatagramTo::Path(ch, path) => Some(DatagramEvent::PathEvent(
+				Found::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
 					ch,
-					PathEvent(Box::new(PathDatagram {
-						path,
-						local_ip,
-						datagram: event,
-					})),
+					ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::PathDatagram(
+						PathDatagram {
+							path,
+							local_ip: addresses.local_ip,
+							datagram: event,
+						},
+					)))),
 				)),
 			}
 		} else if event.first_decode.initial_header().is_some() {
@@ -503,7 +544,7 @@ impl Endpoint {
 		for _ in 0..num {
 			// Fewer IDs than asked for leave the peer with fewer to migrate to, which beats none left
 			// for the connections still to start.
-			let Some(id) = self.new_cid(RouteDatagramTo::connection(ch, path)) else {
+			let Some(id) = self.new_path_cid(ch, path) else {
 				break;
 			};
 			let issued = self.path_meta(ch, path);
@@ -517,12 +558,35 @@ impl Endpoint {
 				reset_token: ResetToken::new(&*self.config.reset_key, id),
 			});
 		}
-		ConnectionEvent(ConnectionEventInner::NewIdentifiers(path, ids, now))
+		ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::NewIdentifiers(
+			path, ids, now,
+		))))
 	}
 
 	/// Generate and reserve a local connection ID, or `None` once the generator's space is nearly
 	/// held, where finding a free one could take arbitrarily long
 	fn new_cid(&mut self, route_to: RouteDatagramTo) -> Option<ConnectionId> {
+		let cid = self.unused_cid()?;
+		if !cid.is_empty() {
+			self.index.connection_ids.insert(cid, route_to);
+		}
+		Some(cid)
+	}
+
+	/// A new CID routing to `path` of connection `ch`
+	fn new_path_cid(&mut self, ch: ConnectionHandle, path: PathId) -> Option<ConnectionId> {
+		if path == PathId::ZERO {
+			return self.new_cid(RouteDatagramTo::Connection(ch));
+		}
+		let cid = self.unused_cid()?;
+		if !cid.is_empty() {
+			self.index.path_cids.insert(cid, (ch, path));
+		}
+		Some(cid)
+	}
+
+	/// A CID no path of any connection holds, unless they are all spoken for
+	fn unused_cid(&mut self) -> Option<ConnectionId> {
 		if self.cids_full() {
 			return None;
 		}
@@ -533,9 +597,8 @@ impl Endpoint {
 				debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
 				return Some(cid);
 			}
-			if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
-				e.insert(route_to);
-				break Some(cid);
+			if !self.index.connection_ids.contains_key(&cid) && !self.index.path_cids.contains_key(&cid) {
+				return Some(cid);
 			}
 		}
 	}
@@ -1233,7 +1296,7 @@ impl Endpoint {
 
 	#[cfg(test)]
 	pub(crate) fn known_cids(&self) -> usize {
-		self.index.connection_ids.len()
+		self.index.connection_ids.len() + self.index.path_cids.len()
 	}
 
 	/// Whether we've used up 3/4 of the available CID space
@@ -1259,7 +1322,7 @@ impl Endpoint {
 
 		let space = 1u64 << bits;
 		let reserve = space >> shift;
-		let len = self.index.connection_ids.len() as u64;
+		let len = (self.index.connection_ids.len() + self.index.path_cids.len()) as u64;
 
 		len > (space - reserve)
 	}
@@ -1304,17 +1367,20 @@ enum RouteDatagramTo {
 	Incoming(usize),
 	/// A connection, on path 0
 	Connection(ConnectionHandle),
-	/// A connection that negotiated multipath, on a path other than 0, which the connection ID
-	/// was issued for: a variant of its own, so path 0's datagrams match as they did before paths
-	Path(ConnectionHandle, PathId),
 }
 
-impl RouteDatagramTo {
-	/// Connection `ch`, on `path`
-	fn connection(ch: ConnectionHandle, path: PathId) -> Self {
-		match path {
-			PathId::ZERO => Self::Connection(ch),
-			path => Self::Path(ch, path),
+/// Where [`ConnectionIndex::find`] routes a datagram the connection IDs of path 0 do not
+enum Found {
+	Incoming(usize),
+	/// A connection, on a path of it
+	Connection(ConnectionHandle, PathId),
+}
+
+impl From<RouteDatagramTo> for Found {
+	fn from(route: RouteDatagramTo) -> Self {
+		match route {
+			RouteDatagramTo::Incoming(idx) => Self::Incoming(idx),
+			RouteDatagramTo::Connection(ch) => Self::Connection(ch, PathId::ZERO),
 		}
 	}
 }
@@ -1332,6 +1398,9 @@ struct ConnectionIndex {
 	///
 	/// Uses a cheaper hash function since keys are locally created
 	connection_ids: FxHashMap<ConnectionId, RouteDatagramTo>,
+	/// Identifies the paths besides path 0 of multipath connections by the CIDs issued for them,
+	/// apart from `connection_ids`, so path 0's datagrams route as they would without paths
+	path_cids: FxHashMap<ConnectionId, (ConnectionHandle, PathId)>,
 	/// Identifies incoming connections with zero-length CIDs
 	///
 	/// Uses a standard `HashMap` to protect against hash collision attacks.
@@ -1398,7 +1467,9 @@ impl ConnectionIndex {
 
 	/// Discard a connection ID
 	fn retire(&mut self, dst_cid: ConnectionId) {
-		self.connection_ids.remove(&dst_cid);
+		if self.connection_ids.remove(&dst_cid).is_none() {
+			self.path_cids.remove(&dst_cid);
+		}
 	}
 
 	/// Remove all references to a connection
@@ -1414,35 +1485,47 @@ impl ConnectionIndex {
 	/// Remove all references to a path of a connection
 	fn remove_path(&mut self, path: &PathMeta) {
 		for cid in path.loc_cids.values() {
-			self.connection_ids.remove(cid);
+			self.retire(*cid);
 		}
 		if let Some((remote, token)) = path.reset_token {
 			self.connection_reset_tokens.remove(remote, token);
 		}
 	}
 
-	/// Find the existing connection that `datagram` should be routed to, if any
-	fn get(&self, addresses: &FourTuple, datagram: &PartialDecode) -> Option<RouteDatagramTo> {
-		if !datagram.dst_cid().is_empty()
-			&& let Some(&route) = self.connection_ids.get(&datagram.dst_cid())
+	/// The route of a datagram to one of path 0's connection IDs, which most datagrams are
+	#[inline]
+	fn get(&self, datagram: &PartialDecode) -> Option<RouteDatagramTo> {
+		let cid = datagram.dst_cid();
+		match cid.is_empty() {
+			true => None,
+			false => self.connection_ids.get(&cid).copied(),
+		}
+	}
+
+	/// Find the existing connection that `datagram` should be routed to, if any, when
+	/// [`Self::get`] did not
+	fn find(&self, addresses: &FourTuple, datagram: &PartialDecode) -> Option<Found> {
+		let cid = datagram.dst_cid();
+		if !cid.is_empty()
+			&& let Some(&(ch, path)) = self.path_cids.get(&cid)
 		{
-			return Some(route);
+			return Some(Found::Connection(ch, path));
 		}
 		if datagram.is_initial()
-			&& let Some(&route) = self.connection_ids_initial.get(&datagram.dst_cid())
+			&& let Some(&route) = self.connection_ids_initial.get(&cid)
 		{
-			return Some(route);
+			return Some(route.into());
 		}
-		if datagram.dst_cid().is_empty() {
+		if cid.is_empty() {
 			// Empty connection IDs rule out multipath, so only path 0 has them
 			if let Some(&ch) = self.incoming_connection_remotes.get(addresses) {
-				return Some(RouteDatagramTo::Connection(ch));
+				return Some(Found::Connection(ch, PathId::ZERO));
 			}
 			if let Some(&idx) = self.incoming_attempt_remotes.get(addresses) {
-				return Some(RouteDatagramTo::Incoming(idx));
+				return Some(Found::Incoming(idx));
 			}
 			if let Some(&ch) = self.outgoing_connection_remotes.get(&addresses.remote) {
-				return Some(RouteDatagramTo::Connection(ch));
+				return Some(Found::Connection(ch, PathId::ZERO));
 			}
 		}
 		let data = datagram.data();
@@ -1451,7 +1534,7 @@ impl ConnectionIndex {
 		}
 		self.connection_reset_tokens
 			.get(addresses.remote, &data[data.len() - RESET_TOKEN_SIZE..])
-			.map(|&(ch, path)| RouteDatagramTo::connection(ch, path))
+			.map(|&(ch, path)| Found::Connection(ch, path))
 	}
 }
 
@@ -1535,9 +1618,6 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
 pub enum DatagramEvent {
 	/// The datagram is redirected to its `Connection`
 	ConnectionEvent(ConnectionHandle, ConnectionEvent),
-	/// The datagram is redirected to its `Connection`, on a path other than path 0, which only a
-	/// connection that negotiated multipath has
-	PathEvent(ConnectionHandle, PathEvent),
 	/// The datagram may result in starting a new `Connection`
 	NewConnection(Incoming),
 	/// Response generated directly by the endpoint

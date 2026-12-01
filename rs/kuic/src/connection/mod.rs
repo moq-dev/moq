@@ -35,7 +35,7 @@ use crate::{
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner,
+		EndpointEventInner, OtherEvent, PathDatagram,
 	},
 	token::{ResetToken, Token, TokenPayload},
 	transport,
@@ -1652,12 +1652,25 @@ impl<R: Route> Conn<R> {
 	/// Handle an event from the endpoint, returning the rest of a datagram whose packet completed
 	/// the handshake having negotiated multipath, which the many-path route handles
 	pub(crate) fn handle_event(&mut self, event: ConnectionEvent) -> Option<Promote> {
-		use ConnectionEventInner::*;
 		match event.0 {
-			Datagram(datagram) => return self.handle_datagram(R::ZERO, None, datagram),
-			NewIdentifiers(path, ids, now) => {
+			ConnectionEventInner::Datagram(datagram) => self.handle_datagram(R::ZERO, None, datagram),
+			ConnectionEventInner::Other(event) => {
+				self.handle_other(*event);
+				None
+			}
+		}
+	}
+
+	/// Handle an event besides a datagram on path 0, out of line, as it is rare
+	#[cold]
+	#[inline(never)]
+	fn handle_other(&mut self, event: OtherEvent) {
+		match event {
+			OtherEvent::NewIdentifiers(path, ids, now) => {
 				// The path may be gone since it asked
-				let cids = R::path(path).and_then(|path| self.cids.get_mut(path))?;
+				let Some(cids) = R::path(path).and_then(|path| self.cids.get_mut(path)) else {
+					return;
+				};
 				cids.local.new_cids(&ids, now);
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
@@ -1667,14 +1680,24 @@ impl<R: Route> Conn<R> {
 					self.reset_cid_retirement();
 				}
 			}
+			// A one-path connection issued no connection ID for another path, so a datagram for
+			// one is a peer's guess
+			OtherEvent::PathDatagram(PathDatagram {
+				path,
+				local_ip,
+				datagram,
+			}) => {
+				if let Some(conn) = R::many(self) {
+					let promoted = conn.handle_datagram(path, local_ip, datagram);
+					debug_assert!(promoted.is_none(), "the handshake runs on path 0");
+				}
+			}
 		}
-		None
 	}
 
 	/// Handle a datagram whose first packet named a connection ID of `path`, received at
 	/// `local_ip`
-	// Inlined into `handle_event` and `handle_path_event`, so path 0's event is read where it lies
-	// rather than moved first
+	// Inlined into `handle_event`, so path 0's event is read where it lies rather than moved first
 	#[inline(always)]
 	fn handle_datagram(
 		&mut self,
@@ -5192,7 +5215,7 @@ impl<R: Route> Conn<R> {
 			},
 		) = match &event.0 {
 			ConnectionEventInner::Datagram(datagram) => (R::ZERO, datagram),
-			ConnectionEventInner::NewIdentifiers(..) => return None,
+			ConnectionEventInner::Other(..) => return None,
 		};
 
 		if remaining.is_some() {

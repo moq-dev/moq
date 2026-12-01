@@ -82,8 +82,6 @@ pub(crate) enum ConnectionEvent {
 		reason: String,
 	},
 	Proto(kuic::ConnectionEvent),
-	/// A datagram for a path other than path 0
-	Path(kuic::PathEvent),
 	/// The endpoint switched sockets
 	#[cfg(test)]
 	Rebind,
