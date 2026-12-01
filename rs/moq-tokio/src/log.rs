@@ -205,8 +205,14 @@ mod tests {
 			let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
 			assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
 			assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
-			assert!(!filter.would_enable("kuic::connection", &tracing::Level::DEBUG), "{rust_log:?}");
-			assert!(filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG), "{rust_log:?}");
+			assert!(
+				!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
+			assert!(
+				filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
+				"{rust_log:?}"
+			);
 		}
 	}
 

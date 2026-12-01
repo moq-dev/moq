@@ -1113,20 +1113,21 @@ impl MoqSession {
 	/// Close the session with the given error code, stopping any reconnect loop.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		// Code 0 is a clean close, which the session itself reports as `Cancel`.
-		let err = match moq_net::SessionError::from_code(code) {
-			moq_net::SessionError::Cancel => moq_net::Error::Stream(moq_net::StreamError::Cancel),
-			code => code.into(),
+		let code = moq_net::SessionError::from_code(code);
+		// Code 0 is this binding's own clean cancel, which a later shutdown reports as `Cancelled`.
+		let reported = match code {
+			moq_net::SessionError::Cancel => MoqError::Cancelled,
+			_ => moq_net::Error::from(code.clone()).into(),
 		};
 		let mut ending = self.ending.lock().unwrap();
 		if matches!(*ending, Ending::Open) {
 			*ending = Ending::Cancelled {
-				err: err.clone().into(),
+				err: reported,
 				drain: false,
 			};
 		}
 		drop(ending);
-		self.teardown(err);
+		self.teardown(code.into());
 		// NOTE: we don't abort the closed Task; the teardown above resolves it
 		// (with the close reason, or Ok once the connection loop stops).
 	}
