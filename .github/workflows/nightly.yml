@@ -955,10 +955,24 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
+      # Cache the target's corpus under the crate that owns it today. A glob over rs/* would
+      # restore a renamed crate's old directory, which Cargo's rs/* workspace then fails to load.
+      - name: Locate corpus
+        id: corpus
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          shopt -s nullglob
+          shims=(rs/*/fuzz/fuzz_targets/"$TARGET".rs)
+          if [[ ${#shims[@]} -ne 1 ]]; then
+            echo "::error::expected one fuzz target named $TARGET, found ${#shims[@]}"
+            exit 1
+          fi
+          echo "path=${shims[0]%/fuzz_targets/*}/corpus/$TARGET" >> "$GITHUB_OUTPUT"
       - name: Restore corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: rs/*/fuzz/corpus/${{ matrix.target }}
+          path: ${{ steps.corpus.outputs.path }}
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
@@ -970,7 +984,7 @@ jobs:
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: rs/*/fuzz/corpus/${{ matrix.target }}
+          path: ${{ steps.corpus.outputs.path }}
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve failure inputs
         if: ${{ failure() }}
