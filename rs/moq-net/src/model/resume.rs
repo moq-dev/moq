@@ -4138,6 +4138,7 @@ impl Reader {
 		let feeding = self.feeding();
 		// The retained skips and the serving copy's drops are walked each from its own cursor, and
 		// each candidate is looked up once and kept until it is judged.
+		let route_failed = sub.route_failed();
 		let (mut skips, mut drops) = (run.start, run.start);
 		let (mut skip, mut drop) = (None, None);
 		loop {
@@ -4187,8 +4188,9 @@ impl Reader {
 					}
 					open
 				}
-				// A route failing is no verdict, as the drop poll judges it: another route may deliver.
-				_ if Error::Stream(hole.error()).retryable() => None,
+				// A drop from a copy whose route failed is no verdict, as the drop poll judges it:
+				// another route may deliver.
+				track::Hole::Drop if route_failed => None,
 				_ => delivered.gaps(held.clone()).find_map(|gap| feeding.gaps(&gap).next()),
 			};
 			if let Some(open) = open {
@@ -9340,6 +9342,24 @@ mod test {
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();
 		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
+	}
+
+	/// A lowered start owes a front's reader no drop the serving copy recorded once its route
+	/// failed: as the drop poll judges it, another route may still deliver those groups.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_owes_no_drop_from_a_failed_route() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		write(&a, 0);
+		assert_eq!(drain(&mut sub, false), [0]);
+		a.drop_groups(1..2);
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		assert!(settled_drops(&sub, 1..2).is_empty());
 	}
 
 	/// A lowered start owes a front's reader the skips it kept from a copy it let go, which the
