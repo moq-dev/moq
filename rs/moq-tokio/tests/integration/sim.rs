@@ -299,9 +299,9 @@ fn origin_producer() -> origin::Producer {
 }
 
 /// Run a protocol driver on the simulator for as long as the run lasts
-fn spawn<D: moq_net::time::Driver + Unpin + 'static>(mut driver: D) {
+fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-		moq_net::time::Driver::poll(&mut driver, now, waiter)
+		moq_net::clock::Driver::poll(&mut driver, now, waiter)
 	})));
 }
 
@@ -343,7 +343,7 @@ fn keep_alive() {
 				driver::endpoint::Endpoint::new(endpoint(3, 1).with_server(server_config), network.bind(SERVER))
 					.unwrap();
 			let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
-			let keep_alive = KeepAlive::new(SOFT, HARD);
+			let keep_alive = KeepAlive::new(SOFT, HARD).unwrap();
 			let publisher = origin_producer();
 			let viewer = origin_producer();
 

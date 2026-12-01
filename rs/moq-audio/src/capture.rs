@@ -19,7 +19,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 use ringbuf::traits::Producer as _;
 
 use crate::Error;

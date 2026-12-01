@@ -137,7 +137,7 @@ use std::sync::{Arc, Barrier};
 use std::task::Poll;
 use std::time::{Duration, Instant as WallInstant};
 
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -468,7 +468,7 @@ impl AbortedScan {
 			.finish()
 			.unwrap();
 		for group in stale {
-			group.abort(Error::Cancel).unwrap();
+			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 		}
 
 		Self {
@@ -1684,7 +1684,7 @@ impl GapFlush {
 		let handed: Vec<_> = (0..gaps).map(|gap| hand_out(gap * 2)).collect();
 		hand_out(gaps * 2).finish().unwrap();
 		for group in handed {
-			group.abort(Error::Cancel).unwrap();
+			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 		}
 		Self {
 			_broadcast: broadcast,

@@ -3857,7 +3857,7 @@ test("a lowered range re-offers a cached cut with its error", async () => {
 	const producer = new TrackProducer("test");
 	const track = producer.subscribe({ ranges: [{}] }).withRange({ start: { included: 1n } });
 	const cut = hooks.createEmpty(producer, 0n);
-	const error = new StreamError(StreamCode(70), { message: "cut" });
+	const error = new StreamError(StreamCode.app(6), { message: "cut" });
 	cut.abort(error);
 	hooks.createEmpty(producer, 1n);
 	expect(track.tryRecvGroup()?.start).toBe(1n);
@@ -4488,7 +4488,7 @@ test("an upstream drop ends a group still arriving with its error", async () => 
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(3n);
 	expect(await group?.readString()).toBe("3");
-	const cut = new StreamError(StreamCode(70), { message: "cut" });
+	const cut = new StreamError(StreamCode.app(6), { message: "cut" });
 	hooks.dropTrackGroups(producer, 3n, 5n, { error: cut });
 	// Settled by the drop itself, not a later reset; the finished group stays whole.
 	await expect(group?.readString()).rejects.toBe(cut);
@@ -6114,7 +6114,7 @@ test("a failed track keeps its history", async () => {
 
 		group.finish();
 	}
-	const failed = new StreamError(StreamCode(71));
+	const failed = new StreamError(StreamCode.app(7));
 	producer.fail(failed);
 	producer.close();
 	expect(producer.closed.peek()).toBe(failed);
@@ -6144,7 +6144,7 @@ test("a failed track keeps its history", async () => {
 // `fail` ends where `finish` would, after the highest group written, so a late group below it is
 // still taken. Like `finish`, it leaves whatever outcome was already given.
 test("fail ends at the live edge and leaves an end already given", async () => {
-	const failed = new StreamError(StreamCode(71));
+	const failed = new StreamError(StreamCode.app(7));
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
 	const latest = hooks.createEmpty(producer, 2n);
 	latest.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
@@ -6169,7 +6169,7 @@ test("fail ends at the live edge and leaves an end already given", async () => {
 
 	// So does an abort.
 	const aborted = new TrackProducer("aborted").accept({ timescale: Timescale.MILLI, maxAge: null });
-	const cause = new StreamError(StreamCode(70));
+	const cause = new StreamError(StreamCode.app(6));
 	aborted.abort(cause);
 	aborted.fail(failed);
 	expect(aborted.closed.peek()).toBe(cause);

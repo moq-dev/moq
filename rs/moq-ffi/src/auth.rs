@@ -25,7 +25,7 @@ impl From<moq_net::auth::Grant> for MoqGrant {
 			subscribe: prefixes(&grant.subscribe),
 			expires: grant
 				.expires
-				.map(|expires| crate::ffi::duration(expires.saturating_duration_since(moq_net::time::Instant::now()))),
+				.map(|expires| crate::ffi::duration(expires.saturating_duration_since(kio::clock::wall()))),
 		}
 	}
 }

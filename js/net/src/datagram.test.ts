@@ -27,7 +27,7 @@ import { hooks } from "./internal.ts";
 import { wireOf } from "./wire.ts";
 
 test("datagram readers start live, clone their cursor, and drain only an existing finish", async () => {
-	const track = new Datagram.Producer("test").accept();
+	const track = new Datagram.Producer("test", {});
 	track.write({ timestamp: seq(0n), payload: new Uint8Array([0]) });
 	const reader = track.consume();
 	track.write({ timestamp: seq(1n), payload: new Uint8Array([1]) });
@@ -44,7 +44,7 @@ test("datagram readers start live, clone their cursor, and drain only an existin
 
 test("a shared datagram buffer bounds both count and bytes for stalled readers", async () => {
 	for (const size of [1, 16384, 65535]) {
-		const track = new Datagram.Producer("test").accept();
+		const track = new Datagram.Producer("test", {});
 		const slow = track.consume();
 		const fast = track.consume();
 		for (let i = 0; i < 70; i++) {
@@ -60,7 +60,7 @@ test("a shared datagram buffer bounds both count and bytes for stalled readers",
 });
 
 test("datagram writes preserve repeats and reordering, whatever their key", async () => {
-	const track = new Datagram.Producer("test").accept({ timescale: Timescale.MILLI });
+	const track = new Datagram.Producer("test", { timescale: Timescale.MILLI });
 	const reader = track.consume();
 	for (const millis of [10, 3, 10, 11])
 		track.write({ timestamp: Timestamp.fromMillis(millis), payload: new Uint8Array() });
@@ -71,7 +71,7 @@ test("datagram writes preserve repeats and reordering, whatever their key", asyn
 });
 
 test("refused datagram writes spend no buffer space", async () => {
-	const track = new Datagram.Producer("test").accept({ timescale: Timescale.MILLI });
+	const track = new Datagram.Producer("test", { timescale: Timescale.MILLI });
 	const reader = track.consume();
 	expect(() => track.write({ timestamp: seq(0n), payload: new Uint8Array() })).toThrow(TimestampMismatch);
 	expect(() => track.write({ timestamp: Timestamp.fromMillis(1), payload: new Uint8Array(65536) })).toThrow();
@@ -82,7 +82,7 @@ test("refused datagram writes spend no buffer space", async () => {
 });
 
 test("a scale-less datagram's timestamp is its bare key", async () => {
-	const track = new Datagram.Producer("test").accept();
+	const track = new Datagram.Producer("test", {});
 	const reader = track.consume();
 	expect(() => track.write({ timestamp: Timestamp.fromMillis(1), payload: new Uint8Array() })).toThrow(
 		TimestampMismatch,
@@ -95,7 +95,7 @@ test("a scale-less datagram's timestamp is its bare key", async () => {
 });
 
 test("a legacy wire key rides beside the datagram, out of the public type", async () => {
-	const track = new Datagram.Producer("test").accept({ timescale: Timescale.MILLI });
+	const track = new Datagram.Producer("test", { timescale: Timescale.MILLI });
 	const reader = hooks.observeDatagrams(track);
 	hooks.writeDatagramWire(track, { timestamp: Timestamp.fromMillis(5), payload: Uint8Array.of(1) }, 42n);
 	track.write({ timestamp: Timestamp.fromMillis(5), payload: Uint8Array.of(2) });
@@ -108,13 +108,13 @@ test("a legacy wire key rides beside the datagram, out of the public type", asyn
 });
 
 test("an abort or local close wakes datagram reads with its exact result", async () => {
-	const track = new Datagram.Producer("test").accept();
+	const track = new Datagram.Producer("test", {});
 	const reader = track.consume();
 	track.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
 	const cause = new StreamError(StreamCode.Unauthorized);
 	track.abort(cause);
 	await expect(reader.recv()).rejects.toBe(cause);
-	const live = new Datagram.Producer("live").accept();
+	const live = new Datagram.Producer("live", {});
 	const local = live.consume();
 	const read = local.recv();
 	local.close(cause);
@@ -124,7 +124,7 @@ test("an abort or local close wakes datagram reads with its exact result", async
 });
 
 test("each datagram reader owns its copy, and edits never reach the shared byte bound", async () => {
-	const track = new Datagram.Producer("test").accept();
+	const track = new Datagram.Producer("test", {});
 	const first = track.consume();
 	const second = track.consume();
 	// Two of these fit the 64 KiB bound; a third evicts exactly one.
@@ -152,7 +152,7 @@ test("each datagram reader owns its copy, and edits never reach the shared byte 
 });
 
 test("datagram priority is the maximum of live consumers and releases atomically", () => {
-	const track = new Datagram.Producer("test").accept();
+	const track = new Datagram.Producer("test", {});
 	const low = track.consume();
 	const high = low.clone();
 	low.setPriority(-3);
@@ -202,21 +202,22 @@ test("creating a datagram track in the turn its queued request closes serves the
 });
 
 test("closing one waiting datagram consumer releases its info wait while another still waits", async () => {
-	const track = new Datagram.Producer("waiting");
+	const track = hooks.pendingDatagrams("waiting");
+	const request = hooks.datagramRequest(track, new Set());
 	const first = track.consume();
 	const second = track.consume();
 	const info = first.info();
 	const cause = new StreamError(StreamCode.Cancel);
 	first.close(cause);
 	await expect(info).rejects.toBe(cause);
-	track.accept({ priority: 7 });
+	request.accept({ priority: 7 });
 	expect((await second.info()).priority).toBe(7);
 	second.close();
 	track.finish();
 });
 
 test("passive forwarding drains a finished track without adding demand", async () => {
-	const producer = new Datagram.Producer("audio").accept({});
+	const producer = new Datagram.Producer("audio", {});
 	const changes: (number | undefined)[] = [];
 	const dispose = producer.priority.subscribe((value) => changes.push(value));
 	const observer = hooks.observeDatagrams(producer);

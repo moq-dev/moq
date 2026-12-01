@@ -2288,7 +2288,8 @@ mod tests {
 		write_marker(&mut next, ts(20_000));
 		// Group 0 is still open, so the read blocks and looks ahead into group 1.
 		assert!(consumer.poll_read(&kio::Waiter::noop()).is_pending());
-		next.abort(moq_net::Error::Cancel).unwrap();
+		next.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		assert!(consumer.poll_read(&kio::Waiter::noop()).is_pending());
 		head.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -4648,7 +4649,9 @@ mod tests {
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, &[ts(0), ts(10_000)]);
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		// The groups already here drain before the track's error, as in JS.
 		let mut frames = Vec::new();
@@ -4835,7 +4838,7 @@ mod tests {
 		write_group_after_gap(&mut track, &[ts(150_000)]);
 
 		// Group 0 ages out of the cache (the relay aborts it on eviction).
-		group0.abort(moq_net::Error::Old).unwrap();
+		group0.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 
 		// Must skip the evicted group + the gap and reach the live group, without
 		// hanging on a track that never finishes.
@@ -5833,7 +5836,9 @@ mod tests {
 				.await
 				.is_err()
 		);
-		later.abort(moq_net::Error::Cancel).unwrap();
+		later
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		write_failing(&mut current, Some(10_000));
 		let frame = consumer.read_frame().await.unwrap().unwrap();
@@ -5865,7 +5870,9 @@ mod tests {
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
-		group.abort(moq_net::Error::Cancel).unwrap();
+		group
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		let _track = track.finish().unwrap();
 		let read = kio::clock::timeout(Duration::from_millis(50), consumer.read()).await;
 		assert!(matches!(read, Ok(Err(crate::Error::UnknownFormat(_)))), "{read:?}");
@@ -5889,7 +5896,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -6587,7 +6594,8 @@ mod tests {
 
 		// Group 0 aborts before its first frame lands.
 		let (head, _) = in_flight(&track, ts(0));
-		head.abort(moq_net::Error::Cancel).unwrap();
+		head.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		write_group(&mut track, &[ts(30_000)]);
 		let _track = track.finish().unwrap();
@@ -6636,7 +6644,7 @@ mod tests {
 		assert_eq!(first.timestamp, ts(0));
 
 		// Expiry aborts the finished group while the reader is still inside it.
-		group0.abort(moq_net::Error::Old).unwrap();
+		group0.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");
@@ -7381,7 +7389,9 @@ mod tests {
 				)
 				.unwrap();
 			assert!(consumer.poll_received(&kio::Waiter::noop()).is_pending());
-			group.abort(moq_net::Error::Evicted).unwrap();
+			group
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Evicted))
+				.unwrap();
 		}
 		let _ = consumer.poll_received(&kio::Waiter::noop());
 		assert!(

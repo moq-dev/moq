@@ -730,7 +730,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -2564,9 +2564,9 @@ mod tests {
 		settle().await;
 
 		// PTS zero at exactly the moq epoch, so every timestamp maps to a fixed string.
-		let wall = moq_net::time::EPOCH;
+		let wall = moq_net::clock::EPOCH;
 		let config = catalog_config()
-			.with_clock(moq_mux::Clock::at(moq_net::time::Instant::now(), wall).expect("a representable wall"));
+			.with_clock(moq_mux::Clock::at(moq_net::clock::Instant::now(), wall).expect("a representable wall"));
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), config).unwrap();
 		let mut media = video(&catalog, broadcast.broadcast(), "video0", video_config());
 		media.write(frame(0, true)).unwrap();
@@ -2841,18 +2841,18 @@ mod tests {
 		tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		)
@@ -4338,7 +4338,8 @@ mod tests {
 		video1.finish();
 		test.finished("video0").await;
 		// Group 2 fails once listed, so segment 1, from groups 1 to 3, can't be served whole.
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let rendition = test.rendition("video0");
 		let mut cursor = rendition.segments();
@@ -4382,7 +4383,8 @@ mod tests {
 			video0.at(pts);
 		}
 		test.listed("video0", 2).await;
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 1);
@@ -4403,13 +4405,100 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		dropped.abort(moq_net::Error::Cancel).unwrap();
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		dropped
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		assert!(matches!(
 			cursor.next().await,
 			Err(crate::Error::SegmentUnavailable { segment: 1 })
 		));
+	}
+
+	// A publisher dropping a listed group, before the read or while a cursor already waits on its
+	// remaining frames, with the broadcast still live, is a missing row: one listed before the
+	// cursor opened is skipped rather than failing the recording, whatever error the drop names.
+	#[tokio::test(start_paused = true)]
+	async fn a_dropped_group_is_a_missing_row() {
+		for mid_read in [false, true] {
+			let test = Groups::with(&["video0"], &[]);
+			let mut video0 = test.publish("video0");
+			let lost = video0.open(0);
+			video0.at(2_000);
+			video0.at(4_000);
+			video0.finish();
+			test.finished("video0").await;
+			let drop = || {
+				video0
+					.track
+					.drop_groups(lost.start..lost.start + 1, moq_net::StreamError::Cancel)
+			};
+			if !mid_read {
+				drop();
+			}
+			let mut cursor = test.rendition("video0").segments();
+			let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
+			if mid_read {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+				assert!(!next.is_finished(), "the read waits on the open group");
+				drop();
+			}
+			let got = next.await.unwrap();
+			assert!(matches!(got, Ok(Some(1))), "mid_read={mid_read}: {got:?}");
+		}
+	}
+
+	// A CANCELLED reset cutting a listed group mid-read, as a relay's idle upstream cancel does,
+	// ends only that delivery: the group is fetched again and its segment served whole, rather
+	// than skipped as lost.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_cancelled_mid_read_is_fetched_again() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		let cut = video0.open(0);
+		video0.at(2_000);
+		video0.at(4_000);
+		video0.finish();
+		test.finished("video0").await;
+		// A copy that can fetch the group again, as a relay's can upstream.
+		let requests = video0.track.requests();
+		let mut cursor = test.rendition("video0").segments();
+		let next = tokio::spawn(async move {
+			cursor
+				.next()
+				.await
+				.map(|segment| segment.map(|s| (s.segment, s.media.is_some())))
+		});
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		assert!(!next.is_finished(), "the read waits on the open group");
+		cut.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+
+		// Other readers ask for the keys between groups, which this test leaves unanswered.
+		let mut others = Vec::new();
+		let fill = loop {
+			let fill = requests.requested_fill().await.expect("the group is fetched again");
+			match fill.start().group {
+				0 => break fill,
+				_ => others.push(fill),
+			}
+		};
+		let mut group = fill.accept(0, timed()).unwrap().expect("a fresh copy");
+		for (ms, keyframe) in [(0, true), (1_000, false)] {
+			let frame = vp8_frame(ms * 1_000, keyframe);
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp: frame.timestamp,
+				payload: frame.payload,
+			}
+			.encode(&mut buf)
+			.unwrap();
+			group.write_frame(Frame::new(frame.timestamp, buf.freeze())).unwrap();
+		}
+		group.finish().unwrap();
+		let got = next.await.unwrap();
+		assert!(matches!(got, Ok(Some((0, true)))), "{got:?}");
 	}
 
 	// A group whose GROUP_END reaches the next line completes its segment at once, so a pause after
@@ -4495,7 +4584,8 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

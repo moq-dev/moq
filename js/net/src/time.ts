@@ -44,11 +44,6 @@ function assertTimestampValue(value: number): void {
 	}
 }
 
-const MAX_SAFE_KEY = BigInt(Number.MAX_SAFE_INTEGER);
-
-// The key the constructor is building an unscaled timestamp for, set only inside `unscaled`.
-let building: bigint | undefined;
-
 /**
  * A presentation timestamp: a raw value in a given {@link Timescale}, or a scale-less track's
  * group key.
@@ -64,41 +59,20 @@ let building: bigint | undefined;
  * wire timestamp after a scale change.
  *
  * A scale-less track has no time: each frame's timestamp is {@link Timestamp.unscaled}, whose
- * {@link value} is its group's key. Anything that needs a scale ({@link as}, {@link asMillis},
+ * {@link key} is its group's key and whose {@link value} is 0. Anything that needs a scale ({@link as}, {@link asMillis},
  * {@link asMicros}) throws a `RangeError` on one, and {@link isBefore} orders it against no
  * scaled timestamp.
  */
 export class Timestamp {
-	/**
-	 * The raw value, in `scale` units, or the group key when unscaled.
-	 *
-	 * Reading a key past `Number.MAX_SAFE_INTEGER` throws a `RangeError`, since a number can't
-	 * hold it exactly.
-	 */
-	readonly value!: number;
+	/** The raw value in `scale` units, or 0 when unscaled, whose group key is {@link key}. */
+	readonly value: number;
 	/** Units per second the {@link value} is measured in, or `undefined` when unscaled. */
 	readonly scale: Timescale | undefined;
-	// The group key of an unscaled timestamp, exact at any u64.
-	#key: bigint | undefined;
+	/** The group key of an unscaled timestamp, exact at any u64, or `undefined` when it is scaled. */
+	readonly key: bigint | undefined;
 
 	/** Build a timestamp of `value` units at `scale`. */
 	constructor(value: number, scale: Timescale) {
-		const key = building;
-		building = undefined;
-		if (key !== undefined) {
-			this.scale = undefined;
-			this.#key = key;
-			if (key <= MAX_SAFE_KEY) this.value = Number(key);
-			// Built from any received key, so only reading it as a number can fail.
-			else
-				Object.defineProperty(this, "value", {
-					enumerable: true,
-					get: () => {
-						throw new RangeError(`timestamp key outside the safe number range: ${key}`);
-					},
-				});
-			return;
-		}
 		assertTimestampValue(value);
 		this.value = value;
 		this.scale = Timescale(scale);
@@ -113,22 +87,22 @@ export class Timestamp {
 			if (!Number.isSafeInteger(key) || key < 0) throw new RangeError(`invalid timestamp key: ${key}`);
 			key = BigInt(key);
 		}
-		building = checkKey(key);
-		// The constructor reads `building` first, so its arguments go unused.
-		return new Timestamp(0, Timescale.SECOND);
-	}
-
-	/**
-	 * The group key of an unscaled timestamp, exact at any u64, or `undefined` when it is scaled.
-	 * Unlike {@link value}, it never throws on a key past `Number.MAX_SAFE_INTEGER`.
-	 */
-	get key(): bigint | undefined {
-		return this.#key;
+		const timestamp = new Timestamp(0, Timescale.SECOND);
+		// Set here rather than through the constructor, so `new Timestamp` only ever builds a scaled one.
+		const unscaled = timestamp as { scale: Timescale | undefined; key: bigint | undefined };
+		unscaled.scale = undefined;
+		unscaled.key = checkKey(key);
+		return timestamp;
 	}
 
 	/** The installed clock's monotonic instant in milliseconds, not wall-clock time. */
 	static now(): Timestamp {
 		return new Timestamp(now().since(Instant.ZERO).asMillis(), Timescale.MILLI);
+	}
+
+	/** A timestamp of `secs` seconds. */
+	static fromSecs(secs: number): Timestamp {
+		return new Timestamp(secs, Timescale.SECOND);
 	}
 
 	/** A timestamp of `ms` milliseconds. */
@@ -139,6 +113,11 @@ export class Timestamp {
 	/** A timestamp of `us` microseconds. */
 	static fromMicros(us: number): Timestamp {
 		return new Timestamp(us, Timescale.MICRO);
+	}
+
+	/** A timestamp of `ns` nanoseconds. */
+	static fromNanos(ns: number): Timestamp {
+		return new Timestamp(ns, Timescale.NANO);
 	}
 
 	/**
@@ -153,6 +132,11 @@ export class Timestamp {
 		return converted;
 	}
 
+	/** The value in seconds; throws a `RangeError` if it is unscaled. */
+	asSecs(): number {
+		return this.as(Timescale.SECOND);
+	}
+
 	/** The value in milliseconds; throws a `RangeError` if it is unscaled. */
 	asMillis(): number {
 		return this.as(Timescale.MILLI);
@@ -163,12 +147,17 @@ export class Timestamp {
 		return this.as(Timescale.MICRO);
 	}
 
+	/** The value in nanoseconds; throws a `RangeError` if it is unscaled or past the safe range. */
+	asNanos(): number {
+		return this.as(Timescale.NANO);
+	}
+
 	/**
 	 * Whether this presents before `other`, whatever their scales. Two unscaled timestamps order
 	 * by key; a scaled and an unscaled one don't order, so neither is before the other.
 	 */
 	isBefore(other: Timestamp): boolean {
-		const [a, b] = [this.#key, other.#key];
+		const [a, b] = [this.key, other.key];
 		if (a !== undefined || b !== undefined) return a !== undefined && b !== undefined && a < b;
 		if (this.scale === other.scale) return this.value < other.value;
 		// Cross-scale products can pass 2^53, so they are compared exactly in BigInt, as Rust does in u128.

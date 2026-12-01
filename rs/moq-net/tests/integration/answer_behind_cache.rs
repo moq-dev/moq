@@ -72,7 +72,7 @@ async fn an_empty_answer_fails_the_lingering_copy(version: &str) {
 		.unwrap()
 		.unwrap();
 
-	old.abort(Error::Cancel).unwrap();
+	old.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 	let new = route.broadcast().create_track("catalog", info).unwrap();
 
 	let resumed = kio::clock::timeout(TIMEOUT, consumer.track("catalog").unwrap().subscribe(None))
@@ -173,7 +173,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 			.unwrap()
 			.unwrap();
 		assert_eq!(kept.start, 1);
-		g1.abort(Error::Cancel).unwrap();
+		g1.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 		// The upper relay's copy stays live with group 1 reset and group 0 held.
 		loop {
 			match kio::clock::timeout(TIMEOUT, kept.read_frame()).await.unwrap() {

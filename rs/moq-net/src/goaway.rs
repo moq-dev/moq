@@ -233,9 +233,9 @@ impl Protocol {
 /// as stale as the session has been idle, so arming from it would cut the peer's
 /// window short.
 pub(crate) struct Deadline {
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	trigger: Option<kio::Consumer<Option<Goaway>>>,
-	armed: Option<(crate::time::Deadline, Duration)>,
+	armed: Option<(crate::clock::Deadline, Duration)>,
 }
 
 impl Deadline {
@@ -250,7 +250,7 @@ impl Deadline {
 				Err(_) => return Poll::Ready(None),
 			};
 			self.trigger = None;
-			self.armed = timeout.map(|timeout| (crate::time::Deadline::after(&self.runtime, timeout), timeout));
+			self.armed = timeout.map(|timeout| (crate::clock::Deadline::after(&self.runtime, timeout), timeout));
 		}
 		let Some((deadline, timeout)) = &mut self.armed else {
 			return Poll::Ready(None);
@@ -321,7 +321,7 @@ impl Handle {
 	}
 
 	/// Watch the local deadline on the driver's `runtime` without holding up the protocol's writes.
-	pub fn deadline(&self, runtime: &crate::time::Deadlines) -> Deadline {
+	pub fn deadline(&self, runtime: &crate::clock::Deadlines) -> Deadline {
 		Deadline {
 			runtime: runtime.clone(),
 			trigger: Some(self.trigger.consume()),
@@ -348,7 +348,7 @@ mod tests {
 	/// the window opens at the poll that observes the send, not the stale last one.
 	#[test]
 	fn an_idle_session_gives_the_peer_the_whole_timeout() {
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::ZERO);
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
 		let (handle, _protocol) = Handle::new(true);
 		let mut deadline = handle.deadline(&runtime);
 		let waiter = kio::Waiter::noop();
@@ -357,7 +357,7 @@ mod tests {
 		handle
 			.send(Goaway::new().with_timeout(Some(Duration::from_secs(1))))
 			.unwrap();
-		let sent = crate::time::Instant::ZERO.saturating_add(Duration::from_secs(5));
+		let sent = crate::clock::Instant::ZERO.saturating_add(Duration::from_secs(5));
 		runtime.advance(sent);
 		assert!(deadline.poll(&waiter).is_pending());
 		runtime.advance(
@@ -426,7 +426,7 @@ mod tests {
 	/// A zero timeout closes the session at once, not never.
 	#[test]
 	fn a_zero_timeout_closes_at_once() {
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::ZERO);
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
 		let (handle, _protocol) = Handle::new(true);
 		let mut deadline = handle.deadline(&runtime);
 		let waiter = kio::Waiter::noop();

@@ -121,7 +121,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Options {
 	pub(crate) url: Url,
 	pub(crate) server: moq_net::Server,
-	pub(crate) active: moq_net::server::Admitted,
+	pub(crate) active: moq_sock::admission::Admitted,
 	/// The addresses and negotiated subprotocol captured before the upgrade.
 	pub link: crate::server::Link,
 	/// The verified TLS peer, when the HTTP server requested a certificate.
@@ -136,7 +136,7 @@ pub struct Options {
 
 impl Options {
 	/// Carry an accepted connection's guard, URL, and MoQ policy through its upgrade.
-	pub fn new(url: Url, server: moq_net::Server, active: moq_net::server::Admitted) -> Self {
+	pub fn new(url: Url, server: moq_net::Server, active: moq_sock::admission::Admitted) -> Self {
 		Self {
 			url,
 			server,
@@ -1248,10 +1248,10 @@ mod tests {
 			stream_receive_window: Some(256 * 1024),
 			..Default::default()
 		};
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1262,9 +1262,9 @@ mod tests {
 		tokio::spawn(driver);
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
 		let client = tokio::spawn(async move {
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await?;
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await?;
+			moq_net::clock::run(driver).await;
 			moq_net::Result::Ok(())
 		});
 
@@ -1327,10 +1327,10 @@ mod tests {
 
 		let alpn = supported_subprotocols(moq_net::ALPNS).remove(0);
 		let (server_ws, client_ws) = tokio::io::duplex(1 << 20);
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/room".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1339,9 +1339,9 @@ mod tests {
 		let client = tokio::spawn(async move {
 			let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
 			tokio::spawn(driver);
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await.unwrap();
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await.unwrap();
+			moq_net::clock::run(driver).await;
 		});
 
 		let worker = tokio::task::LocalSet::new();
@@ -1554,7 +1554,7 @@ mod timeout_tests {
 	#[tokio::test(start_paused = true)]
 	async fn silent_qmux_peer_is_refused_at_the_deadline() {
 		const ALPN: &str = "qmux-01.moq-lite-06";
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let timeout = time::Duration::from_secs(1);
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
@@ -1578,7 +1578,7 @@ mod timeout_tests {
 		const ALPN: &str = "qmux-01.moq-lite-06";
 		let short = time::Duration::from_secs(1);
 		for (timeout, expires) in [(Some(short), true), (None, false)] {
-			let admission = moq_net::server::Admission::default();
+			let admission = moq_sock::admission::Admission::default();
 			let mut options = Options::new(
 				"ws://localhost/".parse().unwrap(),
 				moq_net::Server::new().with_timeout(timeout),

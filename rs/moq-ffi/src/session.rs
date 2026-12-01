@@ -336,7 +336,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 /// Work-in-progress versions are omitted, since they are only offered when pinned by name.
 #[uniffi::export]
 pub fn moq_versions() -> Vec<String> {
-	moq_net::Versions::all().iter().map(ToString::to_string).collect()
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
 }
 
 /// Parse protocol version names, as `MoqClientConfig::versions` and
@@ -509,7 +509,7 @@ mod tests {
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 			MoqError::Cancelled
 		));
 
@@ -1021,7 +1021,7 @@ impl Drop for MoqSession {
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
 		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
-			self.teardown(moq_net::Error::Cancel);
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -1110,7 +1110,7 @@ impl MoqSession {
 		let _guard = crate::ffi::enter();
 		// Code 0 is a clean close, which the session itself reports as `Cancel`.
 		let err = match moq_net::SessionError::from_code(code) {
-			moq_net::SessionError::Cancel => moq_net::Error::Cancel,
+			moq_net::SessionError::Cancel => moq_net::Error::Stream(moq_net::StreamError::Cancel),
 			code => code.into(),
 		};
 		let mut ending = self.ending.lock().unwrap();

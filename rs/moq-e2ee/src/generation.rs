@@ -233,7 +233,7 @@ impl Producer {
 			Ok(claim) => Ok(track::Producer::new(track, claim)),
 			// Its subscribers should see the refusal, not the track vanish.
 			Err(err) => {
-				let _ = track.abort(moq_net::Error::Cancel);
+				let _ = track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
 			}
 		}
@@ -253,7 +253,7 @@ impl Producer {
 		match self.claim(semantic, Domain::Datagram) {
 			Ok(claim) => Ok(datagram::Producer::new(track, claim)),
 			Err(err) => {
-				track.abort(moq_net::Error::Cancel);
+				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
 			}
 		}

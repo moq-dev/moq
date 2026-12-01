@@ -451,13 +451,13 @@ impl PartialOrd for Timestamp {
 	}
 }
 
-impl From<crate::time::Instant> for Timestamp {
-	/// Convert an [`Instant`](crate::time::Instant) into a millisecond-scale timestamp,
+impl From<crate::clock::Instant> for Timestamp {
+	/// Convert an [`Instant`](crate::clock::Instant) into a millisecond-scale timestamp,
 	/// measured from the model clock's anchor.
 	///
 	/// One-way only: there is no inverse, since the anchor is jittered to keep a
 	/// [`Timestamp`] from being read back as a clock.
-	fn from(instant: crate::time::Instant) -> Self {
+	fn from(instant: crate::clock::Instant) -> Self {
 		let (anchor, offset) = crate::model::clock::anchor();
 		let duration = match instant.checked_duration_since(anchor) {
 			Some(forward) => offset + forward,

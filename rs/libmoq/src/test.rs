@@ -3955,7 +3955,9 @@ fn a_lost_catalog_track_is_a_transport_error() {
 	let cb = Callback::new();
 	id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), cb.ptr) });
 	assert_eq!(moq_consume_catalog_free(id(cb.recv())), 0);
-	track.abort(moq_net::Error::Cancel).unwrap();
+	track
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 	assert_eq!(cb.recv_terminal(), crate::error::MOQ_ERROR_MOQ);
 	assert_eq!(moq_consume_close(consume), 0);
 }
@@ -5638,7 +5640,10 @@ fn track_dynamic_serves_a_fetch_miss() {
 		.recv_timeout(TIMEOUT)
 		.unwrap()
 		.expect_err("a rejected fetch fails");
-	assert!(matches!(err, moq_net::Error::NotFound), "got {err:?}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+		"got {err:?}"
+	);
 
 	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
 	assert_eq!(group_cb.recv_terminal(), 0);
@@ -10203,7 +10208,7 @@ impl AuthServer {
 			let mut live: Option<(moq_net::Session, tokio::task::JoinHandle<()>)> = None;
 			while admits.recv().await.is_some() {
 				if let Some((session, forward)) = live.take() {
-					session.abort(moq_net::Error::Cancel);
+					session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 					forward.abort();
 				}
 				let mut request = listener.accept().await.unwrap();

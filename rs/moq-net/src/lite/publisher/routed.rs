@@ -436,7 +436,7 @@ impl Answer {
 			self.permit = permit;
 			if self.routing {
 				if !self.whole() {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				continue;
 			}

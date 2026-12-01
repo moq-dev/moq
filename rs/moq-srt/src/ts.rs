@@ -47,7 +47,7 @@ pub struct Publisher {
 	// The importer's per-stream counters, logged as `moq import ts` logs them, under a
 	// span naming the path, since one server carries many ingests.
 	log: ts::stats::Log,
-	sampled: moq_net::time::Instant,
+	sampled: moq_net::clock::Instant,
 	span: tracing::Span,
 }
 
@@ -101,7 +101,7 @@ impl Publisher {
 		Ok(Self {
 			importer,
 			log: ts::stats::Log::default(),
-			sampled: moq_net::time::Instant::now(),
+			sampled: moq_net::clock::Instant::now(),
 			span: tracing::info_span!("srt", %path),
 		})
 	}
@@ -129,7 +129,7 @@ impl Publisher {
 			Importer::All(programs) => programs.decode(&data).map_err(moq_mux::Error::from)?,
 		}
 		if self.sampled.elapsed() >= ts::stats::Log::INTERVAL {
-			self.sampled = moq_net::time::Instant::now();
+			self.sampled = moq_net::clock::Instant::now();
 			let _span = self.span.enter();
 			self.log.sample(self.stats());
 		}
@@ -286,7 +286,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.

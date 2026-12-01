@@ -67,7 +67,7 @@ async function recvAll(track: Moq.Datagram.Consumer, count: number): Promise<Moq
 		assert(datagram, `${track.name} ended early`);
 		got.push(datagram);
 	}
-	return got.sort((a, b) => a.timestamp.value - b.timestamp.value);
+	return got.sort((a, b) => (a.timestamp.isBefore(b.timestamp) ? -1 : b.timestamp.isBefore(a.timestamp) ? 1 : 0));
 }
 
 async function expectLine(want: string) {

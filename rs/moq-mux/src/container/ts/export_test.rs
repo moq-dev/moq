@@ -5352,7 +5352,7 @@ async fn abort_removes_si_catalog_entries() {
 		"the SDT entry was advertised"
 	);
 
-	rig.import.abort(moq_net::Error::Cancel);
+	rig.import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	assert!(
 		rig.catalog.snapshot().ext.mpegts.si.is_empty(),
 		"abort removed the advertised entries"
@@ -6563,7 +6563,7 @@ async fn a_start_group_cut_short_goes_out() {
 	}
 	let mut group = Lazy::new(&track);
 	wire.write(&mut group.writer(), &[picture(GOP)]).unwrap();
-	cut.abort(moq_net::Error::Old).unwrap();
+	cut.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 	for tick in 5..GOP {
 		rig.at(tick * VIDEO_US).await;
 		out.extend(poll_frames(&mut export));
@@ -9663,7 +9663,7 @@ async fn the_same_identity_continues_after_a_drop() {
 /// A returning route serves the same publisher's catalog and groups keyed by their times.
 #[tokio::test(start_paused = true)]
 async fn a_return_keeps_catalog_and_group_history() {
-	let wall = moq_net::time::EPOCH + Duration::from_millis(86_400_000);
+	let wall = moq_net::clock::EPOCH + Duration::from_millis(86_400_000);
 	crate::clock::fake_host_wall(wall);
 	let start = kio::clock::now();
 	let origin = crate::source::produce_origin();
@@ -10339,7 +10339,7 @@ fn finish((broadcast, mut catalog): (moq_net::origin::Route, crate::catalog::Pro
 async fn a_follower_fails_at_once_on_its_own_failure() {
 	let causes = [
 		moq_net::Error::MalformedTrack,
-		moq_net::Error::NotFound,
+		moq_net::Error::Stream(moq_net::StreamError::NotFound),
 		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 	];
 	for cause in causes {
@@ -10376,7 +10376,7 @@ async fn a_follower_waits_out_the_follow_on_a_lost_route() {
 		moq_net::Error::Unroutable,
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
-		moq_net::Error::Cancel,
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
 		moq_net::Error::GoingAway,
 		moq_net::Error::Stream(moq_net::StreamError::Internal),
 		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
@@ -10538,7 +10538,7 @@ fn publish_refusing(origin: &moq_net::origin::Producer, identity: &moq_net::Iden
 	tokio::spawn(async move {
 		let _broadcast = broadcast;
 		while let Ok(request) = dynamic.requested_track().await {
-			request.reject(moq_net::Error::NotFound);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		}
 	})
 }
@@ -10608,7 +10608,12 @@ async fn a_follower_reports_a_refused_return_at_the_follow() {
 		.await
 		.expect("the follow bounds the wait");
 	assert!(
-		matches!(end, Err(crate::Error::Moq(moq_net::Error::NotFound))),
+		matches!(
+			end,
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::NotFound
+			)))
+		),
 		"the refusal surfaces at the follow: {end:?}"
 	);
 	assert_eq!(start.elapsed(), follow);

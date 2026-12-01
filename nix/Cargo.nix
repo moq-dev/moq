@@ -21377,6 +21377,11 @@ rec {
             packageId = "core_affinity";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "async" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
           }
@@ -21415,6 +21420,15 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
           }
           {
             name = "nix";

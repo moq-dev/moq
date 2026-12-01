@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import {
 	Broadcast,
 	Datagram as NetDatagram,
-	Error as NetError,
+	Errors as NetError,
 	Group as NetGroup,
 	Track as NetTrack,
 	StreamCode,
@@ -69,7 +69,7 @@ async function pair(semantic: string, timed = true): Promise<Pair> {
 	const producer = await generation.produce(net, semantic);
 	const consuming = generation.credential.consume(generation.epoch);
 	const consumer = consuming.consume(subscribe(net), semantic);
-	const raw = new NetDatagram.Producer(net.name).accept({ timescale: timed ? Time.Timescale.MILLI : undefined });
+	const raw = new NetDatagram.Producer(net.name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 	const dg = {
 		net: raw,
 		producer: await generation.produceDatagrams(raw, semantic),

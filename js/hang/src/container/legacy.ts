@@ -121,7 +121,7 @@ export function encodeFrame(source: Uint8Array | Source, timestamp: Duration): U
 // or absent refuses it. Mirrors the Rust `moq_mux::start`.
 function keyOf(track: Moq.Track.Producer, timestamp: number): bigint {
 	const scale = track.timescale;
-	if (!scale) throw new Moq.Error.TimestampMismatch();
+	if (!scale) throw new Moq.Errors.TimestampMismatch();
 	return BigInt(Time.floorAt(Time.Timestamp.fromMicros(timestamp), scale));
 }
 

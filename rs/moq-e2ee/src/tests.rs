@@ -716,7 +716,7 @@ fn refused_track_is_aborted() {
 	);
 	assert!(matches!(
 		net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Cancel))
+		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 	));
 }
 
@@ -762,11 +762,14 @@ fn broadcast_speaks_semantic_names() {
 
 	// The relay's view holds only the physical name.
 	assert!(protected.raw.track(physical.as_str()).is_ok());
-	assert!(matches!(protected.raw.track("video"), Err(moq_net::Error::NotFound)));
+	assert!(matches!(
+		protected.raw.track("video"),
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+	));
 	// A track nobody created fails like any missing track.
 	assert!(matches!(
 		protected.consumer.subscribe("audio", subscribe_all()),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 }
 
@@ -899,7 +902,7 @@ fn requests_refuse_names_the_generation_did_not_issue() {
 		assert!(
 			matches!(
 				subscribing.poll_ok(&kio::Waiter::noop()),
-				Poll::Ready(Err(moq_net::Error::NotFound))
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 			),
 			"{name:?} was not answered as missing"
 		);
@@ -920,7 +923,7 @@ fn requests_refuse_names_the_generation_did_not_issue() {
 	for subscribing in &burst {
 		assert!(matches!(
 			subscribing.poll_ok(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::NotFound))
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 		));
 	}
 	// Not accepted, so not claimed either.
@@ -940,7 +943,7 @@ fn requests_claim_only_accepted_names() {
 		let request = requested(&mut requests);
 		assert_eq!(request.name(), format!("unknown/{i}"));
 		if i % 2 == 0 {
-			request.reject(moq_net::Error::NotFound);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		} else {
 			drop(request);
 		}
@@ -1004,7 +1007,7 @@ fn datagram_requests_serve_issued_names() {
 	// Without a handler, a datagram track nobody created is missing.
 	assert!(matches!(
 		protected.consumer.datagrams("presence"),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 	let requests = protected.producer.requests();
 	let mut datagrams = requests.datagrams();
@@ -1016,7 +1019,7 @@ fn datagram_requests_serve_issued_names() {
 	assert!(datagrams.poll_requested(&waiter).is_pending());
 	assert!(matches!(
 		forged.poll_recv(&waiter),
-		Poll::Ready(Err(moq_net::Error::NotFound))
+		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 
 	let mut reader = protected.consumer.datagrams("presence").unwrap();
@@ -1069,7 +1072,7 @@ fn lister_lists_physical_names() {
 	));
 	assert!(matches!(
 		lister.remove(Kind::Track, "stats/viewers"),
-		Err(Error::Net(moq_net::Error::NotFound))
+		Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 
 	// A datagram track of the same semantic name lists under the same physical name.

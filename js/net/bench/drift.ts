@@ -101,7 +101,7 @@ export async function run(): Promise<void> {
 									if (
 										frame?.payload[0] !== 7 ||
 										(timestamp.scale === undefined
-											? frame.timestamp.value !== timestamp.value
+											? frame.timestamp.key !== timestamp.key
 											: frame.timestamp.asMillis() !== timestamp.asMillis())
 									)
 										throw new Error("frame missing or reordered");
