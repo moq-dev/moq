@@ -157,8 +157,8 @@ for its peer links alone. A peer with a shorter idle timeout closes a quiet link
 by that timeout instead, and caps `keep_alive_soft` at it. A connection that
 cannot be probed, which only a previous release's qmux draft-00 WebSocket
 negotiates, runs unprobed and is never reported stale; the first one logs a
-warning. A dialed WebSocket's `connect.websocket.idle_timeout` rises to
-`keep_alive_hard`, as an accepted one's does.
+warning. A dialed WebSocket's `connect.websocket.idle_timeout`, unless set to
+`"none"`, rises to `keep_alive_hard`, as an accepted one's does.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB

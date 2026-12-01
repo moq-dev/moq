@@ -4537,6 +4537,10 @@ impl<R: Route> Conn<R> {
 	fn set_peer_params(&mut self, params: TransportParameters) {
 		self.streams.set_params(&params);
 		self.idle_timeout = negotiate_max_idle_timeout(self.config.max_idle_timeout(), Some(params.max_idle_timeout));
+		if let Some(liveness) = &mut self.liveness {
+			liveness.cap(self.idle_timeout);
+			self.arm_liveness();
+		}
 		self.ping_interval = Some(transport::ping_interval(self.config.ping_interval, self.idle_timeout));
 		trace!(
 			"negotiated max idle timeout {:?}, ping interval {:?}",

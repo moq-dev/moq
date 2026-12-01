@@ -97,6 +97,9 @@ impl Timer {
 	pub(super) fn established(&mut self, idle: Option<Duration>, rtt_interval: Option<Duration>, now: Instant) {
 		self.handshake = None;
 		self.idle = idle;
+		if let Some(liveness) = &mut self.liveness {
+			liveness.cap(idle);
+		}
 		self.rtt_interval = rtt_interval;
 		self.last_recv = now;
 		self.send_reset = now;
@@ -239,5 +242,22 @@ impl Timer {
 
 	pub(super) fn rtt(&self) -> Option<Duration> {
 		self.rtt
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A keep-alive started before the peer's parameters arrive gets `soft` capped once they set
+	/// the idle timeout, so its probes still go out in time
+	#[test]
+	fn caps_soft_once_the_idle_timeout_is_negotiated() {
+		let secs = Duration::from_secs;
+		let now = Instant::ZERO;
+		let mut timer = Timer::new(Some(secs(10)), now);
+		timer.set_keep_alive(KeepAlive::new(secs(40), secs(60)), now).unwrap();
+		timer.established(Some(secs(30)), None, now);
+		assert_eq!(timer.liveness.as_ref().unwrap().probe_after(), secs(15));
 	}
 }

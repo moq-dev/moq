@@ -55,7 +55,7 @@ impl Liveness {
 	/// `soft` is capped at `idle`, so its probes, which replace the idle timer's pings, still go
 	/// out in time to keep a responsive peer.
 	pub(crate) fn new(
-		mut config: KeepAlive,
+		config: KeepAlive,
 		idle: Option<Duration>,
 		heard: Instant,
 		now: Instant,
@@ -64,16 +64,21 @@ impl Liveness {
 		if (config.soft / 2).is_zero() || config.soft > config.hard {
 			return Err(KeepAliveError::Order);
 		}
-		if let Some(idle) = idle {
-			config.soft = config.soft.min(idle);
-		}
 		let mut liveness = Self {
 			config,
 			heard,
 			stale: false,
 		};
+		liveness.cap(idle);
 		liveness.expire(now);
 		Ok(liveness)
+	}
+
+	/// Cap `soft` at the idle timeout, which may only be negotiated after the keep-alive started
+	pub(crate) fn cap(&mut self, idle: Option<Duration>) {
+		if let Some(idle) = idle {
+			self.config.soft = self.config.soft.min(idle);
+		}
 	}
 
 	/// The peer was heard at `now`; returns whether that ended a stale stretch
