@@ -2,12 +2,15 @@
 
 ## Goal
 
-The operational work the `0.22.0` cut needs now: every scheduled workflow
-on `main` passing every run, since a red scheduled run blocks releases
-(decided 2026-11-30), and the test flakes that turn them red. CI cost and `release`-line backports
+The operational work the `0.22.0` cut needs now: moq's release checks,
+which every release candidate runs on itself before it ships or lands, fast
+enough to run on every one (decided 2026-12-01), the scheduled suites they
+share with Nightly passing, and the test flakes that turn them red. CI cost and `release`-line backports
 that need not block the cut live in m3, including the ci epic.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, cross-repo release model): ✅ every release candidate runs `release-checks.yml` (the nightly suites less Interop and weekly ones) on itself, ✅ batches are signal and alerts only, ✅ Interop is never a release gate, and ✅ x86_64 macOS leaves CI and release artifacts. This supersedes the 2026-11-30 rule that a red scheduled run blocks releases, and the 2026-11-29 rule below that green Interop is a cut blocker.
 
 Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure. If `finish * -> gst` turns Interop red again before the cut, the gst quest moves back to m0's open `test-flakes-N` epic, since green Interop is a cut blocker.
 

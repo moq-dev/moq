@@ -2,11 +2,13 @@
 
 ## Goal
 
-`.github/workflows/cache.yml` runs once per scheduled batch on `main`, the 6-hour batch the heavy suites run in whenever `main` changed, instead of on every push to `main`. Every reader of what it publishes keeps a cache hit: Smoke's nix channel, and the dev shell that CI jobs and developer hosts substitute from `nix.moq.dev`. A batch's Cache run fails only on a real build or publish break.
+`.github/workflows/cache.yml` runs as a `batch`-tier suite of moq's nightly entry workflow ([nightly batch](/quest/m0/nightly-batch.md)), in a 6-hour batch whose range changed its inputs, instead of on every push to `main`. Every reader of what it publishes keeps a cache hit: Smoke's nix channel, and the dev shell that CI jobs and developer hosts substitute from `nix.moq.dev`. A batch's Cache run fails only on a real build or publish break.
 
 ## Plan
 
-Decided 2026-11-30 (maintainer, cross-repo CI planning): heavy suites run on `main` every 6 hours when `main` changed, and a red scheduled job blocks releases until it is fixed. Cache should warm once per batch, or be deleted if nothing reads it.
+Decided 2026-11-30 (maintainer, cross-repo CI planning): heavy suites run on `main` every 6 hours when `main` changed. Cache should warm once per batch, or be deleted if nothing reads it.
+
+Decided 2026-12-01 (maintainer, cross-repo release model): batches are signal only, and each suite runs only when its inputs changed. Releases gate on [moq's release checks](/quest/m0/release-checks.md) on their own candidate, so no release waits on Cache.
 
 Something reads it, so warm per batch (agent finding, 2026-11-30):
 
@@ -19,21 +21,21 @@ Measured 2026-11-24 to 11-30: 443 runs (43 to 84 a day), 136 of them (31%) faile
 - [46499462682](https://github.com/moq-dev/moq/actions/runs/46499462682) `Warm (macos-latest)`: `refresh` got `503 SlowDown` ("Your account has made too many requests") on a narinfo, eight times.
 - [46573845914](https://github.com/moq-dev/moq/actions/runs/46573845914) and [46395117240](https://github.com/moq-dev/moq/actions/runs/46395117240) `Runtime`: narinfo reads timed out after 15 s during `refresh` and `push`.
 
-Every run re-signs and re-uploads roots and refreshes the age of the whole closure (`just infra nix roots` and `refresh`), so the request volume grows with the push rate. The same B2 account serves mbx, and Nightly's `Features` job saw `503 SlowDown` from the `mbx-moq-dev` bucket on 11-30 (see [Features finishes well inside its job limit](/quest/m0/nightly/features-time-budget.md)). Count `SlowDown` lines per Nightly before and after, as [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md) does, as the second check that the change helps.
+Every run re-signs and re-uploads roots and refreshes the age of the whole closure (`just infra nix roots` and `refresh`), so the request volume grows with the push rate. The same B2 account serves mbx, and Nightly's `Features` job saw `503 SlowDown` from the `mbx-moq-dev` bucket on 11-30 (see [moq's release checks take about 20 minutes](/quest/m0/release-checks-fast.md)). Count `SlowDown` lines per Nightly before and after, as [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md) does, as the second check that the change helps.
 
 Guidance:
 
-- Trigger Cache from [the batch](/quest/m0/nightly-batch.md) as its first stage, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
+- Cache's inputs are what its closures build from: `flake.nix`, `flake.lock`, `nix/`, `Cargo.lock`, `js/libav/`, and the crates `moq-relay`, `moq`, and `moq-boy` build from, plus its own workflow and scripts. It runs first in a batch that changed them, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
 - In a batch, pass the commit the Cache job published to Smoke as an input, since a lookup of completed runs would find an older batch or an idle tick while this one is still running. `cache-rev`, which filters `--event push` today, stays for a standalone Smoke dispatch: it finds the newest successful Cache publication, whether it ran in a batch or by dispatch, and keeps failing loudly when there is none.
 - With one run per batch, the `Runtime` concurrency group cancels nothing. Keep a group so a manual dispatch cannot overlap a batch.
-- B2's lifecycle expires objects 14 days after their last refresh (`infra/nix/lifecycle.json`). Four batches a day refresh well inside that.
+- B2's lifecycle expires objects 14 days after their last refresh (`infra/nix/lifecycle.json`), and a scoped Cache may not run for that long. Run its `refresh` in the weekly tier too, so the newest published closures never expire while their readers still pin them.
 - Trade-off (agent recommendation, for review): `nix run github:moq-dev/moq#moq-relay` at a `main` commit newer than the last batch builds from source, and so does a dev-shell change until the next batch. The merge queue's landing workers keep their own local caches.
 
 Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt the shared nightly batch](/quest/m0/nightly-batch.md) - the batch trigger Cache moves to
+- [Nightly batches scoped to what changed](/quest/m0/nightly-batch.md) - the batch Cache moves into
 
 ## Related
 

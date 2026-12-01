@@ -53,3 +53,12 @@ a revert fully undoes it.
   the phase is additive
 - `sh/gh/release.sh` - every release workflow reads tags and versions
   through it
+
+## Releases
+
+Kixel Quest's `kixel.quest release` check treats a pull request from one of
+these branches as a release, which runs moq's release checks on its own
+candidate before it lands.
+
+- `main` - a cut is a pull request from `main` into `release` ([RELEASE.md](RELEASE.md))
+- `release-plz-*` - release-plz opens each crate release on `release` from one
