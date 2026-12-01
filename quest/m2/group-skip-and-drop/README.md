@@ -18,10 +18,6 @@ Decided 2026-11-30 (maintainer, `/quest-plan` on group aborts and per-group erro
 
 Public API: breaking across `moq-net`, `@moq/net`, `moq-ffi`, `libmoq`, and language wrappers. Wire: changes `moq-lite-07-wip` only (`SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, `SUBSCRIBE_OLD`).
 
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - introduces the append-only `Producer` and `Requests` split (plus `skip_to`/`drop_to`) and differential parity harness that this epic reshapes
-
 ## Related
 
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - waits on this epic before freezing `moq-lite-07`

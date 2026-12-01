@@ -8,7 +8,7 @@ Non-goals: changing the `moq-lite-07-wip` wire framing (handled in [wire](/quest
 
 ## Plan
 
-Follows the settled decisions in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) once [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) lands.
+Follows the settled decisions in the [epic Plan](/quest/m2/group-skip-and-drop/README.md) on top of [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), which landed the append-only `Producer` and `Requests` split of [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md); that quest's Remains don't block this one.
 
 Scope:
 
@@ -36,7 +36,3 @@ Validation:
 - Run `just check` and `just test interop --all`.
 
 Public API: breaking in `moq-net`, `@moq/net`, `moq-ffi`, `libmoq`, and language wrappers (include migration notes in PR Impact for `0.22.0`). Wire: none in this quest (existing `lite-07-wip` `SUBSCRIBE_DROP` encoding stays until [wire](/quest/m2/group-skip-and-drop/wire.md), sending `SKIP`, `OLD(max_age)`, or the delivery/not-found code; receivers already treat non-`SKIP`, non-`OLD` drops as subscription-scoped).
-
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - introduces the append-only `Producer` and `Requests` split (plus `skip_to`/`drop_to`) and the differential parity harness this quest reshapes
