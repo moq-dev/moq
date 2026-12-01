@@ -7,7 +7,7 @@ use kio::clock::Instant;
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
-use crate::{Bytes, Error, Event, Grant, Request, Token};
+use crate::{Bytes, Error, Event, Grant, Refusal, Request, Token};
 
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,7 +113,7 @@ impl<T: Server> Client<T> {
 	///
 	/// The driver runs on the current Tokio runtime or on the active simulator
 	/// with `test-support`. The simulator only supports in-process transports.
-	/// Await [`reported`](lease::Consumer::reported) after closing the lease to wait for its end report.
+	/// Take [`reported`](lease::Consumer::reported) before closing the lease and await it after the close.
 	pub async fn connect(&self, request: Request) -> crate::Result<lease::Consumer> {
 		let context = Context::new(request.clone(), self.identity.clone());
 		admit(self.transport.clone(), request, context).await
@@ -160,7 +160,7 @@ struct Lifecycle {
 /// connection id: its Connect, and each Revalidate until its driver stops.
 struct Admission(Arc<Connection>);
 
-/// Dropping a credential's driver releases [`Context::reported`] even if its POST failed.
+/// Dropping a credential's driver releases [`Context::reported`] even if its end report failed.
 struct Reporting(Context);
 
 impl Drop for Reporting {
@@ -291,12 +291,36 @@ impl Context {
 	}
 }
 
+/// A failed authorization exchange, classified by the transport.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Failure {
+	/// The authorization server denied the request.
+	#[error(transparent)]
+	Refused(#[from] Refusal),
+	/// The transport received a grant it could not decode.
+	#[error("auth server answered an unreadable grant: {0}")]
+	InvalidGrant(String),
+	/// The server could not return a verdict. A revalidation can be retried.
+	#[error("auth server unavailable: {0}")]
+	Unavailable(String),
+}
+
+impl From<Failure> for Error {
+	fn from(failure: Failure) -> Self {
+		match failure {
+			Failure::Refused(refusal) => Self::Refused(refusal),
+			Failure::InvalidGrant(message) => Self::InvalidGrant(message),
+			Failure::Unavailable(message) => Self::Unavailable(message),
+		}
+	}
+}
+
 /// Exchanges authorization events with a server. The client validates grants and manages lease timing.
 pub trait Server: Send + Sync + 'static {
-	/// Send a `connect`, `attach`, or `revalidate`: the grant as answered, not yet validated,
-	/// a refusal ([`Error::Refused`]), an unreadable grant ([`Error::InvalidGrant`]), or
-	/// a transient outage ([`Error::Unavailable`]). Only outages are retried.
-	fn request(&self, request: &Request) -> impl Future<Output = crate::Result<Grant>> + Send;
+	/// Send a `connect`, `attach`, or `revalidate` and return the grant or a classified failure.
+	/// The client retries an unavailable server during revalidation while the old grant stands.
+	fn request(&self, request: &Request) -> impl Future<Output = Result<Grant, Failure>> + Send;
 
 	/// Send the `end`.
 	fn end(&self, request: &Request) -> impl Future<Output = crate::Result<()>> + Send;
@@ -306,8 +330,14 @@ impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
 	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
 	/// verified attribution; legacy bodies refuse without attribution.
-	async fn request(&self, request: &Request) -> crate::Result<Grant> {
-		let response = self.http.post(self.url.clone()).json(request).send().await?;
+	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
+		let response = self
+			.http
+			.post(self.url.clone())
+			.json(request)
+			.send()
+			.await
+			.map_err(http_unavailable)?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
 			let refusal = reply(response)
@@ -315,45 +345,44 @@ impl Server for Http {
 				.ok()
 				.flatten()
 				.and_then(|body| serde_json::from_slice(&body).ok());
-			return Err(Error::Refused(refusal.unwrap_or_default()));
+			return Err(Failure::Refused(refusal.unwrap_or_default()));
 		}
 		check(status)?;
-		// The server's fault, not the client's: say so here, since the client only sees a refusal.
-		let invalid = |err: String| {
-			tracing::warn!(id = %request.id, %err, "auth server answered a grant this relay cannot read; refusing");
-			Error::InvalidGrant(err)
-		};
 		// A reply over the bound is as unreadable as one that does not parse: asking again gets the same.
 		let Some(body) = reply(response).await? else {
-			return Err(invalid(format!("reply exceeds {MAX_REPLY} bytes")));
+			return Err(Failure::InvalidGrant(format!("reply exceeds {MAX_REPLY} bytes")));
 		};
-		serde_json::from_slice(&body).map_err(|err| invalid(err.to_string()))
+		serde_json::from_slice(&body).map_err(|err| Failure::InvalidGrant(err.to_string()))
 	}
 
 	async fn end(&self, request: &Request) -> crate::Result<()> {
 		let response = self.http.post(self.url.clone()).json(request).send().await?;
-		check(response.status())
+		check(response.status()).map_err(Into::into)
 	}
 }
 
+fn http_unavailable(err: reqwest::Error) -> Failure {
+	Failure::Unavailable(crate::error::message(err.without_url()))
+}
+
 /// Refuse anything but a 2xx, naming a redirect as one, since it is not followed.
-fn check(status: reqwest::StatusCode) -> crate::Result<()> {
+fn check(status: reqwest::StatusCode) -> Result<(), Failure> {
 	if status.is_redirection() {
-		return Err(Error::Unavailable(format!(
+		return Err(Failure::Unavailable(format!(
 			"auth server answered {status}; redirects are not followed"
 		)));
 	}
 	if !status.is_success() {
-		return Err(Error::Unavailable(format!("auth server answered {status}")));
+		return Err(Failure::Unavailable(format!("auth server answered {status}")));
 	}
 	Ok(())
 }
 
 /// Read a reply body of at most [`MAX_REPLY`] bytes, or `None` for a longer one, refused as it
 /// arrives. A body that cannot be read at all is an error: an outage, unlike an oversized reply.
-async fn reply(mut response: reqwest::Response) -> crate::Result<Option<Vec<u8>>> {
+async fn reply(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, Failure> {
 	let mut body = Vec::new();
-	while let Some(chunk) = response.chunk().await? {
+	while let Some(chunk) = response.chunk().await.map_err(http_unavailable)? {
 		if body.len() + chunk.len() > MAX_REPLY {
 			return Ok(None);
 		}
@@ -406,7 +435,11 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 /// One `connect` or `revalidate`: a valid grant admits, and one that fails
 /// validation is that error.
 async fn ask<S: Server>(server: &S, request: &Request) -> crate::Result<Grant> {
-	let grant = server.request(request).await?;
+	let grant = server.request(request).await.inspect_err(|err| {
+		if let Failure::InvalidGrant(err) = err {
+			tracing::warn!(id = %request.id, %err, "auth server answered a grant this relay cannot read; refusing");
+		}
+	})?;
 	grant.validate().map_err(|err| match err {
 		// An empty grant is a refusal, not a malformed answer.
 		Error::UselessGrant => Error::Refused(Default::default()),
@@ -437,7 +470,7 @@ fn redact(url: &Url) -> String {
 
 /// The task behind a lease: re-checks on cadence and reports the end.
 struct Driver<S> {
-	/// Dropped after the `end` POST returns, or with the task.
+	/// Dropped after the end report returns, or with the task.
 	_reporting: Reporting,
 	context: Context,
 	/// Held by an attached credential's driver, so the connection's End waits for it.
@@ -505,13 +538,12 @@ impl<S: Server> Driver<S> {
 							};
 							break producer.finish(reason, Bytes::default());
 						},
-						Err(err @ Error::Unavailable(_)) => {
-							let delay = producer.failed();
-							tracing::warn!(id = %self.request.id, %err, ?delay, "auth revalidation failed; retrying");
+						Err(err) if err.is_final_grant() => {
+							break producer.finish(Reason::Invalid, Bytes::default());
 						},
 						Err(err) => {
-							tracing::warn!(id = %self.request.id, %err, "invalid auth revalidation reply; refusing");
-							break producer.finish(Reason::Invalid, Bytes::default());
+							let delay = producer.failed();
+							tracing::warn!(id = %self.request.id, %err, ?delay, "auth revalidation failed; retrying");
 						},
 					}
 					if pending {
@@ -635,11 +667,11 @@ mod tests {
 			clippy::type_complexity,
 			reason = "a one-off test responder; an alias would only move the type"
 		)]
-		respond: std::sync::Arc<dyn Fn(&Request) -> Option<crate::Result<Grant>> + Send + Sync>,
+		respond: std::sync::Arc<dyn Fn(&Request) -> Option<Result<Grant, Failure>> + Send + Sync>,
 	}
 
 	impl Script {
-		fn new(log: Log, respond: impl Fn(&Request) -> Option<crate::Result<Grant>> + Send + Sync + 'static) -> Self {
+		fn new(log: Log, respond: impl Fn(&Request) -> Option<Result<Grant, Failure>> + Send + Sync + 'static) -> Self {
 			Self {
 				identity: Arc::new(()),
 				log,
@@ -665,7 +697,7 @@ mod tests {
 	}
 
 	impl Server for Script {
-		async fn request(&self, request: &Request) -> crate::Result<Grant> {
+		async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 			self.log.0.lock().push(request.clone());
 			let answer = (self.respond)(request);
 			match answer {
@@ -727,7 +759,7 @@ mod tests {
 			release: Arc<tokio::sync::Semaphore>,
 		}
 		impl Server for HeldEnd {
-			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+			async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 				self.script.request(request).await
 			}
 			async fn end(&self, request: &Request) -> crate::Result<()> {
@@ -761,7 +793,7 @@ mod tests {
 		#[derive(Clone)]
 		struct FailedEnd(Script);
 		impl Server for FailedEnd {
-			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+			async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 				self.0.request(request).await
 			}
 			async fn end(&self, _: &Request) -> crate::Result<()> {
@@ -875,7 +907,7 @@ mod tests {
 		#[derive(Clone)]
 		struct Slow(Script);
 		impl Server for Slow {
-			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+			async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 				kio::clock::sleep(TIMEOUT + Duration::from_secs(1)).await;
 				self.0.request(request).await
 			}
@@ -921,7 +953,7 @@ mod tests {
 			release: Arc<tokio::sync::Notify>,
 		}
 		impl Server for HeldRevalidate {
-			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+			async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 				if matches!(request.event, Event::Revalidate { .. }) {
 					self.arrived.notify_one();
 					self.release.notified().await;
@@ -1006,7 +1038,7 @@ mod tests {
 			release: Arc<tokio::sync::Notify>,
 		}
 		impl Server for HeldPost {
-			async fn request(&self, request: &Request) -> crate::Result<Grant> {
+			async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 				self.arrived.notify_one();
 				self.release.notified().await;
 				self.script.request(request).await
@@ -1325,8 +1357,8 @@ mod tests {
 	/// them), and an empty grant is a no too.
 	#[tokio::test(start_paused = true)]
 	async fn a_refusal_on_recheck_revokes() {
-		let refusals: [fn() -> crate::Result<Grant>; 2] =
-			[|| Err(Error::Refused(Default::default())), || Ok(Grant::default())];
+		let refusals: [fn() -> Result<Grant, Failure>; 2] =
+			[|| Err(Failure::Refused(Default::default())), || Ok(Grant::default())];
 		for refuse in refusals {
 			let script = Script::new(Log::default(), move |request| {
 				Some(match request.event {
@@ -1347,9 +1379,9 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn an_invalid_grant_on_recheck_revokes() {
-		let replies: [fn() -> crate::Result<Grant>; 2] = [
+		let replies: [fn() -> Result<Grant, Failure>; 2] = [
 			|| Ok(grant(None, Some(Duration::from_secs(1)))),
-			|| Err(serde_json::from_str::<Grant>("{").unwrap_err().into()),
+			|| serde_json::from_str("{").map_err(|err| Failure::InvalidGrant(err.to_string())),
 		];
 		for revalidate in replies {
 			let server = Script::new(Log::default(), move |request| {
@@ -1415,7 +1447,10 @@ mod tests {
 					grant.expires = Some(expires);
 					Ok(grant)
 				}
-				_ => Err(Error::Unavailable("auth server answered 503".into())),
+				_ => {
+					let failed = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+					Err(Failure::Unavailable(failed.to_string()))
+				}
 			})
 		});
 
