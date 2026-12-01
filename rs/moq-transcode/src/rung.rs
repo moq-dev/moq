@@ -1382,9 +1382,15 @@ impl Encoder {
 
 	fn remember(&mut self, timestamp: moq_net::Timestamp, ready: Instant) {
 		let mut ready = Some(ready);
-		for (_, previous) in self.timing.iter_mut().filter(|(key, _)| *key == timestamp) {
-			// If one of two overlapping pictures is skipped, their PTS cannot tell us which.
-			*previous = None;
+		// A codec can skip either picture. Timing stays usable if every candidate was ready together.
+		if self
+			.timing
+			.iter()
+			.any(|(key, previous)| *key == timestamp && *previous != ready)
+		{
+			for (_, previous) in self.timing.iter_mut().filter(|(key, _)| *key == timestamp) {
+				*previous = None;
+			}
 			ready = None;
 		}
 		if self.timing.len() == crate::feed::CAPACITY {
@@ -1434,6 +1440,19 @@ mod tests {
 		assert_eq!(encoder.stamp(encoded(other)).ready, Some(second));
 		// Only one of the two pictures made it through. We cannot tell which.
 		assert_eq!(encoder.stamp(encoded(duplicate)).ready, None);
+	}
+
+	#[test]
+	fn a_shared_timestamp_keeps_a_shared_ready_time() {
+		let timestamp = moq_net::Timestamp::from_millis(20).unwrap();
+		let ready = Instant::ZERO;
+		let mut encoder = Encoder::default();
+		encoder.remember(timestamp, ready);
+		encoder.remember(timestamp, ready);
+		for _ in 0..2 {
+			let output = moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
+			assert_eq!(encoder.stamp(output).ready, Some(ready));
+		}
 	}
 
 	/// A 160x120 software rung of an idle source, with the source and the
