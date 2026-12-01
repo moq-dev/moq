@@ -7,7 +7,7 @@ after the next cut of `main` into `release`, and the non-breaking work the
 cut or [lite-07 finalization](/quest/m2/lite07-finalize.md) requires. A quest
 stays here only for a reason of its own: the cut waiting on m2 is not one. The
 [release cut](/quest/m3/release/cut.md) and its pre-cut reviews wait on this
-milestone (plus `cut.md`'s m0 blockers, not m1); complete it before cutting
+milestone (plus `cut.md`'s m0 blockers and the m1 quests they name); complete it before cutting
 main into release.
 
 ## Plan

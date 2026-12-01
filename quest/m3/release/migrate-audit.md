@@ -103,4 +103,5 @@ The landed-so-far pass's open questions (the ledger's `## Decisions` sections ma
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - all breaking work and the MIGRATE.md convention have landed
+- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - its `ws::Ping` and QMux idle default migration notes have landed
 - [Restore accidental auto-trait losses](/quest/m3/release/restore-sync.md) - the cut ships no accidental `Sync` loss

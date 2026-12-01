@@ -380,4 +380,5 @@ candidate:
 - [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
 - [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
 - [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - an ordered oldest-first read through a warmed relay can hang (decided 2026-11-30)
+- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - the cut never publishes the unreleased soft/hard keep-alive surface, `connect.websocket.idle_timeout`, or public `qmux::ws::Ping` (decided 2026-12-01; fallback: a deletion-only PR)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

@@ -14,7 +14,8 @@ semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
 would need one if it landed right after the cut. The
 [release cut](/quest/m3/release/cut.md) waits on m2, its m0 cut blockers, and
-the pre-cut release reviews (not m1). m3 and m4
+the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
+names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
@@ -31,7 +32,9 @@ and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
 claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
-moves to m3 once the claim ends. Every other quest, additive API included,
+moves to m3 once the claim ends. The one exception is
+[liveness knobs](/quest/m1/liveness-knobs.md), which the cut requires
+(decided 2026-12-01, maintainer). Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)
 

@@ -99,3 +99,4 @@ What that audit learned, for the run after m2 and the next cut's:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - the release's code is final before it is reviewed
+- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - the soft/hard keep-alive surface is gone and `kuic::Limits.ping_interval` is in place before the review
