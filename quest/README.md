@@ -14,7 +14,8 @@ semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
 would need one if it landed right after the cut. The
 [release cut](/quest/m3/release/cut.md) waits on m2, its m0 cut blockers, and
-the pre-cut release reviews (not m1). m3 and m4
+the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
+names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
