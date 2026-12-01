@@ -14,8 +14,8 @@ Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
 without MoQ move to moq-dev/kodecs ([kodecs](/quest/m2/kodecs/README.md)),
 and each one's child here moves with it; the rule below still holds for the
 rest. rml moved first (2026-11-30): its last-checked head and the
-recurring check are in moq-dev/kodecs's `quest/m1/ktmp-upstream.md` and
-`ktmp`'s crate doc.
+recurring check are in moq-dev/kodecs's `quest/m1/kodecs-rtmp-upstream.md` and
+`kodecs-rtmp`'s crate doc.
 
 Decided 2026-10-30 (maintainer). moq vendors upstream code in-tree rather than
 keeping forks in separate repositories, and cargo-deny cannot see an advisory

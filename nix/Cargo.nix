@@ -16176,6 +16176,57 @@ rec {
         ];
 
       };
+      "kodecs-rtmp" = rec {
+        crateName = "kodecs-rtmp";
+        version = "0.1.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/moq-dev/kodecs";
+          rev = "7dc6fcfbff6f083c1c7d553e86bee83ee012e126";
+          sha256 = "1zbhjh20k4zzcm9li9105hwarcywhbyidb3ffjklqwxja27mnfm9";
+        };
+        libName = "kodecs_rtmp";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "rind";
+            packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+        ];
+        features = {
+        };
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -16336,56 +16387,6 @@ rec {
           "std"
           "unsafe"
         ];
-      };
-      "ktmp" = rec {
-        crateName = "ktmp";
-        version = "0.1.0";
-        edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/moq-dev/kodecs";
-          rev = "c3eb850819fd5fee2ff64792e1928336928f4266";
-          sha256 = "0bsqglr0hv0mviva13pxwi42wcgradpxjd350p42dj8gpndbbw3s";
-        };
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "byteorder";
-            packageId = "byteorder";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.10.4";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "sim" ];
-          }
-        ];
-        features = {
-        };
       };
       "kuic" = rec {
         crateName = "kuic";
@@ -21065,8 +21066,8 @@ rec {
             features = [ "runtime" ];
           }
           {
-            name = "ktmp";
-            packageId = "ktmp";
+            name = "kodecs-rtmp";
+            packageId = "kodecs-rtmp";
           }
           {
             name = "moq-mux";

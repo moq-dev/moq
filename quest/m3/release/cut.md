@@ -28,7 +28,7 @@ web-transport's `^0.3` never resolves to the new API.
 ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio 0.7.0, main's
 breaking kio with its ambient clock, publishes ahead of the cut from `release`
 ([moq-dev/moq#10064](https://github.com/moq-dev/moq/pull/10064), maintainer
-2026-11-30, so kodecs's `ktmp` can depend on it), and main's `rs/kio` is 0.7.0. At
+2026-11-30, so kodecs's `kodecs-rtmp` can depend on it), and main's `rs/kio` is 0.7.0. At
 the cut, check kio against crates.io like the rest: bump it past 0.7.0 if it
 changed since, set `kio-macros` above 0.1.0 if it changed, and keep the workspace
 `kio` and `kio-macros` requirements matching. Carry release's `rs/kio/MIGRATE.md` and

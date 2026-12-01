@@ -77,8 +77,8 @@ updates:
         - "k265"
         - "k4l"
         - "kaapi"
+        - "kodecs-rtmp"
         - "kopus"
-        - "ktmp"
         - "nvenk"
     groups:
       cargo:

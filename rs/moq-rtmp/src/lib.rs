@@ -53,7 +53,7 @@
 //!   reaps a play session whose viewer vanished without closing.
 //!
 //! Pure Rust: the RTMP handshake, chunk codec, and session state machines come from
-//! [`ktmp`], with no librtmp or ffmpeg dependency.
+//! [`kodecs_rtmp`], with no librtmp or ffmpeg dependency.
 
 #![warn(missing_docs)]
 
@@ -74,10 +74,10 @@ pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, T
 
 #[cfg(test)]
 mod tests {
-	use ktmp::sessions::{ClientSession, ClientSessionConfig, ServerSession, ServerSessionConfig};
-	use ktmp::time::RtmpTimestamp;
+	use kodecs_rtmp::sessions::{ClientSession, ClientSessionConfig, ServerSession, ServerSessionConfig};
+	use kodecs_rtmp::time::RtmpTimestamp;
 
-	/// ktmp's sessions read the same kio as the gateway (the root `[patch]` keeps one), so the
+	/// kodecs-rtmp's sessions read the same kio as the gateway (the root `[patch]` keeps one), so the
 	/// simulated clock drives the timestamps they originate.
 	#[kio::test]
 	async fn sessions_stamp_kio_time() {

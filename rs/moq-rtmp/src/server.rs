@@ -38,10 +38,12 @@ use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
-use ktmp::amf0::Amf0Value;
-use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
-use ktmp::time::RtmpTimestamp;
+use kodecs_rtmp::amf0::Amf0Value;
+use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::sessions::{
+	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+};
+use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_mux::select;
@@ -539,7 +541,7 @@ impl<S: Stream> Request<S> {
 pub struct Publish<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `ktmp` request id for the pending publish, replied to on accept/reject.
+	/// The `kodecs-rtmp` request id for the pending publish, replied to on accept/reject.
 	request_id: u32,
 	/// Session results produced alongside the publish command, processed once the
 	/// publish is accepted.
@@ -679,7 +681,7 @@ impl<S: Stream> Publish<S> {
 pub struct Play<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `ktmp` request id for the pending play, replied to on accept/reject.
+	/// The `kodecs-rtmp` request id for the pending play, replied to on accept/reject.
 	request_id: u32,
 	/// The RTMP message stream id to address outbound media at (from the `play`).
 	stream_id: u32,
@@ -1622,8 +1624,8 @@ mod tests {
 	/// them, stalls on its own TCP window instead of growing the queue of owed replies.
 	#[tokio::test(start_paused = true)]
 	async fn a_flooding_viewer_cannot_grow_the_pre_play_queue() {
-		use ktmp::chunk_io::ChunkSerializer;
-		use ktmp::messages::RtmpMessage;
+		use kodecs_rtmp::chunk_io::ChunkSerializer;
+		use kodecs_rtmp::messages::RtmpMessage;
 
 		let (mut stream, mut viewer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
@@ -1755,7 +1757,7 @@ mod tests {
 			ServerSessionEvent::StreamMetadataChanged {
 				app_name: "live".into(),
 				stream_key: "metadata".into(),
-				metadata: ktmp::sessions::StreamMetadata::new(),
+				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
 			},
 		)]);
 		// A custom script message goes through the session's own parser.
@@ -1795,7 +1797,7 @@ mod tests {
 		});
 	}
 
-	use ktmp::sessions::{
+	use kodecs_rtmp::sessions::{
 		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
 	};
 
@@ -2169,20 +2171,20 @@ mod tests {
 	}
 
 	async fn play_client_first_status<S: Stream>(mut stream: S, caps_ex: u32, fourccs: &[&[u8; 4]]) -> Option<String> {
-		fn raw_status(deserializer: &mut ktmp::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
+		fn raw_status(deserializer: &mut kodecs_rtmp::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
 			let mut input = bytes;
 			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
 				input = &[];
-				if let Ok(ktmp::messages::RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
+				if let Ok(kodecs_rtmp::messages::RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
 					deserializer.set_max_chunk_size(size as usize).unwrap();
 				}
 				// AMF0 reads through the borrowed views, as the gateway's own sessions do.
-				if let Ok(Some(ktmp::messages::Amf0Message::Command {
+				if let Ok(Some(kodecs_rtmp::messages::Amf0Message::Command {
 					name, mut arguments, ..
 				})) = payload.amf0()
 					&& (name == "onStatus" || name == "_error")
-					&& let Some(ktmp::amf0::Value::Object(properties)) = arguments.next()
-					&& let Some(ktmp::amf0::Value::Utf8String(code)) = properties.get("code")
+					&& let Some(kodecs_rtmp::amf0::Value::Object(properties)) = arguments.next()
+					&& let Some(kodecs_rtmp::amf0::Value::Utf8String(code)) = properties.get("code")
 				{
 					return Some(code.to_owned());
 				}
@@ -2218,7 +2220,7 @@ mod tests {
 
 		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
-		let mut deserializer = ktmp::chunk_io::ChunkDeserializer::new();
+		let mut deserializer = kodecs_rtmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {
 			return Some(code);
 		}
@@ -2971,12 +2973,12 @@ mod tests {
 	/// plus our `capsEx` (multitrack), so an enhanced encoder knows what it may
 	/// send. Drives a raw client through the handshake, sends `connect` (itself
 	/// advertising `capsEx`), and deserializes the server's `_result` to read the
-	/// command object (ktmp's ClientSession discards those properties).
+	/// command object (kodecs-rtmp's ClientSession discards those properties).
 	#[tokio::test]
 	async fn connect_result_advertises_capabilities() {
-		use ktmp::amf0::Value;
-		use ktmp::chunk_io::{ChunkDeserializer, ChunkSerializer};
-		use ktmp::messages::{Amf0Message, RtmpMessage};
+		use kodecs_rtmp::amf0::Value;
+		use kodecs_rtmp::chunk_io::{ChunkDeserializer, ChunkSerializer};
+		use kodecs_rtmp::messages::{Amf0Message, RtmpMessage};
 
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = server.local_addr().unwrap();

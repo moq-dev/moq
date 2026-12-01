@@ -2,7 +2,7 @@
 //!
 //! The mirror of [`crate::server`]: where that runs a listener and accepts
 //! publishers/players, this *dials* a remote `rtmp://host[:1935]/<app>/<key>` and
-//! drives a [`ktmp`] `ClientSession` in one of two directions:
+//! drives a [`kodecs_rtmp`] `ClientSession` in one of two directions:
 //!
 //! - **[`Client::publish`] (push / restream)**: read a MoQ broadcast from an
 //!   origin, mux it to FLV with [`moq_mux`], split it back into tags, and publish
@@ -28,9 +28,11 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
-use ktmp::time::RtmpTimestamp;
+use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::sessions::{
+	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
+};
+use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -886,7 +888,7 @@ mod tests {
 		));
 		work.push_back(ClientSessionResult::RaisedEvent(
 			ClientSessionEvent::StreamMetadataReceived {
-				metadata: ktmp::sessions::StreamMetadata::new(),
+				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
 			},
 		));
 		let mut client = Client {

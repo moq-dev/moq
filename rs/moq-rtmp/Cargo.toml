@@ -22,7 +22,7 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 # The RTMP handshake, chunk/message codec, and session state machines, so no
 # librtmp / ffmpeg. RTMP carries FLV, demuxed by moq-mux.
-ktmp = { workspace = true }
+kodecs-rtmp = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 rand = { workspace = true }
