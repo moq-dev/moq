@@ -15187,16 +15187,22 @@ impl Subscriber {
 	/// budget and coverage its drop scan judges by. A front's reader reads its retained skips and
 	/// its serving copy's drops, less what another copy may still deliver, as its polls report
 	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
+	/// Pending, parking `waiter`, while a front's serving route has yet to answer: no verdict is
+	/// known there yet, which is not the same as none.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn next_settled_drop(&self, run: ops::Range<u64>) -> Option<(ops::Range<u64>, Hole)> {
+	pub(crate) fn next_settled_drop(
+		&self,
+		run: ops::Range<u64>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<(ops::Range<u64>, Hole)>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
 				let coverage = cursor.coverage();
 				let state = cursor.state.read();
 				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-				state.next_settled_drop(run, &budget, &coverage)
+				Poll::Ready(state.next_settled_drop(run, &budget, &coverage))
 			}
-			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered),
+			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
 		}
 	}
 

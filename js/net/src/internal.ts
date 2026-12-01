@@ -784,8 +784,11 @@ export interface ResumeSource {
 	joinStart(placed: bigint, budget: number, vouch?: boolean): bigint;
 	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
 	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
-	/** The first run of `[start, end)` that settles the reader and no copy may still deliver. */
-	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined;
+	/**
+	 * The first run of `[start, end)` that settles the reader and no copy may still deliver, or
+	 * `"pending"` while the serving route has yet to answer.
+	 */
+	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending";
 	/** The runs of `[start, end)` the reader's ranges name, across every copy. */
 	runs(start: bigint, end: bigint): Run[];
 	/** The reader's own window, which spans every copy, synced. */
@@ -1278,10 +1281,11 @@ export const hooks: {
 	/**
 	 * The first drop of `[start, end)` a subscriber's track holds that settles it, with why; on a
 	 * front's reader, a skip it kept or its serving copy's drop, less what the reader was handed or
-	 * another copy may still deliver. Mirrors the Rust `Subscriber::next_settled_drop`; assigned by
-	 * `track.ts`.
+	 * another copy may still deliver. `"pending"` while a front's serving route has yet to answer:
+	 * no verdict is known there yet, which is not the same as none. Mirrors the Rust
+	 * `Subscriber::next_settled_drop`; assigned by `track.ts`.
 	 */
-	nextSettledDrop: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun | undefined;
+	nextSettledDrop: (subscriber: Subscriber, start: bigint, end: bigint) => DropRun | undefined | "pending";
 	/**
 	 * Edit a subscriber's preferences by key, costing the ranges the edit names rather than every
 	 * range: lite-07's SUBSCRIBE_UPDATE, by Range ID. Mirrors the Rust `Subscriber::edit`. Assigned

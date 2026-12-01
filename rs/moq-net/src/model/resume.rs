@@ -1838,8 +1838,9 @@ impl Subscriber {
 		&self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
-	) -> Option<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().next_settled_drop(run, delivered)
+		waiter: &kio::Waiter,
+	) -> Poll<Option<(std::ops::Range<u64>, track::Hole)>> {
+		self.reader().next_settled_drop(run, delivered, waiter)
 	}
 
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
@@ -3983,24 +3984,28 @@ impl Reader {
 
 	/// The first run of `run` that settles the reader, that no copy may still deliver and the
 	/// reader has not been handed, as [`Self::poll_skip`] and [`Self::poll_drop`] would report
-	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop.
+	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop. Pending,
+	/// parking `waiter`, until the serving route answers.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn next_settled_drop(
 		&mut self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
-	) -> Option<(std::ops::Range<u64>, track::Hole)> {
+		waiter: &kio::Waiter,
+	) -> Poll<Option<(std::ops::Range<u64>, track::Hole)>> {
 		// The serving route as of now, answered, as the drop poll reads it: a replaced route's
-		// verdict is no verdict on the one that took over.
-		if !matches!(self.poll_serving(&kio::Waiter::noop()), Poll::Ready(Some(_))) {
-			return None;
+		// verdict is no verdict on the one that took over, and one yet to answer gave none yet.
+		if ready!(self.poll_serving(waiter)).is_none() {
+			return Poll::Ready(None);
 		}
 		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy
 		// again, so it feeds. The poll that follows waits on whatever this parks.
 		self.let_go(delivered, &kio::Waiter::noop());
-		let copy = (self.copies.last()).filter(|copy| Some(copy.generation) == self.generation)?;
-		let Sub::Ready(sub) = &copy.sub else {
-			return None;
+		let Some(Sub::Ready(sub)) = (self.copies.last())
+			.filter(|copy| Some(copy.generation) == self.generation)
+			.map(|copy| &copy.sub)
+		else {
+			return Poll::Ready(None);
 		};
 		let (start, end) = self.groups;
 		let run = run.start.max(start)..run.end.min(end.unwrap_or(u64::MAX));
@@ -4022,13 +4027,13 @@ impl Reader {
 				None => run.end,
 			};
 			if drop.is_none() && drops < until {
-				drop = sub.next_settled_drop(drops..until);
+				drop = ready!(sub.next_settled_drop(drops..until, waiter));
 				drops = until;
 			}
 			// The serving copy may never have learned a skip this reader kept, which goes first
 			// where both start, as the skip poll reports it first.
 			let kept = match (&skip, &drop) {
-				(None, None) => return None,
+				(None, None) => return Poll::Ready(None),
 				(Some(skip), Some((drop, _))) => drop.start >= skip.start,
 				(skip, _) => skip.is_some(),
 			};
@@ -4061,7 +4066,7 @@ impl Reader {
 				_ => delivered.gaps(held.clone()).find_map(|gap| feeding.gaps(&gap).next()),
 			};
 			if let Some(open) = open {
-				return Some((open, hole));
+				return Poll::Ready(Some((open, hole)));
 			}
 			match kept {
 				true => skips = held.end,
@@ -9013,7 +9018,7 @@ mod test {
 		mut run: std::ops::Range<u64>,
 	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
 		let mut settled = Vec::new();
-		while let Some((open, hole)) = sub.next_settled_drop(run.clone()) {
+		while let Poll::Ready(Some((open, hole))) = sub.next_settled_drop(run.clone(), &kio::Waiter::noop()) {
 			run.start = open.end;
 			settled.push((open, hole));
 		}
@@ -9127,6 +9132,25 @@ mod test {
 		let b = copy();
 		b.drop_groups(1..2, StreamError::NotFound);
 		routes.serve(b.consume());
+		let settled: Vec<_> = (settled_drops(&sub, 1..2).into_iter())
+			.map(|(run, hole)| (run, hole.error()))
+			.collect();
+		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
+	}
+
+	/// A lowered start waits on a route yet to answer rather than taking its silence as no drop:
+	/// the stretch is named once the route answers.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_waits_on_a_route_yet_to_answer() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let request = track::Request::new(Arc::new(broadcast::Info::default()), "video");
+		routes.serve(request.consume());
+		let sub = subscribe(&logical, HOUR);
+		assert!(sub.next_settled_drop(1..2, &kio::Waiter::noop()).is_pending());
+		let b = request.accept(crate::track::Info::timed());
+		b.drop_groups(1..2, StreamError::NotFound);
 		let settled: Vec<_> = (settled_drops(&sub, 1..2).into_iter())
 			.map(|(run, hole)| (run, hole.error()))
 			.collect();

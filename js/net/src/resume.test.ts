@@ -5235,6 +5235,7 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 function settledDrops(sub: track.Subscriber, start: bigint, end: bigint): DropRun[] {
 	const settled: DropRun[] = [];
 	for (let run = hooks.nextSettledDrop(sub, start, end); run; run = hooks.nextSettledDrop(sub, start, end)) {
+		if (run === "pending") break;
 		start = run.end;
 		settled.push(run);
 	}
@@ -8470,6 +8471,29 @@ test("a lowered start walks many kept skips", async () => {
 		front.consumer.close();
 		a.close();
 		b.close();
+	}
+});
+
+// A lowered start waits on a front no route serves yet rather than taking its silence as no drop:
+// the stretch is named once a route serves. Mirrors the Rust
+// `a_lowered_start_waits_on_a_route_yet_to_answer`.
+test("a lowered start waits on a route yet to serve", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		await settle();
+		expect(hooks.nextSettledDrop(sub, 1n, 2n)).toBe("pending");
+		front.serve(a.consume());
+		hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
+		await settle();
+		const settled = settledDrops(sub, 1n, 2n).map(({ start, end }) => [start, end]);
+		expect(settled).toEqual([[1n, 2n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
 	}
 });
 

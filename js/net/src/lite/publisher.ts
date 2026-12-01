@@ -1887,6 +1887,9 @@ export class Publisher {
 			const from = resumed ? scanned.end : window.start;
 			const gap = from < window.end ? record.firstUntold(from, window.end) : undefined;
 			const run = gap && hooks.nextSettledDrop(track, gap.start, gap.end);
+			// A front whose serving route has yet to answer knows no verdict there yet: the walk waits
+			// on it rather than passing the gap by.
+			if (run === "pending") return undefined;
 			// Nothing untold is left, so no step goes here until the window moves.
 			const walked = !gap ? max(window.end, from) : !run ? gap.end : run.skip ? run.end : reach(run.end);
 			const start = resumed ? scanned.start : window.start;

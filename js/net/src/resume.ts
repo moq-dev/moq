@@ -1860,14 +1860,16 @@ class Reader implements ResumeSource {
 	 * reader kept from a copy it let go, or the serving copy's drop. Mirrors the Rust
 	 * `Reader::next_settled_drop`.
 	 */
-	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined {
+	nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
 		this.sync();
 		const delivered = this.#delivered;
 		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy again, so
 		// it feeds.
 		this.#letGo(delivered);
+		// No route serving yet gave no verdict yet, which is not the same as none; once the front
+		// concluded without one, none comes.
 		const serving = this.#serving();
-		if (!serving) return undefined;
+		if (!serving) return this.route.concluded ? undefined : "pending";
 		const cursor = this.#shell.cursor.peek();
 		start = max(start, cursor.start);
 		end = min(end, cursor.end ?? end);
@@ -1887,7 +1889,9 @@ class Reader implements ResumeSource {
 			// copy's drops beyond each one again.
 			const until = skip ? max(skip.start, drops) : end;
 			if (!drop && drops < until) {
-				drop = hooks.nextSettledDrop(serving.sub, drops, until);
+				const found = hooks.nextSettledDrop(serving.sub, drops, until);
+				if (found === "pending") return "pending";
+				drop = found;
 				drops = until;
 			}
 			// The serving copy may never have learned a skip this reader kept, which goes first where

@@ -4132,7 +4132,7 @@ export class Subscriber {
 	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
-	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined {
+	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
 		if (this.#resume) return this.#resume.nextSettledDrop(start, end);
 		// The budget alone: the drift's live edge plays no part in whether a verdict settles.
 		const budget = this.#window.budget().clamped(this.#state.info.peek()?.maxAge?.asMillis());

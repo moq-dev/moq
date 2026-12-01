@@ -6275,17 +6275,19 @@ impl TrackRun {
 	/// lowers the start as it is served, owing the gaps between them (see [`Self::lower_from`]).
 	fn name_history(&mut self, before: Duration) {
 		let budget = self.track.subscription().widest();
-		if budget == before {
+		// History an earlier change named that has yet to go out is judged again under this
+		// update, whatever it changed, which may serve some of it or end before it: only the wire
+		// settles a key for good.
+		let pending = !self.history.is_empty();
+		for (range, _) in std::mem::take(&mut self.history) {
+			self.track.record_mut().untell(range);
+		}
+		if budget == before && !pending {
 			return;
 		}
 		let Some(from) = self.drop_floor() else {
 			return;
 		};
-		// History an earlier change named that has yet to go out is judged again under this one,
-		// which may serve some of it: only the wire settles a key for good.
-		for (range, _) in std::mem::take(&mut self.history) {
-			self.track.record_mut().untell(range);
-		}
 		// The groups the budget re-offers lower the start as they are served; below the first of
 		// them nothing is owed. Nor at or past the first key a relay's copy has yet to account
 		// for, which its upstream may still deliver (`join_start` stops there).
@@ -6353,7 +6355,11 @@ impl TrackRun {
 	/// Walks [`Self::owed`] from where it left off, seeking past what the wire was told through the
 	/// subscription's record, so history told already costs nothing. A walk below where the last
 	/// one began starts over there, rejoining it once it reaches it.
-	fn name_owed(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) -> Result<bool, Error> {
+	fn name_owed(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		waiter: &kio::Waiter,
+	) -> Result<bool, Error> {
 		let owed = self.owed();
 		if owed.is_empty() {
 			return Ok(false);
@@ -6362,7 +6368,13 @@ impl TrackRun {
 		let resumed = (scanned.start..=scanned.end).contains(&owed.start);
 		let from = if resumed { scanned.end } else { owed.start };
 		let gap = self.track.record().first_untold(from..owed.end);
-		let named = gap.clone().and_then(|gap| self.track.next_settled_drop(gap));
+		// A front whose serving route has yet to answer knows no verdict there yet: the walk
+		// waits on it rather than passing the gap by.
+		let named = match gap.clone().map(|gap| self.track.next_settled_drop(gap, waiter)) {
+			Some(Poll::Pending) => return Ok(false),
+			Some(Poll::Ready(named)) => named,
+			None => None,
+		};
 		let walked = match (&gap, &named) {
 			// Nothing untold is left, so no step goes here until the window moves.
 			(None, _) => owed.end.max(from),
@@ -6770,7 +6782,7 @@ impl TrackRun {
 			self.buffer_hole(range, hole, writer)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		if self.name_owed(writer)? {
+		if self.name_owed(writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		let dropped = std::mem::take(&mut *self.ctx.outcomes.dropped.lock().unwrap());
@@ -14655,6 +14667,29 @@ mod serve_group_test {
 			.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
 			.collect();
 		assert_eq!(widened, covered);
+	}
+
+	/// History a widening named that has yet to go out is judged again by an update keeping the
+	/// budget: one starting above it or ending below it names none of it outside the request.
+	#[kio::test]
+	async fn an_update_keeping_the_budget_judges_queued_history_again() {
+		for routed in [false, true] {
+			for (first, last) in [(None, Some(60)), (Some(60), None)] {
+				let mut join = GappedJoin::new(Version::Lite06, routed).await;
+				let start = join.start;
+				let (first, last) = (first.map(|back| start - back), last.map(|back| start - back));
+				join.restate(None, None, 200);
+				join.update_to(first, last, 200);
+				let named = join.drops().await;
+				assert!(
+					named
+						.iter()
+						.all(|&(low, high)| first.is_none_or(|first| low >= first)
+							&& last.is_none_or(|last| high <= last)),
+					"routed {routed}, {first:?}..={last:?}: {named:?}"
+				);
+			}
+		}
 	}
 
 	/// A budget changed while the start waits on the source places delivery afresh, so the scan
