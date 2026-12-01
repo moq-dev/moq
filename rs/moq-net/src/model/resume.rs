@@ -3985,10 +3985,13 @@ impl Reader {
 	/// and the reader has not been handed, as [`Self::poll_drop`] would report them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn settled_drops(
-		&self,
+		&mut self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
 	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy
+		// again, so it feeds. The poll that follows waits on whatever this parks.
+		self.let_go(delivered, &kio::Waiter::noop());
 		let Some(copy) = self
 			.copies
 			.last()
@@ -4007,6 +4010,10 @@ impl Reader {
 		let feeding = self.feeding();
 		let mut owed = Vec::new();
 		for (held, hole) in sub.settled_drops(run) {
+			// A route failing is no verdict, as the drop poll judges it: another route may deliver.
+			if Error::Stream(hole.error()).retryable() {
+				continue;
+			}
 			for gap in delivered.gaps(held) {
 				owed.extend(feeding.gaps(&gap).map(|open| (open, hole.clone())));
 			}
@@ -8948,6 +8955,28 @@ mod test {
 		write(&c, 2);
 		assert_eq!(drain(&mut sub, false), [2]);
 		assert_eq!(dropped(&mut sub), []);
+	}
+
+	/// A lowered start owes a front's reader none of the serving copy's route failures: as the
+	/// drop poll judges them, another route may still deliver those groups.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_owes_no_route_failure() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		write(&a, 0);
+		assert_eq!(drain(&mut sub, false), [0]);
+		let failed = StreamError::from_code(0x3);
+		assert!(Error::Stream(failed.clone()).retryable());
+		a.drop_groups(1..2, StreamError::NotFound);
+		a.drop_groups(2..3, failed);
+		let settled: Vec<_> = (sub.settled_drops(1..3).into_iter())
+			.map(|(run, hole)| (run, hole.error()))
+			.collect();
+		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
 	}
 
 	/// A front's delivery starts at a group it holds below the first one out when any copy can

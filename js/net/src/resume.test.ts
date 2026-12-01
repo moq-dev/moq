@@ -5231,6 +5231,29 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 	c.close();
 });
 
+// A lowered start owes a front's reader none of the serving copy's route failures: as the drop poll
+// judges them, another route may still deliver those groups. Mirrors the Rust
+// `a_lowered_start_owes_no_route_failure`.
+test("a lowered start owes no route failure", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	ta.write(0n);
+	expect(recvDisposition(sub)).toBe(0n);
+	const failed = new StreamError(0x3 as StreamCode);
+	expect(routeFailed(failed)).toBe(true);
+	hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
+	hooks.dropTrackGroups(ta.producer, 2n, 3n, { error: failed });
+	const settled = hooks.settledDrops(sub, 1n, 3n).map(({ start, end }) => [start, end]);
+	expect(settled).toEqual([[1n, 2n]]);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
 test("a front serving another front reports the inner serving route's drop", async () => {
 	const inner = new Front();
 	const outer = new Front();

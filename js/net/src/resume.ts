@@ -1846,7 +1846,8 @@ class Reader implements ResumeSource {
 		const feeding: Run[] = [];
 		for (const copy of this.#copies) {
 			if (copy === serving || !this.#feeds(copy)) continue;
-			const start = max(cursor.start, copy.floor ?? 0n);
+			// A backfill owes what the reader's window hands out below its floor too, as #bound reads it.
+			const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
 			insertRun(feeding, start, copyEnd(copy) ?? UNBOUNDED);
 		}
 		return feeding;
@@ -1859,16 +1860,22 @@ class Reader implements ResumeSource {
 	 */
 	settledDrops(start: bigint, end: bigint): DropRun[] {
 		this.sync();
-		const serving = this.#serving();
 		const delivered = this.#delivered;
-		if (!serving || !delivered) return [];
+		if (!delivered) return [];
+		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy again, so
+		// it feeds.
+		this.#letGo(delivered);
+		const serving = this.#serving();
+		if (!serving) return [];
 		const cursor = this.#shell.cursor.peek();
 		start = max(start, cursor.start);
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
 		const owed: DropRun[] = [];
 		for (const run of start < end ? hooks.settledDrops(serving.sub, start, end) : [])
-			for (const gap of delivered.gaps(run.start, run.end))
+			// A route failing is no verdict, as #queueDrop judges it: another route may deliver.
+			if (!routeFailed(run.error))
+				for (const gap of delivered.gaps(run.start, run.end))
 				for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
 		return owed;
 	}
