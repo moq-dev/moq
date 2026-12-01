@@ -497,6 +497,17 @@ fn is_payload(index: usize, offset: usize, bytes: &[u8]) -> bool {
 	})
 }
 
+/// Whether both directions delivered every packet, in the order it was sent
+///
+/// Reordering alone can lose a packet: one held back past half its truncated packet number's
+/// range behind the receiver's largest decodes to the wrong number and fails authentication
+/// (RFC 9000, Appendix A.3). Streams retransmit what it carried; a DATAGRAM frame is gone.
+fn is_clean(pair: &Pair) -> bool {
+	[&pair.to_server, &pair.to_client].iter().all(|link| {
+		link.loss == 0.0 && link.reorder == 0.0 && link.bottleneck.as_ref().is_none_or(|b| b.stats.dropped == 0)
+	})
+}
+
 fn run(case: &Case) -> Result<Outcome, TestCaseError> {
 	entropy::reseed(case.seed);
 	let mut transport = transport::Config::default();
@@ -599,11 +610,8 @@ fn run(case: &Case) -> Result<Outcome, TestCaseError> {
 		extra.finish(&mut pair)?;
 	}
 
-	// ...and the path delivered every datagram in order
-	let clean = |link: &Link| {
-		link.loss == 0.0 && link.reorder == 0.0 && link.bottleneck.as_ref().is_none_or(|b| b.stats.dropped == 0)
-	};
-	let clean = clean(&pair.to_server) && clean(&pair.to_client);
+	// ...and the path delivered every packet in order
+	let clean = is_clean(&pair);
 	let prioritized = written.map(|written| written && clean);
 	for (sender, receiver, prioritized) in [(&client, &server, prioritized[0]), (&server, &client, prioritized[1])] {
 		if prioritized {

@@ -480,16 +480,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-v4l" = rec {
-      packageId = "moq-v4l";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-v4l";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-vaapi" = rec {
       packageId = "moq-vaapi";
       build = internal.buildRustCrateWithFeatures {
@@ -16186,6 +16176,24 @@ rec {
         ];
 
       };
+      "kodecs-v4l" = rec {
+        crateName = "kodecs-v4l";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "0lx3qqi1yzkr6nm6g06m8r89s46cszlf15dg0wkfmglpzq6q6yqb";
+        libName = "kodecs_v4l";
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+        ];
+
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -20353,6 +20361,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "model"
               "runtime"
               "sim"
             ];
@@ -22484,33 +22493,6 @@ rec {
         ];
 
       };
-      "moq-v4l" = rec {
-        crateName = "moq-v4l";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-v4l;
-        };
-        libName = "moq_v4l";
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-
-      };
       "moq-vaapi" = rec {
         crateName = "moq-vaapi";
         version = "0.2.1";
@@ -22640,6 +22622,12 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kodecs-v4l";
+            packageId = "kodecs-v4l";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22673,12 +22661,6 @@ rec {
           {
             name = "moq-nvenc";
             packageId = "moq-nvenc";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
-            name = "moq-v4l";
-            packageId = "moq-v4l";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
           }
@@ -22898,7 +22880,7 @@ rec {
         ];
         features = {
           "capture" = [
-            "dep:moq-v4l"
+            "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
           ];
@@ -22933,7 +22915,7 @@ rec {
             "objc2-core-video/CVMetalTextureCache"
             "objc2-core-video/objc2-metal"
           ];
-          "v4l2" = [ "dep:moq-v4l" ];
+          "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:moq-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
         };

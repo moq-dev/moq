@@ -3,15 +3,25 @@ use std::{collections::VecDeque, task::Poll};
 use bytes::{Buf, Bytes};
 use tracing::{debug, trace};
 
-use super::{Connection, Error, send};
+use super::{Error, StreamsState, paths::PathData, send, spaces::PacketSpace};
 use crate::{
 	TransportError,
+	cid_queue::CidQueue,
 	frame::{Datagram, FrameStruct, OutgoingDatagram},
+	transport,
+	transport_parameters::TransportParameters,
 };
 
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
-	pub(super) conn: &'a mut Connection,
+	pub(super) config: &'a transport::Config,
+	pub(super) streams: &'a mut StreamsState,
+	pub(super) incoming: &'a mut DatagramState,
+	// What [`Self::max_size`] reads, only when asked
+	pub(super) path: &'a PathData,
+	pub(super) rem_cids: &'a CidQueue,
+	pub(super) data: &'a PacketSpace,
+	pub(super) peer_params: &'a TransportParameters,
 }
 
 impl Datagrams<'_> {
@@ -37,14 +47,14 @@ impl Datagrams<'_> {
 	/// - when `options.group` was opened on another connection
 	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
 		let max = self.max_size().ok_or(send::Error::Unsupported)?;
-		let budget = self.conn.config.datagram.send_buffer;
+		let budget = self.config.datagram.send_buffer;
 		// Checked before taking the payload, which copies whatever is not already `Bytes`.
 		let len = data.remaining();
 		if len > max || OutgoingDatagram::frame_size(len) > budget {
 			return Err(send::Error::TooLarge);
 		}
 		let datagram = OutgoingDatagram::new(data);
-		if !self.conn.streams.queue_datagram(datagram, options, budget) {
+		if !self.streams.queue_datagram(datagram, options, budget) {
 			trace!("dropping outgoing datagram");
 		}
 		Ok(())
@@ -55,7 +65,7 @@ impl Datagrams<'_> {
 		let Some(max_datagram_size) = self.max_size() else {
 			return;
 		};
-		self.conn.streams.drop_oversized_datagrams(max_datagram_size);
+		self.streams.drop_oversized_datagrams(max_datagram_size);
 	}
 
 	/// Compute the maximum size of datagrams that may be passed to [`send`](Self::send)
@@ -69,20 +79,19 @@ impl Datagrams<'_> {
 	/// Not necessarily the maximum size of received datagrams.
 	pub fn max_size(&self) -> Option<usize> {
 		// Disabling datagrams locally disables both directions.
-		self.conn.config.datagram.receive_buffer?;
+		self.config.datagram.receive_buffer?;
 		// We use the conservative overhead bound for any packet number, reducing the budget by at
 		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
 		// datagrams to suffer avoidable packet loss.
-		let max_size = Datagram::max_payload(
-			(self.conn.path.current_mtu() as usize - self.conn.predict_1rtt_overhead(None)) as u64,
-		)?;
-		let limit = Datagram::max_payload(self.conn.peer_params.max_datagram_frame_size?.into_inner())?;
+		let overhead = self.data.overhead_1rtt(self.rem_cids, None);
+		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
+		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
 		Some(limit.min(max_size) as usize)
 	}
 
 	/// Receive an unreliable, unordered datagram
 	pub fn recv(&mut self) -> Option<Bytes> {
-		self.conn.datagrams.recv()
+		self.incoming.recv()
 	}
 
 	/// [`Self::recv`], or wait for a datagram to arrive
@@ -93,7 +102,7 @@ impl Datagrams<'_> {
 		if let Some(datagram) = self.recv() {
 			return Poll::Ready(Ok(datagram));
 		}
-		let waits = &mut self.conn.streams.waits;
+		let waits = &mut self.streams.waits;
 		if let Some(err) = waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
@@ -106,11 +115,10 @@ impl Datagrams<'_> {
 	/// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
 	/// guaranteed not to cause queued datagrams to be dropped.
 	pub fn send_buffer_space(&self) -> usize {
-		self.conn
-			.config
+		self.config
 			.datagram
 			.send_buffer
-			.saturating_sub(self.conn.streams.datagram_bytes())
+			.saturating_sub(self.streams.datagram_bytes())
 			.saturating_sub(Datagram::SIZE_BOUND)
 	}
 }

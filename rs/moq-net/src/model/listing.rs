@@ -729,7 +729,8 @@ impl Lister {
 
 	/// End every current reader as if the broadcast ended, and withdraw the answer, as
 	/// when the publisher behind the handler ends its broadcast first. A later reader
-	/// asks again.
+	/// asks again. An origin's front reading this broadcast keeps its own readers on the
+	/// last answer until the broadcast closes, so end it too.
 	pub fn end(&self) {
 		self.detach(Ok(()));
 	}

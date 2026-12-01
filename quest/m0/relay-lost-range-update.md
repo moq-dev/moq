@@ -18,6 +18,8 @@ Non-goals: a downstream app's workaround, and cache parity between a warmed copy
 
 Decided 2026-11-30 (maintainer, /quest-run): ✅ m0, blocks the 0.22.0 cut (rejected: m3 after the cut; leave it to the m4 quest update)
 
+Decided 2026-11-30 (maintainer, /quest-run): ✅ land moq-dev/moq#10051's regression tests now, keep this quest in m0 blocking 0.22.0, and reproduce the hang next in the downstream app's load test, where it was seen, with trace (rejected: m3 to unblock 0.22.0; continuing the search inside moq)
+
 Evidence:
 [moq-dev/moq#9961 (comment)](https://github.com/moq-dev/moq/pull/9961#issuecomment-7291663550).
 A downstream load test hung 24 of 192 runs at `1518f576f7`, and still 30 of 192 with #9961
@@ -26,55 +28,62 @@ about 10 ms after the start. One run was traced with
 `RUST_LOG=moq_net=trace,moq_relay=debug`. The downstream relay served `K` from its copy and
 forwarded a `0..K` range update upstream. The upstream relay never decoded that update, and
 answered a different update on the same subscription instead. Only one run was followed, so
-the exact line is unconfirmed. Any ordered oldest-first read through a warmed relay can hang
-this way, and the 0.22.0 cut must not ship with it. The culprit PR is unknown; find it with
-blame once the cause is found, and name it under the PR's `## Caused by`.
+the exact line is unconfirmed. The downstream app's readers were a holder joining
+`Live { min: 30 s, max: None }` and a second reader asking `Range::ALL`, both ascending, read
+`ordered()`, on a track keyed in milliseconds with a 30 s max age.
 
-1. **Reproduce deterministically.** Write a two-relay `rs/moq-net` integration test, beside
-   `rs/moq-net/tests/integration/time_keyed_start.rs`. Use the `peer`/`peer_with_latency`
-   harness on a paused or manual `kio` clock, with a `moq-lite-07-wip` session. Make it hang
-   every run by delaying only the code under test. For example, hold the downstream relay's
-   SUBSCRIBE_UPDATE write, the publisher's stream credit, or the hop's stream data until a
-   second demand change lands, or delay the upstream relay's read of the subscribe stream.
-   Never load the host: no busy loops, no parallel copies, no `stress`. If a seam is missing,
-   add the smallest test-only hook to the mock transport (`tests/integration/support/`), not
-   to production code. The repro counts when the oldest-first reader stalls at key 0. Then
-   find where the `0..K` edit goes missing, on the same Subscribe Stream: whether the
-   downstream relay's write completes (an `encoding` trace fires before then, and a failed
-   flush discards buffered bytes), and whether the upstream relay decodes it and applies it.
-2. **Fix the root cause.** Don't retry, re-send on a timer, or add a timeout. Places to look
-   first, none confirmed:
-   - `rs/moq-net/src/lite/subscriber.rs`: `SubStream::edit` advances `live` before
-     `buffer_update` writes the edit. A change that arrives while an update is flushing sets
-     `deferred` and drops its `pref`, then re-reads `serving.subscription()` once the flush
-     completes, and `begin` clears `deferred` whenever it leaves `Sub::None`. And a `poll_flush`
-     error drops the buffered update as "subscribe update dropped", while `live` already holds
-     its ranges. Any of these can let the next edit restate ranges the publisher never got,
-     which matches "a different update on the same subscription".
-   - `rs/moq-net/src/lite/publisher.rs`: `RequestServe::poll_requester`, `apply`, and
-     `then` fold updates that arrive before the reply starts serving. Check that nothing
-     stops reading the requester while a reply is pending or finishing.
-   - The Range ID bookkeeping: `lite::LiveRanges::apply` on the publisher must mirror the
-     subscriber's `edit_keyed` edit for edit.
+Done in [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051), with no fix: the
+scenario's regression tests, and no reproduction. That PR landed:
+- `rs/moq-net/tests/integration/time_keyed_start.rs`: the reader reads the first group first,
+  never a gap below it, behind two relays whose downstream copy a live join warmed, read
+  in-process, through one client session, or through two, with the group written before or
+  after the holder subscribes. A second case runs those under seeded `support/schedule.rs`
+  poll holds.
+- `rs/moq-relay/tests/integration/quic_sim.rs`: the same through two real `moq-relay`s over
+  simulated lossy QUIC on `moq-lite-07-wip`, on a track that keeps every group, so only the
+  upstream relay's answer says what lies below `K`.
 
-   Follow `REVIEW.md` -> State. If the cause is the subscriber's record of which ranges are
-   live upstream running ahead of the wire, that record changes only once the update that
-   carries them is on the wire, kept in one state under one lock, not in a flag beside it. If
-   the cause is on the publisher side, fix it there and leave the subscriber alone. Keep the AGENTS.md cache rule: a reader's delivery never
-   depends on what the warmed copy holds. A range the copy can't answer is asked upstream
-   and waited on, and a held `K` does not stand in for `SubscribeDrop 0..K`. If `js/net`'s
-   subscriber shares the faulty pattern, fix it in the same PR.
-3. **Regression test.** The repro becomes the test: no sleeps, and it fails on every run
-   without the fix, since the delay seam, not timing luck, sets the order. Add a zero-delay
-   case beside the delayed one. That case is the unloaded scenario of
-   [the m4 quest](/quest/m4/time-keyed-warmed-relay-test.md). Fold it in: delete that quest
-   in this PR, and drop its `Related` link from
-   [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md). If the cause is
-   in update folding or range accounting, run `/verify-subscribe`, and extend
-   `rs/moq-net/verify/subscribe/` with the missing step if the model never lost an update.
-4. **Check on the real surface.** Run the scenario once through two real `moq-relay`
-   processes over QUIC (`rs/moq-relay/tests/integration/` has cluster fixtures), so the fix
-   holds outside the mock transport.
+All three hang when the upstream relay drops every update it decodes on a serving
+subscription, naming the step that stalled.
+
+Not reproduced, at `HEAD` (`fcff8f5c96`) or at `1518f576f7`:
+- moq-net mock: about 4,000 runs over the three reader shapes, one-way latencies 0 to 100 ms
+  per hop, a publisher appending every 5 or 33 ms, seeded poll holds (chance up to 900/1024,
+  holds up to 200 passes) under the `fifo`, `random`, and `pct` schedulers, a one-message
+  stream buffer on the relay hop, and the upstream relay's driver gated while the downstream
+  writes. `KIO_SIM_PROBE=1` found no lost wakeup at zero latency.
+- QUIC sim through real `moq-relay`, on `moq-lite-07-wip` with a track that keeps every
+  group: 900 seeds under the three schedulers with 5% loss, at `HEAD`. Runs on the default
+  version (no SUBSCRIBE_UPDATE), or under a 30 s max age (the copy can judge `0..K` stale
+  alone), are not evidence.
+- Real loopback QUIC, two in-process relays on an 8-worker tokio runtime pinned to one core
+  with `taskset`, on `moq-lite-07-wip` under a 30 s max age: 400 rounds at `HEAD`, all reading
+  group `K` first.
+
+What the sim can't reach: the poll holds reorder whole task polls, never two threads inside
+one poll, and the mock never drops bytes. The one setup that has shown it is the downstream
+app's load test (`chains::chains`), 16 copies at once beside 40 busy loops, with each relay its own
+process.
+
+Next step: reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
+`1518f576f7` with the app's workaround reverted (it now starts a timed output's whole read
+30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
+beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
+find where the downstream relay's `0..K` update goes missing on the subscribe stream: whether
+its write completes, and whether the upstream relay decodes and applies it. The `encoding`
+trace fires at buffer time, before the flush, and nothing at `1518f576f7` traces a flush that
+succeeds, so add temporary tracing of each nonempty flush, with its stream and byte offset,
+to tell a pending flush from a completed write. Then turn that order into a deterministic
+seam in the moq tests above, which must hang without the fix.
+
+Guidance, once it reproduces: fix the root cause, never by retry, timer, or
+timeout. Suspects (none confirmed): `SubStream::edit` advancing `live` before the update is on
+the wire, the `deferred` re-read in the serve loop, and a `poll_flush` error dropping the
+buffered update (`rs/moq-net/src/lite/subscriber.rs`); `RequestServe` folding updates before
+the reply serves (`rs/moq-net/src/lite/publisher.rs`); and Range ID bookkeeping
+(`lite::LiveRanges`). Follow `REVIEW.md` -> State, keep the AGENTS.md cache rule, run
+`/verify-subscribe` if the cause is in update folding or range accounting, and fix `js/net`
+in the same PR if it shares the pattern. Name the culprit under the PR's `## Caused by`.
 
 Public API: none expected. Wire: none expected. If the fix needs a wire change, it goes in
 `moq-lite-07-wip` only, with its draft updated in the same PR, and the PR runs
@@ -83,4 +92,3 @@ Public API: none expected. Wire: none expected. If the fix needs a wire change, 
 ## Related
 
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - #9961, which this hang survives
-- [Test an oldest reader behind a relay copy a latest reader filled first](/quest/m4/time-keyed-warmed-relay-test.md) - the unloaded case, folded in and deleted by this quest's PR

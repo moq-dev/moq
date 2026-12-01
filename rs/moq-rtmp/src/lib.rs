@@ -66,6 +66,7 @@ mod flv;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 mod metadata;
+mod receive;
 // Vendored forks of rml_rtmp and rml_amf0; see the module docs.
 mod rml;
 mod server;
@@ -75,4 +76,5 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
+pub use receive::Receive;
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};

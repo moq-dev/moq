@@ -3702,6 +3702,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-v4l"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b7b830dfe97beea2607af95e0e8d7cc109d5046d58067aa35797e1f22c6a353"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.0"
 dependencies = [
@@ -4991,15 +5001,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-v4l"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-vaapi"
 version = "0.2.1"
 dependencies = [
@@ -5030,6 +5031,7 @@ dependencies = [
  "h264-reader",
  "hang",
  "kio",
+ "kodecs-v4l",
  "libc",
  "libloading 0.9.1",
  "libvpx-native-sys",
@@ -5037,7 +5039,6 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "moq-nvenc",
- "moq-v4l",
  "moq-vaapi",
  "ndk",
  "objc2 0.6.5",

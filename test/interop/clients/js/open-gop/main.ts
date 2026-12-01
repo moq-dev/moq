@@ -90,8 +90,9 @@ window.runRecovery = async (packets) => {
 		const demand = track.demand();
 		while (!demand.refresh.peek() && !failed) await Promise.race([demand.refresh.changed(), inputDone]);
 		// Every group is written before the decoder reads past the first, so none may go stale.
-		// A group starts at its first frame. One following the previous recorded group is appended,
-		// skipping the keys between; any other leaves them unknown, as the recorded gap does.
+		// A group starts at its first frame. One following the previous recorded group skips the keys
+		// between; any other leaves them unknown, as the recorded gap does. `appendGroup` would skip
+		// from just past the previous append, which declares a gap before a created group skipped too.
 		let group: Moq.Group.Producer | undefined;
 		let recorded: number | undefined;
 		// A group's transport times never decrease, so a leading picture rides at the newest so far
@@ -110,10 +111,11 @@ window.runRecovery = async (packets) => {
 				continue;
 			}
 			group?.finish();
-			group =
-				recorded !== undefined && packet.group === recorded + 1
-					? track.appendGroup(frame)
-					: track.createGroup(frame);
+			const start = BigInt(packet.timestamp);
+			if (group && recorded !== undefined && packet.group === recorded + 1)
+				track.skipGroups(group.start + 1n, start);
+			group = track.createGroup(frame);
+			if (group.start !== start) throw new Error(`group ${packet.group} starts at ${group.start}, not ${start}`);
 			recorded = packet.group;
 		}
 		group?.finish();

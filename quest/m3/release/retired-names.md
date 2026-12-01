@@ -15,10 +15,15 @@ doing nothing).
 - Pointer stub: `moq-rtc` (renamed to `moq-webrtc` in
   [moq-dev/moq#8122](https://github.com/moq-dev/moq/pull/8122)).
 - Pointer patches for `moq-vaapi`, `moq-nvenc`, and `moq-v4l`, which move to
-  moq-dev/kodecs as `kaapi`, `nvenk`, and `kodecs-v4l` before the cut
+  moq-dev/kodecs as `kodecs-vaapi`, `kodecs-nvenc`, and `kodecs-v4l` before the cut
   ([kodecs](/quest/m2/kodecs/README.md)). Each move quest publishes its own,
   keeping the last working code so released `moq-video` versions still
   build; confirm all three are on crates.io here.
+- Pointer patch for `moq-sock`, renamed in place to `kuic-sock` before the
+  cut ([kuic-sock](/quest/m2/kuic-sock.md)): start from the latest published
+  `moq-sock` tag (0.2.0), not the pre-rename checkout, and change only the
+  patch version, README, and package description, so a fresh resolution for
+  released `moq-tokio` still finds the API it calls.
 - Not retired (decided 2026-11-16, maintainer, /quest-plan of the pre-cut
   audit, replacing the pointer this list planned for both):
   - `moq-e2ee` is a crate again and stays unpublished until

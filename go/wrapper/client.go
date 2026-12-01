@@ -340,7 +340,7 @@ func (c *Client) Session() *Session {
 }
 
 // Close gracefully shuts down the session and stops the client. Safe to call
-// more than once.
+// more than once. After Session().Cancel it returns the cancel's error.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		if c.session != nil {

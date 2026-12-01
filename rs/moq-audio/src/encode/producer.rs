@@ -1902,7 +1902,7 @@ mod tests {
 				let mut published = Vec::new();
 				while let Some(read) = reader.read().await.unwrap() {
 					published.push(match read {
-						moq_mux::container::Read::Frame { group, frame } => (
+						moq_mux::container::Read::Frame { group, frame, .. } => (
 							format!("{group} {:?} {}", frame.timestamp, frame.keyframe),
 							frame.payload,
 						),
@@ -2241,7 +2241,7 @@ mod tests {
 				"end at {end} us, transmission stopped at {paused} us"
 			);
 			let frame = |index: usize| match &read[index] {
-				Read::Frame { group, frame } => Some((*group, micros(frame.timestamp))),
+				Read::Frame { group, frame, .. } => Some((*group, micros(frame.timestamp))),
 				_ => None,
 			};
 			let (_, last) = frame(first - 1).expect("a frame before the end");

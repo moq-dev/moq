@@ -12,6 +12,9 @@ moq-dev/kodecs's `release.yml`, which publishes through OIDC.
 ([moq-dev/kodecs#11](https://github.com/moq-dev/kodecs/pull/11)), and
 moq-video depends on `kodecs-v4l` by version
 ([moq-dev/moq#10052](https://github.com/moq-dev/moq/pull/10052)).
+`kodecs-v4l` 0.1.0 is on crates.io, published by kodecs's Release run
+46597602940 with the static `CARGO_REGISTRY_TOKEN` once the publish hold
+lifted.
 
 - Decided 2026-11-30 (maintainer, /quest-run,
   https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): ✅ move
@@ -43,8 +46,8 @@ release-plz on `release` then proposes 0.1.1 and publishes it once its
 release PR lands. Confirm with `cargo info moq-v4l` naming `kodecs-v4l`.
 
 kodecs's `release.yml` still passes `CARGO_REGISTRY_TOKEN` and lacks
-`id-token: write`, so a trusted publisher alone changes nothing. Once it
-exists, switch the job to `rust-lang/crates-io-auth-action` with
+`id-token: write`, so a trusted publisher alone changes nothing. Once the
+publisher exists, switch the job to `rust-lang/crates-io-auth-action` with
 `id-token: write` (for every kodecs crate, so coordinate with the other
 kodecs moves) and confirm a publish without the static token.
 
