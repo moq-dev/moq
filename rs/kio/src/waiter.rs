@@ -1,23 +1,15 @@
 use std::{
 	fmt,
 	future::Future,
-	marker::PhantomData,
 	pin::Pin,
-	// std, not `crate::sync`: loom's Arc has no `downgrade`, and `Waker::from` takes
-	// std's. See `sync.rs`.
 	sync::{
 		Arc, OnceLock, Weak,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
-	task::{Context, Poll, Wake, Waker},
+	task::{Context, Poll, Waker},
 };
 
 use smallvec::SmallVec;
-
-use crate::{
-	lock::{Lock, WeakLock},
-	sync::Mutex,
-};
 
 /// Number of slots stored inline before spilling to the heap.
 const INLINE_WAITERS: usize = 4;
@@ -49,10 +41,14 @@ pub struct Waiter {
 	// A registration found no free slot in `parked`, so a list may hold this waiter
 	// unrecorded and a later registration there would stack a duplicate.
 	lost: AtomicBool,
+
+	// Made by [`Self::noop`]: nothing would ever see its wake, so it registers nothing and a
+	// channel parks it nowhere.
+	noop: bool,
 }
 
-/// Lists a waiter remembers being parked on. A relay's busiest tasks park on up to 8.
-const PARKED: usize = 8;
+/// Lists a waiter remembers being parked on.
+const PARKED: usize = 16;
 
 impl Waiter {
 	/// Create a new waiter from an async [`Waker`].
@@ -62,27 +58,44 @@ impl Waiter {
 			shared: OnceLock::new(),
 			parked: Default::default(),
 			lost: AtomicBool::new(false),
+			noop: false,
 		}
 	}
 
 	/// Create a no-op waiter that discards registrations.
+	///
+	/// A channel's value poll parks it nowhere, taking no waiter lock, so polling one only
+	/// for the answer now costs no more than a read.
 	pub fn noop() -> Self {
-		Self::new(Waker::noop().clone())
+		Self {
+			noop: true,
+			..Self::new(Waker::noop().clone())
+		}
+	}
+
+	/// Whether this is a [`noop`](Self::noop) waiter.
+	#[inline]
+	pub fn is_noop(&self) -> bool {
+		self.noop
 	}
 
 	/// Register this waiter with a [`WaiterList`] for future notification.
 	///
 	/// Delegates to [`WaiterList::register`], a no-op while the list still holds it.
-	/// Only the first 8 lists at once are remembered: a waiter kept across polls
+	/// Only the first 16 lists at once are remembered: a waiter kept across polls
 	/// that also sits on more appends a duplicate to those extras on every call.
 	pub fn register(&self, list: &mut WaiterList) {
 		list.register(self);
 	}
 
-	/// The underlying task [`Waker`], for hand-rolling foreign-future integration. Prefer
-	/// [`poll_future`](Self::poll_future), which wraps the usual [`Context`] dance.
+	/// The underlying task [`Waker`].
 	pub fn waker(&self) -> &Waker {
 		&self.waker
+	}
+
+	/// A [`Context`] that wakes this waiter's task, for calling a foreign `poll_*` method.
+	pub fn context(&self) -> Context<'_> {
+		Context::from_waker(&self.waker)
 	}
 
 	/// The shared waker handle downgraded into lists, allocated on first use and cached so
@@ -126,6 +139,13 @@ impl Waiter {
 		true
 	}
 
+	/// Whether a registration under `tag` is recorded, which proves the list carrying
+	/// `tag` still holds this waiter. Zero, a list never registered on, matches nothing.
+	#[inline]
+	pub(crate) fn holds(&self, tag: u64) -> bool {
+		tag != 0 && self.parked.iter().any(|slot| slot.load(Ordering::Relaxed) == tag)
+	}
+
 	/// Whether every list holding this waiter is recorded, so registering it again
 	/// cannot stack a duplicate.
 	fn reusable(&self) -> bool {
@@ -143,10 +163,28 @@ impl Waiter {
 		true
 	}
 
+	/// Run one poll of this waiter's task, the way a driver's `poll` does.
+	///
+	/// A [`Tasks`](crate::Tasks) set this waiter polls, woken from inside `poll`
+	/// (by time it advances, or a channel an earlier arm writes), holds its wake of
+	/// the task until `poll` returns, and drops it if `poll` polled the set since.
+	/// Otherwise the executor polls the task again for a wake its own poll took.
+	///
+	/// Use it around a task's outermost poll. Batches nest: a child task polled
+	/// inside may open its own, and a wake of this waiter's sets from inside the
+	/// child's batch is still held for this one.
+	pub fn batch<R>(&self, poll: impl FnOnce() -> R) -> R {
+		crate::task::Polling::run(&self.waker, poll)
+	}
+
 	/// Poll a foreign [`Future`] against this waiter, so it re-wakes the enclosing
 	/// `poll_*` step when it is ready.
+	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_future<F: Future + ?Sized>(&self, future: Pin<&mut F>) -> Poll<F::Output> {
-		future.poll(&mut Context::from_waker(self.waker()))
+		match future.poll(&mut self.context()) {
+			Poll::Ready(value) => crate::coop::ready(value),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 }
 
@@ -161,6 +199,7 @@ impl Clone for Waiter {
 			shared: OnceLock::from(shared),
 			parked: std::array::from_fn(|i| AtomicU64::new(self.parked[i].load(Ordering::Relaxed))),
 			lost: AtomicBool::new(self.lost.load(Ordering::Relaxed)),
+			noop: self.noop,
 		}
 	}
 }
@@ -218,7 +257,8 @@ impl WaiterList {
 		}
 	}
 
-	/// Register a waiter, a no-op while this list still holds it.
+	/// Register a waiter, a no-op while this list still holds it, or for a
+	/// [`Waiter::noop`].
 	///
 	/// The list's tag changes on every drain and the waiter records the tag it
 	/// joined under, so a matching record proves the entry is still here and a
@@ -229,6 +269,10 @@ impl WaiterList {
 	/// window covers the list over time. A list about to grow sweeps every
 	/// dead slot first.
 	pub fn register(&mut self, waiter: &Waiter) {
+		// Registering would only allocate a handle nothing can wake, leaving a dead slot once it drops.
+		if waiter.noop {
+			return;
+		}
 		if self.tag == 0 {
 			self.tag = serial();
 		}
@@ -262,6 +306,13 @@ impl WaiterList {
 		self.entries.push(new_weak);
 	}
 
+	/// The tag a registration records right now. It changes on every drain, so a waiter
+	/// that [holds](Waiter::holds) it is still here.
+	#[inline]
+	pub(crate) fn tag(&self) -> u64 {
+		self.tag
+	}
+
 	/// Start a new round, so no record of an entry made in the last one matches.
 	fn drained(&mut self) {
 		self.cursor = 0;
@@ -287,11 +338,110 @@ impl WaiterList {
 		}
 	}
 
-	/// Wake all live waiters, draining the list.
+	/// Whether no live waiter remains, so a list kept in a map can be dropped. Walks the
+	/// list until it finds a live one.
+	pub fn is_empty(&self) -> bool {
+		self.entries.iter().all(|entry| entry.strong_count() == 0)
+	}
+
+	/// Drop every entry without waking it.
+	pub(crate) fn clear(&mut self) {
+		self.drained();
+		self.entries.clear();
+	}
+
+	/// Wake all live waiters, draining the list. Under a [`Hold`], the wakes wait for it.
 	pub fn wake(&mut self) {
 		self.drained();
+		let held = HELD
+			.try_with(|held| {
+				let mut held = held.borrow_mut();
+				if held.depth > 0 {
+					held.wakers.extend(self.entries.drain(..));
+				}
+				held.depth > 0
+			})
+			.unwrap_or(false);
+		if held {
+			return;
+		}
 		for waker in self.entries.drain(..).filter_map(|w| w.upgrade()) {
 			waker.wake_by_ref();
+		}
+	}
+}
+
+/// The wakes this thread holds back, and how many [`Hold`]s are open.
+struct Held {
+	depth: usize,
+	wakers: Vec<Weak<Waker>>,
+	// Wakes made by [`wake`], which owns its waker rather than a list's registration.
+	owned: Vec<Waker>,
+}
+
+thread_local! {
+	static HELD: std::cell::RefCell<Held> = const {
+		std::cell::RefCell::new(Held {
+			depth: 0,
+			wakers: Vec::new(),
+			owned: Vec::new(),
+		})
+	};
+}
+
+/// Wake `waker` now, or under a [`Hold`] once the outermost one drops, as a
+/// [`WaiterList`] does: for a single waker kept outside a list.
+pub fn wake(waker: Waker) {
+	let mut waker = Some(waker);
+	let _ = HELD.try_with(|held| {
+		let mut held = held.borrow_mut();
+		if held.depth > 0 {
+			held.owned.extend(waker.take());
+		}
+	});
+	if let Some(waker) = waker {
+		waker.wake();
+	}
+}
+
+/// Holds back every wake this thread makes through a [`WaiterList`] until it drops.
+///
+/// A waker may poll its task inline, and that task may take a lock its waker is still
+/// holding. Open a hold before taking the locks, so their guards drop first and the
+/// held wakes go out once nothing is locked. Holds nest: the outermost delivers.
+#[must_use = "wakes are held back only while the hold lives"]
+pub struct Hold {
+	// Thread-bound: it counts on this thread's held wakes.
+	_thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Hold back this thread's wakes until the returned [`Hold`] drops.
+pub fn hold() -> Hold {
+	// Outside a thread-local's destructor at least, where nothing is held.
+	let _ = HELD.try_with(|held| held.borrow_mut().depth += 1);
+	Hold {
+		_thread: std::marker::PhantomData,
+	}
+}
+
+impl Drop for Hold {
+	fn drop(&mut self) {
+		let (wakers, owned) = HELD
+			.try_with(|held| {
+				let mut held = held.borrow_mut();
+				held.depth = held.depth.saturating_sub(1);
+				match held.depth {
+					0 => (std::mem::take(&mut held.wakers), std::mem::take(&mut held.owned)),
+					_ => Default::default(),
+				}
+			})
+			.unwrap_or_default();
+		// Outside the borrow: a waker may poll inline and open a hold of its own.
+		for waker in wakers.into_iter().filter_map(|w| w.upgrade()) {
+			waker.wake_by_ref();
+		}
+		for waker in owned {
+			waker.wake();
 		}
 	}
 }
@@ -394,273 +544,6 @@ impl fmt::Debug for Park {
 	}
 }
 
-/// A [`WaiterList`] that is shared, and that a [`Waker`] can wake.
-///
-/// A plain [`WaiterList`] is a field, woken by whoever owns the state around it. That is
-/// enough until the thing being waited on is a *foreign* future, which takes a `Waker`
-/// and keeps exactly one. Hand it a caller's waker and the most recent caller owns the
-/// wakeup for everybody: when that one walks away the notification goes nowhere, while
-/// the others sit parked with live registrations. Poll such a future with
-/// [`waker`](Self::waker) instead. It outlives every caller, and waking it fans out to
-/// the whole list.
-///
-/// Two shapes, depending on where the list should live:
-///
-/// - [`new`](Fan::new) owns one, for a caller whose state is behind its own lock.
-/// - [`project`](Self::project) reaches into a list already inside a [`Lock`], so there
-///   is one lock and one list rather than two. Prefer it when the state is a `Lock`.
-///
-/// Role-less and cloneable like [`Queue`](crate::Queue): every handle can wake or hand
-/// out the waker.
-pub struct Fan<T = WaiterList> {
-	inner: Arc<FanInner<T>>,
-}
-
-/// Where the list a [`Fan`] wakes actually lives.
-enum Target<T> {
-	/// The fan owns it.
-	Owned(Lock<T>),
-
-	/// It belongs to state someone else owns. Weak on purpose: that state routinely
-	/// holds the fan's waker (the future being polled with it usually lives there),
-	/// and a strong handle would make that a cycle.
-	Projected(WeakLock<T>),
-}
-
-impl<T> Target<T> {
-	fn upgrade(&self) -> Option<Lock<T>> {
-		match self {
-			Self::Owned(lock) => Some(lock.clone()),
-			Self::Projected(weak) => weak.upgrade(),
-		}
-	}
-}
-
-struct FanInner<T> {
-	target: Target<T>,
-
-	/// Reaches the list inside `T`. Identity when the fan owns a bare [`WaiterList`].
-	project: fn(&mut T) -> &mut WaiterList,
-
-	/// Deferral state, under a lock of its own. It cannot ride along inside the list's
-	/// state, because a projected fan does not own that state's layout.
-	defer: Mutex<Defer>,
-}
-
-#[derive(Default)]
-struct Defer {
-	/// How many [`Hold`]s are outstanding. While this is non-zero a wake is recorded
-	/// rather than delivered.
-	held: usize,
-
-	/// A wake arrived while held, and is still owed to the list.
-	owed: bool,
-}
-
-impl<T> FanInner<T> {
-	fn defer_if_held(&self) -> bool {
-		let mut defer = self.defer.lock().expect("mutex poisoned");
-		if defer.held == 0 {
-			return false;
-		}
-
-		defer.owed = true;
-		true
-	}
-
-	fn notify(&self) {
-		// A projected fan can wake inline while the caller holds the target lock.
-		if self.defer_if_held() {
-			return;
-		}
-
-		// Gone already: whatever was parked went with it.
-		let Some(lock) = self.target.upgrade() else {
-			return;
-		};
-
-		let mut waiters = {
-			let mut state = lock.lock();
-
-			// A wake can block on the target after the first check. Recheck while the
-			// target is locked, and keep both locks through the drain, so a hold
-			// created in that window defers it.
-			let mut defer = self.defer.lock().expect("mutex poisoned");
-			if defer.held > 0 {
-				defer.owed = true;
-				return;
-			}
-
-			(self.project)(&mut state).take()
-		};
-
-		// Outside both locks: a waker may resume its task inline, and a resumed waiter's
-		// first move is to take the lock its list lives under.
-		waiters.wake();
-	}
-}
-
-impl<T: Send + 'static> Wake for FanInner<T> {
-	fn wake(self: Arc<Self>) {
-		self.notify();
-	}
-
-	fn wake_by_ref(self: &Arc<Self>) {
-		self.notify();
-	}
-}
-
-impl Fan<WaiterList> {
-	/// Create a fan that owns its list.
-	///
-	/// For a caller whose own state is not a [`Lock`]. When it is, prefer
-	/// [`project`](Self::project): it wakes a list already in there, instead of adding a
-	/// second list behind a second lock.
-	pub fn new() -> Self {
-		Self::build(Target::Owned(Lock::new(WaiterList::new())), |list| list)
-	}
-}
-
-impl<T: Send + 'static> Fan<T> {
-	/// A fan over a [`WaiterList`] that lives inside `state`.
-	///
-	/// One lock and one list: parking stays a plain `&mut` call on that list wherever
-	/// the state is already locked, and this supplies only what a `WaiterList` cannot:
-	/// a [`Waker`] of its own, and [`hold`](Self::hold).
-	///
-	/// The reference is weak, so `state` may hold this fan (or its waker) without
-	/// leaking itself. Once `state` is dropped, waking is a no-op.
-	pub fn project(state: &Lock<T>, project: fn(&mut T) -> &mut WaiterList) -> Self {
-		Self::build(Target::Projected(state.downgrade()), project)
-	}
-
-	fn build(target: Target<T>, project: fn(&mut T) -> &mut WaiterList) -> Self {
-		Self {
-			inner: Arc::new(FanInner {
-				target,
-				project,
-				defer: Mutex::new(Defer::default()),
-			}),
-		}
-	}
-
-	/// Park a waiter until the next wake.
-	///
-	/// The registration is weak and owned by the waiter, exactly as in [`WaiterList`]: a
-	/// caller that gives up releases its slot by dropping.
-	///
-	/// This takes the lock the list lives under, so a *projected* fan cannot use it from
-	/// inside that lock. Park on the list directly there, which is the point of
-	/// [`project`](Self::project).
-	pub fn register(&self, waiter: &Waiter) {
-		if let Some(lock) = self.inner.target.upgrade() {
-			let mut state = lock.lock();
-			waiter.register((self.inner.project)(&mut state));
-		}
-	}
-
-	/// Wake every parked waiter, draining the list.
-	///
-	/// Records the wake instead while a [`hold`](Self::hold) is outstanding. Takes the
-	/// list's lock, so the same caveat as [`register`](Self::register) applies.
-	pub fn wake(&self) {
-		self.inner.notify();
-	}
-
-	/// A [`Waker`] that wakes every parked waiter.
-	///
-	/// Cache it rather than building one per poll: a foreign future compares the waker it
-	/// was given against the new one with `will_wake` to decide whether to re-register,
-	/// and a fresh handle each time defeats that.
-	pub fn waker(&self) -> Waker {
-		Waker::from(self.inner.clone())
-	}
-
-	/// Hold back wakes until the returned guard drops.
-	///
-	/// For polling a foreign future with [`waker`](Self::waker) while holding a lock that
-	/// the parked waiters will take when they resume. Such a future can wake its waker
-	/// *inline* (`FuturesUnordered`, for one, notifies its parent from a child's `wake`),
-	/// and delivering that would resume a waiter straight into the lock the waker fired
-	/// under.
-	///
-	/// **Drop the guard once that lock is released, not before**: the deferred wake is
-	/// delivered where the guard drops, so dropping it early puts the hazard back. Nested
-	/// holds are fine, and only the last one out delivers.
-	#[must_use = "wakes are held back only while the guard is alive"]
-	pub fn hold(&self) -> Hold<T> {
-		self.inner.defer.lock().expect("mutex poisoned").held += 1;
-
-		Hold { fan: self.clone() }
-	}
-}
-
-impl Default for Fan<WaiterList> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl<T> Clone for Fan<T> {
-	fn clone(&self) -> Self {
-		Self {
-			inner: self.inner.clone(),
-		}
-	}
-}
-
-impl<T> fmt::Debug for Fan<T> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let defer = self.inner.defer.lock().expect("mutex poisoned");
-		f.debug_struct("Fan")
-			.field("held", &defer.held)
-			.field("owed", &defer.owed)
-			.finish_non_exhaustive()
-	}
-}
-
-/// Defers wakes on a [`Fan`] until dropped. Created by [`Fan::hold`].
-pub struct Hold<T = WaiterList> {
-	fan: Fan<T>,
-}
-
-impl<T> Drop for Hold<T> {
-	fn drop(&mut self) {
-		let owed = {
-			let mut defer = self.fan.inner.defer.lock().expect("mutex poisoned");
-			defer.held -= 1;
-
-			// Still held by someone else: the wake stays owed, and the last one out
-			// delivers it.
-			match defer.held {
-				0 => std::mem::take(&mut defer.owed),
-				_ => false,
-			}
-		};
-
-		if owed {
-			// `notify`, not `wake`: `Drop` may not ask for bounds the struct does not
-			// carry, and the notify path needs none.
-			self.fan.inner.notify();
-		}
-	}
-}
-
-impl<T> fmt::Debug for Hold<T> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("Hold").finish_non_exhaustive()
-	}
-}
-
-/// Future that drives a poll function, managing waiter lifetime across polls.
-struct WaiterFn<F, R> {
-	poll: F,
-	park: Park, // Retain a parked waiter so its registrations survive.
-	// `fn() -> R` keeps the marker `Unpin` (and `Send`/`Sync`) regardless of `R`:
-	// the output is only ever moved out of `Poll::Ready`, never stored.
-	_marker: PhantomData<fn() -> R>,
-}
-
 /// Create a [`Future`] from a poll function that receives a [`Waiter`].
 ///
 /// The waiter is kept alive between polls so its registration in a
@@ -669,155 +552,12 @@ pub fn wait<F, R>(poll: F) -> impl Future<Output = R>
 where
 	F: FnMut(&Waiter) -> Poll<R> + Unpin,
 {
-	WaiterFn {
-		poll,
-		park: Park::default(),
-		_marker: PhantomData,
-	}
+	crate::Pending::new(poll)
 }
 
-impl<F, R> Future for WaiterFn<F, R>
-where
-	F: FnMut(&Waiter) -> Poll<R> + Unpin,
-{
-	type Output = R;
-
-	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
-		let this = &mut *self;
-		let waiter = this.park.hold(cx);
-		(this.poll)(waiter)
-	}
-}
-
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
 mod tests {
 	use super::*;
-
-	/// A waker that records whether it fired.
-	#[derive(Default)]
-	struct Flag(std::sync::atomic::AtomicBool);
-
-	impl Flag {
-		fn woken(&self) -> bool {
-			self.0.load(std::sync::atomic::Ordering::SeqCst)
-		}
-	}
-
-	impl Wake for Flag {
-		fn wake(self: Arc<Self>) {
-			self.wake_by_ref();
-		}
-
-		fn wake_by_ref(self: &Arc<Self>) {
-			self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-		}
-	}
-
-	fn flagged(fan: &Fan) -> (Arc<Flag>, Waiter) {
-		let flag = Arc::new(Flag::default());
-		let waiter = Waiter::new(Waker::from(flag.clone()));
-		fan.register(&waiter);
-
-		// The waiter goes back to the caller: the registration is weak, and dies with it.
-		(flag, waiter)
-	}
-
-	#[test]
-	fn the_waker_fans_out_to_everyone_parked() {
-		let fan = Fan::new();
-		let (first, _first_waiter) = flagged(&fan);
-		let (second, _second_waiter) = flagged(&fan);
-
-		fan.waker().wake();
-
-		assert!(first.woken() && second.woken(), "one wake must reach every waiter");
-	}
-
-	#[test]
-	fn a_departed_waiter_releases_its_slot() {
-		let fan = Fan::new();
-		let (gone, waiter) = flagged(&fan);
-		drop(waiter);
-
-		let (live, _live_waiter) = flagged(&fan);
-		fan.wake();
-
-		assert!(live.woken());
-		assert!(!gone.woken(), "a dropped waiter should have no registration left");
-	}
-
-	/// Waking while holding the fan's own lock deadlocks the moment a waker resumes its
-	/// task inline, because a resumed waiter registers again.
-	#[test]
-	fn waking_does_not_hold_the_lock() {
-		struct Reentrant(Fan);
-
-		impl Wake for Reentrant {
-			fn wake(self: Arc<Self>) {
-				self.wake_by_ref();
-			}
-
-			fn wake_by_ref(self: &Arc<Self>) {
-				self.0.register(&Waiter::noop());
-			}
-		}
-
-		let fan = Fan::new();
-		let waiter = Waiter::new(Waker::from(Arc::new(Reentrant(fan.clone()))));
-		fan.register(&waiter);
-
-		// On a deadlock this thread never finishes, so the test cannot hang.
-		let (tx, rx) = std::sync::mpsc::channel();
-		std::thread::spawn({
-			let fan = fan.clone();
-			move || {
-				fan.wake();
-				let _ = tx.send(());
-			}
-		});
-
-		rx.recv_timeout(std::time::Duration::from_secs(5))
-			.expect("wake reached a waker while holding the lock, and the wake re-entered it");
-	}
-
-	#[test]
-	fn a_held_wake_lands_when_the_hold_drops() {
-		let fan = Fan::new();
-		let (flag, _waiter) = flagged(&fan);
-
-		let hold = fan.hold();
-		fan.wake();
-		assert!(!flag.woken(), "the wake was delivered while the fan was held");
-
-		drop(hold);
-		assert!(flag.woken(), "the held wake never arrived");
-	}
-
-	#[test]
-	fn only_the_last_hold_out_delivers() {
-		let fan = Fan::new();
-		let (flag, _waiter) = flagged(&fan);
-
-		let outer = fan.hold();
-		let inner = fan.hold();
-		fan.wake();
-
-		drop(inner);
-		assert!(!flag.woken(), "a hold is still outstanding");
-
-		drop(outer);
-		assert!(flag.woken());
-	}
-
-	#[test]
-	fn a_quiet_hold_wakes_nobody() {
-		let fan = Fan::new();
-		let (flag, _waiter) = flagged(&fan);
-
-		drop(fan.hold());
-
-		assert!(!flag.woken(), "nothing woke, so nothing was owed");
-	}
 
 	#[test]
 	fn poll_future_bridges_a_std_future() {
@@ -838,7 +578,7 @@ mod tests {
 
 	// `Waiter` is shared behind `&self` across threads, so the lazily allocated
 	// `shared` handle must use a thread-safe cell. A `!Sync` waiter silently
-	// infects `Pending` and `Shared`, and through them every moq-net consumer.
+	// infects `Pending` and `Shared`, and through them every type that holds one.
 	const fn assert_sync<T: Sync>() {}
 
 	const _: () = {
@@ -847,9 +587,8 @@ mod tests {
 		assert_sync::<crate::Shared<u32>>();
 	};
 
-	/// Three lists sit inside every kio channel's state cell, and that cell is paid
-	/// per announced broadcast and per cached group in moq-net whether or not
-	/// anything ever parks. Growing either is invisible at the call site, so bound
+	/// Three lists sit inside every kio channel's state cell, and every channel pays
+	/// for that cell whether or not anything ever parks. Growing either is invisible at the call site, so bound
 	/// them: a diff that has to raise these numbers should say why.
 	///
 	/// kio enables `smallvec/union`, which drops the inline array's enum tag, so the
@@ -858,9 +597,51 @@ mod tests {
 	#[cfg(target_pointer_width = "64")]
 	fn the_list_stays_small() {
 		let list = std::mem::size_of::<WaiterList>();
-		let state = std::mem::size_of::<crate::State<()>>();
+		let state = std::mem::size_of::<crate::channel::Channel<()>>();
 		assert!(list <= 56, "WaiterList grew to {list} B");
-		assert!(state <= 176, "State<()> grew to {state} B");
+		// The version counter, the value list's tag mirror (8 B each), and the waiter
+		// lists' own mutex keep parking off the value's lock. Measured where a `Mutex` is
+		// 8 B; Darwin boxes its pthread mutex behind a 16 B one, once per lock, and a
+		// smaller one (2 B on Windows) leaves room.
+		let mutexes = 2 * std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
+		assert!(state <= 200 + mutexes, "Channel<()> grew to {state} B");
+	}
+
+	/// Wakes made under a hold go out when the outermost hold drops, never before.
+	#[test]
+	fn a_hold_delivers_its_wakes_when_the_outermost_drops() {
+		struct Count(std::sync::atomic::AtomicUsize);
+		impl std::task::Wake for Count {
+			fn wake(self: Arc<Self>) {
+				self.0.fetch_add(1, Ordering::SeqCst);
+			}
+		}
+		let count = Arc::new(Count(Default::default()));
+		let woken = || count.0.load(Ordering::SeqCst);
+		let waiter = Waiter::new(Waker::from(count.clone()));
+		let mut list = WaiterList::new();
+
+		let outer = hold();
+		let inner = hold();
+		waiter.register(&mut list);
+		list.wake();
+		drop(inner);
+		assert_eq!(woken(), 0, "an inner hold delivered");
+		drop(outer);
+		assert_eq!(woken(), 1, "the outermost hold lost the wake");
+
+		waiter.register(&mut list);
+		list.wake();
+		assert_eq!(woken(), 2, "a wake with no hold open waited");
+
+		// A lone waker's wake waits the same way.
+		let outer = hold();
+		wake(Waker::from(count.clone()));
+		assert_eq!(woken(), 2, "a held lone wake went out");
+		drop(outer);
+		assert_eq!(woken(), 3, "the hold lost the lone wake");
+		wake(Waker::from(count.clone()));
+		assert_eq!(woken(), 4, "a lone wake with no hold open waited");
 	}
 
 	#[test]
@@ -915,7 +696,7 @@ mod tests {
 
 	#[test]
 	fn drained_waiter_is_reused() {
-		let waker = Waker::from(Arc::new(Flag::default()));
+		let waker = Waker::noop().clone();
 		let cx = Context::from_waker(&waker);
 		let mut park = Park::default();
 		let mut list = WaiterList::new();
@@ -930,9 +711,31 @@ mod tests {
 	fn abandoned_waiters_do_not_grow_the_list() {
 		let mut list = WaiterList::new();
 		for _ in 0..1_000 {
-			Waiter::noop().register(&mut list);
+			Waiter::new(Waker::noop().clone()).register(&mut list);
 		}
 		assert!(list.entries.len() <= 2);
+	}
+
+	#[test]
+	fn a_list_is_empty_once_its_waiters_drop() {
+		let mut list = WaiterList::new();
+		assert!(list.is_empty());
+		let waiter = Waiter::new(Waker::noop().clone());
+		waiter.register(&mut list);
+		assert!(!list.is_empty());
+		drop(waiter);
+		assert!(list.is_empty());
+	}
+
+	/// A peek through a no-op waiter allocates no handle and takes no slot, clone or not.
+	#[test]
+	fn a_noop_waiter_registers_nothing() {
+		let mut list = WaiterList::new();
+		let waiter = Waiter::noop();
+		waiter.register(&mut list);
+		assert!(waiter.shared.get().is_none(), "a no-op registration allocated a handle");
+		waiter.clone().register(&mut list);
+		assert!(list.entries.is_empty());
 	}
 
 	/// Tasks parked on one list are retired and re-register in whatever order they
@@ -942,16 +745,19 @@ mod tests {
 	fn retired_live_waiters_do_not_grow_the_list() {
 		const LIVE: usize = 64;
 		let mut list = WaiterList::new();
-		let mut waiters: Vec<Waiter> = (0..LIVE).map(|_| Waiter::noop()).collect();
+		let mut waiters: Vec<Waiter> = (0..LIVE).map(|_| Waiter::new(Waker::noop().clone())).collect();
 		for waiter in &waiters {
 			waiter.register(&mut list);
 		}
 
+		// Miri takes over twenty minutes for the full run; a thousand rounds still far
+		// outnumber the bound.
+		let rounds = if cfg!(miri) { 1_000 } else { 100_000 };
 		let mut seed = 1u64;
-		for _ in 0..100_000 {
+		for _ in 0..rounds {
 			seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 			let i = (seed >> 33) as usize % LIVE;
-			waiters[i] = Waiter::noop();
+			waiters[i] = Waiter::new(Waker::noop().clone());
 			waiters[i].register(&mut list);
 		}
 
@@ -976,7 +782,7 @@ mod tests {
 	/// after one of them drains, while an unrecorded list appends on every call.
 	#[test]
 	fn overflow_keeps_recorded_lists_idempotent() {
-		let waiter = Waiter::noop();
+		let waiter = Waiter::new(Waker::noop().clone());
 		let mut lists: Vec<_> = (0..=PARKED).map(|_| WaiterList::new()).collect();
 		for _ in 0..3 {
 			for list in &mut lists {
@@ -993,11 +799,11 @@ mod tests {
 		assert_eq!(lists[PARKED].entries.len(), 3, "an unrecorded list cannot skip");
 	}
 
-	/// The relay's shape: a task parks on a few lists, one of them wakes it, and the
-	/// rest stay quiet. Retiring the waiter there cost an `Arc` per poll.
+	/// A task parks on a few lists, one of them wakes it, and the rest stay quiet.
+	/// Retiring the waiter there would cost an `Arc` per poll.
 	#[test]
 	fn partial_wakes_reuse_the_waiter() {
-		let waker = Waker::from(Arc::new(Flag::default()));
+		let waker = Waker::noop().clone();
 		let cx = Context::from_waker(&waker);
 		let mut park = Park::default();
 		let mut lists: Vec<_> = (0..PARKED).map(|_| WaiterList::new()).collect();
@@ -1012,6 +818,35 @@ mod tests {
 		}
 		for list in &lists {
 			assert!(list.entries.len() <= 1, "re-registration stacked a duplicate");
+		}
+	}
+
+	/// A park that lost count of its lists is kept once every list let go, and starts
+	/// its records over, so the lists it parks on next stay idempotent.
+	#[test]
+	fn an_overflowed_park_starts_over_once_its_lists_let_go() {
+		let waker = Waker::noop().clone();
+		let cx = Context::from_waker(&waker);
+		let mut park = Park::default();
+		let first = park.hold(&cx).shared().clone();
+		{
+			let waiter = park.hold(&cx);
+			let mut lists: Vec<_> = (0..=PARKED).map(|_| WaiterList::new()).collect();
+			for list in &mut lists {
+				waiter.register(list);
+			}
+		}
+
+		let waiter = park.hold(&cx);
+		assert!(Arc::ptr_eq(&first, waiter.shared()), "retired a waiter no list holds");
+		let mut lists: Vec<_> = (0..PARKED).map(|_| WaiterList::new()).collect();
+		for _ in 0..3 {
+			for list in &mut lists {
+				waiter.register(list);
+			}
+		}
+		for list in &lists {
+			assert_eq!(list.entries.len(), 1, "a stale record stacked a duplicate");
 		}
 	}
 
@@ -1148,76 +983,10 @@ mod tests {
 
 	#[test]
 	fn wait_output_need_not_be_unpin() {
-		struct NotUnpin(#[allow(dead_code)] std::marker::PhantomPinned);
+		struct NotUnpin(std::marker::PhantomPinned);
 
 		let mut fut = std::pin::pin!(crate::wait(|_| Poll::Ready(NotUnpin(std::marker::PhantomPinned))));
 		let mut cx = Context::from_waker(Waker::noop());
 		assert!(fut.as_mut().poll(&mut cx).is_ready());
-	}
-
-	/// The point of projecting: one lock, one list. Parking happens on the list inside
-	/// the state, and the fan's waker still reaches it.
-	#[test]
-	fn a_projected_fan_wakes_the_list_inside_the_state() {
-		#[derive(Default)]
-		struct State {
-			waiters: WaiterList,
-			other: WaiterList,
-		}
-
-		let state = Lock::new(State::default());
-		let fan = Fan::project(&state, |s| &mut s.waiters);
-
-		let flag = Arc::new(Flag::default());
-		let waiter = Waiter::new(Waker::from(flag.clone()));
-
-		// Parked directly on the list, as a caller already holding the lock would.
-		waiter.register(&mut state.lock().waiters);
-
-		let bystander = Arc::new(Flag::default());
-		let bystander_waiter = Waiter::new(Waker::from(bystander.clone()));
-		bystander_waiter.register(&mut state.lock().other);
-
-		fan.waker().wake();
-
-		assert!(flag.woken(), "the projected list was not woken");
-		assert!(!bystander.woken(), "only the projected list should be woken");
-	}
-
-	/// A projected fan is weak, so the state it points at can hold the fan (or its
-	/// waker) without leaking. Waking after that state is gone does nothing.
-	#[test]
-	fn a_projected_fan_outlives_its_state_harmlessly() {
-		let state = Lock::new(WaiterList::new());
-		let fan = Fan::project(&state, |list| list);
-
-		let flag = Arc::new(Flag::default());
-		let waiter = Waiter::new(Waker::from(flag.clone()));
-		waiter.register(&mut state.lock());
-
-		drop(state);
-
-		// No panic, and nothing to wake: the list went with the state.
-		fan.wake();
-		fan.waker().wake();
-		assert!(!flag.woken());
-	}
-
-	/// Deferral is the same either way round.
-	#[test]
-	fn a_projected_fan_defers_a_held_wake() {
-		let state = Lock::new(WaiterList::new());
-		let fan = Fan::project(&state, |list| list);
-
-		let flag = Arc::new(Flag::default());
-		let waiter = Waiter::new(Waker::from(flag.clone()));
-		waiter.register(&mut state.lock());
-
-		let hold = fan.hold();
-		fan.wake();
-		assert!(!flag.woken(), "the wake was delivered while the fan was held");
-
-		drop(hold);
-		assert!(flag.woken(), "the held wake never arrived");
 	}
 }

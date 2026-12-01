@@ -217,15 +217,13 @@ doctest *args:
 
 # `--cfg loom` swaps kio's primitives for loom's, so it rebuilds the world and
 # stays out of `check`. `--release` because a model check runs the body once
-# per interleaving (411s -> 51s); the assertions are plain `assert!`. kio's
-# models search every interleaving; moq-net's cap preemptions (see
-# `tests/loom.rs`, `LOOM_MAX_PREEMPTIONS`). kio's own unit tests are
-# `cfg(not(loom))`.
+# per interleaving (411s -> 51s); the assertions are plain `assert!`. moq-net's
+# models cap preemptions (see `tests/loom.rs`, `LOOM_MAX_PREEMPTIONS`). kio 0.7
+# has no loom models, and moq-net runs them on the published kio 0.6.
 
 # Permutation-test the concurrent handoffs with loom.
 [positional-arguments]
 loom *args:
-    RUSTFLAGS="--cfg loom" cargo test --locked --release -p kio --lib loom:: "$@"
     RUSTFLAGS="--cfg loom" cargo test --locked --release -p moq-net --test loom "$@"
 
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through
