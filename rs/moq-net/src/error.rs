@@ -299,7 +299,7 @@ impl StreamError {
 /// A condition a registry names is [`Self::Session`] or [`Self::Stream`], whichever side
 /// found it: a cancelled read and a peer's CANCELLED reset are both
 /// `Stream(StreamError::Cancel)`. A clean close, whichever side closed it, is
-/// `Session(SessionError::Cancel)` from [`crate::Session::closed`], and a stream reads it as
+/// `Session(SessionError::Cancel)` from `Session::closed`, and a stream reads it as
 /// `Stream(StreamError::Session(SessionError::Cancel))`: to the stream that is the session
 /// failing under it.
 /// The flat variants are conditions only this side can find, such as [`Self::Lagged`],

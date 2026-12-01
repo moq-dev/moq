@@ -7648,7 +7648,7 @@ impl Requests {
 	/// handle drops, every such start is skipped, except those a fill already taken still
 	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
 	/// doesn't match the track with [`Error::TimestampMismatch`] (as
-	/// [`Producer::write_frame`] says), and a request not yet accepted with [`Error::NotFound`].
+	/// [`Producer::write_frame`] says), and a request not yet accepted with [`Error::Stream(StreamError::NotFound)`](StreamError::NotFound).
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and
