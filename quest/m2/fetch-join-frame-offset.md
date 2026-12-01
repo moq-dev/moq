@@ -23,10 +23,17 @@ quest that blocks the `0.22.0` cut, planned on its own so it can start before
 - Reproduce with a model test: a fill covering groups `0..3`, then a reader
   fetching group 1 from frame 2 against a source that holds only frames 2+ of
   group 1.
-- Recommended fix (from the review that found it): give the suffix its own
-  fill whenever joining would widen the source request's frame bounds, as the
-  existing first-group branch already does for a taken fill.
-- Found by review of [moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066);
-  the join came from [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030).
+- Recommended fix: a reader whose frame bounds for a group are narrower than
+  what the fill would ask its source gets its own fill for that group, and
+  that fill keeps its frame bounds through every later join while queued: a
+  reader wanting more of the group (such as the whole group) never widens it,
+  but joins or queues a fill of its own. Today's first-group branch widens a
+  queued fill's start frame for a later reader, so the fix must not copy it.
+  Also cover the reverse order: the whole-group reader first, then the suffix
+  reader.
+- Found by review of [moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066).
+  The join's frame handling predates
+  [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030), which added
+  the bookkeeping for groups asked alone.
 
 Public API: none. Wire: none.
