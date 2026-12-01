@@ -620,8 +620,10 @@ impl Answer {
 			}
 		}
 		// Their mounts go with them.
-		let ids: BTreeSet<u64> = request.remove.iter().copied().collect();
-		self.mounts.retain(|_, mount| !ids.contains(&mount.prefix));
+		if !request.remove.is_empty() {
+			let ids: BTreeSet<u64> = request.remove.iter().copied().collect();
+			self.mounts.retain(|_, mount| !ids.contains(&mount.prefix));
+		}
 		if !removed.is_empty() {
 			// Both ends drop every claim the removed prefixes covered.
 			let gone = |(path, _): &Named| route::within_any(path, &removed);

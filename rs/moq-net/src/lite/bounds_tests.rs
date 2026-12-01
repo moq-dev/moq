@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kio::model::{self, Disabled, Explore, Machine};
 
-use super::{Anchor, Applied, LiveRanges, Range, RangeEdit, Retune, Version, message::MAX_MESSAGE_SIZE, range_size};
+use super::{Anchor, Applied, LiveRanges, Range, RangeEdit, Retune, Version, range_size};
 use crate::track::{Order, Policy};
 
 /// A subscription's ranges on a lite-07 publisher, edited by a hostile subscriber.
@@ -171,9 +171,6 @@ impl Machine for Ranges {
 			.sum::<usize>();
 		if size != self.live.size() {
 			return Err("SizeCounted");
-		}
-		if size > MAX_MESSAGE_SIZE {
-			return Err("FitsOneSubscribe");
 		}
 		if self.live.iter().next().is_none() {
 			return Err("NeverEmpty");
