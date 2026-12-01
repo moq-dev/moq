@@ -32,7 +32,15 @@ class QueryTests(unittest.TestCase):
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
-        for script in ("kvm.sh", "markdown.sh", "shell.sh", "large-files.sh", "migrate.sh", "text.sh"):
+        for script in (
+            "kvm.sh",
+            "markdown.sh",
+            "shell.sh",
+            "large-files.sh",
+            "migrate.sh",
+            "opus-license.sh",
+            "text.sh",
+        ):
             path = self.repo / "sh" / script
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)

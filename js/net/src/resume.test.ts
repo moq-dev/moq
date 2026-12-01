@@ -13,7 +13,7 @@ import * as Identity from "./identity.ts";
 import type { Session as IetfSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
-import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
+import { type DropRun, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -5230,6 +5230,40 @@ test("a drop a replaced route held back is no verdict on the route serving next"
 	c.close();
 });
 
+// Every drop of `[start, end)` that settles `sub`, looked up one at a time as a lowered start walks them.
+function settledDrops(sub: track.Subscriber, start: bigint, end: bigint): DropRun[] {
+	const settled: DropRun[] = [];
+	for (let run = hooks.nextSettledDrop(sub, start, end); run; run = hooks.nextSettledDrop(sub, start, end)) {
+		if (run === "pending") break;
+		start = run.end;
+		settled.push(run);
+	}
+	return settled;
+}
+
+// A lowered start owes a front's reader none of the serving copy's route failures: as the drop poll
+// judges them, another route may still deliver those groups. Mirrors the Rust
+// `a_lowered_start_owes_no_route_failure`.
+test("a lowered start owes no route failure", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	ta.write(0n);
+	expect(recvDisposition(sub)).toBe(0n);
+	const failed = new StreamError(0x3 as StreamCode);
+	expect(routeFailed(failed)).toBe(true);
+	hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
+	hooks.dropTrackGroups(ta.producer, 2n, 3n, { error: failed });
+	const settled = settledDrops(sub, 1n, 3n).map(({ start, end }) => [start, end]);
+	expect(settled).toEqual([[1n, 2n]]);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
 test("a front serving another front reports the inner serving route's drop", async () => {
 	const inner = new Front();
 	const outer = new Front();
@@ -8343,6 +8377,143 @@ function drainSkips(sub: track.Subscriber): [bigint, bigint][] {
 	}
 	return skips.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
 }
+
+// A lowered start owes a front's reader the skips it kept from a copy it let go, which the serving
+// copy never learned, as its skip poll would report them. Mirrors the Rust
+// `a_lowered_start_owes_a_let_go_copys_skips`.
+test("a lowered start owes a let-go copy's skips", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		hooks.skipTrackGroups(ta.producer, 0n, 3n);
+		front.serve(b.consume());
+		tb.write(3n);
+		await settle();
+		expect(drain(sub)).toEqual([3n]);
+		const skipped = settledDrops(sub, 0n, 3n)
+			.filter((run) => run.skip)
+			.map(({ start, end }) => [start, end]);
+		expect(skipped).toEqual([[0n, 3n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A lowered start owes a front's reader a skip it kept that lies inside the serving copy's route
+// failure: the failure is no verdict, so passing it never steps over the skip. Mirrors the Rust
+// `a_lowered_start_owes_a_kept_skip_inside_a_route_failure`.
+test("a lowered start owes a kept skip inside a route failure", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		hooks.skipTrackGroups(ta.producer, 2n, 3n);
+		front.serve(b.consume());
+		tb.write(5n);
+		await settle();
+		expect(drain(sub)).toEqual([5n]);
+		hooks.dropTrackGroups(tb.producer, 1n, 5n, { error: new StreamError(0x3 as StreamCode) });
+		const skipped = settledDrops(sub, 0n, 5n)
+			.filter((run) => run.skip)
+			.map(({ start, end }) => [start, end]);
+		expect(skipped).toEqual([[2n, 3n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A lowered start owes a front's reader a skip it kept whole, one run, though the serving copy's route
+// failures lie inside it: what the skip settles covers their keys too. Mirrors the Rust
+// `a_lowered_start_owes_a_kept_skip_whole_across_route_failures`.
+test("a lowered start owes a kept skip whole across route failures", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		hooks.skipTrackGroups(ta.producer, 0n, 10n);
+		front.serve(b.consume());
+		tb.write(10n);
+		await settle();
+		expect(drain(sub)).toEqual([10n]);
+		hooks.dropTrackGroups(tb.producer, 2n, 3n, { error: new StreamError(0x3 as StreamCode) });
+		hooks.dropTrackGroups(tb.producer, 5n, 6n, { error: new StreamError(0x3 as StreamCode) });
+		const settled = settledDrops(sub, 0n, 10n).map(({ start, end }) => [start, end]);
+		expect(settled).toEqual([[0n, 10n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A lowered start walks the many skips a front's reader kept, one lookup each, rather than copying
+// every one left at each step. Mirrors the Rust `a_lowered_start_walks_many_kept_skips`.
+test("a lowered start walks many kept skips", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	const skips = 20_000n;
+	try {
+		for (let key = 0n; key < 2n * skips; key += 2n) hooks.skipTrackGroups(ta.producer, key, key + 1n);
+		front.serve(b.consume());
+		tb.write(2n * skips);
+		await settle();
+		expect(drain(sub)).toEqual([2n * skips]);
+		expect(BigInt(settledDrops(sub, 0n, 2n * skips).length)).toBe(skips);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+// A lowered start waits on a front no route serves yet rather than taking its silence as no drop:
+// the stretch is named once a route serves. Mirrors the Rust
+// `a_lowered_start_waits_on_a_route_yet_to_answer`.
+test("a lowered start waits on a route yet to serve", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		await settle();
+		expect(hooks.nextSettledDrop(sub, 1n, 2n)).toBe("pending");
+		front.serve(a.consume());
+		hooks.dropTrackGroups(ta.producer, 1n, 2n, { error: new StreamError(StreamCode.NotFound) });
+		await settle();
+		const settled = settledDrops(sub, 1n, 2n).map(({ start, end }) => [start, end]);
+		expect(settled).toEqual([[1n, 2n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	}
+});
 
 /**
  * A reader that read a copy's groups around a skip that copy's publisher declared is told of that

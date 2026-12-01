@@ -6482,6 +6482,24 @@ test("finishing returns handles that write nothing new but fill a late group", a
 	finished.close();
 });
 
+// A wider budget places its join on the groups a copy holds, judged against the reader's cap rather
+// than the newest group, and nowhere of its own on a copy whose upstream answers joins: the groups
+// owed there may not have arrived yet. Mirrors the Rust
+// `a_fresh_start_judges_within_the_cap_and_defers_to_an_answering_upstream`.
+test("track: a fresh start judges within the cap and defers to an answering upstream", () => {
+	const producer = new TrackProducer("test").accept({ maxAge: null, timescale: Timescale.MILLI });
+	try {
+		for (let key = 0n; key < 1000n; key += 20n) putGroup(producer, key, Number(key));
+		const reader = producer.subscribe();
+		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(780n);
+		expect(hooks.freshStart(reader, 0n, 200, 500n)).toBe(280n);
+		hooks.answersJoins(producer);
+		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(0n);
+	} finally {
+		producer.close();
+	}
+});
+
 // A join already placed, as a route switch asks a new copy for one, settles nothing for a live join
 // beside it still waiting on its upstream's answer: where delivery starts waits on that answer, since
 // a publisher starting before it names no start for the join, for good. Mirrors the Rust

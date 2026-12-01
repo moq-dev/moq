@@ -148,6 +148,15 @@ impl Record {
 		}
 	}
 
+	/// The first run of `range` the wire was told nothing of, found by a seek.
+	pub fn first_untold(&self, range: Range<u64>) -> Option<Range<u64>> {
+		let range = range.start.max(self.floor)..range.end;
+		if range.is_empty() {
+			return None;
+		}
+		self.reported.gaps(&range).next()
+	}
+
 	/// Forget every report of `range`, which the wire was never told: a run given up below
 	/// where delivery starts, which a later widening may still serve or report.
 	pub fn untell(&mut self, range: Range<u64>) {
@@ -159,11 +168,7 @@ impl Record {
 
 impl Accounted for Record {
 	fn first_gap(&self, range: &Range<u64>) -> Option<u64> {
-		let range = range.start.max(self.floor)..range.end;
-		if range.is_empty() {
-			return None;
-		}
-		self.reported.gaps(&range).next().map(|gap| gap.start)
+		self.first_untold(range.clone()).map(|gap| gap.start)
 	}
 }
 

@@ -3372,6 +3372,45 @@ impl TrackState {
 		from
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, past every one stale:
+	/// where a join reading only what this copy holds now starts. Unlike [`Self::join_start`],
+	/// a key this copy has not accounted for does not stop it, since a group arriving there
+	/// later is not yet owed.
+	///
+	/// A copy whose upstream answers joins defers to that answer, as [`Self::join_start`] does:
+	/// groups owed from there may not have arrived yet. `cap` is the reader's exclusive end, the
+	/// edge its drift is judged against.
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		if self.joins_answered() {
+			return placed;
+		}
+		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
+		let edge = self.drift_edge(&Servable::ALL.below(cap));
+		let mut from = placed;
+		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
+			if !self.is_stale(key, &edge, budget) {
+				return key;
+			}
+			from = key.saturating_add(1);
+		}
+		from
+	}
+
+	/// The first drop of `run` this track holds that settles a reader within `budget` reading
+	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
+	/// scan does.
+	fn next_settled_drop(
+		&self,
+		run: ops::Range<u64>,
+		budget: &Budget,
+		coverage: &Coverage,
+	) -> Option<(ops::Range<u64>, Hole)> {
+		(self.drops.overlapping(&run))
+			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
+			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
+			.map(|(held, hole)| (held, hole.clone()))
+	}
+
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
 	/// bound. Unlimited history still owes it, and one-shot fetches judge their own budget.
 	fn cache_floor(&self, budget: Duration) -> u64 {
@@ -6971,6 +7010,32 @@ impl Producer {
 		self.state.read().reached(subscription)
 	}
 
+	/// The end, exclusive, of the history this copy reached; see [`Self::reached`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached_end(&self) -> Option<u64> {
+		self.state.read().reached_end()
+	}
+
+	/// The groups the cache holds and still serves in `span` that are still open and owed to
+	/// a reader: one holds it, or none has yet and a cursor admits it (see
+	/// [`group::Handle::poll_released`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn owed_groups(&self, span: ops::Range<u64>) -> Vec<group::Handle> {
+		let groups: Vec<_> = {
+			let state = self.state.read();
+			(state.lookup.range(span))
+				.filter(|(_, slot)| slot.serves_end())
+				.map(|(_, slot)| slot.serving().clone())
+				.collect()
+		};
+		// Judged unlocked: owing a group polls this track's state.
+		let waiter = kio::Waiter::noop();
+		groups
+			.into_iter()
+			.filter(|group| group.poll_released(&waiter).is_pending())
+			.collect()
+	}
+
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -9333,6 +9398,40 @@ impl Consumer {
 			.unwrap_or_default()
 	}
 
+	/// The runs below `below` declared skipped that changed since `seen` (every one from
+	/// [`SkipsSeen::default`]), moving `seen` to now, without subscribing. Parks `waiter` until
+	/// that may change. A front's logical track answers from the skips it kept and the copy it
+	/// answers with, and wakes `waiter` when that copy changes.
+	pub(super) fn skips_since(&self, seen: &mut SkipsSeen, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		if let Some(routes) = self.routes() {
+			routes.register(waiter);
+			let mut found = routes.skips().since(&mut seen.revision, false, &(0..below), waiter);
+			if let (generation, Some(serving), _) = routes.answering() {
+				let mut read = match seen.serving.take() {
+					Some((read_at, read)) if read_at == generation => read,
+					_ => Box::default(),
+				};
+				found.extend(serving.skips_since(&mut read, below, waiter).iter().cloned());
+				seen.serving = Some((generation, read));
+			}
+			return found;
+		}
+		self.with_state(|state| {
+			// Read once under the lock: a closed channel still runs this before it says so.
+			let mut found = RangeSet::new();
+			let _ = state?.poll(waiter, |state| {
+				found = (state.drops_changes.since(seen.revision))
+					.filter(|run| run.start < below && state.skipped(run.start))
+					.map(|run| run.start..run.end.min(below))
+					.collect();
+				seen.revision = state.drops_changes.revision();
+				Poll::<()>::Pending
+			});
+			Some(found)
+		})
+		.unwrap_or_default()
+	}
+
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
 	/// `waiter` until a change here while some of `groups` is not.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
@@ -9529,6 +9628,16 @@ impl Consumer {
 			return serving.join_start(placed, budget);
 		}
 		self.with_state(|state| state.map_or(placed, |state| state.read().join_start(placed, budget)))
+	}
+
+	/// The first group held from `placed` up that `budget` leaves fresh, on the copy this handle
+	/// reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.fresh_start(placed, budget, cap);
+		}
+		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
 	}
 
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
@@ -15375,6 +15484,45 @@ impl Subscriber {
 		}
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, read on the copy this
+	/// subscriber reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
+			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
+				Some(routes) => routes
+					.serving()
+					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
+				None => placed,
+			},
+		}
+	}
+
+	/// The first drop of `run` this subscriber's track holds that settles it, with why, which a
+	/// start lowered to it owes once [`Self::untell`] forgot it: a stale one only under the
+	/// budget and coverage its drop scan judges by. A front's reader reads its retained skips and
+	/// its serving copy's drops, less what another copy may still deliver, as its polls report
+	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
+	/// Pending, parking `waiter`, while a front's serving route has yet to answer: no verdict is
+	/// known there yet, which is not the same as none.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn next_settled_drop(
+		&self,
+		run: ops::Range<u64>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<(ops::Range<u64>, Hole)>> {
+		match &self.inner {
+			Inner::Plain(cursor) => {
+				let coverage = cursor.coverage();
+				let state = cursor.state.read();
+				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
+				Poll::Ready(state.next_settled_drop(run, &budget, &coverage))
+			}
+			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
+		}
+	}
+
 	/// This subscriber's ranges keyed in `keys` while their time starts wait on the groups
 	/// held to place them, or on its route copies for a reader following them: each one's
 	/// time, and the exclusive end it resolved to. `None` for one that resolved.
@@ -17205,6 +17353,15 @@ impl Subscriber {
 	}
 }
 
+/// How far [`Consumer::skips_since`] read, so the next call reads only what changed.
+#[derive(Default)]
+pub(super) struct SkipsSeen {
+	/// A plain track's drop revision, or a front's kept-skips revision.
+	pub(super) revision: u64,
+	/// A front's serving copy, by generation, and how far it was read.
+	pub(super) serving: Option<(u64, Box<SkipsSeen>)>,
+}
+
 /// Read into `found` the parts of `groups` `state` holds skipped: ready once they cover
 /// `groups`, so a poll parks only while some of it is not.
 fn skips(state: &TrackState, groups: &ops::Range<u64>, found: &mut RangeSet<u64>) -> Poll<()> {
@@ -17247,6 +17404,45 @@ mod test {
 	fn track_producer(name: impl Into<Arc<str>>, info: impl Into<Option<Info>>) -> Producer {
 		let info = info.into().unwrap_or_else(|| Info::default().with_max_age(None));
 		Producer::new(Arc::new(broadcast::Info::default()), name, info)
+	}
+
+	/// A group a cursor admits is owed to it before the cursor picks it up, and to nobody once
+	/// the cursor took it and let it go.
+	#[test]
+	fn a_group_a_cursor_waits_for_is_owed_until_taken_and_left() {
+		let producer = track_producer("test", Info::timed());
+		let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::groups(1..2)]));
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		assert_eq!(
+			producer.owed_groups(0..3).len(),
+			1,
+			"the cursor has not picked it up yet"
+		);
+
+		let Poll::Ready(Ok(Some(taken))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
+			panic!("the cursor never took the group");
+		};
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		drop(taken);
+		assert!(producer.owed_groups(0..3).is_empty(), "its reader left");
+	}
+
+	/// A finished group is owed to nobody, though a reader still holds it: nothing more
+	/// arrives for it.
+	#[test]
+	fn a_finished_group_is_owed_to_nobody() {
+		let producer = track_producer("test", Info::timed());
+		let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+			.unwrap();
+		let _reader = group.consume();
+		assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
+		group.finish().unwrap();
+		assert!(producer.owed_groups(0..3).is_empty(), "it finished");
 	}
 
 	/// The runs of a range outside every whole group's span: a span that reaches past the

@@ -24,6 +24,12 @@
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
+//! The producer writes `.info` and objects create-only (`If-None-Match: *` on S3), so a write that
+//! collides with different stored content fails, with [`Error::Conflict`] or a property mismatch,
+//! instead of replacing it. On a store without conditional create, a host that guarantees its
+//! producer is the prefix's only writer sets [`producer::Config::exclusive`] to write them with
+//! plain PUTs instead.
+//!
 //! `<track>` is the track name percent-encoded as one segment: everything but `A-Z a-z 0-9 _ -`
 //! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
 //! `.`. A reader refuses a segment that is not in this canonical form.
