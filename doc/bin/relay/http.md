@@ -105,6 +105,13 @@ the stats feed, so with no other reader the window is effectively the scrape
 interval. Regress process CPU and memory against both to price an idle session
 apart from one forwarding media.
 
+`moq_relay_cache_used_bytes` is what the [group cache](/bin/relay/config#cache)
+charges: cached payload plus a fixed cost per group. `moq_relay_cache_pinned_bytes`
+is the part of it no eviction can free, every live track's newest group, and
+`moq_relay_cache_capacity_bytes` is the target the cache evicts toward, absent
+when the cache is unbounded. The charge is not process memory: compare it with
+RSS to see what the allocator adds on top.
+
 A few worth alerting on:
 
 - `moq_relay_accept_failures_total{class="exhausted"}`: the process ran out of
