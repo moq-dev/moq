@@ -23,10 +23,6 @@ widen the public API with this re-export. Additive, so it ships in a patch.
 - No doc-site change: `doc/.vitepress/api/dedupe.ts` already folds any
   `export * as X from "@moq/x"` copy into the owning package.
 
-## Required
-
-- [Watch exports toHang](/quest/m3/watch-export-to-hang.md) - the re-export exists to name `toHang`'s argument, and the dts test extends its `test-dts/to-hang.ts`
-
 ## Related
 
 - [Text jitter keeps zero](/quest/m3/watch-text-jitter-zero.md) - the other follow-up from the same `toHang` review

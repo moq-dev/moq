@@ -22,10 +22,6 @@ text matches video and audio. Bug fix in shipped code, so it ships in a patch.
   (`codec: "vtt"`) carrying `jitter: 0` and asserting `u53(0)`, plus a
   fractional text jitter rounding up. The zero assertion fails on `main`.
 
-## Required
-
-- [Watch exports toHang](/quest/m3/watch-export-to-hang.md) - lands first so the two PRs don't conflict in `msf.ts` and `msf.test.ts`
-
 ## Related
 
 - [Watch re-exports Msf](/quest/m3/watch-reexport-msf.md) - the other follow-up from the same `toHang` review
