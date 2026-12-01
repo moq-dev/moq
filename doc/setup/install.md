@@ -48,6 +48,11 @@ that one with its package manager. To uninstall, delete the binary:
 ## Any platform
 
 ```bash
+# crabx: the release binaries below, with no Rust toolchain (npx needs Node).
+# Puts crabx and `moq-relay`/`moq` launchers in ~/.local/bin; they adopt a new
+# release a day after it ships, unless pinned as moq-cli@X.Y.Z.
+npx @kixel/crabx@latest install moq-relay moq-cli
+
 # crates.io (needs a Rust toolchain)
 cargo install moq-relay moq-cli
 
