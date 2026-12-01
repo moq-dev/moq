@@ -301,6 +301,32 @@ impl Handle {
 
 	/// Send this session's GOAWAY; see `crate::Session::goaway`.
 	pub fn send(&self, goaway: Goaway) -> Result<()> {
+		self.check(&goaway)?;
+		// The session closing first is not an error: there is nothing left to drain.
+		if let Ok(mut state) = self.trigger.write() {
+			if state.is_some() {
+				return Err(Error::Duplicate);
+			}
+			*state = Some(goaway);
+		}
+		Ok(())
+	}
+
+	/// Send this session's GOAWAY unless one was already sent or the session closed, returning
+	/// whether this call sent it; see `crate::Session::try_goaway`.
+	pub fn try_send(&self, goaway: Goaway) -> Result<bool> {
+		self.check(&goaway)?;
+		let Ok(mut state) = self.trigger.write() else {
+			return Ok(false);
+		};
+		if state.is_some() {
+			return Ok(false);
+		}
+		*state = Some(goaway);
+		Ok(true)
+	}
+
+	fn check(&self, goaway: &Goaway) -> Result<()> {
 		if !self.redirect && !goaway.uri.is_empty() {
 			return Err(Error::ProtocolViolation);
 		}
@@ -309,13 +335,6 @@ impl Handle {
 		// through, rather than at each encoder.
 		if goaway.uri.len() > MAX_URI {
 			return Err(Error::ProtocolViolation);
-		}
-		// The session closing first is not an error: there is nothing left to drain.
-		if let Ok(mut state) = self.trigger.write() {
-			if state.is_some() {
-				return Err(Error::Duplicate);
-			}
-			*state = Some(goaway);
 		}
 		Ok(())
 	}
@@ -343,6 +362,22 @@ impl Handle {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A repeat or a closed session queues nothing and says so, where `send` calls the repeat a
+	/// duplicate and the closed session no error.
+	#[test]
+	fn try_send_reports_whether_it_queued() {
+		let (handle, protocol) = Handle::new(false);
+		assert!(matches!(handle.try_send(Goaway::new()), Ok(true)));
+		assert!(matches!(handle.try_send(Goaway::new()), Ok(false)));
+		assert!(matches!(handle.send(Goaway::new()), Err(Error::Duplicate)));
+
+		let (handle, _protocol) = Handle::new(false);
+		handle.trigger.close().unwrap();
+		assert!(matches!(handle.try_send(Goaway::new()), Ok(false)));
+		assert!(matches!(handle.send(Goaway::new()), Ok(())));
+		drop(protocol);
+	}
 
 	/// A session idle since its last poll still gives the peer the full timeout:
 	/// the window opens at the poll that observes the send, not the stale last one.

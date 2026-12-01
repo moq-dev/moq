@@ -462,6 +462,12 @@ impl Session {
 		self.goaway.send(goaway)
 	}
 
+	/// Send a GOAWAY unless this session already sent one or closed, returning whether this
+	/// call queued it. For a caller that may drain the same session more than once.
+	pub fn try_goaway(&self, goaway: goaway::Goaway) -> Result<bool, Error> {
+		self.goaway.try_send(goaway)
+	}
+
 	/// Observe a GOAWAY from the peer, telling us to migrate elsewhere.
 	///
 	/// [`poll`](goaway::Consumer::poll) it with a no-op waiter for a synchronous check, or
