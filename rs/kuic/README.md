@@ -137,7 +137,7 @@ A route is a compiled copy of the connection: `Conn<One>`, the one-path route, h
 What only a route needs lives behind its `Route` type (`Route::State` for the connection, `Route::PathState` for each path), so another route's state costs it nothing, and `connection::route`'s test pins the one-path route's layout to the size it had before multipath.
 Shared code reaches the many-path route's own logic through `Route::many`, which the one-path route answers with `None` at compile time.
 
-A second caller costs a helper its inlining under fat LTO, so the packet paths' small helpers keep their usual case inline and their rare one out of line (a qlog guard, an empty PATH_RESPONSE queue, a packet number that is not skipped), and each public forward runs the many-path arm in a cold, out-of-line trampoline.
+A second caller costs a helper its inlining under fat LTO, so the packet paths' small helpers keep their usual case inline and their rare one out of line (a qlog guard, an empty `PATH_RESPONSE` queue, a packet number that is not skipped), and each public forward runs the many-path arm in a cold, out-of-line trampoline.
 
 1. Each route costs every other in inlining, instruction cache, code size, and a run of the counted suites. Only an extension that changes what every packet carries or keeps, as multipath's per-path packet numbers do, earns one, and only when a count shows its run-time tests cannot stay.
 2. A cold-path extension stays outside routes, as `RESET_STREAM_AT` does: a frame arm, a transport parameter, a field nothing reads per packet.

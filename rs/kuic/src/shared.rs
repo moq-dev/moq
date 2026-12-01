@@ -9,6 +9,10 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
 #[derive(Debug)]
+#[expect(
+	clippy::large_enum_variant,
+	reason = "path 0's datagrams travel inline, and the rare rest boxed so it adds nothing to them"
+)]
 pub(crate) enum ConnectionEventInner {
 	/// A datagram has been received for the Connection on path 0, which every connection has
 	Datagram(DatagramConnectionEvent),
@@ -18,6 +22,7 @@ pub(crate) enum ConnectionEventInner {
 
 /// The events an endpoint sends a connection besides its datagrams on path 0
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "boxed whole in `ConnectionEventInner::Other`")]
 pub(crate) enum OtherEvent {
 	/// New connection identifiers have been issued for the Connection, all for one path
 	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),

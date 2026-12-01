@@ -315,14 +315,14 @@ impl Endpoint {
 				for version in Version::ALL {
 					buf.write(version.wire());
 				}
-				return Some(DatagramEvent::Response(Transmit {
+				Some(DatagramEvent::Response(Transmit {
 					remote,
 					ecn: None,
 					size: buf.len(),
 					segment_size: None,
 					local_ip,
 					local: None,
-				}));
+				}))
 			}
 			error => {
 				trace!("malformed header: {}", error);
