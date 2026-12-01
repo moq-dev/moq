@@ -40,11 +40,25 @@ fn replace_once(header: &str, from: &str, to: &str) -> String {
 
 /// Deprecates the 0.6 struct fields cbindgen can't mark: the old `kind` shares `backend`'s
 /// storage through an anonymous union, and `moq_datagram.sequence` gets the attribute.
+/// Anonymous unions are C11 and C++ (MSVC's C flags them, C4201), so C99 and MSVC C see
+/// only `backend`, which keeps the header building under `-std=c99 -pedantic-errors`.
 fn compat(header: &str) -> String {
 	let header = replace_once(
 		header,
 		"  uint32_t backend;\n",
-		"  union {\n    uint32_t backend;\n    /**\n     * Deprecated alias of `backend`, sharing its storage.\n     */\n    MOQ_DEPRECATED(\"use backend\") uint32_t kind;\n  };\n",
+		"\
+#if defined(__cplusplus) || (!defined(_MSC_VER) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
+  union {
+    uint32_t backend;
+    /**
+     * Deprecated alias of `backend`, sharing its storage.
+     */
+    MOQ_DEPRECATED(\"use backend\") uint32_t kind;
+  };
+#else
+  uint32_t backend;
+#endif
+",
 	);
 	replace_once(
 		&header,
@@ -125,5 +139,10 @@ fn main() {
 		.expect("Unable to generate bindings")
 		.write(&mut generated);
 	let generated = String::from_utf8(generated).expect("moq.h is not UTF-8");
-	fs::write(&header, compat(&generated)).expect("Failed to write moq.h");
+	let generated = compat(&generated);
+	// Rewrite only on a change, as cbindgen's own `write_to_file` does, so an unchanged
+	// header keeps its mtime and C consumers don't rebuild everything including it.
+	if fs::read_to_string(&header).ok().as_deref() != Some(generated.as_str()) {
+		fs::write(&header, generated).expect("Failed to write moq.h");
+	}
 }
