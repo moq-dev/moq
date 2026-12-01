@@ -29,11 +29,10 @@ the reference amplification but leaves no bound on the catalog itself.
   constant like #9288's (no public constant, which #9288 also rejected).
   `Catalog`'s `Deserialize` impl can't see serialized bytes (a caller may use
   `serde_json::from_reader`), so it can't enforce this limit.
-- Give generic serde callers a separate budget on the decoded data, which
-  `Deserialize` can count: #9288's 32 MiB cap on resolved `initData`, counting
-  inline data once, or an equivalent bound on what the impl materializes. Drop
-  it only if `Arc` sharing provably keeps decoded data within the input's own
-  size, and record why.
+- Keep #9288's 32 MiB cap on resolved `initData` in `Deserialize`, counting
+  inline data once: it is the only bound generic serde callers
+  (`serde_json::from_reader`) get, and published moq-msf 0.5.2 enforces it.
+  Keep `Arc` sharing to avoid the copies, not to replace the cap.
 - Mirror the serialized limit in `@moq/msf`'s `decode(raw: Uint8Array)`, which
   can check `raw.byteLength` before parsing, per AGENTS.md's Rust and JS sync
   rule.

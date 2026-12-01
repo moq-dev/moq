@@ -74,12 +74,14 @@ These land with the next breaking release.
   cannot parse with `MALFORMED_AUTH_TOKEN` (`0x16`), instead of `UNAUTHORIZED`
   (`0x2`). Released clients stop redialing only on `UNAUTHORIZED`, so they
   keep redialing on their backoff with the refused token. Upgraded clients read
-  no close code: they stop when a client's first session is refused, before
-  any was established, and redial on their backoff after any close of a session
-  that was, such as a token expiring mid-session. Upgrading stops the redials
-  only for a token refused on the first dial; otherwise replace the refused
-  credential through the client's token source so the next dial presents a
-  valid one.
+  no close code: they stop when a refusal comes before any session was
+  established (in JS, before one to that URL was), and redial on their backoff
+  after any close of a session that was, such as a token expiring mid-session.
+  So upgrading stops the redials only for a token refused up front; otherwise
+  replace the refused credential. A `?jwt=` in the dial URL wins over tokens
+  supplied separately, so change or remove it and reconnect. Replace separate
+  tokens on the live handle (Rust `Connection::tokens()`, the JS `tokens`
+  signal) or through the client's dial signer.
 
 - **WebSocket needs a QMux subprotocol** (#6231). Relays answer a WebSocket
   upgrade that offers no `qmux-NN` subprotocol with 400 instead of falling back
