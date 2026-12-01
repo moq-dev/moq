@@ -126,7 +126,33 @@ const WireCatalogSchema = z.object({
 	initDataList: z.optional(z.array(InitDataSchema)),
 });
 
-/** Serialize a catalog to its JSON wire representation (draft-01). */
+// Mirrors `moq-msf`: the most serialized catalog bytes, and the most initData bytes summed across
+// resolved tracks, that `decode` accepts and `encode` emits.
+const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
+
+// The bytes `TextEncoder` writes for `value`, counted like Rust's `str::len` without allocating.
+function utf8Length(value: string): number {
+	let bytes = 0;
+	for (let i = 0; i < value.length; i++) {
+		const unit = value.charCodeAt(i);
+		if (unit < 0x80) bytes += 1;
+		else if (unit < 0x800) bytes += 2;
+		else if (unit >= 0xd800 && unit < 0xdc00 && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+			// A surrogate pair: one four-byte character.
+			bytes += 4;
+			i++;
+		} else {
+			// The rest of the BMP, and a lone surrogate, which `TextEncoder` writes as U+FFFD.
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
+/**
+ * Serialize a catalog to its JSON wire representation (draft-01).
+ * Throws for a catalog `decode` would refuse, including one over either 32 MiB limit.
+ */
 export function encode(catalog: Catalog): Uint8Array {
 	// Refuse what `decode` would reject, so a publisher fails here instead of its subscribers.
 	CatalogSchema.parse(catalog);
@@ -134,21 +160,27 @@ export function encode(catalog: Catalog): Uint8Array {
 	// Hoist inline init payloads into a shared, deduplicated initDataList and
 	// reference each from its track via initRef (the draft-01 wire shape).
 	const initDataList: z.infer<typeof InitDataSchema>[] = [];
-	const ids = new Map<string, string>();
+	// payload -> its entry and UTF-8 size, measured once however many tracks share it.
+	const entries = new Map<string, { id: string; bytes: number }>();
+	let resolved = 0;
 
 	const tracks = catalog.tracks.map((track) => {
 		const { initData, ...rest } = track;
 		const wireTrack = { ...rest, isLive: rest.isLive ?? false };
 		if (initData === undefined) return wireTrack;
 
-		let id = ids.get(initData);
-		if (id === undefined) {
-			id = `init${initDataList.length}`;
-			initDataList.push({ id, type: "inline", data: initData });
-			ids.set(initData, id);
+		let entry = entries.get(initData);
+		if (entry === undefined) {
+			entry = { id: `init${initDataList.length}`, bytes: utf8Length(initData) };
+			initDataList.push({ id: entry.id, type: "inline", data: initData });
+			entries.set(initData, entry);
 		}
-		return { ...wireTrack, initRef: id };
+		resolved += entry.bytes;
+		return { ...wireTrack, initRef: entry.id };
 	});
+	if (resolved > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+	}
 
 	// Null prototype: a `__proto__` member of the extension must land as an own property.
 	// Assigning it to an ordinary object would invoke the prototype setter instead, dropping
@@ -166,23 +198,11 @@ export function encode(catalog: Catalog): Uint8Array {
 		wire[name] = value;
 	}
 
-	return new TextEncoder().encode(JSON.stringify(wire));
-}
-
-// Mirrors `moq-msf`: the most serialized catalog bytes, and the most initData bytes summed across
-// resolved tracks, that `decode` accepts.
-const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
-
-// UTF-8 bytes of a well-formed string (the JSON decoder refuses lone surrogates), counted like Rust's `str::len`.
-function utf8Length(value: string): number {
-	let bytes = value.length;
-	for (let i = 0; i < value.length; i++) {
-		const unit = value.charCodeAt(i);
-		if (unit < 0x80) continue;
-		// Two bytes; a surrogate pair is two units of four bytes; the rest of the BMP is three.
-		bytes += unit < 0x800 || (unit >= 0xd800 && unit <= 0xdfff) ? 1 : 2;
+	const raw = new TextEncoder().encode(JSON.stringify(wire));
+	if (raw.byteLength > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
 	}
-	return bytes;
+	return raw;
 }
 
 /**

@@ -415,3 +415,31 @@ test("accepts more than 64 tracks and initData entries within the byte limits", 
 	expect(catalog.tracks).toHaveLength(65);
 	expect(catalog.tracks.every((t) => t.initData === "AQID")).toBe(true);
 });
+
+test("encode refuses a catalog decode would refuse for its size", () => {
+	// Deduplicated on the wire, but 17 tracks resolve to 34 MiB.
+	const shared = "A".repeat(2 * 1024 * 1024);
+	const tracks = Array.from({ length: 17 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: shared }));
+	expect(() => encode({ tracks })).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
+	expect(() => encode({ tracks: [], ext: { pad: "A".repeat(LIMIT) } })).toThrow(
+		`MSF catalog exceeds ${LIMIT} serialized bytes`,
+	);
+	// Exactly at the resolved limit still encodes, and decodes back.
+	const payload = "A".repeat(LIMIT / 64);
+	const full = Array.from({ length: 64 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: payload }));
+	expect(decode(encode({ tracks: full })).tracks).toHaveLength(64);
+});
+
+test("counts initData as the UTF-8 bytes it encodes to", () => {
+	// Two-, three-, and four-byte characters.
+	for (const tail of ["\u00e9", "\u20ac", "\u{1f600}"]) {
+		const bytes = new TextEncoder().encode(tail).byteLength;
+		// Two tracks share the payload, so it resolves to exactly the limit.
+		const exact = `${"A".repeat(LIMIT / 2 - bytes)}${tail}`;
+		const tracks = (initData: string) => ["a", "b"].map((name) => ({ name, packaging: "loc", initData }));
+		expect(decode(encode({ tracks: tracks(exact) })).tracks).toHaveLength(2);
+		expect(() => encode({ tracks: tracks(`A${exact}`) })).toThrow(
+			`MSF catalog exceeds ${LIMIT} resolved initData bytes`,
+		);
+	}
+});
