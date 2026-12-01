@@ -75,8 +75,9 @@ These land with the next breaking release.
   (`0x2`). Released clients stop redialing only on `UNAUTHORIZED`, so they
   keep redialing on their backoff with the refused token. Upgraded clients read
   no close code: they stop when a refusal comes before any session was
-  established (in JS, before one to that URL was), and redial on their backoff
-  after any close of a session that was, such as a token expiring mid-session.
+  established (in JS, for the configured `url`, counting sessions reached
+  through its redirects), and redial on their backoff after any close of a
+  session that was, such as a token expiring mid-session.
   So upgrading stops the redials only for a token refused up front; otherwise
   replace the refused credential. A `?jwt=` in the dial URL wins over tokens
   supplied separately, so change or remove it and reconnect. Replace separate
