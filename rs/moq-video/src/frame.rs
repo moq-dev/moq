@@ -2284,6 +2284,12 @@ pub mod d3d11 {
 			if stage == target {
 				return Self::convert(device, source, size, direct, color);
 			}
+			// A driver that refused the NV12 pass refuses it again, so skip the
+			// stage it would throw away. A transient failure is not remembered,
+			// so the next frame tries both passes again.
+			if refused(device, Plan::resize(stage, target, Some(color))?) {
+				return Self::convert(device, source, size, direct, color);
+			}
 			let plan = Plan::capture(size, Some(stage))?.with_color(color)?;
 			match Self::convert(device, source, size, plan, color)?.resize(target.width, target.height) {
 				Ok(scaled) => Ok(scaled),
@@ -2496,6 +2502,26 @@ pub mod d3d11 {
 			scalers.prune();
 		}
 		Ok(texture)
+	}
+
+	/// Whether `device` has refused `plan` before, as [`process`] remembers a
+	/// capability failure. Looks without building a processor.
+	#[cfg(any(feature = "capture", feature = "render"))]
+	fn refused(device: &ID3D11Device, plan: Plan) -> bool {
+		let key = ScalerKey {
+			device: device.as_raw() as usize,
+			plan,
+		};
+		let Some(scaler) = SCALERS
+			.lock()
+			.ok()
+			.and_then(|scalers| scalers.values.get(&key).cloned())
+		else {
+			return false;
+		};
+		scaler
+			.lock()
+			.is_ok_and(|state| matches!(*state, ScalerState::Unsupported { .. }))
 	}
 
 	/// Enough reusable video processors for a large rendition ladder without
@@ -2942,6 +2968,41 @@ pub mod d3d11 {
 				assert_eq!(output.color, Some(color));
 				assert_red(&output.download_i420().unwrap(), color);
 			}
+		}
+
+		#[test]
+		#[ignore = "requires a Windows GPU with BGRA-to-NV12 video processing"]
+		fn a_refused_nv12_pass_skips_the_stage() {
+			let device = create_device(None).expect("D3D11 hardware device");
+			let key = |plan| ScalerKey {
+				device: device.as_raw() as usize,
+				plan,
+			};
+			let (size, target) = (Size::new(2562, 1442), Size::new(640, 360));
+			let stage = Plan::capture_stage(size, target);
+			assert_ne!(stage, target, "the test needs a two-pass capture");
+			let color = Color::infer(target);
+			// What `process` remembers when the driver refuses the NV12 pass.
+			SCALERS
+				.lock()
+				.unwrap()
+				.get_or_insert_with(key(Plan::resize(stage, target, Some(color)).unwrap()), || {
+					Ok::<_, std::convert::Infallible>(ScalerState::Unsupported {
+						_device: device.clone(),
+						reason: "refused in a test".into(),
+					})
+				})
+				.unwrap();
+
+			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
+			let output = Texture::capture(&device, &source, size, Some(target)).expect("one-pass fallback");
+			assert_eq!(Size::new(output.width, output.height), target);
+			assert_red(&output.download_i420().unwrap(), color);
+			let staged = key(Plan::capture(size, Some(stage)).unwrap().with_color(color).unwrap());
+			assert!(
+				!SCALERS.lock().unwrap().values.contains_key(&staged),
+				"converted to the stage anyway"
+			);
 		}
 
 		fn assert_red(frame: &I420, color: Color) {
