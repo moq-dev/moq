@@ -135,7 +135,8 @@ impl Ladder {
 	/// those strictly below the rendition a transcode decodes, on a host that decodes
 	/// every codec this crate supports.
 	///
-	/// Pure, so a caller can know what a transcode would publish without running one.
+	/// Pure, so a caller can list a transcode's candidate rungs without running one;
+	/// the transcode omits any rung its encoder refuses, so it can publish fewer.
 	/// Empty while that rendition has no size yet, and when it is too small or too
 	/// cheap for any rung. A host lacking its decoder transcodes another rendition,
 	/// whose ladder can differ.
