@@ -13,13 +13,24 @@ m1 holds this cycle's additive work: improvements and fixes that need no
 semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
 would need one if it landed right after the cut. The
-[release cut](/quest/m3/release/cut.md) waits on m2, its m0 cut blockers, and
+[release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
 the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
 gated on the outside world, or speculative work with no named consumer.
+
+Decided 2026-12-01 (maintainer, `/quest-plan` of
+[landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
+every release: the cut, a release-plz patch, and a backport (rejected: only the
+cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
+regression or flake that a Nightly batch or a release check finds is filed in
+m0, and a maintainer accepts it by deleting its quest with the decision
+recorded. Work that can only run after a release, such as archiving a mirror
+once a package publishes, joins m3 or waits under `## Parked`, so it never holds
+the release it waits on. `kixel.quest release` is to fail a candidate while
+`main`'s `quest/m0/` holds any quest (a kixel-ai/quest follow-up).
 
 Until the `0.22.0` cut (decided 2026-11-28, maintainer, /quest-run), m0 to m2
 focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
