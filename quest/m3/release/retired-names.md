@@ -49,7 +49,7 @@ doing nothing).
     [moq-dev/moq#7046](https://github.com/moq-dev/moq/pull/7046):
     compression is `track::Info::compression` in `moq-net` and `@moq/net`.
   - `@moq/binary` (the npm half of `moq-binary` above): opaque byte streams
-    are raw tracks with optional compression.
+    are raw `@moq/net` tracks with optional compression.
 - First confirm the list against the registries: compare the crates and
   packages `release` publishes with what the cut's `main` publishes, and add
   any name this list misses.
