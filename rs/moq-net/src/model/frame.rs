@@ -1,4 +1,4 @@
-//! Frames are the leaf of the model: a sized, optionally timestamped payload within a group.
+//! Frames are the leaf of the model: a sized, timestamped payload within a group.
 //!
 //! A group is a single ordered stream, so at most one frame is ever in flight.
 //! Completed frames are plain data ([`Frame`]); the in-flight frame is written
@@ -21,7 +21,7 @@ use crate::group::{self, GroupState};
 use crate::time::Instant;
 use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
-/// A chunk of data with an upfront size and an optional presentation timestamp.
+/// A chunk of data with an upfront size and a presentation timestamp.
 ///
 /// This is just the header; the payload is carried separately (as a completed
 /// [`Frame`] or streamed via [`Producer`] / [`Consumer`]).
@@ -37,7 +37,7 @@ pub struct Info {
 	pub timestamp: Timestamp,
 }
 
-/// A completed frame: an optional timestamp, its full, contiguous payload, and when it
+/// A completed frame: its timestamp, its full, contiguous payload, and when it
 /// was created in this node's cache.
 ///
 /// Reading a frame whole is a zero-copy slice of what its group stores, except for a

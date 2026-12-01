@@ -755,8 +755,10 @@ impl Consume {
 						let timestamp = frame.timestamp;
 						Read::Frame(Timed::new(frame, timestamp))
 					}
-					Some(moq_mux::container::Read::Gap { timestamp, duration }) => Read::gap(timestamp, duration)?,
+					Some(moq_mux::container::Read::Gap { timestamp, duration, .. }) => Read::gap(timestamp, duration)?,
 					Some(moq_mux::container::Read::End { end, .. }) => Read::end(end),
+					// A read kind the C API can't express carries no media: read past it.
+					Some(_) => continue,
 					None => return Ok(()),
 				},
 			};

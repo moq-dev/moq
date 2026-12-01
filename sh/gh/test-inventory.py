@@ -614,7 +614,9 @@ def packages(root: Path) -> list[Package]:
         package_settings = manifest["package"]
         lib = manifest.get("lib", {})
         lib_path = directory / lib.get("path", "src/lib.rs")
-        if lib_path.is_file():
+        # A verify package (rs/*/verify*/) rebuilds another crate's sources, whose tests
+        # that crate's own package already inventories.
+        if lib_path.is_file() and lib_path.resolve().is_relative_to(directory.resolve()):
             package.targets.append((Target(package.name, "lib", lib.get("name", package.name)), lib_path))
         for kind, auto, singles in (
             ("bin", "src/bin", ["src/main.rs"]),
