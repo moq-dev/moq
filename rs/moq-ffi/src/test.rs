@@ -11132,7 +11132,8 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 		let closed = kio::clock::timeout(TIMEOUT, session.closed())
 			.await
 			.expect("closed timed out");
-		assert!(matches!(closed, Err(MoqError::Cancelled)), "{closed:?}");
+		// Code 0 is a clean close, which reads as `Closed`, a shutdown.
+		assert!(matches!(closed, Err(MoqError::Closed)), "{closed:?}");
 		let closed = kio::clock::timeout(TIMEOUT, server_session.closed())
 			.await
 			.expect("closed timed out");
