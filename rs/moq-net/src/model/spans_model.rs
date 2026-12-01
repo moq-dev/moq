@@ -2,7 +2,9 @@
 //!
 //! A state is the history of producer calls a timed track accepted. Each step replays that
 //! history on a fresh track through the real [`track::Producer`] and [`group::Producer`] and
-//! adds one more call, which is disabled when the producer refuses it. A refused call may
+//! adds one more call, which is disabled when the producer refuses it. Groups are opened as a
+//! publisher does and as a session opens a received group, so a peer's overlapping spans are
+//! explored too: every reachable history replays without a panic. A refused call may
 //! abort its group, which only removes a span; the model drops that side effect. The rules
 //! then read the spans the accepted history produced.
 //!
@@ -28,6 +30,9 @@ enum Op {
 	Append(u64),
 	/// [`track::Producer::create_group`] with frame 0 at the time, in any key order.
 	Create(u64),
+	/// A group a session received: [`track::Producer::create_empty`] at the time, as a
+	/// GROUP header opens it, then frame 0 at the time.
+	Receive(u64),
 	/// [`group::Producer::write_frame`] at the time.
 	Frame(usize, u64),
 	/// [`group::Producer::finish_at`] ending at the time.
@@ -50,12 +55,16 @@ fn replay(ops: &[Op]) -> Option<Vec<Span>> {
 	let mut spans: Vec<Span> = Vec::new();
 	for op in ops {
 		match *op {
-			Op::Append(time) | Op::Create(time) => {
+			Op::Append(time) | Op::Create(time) | Op::Receive(time) => {
 				let producer = match op {
-					Op::Append(_) => track.append_group(frame(time)),
-					_ => track.create_group(frame(time)),
-				}
-				.ok()?;
+					Op::Append(_) => track.append_group(frame(time)).ok()?,
+					Op::Create(_) => track.create_group(frame(time)).ok()?,
+					_ => {
+						let mut producer = track.create_empty(group::Info { start: time }).ok()?;
+						producer.write_frame(frame(time)).ok()?;
+						producer
+					}
+				};
 				spans.push(Span {
 					start: producer.start,
 					frames: vec![time],
@@ -144,10 +153,10 @@ impl Explore for Spans {
 		let groups = self
 			.ops
 			.iter()
-			.filter(|op| matches!(op, Op::Append(_) | Op::Create(_)))
+			.filter(|op| matches!(op, Op::Append(_) | Op::Create(_) | Op::Receive(_)))
 			.count();
 		for time in TIMES {
-			out.extend([Op::Append(time), Op::Create(time)]);
+			out.extend([Op::Append(time), Op::Create(time), Op::Receive(time)]);
 			for index in 0..groups {
 				out.extend([Op::Frame(index, time), Op::Finish(index, time)]);
 			}
@@ -191,4 +200,8 @@ fn spans_overlap() {
 	assert_eq!(broken(&[Op::Append(1), Op::Finish(0, 3), Op::Create(2)]), start);
 	let frames = Err("FramesBeforeSuccessor");
 	assert_eq!(broken(&[Op::Append(1), Op::Append(2), Op::Frame(0, 2)]), frames);
+
+	// A peer's groups overlap the same way, and the track takes them without panicking.
+	assert_eq!(broken(&[Op::Receive(1), Op::Finish(0, 3), Op::Receive(2)]), start);
+	assert_eq!(broken(&[Op::Receive(1), Op::Receive(2), Op::Frame(0, 2)]), frames);
 }

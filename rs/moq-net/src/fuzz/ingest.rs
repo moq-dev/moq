@@ -138,7 +138,8 @@ fn check(session: Session, info: &track::Info, body: &[u8], ingested: &Ingested)
 	let mut payload = 0;
 	let mut latest = None;
 	for (index, frame) in ingested.frames.iter().enumerate() {
-		// A timed frame's time is a timestamp below 2^61, and never below the one before.
+		// Regression guards on what the group keeps, which `Timestamp` and the group also
+		// enforce: a timed frame's time is below 2^61 and never below the one before.
 		if let Some(timestamp) = frame.timestamp.timed() {
 			assert!(timestamp.value() < 1 << 61, "frame {index} at {timestamp:?}");
 			assert!(

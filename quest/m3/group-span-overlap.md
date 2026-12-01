@@ -14,9 +14,15 @@ Found by [group-spans](https://github.com/moq-dev/moq/pull/10075)'s `kio::model`
 - `append_group(1)`, `append_group(2)`, then `finish_at(3)` on group 1: `group::Producer::check_end` checks only the group's own start and frames, not the next group's start.
 - `append_group(1)`, `append_group(2)`, then `write_frame(2)` on group 1: only frame 0 is checked against neighbors (`GroupState::check_frame`), so a lower group keeps taking frames at or past a higher group's start.
 
-Fix shape: the track's `bounds` map records each bound group's span end (its `finish_at` end, else its latest frame) beside its start; `Neighbors` carries the floor's end, `admit` refuses a start below it, and `check_frame` and `check_end` check every frame and the end against the ceiling, not only frame 0. Then flip `spans_overlap` to `model::check(Spans::new(4, true))` passing. This edits `src/model/track.rs`, which [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) is rewriting, so it waits for that to land.
+Fix shape: the track's `bounds` map records the earliest start each bound group allows its successor, `max(finish_at end, latest frame + 1)` (an end equal to the last frame must still keep a successor off that frame's time, while adjacent spans stay valid), beside its start; `Neighbors` carries the floor's, `admit` refuses a start below it, and `check_frame` and `check_end` check every frame and the end against the ceiling, not only frame 0. Then flip `spans_overlap` to `model::check(Spans::new(4, true))` passing. This edits `src/model/track.rs`, which [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961)) is rewriting, so it waits for that to land.
 
-Received groups are `group::Origin::Unchecked` and bound nothing, so a hostile peer's overlapping spans reach only that broadcast; the model already covers that overlapping spans cause no panic on the same producer entry points the session ingest calls.
+The model also opens groups as a session does for a received GROUP header (`track::Producer::create_empty`, then frame 0), and a peer's groups overlap the same way; every reachable history replays without a panic. The model does not cover the session's stream accounting around a refused group (drops, resets), which the per-range accounting child of [lite07-wire-invariants](/quest/m2/lite07-wire-invariants/README.md) owns.
+
+## Waiting
+
+- Maintainer: when a received group breaks the span rule, should the receiver refuse it like a local one or keep it as the peer sent it? Frame 0 of a received group is already checked against its neighbors (`group::Origin::Bound`), and the rule constrains only the publisher today.
+  - Refuse it like a local group (Recommended) - one rule for every producer, so a relay serves only conforming spans downstream
+  - Keep it as sent - a hostile peer's overlap reaches only its own broadcast already, and refusal adds a new failure on the receive path
 
 ## Required
 
