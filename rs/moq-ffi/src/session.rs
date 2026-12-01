@@ -293,7 +293,9 @@ pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
 
 /// The settings a default [`MoqClientConfig`] dials with, for a settings UI to show.
 ///
-/// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
+/// Dialing with it behaves the same as the default, except over the WebSocket fallback: its
+/// `quic.idle_timeout` is QUIC's 10s, which, set, governs the fallback too, where the default is
+/// 30s. A UI should pass back only the values the user changed. Knobs whose default depends on the backend
 /// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
 /// as do the ones that are off by default.
 #[uniffi::export]

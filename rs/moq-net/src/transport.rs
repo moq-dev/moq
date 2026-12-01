@@ -570,7 +570,8 @@ pub mod poll {
 		}
 
 		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever on a
-		/// transport that doesn't [`probe`](Self::probes).
+		/// transport that doesn't [`probe`](Self::probes). A session polls it only when
+		/// [`probes`](Self::probes) is true, so a wrapper forwards both.
 		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
 			let _ = (waiter, last);
 			Poll::Pending

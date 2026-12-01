@@ -8,7 +8,8 @@
 //!
 //! Keep-alive QX_PINGs go out once the peer has been unheard for the probe interval, so even a
 //! one-way sender whose peer has nothing to say draws an answer before its deadline, and the
-//! peer turns stale once unheard for twice that (see [`keep_alive`]). RTT probes go out on
+//! peer turns stale once unheard for twice that (see [`keep_alive`]), even while the transport
+//! refuses writes: a peer that neither reads nor speaks is no route to rely on. RTT probes go out on
 //! their own interval regardless, since an application that is busy talking is when latency
 //! matters and the keep-alive never fires. While the transport refuses writes, the peer is
 //! evidently there but slow, so the idle close is deferred by at most one more window.

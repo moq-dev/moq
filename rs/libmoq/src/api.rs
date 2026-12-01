@@ -1755,7 +1755,9 @@ pub struct moq_client_config {
 /// ones that go stale when a default is retuned. The knobs whose default depends
 /// on the backend (GSO, path MTU discovery, congestion control, the TLS root
 /// store) come back with their `has_*` flag false, since there is no single value
-/// to report.
+/// to report. `quic_idle_timeout_us` reports QUIC's 10 s; set, it also governs the
+/// WebSocket fallback, whose own default is 30 s, so pass back only what the user
+/// changed.
 ///
 /// Returned by value because there is nothing to fail: no handle to look up and
 /// no pointer to reject. Prefer a zeroed struct when you only mean to set a knob

@@ -59,7 +59,7 @@ Set `Config::handshake_timeout` before passing it to the TCP or Unix entry point
 
 `ConnectionClosed`, `ConnectionReset`, `StreamReset`, and `StreamStop` carry `u64` codes in place of `VarInt`.
 `InvalidFrameType`, `InvalidStreamId`, `DuplicateParam`, `Short`, and `UnexpectedProtocols` are removed: malformed input surfaces as `FrameEncoding`, `ProtocolViolation`, or `TransportParameter`.
-`DatagramTooLarge` is new, and `InvalidConfig` reports a configuration the session cannot run with, such as a zero timer or a `ws::KeepAlive` whose `timeout` is not above its `interval` (0.6 clamped it).
+`DatagramTooLarge` is new, and `InvalidConfig` reports a configuration the session cannot run with, such as a zero timer.
 
 ### In-band negotiation without a common protocol fails (#6231)
 
