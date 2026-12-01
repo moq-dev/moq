@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.19](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.18...moq-cli-v0.14.19) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-video, moq-transcode
+
 ## [0.14.18](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.17...moq-cli-v0.14.18) - 2026-11-23
 
 ### Fixed
