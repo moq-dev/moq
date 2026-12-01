@@ -170,10 +170,10 @@ These counted rows hold it, each against its one-path row in the same run
 
 | Negotiated row | One-path row | Budget | Limit 1 | Limit 4 |
 |---|---|---:|---:|---:|
-| `receive_lease_negotiated::paths_{1,4}/read/streams_1[packets_2]` | `receive_lease_counted::read/streams_1[packets_2]` | 8% | +6.96% | +7.24% |
-| `receive_lease_negotiated::paths_{1,4}/read/streams_16[packets_16]` | `receive_lease_counted::read/streams_16[packets_16]` | 8% | +4.26% | +4.20% |
-| `send_write_negotiated::paths_{1,4}/streams_1[bytes_16384]` | `send_write_counted::streams_1[bytes_16384]` | 8% | +4.77% | +4.88% |
-| `endpoint_handshake_negotiated::paths_{1,4}` | `endpoint_handshake::plaintext` | 8% at limit 1, 35% at 4 | +6.42% | +31.12% |
+| `receive_lease_negotiated::paths_{1,4}/read/streams_1[packets_2]` | `receive_lease_counted::read/streams_1[packets_2]` | 8% | +7.12% | +7.40% |
+| `receive_lease_negotiated::paths_{1,4}/read/streams_16[packets_16]` | `receive_lease_counted::read/streams_16[packets_16]` | 8% | +4.40% | +4.32% |
+| `send_write_negotiated::paths_{1,4}/streams_1[bytes_16384]` | `send_write_counted::streams_1[bytes_16384]` | 8% | +5.12% | +5.09% |
+| `endpoint_handshake_negotiated::paths_{1,4}` | `endpoint_handshake::plaintext` | 8% at limit 1, 35% at 4 | +6.48% | +31.20% |
 
 What that means for a deployment:
 
