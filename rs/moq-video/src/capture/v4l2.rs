@@ -1,20 +1,20 @@
 //! Native V4L2 webcam capture (Linux), replacing nokhwa.
 //!
-//! Streams MMAP buffers through the [`k4l`] crate and converts each frame to CPU
+//! Streams MMAP buffers through the [`kodecs-v4l`] crate and converts each frame to CPU
 //! [`I420`] for the encoder. Two source formats cover essentially all UVC
 //! webcams: YUYV (raw 4:2:2, resampled directly) and MJPEG (decoded to RGB with
 //! the pure-Rust [`zune_jpeg`], then converted). This is the CPU path feeding
 //! NVENC / VAAPI / openh264; there's no GPU surface here.
 
-use k4l::buffer::Type as BufType;
-use k4l::capability::Flags;
-use k4l::frameinterval::FrameIntervalEnum;
-use k4l::framesize::FrameSizeEnum;
-use k4l::io::mmap::Stream as MmapStream;
-use k4l::io::traits::CaptureStream;
-use k4l::video::Capture;
-use k4l::video::capture::Parameters;
-use k4l::{Device, Format, FourCC};
+use kodecs_v4l::buffer::Type as BufType;
+use kodecs_v4l::capability::Flags;
+use kodecs_v4l::frameinterval::FrameIntervalEnum;
+use kodecs_v4l::framesize::FrameSizeEnum;
+use kodecs_v4l::io::mmap::Stream as MmapStream;
+use kodecs_v4l::io::traits::CaptureStream;
+use kodecs_v4l::video::Capture;
+use kodecs_v4l::video::capture::Parameters;
+use kodecs_v4l::{Device, Format, FourCC};
 
 use super::channel::FrameChannel;
 use super::mode::{self, Request};
@@ -25,8 +25,8 @@ use crate::{Error, Size};
 
 /// List V4L2 capture nodes that [`open`] can negotiate, by the paths [`open_device`] accepts.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
-	let mut nodes = k4l::context::enum_devices();
-	nodes.sort_by_key(k4l::context::Node::index);
+	let mut nodes = kodecs_v4l::context::enum_devices();
+	nodes.sort_by_key(kodecs_v4l::context::Node::index);
 
 	let cameras = nodes
 		.into_iter()
@@ -75,14 +75,14 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 fn convertible(device: &Device) -> Result<bool, Error> {
 	convertible_with(|index| {
 		// All fields are integers or byte arrays; reserved fields must be zero.
-		let mut entry: k4l::sys::v4l2_fmtdesc = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_fmtdesc = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.type_ = BufType::VideoCapture as u32;
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			k4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				k4l::v4l2::vidioc::VIDIOC_ENUM_FMT,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FMT,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
@@ -90,7 +90,7 @@ fn convertible(device: &Device) -> Result<bool, Error> {
 	})
 }
 
-// Read one entry at a time, like `frame_sizes`: k4l's `enum_formats` treats
+// Read one entry at a time, like `frame_sizes`: kodecs-v4l's `enum_formats` treats
 // every error as end-of-list.
 fn convertible_with(mut format: impl FnMut(u32) -> Result<Option<FourCC>, Error>) -> Result<bool, Error> {
 	for index in 0..=u32::MAX {
@@ -186,20 +186,20 @@ pub(super) fn bounds(min: u32, max: u32, step: u32) -> Option<(u32, u32)> {
 	(first <= last).then_some((first, last))
 }
 
-// Read one entry at a time: k4l's collection helpers treat every error after
+// Read one entry at a time: kodecs-v4l's collection helpers treat every error after
 // the first entry as end-of-list, hiding device failures and malformed replies.
 fn frame_sizes(device: &Device, fourcc: FourCC) -> Result<Vec<FrameSizeEnum>, Error> {
 	let mut sizes = Vec::new();
 	for index in 0..=u32::MAX {
 		// All fields are integers or integer unions; reserved fields must be zero.
-		let mut entry: k4l::sys::v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_frmsizeenum = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.pixel_format = fourcc.into();
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			k4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				k4l::v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
@@ -224,16 +224,16 @@ fn framerates(device: &Device, fourcc: FourCC, size: Size) -> Result<Vec<FrameRa
 	let mut rates = Vec::new();
 	for index in 0..=u32::MAX {
 		// All fields are integers or integer unions; reserved fields must be zero.
-		let mut entry: k4l::sys::v4l2_frmivalenum = unsafe { std::mem::zeroed() };
+		let mut entry: kodecs_v4l::sys::v4l2_frmivalenum = unsafe { std::mem::zeroed() };
 		entry.index = index;
 		entry.pixel_format = fourcc.into();
 		entry.width = size.width;
 		entry.height = size.height;
 		// The request matches the initialized argument's type and size.
 		let result = unsafe {
-			k4l::v4l2::ioctl(
+			kodecs_v4l::v4l2::ioctl(
 				device.handle().fd(),
-				k4l::v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS,
+				kodecs_v4l::v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS,
 				&mut entry as *mut _ as *mut std::ffi::c_void,
 			)
 		};
@@ -248,7 +248,7 @@ fn framerates(device: &Device, fourcc: FourCC, size: Size) -> Result<Vec<FrameRa
 	Err(Error::codec(anyhow::anyhow!("V4L2 frame interval index overflow")))
 }
 
-fn rate(interval: k4l::Fraction) -> Result<FrameRate, Error> {
+fn rate(interval: kodecs_v4l::Fraction) -> Result<FrameRate, Error> {
 	FrameRate::new(interval.denominator, interval.numerator)
 		.map_err(|error| Error::codec(anyhow::anyhow!("invalid V4L2 frame interval: {error}")))
 }
@@ -464,7 +464,7 @@ fn negotiate(device: &Device, name: &str, want: Request) -> Result<(Format, Sour
 	negotiate_with(name, want, |format| {
 		let format = set_format(device, format)?;
 		if let Some(fps) = framerate {
-			let interval = k4l::Fraction::new(fps.denominator(), fps.numerator());
+			let interval = kodecs_v4l::Fraction::new(fps.denominator(), fps.numerator());
 			match Capture::set_params(device, &Parameters::new(interval)) {
 				Ok(_) => {}
 				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) => {}
@@ -555,7 +555,7 @@ fn set_format(device: &Device, format: Format) -> Result<Format, Error> {
 mod tests {
 	use super::*;
 
-	use k4l::framesize::{Discrete, Stepwise};
+	use kodecs_v4l::framesize::{Discrete, Stepwise};
 
 	fn request(width: u32, height: u32) -> Request {
 		Request {
@@ -598,17 +598,17 @@ mod tests {
 
 	#[test]
 	fn rates_preserve_fractional_and_sub_one_fps_intervals() {
-		let ntsc = rate(k4l::Fraction::new(1001, 30000)).unwrap();
+		let ntsc = rate(kodecs_v4l::Fraction::new(1001, 30000)).unwrap();
 		assert_eq!(ntsc.numerator(), 30000);
 		assert_eq!(ntsc.rounded(), 30);
 		assert_eq!(ntsc.denominator(), 1001);
-		let slow = rate(k4l::Fraction::new(2, 1)).unwrap();
+		let slow = rate(kodecs_v4l::Fraction::new(2, 1)).unwrap();
 		assert_eq!(slow.numerator(), 1);
 		assert_eq!(slow.rounded(), 1);
 		assert_eq!(slow.denominator(), 2);
 		assert!(slow < ntsc);
-		assert!(rate(k4l::Fraction::new(0, 30)).is_err());
-		assert!(rate(k4l::Fraction::new(1, 0)).is_err());
+		assert!(rate(kodecs_v4l::Fraction::new(0, 30)).is_err());
+		assert!(rate(kodecs_v4l::Fraction::new(1, 0)).is_err());
 	}
 
 	#[test]
@@ -617,11 +617,11 @@ mod tests {
 
 		let rates: BTreeSet<_> = [(1001, 30000), (1, 30), (2, 60), (2, 1)]
 			.into_iter()
-			.map(|(n, d)| rate(k4l::Fraction::new(n, d)).unwrap())
+			.map(|(n, d)| rate(kodecs_v4l::Fraction::new(n, d)).unwrap())
 			.collect();
 		assert_eq!(rates.len(), 3);
-		assert_eq!(*rates.last().unwrap(), rate(k4l::Fraction::new(1, 30)).unwrap());
-		assert_eq!(*rates.first().unwrap(), rate(k4l::Fraction::new(2, 1)).unwrap());
+		assert_eq!(*rates.last().unwrap(), rate(kodecs_v4l::Fraction::new(1, 30)).unwrap());
+		assert_eq!(*rates.first().unwrap(), rate(kodecs_v4l::Fraction::new(2, 1)).unwrap());
 	}
 
 	#[test]
@@ -647,7 +647,7 @@ mod tests {
 		let (_, source, accepted) = negotiate_with("camera", want, |format| {
 			formats.push(format.fourcc);
 			let fps = if format.fourcc == Source::Yuyv.fourcc() { 30 } else { 60 };
-			Ok((format, Some(rate(k4l::Fraction::new(1, fps)).unwrap())))
+			Ok((format, Some(rate(kodecs_v4l::Fraction::new(1, fps)).unwrap())))
 		})
 		.unwrap();
 		assert_eq!(source, Source::Mjpeg);
@@ -860,7 +860,7 @@ mod tests {
 			let caps = device.query_caps().unwrap();
 			assert!(caps.capabilities.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING));
 
-			let formats: Vec<_> = k4l::video::Capture::enum_formats(&device)
+			let formats: Vec<_> = kodecs_v4l::video::Capture::enum_formats(&device)
 				.unwrap()
 				.into_iter()
 				.map(|format| format.fourcc)

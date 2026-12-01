@@ -6,7 +6,7 @@
 //! spends its CPU on openh264.
 //!
 //! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
-//! interface is ioctls on a device node and `k4l` checks its bindings in),
+//! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.
 //!
@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use k4l::sys::{
+use kodecs_v4l::sys::{
 	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
 	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 	V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER,

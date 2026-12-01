@@ -75,7 +75,7 @@ updates:
       exclude:
         - "k264"
         - "k265"
-        - "k4l"
+        - "kodecs-v4l"
         - "kaapi"
         - "kopus"
         - "ktmp"

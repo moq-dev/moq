@@ -64,12 +64,12 @@ skipping inside the Nix shell.
   sandboxing over a VM).
 - Decided 2026-11-30 (maintainer, /quest-run,
   https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): kaapi,
-  nvenk, and k4l move to moq-dev/kodecs in m2 with their hardware tests
+  nvenk, and kodecs-v4l move to moq-dev/kodecs in m2 with their hardware tests
   marked `#[ignore = "requires ..."]`. This runner then registers for
   moq-dev/kodecs too, approval still required for external contributors,
   and kodecs's merge queue un-ignores and runs nvenk's NVENC tests on it.
   Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
-  or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
+  or AMD render node; they gate once a runner provides one. kodecs-v4l's V4L2 tests
   need no GPU: they run on kodecs's hosted nightly against the kernel's
   `vivid` camera (moq-dev/kodecs's `.github/workflows/nightly.yml`, which sets `CI_STRICT=1`).
 
