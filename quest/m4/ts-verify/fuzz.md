@@ -6,7 +6,7 @@ Nightly's `cargo-fuzz` matrix fuzzes the full MPEG-TS parser and serializer surf
 
 ## Plan
 
-Today `rs/moq-mux/src/fuzz.rs:97-127` runs `fuzz::ts` with `Catalog<()>` (`supports_mpegts = false`), leaving ~70% of the TS codebase (all of `si.rs`, `pesPacket`, `verbatim`/SCTE-35 CRC rewriting, `mux_rate.rs`, `passthrough.rs`, `programs.rs`, `step.rs`, `export.rs`, and `release.rs`) completely unfuzzed.
+Today `fuzz::ts` (`rs/moq-mux/src/fuzz.rs`) runs with `Catalog<()>` (`supports_mpegts = false`), leaving ~70% of the TS codebase (all of `si.rs`, `pesPacket`, `verbatim`/SCTE-35 CRC rewriting, `mux_rate.rs`, `passthrough.rs`, `programs.rs`, `step.rs`, `export.rs`, and `release.rs`) completely unfuzzed.
 
 Implementation guidance:
 - Upgrade `fuzz::ts` to use `Catalog<ts::Ext>` (or add `ts_ext`, `ts_passthrough`, `ts_programs`, and `ts_export` targets in `rs/moq-mux/fuzz/`).

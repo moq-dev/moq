@@ -10,9 +10,9 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): â
 
 Implementation guidance:
 - Add a passthrough variant to `moq-srt`'s ingest (`ts::Passthrough`) and generalize `rs/moq-srt/src/ts.rs`'s `Subscriber` over `ts::Follower<T>` so egress reuses `Egress` (`Pacer` + `SrtChunker`) with `Release::discontinuity()`.
-- Remove the hardcoded `MIN_DELAY = 1s` floor (`rs/moq-srt/src/ts.rs:196,253`) for passthrough egress so MoQ delay follows the configured SRT latency cleanly.
-- Allow callers connecting with no/empty SRT stream ID in single-broadcast CLI `--listen` mode (`rs/moq-srt/src/server.rs:265,1497-1501`, matching `rs/moq-cli/src/srt.rs:24-27`), which real broadcast encoders and IRDs commonly omit.
-- Race `socket.send(...)` in `serve_subscribe` (`rs/moq-srt/src/server.rs:680`) against `wait_closed(&mut socket)` so a stalled/un-ACKing peer exits promptly rather than hanging until socket timeout.
+- Remove the hardcoded `MIN_DELAY` (`1s`) floor in `rs/moq-srt/src/ts.rs` for passthrough egress so MoQ delay follows the configured SRT latency cleanly.
+- Allow callers connecting with no/empty SRT stream ID in single-broadcast CLI `--listen` mode (`Server::accept` / `parse_stream_id` in `rs/moq-srt/src/server.rs`, matching `rs/moq-cli/src/srt.rs`), which real broadcast encoders and IRDs commonly omit.
+- Race `socket.send(...)` in `serve_subscribe` (`rs/moq-srt/src/server.rs`) against `wait_closed(&mut socket)` so a stalled/un-ACKing peer exits promptly rather than hanging until socket timeout.
 - Update `doc/bin/srt.md` and `doc/bin/ts.md` to document SRT passthrough.
 - Verify loopback `import srt --passthrough -> relay -> export srt --passthrough` byte-for-byte identity, discontinuity re-anchoring, empty stream-ID admission, and stalled-peer teardown.
 

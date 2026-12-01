@@ -6,7 +6,7 @@
 
 ## Plan
 
-`proptest` is already a dev-dependency in `rs/moq-mux/Cargo.toml:66`, yet none of `schedule.rs` (4.4k LOC), `import.rs` (11.9k LOC), `step.rs`, `si.rs`, or `jitter.rs` (3.8k LOC) have randomized property tests.
+`proptest` is already a dev-dependency in `rs/moq-mux/Cargo.toml`, yet none of `schedule.rs`, `import.rs`, `step.rs`, `si.rs`, or `jitter.rs` have randomized property tests.
 
 Implementation guidance:
 - **`schedule.rs` property model**: generate randomized PIDs, bitrates, frame sizes/bursts, audio packing, PMT revisions, and `mux_rate` values; assert T-STD buffer bounds (`TB`/`MB`/`EB`/`B`/`TBsys`/`Bsys`), byte conservation, monotonic PCRs within +/-500 ns of byte position, valid CC progression, and PAT/PMT cadence <= 500 ms.
