@@ -89,7 +89,7 @@ Scope:
      placement depends on a successor past the rounded boundary.
    - Pauses and group extents come from wire `GROUP_END` and
      `SUBSCRIBE_DROP(SKIP)`, plus tiny-size candidate marker probing when
-     ambiguous, matching `hls-server-lifecycle.md` and accounting for LOC
+     ambiguous, matching `hls-metadata-indexing.md` and accounting for LOC
      variable-length headers. A probe over moq-net fetches the whole group
      (`fetch_group` has no end; `group::Consumer::with_range` moves only the
      local cursor), so a probe may read small real frames when sizes collide,
@@ -104,7 +104,7 @@ Scope:
      configuration change. HLS reads the catalog latest-only today
      (`rs/moq-hls/src/export/mod.rs`). Retain targeted keyframe probing in
      `moq-hls` only for renditions that can resize in band, as
-     `hls-server-lifecycle.md` decides by codec and sample entry. Media
+     `hls-metadata-indexing.md` decides by codec and sample entry. Media
      payload bytes for catalog-described renditions are fetched only when an
      HTTP client requests a segment, except for the ambiguous-marker probe
      above, whose reads are counted apart.

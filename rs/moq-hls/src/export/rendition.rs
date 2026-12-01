@@ -476,7 +476,7 @@ pub struct Rendition {
 	building: Building,
 	/// The background init build; ends when the rendition drops.
 	build: Mutex<Option<Owner>>,
-	/// Each segment being fetched, by tag and number, so concurrent requests for one segment
+	/// Each segment being fetched, by its run and row, so concurrent requests for one segment
 	/// share one group fetch and one transmux. Weak, so the fetch ends once nobody waits on it.
 	fetching: Mutex<HashMap<FetchKey, WeakShared<Fetched>>>,
 }
@@ -484,8 +484,9 @@ pub struct Rendition {
 /// A segment fetch any number of requests await, driven by whichever polls it.
 type Fetched = BoxFuture<'static, Result<Option<Bytes>>>;
 
-/// A segment's track tag and number.
-type FetchKey = (Arc<str>, u64);
+/// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
+/// and numbers for other groups, whose requests must never join this fetch.
+type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 
 #[derive(Default)]
 struct Watcher {
@@ -1612,15 +1613,22 @@ impl Rendition {
 		let Some(fetch) = owner.fetch_own(id)? else {
 			return Ok(None);
 		};
-		let segment = owner.coalesce(&id.tag, fetch).await?;
+		// Each request authorized and matched the run above, and matches it again below.
+		let segment = owner.coalesce(id, fetch).await?;
 		// A generation change while fetching may have swapped the rows under the lookup.
 		Ok(segment.filter(|_| owner.generation().as_deref() == id.generation.as_deref()))
 	}
 
 	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later
 	/// request for the row until the last one waiting on it drops.
-	fn coalesce(self: &Arc<Self>, tag: &str, fetch: Fetch) -> Shared<Fetched> {
-		let key = (Arc::from(tag), fetch.row().segment);
+	fn coalesce(self: &Arc<Self>, id: &segments::Id, fetch: Fetch) -> Shared<Fetched> {
+		let row = fetch.row();
+		let key = (
+			id.generation.as_deref().map(Arc::from),
+			Arc::from(id.tag.as_str()),
+			row.segment,
+			row.groups.first(),
+		);
 		let mut fetching = self.fetching.lock().expect("fetching lock poisoned");
 		if let Some(shared) = fetching.get(&key).and_then(WeakShared::upgrade) {
 			return shared;
@@ -2151,7 +2159,7 @@ impl Rendition {
 		let Some(fetch) = self.fetch_own(id)? else {
 			return Ok(None);
 		};
-		Ok(Some(self.coalesce(&id.tag, fetch)))
+		Ok(Some(self.coalesce(id, fetch)))
 	}
 
 	/// Fetch the listed segment numbered `segment`.
