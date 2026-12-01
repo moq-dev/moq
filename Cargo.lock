@@ -10392,7 +10392,6 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "crypto-common 0.1.7",
- "cudarc",
  "der",
  "derive_more 2.1.1",
  "derive_more-impl",

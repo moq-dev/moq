@@ -58917,30 +58917,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
             name = "der";
             packageId = "der";
             usesDefaultFeatures = false;
@@ -60384,30 +60360,6 @@ rec {
             packageId = "crypto-common 0.1.7";
             usesDefaultFeatures = false;
             features = [ "std" ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
-          }
-          {
-            name = "cudarc";
-            packageId = "cudarc";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "cuda-12020"
-              "driver"
-              "fallback-dynamic-loading"
-              "nvrtc"
-            ];
           }
           {
             name = "der";
