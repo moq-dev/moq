@@ -187,7 +187,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`moq-archive` (`0.0.25`, stays on experimental `0.0.x` line)**:
   - Format v2 (`#8932`), `Info` `#[non_exhaustive]` with `Option<Timescale>`, `Error::Moq(moq_net::Error)` (`#9924`). **Justification**: preserves typed network errors and future-proofs `Info`.
 
-### 3.6 Native Media & Transcode (`moq-audio`, `moq-video`, `moq-transcode`, `moq-nvenc`, `moq-v4l`, `moq-vaapi`, `moq-gst`)
+### 3.6 Native Media & Transcode (`moq-audio`, `moq-video`, `moq-transcode`, `moq-nvenc`, `moq-vaapi`, `moq-gst`; `moq-v4l` retired as `kodecs-v4l`)
 
 - **`moq-audio` (`0.1.24` -> `0.22.0`)**:
   - Shared capture (`#7706`), multi-mix bus (`#7726`), optional audio `Kind` + voice silence gating (`#9000`), `#[non_exhaustive]` `playback::Device` and `decode::Read` (`#9797`), compile-trim features dropped (`#8851`).
@@ -197,7 +197,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - From `#9923`: `Kind` -> `Backend` (resolves collision with `moq_audio::encode::Kind`), `Error::{Render, Codec}` hold `String` instead of `anyhow::Error`, `decode::Read` `#[non_exhaustive]` with `Duration` gap, `decode::Consumer` gains `max_delay` controls, `Frame::new(ts, surface)` & `Encoded::new(ts, payload, keyframe)`.
 - **`moq-transcode` (`0.1.24` -> `0.22.0`)**:
   - Clockless source catalog mirroring (`#9714`); from `#9923`: `Config` nested under `decoder.*` / `encoder.*` / `resize`, `Error: Clone`, `active::Update: Clone + Debug + #[non_exhaustive]`, `ladder::Error` uses `Rate`.
-- **`moq-nvenc` / `moq-v4l` / `moq-vaapi`**:
+- **`moq-nvenc` / `moq-vaapi`** (and `moq-v4l`, now `kodecs-v4l` from moq-dev/kodecs, which gets no 0.22 release):
   - Soundness fixes (`#9363`, `#9366`, `#9367`) and API trimming (`#8921`: `moq-vaapi` exports only what `moq-video` uses, explaining its 1,538-line diff of removed raw bindgen items). **Justification**: eliminates UB and massive bindgen leakage.
 - **`moq-gst` (`0.4.28` -> `0.22.0`)**:
   - `tls-disable-verify` -> `connect-tls-insecure` (`#9360`), `encoder` request pad property removed, and `quic-idle-timeout` / `quic-ping-interval` keep their 0 = off / derived spelling, the GStreamer convention, in [moq-dev/moq#9970](https://github.com/moq-dev/moq/pull/9970); migrating from `release`, `quic-keep-alive=0` disabled keep-alives while `quic-ping-interval=0` now derives the PING interval from the idle timeout, so record both the rename and that change in what `0` means (note: `api-diff` reports `unchanged` because GStreamer properties are runtime strings, not Rust symbols).

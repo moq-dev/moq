@@ -1,6 +1,6 @@
 //! Native V4L2 webcam capture (Linux), replacing nokhwa.
 //!
-//! Streams MMAP buffers through the [`kodecs-v4l`] crate and converts each frame to CPU
+//! Streams MMAP buffers through the [`kodecs_v4l`] crate and converts each frame to CPU
 //! [`I420`] for the encoder. Two source formats cover essentially all UVC
 //! webcams: YUYV (raw 4:2:2, resampled directly) and MJPEG (decoded to RGB with
 //! the pure-Rust [`zune_jpeg`], then converted). This is the CPU path feeding
