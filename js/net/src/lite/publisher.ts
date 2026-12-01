@@ -1854,16 +1854,14 @@ export class Publisher {
 			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
 				? answer.from
 				: undefined;
-		// Lower where delivery starts to `start`, once resolved, owing the final drops the track holds
-		// below the old start from there up, within the last group `last` the ranges name (`undefined`
-		// for none), which the scan left untold. Mirrors the Rust `TrackRun::lower_from`.
+		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
+		// the old start from there up that settle the reader, within the last group `last` the ranges
+		// name (`undefined` for none), which the scan left untold. Mirrors the Rust
+		// `TrackRun::lower_from`.
 		const lowerFrom = (start: bigint, last: bigint | undefined) => {
 			if (record && answer.kind === "started" && start < answer.from) {
 				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
-				// A stale run the scan left untold below the old start is the reader's to judge, under
-				// its own budget and routes: its scan takes the history in again.
-				if (start < end && hooks.holdsStale(track, start, end)) hooks.rescanDrops(track);
-				for (const run of start < end ? hooks.finalDrops(track, start, end) : [])
+				for (const run of start < end ? hooks.settledDrops(track, start, end) : [])
 					for (const gap of record.untold(run.start, run.skip ? run.end : reach(run.end))) {
 						record.tell(gap.start, gap.end);
 						released.push({ ...run, ...gap });

@@ -1852,24 +1852,12 @@ class Reader implements ResumeSource {
 		return feeding;
 	}
 
-	/** Whether the serving copy holds a stale drop in `[start, end)`. */
-	holdsStale(start: bigint, end: bigint): boolean {
-		this.sync();
-		const serving = this.#serving();
-		return serving !== undefined && hooks.holdsStale(serving.sub, start, end);
-	}
-
-	/** Have every copy fold its drops in again in full. Mirrors the Rust `Reader::rescan_drops`. */
-	rescanDrops(): void {
-		for (const copy of this.#copies) hooks.rescanDrops(copy.sub);
-	}
-
 	/**
-	 * The final drops of `[start, end)` the serving copy holds that no copy may still deliver and
-	 * the reader has not been handed, as `#tryDrop` would report them. Mirrors the Rust
-	 * `Reader::final_drops`.
+	 * The drops of `[start, end)` the serving copy holds that settle it, that no copy may still
+	 * deliver and the reader has not been handed, as `#tryDrop` would report them. Mirrors the
+	 * Rust `Reader::settled_drops`.
 	 */
-	finalDrops(start: bigint, end: bigint): DropRun[] {
+	settledDrops(start: bigint, end: bigint): DropRun[] {
 		this.sync();
 		const serving = this.#serving();
 		const delivered = this.#delivered;
@@ -1879,7 +1867,7 @@ class Reader implements ResumeSource {
 		end = min(end, cursor.end ?? end);
 		const feeding = this.#feeding(serving);
 		const owed: DropRun[] = [];
-		for (const run of start < end ? hooks.finalDrops(serving.sub, start, end) : [])
+		for (const run of start < end ? hooks.settledDrops(serving.sub, start, end) : [])
 			for (const gap of delivered.gaps(run.start, run.end))
 				for (const open of runGaps(feeding, gap.start, gap.end)) owed.push({ ...run, ...open });
 		return owed;

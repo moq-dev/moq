@@ -4119,30 +4119,18 @@ export class Subscriber {
 		return from;
 	}
 
-	// Whether this track holds a stale drop in `[start, end)`, read on a front's serving copy.
-	// Mirrors the Rust `Subscriber::holds_stale`.
-	#holdsStale(start: bigint, end: bigint): boolean {
-		if (this.#resume) return this.#resume.holdsStale(start, end);
-		return this.#state.drops.overlapping(start, end).some((run) => run.stale !== undefined);
-	}
-
-	// Fold the track's drops in again in full on the next drop poll, on a front through every
-	// copy. Mirrors the Rust `Subscriber::rescan_drops`.
-	#rescanDrops(): void {
-		this.#dropsSeen = undefined;
-		this.#resume?.rescanDrops();
-	}
-
-	// The final drops of `[start, end)` this track holds, with why, which a start lowered to them
-	// owes once untold: a stale one is the reader's to judge again under its own budget. A front's
-	// reader reads its serving copy's, less what another copy may still deliver. Mirrors the Rust
-	// `Subscriber::final_drops`.
-	#finalDrops(start: bigint, end: bigint): DropRun[] {
-		if (this.#resume) return this.#resume.finalDrops(start, end);
+	// The drops of `[start, end)` this track holds that settle this reader, with why, which a start
+	// lowered to them owes once untold: a stale one only under the budget and coverage its drop scan
+	// judges by. A front's reader reads its serving copy's, less what another copy may still
+	// deliver. Mirrors the Rust `Subscriber::settled_drops`.
+	#settledDrops(start: bigint, end: bigint): DropRun[] {
+		if (this.#resume) return this.#resume.settledDrops(start, end);
+		const { budget } = this.#drift();
+		const coverage = this.#coverage();
 		return this.#state.drops
 			.overlapping(start, end)
-			.filter((run) => run.stale === undefined)
-			.map((run) => ({ ...run, start: max(run.start, start), end: min(run.end, end) }));
+			.map((run) => ({ ...run, start: max(run.start, start), end: min(run.end, end) }))
+			.filter((run) => settles(run, budget, coverage));
 	}
 
 	// The cached group starting at `key`, failed or not.
@@ -5966,9 +5954,7 @@ export class Subscriber {
 		};
 		hooks.joinStart = (subscriber, placed, budget) => subscriber.#joinStart(placed, budget);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
-		hooks.finalDrops = (subscriber, start, end) => subscriber.#finalDrops(start, end);
-		hooks.holdsStale = (subscriber, start, end) => subscriber.#holdsStale(start, end);
-		hooks.rescanDrops = (subscriber) => subscriber.#rescanDrops();
+		hooks.settledDrops = (subscriber, start, end) => subscriber.#settledDrops(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);
 			if (resumed) return resumed;

@@ -1831,27 +1831,15 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
-	/// Whether the serving copy holds a stale drop in `run`; see
-	/// [`track::Subscriber::holds_stale`].
+	/// The drops of `run` the serving copy holds that settle it and no copy may still deliver; see
+	/// [`track::Subscriber::settled_drops`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn holds_stale(&self, run: std::ops::Range<u64>) -> bool {
-		let reader = self.reader();
-		let serving = reader
-			.copies
-			.last()
-			.filter(|copy| Some(copy.generation) == reader.generation);
-		matches!(serving.map(|copy| &copy.sub), Some(Sub::Ready(sub)) if sub.holds_stale(run))
-	}
-
-	/// The final drops of `run` the serving copy holds that no copy may still deliver; see
-	/// [`track::Subscriber::final_drops`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn final_drops(
+	pub(super) fn settled_drops(
 		&self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
 	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().final_drops(run, delivered)
+		self.reader().settled_drops(run, delivered)
 	}
 
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
@@ -3993,10 +3981,10 @@ impl Reader {
 		feeding
 	}
 
-	/// The final drops of `run` the serving copy holds that no copy may still deliver and the
-	/// reader has not been handed, as [`Self::poll_drop`] would report them.
+	/// The drops of `run` the serving copy holds that settle it, that no copy may still deliver
+	/// and the reader has not been handed, as [`Self::poll_drop`] would report them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn final_drops(
+	fn settled_drops(
 		&self,
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
@@ -4018,7 +4006,7 @@ impl Reader {
 		}
 		let feeding = self.feeding();
 		let mut owed = Vec::new();
-		for (held, hole) in sub.final_drops(run) {
+		for (held, hole) in sub.settled_drops(run) {
 			for gap in delivered.gaps(held) {
 				owed.extend(feeding.gaps(&gap).map(|open| (open, hole.clone())));
 			}

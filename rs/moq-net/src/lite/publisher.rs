@@ -6300,8 +6300,9 @@ impl TrackRun {
 		}
 	}
 
-	/// Before lite-07: start delivery no higher than `group`, owing the final drops the track
-	/// holds below the old start from there up, within the ranges, which the scan left untold.
+	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
+	/// below the old start from there up that settle the reader, within the ranges, which the
+	/// scan left untold.
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
@@ -6314,13 +6315,7 @@ impl TrackRun {
 		if owed.is_empty() {
 			return;
 		}
-		// A stale run the scan left untold below the old start is the reader's to judge, under
-		// its own budget and routes: its scan takes the history in again, as a lite-07 range
-		// lowered below delivery does.
-		if self.track.holds_stale(owed.clone()) {
-			self.track.rescan_drops();
-		}
-		for (range, hole) in self.track.final_drops(owed) {
+		for (range, hole) in self.track.settled_drops(owed) {
 			let range = match hole {
 				Hole::Skip => range,
 				Hole::Drop { .. } => range.start..self.track.span_end(range.end),

@@ -3285,18 +3285,20 @@ impl TrackState {
 		from
 	}
 
-	/// The final drops of `run` this track holds, with why: a stale one is the reader's to judge
-	/// again under its own budget.
-	fn final_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+	/// The drops of `run` this track holds that settle a reader within `budget` reading
+	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
+	/// scan does.
+	fn settled_drops(
+		&self,
+		run: ops::Range<u64>,
+		budget: &Budget,
+		coverage: &Coverage,
+	) -> Vec<(ops::Range<u64>, Hole)> {
 		(self.drops.overlapping(&run))
-			.filter(|(_, hole)| hole.stale_budget().is_none())
-			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole.clone()))
+			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
+			.filter(|(held, hole)| settles(budget, coverage, held.start, hole))
+			.map(|(held, hole)| (held, hole.clone()))
 			.collect()
-	}
-
-	/// Whether this track holds a stale drop in `run`.
-	fn holds_stale(&self, run: ops::Range<u64>) -> bool {
-		(self.drops.overlapping(&run)).any(|(_, hole)| hole.stale_budget().is_some())
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
@@ -15181,24 +15183,20 @@ impl Subscriber {
 		}
 	}
 
-	/// Whether this subscriber's track holds a stale drop in `run`, read on a front's serving copy.
+	/// The drops of `run` this subscriber's track holds that settle it, with why, which a start
+	/// lowered to them owes once [`Self::untell`] forgot them: a stale one only under the
+	/// budget and coverage its drop scan judges by. A front's reader reads its serving copy's,
+	/// less what another copy may still deliver, as its drop poll reports them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn holds_stale(&self, run: ops::Range<u64>) -> bool {
+	pub(crate) fn settled_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().holds_stale(run),
-			Inner::Resume(resume, _) => resume.holds_stale(run),
-		}
-	}
-
-	/// The final drops of `run` this subscriber's track holds, with why, which a start lowered
-	/// to them owes once [`Self::untell`] forgot them: a stale one is the reader's to judge again
-	/// under its own budget. A front's reader reads its serving copy's, less what another copy
-	/// may still deliver, as its drop poll reports them.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn final_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().final_drops(run),
-			Inner::Resume(resume, logical) => resume.final_drops(run, &logical.record.delivered),
+			Inner::Plain(cursor) => {
+				let coverage = cursor.coverage();
+				let state = cursor.state.read();
+				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
+				state.settled_drops(run, &budget, &coverage)
+			}
+			Inner::Resume(resume, logical) => resume.settled_drops(run, &logical.record.delivered),
 		}
 	}
 
