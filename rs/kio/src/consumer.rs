@@ -1,16 +1,24 @@
-use std::{sync::atomic::Ordering, task::Poll};
+use std::{
+	sync::{Arc, atomic::Ordering},
+	task::Poll,
+};
 
-use crate::{Closed, Counts, State, lock::*, producer::Ref, sync::Arc, waiter::*, weak::ConsumerWeak};
+use crate::{
+	Closed, Counts,
+	channel::{Channel, Ref},
+	waiter::*,
+	weak::ConsumerPassive,
+};
 
 /// The consuming side of a shared state channel.
 ///
 /// Consumers have read-only access to the shared value and are notified when
 /// a producer modifies it. Cloning a consumer increments the consumer reference
 /// count. When the last consumer is dropped, the consumer-count waiters
-/// (e.g. [`Producer::unused`](crate::Producer::unused)) are notified.
+/// (e.g. [`Producer::poll_wanted_changed`](crate::Producer::poll_wanted_changed)) are notified.
 #[derive(Debug)]
 pub struct Consumer<T> {
-	pub(crate) state: Lock<State<T>>,
+	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
 
@@ -18,34 +26,23 @@ pub struct Consumer<T> {
 ///
 /// Zero-to-one transitions share the state lock with idle teardown. Existing
 /// demand can be incremented without relocking when closed-channel reads are allowed.
-fn mint<T>(state: &Lock<State<T>>, counts: &Arc<Counts>, only_open: bool) -> Option<Consumer<T>> {
-	let waiters = if !only_open
-		&& counts
-			.consumers
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-				(count > 0).then(|| count + 1)
-			})
-			.is_ok()
-	{
+fn mint<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>, only_open: bool) -> Option<Consumer<T>> {
+	let first = if !only_open && counts.join_consumers() {
 		// The successful increment keeps the count above zero, so an idle teardown
 		// cannot commit. Callers may already hold the state lock on this path.
-		None
+		false
 	} else {
-		let mut guard = state.lock();
-		if only_open && guard.closed {
+		let guard = state.read();
+		if only_open && guard.is_closed() {
 			return None;
 		}
-
-		// Wake `used()` waiters when the first consumer appears, after the lock is
-		// released.
-		match counts.consumers.fetch_add(1, Ordering::AcqRel) {
-			0 => Some(guard.waiters_consumer.take()),
-			_ => None,
-		}
+		counts.consumers.fetch_add(1, Ordering::AcqRel) == 0
 	};
 
-	if let Some(mut waiters) = waiters {
-		waiters.wake();
+	// Wake `wanted_changed()` waiters when the first consumer appears, after the lock is
+	// released.
+	if first {
+		state.wake_consumer();
 	}
 
 	Some(Consumer {
@@ -56,13 +53,66 @@ fn mint<T>(state: &Lock<State<T>>, counts: &Arc<Counts>, only_open: bool) -> Opt
 
 /// Mint a consumer, whether or not the channel is still open. A closed channel's
 /// consumer reads its final value and then reports the closure.
-pub(crate) fn consume<T>(state: &Lock<State<T>>, counts: &Arc<Counts>) -> Consumer<T> {
+pub(crate) fn consume<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>) -> Consumer<T> {
 	mint(state, counts, false).expect("minting is infallible for an open-or-closed channel")
 }
 
 /// Mint a consumer only while the channel is open.
-pub(crate) fn consume_open<T>(state: &Lock<State<T>>, counts: &Arc<Counts>) -> Option<Consumer<T>> {
+pub(crate) fn consume_open<T>(state: &Arc<Channel<T>>, counts: &Arc<Counts>) -> Option<Consumer<T>> {
 	mint(state, counts, true)
+}
+
+/// Poll for the consumer count's demand to differ from `last`, for every handle that
+/// offers [`Producer::poll_wanted_changed`](crate::Producer::poll_wanted_changed).
+#[cfg_attr(feature = "sim", track_caller)]
+pub(crate) fn poll_wanted_changed<T>(
+	state: &Channel<T>,
+	counts: &Counts,
+	waiter: &Waiter,
+	last: bool,
+) -> Poll<Result<bool, Closed>> {
+	poll_consumers(state, counts, waiter, last, true)
+}
+
+/// [`poll_wanted_changed`], counting consumers past closure too: those still draining
+/// the final value.
+#[cfg_attr(feature = "sim", track_caller)]
+pub(crate) fn poll_held_changed<T>(state: &Channel<T>, counts: &Counts, waiter: &Waiter, last: bool) -> Poll<bool> {
+	poll_consumers(state, counts, waiter, last, false).map(|res| res.unwrap_or(last))
+}
+
+#[cfg_attr(feature = "sim", track_caller)]
+fn poll_consumers<T>(
+	state: &Channel<T>,
+	counts: &Counts,
+	waiter: &Waiter,
+	last: bool,
+	until_closed: bool,
+) -> Poll<Result<bool, Closed>> {
+	// Closure is checked first, so a closed channel reports `Closed` from every handle
+	// rather than a consumer count that only dropped because it's dead.
+	let check = || {
+		if until_closed && state.is_closed() {
+			return Some(Err(Closed));
+		}
+		let wanted = counts.consumers.load(Ordering::Relaxed) > 0;
+		(wanted != last).then_some(Ok(wanted))
+	};
+
+	if let Some(res) = check() {
+		return crate::coop::ready(res);
+	}
+
+	waiter.register(&mut state.waiters().consumer);
+
+	// Re-check after registration: the count or the closed flag may have moved between
+	// the first check and the registration, and its wake drained the list before this
+	// waiter joined it. Both wake the list after moving, under its lock, so this sees it.
+	if let Some(res) = check() {
+		return crate::coop::ready(res);
+	}
+
+	Poll::Pending
 }
 
 impl<T> Consumer<T> {
@@ -72,37 +122,19 @@ impl<T> Consumer<T> {
 	/// channel is still open, registers the [`Waiter`] for notification.
 	/// Returns `Err(`[`Ref`]`)` if the channel has been closed while the
 	/// condition returned by `f` is still pending.
-	pub fn poll<F, R>(&self, waiter: &Waiter, mut f: F) -> Poll<Result<R, Ref<'_, T>>>
+	#[cfg_attr(feature = "sim", track_caller)]
+	pub fn poll<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
-		F: FnMut(&Ref<'_, T>) -> Poll<R>,
+		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
 	{
-		let state = self.state.lock();
-		let consumer_state = Ref { state };
-
-		if let Poll::Ready(res) = f(&consumer_state) {
-			return Poll::Ready(Ok(res));
-		}
-
-		if consumer_state.state.closed {
-			return Poll::Ready(Err(consumer_state));
-		}
-
-		// Re-extract state from consumer_state to register
-		let mut state = consumer_state.state;
-		waiter.register(&mut state.waiters_value);
-
-		Poll::Pending
+		self.state.poll(waiter, f)
 	}
 
-	/// Poll for channel closure, registering the waiter if still open.
+	/// Resolves once the channel is closed.
+	#[cfg_attr(feature = "async", kio_macros::wrapper)]
+	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<()> {
-		let mut state = self.state.lock();
-		if state.closed {
-			return Poll::Ready(());
-		}
-
-		waiter.register(&mut state.waiters_closed);
-		Poll::Pending
+		self.state.poll_closed(waiter)
 	}
 
 	/// Wait for the closure to return [`Poll::Ready`], re-polling on each state change.
@@ -111,6 +143,7 @@ impl<T> Consumer<T> {
 	/// channel closes first. Unlike [`poll`](Self::poll) this hands back no [`Ref`], so
 	/// no lock guard can be held across a later `.await`; call [`read`](Self::read) if
 	/// you need the final state.
+	#[cfg(feature = "async")]
 	pub async fn wait<F, R>(&self, mut f: F) -> Result<R, Closed>
 	where
 		F: FnMut(&Ref<'_, T>) -> Poll<R> + Unpin,
@@ -120,35 +153,28 @@ impl<T> Consumer<T> {
 		crate::wait(move |waiter| self.poll(waiter, &mut f).map(|res| res.map_err(|_| Closed))).await
 	}
 
-	/// Wait until the channel is closed.
-	pub async fn closed(&self) {
-		crate::wait(move |waiter| self.poll_closed(waiter)).await
-	}
-
 	/// Get read-only access to the shared state.
 	pub fn read(&self) -> Ref<'_, T> {
-		Ref {
-			state: self.state.lock(),
-		}
+		self.state.read()
 	}
 
 	/// Returns `true` if the channel has been closed by the producer.
 	pub fn is_closed(&self) -> bool {
-		self.state.lock().closed
+		self.state.is_closed()
 	}
 
 	/// Returns `true` if both consumers share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
-		self.state.is_clone(&other.state)
+	pub fn is_clone(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.state, &other.state)
 	}
 
-	/// Create a [`ConsumerWeak`] reference to this state.
+	/// Create an [`ConsumerPassive`] for this state.
 	///
 	/// Does not affect ref counts, so it won't prevent auto-close when all
-	/// producers are dropped. The weak can only mint more consumers, never a
+	/// producers are dropped. It can only mint more consumers, never a
 	/// producer, so read-only access stays read-only.
-	pub fn weak(&self) -> ConsumerWeak<T> {
-		ConsumerWeak {
+	pub fn passive(&self) -> ConsumerPassive<T> {
+		ConsumerPassive {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
@@ -163,15 +189,10 @@ impl<T> Drop for Consumer<T> {
 			return;
 		}
 
-		// We were the last consumer, so wake the `unused()` waiters. The value
+		// We were the last consumer, so wake the `wanted_changed()` waiters. The value
 		// and closed waiters don't care about the consumer count, so leave
 		// them alone.
-		let mut waiters = {
-			let mut state = self.state.lock();
-			state.waiters_consumer.take()
-		};
-
-		waiters.wake();
+		self.state.wake_consumer();
 	}
 }
 
@@ -189,7 +210,7 @@ impl<T> Clone for Consumer<T> {
 	}
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
 mod test {
 	use crate::{Closed, Producer};
 	use std::task::Poll;
@@ -204,7 +225,7 @@ mod test {
 		// Never satisfied, so the wait can only end via closure.
 		let never = |v: &crate::Ref<'_, u32>| if **v == 99 { Poll::Ready(()) } else { Poll::Pending };
 
-		producer.close().ok().expect("open");
+		producer.close().expect("open");
 
 		let err = consumer.wait(never).await.expect_err("closed");
 		assert_eq!(err, Closed);
