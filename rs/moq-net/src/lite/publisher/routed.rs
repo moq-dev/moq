@@ -125,11 +125,14 @@ struct Request {
 }
 
 /// The ANNOUNCE_REQUESTs of an edit received so far, applied together at its last.
+#[derive(Default)]
 struct Parts {
 	/// The Prefix IDs they remove.
 	remove: Vec<u64>,
 	/// The prefixes they add, each with its Hidden.
 	add: Vec<(Path, bool)>,
+	/// What the Adds take in one ANNOUNCE_REQUEST.
+	size: lite::RequestSize,
 }
 
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
@@ -266,27 +269,32 @@ impl Answer {
 		}
 		// A grant change the peer may have read before this edit is answered before it.
 		self.refresh()?;
-		let (mut remove, mut add) = (remove, add);
-		if let Some(parts) = self.parts.take() {
-			remove.splice(0..0, parts.remove);
-			add.splice(0..0, parts.add);
+		let mut parts = self.parts.take().unwrap_or_default();
+		parts.remove.extend(remove);
+		for (path, _) in &add {
+			parts.size.add(path);
 		}
-		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
-			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
-			.collect();
+		parts.add.extend(add);
 		// Parts that could never make a valid edit fail before more of them pile up: their
 		// Adds alone already pass the set's limit, or they remove more than the set holds.
-		if remove.len() > left.len() || !lite::request_fits(add.iter().map(|(path, _)| path), Version::Lite07) {
+		// Each part costs only what it carries, however many came before it.
+		if parts.remove.len() > self.prefixes.len() || !parts.size.fits() {
 			return Err(Error::ProtocolViolation);
 		}
 		if more {
-			self.parts = Some(Parts { remove, add });
+			self.parts = Some(parts);
 			return Ok(());
 		}
+		let Parts { remove, add, .. } = parts;
+		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
+			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
+			.collect();
 		let mut edit = relay::Edit::default();
 		for id in &remove {
 			let (_, path) = left.remove(id).ok_or(Error::ProtocolViolation)?;
-			let reads = path.map(|path| self.reads.iter().filter(|read| route::within(read, path)));
+			// A range lookup, so removing every prefix costs the reads they hold, not each
+			// prefix times every read.
+			let reads = path.map(|path| route::within_set(&self.reads, path));
 			edit.remove.extend(reads.into_iter().flatten().cloned());
 		}
 		let mut set: HashSet<Path> = left.values().map(|(relative, _)| (*relative).clone()).collect();

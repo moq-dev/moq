@@ -329,13 +329,40 @@ fn request_size(removes: usize, ids: usize, adds: usize, added: usize, version: 
 /// Whether the prefixes `set` fit the Adds of one ANNOUNCE_REQUEST, as a subscriber's
 /// whole set must.
 pub(crate) fn request_fits<'a>(set: impl Iterator<Item = &'a Path>, version: Version) -> bool {
-	let mut count = 0;
-	let mut bytes = 0usize;
+	let mut size = RequestSize::default();
 	for prefix in set {
-		count += 1;
-		bytes = bytes.saturating_add(add_size(prefix, version));
+		size.add_in(prefix, version);
 	}
-	request_size(0, 0, count, bytes, version) <= super::message::MAX_MESSAGE_SIZE
+	size.fits_in(version)
+}
+
+/// The Adds of one lite-07 ANNOUNCE_REQUEST, counted as they arrive, so checking that they
+/// still fit costs only the latest.
+#[derive(Debug, Default)]
+pub(crate) struct RequestSize {
+	count: usize,
+	bytes: usize,
+}
+
+impl RequestSize {
+	/// Count one more Add of `prefix`.
+	pub fn add(&mut self, prefix: &Path) {
+		self.add_in(prefix, Version::Lite07)
+	}
+
+	/// Whether the Adds counted fit one message.
+	pub fn fits(&self) -> bool {
+		self.fits_in(Version::Lite07)
+	}
+
+	fn add_in(&mut self, prefix: &Path, version: Version) {
+		self.count += 1;
+		self.bytes = self.bytes.saturating_add(add_size(prefix, version));
+	}
+
+	fn fits_in(&self, version: Version) -> bool {
+		request_size(0, 0, self.count, self.bytes, version) <= super::message::MAX_MESSAGE_SIZE
+	}
 }
 
 /// The ANNOUNCE_REQUESTs of one edit removing the Prefix IDs `remove` and adding `add`:
