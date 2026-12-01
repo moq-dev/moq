@@ -474,7 +474,9 @@ impl Reader {
 				// stays usable and restarts on the next group's keyframe.
 				// The marker is consumed, so a failed drain still queues it and arms recovery
 				// before reporting, or the next read would never see it.
-				Some(Encoded::Gap { timestamp, duration }) => {
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
 					let drained = self.drain().await;
 					self.pending.push_back((Read::Gap { timestamp, duration }, None));
 					self.recover = true;
@@ -488,6 +490,8 @@ impl Reader {
 					drained?;
 					continue;
 				}
+				// A read kind added later carries nothing this decoder shows.
+				Some(_) => continue,
 				None => None,
 			};
 
