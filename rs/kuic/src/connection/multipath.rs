@@ -18,10 +18,10 @@ use rand::RngExt;
 use tracing::{debug, trace};
 
 use super::{
-	route::Route,
 	Challenge, Conn, Error, FrameStats, Lifecycle, Path, PathData, PathMap, PathStats, PathTimer, SentFrames,
 	bandwidth_probe,
 	cid_state::CidState,
+	route::Route,
 	spaces::{PacketNumberFilter, Retransmits},
 };
 use crate::{

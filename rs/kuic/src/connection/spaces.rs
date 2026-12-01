@@ -13,15 +13,8 @@ use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
-	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt,
-	cid_queue::CidQueue,
-	congestion,
-	connection::StreamsState,
-	crypto::Keys,
-	frame,
-	packet::SpaceId,
-	path::Id as PathId,
-	range_set::ArrayRangeSet,
+	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue, congestion,
+	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
 	shared::IssuedCid,
 };
 

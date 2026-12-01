@@ -207,7 +207,12 @@ impl Endpoint {
 			Drained => {
 				if let Some(conn) = self.connections.try_remove(ch.0) {
 					self.index.remove(&conn);
-					for path in self.other_paths.remove(&ch).into_iter().flat_map(|paths| paths.into_values()) {
+					for path in self
+						.other_paths
+						.remove(&ch)
+						.into_iter()
+						.flat_map(|paths| paths.into_values())
+					{
 						self.index.remove_path(&path);
 					}
 				} else {

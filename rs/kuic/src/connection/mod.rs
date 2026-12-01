@@ -945,7 +945,10 @@ impl<R: Route> Conn<R> {
 					space_idx += 1;
 					continue;
 				}
-				if self.paths[path].data.anti_amplification_blocked(built + datagram as u64) {
+				if self.paths[path]
+					.data
+					.anti_amplification_blocked(built + datagram as u64)
+				{
 					// A budget too small for the worst-case packet may still fit a Handshake probe
 					// at this connection's actual sizes. Only a batch's first datagram, whose
 					// segment the budget caps, may be one: a later one takes the batch's segment
