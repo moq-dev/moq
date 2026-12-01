@@ -212,6 +212,11 @@ pub struct Config {
 	/// before they see them.
 	#[cfg(test)]
 	pub(crate) deterministic_packet_numbers: bool,
+
+	/// Build each connection on the many-path route from the start, rather than moving it there
+	/// as the handshake completes, for the test that checks both send the same
+	#[cfg(test)]
+	pub(crate) many_route: bool,
 }
 
 impl Config {
@@ -300,6 +305,17 @@ fn varint(limit: Option<NonZeroU64>, default: u64) -> VarInt {
 	VarInt::from_u64(limit.map_or(default, NonZeroU64::get)).expect("validated")
 }
 
+/// The path limit every test config starts from: `KUIC_TEST_MAX_PATHS`, or none
+#[cfg(test)]
+fn test_max_paths() -> Option<NonZeroU8> {
+	static MAX_PATHS: std::sync::LazyLock<Option<NonZeroU8>> = std::sync::LazyLock::new(|| {
+		std::env::var("KUIC_TEST_MAX_PATHS")
+			.ok()
+			.map(|paths| paths.parse().expect("KUIC_TEST_MAX_PATHS is a path count"))
+	});
+	*MAX_PATHS
+}
+
 impl Default for Config {
 	fn default() -> Self {
 		Self {
@@ -321,7 +337,12 @@ impl Default for Config {
 			receive_timestamps: None,
 
 			congestion: Arc::new(congestion::bbr3::Config::default()),
+			#[cfg(not(test))]
 			max_paths: None,
+			// The suite runs a second time with both ends negotiating multipath (`just rs
+			// kuic-many`), so each test that does not set it also runs the many-path route
+			#[cfg(test)]
+			max_paths: test_max_paths(),
 
 			datagram: datagram::Config {
 				receive_buffer: Some(STREAM_RWND as usize),
@@ -335,6 +356,8 @@ impl Default for Config {
 			reset_stream_at: true,
 			#[cfg(test)]
 			deterministic_packet_numbers: false,
+			#[cfg(test)]
+			many_route: false,
 		}
 	}
 }
@@ -367,6 +390,8 @@ impl fmt::Debug for Config {
 			reset_stream_at,
 			#[cfg(test)]
 				deterministic_packet_numbers: _,
+			#[cfg(test)]
+				many_route: _,
 		} = self;
 		fmt.debug_struct("Config")
 			.field("limits", limits)

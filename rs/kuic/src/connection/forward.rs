@@ -17,9 +17,27 @@ macro_rules! route {
 
 impl Connection {
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
+		#[cfg(test)]
+		if args.transport_config.many_route {
+			return Self {
+				inner: Inner::Many(Box::new(Conn::new(crypto, args))),
+			};
+		}
 		Self {
 			inner: Inner::One(Conn::new(crypto, args)),
 		}
+	}
+
+	/// Whether the connection runs the many-path route
+	#[cfg(test)]
+	pub(crate) fn is_many(&self) -> bool {
+		matches!(self.inner, Inner::Many(_))
+	}
+
+	/// How many connection IDs of this end's the peer holds at once
+	#[cfg(test)]
+	pub(crate) fn peer_params_cids_limit(&self) -> u64 {
+		route!(&self.inner, c => c.peer_params.issue_cids_limit())
 	}
 
 	/// Returns the next time at which `handle_timeout` should be called

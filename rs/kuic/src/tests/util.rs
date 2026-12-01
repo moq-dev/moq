@@ -60,6 +60,8 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
 	/// Network paths besides the one above, each from a client address of its own, which a
 	/// multipath client opens paths on
 	pub(super) extra: Vec<ExtraPath>,
@@ -124,6 +126,7 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
 			extra: Vec::new(),
 		};
 		pair.server.bind();
@@ -205,6 +208,9 @@ impl Pair {
 		let _guard = span.enter();
 		self.client.drive(self.time, self.server.addr);
 		for (packet, buffer) in self.client.outbound.drain(..) {
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			let packet_size = packet_size(&packet, &buffer);
 			if packet_size > self.mtu {
 				info!(packet_size, "dropping packet (max size exceeded)");
@@ -260,6 +266,9 @@ impl Pair {
 		let _guard = span.enter();
 		self.server.drive(self.time, self.client.addr);
 		for (packet, buffer) in self.server.outbound.drain(..) {
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			let packet_size = packet_size(&packet, &buffer);
 			if packet_size > self.mtu {
 				info!(packet_size, "dropping packet (max size exceeded)");
@@ -981,6 +990,21 @@ pub(super) fn client_config() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	cfg.transport = transport::Config::default();
 	cfg
+}
+
+/// [`server_config`] with no path limit, which a test on zero-length connection IDs takes:
+/// multipath cannot run on them (RFC 10069 section 2.1), so `just rs kuic-many` runs it on one path
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	config.transport.max_paths = None;
+	config
+}
+
+/// [`client_config`] with no path limit, as [`one_path_server_config`] is
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	config.transport.max_paths = None;
+	config
 }
 
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {

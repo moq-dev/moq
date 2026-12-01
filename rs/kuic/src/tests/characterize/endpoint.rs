@@ -233,7 +233,7 @@ fn zero_length_cid_short_packet_is_dropped() {
 		cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 		..crate::endpoint::Config::default()
 	};
-	let mut server = Endpoint::new(config.with_server(server_config()), true).unwrap();
+	let mut server = Endpoint::new(config.with_server(one_path_server_config()), true).unwrap();
 	assert_eq!(answer(&mut server, Instant::ZERO, &short(&[], 100)), Answer::Nothing);
 }
 

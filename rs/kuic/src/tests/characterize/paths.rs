@@ -465,7 +465,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu = None));
+	// Zero-length connection IDs cannot carry multipath (RFC 10069 section 2.1)
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu = None;
+		t.max_paths = None;
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

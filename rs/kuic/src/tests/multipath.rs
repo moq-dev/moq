@@ -111,6 +111,214 @@ fn negotiates_only_when_both_ends_opt_in() {
 	}
 }
 
+/// A connection takes the many-path route as its handshake completes, and only then: a server's
+/// stays on one path through the client's first flight and moves on the client's Finished
+#[test]
+fn route_changes_at_handshake_completion() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	assert!(
+		!pair.server_conn_mut(server_ch).is_many(),
+		"on the client's first Initial"
+	);
+	pair.drive();
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+
+	// One that did not negotiate never moves
+	let (mut plain, config) = self::pair(Some(2), None);
+	let (client_ch, server_ch) = plain.connect_with(config);
+	assert!(!plain.client_conn_mut(client_ch).is_many());
+	assert!(!plain.server_conn_mut(server_ch).is_many());
+}
+
+/// The client's 1-RTT packets that overtake its Finished wait for the server's route change:
+/// they already carry the multipath frames only the many-path route decodes
+#[test]
+fn one_rtt_ahead_of_the_finished_waits_for_the_route() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	// The client completes the handshake on the server's flight; hold its Finished back
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	pair.client.delay_outbound();
+
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	const MSG: &[u8] = b"hello";
+	pair.client_send(client_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	// Once the pacer lets the data go, after the handshake flights
+	pair.time = pair.client.next_wakeup().unwrap();
+	pair.client.drive(pair.time, pair.server.addr);
+	let early = pair.client.outbound.len();
+	assert!(early > 0);
+
+	// The 1-RTT datagrams reach the server first, which buffers them on the one-path route
+	pair.client.finish_delay();
+	pair.drive_client();
+	let rest = pair.server.inbound.split_off(early);
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_handshaking());
+	assert!(!server.is_many());
+
+	// The Finished moves it, then the buffered packets run, path 1's connection IDs among them
+	pair.server.inbound.extend(rest);
+	pair.drive();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_many());
+	assert!(server.error().is_none());
+	assert!(
+		server.reset_token(PathId(1)).is_some(),
+		"path 1's CID from the buffered packets"
+	);
+	assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.read().unwrap();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+	let _ = chunks.finalize();
+}
+
+/// A close queued while the Finished is outstanding ends the connection whichever end queued it:
+/// the client's rides after its Finished, which still moves the server; the server's comes before
+/// it, and a closed connection has no route to take
+#[test]
+fn close_queued_while_the_finished_is_outstanding() {
+	let _guard = subscribe();
+	const REASON: &str = "bye";
+
+	let (mut pair, config) = pair(Some(2), Some(2));
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	pair.client.drive(pair.time, pair.server.addr);
+	pair.client.delay_outbound();
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(42), REASON.into());
+	pair.client.drive(pair.time, pair.server.addr);
+	pair.client.finish_delay();
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(is_connected(server));
+	assert!(server.is_many());
+	assert_matches!(server.error(),
+		Some(ConnectionError::ApplicationClosed(ApplicationClose { error_code: VarInt(42), reason }))
+			if reason == REASON);
+
+	let (mut second, config) = self::pair(Some(2), Some(2));
+	let client_ch = second.begin_connect(config);
+	second.drive_client();
+	second.drive_server();
+	let server_ch = second.server.assert_accept();
+	let now = second.time;
+	second.server_conn_mut(server_ch).close(now, VarInt(7), REASON.into());
+	second.drive();
+	assert!(!second.server_conn_mut(server_ch).is_many());
+	// Before the handshake completes, an application close goes as a transport one (RFC 9000
+	// section 10.2.3)
+	assert_matches!(second.client_conn_mut(client_ch).error(),
+		Some(ConnectionError::ConnectionClosed(close)) if close.error_code == TransportErrorCode::APPLICATION_ERROR);
+}
+
+/// A Retry restarts the handshake on a new connection ID, after which both ends still move routes
+/// at its completion and carry data
+#[test]
+fn route_changes_after_a_retry() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.server.handle_incoming = Box::new(|incoming| match incoming.remote_address_validated() {
+		true => IncomingConnectionBehavior::Accept,
+		false => IncomingConnectionBehavior::Retry,
+	});
+	let (client_ch, server_ch) = pair.connect_with(config);
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &b"after retry"[..]).unwrap();
+	pair.drive();
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.read().unwrap();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if &chunk.bytes[..] == b"after retry");
+	let _ = chunks.finalize();
+}
+
+/// Each path ID either end may open gets one connection ID of this end's, which RFC 10069
+/// section 3.2.1 asks, and a path gets the rest the peer allows once it opens
+#[test]
+fn one_connection_id_per_unopened_path() {
+	let _guard = subscribe();
+	let (mut plain, config) = pair(None, None);
+	plain.connect_with(config);
+	let one_path = plain.server.known_cids();
+
+	let (mut pair, client_ch, server_ch) = connected(4, Link::default());
+	assert_eq!(pair.server.known_cids(), one_path + 3, "one each for paths 1 to 3");
+	open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let limit = pair.server_conn_mut(server_ch).peer_params_cids_limit();
+	assert_eq!(pair.server.known_cids(), one_path + 3 + (limit - 1) as usize);
+}
+
+/// Every datagram a negotiated connection's handshake and first transfer send, on plaintext
+/// crypto from a fixed seed, with each connection built on the many-path route or moving there
+fn route_trace(many_route: bool) -> Vec<Bytes> {
+	crate::entropy::reseed(5);
+	let transport = |base: transport::Config| transport::Config {
+		max_paths: Some(4.try_into().unwrap()),
+		deterministic_packet_numbers: true,
+		many_route,
+		..base
+	};
+	let mut server = crate::fuzz::Plaintext::server();
+	server.transport = transport(server.transport);
+	let mut client = crate::fuzz::Plaintext::client();
+	client.transport = transport(client.transport);
+	let mut pair = Pair::new(Default::default(), server);
+	pair.sent = Some(Vec::new());
+	// Plaintext crypto has no handshake data, which `connect_with` waits on
+	let client_ch = pair.begin_connect(client);
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[7; 20_000][..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	pair.drive();
+	pair.sent.take().unwrap()
+}
+
+/// A connection that moves to the many-path route at handshake completion sends what one built
+/// on it sends, byte for byte, so the move changes nothing on the wire
+#[test]
+fn moving_routes_sends_what_one_built_there_sends() {
+	let _guard = subscribe();
+	let moved = route_trace(false);
+	let built = route_trace(true);
+	assert!(moved.len() > 10, "a handshake and a transfer");
+	assert_eq!(moved.len(), built.len());
+	for (i, (moved, built)) in moved.iter().zip(&built).enumerate() {
+		assert_eq!(moved, built, "datagram {i}");
+	}
+}
+
 /// A second path opens, validates at both ends, and both report it; only the client opens paths
 #[test]
 fn second_path_opens_and_validates() {

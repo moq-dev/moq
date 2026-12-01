@@ -178,11 +178,14 @@ pub(crate) trait HeaderKey: Send + Sync {
 	fn sample_size(&self) -> usize;
 }
 
+/// The longest HMAC output, SHA-512's
+pub(crate) const MAX_HMAC_LEN: usize = 64;
+
 /// A key for signing with HMAC-based algorithms
 pub(crate) trait HmacKey: Send + Sync {
 	/// Method for signing a message
 	fn sign(&self, data: &[u8], signature_out: &mut [u8]);
-	/// Length of `sign`'s output
+	/// Length of `sign`'s output, at most [`MAX_HMAC_LEN`]
 	fn signature_len(&self) -> usize;
 }
 

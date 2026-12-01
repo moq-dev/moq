@@ -205,7 +205,7 @@ fn version_negotiate_client() {
 		.connect(
 			Instant::now(),
 			Dial {
-				config: &client_config(),
+				config: &one_path_client_config(),
 				remote: server_addr,
 				server_name: "localhost",
 			},
@@ -1054,7 +1054,10 @@ fn reject_missing_client_cert() {
 		.with_single_cert(vec![cert], PrivateKeyDer::from(key))
 		.unwrap();
 
-	let mut pair = Pair::new(Default::default(), server::Config::new(Arc::new(config)));
+	// rustls' own provider has no per-path nonce, so this server cannot negotiate multipath
+	let mut server = server::Config::new(Arc::new(config));
+	server.transport.max_paths = None;
+	let mut pair = Pair::new(Default::default(), server);
 
 	info!("connecting");
 	let client_ch = pair.begin_connect(client_config());
@@ -1323,7 +1326,7 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 	let _guard = subscribe();
 	let server = Endpoint::new(
 		endpoint::Config {
-			server: Some(server_config()),
+			server: Some(one_path_server_config()),
 			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 			..Default::default()
 		},
@@ -1354,7 +1357,7 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let _guard = subscribe();
 	let limit = 64 << 10;
-	let mut server_config = server_config();
+	let mut server_config = one_path_server_config();
 	server_config.incoming_buffer_size = limit;
 	let server = Endpoint::new(
 		endpoint::Config {
@@ -2749,9 +2752,9 @@ fn zero_length_cid() {
 			cid_generator: Some(Arc::new(cid_generator_factory)),
 			..endpoint::Config::default()
 		},
-		server_config(),
+		one_path_server_config(),
 	);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
 	// Ensure we can reconnect after a previous connection is cleaned up
 	info!("closing");
 	pair.client
@@ -2765,7 +2768,7 @@ fn zero_length_cid() {
 		.get_mut(&server_ch)
 		.unwrap()
 		.close(pair.time, VarInt(42), String::new());
-	pair.connect();
+	pair.connect_with(one_path_client_config());
 }
 
 #[test]
@@ -4258,9 +4261,14 @@ fn probe_through_outage(
 
 /// Connect `pair` over a 20 ms RTT, the client's last packet a PING whose ACK it has, so no
 /// packet the server sends after it acknowledges anything new
-fn settled_pair(mut pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn settled_pair(pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	settled_pair_with(pair, client_config())
+}
+
+/// [`settled_pair`], connecting with `config`
+fn settled_pair_with(mut pair: Pair, config: client::Config) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(config);
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));
 	pair.drive();
 	pair.client_conn_mut(client_ch).ping();
@@ -4507,13 +4515,16 @@ fn an_unprotected_packet_does_not_bring_the_probe_forward() {
 	let _guard = subscribe();
 	// Without connection IDs, a forged packet reaches the connection by its address alone.
 	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
-	let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(
-		endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
-			..endpoint::Config::default()
-		},
-		server_config(),
-	));
+	let (mut pair, client_ch, server_ch) = settled_pair_with(
+		Pair::new(
+			endpoint::Config {
+				cid_generator: Some(Arc::new(cids)),
+				..endpoint::Config::default()
+			},
+			one_path_server_config(),
+		),
+		one_path_client_config(),
+	);
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())

@@ -363,8 +363,10 @@ pub(crate) struct ResetToken([u8; RESET_TOKEN_SIZE]);
 
 impl ResetToken {
 	pub(crate) fn new(key: &dyn HmacKey, id: ConnectionId) -> Self {
-		let mut signature = vec![0; key.signature_len()];
-		key.sign(&id, &mut signature);
+		// Signed on the stack: every connection ID any connection issues takes one
+		let mut signature = [0; crate::crypto::MAX_HMAC_LEN];
+		let signature = &mut signature[..key.signature_len()];
+		key.sign(&id, signature);
 		// TODO: Server ID??
 		let mut result = [0; RESET_TOKEN_SIZE];
 		result.copy_from_slice(&signature[..RESET_TOKEN_SIZE]);
