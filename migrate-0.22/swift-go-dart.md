@@ -664,13 +664,11 @@ The package's Android build requires Android 8.0 (API 26), since video encode an
 - Covered by the Missing notes above: #9908
 - No note needed: #8920 (doc comment; checksum only), #8851 (Cargo features only; the published package carries both codecs), #7942 (JS push-to-talk; regenerated bindings only), #7652 (HLS segment numbering; no Dart surface), #7475 (WASM was never a Dart target), #7156 (Rust consumers only), #6445 (moq-net discovery behavior), #7110 (moq-mux behavior; regenerated bindings only), #6530 (moq-transport behavior), #6624 (guide alignment only), #6091 (docs; checksum only), #5771 (OpenH264 is enabled for releases, so the published package is unchanged), #5087 (moq-net behavior), #6052 (moq-c package, no Dart surface), 677d0953 (moq-binary fold; the binary records are covered by the moq-ffi guide's flate entry)
 
-## Open decisions
+## Decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- The version files on `main` trail what was published: `swift/VERSION` reads `0.5.1` (published `0.5.2`) and `dart/moq/pubspec.yaml` reads `0.1.0` (published `0.1.1`). The cut sets Swift to `0.22.0` and Dart to its next experimental minor (`0.2.0`), so the cut is unaffected, but an additive patch released from `main` before the cut would re-publish an older number.
-  - Leave `main` alone and let the cut set both versions (Recommended) - no extra change; the cut overwrites them.
-  - Bump `main` to `0.5.2` and `0.1.1` now - keeps `main` truthful, at the cost of a commit the cut immediately overwrites.
+- Agent: the version files trailing their published versions (`swift/VERSION` 0.5.1, `dart/moq` 0.1.0) are left for the cut, which sets them.
 
 ## Notes for the cut
 

@@ -156,14 +156,14 @@ A client session may announce at most 1000 broadcasts (`limits.client.announces`
 
 ### Auto-trait changes
 
-- `Cache` lost `Sync` (and `UnwindSafe`/`RefUnwindSafe`): its new `pub(crate) governor: Option<BoxFuture<'static, ()>>`, the not-yet-running headroom governor ([#5447](https://github.com/moq-dev/moq/pull/5447)), is `Send` only. Intended as a design (the governor moves into the cluster's driver), accidental as a trait loss. Waiting item.
-- `cluster::Options` lost `Sync`: it holds `Option<Cache>`, same cause. Waiting item.
-- `auth::Lease` lost `Sync`: its `refresh::Refresh` ([#5282](https://github.com/moq-dev/moq/pull/5282)) holds `FuturesUnordered` of `Send`-only boxed futures for in-band token renewal. Intended: a lease is owned and polled by its one session. Waiting item.
-- `Auth` lost `UnwindSafe`/`RefUnwindSafe`: its decider holds interior-mutable shared state. Intended and harmless; no note.
+- `Cache` lost `Sync` (and `UnwindSafe`/`RefUnwindSafe`): its new `pub(crate) governor: Option<BoxFuture<'static, ()>>`, the not-yet-running headroom governor ([#5447](https://github.com/moq-dev/moq/pull/5447)), is `Send` only. Intended as a design (the governor moves into the cluster's driver), accidental as a trait loss; documented, not restored (decided 2026-12-01).
+- `cluster::Options` lost `Sync`: it holds `Option<Cache>`, same cause; documented.
+- `auth::Lease` lost `Sync`: its `refresh::Refresh` ([#5282](https://github.com/moq-dev/moq/pull/5282)) holds `FuturesUnordered` of `Send`-only boxed futures for in-band token renewal. Intended: a lease is owned and polled by its one session; documented.
+- `Auth` lost `UnwindSafe`/`RefUnwindSafe`: its decider holds interior-mutable shared state. Intended and harmless; documented.
 
-If the Waiting item settles on keeping them, add to the Rust API note:
+Add to the Rust API note (decided 2026-12-01: document these, don't restore them):
 
-> `Cache`, `cluster::Options`, and `auth::Lease` are `Send` but no longer `Sync`. Each is handed over by value (`Options` to `Cluster::new`, `Lease` to `supervise`); wrap one in a `Mutex` if you shared it by reference across threads.
+> `Cache`, `cluster::Options`, and `auth::Lease` are `Send` but no longer `Sync`. Each is handed over by value (`Options` to `Cluster::new`, `Lease` to `supervise`); wrap one in a `Mutex` if you shared it by reference across threads. `Cache` and `Auth` are no longer `UnwindSafe`; wrap a closure that captures one in `std::panic::AssertUnwindSafe` before `catch_unwind`.
 
 ### Disposition
 
@@ -589,16 +589,12 @@ None.
   - never on release (peer-to-peer, `wire::Source`, ICE vendoring): #8771, #8392, #8266, #5632
   - tests or benches only: #5083
 
-## Open decisions
+## Decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- moq-relay: `Cache`, `cluster::Options`, and `auth::Lease` lost `Sync` (`Cache` via its pending governor `BoxFuture` from [#5447](https://github.com/moq-dev/moq/pull/5447), `Options` by holding a `Cache`, `Lease` via its `Send`-only refresh futures from [#5282](https://github.com/moq-dev/moq/pull/5282)). Keep the loss and document it, or restore `Sync`?
-  - Keep and add the note drafted under the relay's Auto-trait changes (Recommended) - each is handed over by value (`Options` to `Cluster::new`, `Lease` to `supervise`), so sharing one by reference across threads has no use; restoring costs a `Mutex` or `SyncWrapper` on hot paths for no caller.
-  - Restore `Sync` by wrapping the futures in `sync_wrapper::SyncWrapper` (or boxing them `Send + Sync`) - no note needed, at a small code cost and a constraint on every future the governor and refresher hold.
-- moq-hls: `import::Import` lost `Sync` only because `moq_mux::container::fmp4::Import` did. Follow moq-mux's decision (group D)?
-  - Follow it, adding the drafted note if moq-mux keeps the loss (Recommended) - one decision for one cause.
-  - Decide separately - only worthwhile if moq-hls should wrap the importer to stay `Sync` on its own.
+- The moq-relay `Sync` losses (`Cache`, `cluster::Options`, `auth::Lease`) and `Auth`'s unwind-safety loss are documented, not restored, with the note above. Rejected: folding them into restore-sync.
+- moq-hls `import::Import` follows moq-mux: [restore-sync](/quest/m3/release/restore-sync.md) restores its `Sync`.
 
 ## Notes for the cut
 

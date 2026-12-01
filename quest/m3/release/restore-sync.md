@@ -32,6 +32,6 @@ verifying is done). Each loss is accidental: every use already goes through
   `+ Sync` on the boxed future if every step already is, or hold it in a cell
   that hands it out only through `&mut`.
 
-If the maintainer picks them in the migration audit's `## Waiting`, also mark
-`moq_mux::container::Read` `#[non_exhaustive]` or restore the other losses
-that item lists, and drop their ledger notes. Drop the ledger's "not `Sync`" notes for each type restored.
+The maintainer decided on 2026-12-01 to document, not restore, the other
+losses the audit found (moq-relay's `Sync`, and every `UnwindSafe` loss).
+Drop the ledger's "not `Sync`" notes for each type restored.

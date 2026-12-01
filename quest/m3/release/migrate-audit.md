@@ -84,29 +84,15 @@ The delta pass, once m2 has landed:
   without building.
 - Required by the cut, after m2's breaking work has landed.
 
-## Waiting
+The landed-so-far pass's open questions (the ledger's `## Decisions` sections match):
 
-- Maintainer: A 0.22 relay closes a session whose token expired or is malformed with `EXPIRED_AUTH_TOKEN` (`0x18`) or `MALFORMED_AUTH_TOKEN` (`0x16`) on every version ([moq-dev/moq#6612](https://github.com/moq-dev/moq/pull/6612)), but released Rust and JS clients stop redialing only on `UNAUTHORIZED` (`0x2`), so until upgraded they keep redialing, bounded by backoff, with a refused token. Keep the new codes?
-  - Keep them and document it in the upgrade guide (Recommended) - redials are bounded by backoff, and a per-version code mapping would put version branching in the relay's auth path
-  - Close with `UNAUTHORIZED` on moq-lite before 07 - released clients stop at once, at the cost of a per-version mapping in moq-net and losing the expired/malformed distinction for them
-- Maintainer: moq-ffi lost CMAF passthrough: [moq-dev/moq#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 import unwrap to the legacy container and added a CMAF selector, and [moq-dev/moq#6449](https://github.com/moq-dev/moq/pull/6449) removed the selector, so a binding user who republished CMAF fragments with moq-ffi 0.4.28 cannot in 0.22. Accept the loss?
-  - Accept it and point the migration notes at the Rust importer and the `moq` CLI (Recommended) - no binding user has asked, and a selector can return additively later
-  - Restore a CMAF passthrough selector in moq-ffi before the cut - keeps the capability, at the cost of a new API surface now
-- Maintainer: libmoq is additive-only since [moq-dev/moq#9922](https://github.com/moq-dev/moq/pull/9922), but two later PRs break it against 0.6.27: [moq-dev/moq#9923](https://github.com/moq-dev/moq/pull/9923) renamed `moq_video_encoder_kind`, `MOQ_VIDEO_ENCODER_KIND_*`, and `.kind` to `..._backend` (source break, same ABI), and [moq-dev/moq#9965](https://github.com/moq-dev/moq/pull/9965) removed `moq_datagram.sequence`. Accept both?
-  - Accept both and ship the ledger's notes (Recommended) - both structs already break at this cut (`gop` to `join_us`, `timestamp_us` to a pointer), so no 0.6 caller rebuilds for them alone, and the names match moq-ffi
-  - Restore the `kind` spellings in libmoq - keeps the policy literal, but libmoq and moq-ffi name the same field differently in libmoq's last release
-- Maintainer: `c/moq` (moq-c) and `cpp/moq` were never published (no `c-v*` or `cpp-v*` tag), yet their guides carry `## Unreleased` history, and this Plan asked on 2026-11-29 to fix names in moq-c's route entry. Drop their entries for a single "First release" note?
-  - Drop every `## Unreleased` entry for one "First release" note, and link moq-c's libmoq section to `rs/libmoq/MIGRATE.md` instead of copying it (Recommended) - no user can migrate from an API no release had, and one copy of libmoq's guide can't drift
-  - Keep and fix the entries as the ledger's `c-cpp-obs.md` lists - preserves the history for early adopters building from `main`
-- Maintainer: moq-relay's three types below lost `Sync`, and moq-tokio, moq-mux, moq-audio, moq-transcode, and moq-relay lost unwind safety, in ways no caller needs restored: moq-relay's `Cache`, `cluster::Options`, and `auth::Lease` hold `Send`-only boxed futures ([moq-dev/moq#5447](https://github.com/moq-dev/moq/pull/5447), [moq-dev/moq#5282](https://github.com/moq-dev/moq/pull/5282)) and are handed over by value; `moq_tokio::Connection` and `mdns::Discovery`, moq-mux exports and `container::fmp4::Import`, `moq_audio::{Sink, Status}`, `moq_transcode::{Transcoder, Config}`, and `moq_relay::Auth` lost `UnwindSafe`. Document instead of restoring?
-  - Document them: wrap in a `Mutex` to share, or `AssertUnwindSafe` for `catch_unwind` (Recommended) - restoring needs `SyncWrapper` cells or unwind-safe bounds on rustls trait objects for no known caller
-  - Restore them at the source in [restore-sync](/quest/m3/release/restore-sync.md) - no notes, at that code cost
-- Maintainer: `moq_mux::container::Read`, new since moq-mux 0.10.25 and returned by every container read, is not `#[non_exhaustive]`, against `rs/AGENTS.md`'s rule for returned item types. Mark it before the cut?
-  - Mark it `#[non_exhaustive]` in [restore-sync](/quest/m3/release/restore-sync.md) (Recommended) - free now since no release had it; otherwise its next variant needs a breaking release
-  - Leave it exhaustive - callers match without a wildcard arm
-- Maintainer: `release` bounds MSF catalogs at 32 MiB of serialized and resolved `initData` ([moq-dev/moq#9288](https://github.com/moq-dev/moq/pull/9288), a release-only fix), but `main` never got it and shares resolved `initData` instead ([moq-dev/moq#7949](https://github.com/moq-dev/moq/pull/7949)), so the cut drops the bound and a peer-sized catalog parses again. Forward-port the bound?
-  - Forward-port a size bound to `main` before the cut, as its own m2 quest (Recommended) - a catalog is peer-controlled, so it needs a bound by design
-  - Drop it - accept that the shared `initData` makes the bound unnecessary
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ keep `EXPIRED_AUTH_TOKEN` (`0x18`) and `MALFORMED_AUTH_TOKEN` (`0x16`) on every version, and document in the upgrade guide that clients must upgrade to stop redialing on a refused token ([moq-dev/moq#6612](https://github.com/moq-dev/moq/pull/6612)); the upgrade guide now says so (rejected: sending `UNAUTHORIZED` to older clients).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ accept moq-ffi's lost CMAF passthrough and point binding users at `Import::with_cmaf(true)` or `moq import fmp4 --cmaf` (rejected: restoring it in moq-ffi).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ restore libmoq compatibility for [moq-dev/moq#9923](https://github.com/moq-dev/moq/pull/9923) and [moq-dev/moq#9965](https://github.com/moq-dev/moq/pull/9965): `moq_video_encoder_kind`, `MOQ_VIDEO_ENCODER_KIND_*`, `moq_video_encoder_output.kind`, and `moq_datagram.sequence` come back as deprecated aliases, so libmoq stays additive (rejected: accepting both breaks). The libmoq notes say so; the aliases land in their own PR on `main`.
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ `c/moq` and `cpp/moq` each get one "First release" note, and moq-c links to libmoq's guide instead of copying it (rejected: keeping per-change entries).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ document the `Sync` losses of moq-relay's `Cache`, `cluster::Options`, and `auth::Lease`, and the `UnwindSafe` losses (moq-tokio, moq-mux, moq-audio, moq-transcode, moq-relay), without restoring them (rejected: folding them into restore-sync).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ mark `moq_mux::container::Read` `#[non_exhaustive]` before the cut, in its own PR on `main` (rejected: leaving it exhaustive).
+- Decided 2026-12-01 (maintainer, /quest-run): ✅ forward-port an MSF catalog size limit to `main` before the cut as an m2 quest, [msf-catalog-limit](/quest/m2/msf-catalog-limit.md) (rejected: m3 after the cut).
 
 ## Required
 

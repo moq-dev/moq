@@ -769,11 +769,11 @@ moq-auth still reads `foo/**` and `**` in tokens and grants as their prefixes; s
 - Covered by the Missing note above: #9800, #9251
 - No note needed: #7266 (faster `matches`, no API change), #8962 (added `parts`, `escape`, and `unescape`, never released from moq-pattern; now `moq_net::path`)
 
-## Open decisions
+## Decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- None. No consequential question came up: every correction follows a decision already recorded (BREAKING.md, the quest Plan, or the overturning PR), and api-diff shows no auto-trait loss to restore.
+No open decision came up for these packages.
 
 ## Notes for the cut
 

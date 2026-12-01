@@ -460,7 +460,7 @@ A released node collapsed malformed paths; a 0.22 node refuses them:
 
 #### New close and reset codes ([#6612](https://github.com/moq-dev/moq/pull/6612), [#9848](https://github.com/moq-dev/moq/pull/9848), [#6828](https://github.com/moq-dev/moq/pull/6828))
 
-- A relay refusing an expired token closes the session with `EXPIRED_AUTH_TOKEN` (`0x18`), and an unparseable one with `MALFORMED_AUTH_TOKEN` (`0x16`), where it used `UNAUTHORIZED` (`0x2`). Released Rust and JS clients stop redialing only on `UNAUTHORIZED`, so they keep redialing on their backoff with the refused token until upgraded.
+- A relay refusing an expired token closes the session with `EXPIRED_AUTH_TOKEN` (`0x18`), and an unparseable one with `MALFORMED_AUTH_TOKEN` (`0x16`), where it used `UNAUTHORIZED` (`0x2`). Released Rust and JS clients stop redialing only on `UNAUTHORIZED`, so they keep redialing on their backoff with the refused token until upgraded: upgrade clients to stop it (decided 2026-12-01, keeping the new codes; the upgrade guide says so).
 - A request a 0.22 publisher cannot serve resets its stream with `NOT_SUPPORTED` (`0x30`) instead of `INTERNAL`. A released `@moq/net` reads `0x30` as `NoCapacity`; released Rust reads it as an unknown code.
 - A protocol-less session (no version ALPN) now also negotiates moq-lite-03 to 07 in SETUP. A released `@moq/net` `accept` server stalls a new protocol-less client that offers them until the connect timeout; list only `moq-lite-02` and older on such a client, or upgrade the server.
 
@@ -480,13 +480,11 @@ A released node collapsed malformed paths; a 0.22 node refuses them:
   - auth tokens, grants, and auth HTTP contract (other group): #9251, #7211, #7733
   - e2ee or crypto drafts, unpublished (other group): #8947, #8855, #6665, #6666, #6622, #5876, #5313
 
-## Open decisions
+## Decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-1. A 0.22 relay closes expired or malformed tokens with `EXPIRED_AUTH_TOKEN` (`0x18`) or `MALFORMED_AUTH_TOKEN` (`0x16`) on every version ([#6612](https://github.com/moq-dev/moq/pull/6612)); released Rust and JS clients stop only on `UNAUTHORIZED` (`0x2`), so they keep redialing with a refused token until upgraded.
-   - Keep and document, as the wire note "New close and reset codes" does (Recommended): redials are bounded by backoff, and a per-version mapping would put version branching in the relay's auth path.
-   - Close with `UNAUTHORIZED` on moq-lite before 07: released clients stop at once, at the cost of a per-version mapping inside `moq-net` and losing the expired/malformed distinction for those peers.
+- Keep `EXPIRED_AUTH_TOKEN` (`0x18`) and `MALFORMED_AUTH_TOKEN` (`0x16`) on every version, and document that clients must upgrade to stop redialing on a refused token: the "New close and reset codes" note and [the upgrade guide](/doc/setup/upgrade.md). Rejected: sending `UNAUTHORIZED` (`0x2`) to older clients.
 
 ## Notes for the cut
 

@@ -48,5 +48,5 @@ lands ([e2ee-format](/quest/m3/e2ee-format.md)), so the cut publishes no
 moq-e2ee and writes no section for it; its next release says how to move from
 0.0.25.
 
-Open decisions from this pass are under `## Waiting` in the audit quest. No
+The maintainer decided this pass's open questions on 2026-12-01; each file's `## Decisions` and the audit quest's Plan record them. No
 code block here was compiled; the cut's compile check covers them.

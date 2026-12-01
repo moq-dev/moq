@@ -146,7 +146,7 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
 
 #### Container reads yield `container::Read` ([#5288](https://github.com/moq-dev/moq/pull/5288))
 
-`container::Consumer::read` and `poll_read` yield `container::Read` instead of `Frame`: `Read::Frame { group, frame }`, `Read::Gap { timestamp, duration }` where media was lost, and `Read::End { group, end }` where the publisher declared its media stops. `Consumer::discontinuity()` and `Consumer::end()` are removed; reset decoders on `Read::Gap` and handle the end on `Read::End`. No gap precedes the first item. `Gap::duration` is a `std::time::Duration` (supersedes the `moq_net::Timestamp` type in [#5311](https://github.com/moq-dev/moq/pull/5311)'s Impact).
+`container::Consumer::read` and `poll_read` yield `container::Read` instead of `Frame`: `Read::Frame { group, frame }`, `Read::Gap { timestamp, duration }` where media was lost, and `Read::End { group, end }` where the publisher declared its media stops. `Consumer::discontinuity()` and `Consumer::end()` are removed; reset decoders on `Read::Gap` and handle the end on `Read::End`. No gap precedes the first item. `Read` is `#[non_exhaustive]`, so match it with a wildcard arm. `Gap::duration` is a `std::time::Duration` (supersedes the `moq_net::Timestamp` type in [#5311](https://github.com/moq-dev/moq/pull/5311)'s Impact).
 
 #### A container decode error ends the reader ([#5942](https://github.com/moq-dev/moq/pull/5942))
 
@@ -187,7 +187,7 @@ The `Container` enum (`Legacy`, `Cmaf`, `Loc`) is the opaque `catalog::hang::Wir
 
   > `container::fmp4::Import` is no longer `Sync`; wrap it in a `Mutex` to share it across threads.
 
-  Restoring `Sync` leaves the unwind-safety loss, which follows the delta pass's `UnwindSafe` decision. Note:
+  Restoring `Sync` leaves the unwind-safety loss, which is documented, not restored (decided 2026-12-01). Note:
 
   > `container::fmp4::Import` is no longer `UnwindSafe`; wrap it in `std::panic::AssertUnwindSafe` to move it across `catch_unwind`.
 - fMP4, MKV, H.264, and H.265 `Export` lost `UnwindSafe` and `RefUnwindSafe`; FLV `Export` lost `UnwindSafe`. Not from `Source`'s new fields (std `Mutex` and atomics, both unwind-safe); inherited from a moq-net reader or the generic catalog stream the export holds. Not worth restoring. Note:
@@ -698,19 +698,13 @@ hang-04 is not a drop-in for a hang-03 peer. Upgrade publishers and readers toge
 - **Catalog timing**: a 0.22 catalog track is timed in milliseconds with a 30 s max age, and each frame's timestamp is when it takes effect. A release reader reads the newest as before.
 - **Pre-release main builds**: catalogs from main builds between the releases may carry `media`, `identity`, `instance`, video `warmup`, `contributions`, or a root `m2ts`; none is hang-04, and a 0.22 reader ignores them. Upgrade those publishers.
 
-## Open decisions
+## Decisions
 
-The two `Sync` restorations below moved to [restore-sync](/quest/m3/release/restore-sync.md), under the audit Plan's rule to restore accidental losses; `container::Read` is listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md).
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- `moq-mux` `container::fmp4::Import` lost `Sync` (and `UnwindSafe`/`RefUnwindSafe`) by accident in [#6250](https://github.com/moq-dev/moq/pull/6250): its tracks now hold a `container::Producer`, whose `Box<dyn Rendition<R>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). The MKV, FLV, and TS importers and moq-hls `Import` are `!Sync` for the same reason.
-  - Require `Send + Sync` on `Rendition<R>` (Recommended): restores `Sync` on `fmp4::Import`, `container::Producer`, the other importers, and moq-hls `Import` with no API change, and the cut drops the note.
-  - Keep it and ship the `Mutex` note in moq-mux's Auto-trait changes: no code change, but a caller sharing an importer by `&` across threads breaks.
-- moq-json `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` lost `Sync` (and `RefUnwindSafe`) by accident in [#5941](https://github.com/moq-dev/moq/pull/5941)'s `RefCell<strict::Scratch>` duplicate-key scratch; every method using it already takes `&mut self`.
-  - Restore it (Recommended): hold a plain `Scratch` in those two decoders and give `strict::check` a `&mut Scratch` path. No API change, and the cut drops the "not `Sync`" note.
-  - Keep it and ship the note in moq-json's Auto-trait changes: costs nothing now, but a caller sharing a reader by `&` across threads breaks; the snapshot types stay `!Sync` either way.
-- moq-mux `container::Read` (`rs/moq-mux/src/container/mod.rs:61`), new since 0.10.25 and returned by every container read, is not `#[non_exhaustive]`, against `rs/AGENTS.md`'s rule for returned item types; adding a variant after 0.22 would be breaking.
-  - Mark it `#[non_exhaustive]` before the cut (Recommended): free now, since no release had it, and the moq-mux `container::Read` note gains "match with a wildcard arm".
-  - Leave it exhaustive: callers match without a wildcard, but the next variant needs a breaking release.
+- `Sync` losses in moq-mux, moq-hls (through moq-mux), and moq-json are accidental and restored by [restore-sync](/quest/m3/release/restore-sync.md); ship their "not `Sync`" notes only if it does not land. Their unwind-safety losses are documented, not restored.
+- `container::Read` is marked `#[non_exhaustive]` before the cut; its note above says to match with a wildcard arm.
+- The MSF catalog size limit is forward-ported in [msf-catalog-limit](/quest/m2/msf-catalog-limit.md).
 
 ## Notes for the cut
 
@@ -735,6 +729,6 @@ The two `Sync` restorations below moved to [restore-sync](/quest/m3/release/rest
   - [#9550](https://github.com/moq-dev/moq/pull/9550)'s Impact lists moq-json among crates losing `abort_unwanted`; it was added by [#8906](https://github.com/moq-dev/moq/pull/8906) after 0.5.22, so moq-json's guide gets nothing from either.
   - The retired packages have no guide on `main`. Put their four notes in moq-net's and `@moq/net`'s 0.22 sections (the replacement API lives there), under a "Retired packages" heading beside `moq-pattern`/`@moq/pattern`, and point moq-json's and `@moq/json`'s compression entries at them.
   - `moq_json::bench::{diff, Diff}` exists behind the `bench` feature as test support; don't offer it as the replacement for the removed `moq_json::diff`.
-- moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses parses on 0.22. No API change and no note; the delta pass should confirm dropping the bound is intended.
+- moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses would parse on 0.22. Decided 2026-12-01: forward-port a catalog size limit before the cut, in [msf-catalog-limit](/quest/m2/msf-catalog-limit.md); no note, since the limit matches release.
 - moq-archive stays on the experimental 0.0.x line, so its section heading uses the next 0.0.x version, not 0.22.
 - moq-loc and @moq/loc: `## Unreleased` in moq-loc is empty; the cut writes the Missing note above (from #9924's Impact).

@@ -69,6 +69,13 @@ These land with the next breaking release.
   dropped drafts to draft 18, 20, or 22, or a moq-lite version, so they can
   still connect.
 
+- **Refused tokens close with their own codes** (#6612). A relay closes a
+  session whose token expired with `EXPIRED_AUTH_TOKEN` (`0x18`) and one it
+  cannot parse with `MALFORMED_AUTH_TOKEN` (`0x16`), instead of `UNAUTHORIZED`
+  (`0x2`). Released clients stop redialing only on `UNAUTHORIZED`, so until
+  they are upgraded they keep redialing on their backoff with the refused
+  token. Upgrade clients to stop it.
+
 - **WebSocket needs a QMux subprotocol** (#6231). Relays answer a WebSocket
   upgrade that offers no `qmux-NN` subprotocol with 400 instead of falling back
   to the legacy `webtransport` format, so upgrade such clients before relays.

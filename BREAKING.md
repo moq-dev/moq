@@ -247,7 +247,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `kio::waiter::Hold` (`Send` + `Sync`): intentional (holds `!Send` thread-local waiter registration).
   - `moq-nvenc`: `RegisteredResource`, `Buffer`, `Submission`, `Bitstream` (`#9363` CUDA context soundness fix; intentional).
   - `moq-vaapi`: `_VAImage`, `_VAImageFormat` (a cargo-semver-checks false positive: `#8921` hid the underscore names behind aliases).
-- **`Sync` lost** (verified 2026-11-30: [restore-sync](/quest/m3/release/restore-sync.md) restores the accidental moq-json, moq-mux, moq-hls, and moq-video losses; the moq-relay losses and the `UnwindSafe` losses below are a Waiting decision in [migrate-audit](/quest/m3/release/migrate-audit.md)):
+- **`Sync` lost** (verified 2026-11-30: [restore-sync](/quest/m3/release/restore-sync.md) restores the accidental moq-json, moq-mux, moq-hls, and moq-video losses; the moq-relay losses and the `UnwindSafe` losses below are documented, not restored (maintainer, 2026-12-01)):
   - `moq-json`: `window::{Group, Consumer, Decoder}`, `stream::{Consumer, Decoder}`.
   - `moq-mux`: `container::fmp4::Import`.
   - `moq-hls`: `Import`.

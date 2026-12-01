@@ -263,7 +263,7 @@ moq-video no longer reads `MOQ_VAAPI_DEVICE`, `MOQ_V4L2_ENCODER`, or `MOQ_V4L2_D
 
 ### Auto-trait changes
 
-- `decode::Consumer` lost `Sync`: since [#8857](https://github.com/moq-dev/moq/pull/8857) it keeps an in-flight read as a `Pin<Box<dyn Future + Send>>` so a cancelled `read()` resumes. Accidental: nothing needs `&Consumer` shared across threads to be unsound, and 0.1.24 was `Sync`. See Waiting. If it is not restored, the note is:
+- `decode::Consumer` lost `Sync`: since [#8857](https://github.com/moq-dev/moq/pull/8857) it keeps an in-flight read as a `Pin<Box<dyn Future + Send>>` so a cancelled `read()` resumes. Accidental: nothing needs `&Consumer` shared across threads to be unsound, and 0.1.24 was `Sync`. [restore-sync](/quest/m3/release/restore-sync.md) restores it. If it does not land, the note is:
   > `decode::Consumer` is no longer `Sync`. It is still `Send`; to share one between threads, wrap it in a `Mutex`.
 
 ### Disposition
@@ -790,9 +790,12 @@ None.
 
 - No note needed (private, unpublished): #9921, #8296, #8088, #8078, #6906, #6477.
 
-## Open decisions
+## Decisions
 
-The moq-video `decode::Consumer` `Sync` loss ([#8857](https://github.com/moq-dev/moq/pull/8857)) is accidental: the boxed read step is only touched through `&mut self`. It moved to [restore-sync](/quest/m3/release/restore-sync.md), under the audit Plan's rule to restore accidental losses.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
+
+- The moq-video `decode::Consumer` `Sync` loss ([#8857](https://github.com/moq-dev/moq/pull/8857)) is accidental and restored by [restore-sync](/quest/m3/release/restore-sync.md).
+- The unwind-safety losses in moq-audio and moq-transcode are documented, not restored, with the notes above.
 
 ## Notes for the cut
 

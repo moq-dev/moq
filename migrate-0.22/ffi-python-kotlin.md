@@ -665,19 +665,13 @@ Not in this package's input list, but #9954's Impact covers every SDK on `moq-ff
 - Covered by its Impact (behavior; the cut copies its Kotlin line): #9847 (reads past a failed group), #9550 (dropping an unwatched producer ends its track cleanly; its `abort_unwanted` removal nets out the two PRs that added it, listed below), #9529 (held groups arrive in Group Order)
 - No note needed: #9251 (grants are prefixes; signatures unchanged), #9196 (docs), #9029 (sockets never shipped; see the "Socket sessions" correction), #8906 (`abort_unwanted` added and removed on `main`), #8897 (`abort_unwanted` added and removed on `main`), #8853 (qlog support check added and removed on `main`), #8838 (`RouteInfo.rtt` added and removed on `main`), #8772 (sockets), #8516 (credential handles are new), #8458 (`RouteInfo.rtt` added and removed on `main`), #8366 (`instance` never shipped; it is `identity`), #8303 (wrapper internals), #8266 (Rust names), #8204 (`main`-only anchor), #8115 (sockets), #7883 (sockets; IETF starts), #7753 (tests), #7699 (`lower` is new), #7484 (captures added and removed on `main`), #7029 (additive rate control), #6994 (takeover behavior, in the listing entry), #6834 (token handles are new), #6744 (Rust/JS exports), #6624 (guide fixes), #6597 (additive JSON window), #6519 (ranges refuse what the wire drops, behavior), #6517 (media crates), #6465 (ranges start at a frame 0, behavior), #6177 (tokens are new), #6091 (docs; the "Rebuild the matching raw bindings" entry is dropped), #6052 (C package), #5559 (additive timebase), #5356 (additive media group decode), #4916 (`main`-only Live marker), #8984 (its "`Delay.min` is also the hole wait" is superseded: since #9265 the max is how long a missing group is waited for)
 
-## Open decisions
+## Decisions
 
-Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
+Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-1. The BRIEF says to skip #9919, #9920, #9923, #9924, #9930, and #9970 as unmerged, but all six are merged on HEAD, and #9920, #9923, and #9970 reshape the final API of every package here (servers, video producers, error variants, zero refusals).
-   - Recommended: keep them in this audit, as the corrections above do, so the guides describe what 0.22 ships.
-   - Leave them to the later delta pass, and strip their effects from the corrections above.
-2. The bindings lost CMAF passthrough: [#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 import unwrap to Legacy and added `MoqContainerFormat::Cmaf` to keep CMAF, then [#6449](https://github.com/moq-dev/moq/pull/6449) removed it again. A 0.4.28 or 0.5 binding user who republished CMAF fragments now has no way to do so from moq-ffi, Python, or Kotlin.
-   - Recommended: accept it and document it, as the corrections do (point at the Rust importer and the `moq` CLI); add a passthrough selector later only if a binding user asks.
-   - Restore a CMAF passthrough selector in moq-ffi before the cut.
-3. The Python and Kotlin `## Unreleased` sections need about 60 rewrites each, and most entries describe `main`-only steps. Should the cut apply them entry by entry, or rewrite each wrapper guide from the 0.5 source?
-   - Recommended: rewrite each wrapper's 0.22 section from the corrected entries above, ordered by area (connect, publish, subscribe, media, JSON, errors), and drop the `main` history. That is cheaper to check than 60 patches.
-   - Apply the corrections in place, keeping the current order.
+- moq-ffi's lost CMAF passthrough is accepted: the notes point at `Import::with_cmaf(true)` and `moq import fmp4 --cmaf`. Rejected: restoring it in moq-ffi.
+- Agent: #9919, #9920, #9923, #9924, #9930, and #9970 are audited as landed; they merged before `18ec1af051`.
+- Agent: the Python and Kotlin 0.22 sections are rewritten from the corrected entries, grouped by area, rather than patched entry by entry.
 
 ## Notes for the cut
 
