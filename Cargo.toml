@@ -42,7 +42,6 @@ default-members = [
     "rs/moq-net",
     "rs/moq-net-tests",
     "rs/moq-mux",
-    "rs/moq-nvenc",
     "rs/moq-relay",
     "rs/moq-rtmp",
     "rs/moq-rtsp",
@@ -129,6 +128,9 @@ kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
+# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
+# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
+kodecs-nvenc = "0.1.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.0"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
@@ -158,10 +160,6 @@ moq-loc = { version = "0.2.19", path = "rs/moq-loc" }
 moq-msf = { version = "0.5.1", path = "rs/moq-msf" }
 moq-mux = { version = "0.10.11", path = "rs/moq-mux" }
 moq-net = { version = "0.3.10", path = "rs/moq-net" }
-# NVENC bindings, forked from ViliamVadocz/nvidia-video-codec-sdk to dlopen the
-# driver at runtime. Compiles on any platform (macOS included) but only actually
-# used by moq-video on Linux.
-moq-nvenc = { version = "0.1.2", path = "rs/moq-nvenc" }
 moq-relay = { version = "0.17.2", path = "rs/moq-relay", default-features = false }
 moq-rtmp = { version = "0.3.11", path = "rs/moq-rtmp" }
 moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }

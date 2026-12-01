@@ -192,7 +192,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`moq-archive` (`0.0.25`, stays on experimental `0.0.x` line)**:
   - Format v2 (`#8932`), `Info` `#[non_exhaustive]` with `Option<Timescale>`, `Error::Moq(moq_net::Error)` (`#9924`). **Justification**: preserves typed network errors and future-proofs `Info`.
 
-### 3.6 Native Media & Transcode (`moq-audio`, `moq-video`, `moq-transcode`, `moq-nvenc`, `moq-vaapi`, `moq-gst`; `moq-v4l` retired as `kodecs-v4l`)
+### 3.6 Native Media & Transcode (`moq-audio`, `moq-video`, `moq-transcode`, `moq-vaapi`, `moq-gst`; `moq-nvenc` retired as `kodecs-nvenc`, `moq-v4l` retired as `kodecs-v4l`)
 
 - **`moq-audio` (`0.1.24` -> `0.22.0`)**:
   - Shared capture (`#7706`), multi-mix bus (`#7726`), optional audio `Kind` + voice silence gating (`#9000`), `#[non_exhaustive]` `playback::Device` and `decode::Read` (`#9797`), compile-trim features dropped (`#8851`).
@@ -202,7 +202,9 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - From `#9923`: `Kind` -> `Backend` (resolves collision with `moq_audio::encode::Kind`), `Error::{Render, Codec}` hold `String` instead of `anyhow::Error`, `decode::Read` `#[non_exhaustive]` with `Duration` gap, `decode::Consumer` gains `max_delay` controls, `Frame::new(ts, surface)` & `Encoded::new(ts, payload, keyframe)`.
 - **`moq-transcode` (`0.1.24` -> `0.22.0`)**:
   - Clockless source catalog mirroring (`#9714`); from `#9923`: `Config` nested under `decoder.*` / `encoder.*` / `resize`, `Error: Clone`, `active::Update: Clone + Debug + #[non_exhaustive]`, `ladder::Error` uses `Rate`.
-- **`moq-nvenc` / `moq-vaapi`** (and `moq-v4l`, now `kodecs-v4l` from moq-dev/kodecs, which gets no 0.22 release):
+- **`moq-nvenc` / `moq-v4l` / `moq-vaapi`**:
+  - `moq-nvenc` left this repository as `kodecs-nvenc` (moq-dev/kodecs), which gets no 0.22 release; its breaks since 0.1.2 (`#9363`, `#8693`, `#8461`) go in the cut's top-level release notes (`migrate-0.22/media-apps.md`), since `kodecs-nvenc`'s `MIGRATE.md` covers `#9363` and `#8693` but not `#8461`, and the cut writes no `moq-nvenc` MIGRATE section.
+  - `moq-v4l` is now `kodecs-v4l` from moq-dev/kodecs, which gets no 0.22 release.
   - Soundness fixes (`#9363`, `#9366`, `#9367`) and API trimming (`#8921`: `moq-vaapi` exports only what `moq-video` uses, explaining its 1,538-line diff of removed raw bindgen items). **Justification**: eliminates UB and massive bindgen leakage.
 - **`moq-gst` (`0.4.28` -> `0.22.0`)**:
   - `tls-disable-verify` -> `connect-tls-insecure` (`#9360`), `encoder` request pad property removed, and `quic-idle-timeout` / `quic-ping-interval` keep their 0 = off / derived spelling, the GStreamer convention, in [moq-dev/moq#9970](https://github.com/moq-dev/moq/pull/9970); migrating from `release`, `quic-keep-alive=0` disabled keep-alives while `quic-ping-interval=0` now derives the PING interval from the idle timeout, so record both the rename and that change in what `0` means (note: `api-diff` reports `unchanged` because GStreamer properties are runtime strings, not Rust symbols).
@@ -253,7 +255,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 - **`Send` lost**:
   - `kio::waiter::Hold` (`Send` + `Sync`): intentional (holds `!Send` thread-local waiter registration).
-  - `moq-nvenc`: `RegisteredResource`, `Buffer`, `Submission`, `Bitstream` (`#9363` CUDA context soundness fix; intentional).
+  - `moq-nvenc` (now `kodecs-nvenc`, no 0.22 release): `RegisteredResource`, `Buffer`, `Submission`, `Bitstream` (`#9363` CUDA context soundness fix; intentional).
   - `moq-vaapi`: `_VAImage`, `_VAImageFormat` (a cargo-semver-checks false positive: `#8921` hid the underscore names behind aliases).
 - **`Sync` lost** (verified 2026-11-30: [restore-sync](/quest/m3/release/restore-sync.md) restores the accidental moq-json, moq-mux, moq-hls, and moq-video losses; the moq-relay losses and the `UnwindSafe` losses below are documented, not restored (maintainer, 2026-12-01)):
   - `moq-json`: `window::{Group, Consumer, Decoder}`, `stream::{Consumer, Decoder}`.
