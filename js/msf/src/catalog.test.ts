@@ -345,3 +345,14 @@ test("refuses malformed Unicode in catalogs", () => {
 	const prefix = new TextEncoder().encode('{"version":1,"extension":"');
 	expect(() => decode(new Uint8Array([...prefix, 0xff, 0x22, 0x7d]))).toThrow();
 });
+
+test("refuses a catalog over 32 MiB before parsing it", () => {
+	const limit = 32 * 1024 * 1024;
+	const prefix = new TextEncoder().encode('{"version":"draft-01","tracks":[]}');
+	const raw = new Uint8Array(limit + 1).fill(0x20);
+	raw.set(prefix);
+	expect(decode(raw.subarray(0, limit))).toEqual({ tracks: [] });
+	// Invalid trailing JSON proves the byte check runs before parsing.
+	raw[limit] = 0x21;
+	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${limit} serialized bytes`);
+});

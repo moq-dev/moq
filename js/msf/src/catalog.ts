@@ -169,8 +169,14 @@ export function encode(catalog: Catalog): Uint8Array {
 	return new TextEncoder().encode(JSON.stringify(wire));
 }
 
-/** Parse and validate a catalog from its JSON wire representation. Throws if invalid. */
+// Mirrors `moq-msf`: a catalog is peer input, so refuse an oversized one before parsing any of it.
+const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
+
+/** Parse and validate a catalog from its JSON wire representation. Throws if invalid or over 32 MiB. */
 export function decode(raw: Uint8Array): Catalog {
+	if (raw.byteLength > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
+	}
 	const root = new Json.Stream.Decoder().decode(raw);
 	const wire = WireCatalogSchema.parse(root);
 
