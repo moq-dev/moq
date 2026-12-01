@@ -55,8 +55,11 @@ doing nothing).
   any name this list misses.
 - crates.io has no deprecation flag: a final patch release whose README and
   description name the replacement is the notice, and `cargo yank` is not
-  used, since it breaks existing lockfile-free builds. npm uses
-  `npm deprecate`.
+  used, since it breaks existing lockfile-free builds. Every such Rust patch
+  (pointer or deprecation) starts from the crate's latest published tag and
+  changes only the patch version, README, and package description, keeping
+  its published API and features so released dependents still build. npm
+  uses `npm deprecate`.
 
 ## Waiting
 
