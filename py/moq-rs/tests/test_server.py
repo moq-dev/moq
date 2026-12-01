@@ -203,28 +203,30 @@ async def test_viewers_watch_update_and_target():
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
         serve_task = asyncio.create_task(server.serve())
         try:
-            async with moq.Client(
-                f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
-                bind="127.0.0.1:0",
-                once=True,
-            ) as client:
-                session = client.session
-                assert session is not None
-                viewers = session.viewers()
-                viewer = viewers.watch(1_000_000)
-                # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
-                assert (viewer.rate() or 0) <= 1_000_000
-                viewer.update(500_000)
-                assert (viewer.rate() or 0) <= 500_000
-                viewers.set_target(0)
-                viewers.set_target(None)
-                # Past what a PROBE target carries: refused.
-                with pytest.raises(moq.Error.OutOfRange):
-                    viewers.watch(2**53)
-                with pytest.raises(moq.Error.OutOfRange):
-                    viewers.set_target(2**53)
-                session.cancel(0)
+            # The body cancels, so the clean exit's drain reports that cancel.
+            with pytest.raises(moq.Error.Cancelled):
+                async with moq.Client(
+                    f"https://{server.local_addr}",
+                    tls=moq.ClientTls(insecure=True),
+                    bind="127.0.0.1:0",
+                    once=True,
+                ) as client:
+                    session = client.session
+                    assert session is not None
+                    viewers = session.viewers()
+                    viewer = viewers.watch(1_000_000)
+                    # Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
+                    assert (viewer.rate() or 0) <= 1_000_000
+                    viewer.update(500_000)
+                    assert (viewer.rate() or 0) <= 500_000
+                    viewers.set_target(0)
+                    viewers.set_target(None)
+                    # Past what a PROBE target carries: refused.
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.watch(2**53)
+                    with pytest.raises(moq.Error.OutOfRange):
+                        viewers.set_target(2**53)
+                    session.cancel(0)
         finally:
             serve_task.cancel()
             try:

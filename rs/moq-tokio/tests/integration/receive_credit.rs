@@ -1452,14 +1452,18 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	let mut group = next_group(&mut sub).await;
 	let mut caught_up = None;
 	let mut lag = Vec::new();
-	while let Some(frame) = kio::clock::timeout(TIMEOUT, group.read_frame())
+	// A lite-06 copy carries no frame timestamps, so match each frame to its send time by
+	// position: the one group's frames arrive in the order they were written.
+	let mut index = 0;
+	while kio::clock::timeout(TIMEOUT, group.read_frame())
 		.await
 		.expect("live frame timed out")
 		.expect("live frame")
+		.is_some()
 	{
 		let now = kio::clock::now();
-		let index = (frame.timestamp.as_millis().unwrap() / LIVE_PERIOD.as_millis()) as usize;
 		let behind = now - sent.lock().unwrap()[index];
+		index += 1;
 		if caught_up.is_none() && behind < PEER_DELAY + LIVE_PERIOD * 2 {
 			caught_up = Some(now - subscribed);
 		}
