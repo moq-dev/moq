@@ -54,6 +54,20 @@ it rejected. The ones this quest builds:
   the route taken at authenticated handshake completion on both sides.
 - ✅ No cargo feature.
 
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)): ✅ seven
+prerequisite quests take everything that can land alone out of this PR
+(rejected: splitting out only the crypto, frame, and endpoint pieces;
+keeping one PR), and the hot-path splits land first, so this PR's 1% check
+measures the many-path route's real cost (rejected: keeping them here). See
+[the epic](/quest/m3/quic-multipath/README.md). Once they land, this PR
+merges `main` and keeps the many-path route (`Conn<Many>`, `PathMap`,
+`Spaces`, `PathFrames`, promotion), the path state machine in
+`multipath.rs` and its hooks in `connection/mod.rs`, the public `path` API
+and config, and the end-to-end, fuzz, and negotiated bench coverage. If the
+1% check then fails, optimize here before landing. An independent outside
+review runs on the result before it is marked ready.
+
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (head
 `b2de74da6`) is this quest's PR and stays it. Its protocol work is reviewed
 and carries over; what changes is where it lives. Its branch predates
@@ -272,6 +286,11 @@ moq-lite change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+
+## Required
+
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others
+- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
 
 ## Related
 
