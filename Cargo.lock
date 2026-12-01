@@ -3702,6 +3702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h264"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.0"
 dependencies = [
@@ -4553,9 +4562,9 @@ dependencies = [
  "crc",
  "ebml-iterable",
  "futures",
- "h264-reader",
  "hang",
  "kio",
+ "kodecs-h264",
  "libc",
  "memchr",
  "moq-json",
@@ -5005,6 +5014,7 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
+ "kodecs-h264",
  "libloading 0.9.1",
  "thiserror 2.0.21",
  "tracing",
@@ -5027,9 +5037,9 @@ dependencies = [
  "dispatch2",
  "fast_image_resize",
  "futures",
- "h264-reader",
  "hang",
  "kio",
+ "kodecs-h264",
  "libc",
  "libloading 0.9.1",
  "libvpx-native-sys",
