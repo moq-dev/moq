@@ -12,8 +12,10 @@ fresh-process run and its printed replay command reproduces it. A failing
 [cluster fault](/quest/m4/cluster-fault-schedules.md) seed then replays
 exactly.
 
-Non-goals: no change to production builds or to code outside the opted-in
-test binary; no rewrite of maps to ordered ones or of `select!` to `biased;`.
+Non-goals: no opt-in machinery (the `getrandom` override, the re-exec) in
+production builds; no rewrite of maps to ordered ones or of `select!` to
+`biased;`. The orders that follow heap addresses, below, do change in every
+build, since no fresh process removes ASLR.
 
 ## Plan
 
@@ -73,9 +75,12 @@ Agent's choices, for the implementer to revisit:
 - The fresh-process runner re-executes the current test binary for one test
   (`std::env::current_exe` with the test's exact name) per case, the first run
   and any shrink step included, passing the seed, `KIO_SIM_SCHEDULE`,
-  `KIO_SIM_PROBE`, and a replica marker. A sweep may set the schedule and
-  probe, so a replay with the seed alone can run a different schedule; the
-  printed replay command carries all of them.
+  `KIO_SIM_PROBE`, the case's concrete input, and a replica marker. A sweep
+  may set the schedule and probe, so a replay with the seed alone can run a
+  different schedule, and a shrink step keeps the seed while changing the
+  input (a proptest candidate that drops a fault), so the seed alone names
+  the wrong case. The input goes to the child serialized (in a file or the
+  environment), and the printed replay command carries all of them.
 - To prove replay, a replayed case runs as two such processes at once and
   compares a trace each writes. kio supplies the schedule trace itself (each
   poll and wake by per-run task id, with spawn locations for diagnostics,
