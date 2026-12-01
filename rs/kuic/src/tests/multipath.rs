@@ -187,7 +187,7 @@ fn one_rtt_ahead_of_the_finished_waits_for_the_route() {
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.read().unwrap();
 	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
-	let _ = chunks.finalize();
+	chunks.finalize();
 }
 
 /// A close queued while the Finished is outstanding ends the connection whichever end queued it:
@@ -254,7 +254,7 @@ fn route_changes_after_a_retry() {
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.read().unwrap();
 	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if &chunk.bytes[..] == b"after retry");
-	let _ = chunks.finalize();
+	chunks.finalize();
 }
 
 /// Each path ID either end may open gets one connection ID of this end's, which RFC 10069

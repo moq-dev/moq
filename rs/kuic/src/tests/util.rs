@@ -405,6 +405,10 @@ impl Pair {
 }
 
 /// A datagram the endpoint routed to a connection, on path 0 or another
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a test queue holding each event as the endpoint returned it"
+)]
 enum Routed {
 	Event(ConnectionEvent),
 	Path(crate::PathEvent),
