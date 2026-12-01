@@ -37,9 +37,10 @@ name: Nightly
 # `ClaimVectors.agda`, is checked current by every PR's tests; the proof itself only changes when the
 # rule does, which review checks.
 #
-# `kio-verify` proves kio's log (rs/kio/src/log.rs) with Verus, about half a
-# minute. The proof only fails on a change to the log's ordering, which review
-# checks (see rs/kio/AGENTS.md).
+# `kio-verify` runs the Verus proofs: kio's log (rs/kio/src/log.rs) and moq-net's
+# timestamp arithmetic (rs/moq-net/src/model/time.rs, src/lite/group.rs), about a
+# minute. A proof only fails on a change to the code it covers, which review checks
+# (see rs/kio/AGENTS.md and rs/moq-net/AGENTS.md).
 #
 # `quic-interop` runs kuic against other QUIC stacks through the QUIC
 # Interop Runner, an hour of simulated links per peer, which only a kuic
@@ -587,7 +588,7 @@ jobs:
         run: nix shell --inputs-from . nixpkgs#just --command just test route-proof
 
   kio-verify:
-    name: kio log proof (Verus)
+    name: Verus proofs
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:

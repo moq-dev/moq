@@ -126,8 +126,19 @@ Changes on top of the upstream commit, besides the renames:
 - **Congestion waits** (`PathStats::cwnd_blocked`, `PathStats::pacing_blocked`): the time data ready to send waited on a full congestion window, or on the pacer, accrued whenever the connection is driven and ended once the window has room or the pacer's deadline passes, whether or not a transmit follows, so a sender can tell a congestion-limited path from an idle one. A held bandwidth probe resends data already in flight, so it is not one. Not offered upstream: quinn reports no such time.
 - **Inherited bug fixes** from the [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707) audit, not yet offered upstream: `Assembler` compaction drops bytes already read and `truncate` lowers its end; `CONNECTION_CLOSE` reasons truncate by the header's exact width and never underflow a small budget; a long header's length or token length past `usize` fails decode on 32-bit targets instead of wrapping; `BloomTokenLog` computes its k number for each half-sized filter and starts a fresh period at the triggering token's issue, so a valid token issued just before it is not refused; an expiring CID batch waits for the peer to retire the previous Retire Prior To instead of being dropped; and a peer's stream past the last announced `MAX_STREAMS` is a `STREAM_LIMIT_ERROR` even after the local limit rose.
 - **MTU search stays above its confirmed size**: once a probe size is lost three times, the search probes only sizes between the largest acknowledged one and the lost one, and ends when none remain (or, as before, when the next step is under `minimum_change`). quinn's search with an `mtu::Config::minimum_change` of 1 or 2 re-probes the size it already confirmed, and with 1, losing that, probes and can adopt one below it, under the `min_mtu` floor. Not offered upstream yet.
+- **Routes** (`connection/route.rs`, `connection/forward.rs`): quinn's `Connection` is `Conn<R: Route>`, compiled once per route, behind a public `Connection` that holds one and forwards each public method to it. `Datagrams` borrows the connection's fields rather than the connection, so no public handle names a route. A ported fix applies to `impl<R: Route> Conn<R>` as it would to quinn's `impl Connection`; a new public method also needs its forward in `forward.rs`, with its documentation there. See [Routes](#routes).
 
 Recheck the BBR3 changes when porting quinn#2481 updates, or if it merges, and the BBR3 reference heads above at each sync.
+
+### Routes
+
+A route is a compiled copy of the connection: `Conn<One>`, the one-path route, is the only one today, and multipath is planned as the second.
+What only a route needs lives behind its `Route` type, so another route's state costs it nothing, and `connection::route`'s test pins the one-path route's layout.
+
+1. Each route costs every other in inlining, instruction cache, code size, and a run of the counted suites. Only an extension that changes what every packet carries or keeps, as multipath's per-path packet numbers do, earns one, and only when a count shows its run-time tests cannot stay.
+2. A cold-path extension stays outside routes, as `RESET_STREAM_AT` does: a frame arm, a transport parameter, a field nothing reads per packet.
+3. An extension that taps every packet without changing the layout is measured before it is placed. A forward error correction experiment cost connections that never used it 1.0% to 1.9% as run-time tests and 1.1% to 2.4% as a hook object, and nothing once compiled out of a route. Its transport parameter only offered to receive, so neither end knew from the handshake whether it would be used: an extension that earns a route settles that in the handshake, in each direction.
+4. A route never makes another slower: the PR that adds one counts every route, instructions on the full counted suites and hardware counters, against its merge-base.
 
 ### ACK frequency
 
