@@ -44,7 +44,7 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::{Error, Frame, I420};
@@ -75,6 +75,10 @@ const KEY_MAX_B_FRAMES: &str = "max-bframes";
 const KEY_PRIORITY: &str = "priority";
 const KEY_REQUEST_SYNC_FRAME: &str = "request-sync";
 const KEY_VIDEO_BITRATE: &str = "video-bitrate";
+/// `KEY_VIDEO_QP_MIN` and `KEY_VIDEO_QP_MAX`, Android 12 (API 31): bounds on
+/// every frame type's quantizer. An older device ignores keys it does not know.
+const KEY_VIDEO_QP_MIN: &str = "video-qp-min";
+const KEY_VIDEO_QP_MAX: &str = "video-qp-max";
 
 /// `COLOR_FormatYUV420SemiPlanar`: NV12, a full-size luma plane followed by one
 /// interleaved chroma plane. The one raw format every MediaCodec encoder
@@ -156,6 +160,8 @@ pub(crate) struct MediaCodec {
 	keyframe_pending: bool,
 	/// Access units the codec handed back and `receive` has not popped yet.
 	ready: VecDeque<Encoded>,
+	/// The quantizer bounds requested in `format`, for [`Applied`].
+	qp: Qp,
 }
 
 /// Where the encoder is between opening and the end of its stream.
@@ -217,6 +223,7 @@ impl MediaCodec {
 			frame_index: 0,
 			keyframe_pending: false,
 			ready: VecDeque::new(),
+			qp: config.qp,
 		}))
 	}
 
@@ -495,7 +502,15 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
-		Applied::unconfirmed("low-latency and no-B-frame hints requested, unconfirmed; CBR")
+		let qp = match (self.qp.min, self.qp.max) {
+			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
+			(Some(min), None) => format!(", QP floor {min} requested"),
+			(None, Some(max)) => format!(", QP ceiling {max} requested"),
+			(None, None) => String::new(),
+		};
+		Applied::unconfirmed(format!(
+			"low-latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
+		))
 	}
 }
 
@@ -543,6 +558,14 @@ fn encoder_format(config: &Config, mime: &str) -> Result<MediaFormat, Error> {
 	format.set_i32(KEY_LATENCY, 1);
 	format.set_i32(KEY_LOW_LATENCY, 1);
 	format.set_i32(KEY_MAX_B_FRAMES, 0);
+	// Quantizer bounds are requests too: a codec may ignore them, and none
+	// reports whether it did.
+	if let Some(min) = config.qp.min {
+		format.set_i32(KEY_VIDEO_QP_MIN, min.into());
+	}
+	if let Some(max) = config.qp.max {
+		format.set_i32(KEY_VIDEO_QP_MAX, max.into());
+	}
 
 	// State the color space so the encoder writes it into the bitstream's VUI and
 	// a decoder doesn't fall back to guessing it from the frame height. A color
@@ -771,6 +794,45 @@ mod tests {
 
 		// Nothing outstanding: repeat rather than jump back to zero.
 		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
+	}
+
+	/// The format asks for exactly the bounds the config sets, and for none
+	/// when it sets none, so the codec keeps its own.
+	#[test]
+	fn the_qp_bounds_reach_the_format() {
+		for qp in [
+			Qp::default(),
+			Qp::default().with_min(24),
+			Qp::default().with_max(34),
+			Qp::default().with_min(24).with_max(34),
+		] {
+			let config = Config {
+				qp,
+				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let format = encoder_format(&config, MIME_H264).unwrap();
+			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), qp.min.map(i32::from), "{qp:?}");
+			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
+		}
+	}
+
+	/// A ceiling sharpens a still, detailed picture's periodic keyframe on a
+	/// codec that honors it. Reported rather than asserted: the bounds are
+	/// requests a codec may ignore.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn a_qp_ceiling_requests_a_sharper_keyframe() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let (held, _) = still_keyframe(&at(Qp::default())).expect("a MediaCodec encoder");
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).expect("a MediaCodec encoder");
+		assert!(controls.contains("QP ceiling 34 requested"), "{controls}");
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 requested");
 	}
 
 	#[test]

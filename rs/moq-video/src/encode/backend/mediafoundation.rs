@@ -17,8 +17,10 @@
 //! [`Applied`]. An MFT that lists peak-constrained VBR runs it with the bitrate
 //! as both the mean and the leaky bucket's drain rate, so a busy scene is held
 //! to the cap; any other runs CBR at the cap. Either way a quantizer floor
-//! ([`MIN_QP`]), where the MFT supports one, is the quality: a calm scene the
-//! floor already codes cleanly spends less than the cap. Microsoft's own H.265
+//! ([`MIN_QP`] unless [`Config::qp`] sets another), where the MFT supports one,
+//! is the quality: a calm scene the floor already codes cleanly spends less
+//! than the cap. A ceiling, where [`Config::qp`] sets one and the MFT supports
+//! it, bounds how coarse a frame the cap squeezes can get. Microsoft's own H.265
 //! MFT, for one, runs CBR when asked for a mode it lacks, so what the MFT lists
 //! decides, not whether setting the mode succeeds.
 
@@ -33,12 +35,12 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
 	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-	CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer,
-	IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-	METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-	MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-	MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-	MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
+	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
+	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+	MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
 	MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
 	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -54,7 +56,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
@@ -73,7 +75,7 @@ const HNS_PER_SEC: i64 = 10_000_000;
 /// a 720p30 talking head at VMAF 95, the usual mark for transparent, on the
 /// Intel and AMD encoders measured through VA-API (`moq_vaapi`'s `MIN_QP`).
 /// The same silicon sits behind their Media Foundation MFTs.
-const MIN_QP: u32 = 24;
+const MIN_QP: u8 = 24;
 
 /// The rate controller's buffer, in frames of the bitrate. A second of buffer
 /// lets a busy second after a still one run that much over the cap; three
@@ -166,7 +168,7 @@ impl MediaFoundation {
 		let codec_api = transform
 			.cast::<ICodecAPI>()
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
-		let rate = Rate::probe(&codec_api);
+		let rate = Rate::probe(&codec_api, config.qp);
 
 		tracing::info!(
 			encoder = NAME,
@@ -281,8 +283,11 @@ impl MediaFoundation {
 		};
 		self.require(&CODECAPI_AVEncCommonRateControlMode, mode.0 as u32, "rate control mode")?;
 		self.set_rate(self.bitrate, None)?;
-		if self.rate.floor {
-			self.require(&CODECAPI_AVEncVideoMinQP, MIN_QP, "quantizer floor")?;
+		if let Some(floor) = self.rate.floor {
+			self.require(&CODECAPI_AVEncVideoMinQP, u32::from(floor), "quantizer floor")?;
+		}
+		if let Ceiling::Set(ceiling) = self.rate.ceiling {
+			self.require(&CODECAPI_AVEncVideoMaxQP, u32::from(ceiling), "quantizer ceiling")?;
 		}
 		Ok(())
 	}
@@ -837,11 +842,25 @@ impl Backend for MediaFoundation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rate {
 	mode: Mode,
-	/// Whether the MFT supports a quantizer floor, set at [`MIN_QP`].
-	floor: bool,
+	/// The quantizer floor, [`MIN_QP`] unless [`Config::qp`] sets another, or
+	/// `None` when the MFT supports none.
+	floor: Option<u8>,
 	/// Whether the MFT supports sizing the buffer, set at [`BUFFER_FRAMES`];
 	/// otherwise it keeps its own.
 	buffer: bool,
+	/// The quantizer ceiling [`Config::qp`] asked for.
+	ceiling: Ceiling,
+}
+
+/// The quantizer ceiling, settled at open against what the MFT supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ceiling {
+	/// None asked for, so the rate control goes as coarse as the cap needs.
+	Unset,
+	/// Set at this quantizer.
+	Set(u8),
+	/// Asked for, but the MFT supports none.
+	Unsupported,
 }
 
 /// One of the codec properties `set_rate` moves with the bitrate.
@@ -863,13 +882,20 @@ enum Mode {
 }
 
 impl Rate {
-	/// Read what the MFT advertises; nothing is set until the stream starts.
-	fn probe(codec_api: &ICodecAPI) -> Self {
+	/// Read what the MFT advertises, and settle the quantizer bounds `qp` asks
+	/// for against it; nothing is set until the stream starts.
+	fn probe(codec_api: &ICodecAPI, qp: Qp) -> Self {
 		let capped = rate_modes(codec_api).contains(&(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
+		let (min, max) = qp.resolve(MIN_QP);
 		Self {
 			mode: if capped { Mode::Capped } else { Mode::Constant },
-			floor: supports(codec_api, &CODECAPI_AVEncVideoMinQP),
+			floor: supports(codec_api, &CODECAPI_AVEncVideoMinQP).then_some(min),
 			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+			ceiling: match qp.max {
+				None => Ceiling::Unset,
+				Some(_) if supports(codec_api, &CODECAPI_AVEncVideoMaxQP) => Ceiling::Set(max),
+				Some(_) => Ceiling::Unsupported,
+			},
 		}
 	}
 }
@@ -886,9 +912,13 @@ impl std::fmt::Display for Rate {
 			Mode::Capped => f.write_str("peak-constrained VBR at the cap")?,
 			Mode::Constant => f.write_str("CBR at the cap")?,
 		}
-		match self.floor {
-			true => write!(f, ", QP floor {MIN_QP}")?,
-			false => f.write_str(", no QP floor")?,
+		match (self.floor, self.ceiling) {
+			(Some(floor), Ceiling::Set(ceiling)) => write!(f, ", QP {floor}-{ceiling}")?,
+			(Some(floor), Ceiling::Unset) => write!(f, ", QP {floor}-{}", Qp::LIMIT)?,
+			(Some(floor), Ceiling::Unsupported) => write!(f, ", QP {floor}-{}, no QP ceiling", Qp::LIMIT)?,
+			(None, Ceiling::Set(ceiling)) => write!(f, ", no QP floor, QP ceiling {ceiling}")?,
+			(None, Ceiling::Unset) => f.write_str(", no QP floor")?,
+			(None, Ceiling::Unsupported) => f.write_str(", no QP floor or ceiling")?,
 		}
 		match self.buffer {
 			true => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
@@ -1070,7 +1100,70 @@ mod tests {
 	fn advertised(codec: Codec) -> Option<Rate> {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?, Qp::default()))
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to a few frames of
+	/// the cap, which an NVIDIA RTX 500's MFT meets with a quantizer so coarse
+	/// the picture blurs (11 KB at 13 dB PSNR, against 37 dB for the frames
+	/// before it). A ceiling keeps it sharp by spending past the cap instead.
+	/// Skips without a hardware MFT, or one without a ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		// The ceiling took as `QP <floor>-34`, or `QP ceiling 34` on an MFT
+		// without a floor.
+		if !controls.contains("-34,") && !controls.contains("ceiling 34,") {
+			eprintln!("skipping: the MFT has no quantizer ceiling ({controls})");
+			return;
+		}
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+		assert!(
+			sharp > 3 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
+	}
+
+	/// The floor still holds a calm scene under a generous cap when a ceiling
+	/// is set too. Skips without a hardware MFT, or one without a floor; on one
+	/// without a ceiling it checks the floor alone.
+	#[test]
+	fn the_qp_floor_holds_under_a_ceiling() {
+		for codec in [Codec::H264, Codec::H265] {
+			let Some(rate) = advertised(codec) else {
+				eprintln!("skipping: no hardware {codec:?} MFT");
+				continue;
+			};
+			if rate.floor.is_none() {
+				eprintln!("skipping: the {codec:?} MFT has no quantizer floor ({rate})");
+				continue;
+			}
+			let at = |qp| Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(8_000_000)),
+				codec,
+				join: std::time::Duration::from_secs(10),
+				qp,
+				..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let floored = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None).unwrap();
+			let unfloored = spend(&at(Qp::default().with_min(10).with_max(40)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
+			);
+		}
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the
@@ -1102,7 +1195,7 @@ mod tests {
 
 			let calm = spend(&at(8_000_000), Scene::Calm, None).unwrap();
 			eprintln!("{codec:?} calm under 8 Mbit/s: {calm:?}");
-			if rate.floor {
+			if rate.floor.is_some() {
 				assert!(
 					calm.mean < 8_000_000 / 3,
 					"{codec:?}: a calm scene filled the cap: {calm:?}"

@@ -19,5 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `Image` is read-only (`AsRef` only); write through `ImageMut::create_uninitialized(&mut surface, format)` and finish with `put`. `Image::derive_from` borrows its surface mutably, since the view is the surface's own memory, and `Picture::derive_image` is gone.
 - **Breaking:** `encode::Config::gop` is a `NonZeroU32`, and `Encoder::new` refuses an odd or empty frame size.
+- **Breaking:** `encode::Config::qp` sets the quantizer range the rate controller picks from, `MIN_QP..=MAX_QP` (24 to 51, now public) by default, and `Encoder::new` refuses a range past 51, an empty one, or one ending at 0, which libva reads as no ceiling. Build the config with `Config::new` and struct update syntax to pick up the default.
 - Moved into [moq-dev/moq](https://github.com/moq-dev/moq) from [moq-dev/vaapi](https://github.com/moq-dev/vaapi), whose history covers 0.2.1 and earlier.
 - Logs through `tracing` instead of `log`.

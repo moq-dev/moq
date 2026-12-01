@@ -34,6 +34,7 @@
 //! one.
 
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -61,7 +62,7 @@ use kodecs_h264::{
 
 mod h265;
 
-/// Quantizer bounds for the rate controller.
+/// The default quantizer floor, the start of [`Config::qp`].
 ///
 /// The floor is the quality: the rate controller holds the stream to
 /// [`Config::bitrate`], and a calm scene the floor already codes cleanly spends
@@ -70,12 +71,17 @@ mod h265;
 /// transparent, on both iHD (Arrow Lake: 95.8 at 2.9 Mbit/s under a 4 Mbit/s
 /// cap, H.265 95.7 at 1.6 under 2.8) and radeonsi (RX 9070: 95.4 at 1.7, H.265
 /// 95.4 at 1.5). It also keeps an IDR on easy content from taking a large share
-/// of the rate. The ceiling is the codecs' own: iHD and radeonsi both honor it,
-/// so a lower one sets a smallest picture, and a stream asked for less
-/// overshoots its rate several times over. A lower ceiling does steady iHD's
-/// H.264 IDRs, but under congestion missing the rate costs more than that.
-const MIN_QP: u8 = 24;
-const MAX_QP: u8 = 51;
+/// of the rate.
+pub const MIN_QP: u8 = 24;
+/// The coarsest quantizer H.264 and H.265 define, the default ceiling and the
+/// end of [`Config::qp`].
+///
+/// iHD and radeonsi both honor the ceiling, so a lower one sets a smallest
+/// picture, and a stream asked for less overshoots its rate several times
+/// over. A lower ceiling does steady iHD's H.264 IDRs and keeps a still,
+/// detailed scene's IDRs sharp, but under congestion missing the rate can cost
+/// more than that.
+pub const MAX_QP: u8 = 51;
 /// The HRD buffer, in frames of the bitrate, sent with every picture. The
 /// driver's own default is a second of the rate, which let a second of high
 /// motion run half again over the bitrate on radeonsi. It is also what a still
@@ -103,6 +109,12 @@ pub struct Config {
 	pub bitrate: u32,
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
+	/// The quantizers the rate controller may pick between, from the finest to
+	/// the coarsest, [`MIN_QP`] to [`MAX_QP`] unless set. A frame the bitrate
+	/// cannot code at the ceiling spends past the bitrate instead.
+	/// [`Encoder::new`] refuses a range past [`MAX_QP`], an empty one, and a
+	/// ceiling of 0, which libva reads as no ceiling at all.
+	pub qp: RangeInclusive<u8>,
 	/// DRM render node to open (e.g. `/dev/dri/renderD128`).
 	///
 	/// `None`, the default, opens the first node whose driver can encode
@@ -126,6 +138,7 @@ impl Config {
 			framerate,
 			bitrate,
 			gop,
+			qp: MIN_QP..=MAX_QP,
 			device: None,
 			color: Color::infer(height),
 		}
@@ -270,7 +283,8 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// Fails when the frame size is zero or odd, when libva cannot be loaded, when the named node cannot be opened
+	/// Fails when the frame size is zero or odd, when [`Config::qp`] is empty,
+	/// past [`MAX_QP`] or ends at 0, when libva cannot be loaded, when the named node cannot be opened
 	/// or does not encode the codec (a named node is never swapped for
 	/// another), when no node encodes it, and when the driver refuses the
 	/// session or, for H.265, requires a coding tool this encoder does not write
@@ -279,6 +293,13 @@ impl Encoder {
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
 			anyhow::bail!("a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even");
+		}
+		// libva reads a zero ceiling as unset, so 0..=0 would lift the ceiling.
+		if config.qp.is_empty() || !(1..=MAX_QP).contains(config.qp.end()) {
+			anyhow::bail!(
+				"a QP range of {:?}, which needs a floor at or below a ceiling of 1 to {MAX_QP}",
+				config.qp
+			);
 		}
 		let codec = config.codec;
 		let (device, display) = match config.device.take() {
@@ -583,19 +604,22 @@ impl Encoder {
 		}
 
 		let bits_per_second = self.config.bitrate;
+		// libva reads a zero bound as unset. `new` refuses a ceiling of 0, and a
+		// floor of 0 is no floor either way.
+		let (min_qp, max_qp) = (*self.config.qp.start(), *self.config.qp.end());
 		let rc = EncMiscParameterRateControl::new(
 			bits_per_second,
 			100,                    // target_percentage: VBR's target is its peak
 			RATE_CONTROL_WINDOW_MS, // window_size (ms)
-			u32::from((MIN_QP + MAX_QP) / 2),
-			MIN_QP as u32,
+			u32::from(min_qp.midpoint(max_qp)),
+			u32::from(min_qp),
 			0, // basic_unit_size
 			// Do not let rate control drop a frame to meet the bitrate. A live
 			// encoder has already admitted this frame into the media timeline.
 			// Nor pad a cheap one up to it: filler bits carry no picture.
 			RcFlags::new(u32::from(self.reset_rate_control), 1, 1, 0, 0, 0, 0, 0, 0),
 			0, // icq_quality_factor
-			MAX_QP as u32,
+			u32::from(max_qp),
 			0, // quality_factor
 			0, // target_frame_size
 		);
@@ -1459,6 +1483,21 @@ mod tests {
 				.err()
 				.expect("refused");
 			assert!(err.to_string().contains("even"), "{width}x{height}: {err:#}");
+		}
+	}
+
+	/// A QP range past the codecs' coarsest quantizer, with its floor above its
+	/// ceiling, or with a ceiling of 0 is refused before any device opens.
+	#[test]
+	fn an_invalid_qp_range_is_refused() {
+		for qp in [30..=52, RangeInclusive::new(34, 30), 0..=0] {
+			let err = Encoder::new(Config {
+				qp: qp.clone(),
+				..config(Codec::H264)
+			})
+			.err()
+			.expect("refused");
+			assert!(err.to_string().contains("QP range"), "{qp:?}: {err:#}");
 		}
 	}
 

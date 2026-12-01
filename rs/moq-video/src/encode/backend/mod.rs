@@ -660,6 +660,44 @@ pub(crate) mod test_util {
 		})
 	}
 
+	/// The size of the second keyframe of a still, detailed picture (dark
+	/// strokes on white, like text), the first keyframe rate control holds to a
+	/// few frames of the cap, and the controls the encoder applied. Joins every
+	/// second at 30 fps. `None` when the backend `config` names cannot open on
+	/// this machine.
+	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
+		let config = crate::encode::Config {
+			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),
+			join: std::time::Duration::from_secs(1),
+			..config.clone()
+		};
+		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
+		let controls = encoder.applied().controls;
+		let size = crate::Size::new(config.width, config.height);
+		let (w, h) = (size.width as usize, size.height as usize);
+		let mut rgba = vec![255u8; w * h * 4];
+		for y in 0..h {
+			for x in 0..w {
+				if y % 14 < 10 && x % 8 < 6 && (x / 8 * 31 + y / 14 * 17 + x % 8 * 3 + y % 14 * 5) % 7 < 3 {
+					rgba[(y * w + x) * 4..][..3].fill(30);
+				}
+			}
+		}
+		for index in 0..45u64 {
+			let surface = crate::Surface::rgba(&rgba, size).expect("wrap the frame");
+			let timestamp = moq_net::Timestamp::from_micros(index * 1_000_000 / 30).expect("frame timestamp");
+			for unit in encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame")
+			{
+				if unit.keyframe && unit.timestamp > moq_net::Timestamp::ZERO {
+					return Some((unit.payload.len(), controls));
+				}
+			}
+		}
+		panic!("no second keyframe in 45 frames at a 1 s join");
+	}
+
 	/// A stream's VUI color description, as the raw code points ISO/IEC 23091-2
 	/// assigns them plus the range flag.
 	///

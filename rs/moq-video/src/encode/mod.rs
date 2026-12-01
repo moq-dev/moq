@@ -52,7 +52,7 @@ pub use backend::NAMES;
 #[cfg(feature = "capture")]
 pub use capture::{Capture, Driver, Publication, Rendition, State, Status, publish_capture};
 pub use encoded::Encoded;
-pub use encoder::{Applied, Backend, Codec, Config, Encoder, Preset};
+pub use encoder::{Applied, Backend, Codec, Config, Encoder, Preset, Qp};
 pub use producer::{Options, Producer, Rung};
 pub use publisher::{Finished, Publisher};
 pub use sink::Sink;

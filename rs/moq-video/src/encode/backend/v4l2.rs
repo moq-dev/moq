@@ -42,10 +42,11 @@ use bytes::{Bytes, BytesMut};
 use moq_net::Timestamp;
 use moq_v4l::sys::{
 	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
-	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-	V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER,
-	V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-	v4l2_mpeg_video_h264_level, v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
+	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+	V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START,
+	V4L2_ENC_CMD_STOP, v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR, v4l2_mpeg_video_h264_level,
+	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
 	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
@@ -64,7 +65,7 @@ use moq_v4l::sys::{
 	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
 };
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size};
@@ -130,6 +131,9 @@ pub(crate) struct V4l2 {
 	/// open so a cut on a driver without it is refused up front rather than
 	/// discovered on the frame it was meant for.
 	cuts: bool,
+	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
+	/// when [`Config::qp`] sets none.
+	qp: String,
 }
 
 /// Whether the queues stream.
@@ -179,6 +183,7 @@ impl V4l2 {
 			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
 		);
+		let qp = set_qp(&device, config.qp);
 
 		// The parameter sets belong in the first access unit rather than on a coded
 		// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
@@ -281,6 +286,7 @@ impl V4l2 {
 			phase: Phase::Stopped,
 			drainable: true,
 			cuts,
+			qp,
 		}))
 	}
 
@@ -617,8 +623,31 @@ impl Backend for V4l2 {
 	fn applied(&self) -> Applied {
 		// B-frames and the codec's queue depth are the driver's defaults: nothing
 		// here sets or reads them back.
-		Applied::unconfirmed("CBR; frame reordering and queue depth left to the driver")
+		Applied::unconfirmed(format!(
+			"CBR{}; frame reordering and queue depth left to the driver",
+			self.qp
+		))
 	}
+}
+
+/// Ask the driver for the quantizer bounds `qp` sets, ceiling first so a
+/// floor above the driver's default ceiling is not refused for crossing it,
+/// and read back what it took: a driver clamps a value to its own range. Names
+/// the outcome for [`Applied`], empty when `qp` sets neither bound.
+fn set_qp(device: &Device, qp: Qp) -> String {
+	let bound = |id: u32, value: Option<u8>, name: &str| {
+		let value = value?;
+		Some(match device.try_control(id, value.into()) {
+			true => match device.control(id) {
+				Ok(took) => format!(", QP {name} {took}"),
+				Err(_) => format!(", QP {name} {value} unconfirmed"),
+			},
+			false => format!(", no QP {name}"),
+		})
+	};
+	let ceiling = bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling");
+	let floor = bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, qp.min, "floor");
+	[floor, ceiling].into_iter().flatten().collect()
 }
 
 /// The `struct timeval` a frame rides the driver under.
@@ -992,6 +1021,60 @@ mod tests {
 	/// Queue a frame the way [`Backend::encode`] does, keyed on its timestamp.
 	fn queue(pending: &mut Pending, timestamp: Timestamp) {
 		pending.queued(key(timestamp).unwrap(), timestamp);
+	}
+
+	/// The quantizer bounds reach a driver that has the controls, read back off
+	/// it, and a driver without them says so. Skips without a V4L2 M2M H.264
+	/// encoder.
+	#[test]
+	fn the_qp_bounds_reach_the_driver() {
+		let config = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp: Qp::default().with_min(26).with_max(34),
+			..config(640, 360, 30)
+		};
+		let encoder = match crate::encode::Encoder::new(&config) {
+			Ok(encoder) => encoder,
+			Err(err) => {
+				eprintln!("skipping: no V4L2 H.264 encoder: {err}");
+				return;
+			}
+		};
+		let controls = encoder.applied().controls;
+		for name in ["floor", "ceiling"] {
+			assert!(
+				controls.contains(&format!("QP {name} ")) || controls.contains(&format!("no QP {name}")),
+				"{name}: {controls}"
+			);
+		}
+	}
+
+	/// A still, detailed picture's periodic keyframe is held near the bitrate;
+	/// a ceiling keeps it sharp by spending past it instead. Skips without a
+	/// V4L2 M2M H.264 encoder, or one without a ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..config(640, 360, 30)
+		};
+		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+			eprintln!("skipping: no V4L2 H.264 encoder");
+			return;
+		};
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		if controls.contains("no QP ceiling") {
+			eprintln!("skipping: the driver has no quantizer ceiling ({controls})");
+			return;
+		}
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
+		assert!(
+			sharp > 2 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
 	}
 
 	/// The level has to clear the resolution, or bcm2835-codec refuses the format

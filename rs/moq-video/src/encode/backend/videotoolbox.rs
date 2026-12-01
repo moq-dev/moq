@@ -13,7 +13,8 @@
 //! a keyframe landing on a cut from a still scene, whose second H.265 ran up to
 //! 12% over. A quantizer floor
 //! (`MinAllowedFrameQP`) is the quality: a calm scene the floor already codes
-//! cleanly spends less, and a busy one gets a coarser quantizer up to the limit.
+//! cleanly spends less, and a busy one gets a coarser quantizer up to the limit,
+//! or up to a ceiling (`MaxAllowedFrameQP`) when [`Config::qp`] sets one.
 //! Measured on an M4, the alternatives miss the cap: `Quality` is constant
 //! quality but ignores the limit and the average once set, `ConstantBitRate` and
 //! `VariableBitRate` with `VBVMaxBitRate` let a second run 15% over, and the
@@ -71,6 +72,11 @@ pub(crate) const NAME: &str = "videotoolbox";
 /// macOS 12.
 const MIN_QP: &str = "MinAllowedFrameQP";
 
+/// `kVTCompressionPropertyKey_MaxAllowedFrameQP`, spelled out for the same
+/// reason: the symbol is macOS 12 and iOS 15, newer than Rust's default
+/// deployment targets.
+const MAX_QP: &str = "MaxAllowedFrameQP";
+
 /// Frames in the limit's short window. With the one-second window alone, a
 /// keyframe landing on a cut from a still scene took most of the second and
 /// H.265 then dropped 20 frames to pay it back; five frames kept every frame and
@@ -82,12 +88,11 @@ const BURST_FRAMES: u32 = 5;
 /// head at VMAF 95, the usual mark for transparent, on an M4. H.264 under a 4
 /// Mbit/s cap: 95.5 at 1.74 Mbit/s against 96.1 at 4.0 with no floor or limit,
 /// and 26 fell to 94.8. H.265 under 2.8 Mbit/s: 95.2 at 1.52 against 96.4 at
-/// 2.8, and 24 fell to 94.9. [`Config::qp_floor`] replaces it, capped at 51.
-fn min_qp(config: &Config) -> i32 {
-	match (config.qp_floor, config.codec) {
-		(Some(qp), _) => i32::from(qp.min(51)),
-		(None, Codec::H264) => 25,
-		(None, Codec::H265) => 23,
+/// 2.8, and 24 fell to 94.9. [`Qp::min`](crate::encode::Qp::min) replaces it.
+fn default_min_qp(codec: Codec) -> u8 {
+	match codec {
+		Codec::H264 => 25,
+		Codec::H265 => 23,
 	}
 }
 
@@ -227,8 +232,8 @@ impl VideoToolbox {
 		set_rate(&session, config.resolved_bitrate().as_bps(), burst)?;
 		// The floor is the quality; without one (before macOS 13 and iOS 16) the
 		// limit alone holds the rate, still never past the bitrate.
-		let rate = match set_floor(&session, config)? {
-			Some(qp) => format!("QP floor {qp} under a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
+		let rate = match set_qp(&session, config)? {
+			Some(qp) => format!("{qp} under a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
 			None => format!("{BURST_FRAMES}-frame and 1 s limit at the bitrate"),
 		};
 		set_number(
@@ -409,15 +414,30 @@ fn set_rate(session: &VTCompressionSession, bitrate: u64, burst: Duration) -> Re
 	)
 }
 
-/// Set the quantizer floor when the session offers one, returning it.
-fn set_floor(session: &VTCompressionSession, config: &Config) -> Result<Option<i32>, Error> {
-	let key = CFString::from_static_str(MIN_QP);
-	if !supports(session, &key)? {
-		return Ok(None);
+/// Set the quantizer floor, and the ceiling [`Config::qp`] asks for, where the
+/// session offers them, returning what took effect for [`Applied`].
+fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<String>, Error> {
+	let (min, max) = config.qp.resolve(default_min_qp(config.codec));
+	let floor_key = CFString::from_static_str(MIN_QP);
+	let floor = supports(session, &floor_key)?;
+	if floor {
+		set_number(session, &floor_key, min.into())?;
 	}
-	let qp = min_qp(config);
-	set_number(session, &key, qp)?;
-	Ok(Some(qp))
+	let ceiling_key = CFString::from_static_str(MAX_QP);
+	let ceiling = match config.qp.max {
+		Some(_) => Some(supports(session, &ceiling_key)?),
+		None => None,
+	};
+	if ceiling == Some(true) {
+		set_number(session, &ceiling_key, max.into())?;
+	}
+	Ok(match (floor, ceiling) {
+		(true, None | Some(true)) => Some(format!("QP {min}-{max}")),
+		(true, Some(false)) => Some(format!("QP {min}-51, no QP ceiling")),
+		(false, Some(true)) => Some(format!("no QP floor, QP ceiling {max}")),
+		(false, Some(false)) => Some("no QP floor or ceiling".into()),
+		(false, None) => None,
+	})
 }
 
 /// Whether the session lists `key` among the properties it supports.
@@ -651,6 +671,7 @@ fn clamp_i32(value: u64) -> i32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::encode::Qp;
 	use crate::frame::I420;
 	use objc2_video_toolbox::VTSessionCopyProperty;
 
@@ -681,37 +702,124 @@ mod tests {
 		value.downcast_ref::<CFNumber>().unwrap().as_i32().unwrap()
 	}
 
-	/// The configured floor reaches the session, read back off it: unset keeps
-	/// the codec's tuned floor, and a floor past 51 lands on 51.
+	/// The configured bounds reach the session, read back off it: unset keeps
+	/// the codec's tuned floor and sets no ceiling, and a ceiling below that
+	/// floor pulls it down.
 	#[test]
-	fn the_qp_floor_reaches_the_session() {
+	fn the_qp_bounds_reach_the_session() {
 		for (codec, default) in [(Codec::H264, 25), (Codec::H265, 23)] {
-			for (floor, expected) in [(None, default), (Some(0), 0), (Some(30), 30), (Some(60), 51)] {
+			for (qp, floor, ceiling) in [
+				(Qp::default(), default, None),
+				(Qp::default().with_min(0), 0, None),
+				(Qp::default().with_min(30), 30, None),
+				(Qp::default().with_max(34), default, Some(34)),
+				(Qp::default().with_max(20), 20, Some(20)),
+				(Qp::default().with_min(28).with_max(32), 28, Some(32)),
+			] {
 				let config = Config {
 					codec,
-					qp_floor: floor,
+					qp,
 					..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 				};
 				let encoder = VideoToolbox::new(&config).unwrap();
-				let key = CFString::from_static_str(MIN_QP);
-				if !supports(&encoder.session, &key).unwrap() {
+				let controls = &encoder.applied.controls;
+				let floor_key = CFString::from_static_str(MIN_QP);
+				match supports(&encoder.session, &floor_key).unwrap() {
+					true => assert_eq!(read_number(&encoder.session, &floor_key), floor, "{codec:?} {qp:?}"),
 					// Before macOS 13 there is no floor to set.
-					assert!(!encoder.applied.controls.contains("QP floor"), "{codec:?} {floor:?}");
-					continue;
+					false => assert!(
+						!controls.contains(&format!("QP {floor}-")),
+						"{codec:?} {qp:?}: {controls}"
+					),
 				}
-				assert_eq!(read_number(&encoder.session, &key), expected, "{codec:?} {floor:?}");
-				assert!(
-					encoder.applied.controls.contains(&format!("QP floor {expected} ")),
-					"{codec:?} {floor:?}"
-				);
+				let Some(ceiling) = ceiling else {
+					continue;
+				};
+				let ceiling_key = CFString::from_static_str(MAX_QP);
+				match supports(&encoder.session, &ceiling_key).unwrap() {
+					true => {
+						assert_eq!(read_number(&encoder.session, &ceiling_key), ceiling, "{codec:?} {qp:?}");
+						assert!(
+							controls.contains(&format!("{ceiling} under")),
+							"{codec:?} {qp:?}: {controls}"
+						);
+					}
+					false => assert!(
+						controls.contains("no QP ceiling") || controls.contains("no QP floor or ceiling"),
+						"{codec:?} {qp:?}: {controls}"
+					),
+				}
 			}
 		}
 	}
 
 	#[test]
-	fn min_qp_names_the_sdk_key() {
-		let key = unsafe { objc2_video_toolbox::kVTCompressionPropertyKey_MinAllowedFrameQP };
-		assert_eq!(&*CFString::from_static_str(MIN_QP), key);
+	fn the_qp_keys_name_the_sdk_keys() {
+		let min = unsafe { objc2_video_toolbox::kVTCompressionPropertyKey_MinAllowedFrameQP };
+		assert_eq!(&*CFString::from_static_str(MIN_QP), min);
+		let max = unsafe { objc2_video_toolbox::kVTCompressionPropertyKey_MaxAllowedFrameQP };
+		assert_eq!(&*CFString::from_static_str(MAX_QP), max);
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to a few frames of
+	/// the limit; a ceiling keeps it sharp. Skips where the session offers no
+	/// ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				codec,
+				qp,
+				..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let (held, _) = still_keyframe(&at(Qp::default())).unwrap();
+			let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+			// The ceiling took as `QP <floor>-34`, or `QP ceiling 34` on a
+			// session without a floor.
+			if !controls.contains("-34 ") && !controls.contains("ceiling 34 ") {
+				eprintln!("skipping: {codec:?} has no quantizer ceiling ({controls})");
+				continue;
+			}
+			eprintln!("{codec:?} second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+			assert!(
+				sharp > 2 * held,
+				"{codec:?}: the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+			);
+		}
+	}
+
+	/// The floor still holds a calm scene under a generous cap when a ceiling
+	/// is set too. Skips where the session offers no floor.
+	#[test]
+	fn the_qp_floor_holds_under_a_ceiling() {
+		use super::super::test_util::{Scene, spend};
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(4_000_000)),
+				codec,
+				join: std::time::Duration::from_secs(10),
+				qp,
+				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let encoder = VideoToolbox::new(&at(Qp::default())).unwrap();
+			let floor = supports(&encoder.session, &CFString::from_static_str(MIN_QP)).unwrap();
+			drop(encoder);
+			if !floor {
+				eprintln!("skipping: {codec:?} has no quantizer floor");
+				continue;
+			}
+			let floored = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None).unwrap();
+			let unfloored = spend(&at(Qp::default().with_min(0).with_max(40)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"{codec:?}: a floor of 36 {floored:?} against none {unfloored:?}"
+			);
+		}
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the

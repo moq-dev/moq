@@ -6,9 +6,9 @@
 //! openh264 has no constant-quality mode: `RC_QUALITY_MODE` targets the
 //! bitrate the same way `RC_BITRATE_MODE` does, and coded the test clips within
 //! 1% of it. Its rate control does honor a quantizer floor, so the target is the
-//! cap and the floor ([`MIN_QP`] unless [`Config::qp_floor`] sets another) is the
+//! cap and the floor ([`MIN_QP`] unless [`Config::qp`] sets another) is the
 //! quality: a scene that needs more bits than the cap gets a coarser quantizer,
-//! and one the floor already codes cleanly spends less.
+//! up to the ceiling, and one the floor already codes cleanly spends less.
 
 use std::collections::VecDeque;
 
@@ -36,7 +36,7 @@ pub(crate) const NAME: &str = "openh264";
 /// and lets a calm scene fall below the bitrate: the coarsest that kept a
 /// 720p30 talking head at VMAF 95, the usual mark for transparent. At a 4 Mbit/s
 /// cap it scored 95.1 at 2.5 Mbit/s, against 95.7 at the full 4 Mbit/s with no
-/// floor; 23 spent 2.0 Mbit/s for 94.7. The default for [`Config::qp_floor`].
+/// floor; 23 spent 2.0 Mbit/s for 94.7. The default for [`Qp::min`](crate::encode::Qp::min).
 const MIN_QP: u8 = 22;
 
 /// The finest quantizer openh264 codes at whatever it is asked for: it raises
@@ -86,9 +86,11 @@ impl Openh264 {
 			})
 			.full_range(color.range == Range::Full);
 
-		// Clamped here rather than left to openh264, which reads a floor of 0 as
+		// Raised here rather than left to openh264, which reads a floor of 0 as
 		// unset and swaps in its default range, lowering the ceiling to 42 as well.
-		let floor = config.qp_floor.unwrap_or(MIN_QP).clamp(CODEC_MIN_QP, 51);
+		let (floor, ceiling) = config.qp.resolve(MIN_QP);
+		let (floor, ceiling) = (floor.max(CODEC_MIN_QP), ceiling.max(CODEC_MIN_QP));
+		let quantizer = format!("QP {floor}-{ceiling}");
 
 		// Measured at 720p and 1080p (see `examples/encode-presets.rs`): Low saves
 		// about 1.5 ms and 15% CPU per frame over Medium for under 0.1 dB, and High
@@ -97,11 +99,11 @@ impl Openh264 {
 		let (complexity, applied) = match config.preset {
 			Preset::LowLatency => (
 				Complexity::Low,
-				Applied::new(Preset::LowLatency, format!("low complexity, QP {floor} floor")),
+				Applied::new(Preset::LowLatency, format!("low complexity, {quantizer}")),
 			),
 			Preset::Balanced | Preset::Quality => (
 				Complexity::Medium,
-				Applied::new(Preset::Balanced, format!("medium complexity, QP {floor} floor")),
+				Applied::new(Preset::Balanced, format!("medium complexity, {quantizer}")),
 			),
 		};
 		let cfg = EncoderConfig::new()
@@ -110,7 +112,7 @@ impl Openh264 {
 			))
 			.max_frame_rate(FrameRate::from_hz(config.framerate.as_f64() as f32))
 			.rate_control_mode(RateControlMode::Bitrate)
-			.qp(QpRange::new(floor, 51))
+			.qp(QpRange::new(floor, ceiling))
 			// Real-time camera: prioritize latency over compression.
 			.usage_type(UsageType::CameraVideoRealTime)
 			.intra_frame_period(IntraFramePeriod::from_num_frames(interval))
@@ -283,6 +285,7 @@ impl Backend for Openh264 {
 mod tests {
 	use super::super::super::encoder::Backend as Choice;
 	use super::*;
+	use crate::encode::Qp;
 	use crate::frame::{I420, Surface};
 
 	fn config() -> Config {
@@ -402,44 +405,48 @@ mod tests {
 		);
 	}
 
-	/// The configured floor reaches the codec, read back off the live encoder:
-	/// unset keeps 22, and a floor below the codec's own 12 lands on 12 without
-	/// openh264's default range lowering the ceiling.
+	/// The configured bounds reach the codec, read back off the live encoder:
+	/// unset keeps 22-51, a floor below the codec's own 12 lands on 12 without
+	/// openh264's default range lowering the ceiling, and a ceiling below the
+	/// default floor pulls the floor down with it.
 	#[test]
-	fn the_qp_floor_reaches_the_codec() {
-		for (floor, expected) in [(None, 22), (Some(0), 12), (Some(30), 30), (Some(60), 51)] {
-			let mut enc = Openh264::new(&Config {
-				qp_floor: floor,
-				..config()
-			})
-			.unwrap();
+	fn the_qp_bounds_reach_the_codec() {
+		for (qp, expected) in [
+			(Qp::default(), (22, 51)),
+			(Qp::default().with_min(0), (12, 51)),
+			(Qp::default().with_min(30), (30, 51)),
+			(Qp::default().with_max(34), (22, 34)),
+			(Qp::default().with_max(16), (16, 16)),
+			(Qp::default().with_min(26).with_max(30), (26, 30)),
+		] {
+			let mut enc = Openh264::new(&Config { qp, ..config() }).unwrap();
 			enc.encode_all(&gray(), true).unwrap();
-			assert_eq!(enc.read_qp(), (expected, 51), "{floor:?}");
-			assert!(
-				enc.applied().controls.contains(&format!("QP {expected} floor")),
-				"{floor:?}"
-			);
+			assert_eq!(enc.read_qp(), expected, "{qp:?}");
+			let (min, max) = expected;
+			assert!(enc.applied().controls.contains(&format!("QP {min}-{max}")), "{qp:?}");
 		}
 	}
 
 	/// Without the floor, a calm scene buys a finer quantizer with more of a
-	/// generous cap; with it, the scene spends less.
+	/// generous cap; with it, the scene spends less, under a ceiling as well.
 	#[test]
 	fn lowering_the_qp_floor_spends_more_on_a_calm_scene() {
 		use super::super::test_util::{Scene, spend};
 
-		let at = |qp_floor| Config {
+		let at = |qp| Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(4_000_000)),
 			join: std::time::Duration::from_secs(10),
-			qp_floor,
+			qp,
 			..config()
 		};
-		let floored = spend(&at(None), Scene::Calm, None).unwrap();
-		let unfloored = spend(&at(Some(0)), Scene::Calm, None).unwrap();
-		assert!(
-			unfloored.mean > floored.mean * 3 / 2,
-			"no floor {unfloored:?} against the default {floored:?}"
-		);
+		for max in [None, Some(40)] {
+			let floored = spend(&at(Qp::default().with_max(max)), Scene::Calm, None).unwrap();
+			let unfloored = spend(&at(Qp::default().with_min(0).with_max(max)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"ceiling {max:?}: no floor {unfloored:?} against the default {floored:?}"
+			);
+		}
 	}
 
 	/// The SPS states the color space, so a decoder never falls back to guessing

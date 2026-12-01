@@ -485,7 +485,8 @@ impl Device {
 		}
 	}
 
-	/// Read a control the driver computes rather than one we set.
+	/// Read a control's current value: one the driver computes, or one we set as
+	/// the driver clamped it.
 	pub(crate) fn control(&self, id: u32) -> Result<i32, Error> {
 		let mut control = v4l2_control { id, value: 0 };
 		// SAFETY: `VIDIOC_G_CTRL` takes a `v4l2_control`.

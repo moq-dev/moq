@@ -159,6 +159,121 @@ impl Applied {
 	}
 }
 
+/// The quantizers an encoder's rate control may pick between, on the H.264 and
+/// H.265 scale of 0 (finest) to 51 (coarsest).
+///
+/// The rate control holds the stream to [`Config::bitrate`] by moving the
+/// quantizer; these bounds stop it short on either side. The floor
+/// ([`min`](Self::min)) is the quality a calm scene settles at, so it spends
+/// less than the cap rather than buying detail no one sees. The ceiling
+/// ([`max`](Self::max)) bounds how blurry any frame can get: a frame the cap
+/// cannot code that finely spends more than the cap instead. Without one, a
+/// keyframe of a still, detailed picture such as a screen share is held to a
+/// few frames of the cap and can come out as a blur that the next second of
+/// frames clears.
+///
+/// [`Encoder::new`] refuses a bound above 51 or a floor above the ceiling. A
+/// ceiling below the backend's own floor lowers that floor to it. [`Applied`]'s
+/// controls name the bounds that took effect, and a backend that can only ask
+/// for them says so there.
+///
+/// Each backend applies them through its own control:
+///
+/// - openh264: its QP range. It never codes finer than 12, whatever the floor,
+///   and it holds the cap by skipping frames, so under a ceiling a scene the
+///   cap cannot afford mostly loses frames rather than spending past it (noise
+///   under 500 kbit/s spent 560 with a ceiling of 34, against 415 without).
+/// - VideoToolbox: `MinAllowedFrameQP` (macOS 13 and iOS 16) and
+///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
+///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
+/// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
+///   where the encoder supports them.
+/// - NVENC: the minimum and maximum QP for every frame type, under its constant
+///   quality target.
+/// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
+///   a ceiling of 0, which libva reads as no ceiling.
+/// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, read back from the
+///   driver, which may clamp them to its range.
+/// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
+///   added and a codec may ignore.
+///
+/// `#[non_exhaustive]`: start from the default and set the bounds you need.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Qp {
+	/// The finest quantizer the rate control may pick, or `None` for the
+	/// backend's own floor, tuned so a talking head stays transparent under the
+	/// cap: 22 for openh264, 25 (H.264) or 23 (H.265) for VideoToolbox, 24 for
+	/// Media Foundation and VA-API. NVENC holds a constant quality target
+	/// instead, and V4L2 and MediaCodec keep the driver's floor.
+	///
+	/// Lower it to let the rate control code a picture finer when the cap
+	/// allows. What that costs depends on the content: a detailed calm scene
+	/// spends more of the cap, while very simple content can come out smaller
+	/// and cheaper to encode and decode.
+	pub min: Option<u8>,
+	/// The coarsest quantizer the rate control may pick, or `None` to let it go
+	/// as coarse as the cap needs. Set it where a sharp picture matters more
+	/// than holding the bitrate.
+	pub max: Option<u8>,
+}
+
+impl Qp {
+	/// The coarsest quantizer H.264 and H.265 define.
+	pub(crate) const LIMIT: u8 = 51;
+
+	/// Sets [`Self::min`], returning `self` for chaining.
+	pub fn with_min(mut self, min: impl Into<Option<u8>>) -> Self {
+		self.min = min.into();
+		self
+	}
+
+	/// Sets [`Self::max`], returning `self` for chaining.
+	pub fn with_max(mut self, max: impl Into<Option<u8>>) -> Self {
+		self.max = max.into();
+		self
+	}
+
+	/// Refuses a bound past [`Self::LIMIT`] or a floor above the ceiling.
+	fn validate(&self) -> Result<(), Error> {
+		if let Some(bound) = [self.min, self.max]
+			.into_iter()
+			.flatten()
+			.find(|&bound| bound > Self::LIMIT)
+		{
+			return Err(Error::UnsupportedConfig(format!(
+				"QP {bound} is past the coarsest quantizer, {}",
+				Self::LIMIT
+			)));
+		}
+		if let (Some(min), Some(max)) = (self.min, self.max)
+			&& min > max
+		{
+			return Err(Error::UnsupportedConfig(format!(
+				"a QP floor of {min} above a ceiling of {max}"
+			)));
+		}
+		Ok(())
+	}
+
+	/// The floor and ceiling a backend whose own floor is `floor` applies:
+	/// the ceiling defaults to [`Self::LIMIT`], and pulls the floor down to it.
+	/// Clamped as well, for a backend opened without [`Encoder::new`]'s check.
+	#[cfg_attr(
+		not(any(
+			feature = "openh264",
+			apple,
+			target_os = "windows",
+			all(target_os = "linux", feature = "vaapi")
+		)),
+		allow(dead_code, reason = "only the backends with a floor of their own resolve one")
+	)]
+	pub(crate) fn resolve(&self, floor: u8) -> (u8, u8) {
+		let max = self.max.unwrap_or(Self::LIMIT).min(Self::LIMIT);
+		(self.min.unwrap_or(floor).min(max), max)
+	}
+}
+
 /// Encoder configuration. `width` / `height` / `framerate` are the encoded
 /// output; external Vulkan frames are scaled by the backend on their GPU.
 ///
@@ -192,23 +307,9 @@ pub struct Config {
 	/// How the encoder trades latency for compression. Defaults to
 	/// [`Preset::LowLatency`].
 	pub preset: Preset,
-	/// The finest quantizer (0-51, lower is finer) the rate control may pick.
-	/// `None` (the default) keeps the backend's own floor, which keeps quality
-	/// constant under the cap, so a calm scene spends less than it rather than
-	/// buying detail no one sees: 22 for openh264, 25 (H.264) or 23 (H.265) for
-	/// VideoToolbox.
-	///
-	/// Lower it to let the rate control code a picture finer when the cap
-	/// allows, or set `Some(0)` for no floor beyond the codec's own (openh264
-	/// never codes finer than 12). What that costs depends on the content: a
-	/// detailed calm scene spends more of the cap, while very simple content
-	/// can come out smaller and cheaper to encode and decode. Values above 51
-	/// act as 51. [`Applied`]'s controls name the floor that took effect.
-	///
-	/// openh264 and VideoToolbox read it; VideoToolbox before macOS 13 and iOS
-	/// 16 has no floor at all. The other backends keep their own quality
-	/// controls, tuned per device.
-	pub qp_floor: Option<u8>,
+	/// The quantizers the rate control may pick between. The default keeps each
+	/// backend's own floor and no ceiling; see [`Qp`].
+	pub qp: Qp,
 	/// The color space of the input frames, written into the bitstream's VUI so a
 	/// decoder doesn't have to guess. `None` uses [`Color::infer`], which is both
 	/// what the crate's own RGB conversions produce and what a player falls back
@@ -264,7 +365,7 @@ impl Config {
 			codec: Codec::default(),
 			backend: Backend::Auto,
 			preset: Preset::default(),
-			qp_floor: None,
+			qp: Qp::default(),
 			color: None,
 			resize: None,
 			#[cfg(target_os = "linux")]
@@ -448,6 +549,7 @@ impl Encoder {
 		if config.join.is_zero() {
 			return Err(Error::ZeroJoin);
 		}
+		config.qp.validate()?;
 
 		let backend = backend::open(config)?;
 		let applied = backend.applied();
@@ -1808,6 +1910,34 @@ mod tests {
 			panic!("an empty group cannot open");
 		};
 		assert!(matches!(err, Error::ZeroJoin), "unexpected error: {err:?}");
+	}
+
+	/// A quantizer past 51 or a floor above the ceiling is refused at open,
+	/// before any backend reads it, and the bounds every backend takes open.
+	#[test]
+	fn an_invalid_qp_is_refused() {
+		let at = |qp| Config {
+			backend: Backend::Named("definitely_not_a_codec".into()),
+			qp,
+			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		for qp in [
+			Qp::default().with_min(52),
+			Qp::default().with_max(52),
+			Qp::default().with_min(35).with_max(34),
+		] {
+			let err = Encoder::new(&at(qp)).err().expect("refused");
+			assert!(matches!(err, Error::UnsupportedConfig(_)), "{qp:?}: {err:?}");
+		}
+		for qp in [
+			Qp::default(),
+			Qp::default().with_min(0).with_max(51),
+			Qp::default().with_min(34).with_max(34),
+		] {
+			// Past the check, to the backend lookup that fails on the name.
+			let err = Encoder::new(&at(qp)).err().expect("no such backend");
+			assert!(matches!(err, Error::UnknownEncoder { .. }), "{qp:?}: {err:?}");
+		}
 	}
 
 	/// The catalog declares the join after rounding to whole frames, since that
