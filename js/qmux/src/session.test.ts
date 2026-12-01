@@ -970,7 +970,7 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("keep-alive past the idle timeout runs capped at it", async () => {
+	test("keep-alive past the idle timeout runs, the idle timer closing first", async () => {
 		const clock = new Manual();
 		const installed = clock.install();
 		try {
@@ -981,12 +981,14 @@ describe("Session integration (scripted peer)", () => {
 			await session.ready;
 			session.keepAlive({ soft: Duration.secs(2), hard: Duration.secs(60) });
 
-			// It still probes and turns stale at soft, and the session ends by the idle timeout.
+			// It still probes and turns stale at soft. The idle timer, which the first probe after
+			// the last frame rearms, ends the session long before the 60s asked for.
 			await clock.advance(Duration.secs(2));
 			await settle();
 			expect(session.stale).toBe(true);
-			await clock.advance(Duration.millis(3_100));
-			await expectSessionFailure(session);
+			await clock.advance(Duration.millis(4_100));
+			const err = await expectSessionFailure(session);
+			expect(err.message).toContain("idle timeout");
 		} finally {
 			installed.close();
 		}
@@ -1016,7 +1018,7 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
-	test("keep-alive is refused before ready and out of order, and capped at the idle timeout", async () => {
+	test("keep-alive is refused before ready and out of order, but not past the idle timeout", async () => {
 		const { session, peer } = connect({ idleTimeout: Duration.secs(30) });
 		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
 		expect(() => session.keepAlive(keepAlive)).toThrow("await ready");

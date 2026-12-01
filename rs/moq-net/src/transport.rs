@@ -328,9 +328,9 @@ pub enum LimitsError {
 /// sends counts as hearing it, so a busy session pays nothing. Set it with
 /// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
 /// Native QUIC and qmux (draft-01 and newer) can probe; on any other transport the session runs
-/// without it, logging a warning. Limits past the transport's negotiated idle timeout, which
-/// stays in force as a backstop, are capped at it: the peer's idle timeout can be the shorter,
-/// and closing earlier than asked is harmless.
+/// without it, logging a warning. The transport's negotiated idle timeout, which can be the
+/// peer's shorter one, stays in force as a backstop: it closes the session first when `hard` is
+/// longer, harmlessly earlier than asked, and caps `soft` so probes still go out in time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeepAlive {

@@ -639,10 +639,10 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
-/// A `hard` past the negotiated idle timeout runs capped at it: the peer still turns stale after
-/// `soft`, and a dead path closes as timed out at the 30 s idle timeout, not the 60 s asked for
+/// A `hard` past the negotiated idle timeout runs: the peer still turns stale after `soft`, and a
+/// dead path closes as timed out by the 30 s idle timeout, not the 60 s asked for
 #[test]
-fn caps_hard_at_the_idle_timeout() {
+fn runs_hard_past_the_idle_timeout() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, _) = pair.connect();
@@ -670,8 +670,13 @@ fn caps_hard_at_the_idle_timeout() {
 		},
 	);
 	assert!(stale.expect("turned stale") - blackholed <= SOFT);
+	// The idle timer, which the first probe after the last hearing rearms, closes it, long
+	// before the 60 s asked for.
 	let after = closed.expect("closed") - blackholed;
-	assert!(after <= Duration::from_secs(30), "closed {after:?} after the blackhole");
+	assert!(
+		after <= Duration::from_secs(30) + SOFT,
+		"closed {after:?} after the blackhole"
+	);
 	assert_matches!(
 		pair.client_conn_mut(client_ch).poll_closed(&kio::Waiter::noop()),
 		Poll::Ready(ConnectionError::TimedOut)

@@ -245,7 +245,7 @@ pub struct Config {
 	/// Every session built from this section probes, so a relay sets it on its peer links
 	/// (`[limits.peer.quic]`) rather than here, which would probe every local client too. A
 	/// session that cannot be probed (qmux draft-00) runs unprobed with a warning, and a peer's
-	/// shorter idle timeout caps both limits.
+	/// shorter idle timeout closes a quiet session first and caps `soft`.
 	#[usage(
 		name = "quic-keep-alive-soft",
 		long = "quic-keep-alive-soft",
@@ -1044,8 +1044,8 @@ mod tests {
 		assert!(reported.contains("--quic-qlog / MOQ_QUIC_QLOG"), "{reported}");
 	}
 
-	/// A session keep-alive is off by default, and a `hard` past the idle timeout, which the
-	/// transport would cap at it, is refused at startup, so the configured limit is the one run.
+	/// A session keep-alive is off by default, and a `hard` past the idle timeout, which would
+	/// never be reached, is refused at startup, so the configured limit is the one run.
 	#[test]
 	fn keep_alive_hard_fits_the_idle_timeout() {
 		let keep_alive = |soft: u64, hard: u64| Config {

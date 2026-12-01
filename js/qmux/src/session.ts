@@ -1244,8 +1244,9 @@ export class Session implements WebTransport {
 	 * all of `soft` passes, and the session closes once `hard` does. Any frame the peer sends counts
 	 * as hearing it, so a busy session sends no probe. Replaces any keep-alive already running.
 	 *
-	 * Limits past the negotiated idle timeout, which stays in force as a backstop, are capped at
-	 * it: the peer's can be the shorter, and closing earlier than asked is harmless. Throws before
+	 * The negotiated idle timeout, which can be the peer's shorter one, stays in force as a
+	 * backstop: it closes the session first when `hard` is longer, harmlessly earlier than asked,
+	 * and caps `soft` so probes still go out in time. Throws before
 	 * {@link ready} resolves, on qmux-00, which has no QX_PING, and on a `soft` under 2 ns or
 	 * longer than `hard`.
 	 */
@@ -1258,10 +1259,7 @@ export class Session implements WebTransport {
 			throw new RangeError("keep-alive needs a soft limit of at least 2 ns and no longer than its hard limit");
 		}
 		const idle = this.#effectiveIdleTimeoutMs();
-		if (idle !== 0n) {
-			const cap = Duration.millis(Number(idle));
-			config = { soft: config.soft.min(cap), hard: config.hard.min(cap) };
-		}
+		if (idle !== 0n) config = { ...config, soft: config.soft.min(Duration.millis(Number(idle))) };
 		const previous = this.#liveness;
 		previous?.stop.abort();
 		const liveness: Liveness = { config, stale: false, stop: new AbortController() };
@@ -1381,7 +1379,7 @@ export class Session implements WebTransport {
 			// Keep-alive: probe the peer once it has been unheard for a third of the timeout,
 			// whatever we sent meanwhile, so even a one-way sender draws an answer before the
 			// deadline. Nothing to keep alive before the peer has spoken at all. A keepAlive()
-			// owns the probes instead: its `hard` is within this timeout, so they arrive in time.
+			// owns the probes instead: its `soft` is capped at this timeout, so they arrive in time.
 			if (this.#paramsReceived && !this.#liveness) {
 				let probe = this.#lastRecvAt.max(this.#lastPingAt).saturatingAdd(third);
 				if (at.ge(probe)) {

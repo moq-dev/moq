@@ -10,8 +10,8 @@ import { webTransportDialed } from "./browser.ts";
  * counts as hearing it, so a busy session pays nothing. Only qmux-01 and newer (the WebSocket
  * transport) can probe: WebTransport has no ping, so a connect that would use it refuses the
  * keep-alive, as does a supplied WebTransport. A session that negotiates qmux-00, which only a
- * previous release's peer does, runs without it, logging a warning. Limits past the negotiated
- * idle timeout, which stays in force as a backstop, are capped at it.
+ * previous release's peer does, runs without it, logging a warning. The negotiated idle timeout
+ * stays in force as a backstop, closing first when `hard` is longer, and caps `soft`.
  */
 export interface KeepAlive {
 	/** How long the peer may go unheard before the session turns `stale`. */

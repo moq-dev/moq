@@ -153,8 +153,8 @@ connection as an idle timeout after `keep_alive_hard`, which may not exceed
 route yet still serving when nothing else does, until the peer is heard again;
 the session itself stays open. Set in `[quic]`, every connection probes,
 including each viewer's, so a relay usually sets them under `[limits.peer.quic]`
-for its peer links alone. A peer with a shorter idle timeout caps both limits at
-it. A connection that cannot be probed, which only a previous release's qmux
+for its peer links alone. A peer with a shorter idle timeout closes a quiet link
+by that timeout instead, and caps `keep_alive_soft` at it. A connection that cannot be probed, which only a previous release's qmux
 draft-00 WebSocket negotiates, runs unprobed with a warning and is never
 reported stale.
 

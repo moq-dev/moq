@@ -879,7 +879,7 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 }
 
 /// Draft-00 has no QX_PING, so it refuses a keep-alive; a `hard` past the idle timeout runs,
-/// capped at it
+/// the idle timer closing first
 #[test]
 fn keep_alive_refusals() {
 	let secs = Duration::from_secs;

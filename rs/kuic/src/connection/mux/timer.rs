@@ -127,7 +127,7 @@ impl Timer {
 		self.last_recv.max(self.send_reset)
 	}
 
-	/// The idle keep-alive's interval, which a [`KeepAlive`] replaces: its `hard` is within the
+	/// The idle keep-alive's interval, which a [`KeepAlive`] replaces: its `soft` is capped at the
 	/// idle timeout, so its probes already reach the peer before that deadline
 	fn keepalive(&self) -> Option<Duration> {
 		match self.liveness {

@@ -49,9 +49,11 @@ impl Liveness {
 	/// Start `config` at `now` on a connection whose idle timeout is `idle`, last hearing from the
 	/// peer at `heard`; already stale if `soft` passed since
 	///
-	/// Both limits are capped at `idle`, which closes the connection by then anyway: the
-	/// negotiated idle timeout is the shorter of both ends', so a caller choosing `hard` cannot
-	/// know it, and closing earlier than asked is harmless.
+	/// A `hard` past `idle` runs rather than being refused: the negotiated idle timeout is the
+	/// shorter of both ends', so a caller choosing `hard` cannot know it, and the idle timer, which
+	/// QUIC floors at three PTOs, closes the connection first, earlier than asked but harmlessly.
+	/// `soft` is capped at `idle`, so its probes, which replace the idle timer's pings, still go
+	/// out in time to keep a responsive peer.
 	pub(crate) fn new(
 		mut config: KeepAlive,
 		idle: Option<Duration>,
@@ -63,7 +65,6 @@ impl Liveness {
 			return Err(KeepAliveError::Order);
 		}
 		if let Some(idle) = idle {
-			config.hard = config.hard.min(idle);
 			config.soft = config.soft.min(idle);
 		}
 		let mut liveness = Self {
@@ -142,19 +143,20 @@ mod tests {
 		);
 	}
 
-	/// Limits past the idle timeout are capped at it, `soft` included, rather than refused.
+	/// A `hard` past the idle timeout runs, leaving the close to the idle timer, and a `soft`
+	/// past it is capped at it, so its probes still go out in time.
 	#[test]
-	fn caps_limits_at_the_idle_timeout() {
+	fn runs_limits_past_the_idle_timeout() {
 		let ms = Duration::from_millis;
 		let idle = Some(ms(10_000));
-		let capped = Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), idle, at(0), at(0)).unwrap();
-		assert_eq!((capped.stale_at(), capped.silent_at()), (Some(at(2_000)), at(10_000)));
-		let both = Liveness::new(KeepAlive::new(ms(20_000), ms(60_000)), idle, at(0), at(0)).unwrap();
-		assert_eq!((both.stale_at(), both.silent_at()), (Some(at(10_000)), at(10_000)));
-		assert_eq!(both.probe_after(), ms(5_000));
+		let past = Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), idle, at(0), at(0)).unwrap();
+		assert_eq!((past.stale_at(), past.silent_at()), (Some(at(2_000)), at(60_000)));
+		let soft = Liveness::new(KeepAlive::new(ms(20_000), ms(60_000)), idle, at(0), at(0)).unwrap();
+		assert_eq!(soft.stale_at(), Some(at(10_000)));
+		assert_eq!(soft.probe_after(), ms(5_000));
 		// No idle timeout caps nothing.
-		let uncapped = Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), None, at(0), at(0)).unwrap();
-		assert_eq!(uncapped.silent_at(), at(60_000));
+		let uncapped = Liveness::new(KeepAlive::new(ms(20_000), ms(60_000)), None, at(0), at(0)).unwrap();
+		assert_eq!(uncapped.probe_after(), ms(10_000));
 	}
 
 	#[test]
