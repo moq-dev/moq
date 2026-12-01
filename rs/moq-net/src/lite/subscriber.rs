@@ -7855,9 +7855,7 @@ mod tests {
 			.unwrap();
 		group.finish().unwrap();
 
-		serving
-			.apply_response(&serve, drop(1, 2))
-			.unwrap();
+		serving.apply_response(&serve, drop(1, 2)).unwrap();
 		serving.apply_response(&serve, skip(1, 2)).unwrap();
 		assert!(
 			matches!(
@@ -7866,9 +7864,7 @@ mod tests {
 			),
 			"the skip replaced the final drop"
 		);
-		serving
-			.apply_response(&serve, drop(2, 2))
-			.unwrap();
+		serving.apply_response(&serve, drop(2, 2)).unwrap();
 		assert!(
 			matches!(
 				serving.serving.create_empty(crate::group::Info { start: 2 }),
@@ -16479,11 +16475,13 @@ impl ServeLoop {
 				match serve.subscriber.version.has_skip() {
 					true => {
 						self.serving.drop_received(groups.clone());
-						self.range_fills.refuse(groups, Refusal::passing(crate::StreamError::NotFound));
+						self.range_fills
+							.refuse(groups, Refusal::passing(crate::StreamError::NotFound));
 					}
 					false => {
 						self.serving.give_up(groups.clone(), track::Hole::superseded());
-						self.range_fills.refuse(groups, Refusal::dropped(crate::StreamError::Old));
+						self.range_fills
+							.refuse(groups, Refusal::dropped(crate::StreamError::Old));
 					}
 				}
 			}
@@ -16498,7 +16496,8 @@ impl ServeLoop {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
 				// A fill owing them is answered: the source never had them.
-				self.range_fills.refuse(groups.clone(), Refusal::passing(crate::StreamError::NotFound));
+				self.range_fills
+					.refuse(groups.clone(), Refusal::passing(crate::StreamError::NotFound));
 				// A group that finished here was produced after all, so the skip contradicts it:
 				// it keeps the group, and the session goes on, since the draft requires no more.
 				let cached = self.serving.skip_received(groups.clone());
@@ -16530,12 +16529,11 @@ impl ServeLoop {
 					given.remove(asked.clone());
 				}
 				for given in given.iter() {
-					self.serving.give_up(
-						given.clone(),
-						track::Hole::stale(old.max_age).capped(active.stale_cap),
-					);
+					self.serving
+						.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
 				}
-				self.range_fills.refuse(groups, Refusal::dropped(crate::StreamError::Old));
+				self.range_fills
+					.refuse(groups, Refusal::dropped(crate::StreamError::Old));
 			}
 			// OK just resolves the range (the producer already orders
 			// groups).

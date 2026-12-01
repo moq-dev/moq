@@ -631,7 +631,9 @@ test("givenUp names a finite stale budget and drops the rest", () => {
 		old: new SubscribeOld({ start: 1n, end: 2n, maxAge: 9 }),
 	});
 	// No budget of its own names the unjudged one, and none at all is a drop.
-	expect(givenUp(1n, 2n, { reason: "old" }, 5, v7)).toEqual({ old: new SubscribeOld({ start: 1n, end: 2n, maxAge: 5 }) });
+	expect(givenUp(1n, 2n, { reason: "old" }, 5, v7)).toEqual({
+		old: new SubscribeOld({ start: 1n, end: 2n, maxAge: 5 }),
+	});
 	expect(kind(givenUp(1n, 2n, { reason: "old" }, undefined, v7))).toBe("drop");
 	expect(kind(givenUp(1n, 2n, { reason: "old", maxAge: NO_MAX_DELAY }, 5, v7))).toBe("drop");
 	// Before lite-07 every one is a drop.
@@ -665,13 +667,9 @@ test("lite-07 drop spans are non-empty and stop at the reserved group", async ()
 		[3n, 3n],
 		[3n, 1n],
 	]) {
-		await expect(encode(Version.DRAFT_07, { drop: new SubscribeDrop({ start, end }) })).rejects.toThrow(
-			RangeError,
-		);
+		await expect(encode(Version.DRAFT_07, { drop: new SubscribeDrop({ start, end }) })).rejects.toThrow(RangeError);
 	}
-	await expect(
-		encode(Version.DRAFT_06, { drop: new SubscribeDrop({ start: 3n, end: 1n }) }),
-	).rejects.toThrow();
+	await expect(encode(Version.DRAFT_06, { drop: new SubscribeDrop({ start: 3n, end: 1n }) })).rejects.toThrow();
 });
 
 test("SubscribeDrop is type 0x2 on draft-05 and 0x1 on draft-04", async () => {

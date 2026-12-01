@@ -8905,10 +8905,7 @@ impl GroupServe {
 			return;
 		}
 		let span = span(self.key, self.group.end());
-		let failed = self
-			.group
-			.expired_under()
-			.map_or(failed, Hole::stale);
+		let failed = self.group.expired_under().map_or(failed, Hole::stale);
 		self.ctx.outcomes.dropped.lock().unwrap().push((span, failed));
 	}
 }
@@ -13706,12 +13703,7 @@ mod serve_group_test {
 		write_group(&mut track, 0, 0);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		// Group 0's stream failed while its span reached 4.
-		run.ctx
-			.outcomes
-			.dropped
-			.lock()
-			.unwrap()
-			.push((0..4, Hole::Drop));
+		run.ctx.outcomes.dropped.lock().unwrap().push((0..4, Hole::Drop));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		write_group(&mut track, 6, 6);
 		let _track = track.finish().unwrap();
@@ -13965,12 +13957,7 @@ mod serve_group_test {
 				}
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				// Group 3's stream expired, as a blocked transport would leave it.
-				run.ctx
-					.outcomes
-					.dropped
-					.lock()
-					.unwrap()
-					.push((3..4, Hole::Drop));
+				run.ctx.outcomes.dropped.lock().unwrap().push((3..4, Hole::Drop));
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				let case = format!("{version:?}, widen={widen}");
 				assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");

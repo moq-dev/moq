@@ -3982,10 +3982,7 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 			for (const chunk of chunks) stream.inbound.enqueue(chunk);
 			await drainReactions();
 		};
-		await send([
-			{ start: answer(version, 0n) },
-			{ drop: new SubscribeDrop({ start: 1n, end: 3n }) },
-		]);
+		await send([{ start: answer(version, 0n) }, { drop: new SubscribeDrop({ start: 1n, end: 3n }) }]);
 		if (!entry) throw new Error("no subscription");
 		hooks.createEmpty(entry.track, 5n).finish();
 

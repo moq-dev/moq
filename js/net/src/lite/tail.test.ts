@@ -300,7 +300,9 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		const start = 0n;
 		const end = 1n;
 		await respond(
-			version === Version.DRAFT_07 ? { skip: new SubscribeSkip({ start, end }) } : { drop: new SubscribeDrop({ start, end }) },
+			version === Version.DRAFT_07
+				? { skip: new SubscribeSkip({ start, end }) }
+				: { drop: new SubscribeDrop({ start, end }) },
 		);
 		const group = groupStream(subscriber, 1n);
 		group.write("1.0");

@@ -579,7 +579,9 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 	// A recovery stops a group no fill owes any more, which its publisher names back in a drop when
 	// the stop beats the stream's end: that drop settles nothing.
 	if (readers.includes("wide")) {
-		const final = wire.heard.slice(heard).filter((row) => row.kind === "skip" || (row.kind === "drop" && !row.recovery));
+		const final = wire.heard
+			.slice(heard)
+			.filter((row) => row.kind === "skip" || (row.kind === "drop" && !row.recovery));
 		expect(final).toEqual([]);
 	}
 	expect(chained.ended()).toBe(false);

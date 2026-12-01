@@ -1954,7 +1954,8 @@ export class Publisher {
 			else if (answer.kind === "withheld") {
 				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
 				answer.held.push([start, end, hole]);
-			} else return controls.response(encodeSubscribeResponse(stream, holeMessage(start, end, hole), this.version));
+			} else
+				return controls.response(encodeSubscribeResponse(stream, holeMessage(start, end, hole), this.version));
 			return Promise.resolve(true);
 		};
 		// Lite-07: whether the track is a relay's copy that places each range only where its upstream

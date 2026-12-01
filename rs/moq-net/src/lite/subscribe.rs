@@ -1646,7 +1646,10 @@ mod test {
 		for groups in [3..4, 0..u64::MAX, u64::MAX - 1..u64::MAX] {
 			let msg = SubscribeDrop { groups: groups.clone() };
 			let data = msg.encode_bytes(Version::Lite07).unwrap();
-			assert_eq!(SubscribeDrop::decode_slice(&data, Version::Lite07).unwrap().0.groups, groups);
+			assert_eq!(
+				SubscribeDrop::decode_slice(&data, Version::Lite07).unwrap().0.groups,
+				groups
+			);
 		}
 		// Group Start 3, Group End 3 and 2: empty and reversed.
 		for end in [3, 2] {
@@ -1671,11 +1674,18 @@ mod test {
 		let version = Version::Lite07;
 		let encode = |resp: SubscribeResponse| {
 			let mut buf = Vec::new();
-			resp.encode(&mut Encoder::new(&mut buf, version.into()), version).unwrap();
+			resp.encode(&mut Encoder::new(&mut buf, version.into()), version)
+				.unwrap();
 			buf
 		};
-		assert_eq!(encode(SubscribeResponse::Drop(SubscribeDrop { groups: 3..5 })), [2, 2, 3, 5]);
-		assert_eq!(encode(SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })), [3, 2, 3, 5]);
+		assert_eq!(
+			encode(SubscribeResponse::Drop(SubscribeDrop { groups: 3..5 })),
+			[2, 2, 3, 5]
+		);
+		assert_eq!(
+			encode(SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })),
+			[3, 2, 3, 5]
+		);
 		let old = SubscribeOld {
 			groups: 3..5,
 			max_age: std::time::Duration::from_millis(7),
@@ -1697,9 +1707,11 @@ mod test {
 		assert_eq!(encode(SubscribeResponse::Old(rounded)), [5, 3, 3, 5, 7]);
 		// Earlier versions have neither.
 		for version in [Version::Lite05, Version::Lite06] {
-			assert!(SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })
-				.encode_bytes(version)
-				.is_err());
+			assert!(
+				SubscribeResponse::Skip(SubscribeSkip { groups: 3..5 })
+					.encode_bytes(version)
+					.is_err()
+			);
 			assert!(SubscribeResponse::decode_slice(&[3, 2, 3, 5], version).is_err());
 			assert!(SubscribeResponse::decode_slice(&[5, 3, 3, 5, 7], version).is_err());
 		}
