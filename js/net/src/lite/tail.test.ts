@@ -309,8 +309,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		expect(await reader.closed).toBeNull();
 	});
 
-	// Lite-07 carries a stream error code; earlier versions an application one, so the same
-	// bytes read as OLD there.
+	// Whatever the code, the drop is this subscription's alone, so the copy is given up for now.
 	test("a SUBSCRIBE_DROP ends a group still arriving, before the FIN", async () => {
 		const { subscriber, reader, respond } = await subscribed(version, Duration.millis(60_000));
 		await respond({ start: answer(version, 0n) });
@@ -325,7 +324,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			(err: unknown) => err,
 		);
 		expect(err).toBeInstanceOf(StreamError);
-		expect((err as StreamError).code).toBe(version === Version.DRAFT_07 ? StreamCode.app(6) : StreamCode.Old);
+		expect((err as StreamError).code).toBe(StreamCode.Cancel);
 		expect(reader.closed.peek()).toBeUndefined();
 
 		// The track goes on: the next group still reaches the reader.

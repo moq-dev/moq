@@ -8029,8 +8029,11 @@ mod tests {
 				max_age: None,
 			}),
 		] {
-			resp.encode(&mut crate::coding::Encoder::new(&mut responses, version.into()), version)
-				.unwrap();
+			resp.encode(
+				&mut crate::coding::Encoder::new(&mut responses, version.into()),
+				version,
+			)
+			.unwrap();
 		}
 		// No FIN: the subscription stays open, so only the SKIP ends the group.
 		let session = crate::lite::test_transport::ScriptedSession::new(responses);
@@ -8104,7 +8107,9 @@ mod tests {
 			"{res:?}"
 		);
 		assert!(
-			arriving.write_frame(Frame::new(arriving.key_time(), b"x".as_slice())).is_err(),
+			arriving
+				.write_frame(Frame::new(arriving.key_time(), b"x".as_slice()))
+				.is_err(),
 			"the superseded copy takes no more frames"
 		);
 		assert_eq!(

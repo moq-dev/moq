@@ -5841,8 +5841,7 @@ mod tests {
 				.await
 				.is_err()
 		);
-		later
-			.abort();
+		later.abort();
 
 		write_failing(&mut current, Some(10_000));
 		let frame = consumer.read_frame().await.unwrap().unwrap();
@@ -5874,8 +5873,7 @@ mod tests {
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
-		group
-			.abort();
+		group.abort();
 		let _track = track.finish().unwrap();
 		let read = kio::clock::timeout(Duration::from_millis(50), consumer.read()).await;
 		assert!(matches!(read, Ok(Err(crate::Error::UnknownFormat(_)))), "{read:?}");
@@ -7399,8 +7397,7 @@ mod tests {
 				)
 				.unwrap();
 			assert!(consumer.poll_received(&kio::Waiter::noop()).is_pending());
-			group
-				.abort();
+			group.abort();
 		}
 		let _ = consumer.poll_received(&kio::Waiter::noop());
 		assert!(

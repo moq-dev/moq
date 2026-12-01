@@ -1163,11 +1163,8 @@ impl FillGroups {
 	/// reader still reads count; the rest of the fill was never owed.
 	pub fn drop_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
-		self.inner.drop_groups(
-			&owed,
-			Error::Stream(StreamError::NotFound),
-			super::Hole::Drop,
-		);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::NotFound), super::Hole::Drop);
 	}
 
 	/// Refuse `groups` with `err` without saying the source lost them, as when serving them
@@ -1930,11 +1927,7 @@ impl Drop for Inner {
 			}
 			if let Ok(mut outcome) = self.result.write() {
 				for groups in left.iter() {
-					outcome.refuse(
-						groups.clone(),
-						Error::Dropped,
-						Some(super::Hole::Drop),
-					);
+					outcome.refuse(groups.clone(), Error::Dropped, Some(super::Hole::Drop));
 				}
 			}
 		}

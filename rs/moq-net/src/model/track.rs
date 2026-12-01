@@ -3866,12 +3866,7 @@ impl TrackState {
 		let open: Vec<u64> = self
 			.lookup
 			.iter()
-			.filter(|(_, slot)| {
-				slot.visible
-					&& !slot
-						.copies()
-						.any(|group| group.is_finished() || group.is_released())
-			})
+			.filter(|(_, slot)| slot.visible && !slot.copies().any(|group| group.is_finished() || group.is_released()))
 			.map(|(&key, _)| key)
 			.collect();
 		if !open.is_empty() {
@@ -11671,9 +11666,7 @@ impl DropCursor {
 		self.scanned = Some(scan);
 		self.groups = window.groups().cloned();
 		let changed: Vec<ops::Range<u64>> = match grown {
-			Some(grown) => {
-				state.drops_changes.since(self.seen).chain(grown).collect()
-			}
+			Some(grown) => state.drops_changes.since(self.seen).chain(grown).collect(),
 			None => {
 				let received: Vec<_> = record
 					.pending
@@ -17467,7 +17460,12 @@ mod test {
 			fetch.await.unwrap();
 			lives.push(live);
 		}
-		lives.pop().unwrap().handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		lives
+			.pop()
+			.unwrap()
+			.handle()
+			.abort(Error::Stream(StreamError::Cancel))
+			.unwrap();
 
 		producer.drop_groups(0..1);
 		producer.give_up(1..2, Hole::stale(Duration::from_millis(500)));
@@ -17509,7 +17507,10 @@ mod test {
 				}
 			};
 			assert!(held.is_none_or(|live| live.handle().is_aborted()), "{how}");
-			assert!(producer.state.read().drops.iter().next().is_none(), "{how}: no tombstone");
+			assert!(
+				producer.state.read().drops.iter().next().is_none(),
+				"{how}: no tombstone"
+			);
 
 			let mut sub = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
 			assert!(
@@ -20965,10 +20966,7 @@ mod test {
 					"a late live arrival may still answer"
 				);
 				elapse(&producer, ledger::GRACE);
-				assert_eq!(
-					reader.poll_drop(&waiter),
-					Poll::Ready((1..3, Hole::Drop))
-				);
+				assert_eq!(reader.poll_drop(&waiter), Poll::Ready((1..3, Hole::Drop)));
 				assert!(reader.poll_drop(&waiter).is_pending(), "each drop is reported once");
 				if bounded {
 					assert_eq!(read_now(&mut reader, ordered), Some(None), "nothing remains owed");
@@ -25258,7 +25256,8 @@ mod test {
 			req.accept(None)
 				.unwrap()
 				.expect("a fresh group")
-				.handle().abort(error.clone())
+				.handle()
+				.abort(error.clone())
 				.unwrap();
 			drop(pending);
 			let waiter = kio::Waiter::noop();
@@ -25632,7 +25631,10 @@ mod test {
 					}
 					2 => {
 						if let Some(index) = groups.iter().position(|group| group.start == key) {
-							let _ = groups.swap_remove(index).handle().abort(Error::Stream(StreamError::Cancel));
+							let _ = groups
+								.swap_remove(index)
+								.handle()
+								.abort(Error::Stream(StreamError::Cancel));
 						}
 					}
 					3 => {
@@ -26410,10 +26412,7 @@ mod test {
 					panic!("the given up group is reported")
 				};
 				assert_eq!(range, 3..4);
-				assert!(
-					matches!(error, Error::Stream(StreamError::NotFound)),
-					"{error:?}"
-				);
+				assert!(matches!(error, Error::Stream(StreamError::NotFound)), "{error:?}");
 			}
 			assert!(
 				matches!(ordered.poll_next_group(&kio::Waiter::noop()), Poll::Ready(Ok(None))),
@@ -28696,13 +28695,7 @@ mod test {
 		put(&producer, 6, None);
 		assert_eq!(
 			items(&mut ordered),
-			[
-				"group 0",
-				"gap 1..3 (not found)",
-				"group 3",
-				"group 6",
-				"pending"
-			],
+			["group 0", "gap 1..3 (not found)", "group 3", "group 6", "pending"],
 			"a skip is no gap"
 		);
 
@@ -28738,10 +28731,7 @@ mod test {
 			"group 3 is owed below the gap"
 		);
 		put(&producer, 3, None);
-		assert_eq!(
-			items(&mut ordered),
-			["group 3", "gap 4..5 (not found)", "pending"]
-		);
+		assert_eq!(items(&mut ordered), ["group 3", "gap 4..5 (not found)", "pending"]);
 
 		let producer = track_producer("test", None);
 		let mut ordered = producer.subscribe(replay()).ordered();
@@ -28787,15 +28777,9 @@ mod test {
 		assert_eq!(items(&mut ordered), ["group 0", "pending"]);
 		producer.skip_groups(5..7);
 		producer.drop_groups(1..2);
-		assert_eq!(
-			items(&mut ordered),
-			["gap 1..2 (not found)", "group 2", "pending"]
-		);
+		assert_eq!(items(&mut ordered), ["gap 1..2 (not found)", "group 2", "pending"]);
 		put(&producer, 3, None);
-		assert_eq!(
-			items(&mut ordered),
-			["group 3", "gap 4..8 (not found)", "pending"]
-		);
+		assert_eq!(items(&mut ordered), ["group 3", "gap 4..8 (not found)", "pending"]);
 	}
 
 	/// A group landing after the read passed its key is given up as old, since the read never
@@ -28973,15 +28957,9 @@ mod test {
 		producer.drop_groups(4..5);
 		assert_eq!(items(&mut ordered), ["group 0", "pending"]);
 		producer.drop_groups(1..2);
-		assert_eq!(
-			items(&mut ordered),
-			["gap 1..2 (not found)", "group 2", "pending"]
-		);
+		assert_eq!(items(&mut ordered), ["gap 1..2 (not found)", "group 2", "pending"]);
 		put(&producer, 3, None);
-		assert_eq!(
-			items(&mut ordered),
-			["group 3", "gap 4..5 (not found)", "pending"]
-		);
+		assert_eq!(items(&mut ordered), ["group 3", "gap 4..5 (not found)", "pending"]);
 	}
 
 	/// A range narrowed after a gap went out ahead of a group read keeps that group back,
@@ -33013,7 +32991,10 @@ mod test {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
 			.unwrap();
 		let handoff = group.consume().handoff();
-		group.handle().abort(crate::Error::Stream(crate::StreamError::Cancel)).unwrap();
+		group
+			.handle()
+			.abort(crate::Error::Stream(crate::StreamError::Cancel))
+			.unwrap();
 		drop(failed);
 		assert!(handoff.head().is_some(), "held for a successor route");
 
@@ -39750,7 +39731,8 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		start_at_millis(&producer, 0, 1000)
 			.unwrap()
-			.handle().abort(Error::Stream(StreamError::Cancel))
+			.handle()
+			.abort(Error::Stream(StreamError::Cancel))
 			.unwrap();
 		let replacement = start_at_millis(&producer, 0, 500).unwrap();
 		assert_eq!(replacement.handle().bound(), None, "a late replacement bounds nothing");
@@ -40031,13 +40013,7 @@ mod test {
 		while let Poll::Ready(range) = subscriber.poll_drop(&waiter) {
 			dropped.push(range);
 		}
-		assert_eq!(
-			dropped,
-			vec![
-				(3..4, Hole::Drop),
-				(7..8, Hole::Drop)
-			]
-		);
+		assert_eq!(dropped, vec![(3..4, Hole::Drop), (7..8, Hole::Drop)]);
 	}
 
 	/// A received stale run settles at once only a live reader no wider than the budget it was
@@ -40492,11 +40468,7 @@ mod test {
 	fn an_append_keeps_a_fill_drop_the_cache_forgot() {
 		let producer = fill_dropped_below_five();
 		producer.append_key(8).unwrap().finish().unwrap();
-		assert_eq!(
-			drops_of(&producer),
-			[(0..5, Hole::Drop), (6..8, Hole::Skip)]
-		);
-
+		assert_eq!(drops_of(&producer), [(0..5, Hole::Drop), (6..8, Hole::Skip)]);
 	}
 
 	/// A fill split off for a group's later frames keeps that group owed after the last
@@ -41473,10 +41445,7 @@ mod test {
 		let mut subscriber = producer.subscribe(within(budget, None));
 		let waiter = kio::Waiter::noop();
 		producer.drop_groups(4..5);
-		assert_eq!(
-			subscriber.poll_drop(&waiter),
-			Poll::Ready((4..5, Hole::Drop))
-		);
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((4..5, Hole::Drop)));
 		producer.give_up(3..7, Hole::stale(budget));
 		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((3..4, Hole::stale(budget))));
 		producer.supersede_stale();
@@ -41491,10 +41460,7 @@ mod test {
 		let mut subscriber = producer.subscribe(replay());
 		let waiter = kio::Waiter::noop();
 		producer.drop_groups(2..4);
-		assert_eq!(
-			subscriber.poll_drop(&waiter),
-			Poll::Ready((2..4, Hole::Drop))
-		);
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((2..4, Hole::Drop)));
 		assert!(subscriber.poll_drop(&waiter).is_pending());
 		write_group(&producer, 3);
 		assert_eq!(drain_groups(&mut subscriber), [3]);

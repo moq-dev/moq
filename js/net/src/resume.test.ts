@@ -5012,7 +5012,7 @@ test("a resumed reader reports a drop once and still serves a late group", async
 	ta.write(0n);
 	expect(recvDisposition(sub)).toBe(0n);
 	// A route failing is no verdict: another route may still deliver the group.
-	hooks.loseTrackGroups(ta.producer, 1n, 2n, new StreamError(StreamCode.SessionClosed));
+	hooks.loseTrackGroups(ta.producer, 1n, 2n);
 	expect(recvDisposition(sub)).toBe("idle");
 	hooks.dropTrackGroups(ta.producer, 2n, 4n, { reason: "drop" });
 	expect(recvDisposition(sub)).toEqual([2n, 4n, "drop"]);

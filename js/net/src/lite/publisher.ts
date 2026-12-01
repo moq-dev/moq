@@ -822,22 +822,36 @@ function narrower(a: number | undefined, b: number | undefined): number | undefi
 	return Math.min(a, b);
 }
 
+/**
+ * A run given up before delivery resolved, held to name once it does: a group stream that failed
+ * names its `reset`'s delivery code. Mirrors the Rust publisher's `Failed`.
+ */
+interface HeldRun extends DropRun {
+	reset?: Error;
+}
+
+/** Whether two held runs name the same: the same hole, and the same delivery code if any. */
+function sameHeld(a: HeldRun, b: HeldRun): boolean {
+	const code = (reset?: Error) => (reset === undefined ? undefined : toStreamCode(reset));
+	return sameHole(a, b) && code(a.reset) === code(b.reset);
+}
+
 type StartAnswer =
 	| { kind: "legacy" }
 	| {
 			kind: "waiting";
 			first?: { group: group.Consumer; largest: track.Position | undefined };
-			skipped: Runs<DropRun>;
+			skipped: Runs<HeldRun>;
 	  }
 	| { kind: "started"; from: bigint }
-	| { kind: "unresolved"; served?: bigint; skipped: Runs<DropRun> }
+	| { kind: "unresolved"; served?: bigint; skipped: Runs<HeldRun> }
 	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole, Error | undefined][] }
 	| { kind: "answered"; from: bigint };
 
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
-	const skipped = new Runs<DropRun>(sameHole);
+	const skipped = new Runs<HeldRun>(sameHeld);
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
 }
 
@@ -1859,7 +1873,7 @@ export class Publisher {
 		let heldNarrowest: number | undefined;
 		// Hold `[start, end)` given up before delivery resolved, which the start names. Mirrors the Rust
 		// `TrackRun::hold_hole`.
-		const holdSkipped = (skipped: Runs<DropRun>, start: bigint, end: bigint, run: DropRun) => {
+		const holdSkipped = (skipped: Runs<HeldRun>, start: bigint, end: bigint, run: HeldRun) => {
 			if (hasRanges(this.version)) heldNarrowest = narrower(heldNarrowest, requested.narrowest());
 			skipped.set(start, end, run);
 		};
@@ -1880,10 +1894,10 @@ export class Publisher {
 		};
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
 		// SUBSCRIBE_START: one given up before delivery resolved, such as a group served meanwhile whose
-		// stream failed, is named once it does. A stream that `failed` names its delivery code, but
-		// one held in the skipped runs, which carry no code, is not found.
+		// stream failed, is named once it does. A stream that `failed` names its delivery code.
 		const sendHole = (start: bigint, end: bigint, hole: Hole, failed?: Error): Promise<boolean> => {
-			if (answer.kind === "unresolved") holdSkipped(answer.skipped, start, end, { ...hole, start, end });
+			if (answer.kind === "unresolved")
+				holdSkipped(answer.skipped, start, end, { ...hole, start, end, reset: failed });
 			else if (answer.kind === "withheld") {
 				heldNarrowest = narrower(heldNarrowest, requested.narrowest());
 				answer.held.push([start, end, hole, failed]);
@@ -1961,7 +1975,7 @@ export class Publisher {
 		// wait on it forever. Earlier drafts name a drop with no range, which a capped read could still
 		// serve, so they stop there. Mirrors the Rust `TrackRun::name_skipped`, whose bound also takes in
 		// the hop's cache ceiling, which a TypeScript publisher does not have.
-		const nameSkipped = async (start: bigint, skipped: Runs<DropRun>): Promise<boolean> => {
+		const nameSkipped = async (start: bigint, skipped: Runs<HeldRun>): Promise<boolean> => {
 			if (skipped.size === 0) return true;
 			const bound = hasRanges(this.version) ? serving.maxAge : undefined;
 			const finalStale = (stale: number) => bound !== undefined && stale >= bound;
@@ -1990,7 +2004,7 @@ export class Publisher {
 				for (const part of send) {
 					const from = max(part.start, range.start);
 					const to = min(part.end, range.end);
-					if (from < to && !(await forward(from, to, range))) return false;
+					if (from < to && !(await forward(from, to, range, range.reset))) return false;
 				}
 			}
 			return true;
@@ -2165,11 +2179,11 @@ export class Publisher {
 
 		// Forward a verdict the reader reached on `[start, end)`, which its record already took in, so
 		// nothing went out over it. A drop of a group held whole names its span.
-		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
+		const forward = async (start: bigint, end: bigint, hole: Hole, failed?: Error): Promise<boolean> => {
 			if (!record || start >= end) return true;
 			if (hole.reason !== "skip") end = reach(end);
 			record.tell(start, end);
-			return sendHole(start, end, hole);
+			return sendHole(start, end, hole, failed);
 		};
 
 		// The track's exclusive final boundary. A Rust subscriber feeds SUBSCRIBE_END
@@ -2658,11 +2672,18 @@ export class Publisher {
 					}
 					if (failed && emitRange) {
 						const end = max(group.end ?? group.start, group.start + 1n);
-						// A group that went stale names the budget it was judged under.
+						// A group that went stale names the budget it was judged under, a superseded or skipped
+						// one says so, and any other failure names the reset's delivery code for this
+						// subscription alone.
 						const budget = group.staleUnder;
-						if (budget === undefined)
-							pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
-						else pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
+						const code = toStreamCode(failed);
+						if (budget !== undefined)
+							pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
+						else if (code === StreamCode.Old)
+							pendingDrops.push({ start: group.start, end, hole: { reason: "old" } });
+						else if (code === StreamCode.Skip)
+							pendingDrops.push({ start: group.start, end, hole: skipHole() });
+						else pendingDrops.push({ start: group.start, end, hole: dropHole(), failed });
 						drops.update((revision) => revision + 1);
 					}
 				})();

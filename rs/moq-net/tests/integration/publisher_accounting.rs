@@ -398,7 +398,12 @@ async fn a_drop_before_the_first_append() {
 		name: "drop before first append",
 		pool: unbounded,
 		time: None,
-		before: &[Step::DropGroups(0, 10), Step::Release, Step::Append(12), Step::Append(13)],
+		before: &[
+			Step::DropGroups(0, 10),
+			Step::Release,
+			Step::Append(12),
+			Step::Append(13),
+		],
 		after: &[Step::Finish],
 		early: &["gap 0..10 not found", "group 12", "group 13"],
 		ordered: &["gap 0..10 not found", "group 12", "group 13", "end"],

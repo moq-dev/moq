@@ -3126,7 +3126,7 @@ export class Subscriber {
 						// Any other drop is this subscription's alone, which says nothing of whether the groups
 						// exist: a copy of one still arriving on it ends with the drop's error now, and a reader
 						// that still wants one asks a fill, which another request or route may answer.
-						hooks.loseTrackGroups(entry.track, start, end, error);
+						hooks.loseTrackGroups(entry.track, start, end);
 					}
 					entry.fills?.refuse(start, end, error);
 				}

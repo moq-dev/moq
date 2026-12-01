@@ -1024,11 +1024,12 @@ export const hooks: {
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/**
 	 * The upstream subscription dropped `[start, end)` for itself, as a SUBSCRIBE_DROP other than
-	 * SKIP or a judged OLD says: copies still arriving on it end with `error`, and the keys count as
-	 * arrived but not cached, so readers ask fills, while the track records no drop. Mirrors the
-	 * Rust `lose_groups`; assigned by `track.ts`.
+	 * SKIP or a judged OLD says: copies still arriving on it are given up for now, as
+	 * `GroupProducer.abort` gives one up, and the keys count as arrived but not cached, so readers
+	 * ask fills, while the track records no drop. Mirrors the Rust `drop_received`; assigned by
+	 * `track.ts`.
 	 */
-	loseTrackGroups: (producer: Producer, start: bigint, end: bigint, error: Error) => void;
+	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
 	/**
 	 * Append a group one past every group the track holds, or at 0 on an empty track: for tests
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.

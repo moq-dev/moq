@@ -5395,7 +5395,8 @@ mod test {
 			newer.write_frame(Frame::new(ts(1), b"newer".as_ref())).unwrap();
 			newer.finish().unwrap();
 			routes.serve(b.consume());
-			open.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			open.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
@@ -5455,7 +5456,8 @@ mod test {
 			newer.write_frame(Frame::new(ts(1), b"newer".as_ref())).unwrap();
 			newer.finish().unwrap();
 			routes.serve(b.consume());
-			open.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			open.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
@@ -6859,7 +6861,12 @@ mod test {
 		short.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-		short.finish().unwrap().handle().abort(Error::Stream(StreamError::Old)).unwrap();
+		short
+			.finish()
+			.unwrap()
+			.handle()
+			.abort(Error::Stream(StreamError::Old))
+			.unwrap();
 
 		let b = copy();
 		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
@@ -9396,7 +9403,8 @@ mod test {
 		routes.serve(c.consume());
 		assert_eq!(drain(&mut sub, false), (1..9).rev().collect::<Vec<_>>());
 
-		open.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+		open.handle()
+			.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 			.unwrap();
 		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 			.unwrap();
@@ -12223,7 +12231,8 @@ mod test {
 			whole.write_frame(Frame::new(ts(2), b"b".as_ref())).unwrap();
 			whole.finish().unwrap();
 			failing
-				.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+				.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			assert_eq!(read(&mut reading), Some(b"b".to_vec()), "ordered={ordered}");
 			assert_eq!(read(&mut reading), None);
@@ -12267,7 +12276,8 @@ mod test {
 			whole.write_frame(Frame::new(ts(2), b"b".as_ref())).unwrap();
 			whole.finish().unwrap();
 			failing
-				.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+				.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			assert_eq!(read(&mut reading), Some(b"b".to_vec()), "ordered={ordered}");
 			assert_eq!(read(&mut reading), None);
@@ -12487,7 +12497,8 @@ mod test {
 		// a's route fails too, after it finished the group.
 		a.clone().abort(Error::Dropped).unwrap();
 		failing
-			.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.handle()
+			.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 			.unwrap();
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
@@ -12572,7 +12583,8 @@ mod test {
 			a.clone().abort(Error::Dropped).unwrap();
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new());
 			failing
-				.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+				.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			assert_eq!(read(&mut reading), Some(b"b".to_vec()));
 			assert_eq!(read(&mut reading), None);
@@ -12727,7 +12739,9 @@ mod test {
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 			// The replaced route gives it up, so the rest is fetched from the serving route.
-			open.handle().abort(Error::Stream(StreamError::DeliveryTimeout)).unwrap();
+			open.handle()
+				.abort(Error::Stream(StreamError::DeliveryTimeout))
+				.unwrap();
 			assert!(reading.read_frame().now_or_never().is_none());
 			let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 			assert_eq!((request.key(), request.frame_start()), (8, 1));
@@ -12806,7 +12820,9 @@ mod test {
 		routes.serve(b.consume());
 		write(&b, 1);
 		assert_eq!(drain(&mut sub, false), [1]);
-		open.handle().abort(Error::Stream(StreamError::DeliveryTimeout)).unwrap();
+		open.handle()
+			.abort(Error::Stream(StreamError::DeliveryTimeout))
+			.unwrap();
 		pool.poll(opened.saturating_add(budget), &noop);
 		assert!(sub.poll_recv_group(&fresh()).is_pending());
 		assert_eq!(copies(&routes), 2, "group 0 is still read from the replaced copy");
@@ -15835,7 +15851,8 @@ mod test {
 					.unwrap();
 			}
 			// The old route fails before group 1 went out: the serving route owes it.
-			open.handle().abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			open.handle()
+				.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();
 			a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 				.unwrap();

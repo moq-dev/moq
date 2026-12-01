@@ -6219,8 +6219,7 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 	let expired = open_frame(&track, 0, 1);
 	// The read holds the group when the reset lands, as one arriving over the wire does.
 	let read = spawn_parked(async move { consumer.read_frame().await }).await;
-	expired
-		.abort();
+	expired.abort();
 	let _later = track
 		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(1).unwrap(),

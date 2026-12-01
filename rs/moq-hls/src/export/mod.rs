@@ -4403,8 +4403,7 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		dropped
-			.abort();
+		dropped.abort();
 		lost.abort();
 
 		assert!(matches!(
@@ -4426,12 +4425,7 @@ mod tests {
 			video0.at(4_000);
 			video0.finish();
 			test.finished("video0").await;
-			let drop = || {
-				video0
-					.track
-					.requests()
-					.drop_groups(lost.start..lost.start + 1)
-			};
+			let drop = || video0.track.requests().drop_groups(lost.start..lost.start + 1);
 			if !mid_read {
 				drop();
 			}

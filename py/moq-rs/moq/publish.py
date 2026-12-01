@@ -86,9 +86,22 @@ class GroupProducer:
         """
         self._inner.finish_at(end)
 
-    def abort(self, error_code: int) -> None:
-        """Abort this group with an application error code."""
-        self._inner.abort(error_code)
+    def abort(self) -> None:
+        """Give up this copy of the group for now.
+
+        Its readers end with a cancel, and a reader still owed it asks the track's requests for it
+        again. A finished group only releases its cached frames. Use :meth:`skip` for a group that
+        will never exist.
+        """
+        self._inner.abort()
+
+    def skip(self) -> None:
+        """Give up this group for good: it will never be produced.
+
+        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
+        the group finished, since it was produced after all.
+        """
+        self._inner.skip()
 
 
 class TrackDemand:
@@ -157,27 +170,6 @@ class TrackProducer:
         before a group the track holds is refused.
         """
         return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
-
-    def skip_to(self, end: int) -> None:
-        """Declare that no group below ``end`` the track has not already produced ever will be.
-
-        A gap appended at the head, as :meth:`append_group` at ``end`` would leave: readers move
-        past it, and creating a group there then fails. An ``end`` at or below an earlier append
-        or skip skips nothing. To skip groups below the newest one, use
-        :meth:`TrackRequests.skip_groups`.
-        """
-        self._inner.skip_to(end)
-
-    def drop_to(self, end: int) -> None:
-        """Declare that this track has no group below ``end`` it has not already produced.
-
-        Each drops as not found at the head, the counterpart of :meth:`skip_to`: readers move past
-        it. Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
-        one keeps serving it, and a drop is not final: :meth:`TrackRequests.create_group` may
-        create one again. Appends then skip only from ``end``. A group already skipped or dropped
-        keeps its verdict, and an ``end`` at or below an earlier append, skip, or drop drops nothing.
-        """
-        self._inner.drop_to(end)
 
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.

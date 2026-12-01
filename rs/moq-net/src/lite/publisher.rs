@@ -12675,7 +12675,8 @@ mod serve_group_test {
 		first
 			.finish()
 			.unwrap()
-			.handle().abort(Error::Stream(StreamError::Evicted))
+			.handle()
+			.abort(Error::Stream(StreamError::Evicted))
 			.unwrap();
 		*gate.write().ok().unwrap() = true;
 		second.finish().unwrap();

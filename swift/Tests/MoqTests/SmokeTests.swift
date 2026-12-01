@@ -80,21 +80,21 @@ final class SmokeTests: XCTestCase {
         try other.close()
     }
 
-    func testStreamAbortPreservesProtocolDetails() async throws {
+    func testGroupAbortReachesAReaderAsAStreamCancel() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "errors")
         let producer = try track.appendGroup(Data(), timestamp: .unscaled(0))
         let consumer = try broadcast.consume()
         let group = try await consumer.fetchGroup(name: "errors", start: 0)
-        try producer.abort(errorCode: 404)
+        try producer.abort()
         do {
             _ = try await group.readFrame()
             XCTFail("expected a protocol error")
         } catch let error as MoqError {
             let details = try XCTUnwrap(error.protocolError)
             XCTAssertEqual(details.scope, .stream)
-            XCTAssertEqual(details.code, 468)
-            XCTAssertEqual(details.kind, .app)
+            XCTAssertEqual(details.code, 1)
+            XCTAssertEqual(details.kind, .cancel)
         }
     }
 

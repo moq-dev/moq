@@ -181,10 +181,9 @@ client = moq.Client(
   - `.write_frame(payload, timestamp)` writes a payload with its capture time; on a scale-less track (no `timescale`) the timestamp is `Timestamp.unscaled(key)` at the frame's group key.
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
   - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
-  - `.skip_to(end)` (`TrackProducer`) declares that no group below `end` it has not already produced ever will be, as an append at `end` would, so readers move past them; creating one there then fails.
-  - `.drop_to(end)` (`TrackProducer`) instead drops each such group as not found, saying nothing of whether it ever existed, so a relay still caching one keeps serving it; a drop is not final, so `TrackRequests.create_group` may create one again. A publisher re-created under a name an earlier one wrote uses it below its first group.
   - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
-  - `.finish()` ends at the live edge; the handle remains so `.abort(error_code)` can still run.
+  - `.finish()` ends at the live edge; the handle remains so `.abort()` can still run.
+  - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
   - `.finish_at(final_start)` declares the first group that will never be produced; lower groups stay writable through `.requests().create_group(...)`.
   - `.abort(error_code)` terminates the track or group with an application error.
   - `.largest() -> Position | None` (`TrackProducer`) reports the newest group written, at its newest frame. Datagrams are numbered apart from groups and never move it.

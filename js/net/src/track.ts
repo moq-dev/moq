@@ -1945,7 +1945,7 @@ export class Producer {
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
-		hooks.loseTrackGroups = (producer, start, end, error) => producer.#lose(start, end, error);
+		hooks.loseTrackGroups = (producer, start, end) => producer.#lose(start, end);
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
 		hooks.createGroup = (producer, frame) => producer.#create(frame);
@@ -2221,14 +2221,15 @@ export class Producer {
 
 	// The upstream subscription dropped `[start, end)` for itself: not delivered on it, which says
 	// nothing of whether the groups exist, so the track records no drop. A copy of one still
-	// arriving on it ends with `error`, unless it finished; each key counts as arrived and not
-	// cached, as an evicted group does, so a reader that still wants one asks a fill, which another
-	// request or route may answer. Mirrors the Rust `Producer::lose_groups`.
-	#lose(start: bigint, end: bigint, error: Error): void {
+	// arriving on it is given up for now, as `GroupProducer.abort` gives one up, unless it finished;
+	// each key counts as arrived and not cached, as an evicted group does, so a reader that still
+	// wants one asks a fill, which another request or route may answer. Mirrors the Rust
+	// `Producer::drop_received`.
+	#lose(start: bigint, end: bigint): void {
 		if (start >= end || this.#state.closed.peek() !== undefined) return;
 		for (const [key, entry] of this.#cached) {
 			if (key < start || key >= end || entry.fetched) continue;
-			if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, error);
+			if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on

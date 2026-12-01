@@ -6995,7 +6995,8 @@ mod test {
 		let producer = Info { start: 0 }.produce();
 		let mut consumer = producer.consume();
 		producer
-			.handle().abort(crate::Error::Stream(crate::StreamError::Cancel))
+			.handle()
+			.abort(crate::Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 
 		let result = consumer.next_frame().now_or_never().unwrap();

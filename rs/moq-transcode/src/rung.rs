@@ -206,7 +206,6 @@ impl std::ops::DerefMut for Writing {
 	}
 }
 
-
 /// How the live path ended, which decides how the output track ends.
 enum Ended {
 	/// The source track finished: finish this one too, once nothing else can add a group.

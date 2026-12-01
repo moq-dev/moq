@@ -17317,7 +17317,10 @@ mod tests {
 			.unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&reading.read_frame().await.unwrap().unwrap().payload[..], b"head");
-		aborted.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		aborted
+			.handle()
+			.abort(Error::Stream(crate::StreamError::Cancel))
+			.unwrap();
 
 		let end = kio::clock::timeout(Duration::from_secs(1), reading.read_frame()).await;
 		assert!(matches!(end, Ok(Err(_))), "the group should fail: {end:?}");

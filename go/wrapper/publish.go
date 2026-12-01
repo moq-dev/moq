@@ -214,24 +214,6 @@ func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
 	return &GroupProducer{inner: inner}, nil
 }
 
-// SkipTo declares that no group below end the track has not already produced ever
-// will be: a gap appended at the head, as AppendGroup at end would leave. Readers move
-// past it, and creating a group there then fails. An end at or below an earlier append
-// or skip skips nothing. To skip groups below the newest one, use TrackRequests.SkipGroups.
-func (t *TrackProducer) SkipTo(end uint64) error {
-	return t.inner.SkipTo(end)
-}
-
-// DropTo declares that the track has no group below end it has not already produced:
-// each drops as not found at the head, the counterpart of SkipTo, so readers move past
-// it. Unlike a skip it says nothing of whether a group ever existed, so a relay still
-// caching one keeps serving it, and a drop is not final: TrackRequests.CreateGroup may
-// create one again. Appends then skip only from end. A group already skipped or dropped
-// keeps its verdict, and an end at or below an earlier append, skip, or drop drops nothing.
-func (t *TrackProducer) DropTo(end uint64) error {
-	return t.inner.DropTo(end)
-}
-
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
 // scale-less track, moq.Unscaled at the new group's key.
 func (t *TrackProducer) WriteFrame(frame Frame) error {
@@ -326,9 +308,18 @@ func (g *GroupProducer) FinishAt(end uint64) error {
 	return g.inner.FinishAt(end)
 }
 
-// Abort terminates the group with an application error code.
-func (g *GroupProducer) Abort(errorCode uint16) error {
-	return g.inner.Abort(errorCode)
+// Abort gives up this copy of the group for now: its readers end with a cancel, and a
+// reader still owed it asks the track's requests for it again. A finished group only
+// releases its cached frames. Use Skip for a group that will never exist.
+func (g *GroupProducer) Abort() error {
+	return g.inner.Abort()
+}
+
+// Skip gives up the group for good: it will never be produced. Its readers end with a
+// skip, and creating it again fails. A finished group was produced after all, so it fails
+// with Closed.
+func (g *GroupProducer) Skip() error {
+	return g.inner.Skip()
 }
 
 // TrackRequests yields the fills readers of one track need: runs of groups the cache lacks.

@@ -1987,8 +1987,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
-// no longer, before or after its header: the end waits out no timer. A final drop ends the group
-// through the track at once; a stale one leaves it arriving, as the track's contract says, until
+// no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
+// up for now through the track at once; a stale one leaves it arriving, as the track's contract says, until
 // the stream's own end or the track's release.
 test.each([
 	["stale", "before"],
@@ -2024,7 +2024,7 @@ test.each([
 			expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			await respond(request, version, [drop]);
 			await drainReactions();
-			if (kind === "final") expect(await group?.closed).toMatchObject({ code: error });
+			if (kind === "final") expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
 			else expect(group?.closed.peek()).toBeUndefined();
 		}
 
