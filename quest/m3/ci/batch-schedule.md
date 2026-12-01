@@ -10,6 +10,13 @@ Decided 2026-11-30 (maintainer, cross-repo CI planning): heavy suites run on `ma
 
 Agent recommendation (2026-11-30, for review in the planning PR): one coordinator workflow, `batch.yml`, on a 6-hour `schedule` plus `workflow_dispatch`. Its first job compares `main`'s head with the head of the last batch run that completed and ends there when they match. Otherwise it calls Cache, then the heavy suites, as reusable workflows (`workflow_call`, which Nightly already takes). The suites drop their own `schedule` triggers. Then the batch's runs share one commit, and a red run names the batch that broke it. Keep each suite's `workflow_dispatch` for manual runs.
 
+What moves with the suites (found by review, 2026-11-30):
+
+- Kixel Quest's release check reads the latest completed scheduled run of each workflow, so an idle tick that ends green would clear a red batch's release hold while `main` still carries the break. An idle tick reports the last batch that ran the suites: it fails when that batch failed.
+- Nightly and Instructions each upload an artifact named `kixel-metrics`. As jobs of one coordinator run, the later upload replaces the earlier. Give each a distinct `kixel-metrics-<suffix>` name, which Kixel Quest reads as separate reports.
+- `sh/gh/previous-nightly.sh` picks the paired benchmark base from scheduled runs of `nightly.yml`. Point it at the previous batch that ran Nightly's paired benchmarks, skipping idle ticks, and check the first batch pairs against the last standalone Nightly.
+- The batch passes the commit its Cache run published straight to its Smoke, rather than Smoke looking it up (see [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)).
+
 Some scheduled checks find breaks that never touch `main`, so a change-gated batch would miss them (found by review, 2026-11-30):
 
 - Smoke's registry channels (Homebrew, the `:latest` Docker images, the published packages) test releases, which a `release`-line backport can publish with no push to `main`.

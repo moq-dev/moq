@@ -24,7 +24,7 @@ Every run re-signs and re-uploads roots and refreshes the age of the whole closu
 Guidance:
 
 - Trigger Cache from [the batch](/quest/m3/ci/batch-schedule.md) as its first stage, keeping `workflow_dispatch`. Smoke's nix channel in a batch should wait for that batch's Cache run, so it pins the commit the batch tests rather than the one before.
-- `cache-rev` filters `--event push`. Change it to the batch's event, and keep it failing loudly when no successful run exists.
+- In a batch, pass the commit the Cache job published to Smoke as an input, since a lookup of completed runs would find an older batch or an idle tick while this one is still running. `cache-rev`, which filters `--event push` today, stays for a standalone Smoke dispatch: it finds the newest successful Cache publication, whether it ran in a batch or by dispatch, and keeps failing loudly when there is none.
 - With one run per batch, the `Runtime` concurrency group cancels nothing. Keep a group so a manual dispatch cannot overlap a batch.
 - B2's lifecycle expires objects 14 days after their last refresh (`infra/nix/lifecycle.json`). Four batches a day refresh well inside that.
 - Trade-off (agent recommendation, for review): `nix run github:moq-dev/moq#moq-relay` at a `main` commit newer than the last batch builds from source, and so does a dev-shell change until the next batch. The merge queue's landing workers keep their own local caches.
