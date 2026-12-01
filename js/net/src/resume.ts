@@ -1883,9 +1883,12 @@ class Reader implements ResumeSource {
 				skip = this.route.skips.held({ start: skips, end });
 				skips = end;
 			}
-			if (!drop && drops < end) {
-				drop = hooks.nextSettledDrop(serving.sub, drops, end);
-				drops = end;
+			// Only up to the next skip, which goes first, so a walk past many skips never scans the
+			// copy's drops beyond each one again.
+			const until = skip ? max(skip.start, drops) : end;
+			if (!drop && drops < until) {
+				drop = hooks.nextSettledDrop(serving.sub, drops, until);
+				drops = until;
 			}
 			// The serving copy may never have learned a skip this reader kept, which goes first where
 			// both start, as trySkip reports it first.

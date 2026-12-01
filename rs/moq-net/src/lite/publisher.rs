@@ -6281,9 +6281,17 @@ impl TrackRun {
 		let Some(from) = self.drop_floor() else {
 			return;
 		};
+		// History an earlier change named that has yet to go out is judged again under this one,
+		// which may serve some of it: only the wire settles a key for good.
+		for (range, _) in std::mem::take(&mut self.history) {
+			self.track.record_mut().untell(range);
+		}
 		// The groups the budget re-offers lower the start as they are served; below the first of
-		// them nothing is owed.
-		let placed = (self.track.fresh_start(self.floor, budget, self.requested.end())).min(from);
+		// them nothing is owed. Nor at or past the first key a relay's copy has yet to account
+		// for, which its upstream may still deliver (`join_start` stops there).
+		let placed = (self.track.fresh_start(self.floor, budget, self.requested.end()))
+			.min(self.track.join_start(self.floor, budget))
+			.min(from);
 		let vouched = self.track.join_start(self.floor, Duration::MAX);
 		if vouched >= placed {
 			return;
@@ -14603,6 +14611,47 @@ mod serve_group_test {
 		let mut widened = join.drops().await;
 		widened.sort();
 		let covered: Vec<_> = std::iter::once((500, start - 101))
+			.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+			.collect();
+		assert_eq!(widened, covered);
+	}
+
+	/// After a route switch, a relay's new copy whose upstream started its feed below where delivery
+	/// starts, and has yet to deliver the groups between, names none of them stale on a wider
+	/// budget: upstream may still deliver them.
+	#[kio::test]
+	async fn a_widened_budget_names_no_history_a_new_route_still_owes() {
+		let mut join = GappedJoin::new(Version::Lite06, true).await;
+		let start = join.start;
+		let feed = start - 100;
+		let mut copy = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		copy.received();
+		copy.start_resolved(feed).unwrap();
+		write_group(&mut copy, start + 100, start + 100);
+		join._track.1.as_ref().expect("a front").switch(&copy);
+		join.update(None, 200);
+		let widened = join.drops().await;
+		assert!(
+			widened.iter().all(|&(first, last)| last < feed || first >= start),
+			"feed {feed}, start {start}: {widened:?}"
+		);
+	}
+
+	/// Two budget changes read before any of the history the first named goes out are judged as
+	/// the last: the groups the wider one serves are not named stale by the narrower one first.
+	#[kio::test]
+	async fn back_to_back_widenings_name_the_history_of_the_last() {
+		let mut join = GappedJoin::new(Version::Lite06, false).await;
+		let start = join.start;
+		join.restate(None, None, 150);
+		join.update(None, 200);
+		let mut widened = join.drops().await;
+		widened.sort();
+		let covered: Vec<_> = std::iter::once((0, start - 101))
 			.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
 			.collect();
 		assert_eq!(widened, covered);

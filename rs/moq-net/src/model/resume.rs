@@ -3990,6 +3990,11 @@ impl Reader {
 		run: std::ops::Range<u64>,
 		delivered: &Delivered,
 	) -> Option<(std::ops::Range<u64>, track::Hole)> {
+		// The serving route as of now, answered, as the drop poll reads it: a replaced route's
+		// verdict is no verdict on the one that took over.
+		if !matches!(self.poll_serving(&kio::Waiter::noop()), Poll::Ready(Some(_))) {
+			return None;
+		}
 		// Judged after retention, as the drop poll is: a lowered start may need a replaced copy
 		// again, so it feeds. The poll that follows waits on whatever this parks.
 		self.let_go(delivered, &kio::Waiter::noop());
@@ -4009,9 +4014,16 @@ impl Reader {
 				skip = self.route.skips.held(&(skips..run.end));
 				skips = run.end;
 			}
-			if drop.is_none() && drops < run.end {
-				drop = sub.next_settled_drop(drops..run.end);
-				drops = run.end;
+			// Only up to the next skip, which goes first, so a walk past many skips never scans
+			// the copy's drops beyond each one again.
+			let until = match &skip {
+				Some(skip) if skip.start <= drops => drops,
+				Some(skip) => skip.start,
+				None => run.end,
+			};
+			if drop.is_none() && drops < until {
+				drop = sub.next_settled_drop(drops..until);
+				drops = until;
 			}
 			// The serving copy may never have learned a skip this reader kept, which goes first
 			// where both start, as the skip poll reports it first.
@@ -9097,6 +9109,52 @@ mod test {
 		b.drop_groups(5..6, StreamError::from_code(0x3));
 		let settled: Vec<_> = (settled_drops(&sub, 0..10).into_iter()).map(|(run, _)| run).collect();
 		assert_eq!(settled, [0..10]);
+	}
+
+	/// A lowered start judges by the route serving now, though no read synced the reader to it
+	/// yet: a lookup by a stale generation finds no serving copy and passes the verdict by.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_judges_by_the_route_serving_now() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		write(&a, 0);
+		assert_eq!(drain(&mut sub, false), [0]);
+		a.drop_groups(1..2, StreamError::NotFound);
+		let b = copy();
+		b.drop_groups(1..2, StreamError::NotFound);
+		routes.serve(b.consume());
+		let settled: Vec<_> = (settled_drops(&sub, 1..2).into_iter())
+			.map(|(run, hole)| (run, hole.error()))
+			.collect();
+		assert_eq!(settled, [(1..2, StreamError::NotFound)]);
+	}
+
+	/// A lowered start walks many kept skips interleaved with the serving copy's stale verdicts
+	/// that do not settle the reader, scanning those verdicts only up to each next skip.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		const SKIPS: u64 = 30_000;
+		for key in (0..2 * SKIPS).step_by(2) {
+			a.skip_groups(key..key + 1);
+		}
+		let b = wire_copy();
+		routes.serve(b.consume());
+		write(&b, 2 * SKIPS);
+		assert_eq!(drain(&mut sub, false), [2 * SKIPS]);
+		for key in (1..2 * SKIPS).step_by(2) {
+			b.give_up(key..key + 1, track::Hole::stale(Duration::from_millis(1)));
+		}
+		assert_eq!(settled_drops(&sub, 0..2 * SKIPS).len() as u64, SKIPS);
 	}
 
 	/// A lowered start walks the many skips a front's reader kept, one lookup each, rather than

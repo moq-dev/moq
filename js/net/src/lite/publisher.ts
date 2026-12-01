@@ -2350,12 +2350,6 @@ export class Publisher {
 		});
 		try {
 			for (;;) {
-				for (let runs = nameOwed(); runs; runs = nameOwed()) {
-					for (const run of runs) if (!(await sendHole(run.start, run.end, run))) return false;
-					// A long walk over history with nothing to name lets the host's other work run.
-					const yielded = replayBudget.poll();
-					if (yielded !== undefined) await yielded;
-				}
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
@@ -2452,7 +2446,15 @@ export class Publisher {
 							) {
 								const budget = update.maxDelay ?? NO_MAX_DELAY;
 								const cap = update.endGroup === undefined ? undefined : update.endGroup + 1n;
-								const placed = min(hooks.freshStart(track, floor, budget, cap), answer.from);
+								// Nor at or past the first key a relay's copy has yet to account for, which its
+								// upstream may still deliver (`joinStart` stops there).
+								const placed = min(
+									min(
+										hooks.freshStart(track, floor, budget, cap),
+										hooks.joinStart(track, floor, budget, true),
+									),
+									answer.from,
+								);
 								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY, true);
 								if (vouched < placed) {
 									// The scan leaves what it reached below the start untold, so it is named with
@@ -2484,6 +2486,18 @@ export class Publisher {
 							continue;
 						}
 					}
+				}
+
+				// One step of what a lowered start owes per pass, after the controls, as the Rust
+				// `poll_step` takes it: an update raising the start or moving the end applies before the
+				// next step.
+				const owedRuns = nameOwed();
+				if (owedRuns) {
+					for (const run of owedRuns) if (!(await sendHole(run.start, run.end, run))) return false;
+					// A long walk over history with nothing to name lets the host's other work run.
+					const yielded = replayBudget.poll();
+					if (yielded !== undefined) await yielded;
+					continue;
 				}
 
 				// Exactly-once arrival-order serving. This synchronous package-internal pop

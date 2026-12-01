@@ -8359,11 +8359,6 @@ function drainSkips(sub: track.Subscriber): [bigint, bigint][] {
 	return skips.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
 }
 
-/**
- * A reader that read a copy's groups around a skip that copy's publisher declared is told of that
- * skip after the front switched routes, as a reader of the copy alone is. Mirrors the Rust
- * `a_skip_on_a_replaced_copy_reaches_its_reader`.
- */
 // A lowered start owes a front's reader the skips it kept from a copy it let go, which the serving
 // copy never learned, as its skip poll would report them. Mirrors the Rust
 // `a_lowered_start_owes_a_let_go_copys_skips`.
@@ -8478,6 +8473,11 @@ test("a lowered start walks many kept skips", async () => {
 	}
 });
 
+/**
+ * A reader that read a copy's groups around a skip that copy's publisher declared is told of that
+ * skip after the front switched routes, as a reader of the copy alone is. Mirrors the Rust
+ * `a_skip_on_a_replaced_copy_reaches_its_reader`.
+ */
 test("a skip on a replaced copy reaches its reader", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
