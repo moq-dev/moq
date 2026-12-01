@@ -39,15 +39,21 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		}
 	}
 
-	/// Bill the frames of a group announced through [`Self::frame`] to `meter`, each byte once
-	/// the transport delivered it, and the group with its first delivered frame. Call it once
-	/// per group the stream carries: every group after the first bills to the first meter, since
-	/// a stream serves one track and they count alike.
+	/// Bill the frames announced through [`Self::frame`] to `meter`, each byte once the
+	/// transport delivered it, and the stream's first group with its first delivered frame.
+	/// A stream carrying several groups bills all of them to the first meter: a stream serves one
+	/// track, so they count alike. Mark each later group with [`Self::group`].
 	pub(crate) fn bill(&mut self, meter: crate::stats::Meter) {
-		match &mut self.billing {
-			Some(billing) => billing.delivery.group(),
-			None if meter.is_tracked() => self.billing = Some(Box::new(Billing::new(meter))),
-			None => {}
+		if self.billing.is_none() && meter.is_tracked() {
+			self.billing = Some(Box::new(Billing::new(meter)));
+		}
+	}
+
+	/// The next frame announced through [`Self::frame`] starts another group, which counts once
+	/// that frame is delivered.
+	pub(crate) fn group(&mut self) {
+		if let Some(billing) = &mut self.billing {
+			billing.delivery.group();
 		}
 	}
 
@@ -829,12 +835,11 @@ mod tests {
 		let stream = Acking::default();
 		let (mut writer, registry) = billing(&stream);
 		let waiter = &kio::Waiter::noop();
-		let meter = || registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default());
 
 		// Two frames of the first group, then one of the second.
 		write_frame(&mut writer, 100, 100);
 		write_frame(&mut writer, 100, 100);
-		writer.bill(meter());
+		writer.group();
 		write_frame(&mut writer, 100, 100);
 
 		stream.ack(1 + 50);
@@ -848,7 +853,7 @@ mod tests {
 		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
 
 		// A third group reset before its frame was acknowledged counts nothing.
-		writer.bill(meter());
+		writer.group();
 		write_frame(&mut writer, 100, 100);
 		writer.abort(&Error::Stream(StreamError::Cancel));
 		stream.ack(u64::MAX);

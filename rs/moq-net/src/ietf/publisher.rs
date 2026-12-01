@@ -7741,6 +7741,7 @@ impl FetchGroupWrite {
 	) -> Poll<Result<(), Error>> {
 		if let Some(meter) = self.meter.take() {
 			stream.bill(meter);
+			stream.group();
 		}
 		let res = match self.written {
 			true => Poll::Ready(Ok(())),

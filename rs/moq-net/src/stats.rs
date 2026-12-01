@@ -55,7 +55,8 @@
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
 //!   groups/frames are read (egress) or written (ingress) in the model. A group
 //!   counts with its first counted frame, once per handoff to a reader or wire
-//!   stream, so a group handed over and dropped before any frame counts nothing.
+//!   stream, so a group handed over and dropped before any frame counts nothing,
+//!   nor does an empty group or one a metadata read carries only headers of.
 //!   A session's egress `bytes` / `frames` / `groups` count only payload the peer
 //!   acknowledged, or that a reliable link such as qmux's took (see
 //!   [`SendStream::poll_acked`](crate::transport::poll::SendStream::poll_acked)),
@@ -1220,7 +1221,7 @@ impl Registry {
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
-			group: AtomicBool::new(false),
+			group: false,
 		}
 	}
 
@@ -2024,9 +2025,9 @@ pub(crate) struct Meter {
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
 	/// Set while the group this meter was handed over with has not counted yet; its first
-	/// counted frame clears it. A clone copies it, so like its frames, a group counts once per
-	/// handle that reads or writes any of it.
-	group: AtomicBool,
+	/// counted frame clears it. Only the handle given the group holds it: a clone never counts
+	/// the group, so it counts once per handoff.
+	group: bool,
 }
 
 impl Clone for Meter {
@@ -2036,7 +2037,7 @@ impl Clone for Meter {
 			traffic: self.traffic.clone(),
 			side: self.side,
 			delegated: self.delegated,
-			group: AtomicBool::new(self.group.load(Ordering::Relaxed)),
+			group: false,
 		}
 	}
 }
@@ -2053,20 +2054,17 @@ impl Meter {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
-		self.group.store(false, Ordering::Relaxed);
+		self.group = false;
 		Meter {
-			counters: self.counters.clone(),
-			traffic: self.traffic.clone(),
-			side: self.side,
 			delegated: false,
-			group: AtomicBool::new(false),
+			..self.clone()
 		}
 	}
 
 	/// This meter for a group handed over to a reader or written by a producer: the group
 	/// counts with the first frame it counts.
-	pub(crate) fn with_group(self) -> Self {
-		self.group.store(true, Ordering::Relaxed);
+	pub(crate) fn with_group(mut self) -> Self {
+		self.group = true;
 		self
 	}
 
@@ -2081,17 +2079,18 @@ impl Meter {
 	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
 	/// that counts its frames through a [`Bill`] still counts the group here, on its first read
 	/// frame, since a [`Bill`] sees no group boundary.
-	pub(crate) fn frames(&self, n: u64) {
+	pub(crate) fn frames(&mut self, n: u64) {
 		if n == 0 {
 			return;
 		}
+		let group = std::mem::take(&mut self.group);
 		let Some(counters) = self.counters() else {
 			return;
 		};
 		if !self.delegated {
 			counters.frames.fetch_add(n, Ordering::Relaxed);
 		}
-		if self.group.load(Ordering::Relaxed) && self.group.swap(false, Ordering::Relaxed) {
+		if group {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
@@ -2254,7 +2253,7 @@ impl Bill {
 	/// Count one frame of `bytes` payload as delivered.
 	pub fn deliver(&self, bytes: u64) {
 		if let Some(scope) = &self.0 {
-			let meter = scope.meter();
+			let mut meter = scope.meter();
 			meter.frames(1);
 			meter.bytes(bytes);
 		}
@@ -2338,7 +2337,7 @@ impl Scope {
 			traffic,
 			side: self.side,
 			delegated: self.billed,
-			group: AtomicBool::new(false),
+			group: false,
 		}
 	}
 
@@ -2865,7 +2864,7 @@ mod tests {
 
 		// Default-tier egress across two broadcasts; the snapshot sums them.
 		{
-			let m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
+			let mut m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
 			m.bytes(100);
 			m.frames(1);
 			m.group();
@@ -3576,12 +3575,12 @@ mod tests {
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("root")));
 
-		let egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
+		let mut egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
 		egress.group();
 		egress.frames(3);
 		egress.bytes(100);
 
-		let ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
+		let mut ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
 		ingress.group();
 		ingress.frames(1);
 		ingress.bytes(7);
