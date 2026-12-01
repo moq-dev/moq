@@ -10,24 +10,24 @@
 diff --git a/rs/kuic/src/connection/mod.rs b/rs/kuic/src/connection/mod.rs
 --- a/rs/kuic/src/connection/mod.rs
 +++ b/rs/kuic/src/connection/mod.rs
-@@ -708,9 +708,7 @@
+@@ -680,9 +680,7 @@
  		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
  		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
  		// handshake.
--		if let Some(budget) = self.path.anti_amplification_budget() {
+-		if let Some(budget) = p.data.anti_amplification_budget() {
 -			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
 -		}
 +		// MUTATION: datagrams keep the full path MTU, whatever budget is left.
  		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
- 		let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
- 
-@@ -923,7 +921,8 @@
- 					space_idx += 1;
- 					continue;
+ 		let min_mtu = Ord::min(self.config.min_mtu, mtu);
+ 		// What this path owes besides the connection's frames, read while it is at hand
+@@ -941,7 +939,8 @@
  				}
--				if self.path.anti_amplification_blocked(built + datagram as u64) {
-+				// MUTATION: any budget left lets a whole datagram through.
-+				if self.path.anti_amplification_blocked(built + 1) {
+ 				if self.paths[path]
+ 					.data
+-					.anti_amplification_blocked(built + datagram as u64)
++					// MUTATION: any budget left lets a whole datagram through.
++					.anti_amplification_blocked(built + 1)
+ 				{
  					// A budget too small for the worst-case packet may still fit a Handshake probe
  					// at this connection's actual sizes. Only a batch's first datagram, whose
- 					// segment the budget caps, may be one: a later one takes the batch's segment

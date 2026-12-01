@@ -170,6 +170,10 @@ pub struct Connection {
 ///
 /// The one-path route sits inline, as the drivers hold [`Connection`] by value; the many-path
 /// route is boxed, as only a connection that negotiated multipath pays for it.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the one-path route stays inline (moq-dev/moq#10049): boxing it cost allocator time on seven counted rows"
+)]
 enum Inner {
 	One(Conn<One>),
 	Many(Box<Conn<Many>>),
@@ -1653,9 +1657,7 @@ impl<R: Route> Conn<R> {
 			Datagram(datagram) => return self.handle_datagram(R::ZERO, None, datagram),
 			NewIdentifiers(path, ids, now) => {
 				// The path may be gone since it asked
-				let Some(cids) = R::path(path).and_then(|path| self.cids.get_mut(path)) else {
-					return None;
-				};
+				let cids = R::path(path).and_then(|path| self.cids.get_mut(path))?;
 				cids.local.new_cids(&ids, now);
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
@@ -4622,7 +4624,7 @@ impl<R: Route> Conn<R> {
 		let numbers = &mut p.spaces[space_id];
 
 		// Only path 0's 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
-		let mut timestamps = self
+		let timestamps = self
 			.receive_timestamps
 			.as_mut()
 			.filter(|_| space_id == SpaceId::Data && path == R::ZERO);
@@ -4637,7 +4639,7 @@ impl<R: Route> Conn<R> {
 				now,
 				ack_path,
 				p.receiving_ecn,
-				timestamps.as_deref_mut(),
+				timestamps,
 				&mut sent,
 				numbers,
 				buf,
