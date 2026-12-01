@@ -37,6 +37,8 @@ struct Ingested {
 	frames: Vec<Seen>,
 	/// How the stream ended: cleanly with what it said, or refused with the error.
 	end: Result<String, String>,
+	/// Where a lite-07 GROUP_END the group took says it ends.
+	fin: Option<u64>,
 }
 
 /// How a run reads the stream: the session's settings, decoded from the input's first
@@ -134,7 +136,17 @@ pub fn ingest(data: &[u8]) -> bool {
 fn check(session: Session, info: &track::Info, body: &[u8], ingested: &Ingested) {
 	let mut ids = None;
 	let mut payload = 0;
+	let mut latest = None;
 	for (index, frame) in ingested.frames.iter().enumerate() {
+		// A timed frame's time is a timestamp below 2^61, and never below the one before.
+		if let Some(timestamp) = frame.timestamp.timed() {
+			assert!(timestamp.value() < 1 << 61, "frame {index} at {timestamp:?}");
+			assert!(
+				latest.is_none_or(|latest| timestamp.value() >= latest),
+				"frame {index} at {timestamp:?} rewinds past {latest:?}"
+			);
+			latest = Some(timestamp.value());
+		}
 		assert_eq!(
 			frame.timestamp.scale().is_some(),
 			info.timescale.is_some(),
@@ -152,6 +164,11 @@ fn check(session: Session, info: &track::Info, body: &[u8], ingested: &Ingested)
 		);
 		ids = Some(id);
 		payload += frame.payload.len();
+	}
+
+	// A group ends no earlier than its last frame.
+	if let (Some(fin), Some(latest)) = (ingested.fin, latest) {
+		assert!(fin >= latest, "the group ends at {fin}, before its frame at {latest}");
 	}
 
 	// Each frame has at least a one-byte size ahead of its payload.
@@ -216,7 +233,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 	let broadcast = broadcast.produce();
 	let track = broadcast.create_track("ingest", info.clone())?;
 
-	let (end, fin, group) = match session {
+	let (end, fin, group): (_, Option<u64>, _) = match session {
 		Session::Lite {
 			version,
 			records,
@@ -278,9 +295,11 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 		}
 	};
 
+	let fin = fin.filter(|_| end.is_ok());
 	Some(Ingested {
 		frames: read(consumer, info.compressed()),
 		end: end.map_err(|err| err.to_string()),
+		fin,
 	})
 }
 

@@ -41,6 +41,9 @@ mod resume;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// Group spans and frame timestamps checked exhaustively.
+#[cfg(test)]
+mod spans_model;
 mod subscription;
 mod time;
 mod weak_cache;
