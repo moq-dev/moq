@@ -179,14 +179,22 @@ impl PathData {
 	}
 
 	/// Account for transmission of `packet` with number `pn` in `space`
+	#[inline]
 	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
 		self.in_flight.insert(&packet);
 		if self.first_packet.is_none() {
 			self.first_packet = Some(pn);
 		}
 		if let Some(forgotten) = space.sent_packets.insert(pn, packet) {
-			self.remove_in_flight(&forgotten);
+			self.forget(forgotten);
 		}
+	}
+
+	/// Take `packet`, which the sent history evicted to make room, out of flight
+	#[cold]
+	#[inline(never)]
+	fn forget(&mut self, packet: SentPacket) {
+		self.remove_in_flight(&packet);
 	}
 
 	/// Remove `packet` with number `pn` from this path's congestion control counters, or return
@@ -833,7 +841,17 @@ impl PathResponses {
 	///
 	/// Challenges queued while that address was the current path were all kept, so a migration
 	/// before we transmit would otherwise send each as its own padded datagram.
+	// The empty check inline, the search out of line: every transmit asks, and challenges are rare
+	#[inline]
 	pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
+		match self.pending.is_empty() {
+			true => None,
+			false => self.take_off_path(remote),
+		}
+	}
+
+	#[inline(never)]
+	fn take_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
 		let off = self.pending.iter().find(|x| x.remote != remote)?.remote;
 		let newest = self
 			.pending
@@ -846,7 +864,16 @@ impl PathResponses {
 	}
 
 	/// Take the oldest queued answer to a challenge from `remote`
+	#[inline]
 	pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
+		match self.pending.is_empty() {
+			true => None,
+			false => self.take_on_path(remote),
+		}
+	}
+
+	#[inline(never)]
+	fn take_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
 		let index = self.pending.iter().position(|x| x.remote == remote)?;
 		Some(self.pending.remove(index).token)
 	}

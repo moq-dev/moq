@@ -105,6 +105,7 @@ impl MtuDiscovery {
 	/// Notifies the [`MtuDiscovery`] that a packet has been ACKed
 	///
 	/// Returns true if the packet was an MTU probe
+	#[inline]
 	pub(crate) fn on_acked(&mut self, space: SpaceId, pn: u64, len: u16) -> bool {
 		// MTU probes are only sent in application data space
 		if space != SpaceId::Data {

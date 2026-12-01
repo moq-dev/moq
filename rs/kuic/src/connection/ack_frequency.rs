@@ -130,7 +130,17 @@ impl AckFrequencyState {
 	/// carried an ACK_FREQUENCY frame, was acknowledged
 	///
 	/// The peer ignores a frame older than one it has seen, so every older request is void.
+	// The empty check inline, the search out of line: every 1-RTT ACK asks, and few packets carry
+	// the frame
+	#[inline]
 	pub(super) fn on_acked(&mut self, path: PathId, pn: u64) {
+		if !self.in_flight.is_empty() {
+			self.acked(path, pn);
+		}
+	}
+
+	#[inline(never)]
+	fn acked(&mut self, path: PathId, pn: u64) {
 		// Absent when a newer frame was acknowledged first
 		let Some(i) = self
 			.in_flight

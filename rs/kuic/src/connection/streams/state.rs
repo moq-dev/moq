@@ -715,7 +715,24 @@ impl StreamsState {
 	///
 	/// Called wherever the connection is driven with a `now`: after it handles what it received
 	/// or a timeout, before it transmits, and once it closes, which ends both.
+	// The check for nothing to accrue inline, the accrual out of line: every drive of the
+	// connection asks, and a wait is rare
+	#[inline]
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
+		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
+		let spent = !closed && self.window_max_data <= self.data_recvd;
+		if matches!(self.send_stalls.episode, Episode::Clear)
+			&& !waiting
+			&& self.holds.since.is_none()
+			&& (!spent || self.holds.by.is_none())
+		{
+			return;
+		}
+		self.accrue_credit(now, closed);
+	}
+
+	#[inline(never)]
+	fn accrue_credit(&mut self, now: Instant, closed: bool) {
 		let waiting = !closed && self.data_sent == self.max_data && !self.connection_blocked.is_empty();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {

@@ -60,6 +60,7 @@ impl PacketSpace {
 	}
 
 	/// Whether `numbers` has something to send here: ACKs, or anything ack-eliciting
+	#[inline]
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
 		let pending = !self.pending.is_empty(streams);
@@ -1051,6 +1052,7 @@ impl PendingAcks {
 	/// Handle receipt of a new packet
 	///
 	/// Returns true if the max ack delay timer should be armed
+	#[inline]
 	pub(super) fn packet_received(
 		&mut self,
 		now: Instant,
@@ -1232,12 +1234,20 @@ impl PacketNumberFilter {
 		n + 1
 	}
 
+	// The common case inline, the skip out of line: every packet sent takes a number, and one in
+	// many skips
+	#[inline]
 	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		let n = space.get_tx_number();
 		if n != self.next_skipped_packet_number {
 			return n;
 		}
+		self.skip(n, rng, space)
+	}
 
+	#[cold]
+	#[inline(never)]
+	fn skip(&mut self, n: u64, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		trace!("skipping pn {n}");
 		// Skip this packet number, and choose the next one to skip
 		self.prev_skipped_packet_number = Some(self.next_skipped_packet_number);
