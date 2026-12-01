@@ -239,10 +239,10 @@ impl Streamed {
 		}
 	}
 
-	/// Abort the frame and its group with `err`.
-	pub fn abort(self, err: moq_net::Error) {
+	/// Give up the frame and its group; see [`moq_net::group::Producer::abort`].
+	pub fn abort(self) {
 		if let Payload::Written(writer) = self.payload {
-			let _ = writer.abort(err);
+			writer.abort();
 		}
 	}
 }
@@ -1154,7 +1154,9 @@ where
 				// A group that fails to close fails with the cause, rather than staying open for the
 				// next write to continue. The one before it was whole.
 				self.buffer.clear();
-				self.drop_group(err.reason());
+				if let Some(group) = self.take_group() {
+					group.abort();
+				}
 				return Err(err);
 			}
 		};
@@ -1168,18 +1170,14 @@ where
 		Ok(closing)
 	}
 
-	/// Take the open group, aborting it with `err`, and finish the whole one waiting on it at its
-	/// own End.
-	fn drop_group(&mut self, err: moq_net::Error) {
-		let Some(Open { created, previous, .. }) = self.group.take() else {
-			return;
-		};
+	/// Take the open group, for the caller to give up, and finish the whole one waiting on it
+	/// at its own End.
+	fn take_group(&mut self) -> Option<moq_net::group::Producer> {
+		let Open { created, previous, .. } = self.group.take()?;
 		if let Some(previous) = previous {
 			let _ = self.finish_closing(previous, None);
 		}
-		if let Some(group) = created {
-			let _ = group.abort(err);
-		}
+		created
 	}
 
 	/// Flush the buffer into the open group and finish it, raising the live edge to `reached`. With
@@ -1538,8 +1536,10 @@ where
 	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		self.drop_group(err.clone());
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.take_group();
 		let _ = self.inner.abort(err);
+		drop(group);
 	}
 
 	/// Create a consumer for this track.

@@ -9635,7 +9635,7 @@ mod group_priority_test {
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 1, "group 0 waits for credit");
 
-		group.abort(Error::Stream(StreamError::Evicted)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 0, "the evicted group leaves without credit");
 
@@ -14449,7 +14449,7 @@ mod serve_tests {
 				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None)),
 		);
 		registered(&h, serving.as_mut()).await;
-		prefix.abort(Error::Stream(StreamError::Evicted)).unwrap();
+		prefix.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 		let mark = h.log.writes.lock().unwrap().len();
 		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -16271,7 +16271,7 @@ mod serve_tests {
 				newer
 					.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
 					.unwrap();
-				newer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+				newer.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 				None
 			}
 		}
@@ -23394,7 +23394,7 @@ mod range_tests {
 			if !reported_first {
 				track.report_object(3, 4);
 			}
-			newer.abort(Error::Stream(StreamError::Evicted)).unwrap();
+			newer.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 			let edge = live_edge(&track.consume());
 			assert_eq!(edge.latest, Some(key));
@@ -23486,7 +23486,7 @@ mod range_tests {
 		newest
 			.write_frame(Frame::new(newest.key_time(), b"frame".as_slice()))
 			.unwrap();
-		newest.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		newest.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		let edge = live_edge(&track.consume());
 		assert_eq!(edge.latest, Some(1));

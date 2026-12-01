@@ -260,7 +260,7 @@ test("fill: an answer aborted below the end does not hold the end open", async (
 			await yieldNow();
 			expect(track.closed.peek()).toBeUndefined();
 		}
-		group.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(group, new StreamError(StreamCode.Cancel));
 		fill.close();
 		await fetching.catch(() => undefined);
 		if (!parked) track.finishAt({ group: 2n, frame: 0 });
@@ -295,7 +295,7 @@ async function failedAnswerHoldsTheEnd(error: Error) {
 	const fetching = wireOf(broadcast).fetchGroup("video", 1n);
 	const fill = await requests.requestedFill();
 	if (!fill) throw new Error("no fill of groups");
-	defined(fill.accept(1n)).abort(error);
+	hooks.abortGroup(defined(fill.accept(1n)), error);
 	fill.close();
 	await fetching.catch(() => undefined);
 	hooks.endTrack(track, { group: 3n, frame: 0 });
@@ -369,7 +369,7 @@ test("fill: a failed answer is withheld from a subscribed reader that reads at o
 		const fetching = wireOf(broadcast).fetchGroup("video", 1n);
 		const fill = await requests.requestedFill();
 		if (!fill) throw new Error("no fill of groups");
-		defined(fill.accept(1n)).abort(new Error("archive failed"));
+		hooks.abortGroup(defined(fill.accept(1n)), new Error("archive failed"));
 		const seen: unknown[] = [];
 		for (let recv = hooks.tryRecvGroup(reader, dispositions); recv.kind !== "idle"; ) {
 			seen.push(recv.kind === "group" ? recv.group.start : recv);
@@ -397,7 +397,7 @@ test("fill: a held answer that fails keeps its frames and its failure", async ()
 	answer.writeFrame({ payload: enc.encode("fill 1"), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await fetching;
 	const failure = new Error("archive failed");
-	answer.abort(failure);
+	hooks.abortGroup(answer, failure);
 	fill.close();
 	await yieldNow();
 
@@ -432,7 +432,7 @@ test("fill: an answer that fails after a probe judged it is given up", async () 
 	// Waiting on group 1, the bounded window probes everything it names, group 2 held among it.
 	const second = ordered.nextGroup();
 	await yieldNow();
-	answer.abort(new Error("archive failed"));
+	hooks.abortGroup(answer, new Error("archive failed"));
 	defined(fill.accept(1n)).finish();
 	expect((await second)?.start).toBe(1n);
 
@@ -460,11 +460,11 @@ test("fill: a gap below a group that fails after a probe is asked", async () => 
 	const failed = hooks.createEmpty(track, 2n);
 	const group = hooks.createEmpty(track, 4n);
 	group.writeFrame({ payload: enc.encode("live 4"), timestamp: Timestamp.unscaled(group.start) });
-	failed.abort(new StreamError(StreamCode.Cancel));
+	hooks.abortGroup(failed, new StreamError(StreamCode.Cancel));
 	await yieldNow();
 	// Judged stale against group 4, so not asked.
 	hooks.sourceStart(reader);
-	group.abort(new StreamError(StreamCode.Cancel));
+	hooks.abortGroup(group, new StreamError(StreamCode.Cancel));
 	await yieldNow();
 	const next = ordered.nextGroup();
 	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
@@ -612,6 +612,19 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	broadcast.close();
 });
 
+test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {
+	const { broadcast, track } = resumed(5n);
+	const requests = track.requests();
+	const aborted = hooks.createEmpty(track, 2n);
+	aborted.writeFrame({ payload: enc.encode("lost"), timestamp: Timestamp.unscaled(aborted.start) });
+	aborted.abort();
+	const fills = respond(requests, new Map([[2n, ["again"]]]));
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["again"]);
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+	requests.close();
+	broadcast.close();
+});
+
 test("fill: a refusal fails the readers waiting now, and a later reader asks again", async () => {
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
@@ -621,7 +634,8 @@ test("fill: a refusal fails the readers waiting now, and a later reader asks aga
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(2n, 3n, refusal);
 	fill.close();
-	await expect(waiting).rejects.toBe(refusal);
+	// A refusal holds no code of its own: the reader reads the keys not found.
+	await expect(waiting).rejects.toBeInstanceOf(NotFound);
 
 	const later = wireOf(broadcast).fetchGroup("video", 2n);
 	const again = await requests.requestedFill();
@@ -666,7 +680,7 @@ test("fill: the track's skip of a run a reader's fill refused is what the reader
 	fill.refuseGroups(0n, 2n, new StreamError(StreamCode.Cancel, { message: "storage busy" }));
 	// The publisher declares the refused run never produced; its verdict wins, as in Rust.
 	requests.skipGroups(0n, 2n);
-	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, skip: true });
+	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, reason: "skip" });
 
 	fill.close();
 	requests.close();
@@ -1123,10 +1137,9 @@ test("fill: a group the track gives up elsewhere answers the fill", async () => 
 	expect(fill.wanted()).toBe(2n);
 
 	// An upstream SUBSCRIBE_DROP, say: the handler is no longer asked for it.
-	const cut = new StreamError(StreamCode.Cancel, { message: "cut upstream" });
-	hooks.dropTrackGroups(track, 2n, 3n, { error: cut });
+	hooks.dropTrackGroups(track, 2n, 3n, { reason: "drop" });
 	expect(fill.wanted()).toBeUndefined();
-	await expect(fetching).rejects.toBe(cut);
+	await expect(fetching).rejects.toBeInstanceOf(NotFound);
 
 	fill.close();
 	requests.close();
@@ -1206,7 +1219,7 @@ test("fill: a stale run that does not settle the reader leaves its own refusal r
 	if (!fill) throw new Error("no fill of groups");
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(0n, 2n, refusal);
-	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ kind: "drop", start: 0n, end: 2n, reason: "drop" });
 
 	fill.close();
 	requests.close();
@@ -1229,10 +1242,10 @@ test("fill: a stale run that does not settle the reader keeps its pending refusa
 	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
 	fill.refuseGroups(0n, 1n, refusal);
 	fill.refuseGroups(3n, 4n, refusal);
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 1n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 1n, reason: "drop" });
 	// Folded in as a change, over the refusal still to report.
 	hooks.dropTrackGroups(track, 2n, 5n, staleHole(60_000));
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, error: refusal });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, reason: "drop" });
 
 	fill.close();
 	requests.close();
@@ -1407,13 +1420,13 @@ test("fill: an OLD answer under the max age is held as stale until forgotten", a
 	expect([fill.start, fill.end]).toEqual([0n, 3n]);
 	const old = new StreamError(StreamCode.Old, { message: "old" });
 	rejectGroups(fill, 0n, 3n, old, 10_000);
-	expect(hooks.tryDrop(bounded)).toMatchObject({ kind: "drop", start: 0n, end: 3n, error: old });
+	expect(hooks.tryDrop(bounded)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "old" });
 	fill.close();
 
 	const later = track.subscribe(terms);
 	expect(later.tryRecvGroup()?.start).toBe(3n);
 	later.tryRecvGroup();
-	expect(hooks.tryDrop(later)).toMatchObject({ kind: "drop", start: 0n, end: 3n, stale: 10_000 });
+	expect(hooks.tryDrop(later)).toMatchObject({ kind: "drop", start: 0n, end: 3n, maxAge: 10_000 });
 	expect(await asked()).toEqual([]);
 
 	hooks.supersedeStale(track);
@@ -1616,7 +1629,7 @@ test("fill: a drop of a held group landing while its head is asked leaves the he
 	expect([fill.start, fill.end]).toEqual([2n, 3n]);
 
 	// A drop the feed sent before the head was asked, as a late SUBSCRIBE_DROP, lands now.
-	hooks.dropTrackGroups(track, 0n, 3n, { error: new NotFound("dropped") });
+	hooks.dropTrackGroups(track, 0n, 3n, { reason: "drop" });
 	serve(fill, whole);
 	const group = await first;
 	expect([group?.start, group && (await frames(group))]).toEqual([2n, ["c0", "c1", "c2", "c3", "c4"]]);
@@ -2097,7 +2110,7 @@ test("fill: a looked-up group aborting before the time fails the read", async ()
 	while (answered === undefined) await yieldNow();
 	answered.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(1000) });
 	const abort = new StreamError(StreamCode.Cancel, { message: "upstream gone" });
-	answered.abort(abort);
+	hooks.abortGroup(answered, abort);
 	await expect(next).rejects.toBe(abort);
 	reader.close();
 	requests.close();

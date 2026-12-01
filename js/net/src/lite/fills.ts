@@ -18,10 +18,10 @@ const NO_PRIORITY = -128;
 /**
  * Why the subscription that asked for groups will not deliver them.
  *
- * `lost` when the source no longer has them, which the track records so no reader asks again:
- * only a genuine miss its publisher named. Anything else answers only the fills owing them now,
- * since another request may still get them: a stale drop judges a budget, and a range starting
- * past them is the subscriber's own choice.
+ * `lost` when the source can never have them, past the track's end, which the track records so no
+ * reader asks again. Anything else answers only the fills owing them now, since another request
+ * may still get them: a SUBSCRIBE_DROP is the subscription's alone, a stale drop judges a budget,
+ * and a range starting past them is the subscriber's own choice.
  */
 export interface Refusal {
 	error: Error;
@@ -33,9 +33,9 @@ export interface Refused extends Run {
 	refusal: Refusal;
 }
 
-/** The publisher gave the groups up with `error`: lost only when it never had them. */
+/** The source does not have the groups, as past the track's end: lost, so the track records it. */
 export function dropped(error: Error): Refusal {
-	return { error, lost: toStreamCode(error) === StreamCode.NotFound };
+	return { error, lost: true };
 }
 
 /** Not delivered on this subscription, which says nothing of the source. */
@@ -194,10 +194,10 @@ export class RangeFills {
 				// recovery still out asks for it, whose answer it waits on.
 				for (const again of done)
 					for (const stands of runGaps(this.#recovering, again.start, again.end))
-						this.#setRefused(stands.start, stands.end, dropped(error));
+						this.#setRefused(stands.start, stands.end, passing(error));
 				continue;
 			}
-			this.#setRefused(run.start, run.end, dropped(error));
+			this.#setRefused(run.start, run.end, passing(error));
 		}
 		this.#bump();
 	}

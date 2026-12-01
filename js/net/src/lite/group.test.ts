@@ -209,7 +209,7 @@ test("a lite-07 GROUP_END still waiting for its FIN stops once the group closes"
 	const done = readFrames(stream, producer, { scale: SCALE, lengthFirst: true });
 	// The frame and GROUP_END arrive together, so once the frame is read the FIN is all that's left.
 	expect((await consumer.readFrame())?.payload).toEqual(new Uint8Array([7]));
-	producer.abort(new Error("evicted"));
+	hooks.abortGroup(producer, new Error("evicted"));
 	expect(await done).toBeUndefined();
 });
 

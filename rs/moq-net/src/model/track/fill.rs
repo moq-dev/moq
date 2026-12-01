@@ -1163,11 +1163,8 @@ impl FillGroups {
 	/// reader still reads count; the rest of the fill was never owed.
 	pub fn drop_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
-		self.inner.drop_groups(
-			&owed,
-			Error::Stream(StreamError::NotFound),
-			super::Hole::drop(StreamError::NotFound),
-		);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::NotFound), super::Hole::Drop);
 	}
 
 	/// Refuse `groups` with `err` without saying the source lost them, as when serving them
@@ -1925,16 +1922,12 @@ impl Drop for Inner {
 			{
 				// Unanswered is a miss downstream, as an explicit `drop_groups` would say.
 				for groups in left.iter() {
-					state.drop_unfed(groups.clone(), super::Hole::drop(StreamError::NotFound));
+					state.drop_unfed(groups.clone(), super::Hole::Drop);
 				}
 			}
 			if let Ok(mut outcome) = self.result.write() {
 				for groups in left.iter() {
-					outcome.refuse(
-						groups.clone(),
-						Error::Dropped,
-						Some(super::Hole::drop(StreamError::NotFound)),
-					);
+					outcome.refuse(groups.clone(), Error::Dropped, Some(super::Hole::Drop));
 				}
 			}
 		}
@@ -2098,12 +2091,13 @@ impl GroupFill {
 		self.inner.reject(self.key..self.key + 1, err);
 	}
 
-	/// Answer the source's drop of `groups` with `err`, which this group's one-shot request
-	/// named. A whole group's drop is the source's word that it has none of it, recorded on the
-	/// track as a subscription's own drop is, so a copy answers its later readers as its first:
-	/// one asking the frames of a slice says nothing of the rest of that group, so only this
+	/// Answer the source's drop of `groups`, which this group's one-shot request named: its
+	/// word that this request will not deliver them, for the readers waiting now. Recorded
+	/// nowhere, since a drop speaks for its subscription alone: a later reader asks again. One
+	/// asking the frames of a slice says nothing of the rest of that group, so only this
 	/// request is refused for it.
-	pub(crate) fn drop_groups(self, groups: ops::Range<u64>, err: StreamError) {
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn drop_groups(self, groups: ops::Range<u64>) {
 		let mut whole = self.inner.owed(groups);
 		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {
 			let bounds = self.inner.bounds(key);
@@ -2113,8 +2107,8 @@ impl GroupFill {
 				whole.remove(key..next);
 			}
 		}
-		let error = Error::from(err.clone());
-		self.inner.drop_groups(&whole, error.clone(), super::Hole::drop(err));
+		let error = Error::Stream(StreamError::NotFound);
+		self.inner.answer(&whole, error.clone(), Some(super::Hole::Drop));
 		let slice = self.inner.unresolved(self.key..self.key + 1);
 		self.inner.refuse(&slice, error);
 	}

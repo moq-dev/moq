@@ -751,12 +751,12 @@ test("aborting a group rejects its pending writes", async () => {
 	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
 	const first = group.writeFrame(ms(1), text("a"));
 	const second = group.writeFrame(ms(2), text("b"));
-	const abort = new Error("cancelled");
-	group.abort(abort);
-	expect(await Promise.allSettled([first, second])).toEqual([
-		{ status: "rejected", reason: abort },
-		{ status: "rejected", reason: abort },
-	]);
+	group.abort();
+	const settled = await Promise.allSettled([first, second]);
+	expect(settled.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+	const abort = (settled[0] as PromiseRejectedResult).reason;
+	expect(abort).toBeInstanceOf(Error);
+	expect((settled[1] as PromiseRejectedResult).reason).toBe(abort);
 	await expect(group.writeFrame(ms(3), text("c"))).rejects.toBe(abort);
 
 	// Other groups on the track carry on.
@@ -765,7 +765,8 @@ test("aborting a group rejects its pending writes", async () => {
 	const received = await recvGroup(p.consumer);
 	expect(received.start).toBe(1n);
 	expect(await readText(received)).toBe("zero");
-	expect(await received.readFrame().catch((err) => err)).toBe(abort);
+	// A reader sees the net group's retryable abort.
+	expect(await received.readFrame().catch((err) => err)).toMatchObject({ code: StreamCode.Cancel });
 	expect(await readText(await recvGroup(p.consumer))).toBe("next");
 });
 
@@ -810,7 +811,7 @@ test("a finished group and a released declared track keep their promised drain",
 	const group = await p.producer.appendGroup({ timestamp: ms(1), plaintext: text("zero") });
 	const frame = group.writeFrame(ms(1), text("frame"));
 	group.finish();
-	group.abort(new Error("late"));
+	group.abort();
 	const datagram = p.dg.producer.write(ms(2), text("datagram"));
 	p.producer.finish();
 	p.producer.close();

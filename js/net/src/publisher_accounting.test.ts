@@ -38,8 +38,6 @@ type Step =
 	// Create a group through the publisher's held `Requests` handle, below the head or not.
 	| { create: number }
 	| { append: number }
-	// Drop at the head every key below this one the publisher never produced, as not found.
-	| { dropTo: number }
 	// Drop `[start, end)` as not found through the publisher's held `Requests` handle.
 	| { dropGroups: [number, number] }
 	// Close the `Requests` handle `create` holds, the last one in cases with no handler.
@@ -92,12 +90,10 @@ class Publisher {
 			if (typeof step === "object" && "create" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				this.writer.createGroup(frame(step.create)).finish();
-			} else if (typeof step === "object" && "dropTo" in step) {
-				defined(this.producer).dropTo(BigInt(step.dropTo), new NotFound("group"));
 			} else if (typeof step === "object" && "dropGroups" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				const [start, end] = step.dropGroups;
-				this.writer.dropGroups(BigInt(start), BigInt(end), new NotFound("group"));
+				this.writer.dropGroups(BigInt(start), BigInt(end));
 			} else if (typeof step === "object") {
 				defined(this.producer).appendGroup(frame(step.append)).finish();
 			} else if (step === "release") {
@@ -348,15 +344,15 @@ const cases: Case[] = [
 	// append skips only from its end.
 	{
 		name: "drop before first append",
-		before: [{ dropTo: 10 }, { append: 12 }, { append: 13 }],
+		before: [{ dropGroups: [0, 10] }, { append: 12 }, { append: 13 }],
 		after: ["finish"],
 		early: ["gap 0..10 not found", "group 12", "group 13"],
 		ordered: ["gap 0..10 not found", "group 12", "group 13", "end"],
 	},
-	// A drop at the head between appends: the next append skips only past it.
+	// A drop between appends: the next append skips only past it.
 	{
 		name: "drop between appends",
-		before: [{ append: 1 }, { dropTo: 5 }, { append: 7 }],
+		before: [{ append: 1 }, { dropGroups: [2, 5] }, { append: 7 }],
 		after: ["finish"],
 		early: ["group 1", "gap 2..5 not found", "group 7"],
 		ordered: ["group 1", "gap 2..5 not found", "group 7", "end"],
