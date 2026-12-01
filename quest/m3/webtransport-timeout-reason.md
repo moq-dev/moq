@@ -2,7 +2,7 @@
 
 ## Goal
 
-When a keep-alive or idle timeout ends a WebTransport session over HTTP/3, `Session::closed`
+When the idle timeout ends a WebTransport session over HTTP/3, `Session::closed`
 reports `IdleTimeout`, as it does over raw QUIC, instead of a normal close.
 
 ## Plan
@@ -10,7 +10,7 @@ reports `IdleTimeout`, as it does over raw QUIC, instead of a normal close.
 Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
 
 Found by the retroactive review of [moq-dev/moq#9698](https://github.com/moq-dev/moq/pull/9698).
-The fixing PR lists it under `## Caused by` and adds a test that expires the keep-alive on a
+The fixing PR lists it under `## Caused by` and adds a test that expires the idle timeout on a
 WebTransport session and checks the reported reason.
 
 - `read_capsules` returns `None` on a failed read as well as on a clean FIN

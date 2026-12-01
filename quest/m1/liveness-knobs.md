@@ -10,9 +10,9 @@ publishes it.
 - A session that can probe sends its unheard PING at the configured
   `ping_interval` when it is shorter than the negotiated idle timeout, else at
   3/10 of the effective idle timeout. A peer can't raise that rate: the
-  derived interval has a floor (three PTOs on QUIC, one shared constant on
-  QMux in Rust and JS), while a configured `ping_interval` is local and not
-  floored.
+  effective idle timeout the interval derives from is floored (at three PTOs
+  on QUIC, at one shared constant on QMux in Rust and JS), while a configured
+  `ping_interval` is local and not floored.
 - `Session::liveness()` reports `Stale` once the peer has been unheard for
   twice the effective probe interval and `Live` on the next packet heard. It
   stays `Option<Liveness>`: `None` where nothing can probe (browser
@@ -20,8 +20,9 @@ publishes it.
 - Only the idle timer closes a quiet peer.
 - One probe path: kuic's congestion-window- and pacer-bypassing probe is the
   only unheard-PING path, for every session.
-- Per-session tuning after admission and on dial goes through a new
-  `kuic::Limits.ping_interval`; there is no per-session idle timeout.
+- Per-session tuning after admission and on dial goes through
+  `kuic::Limits.ping_interval`, which replaces `transport::Config`'s own
+  `ping_interval` field; there is no per-session idle timeout.
 - QMux and WebSocket sessions take `quic.idle_timeout`; the WebSocket Ping is
   internal and runs only on qmux-00.
 
@@ -46,15 +47,19 @@ kuic, qmux, moq-net, moq-tokio, the relay, JS and FFI):
   with a constant NAT cap, which can't demote fast while closing slow).
   - The retired `quic.keep_alive` key keeps pointing at `ping_interval`.
   - JS keeps `idleTimeout`, and adds `pingInterval` only where a JS caller
-    needs it.
+    needs it: `@moq/qmux` keeps `Config.idleTimeout`, and `@moq/net` keeps
+    `websocket.idleTimeout`, which sits beside the other `[quic]` mirrors
+    (`maxStreams`, `receiveWindow`) because browser WebTransport takes none.
+    Its doc points at `quic.idle_timeout` and its default follows the QMux
+    default settled below.
   - Probe interval: the configured `ping_interval` if it is shorter than the
     negotiated idle timeout, else 3/10 of the effective idle timeout. The
     derived interval is floored: on QUIC by
     [moq-dev/moq#10058](https://github.com/moq-dev/moq/pull/10058)'s
     `max(negotiated, 3 * PTO)` effective idle timeout; on QMux, which has no
-    PTO, by one shared constant defined alike in Rust (kuic's mux) and JS
-    (`@moq/qmux`). A configured `ping_interval` is local config a peer can't
-    drive, so it is not floored.
+    PTO, by one shared constant floor on the effective idle timeout, defined
+    alike in Rust (kuic's mux) and JS (`@moq/qmux`). A configured
+    `ping_interval` is local config a peer can't drive, so it is not floored.
   - Stale: unheard for 2x the effective probe interval, so one lost probe
     doesn't turn the peer stale. Live again on the next packet heard.
   - Close: the idle timer alone (no `hard`).
@@ -66,7 +71,11 @@ kuic, qmux, moq-net, moq-tokio, the relay, JS and FFI):
     (`set_limits` / `moq_tokio::server::Request::with_quic_limits`) and on
     dial (`moq-relay` `limits::Quic::dial`). No per-peer `idle_timeout`.
     This quest adds the `kuic::Limits` field and its plumbing; stale-route
-    demotion adds the relay key.
+    demotion adds the relay key. kuic is unreleased, so `ping_interval` moves
+    from `kuic::transport::Config` (and `moq_uring::quic::transport::Config`)
+    into the `Limits` both already embed, leaving one field with no
+    precedence rule; `moq_tokio::quic::Resolved::limits()` then carries
+    `[quic] ping_interval` to QUIC and QMux alike.
   - `Session::liveness()` stays `Option<Liveness>`.
 - ✅ Delete, each unreleased unless noted:
   - moq-net: `transport::KeepAlive`, `KeepAliveError`, `with_keep_alive` on
@@ -78,16 +87,29 @@ kuic, qmux, moq-net, moq-tokio, the relay, JS and FFI):
   - JS: the `keepAlive` options on connect, accept, pool, and Reload, the
     throw on WebTransport, the pool's refusal to share keep-alive sessions,
     and `@moq/qmux` `Session.keepAlive()`.
-  - moq-tokio: `connect.websocket.idle_timeout` (and JS `websocket.idleTimeout`).
+  - moq-uring: its re-exported `KeepAlive`/`KeepAliveError` and both
+    `set_keep_alive`s (driver connection and `web` session).
+  - moq-net `Error::KeepAlive`, if nothing else raises it.
+  - moq-tokio: `connect.websocket.idle_timeout`, `websocket::Resolved::idle_timeout`,
+    and `Error::IdleTimeoutRange` if `quic.idle_timeout`'s own validation
+    covers it.
+  - JS exported types: `@moq/qmux` `KeepAlive` and `@moq/net`
+    `Connection.KeepAlive`.
   - qmux: public `ws::Ping` and the three `with_ping` builders (shipped in
     0.21 as `ws::KeepAlive`); the WebSocket Ping becomes internal and runs
     only on qmux-00.
 - ✅ QMux and WebSocket sessions take `quic.idle_timeout` (one key), after
   checking that backgrounded browser tabs' throttled timers survive its
   default. If they don't, QMux gets its own default but no separate key
-  (rejected: keeping `connect.websocket.idle_timeout`).
+  (rejected: keeping `connect.websocket.idle_timeout`). The check also covers
+  TCP retransmit backoff, which the release line gave as the reason for
+  QMux's 30s (`websocket.rs`: "TCP backs off retransmits too far for QUIC's
+  10s"): a loss burst on the TCP/443-only networks the fallback serves must
+  not close a session that survives today. If either check fails, QMux keeps
+  30s when `quic.idle_timeout` is unset.
 - ✅ Migration notes: `ws::Ping` (shipped as `ws::KeepAlive`) goes internal,
-  and QMux's 30s idle default becomes `quic.idle_timeout`'s.
+  and QMux's 30s idle default becomes `quic.idle_timeout`'s (naming the
+  number the check settles).
 - ✅ m1, gating the `0.22.0` [cut](/quest/m3/release/cut.md), so the cut
   never publishes the soft/hard surface; then stale-route demotion rebases on
   it (rejected: rescoping [moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) to do it; holding it past the cut). This
@@ -129,12 +151,23 @@ Guidance:
   minutes hidden) keep a QMux WebSocket session alive at the default idle
   timeout, for example because the relay's QX_PING draws an event-driven
   answer. Record the evidence in the PR.
+- Edge cases to document on `ping_interval`, not to engineer around (the
+  maintainer fixed stale at 2x the probe interval): a configured value at or
+  above half the idle timeout leaves no `Stale` window before the idle close,
+  and one under the path's RTT reports `Stale` before each probe's answer can
+  arrive. With the idle timeout off and no `ping_interval`, make QUIC and
+  QMux agree on whether they probe (QUIC derives from kuic's 30s default
+  today; QMux stops); dropping QUIC's shipped NAT probe there is the
+  maintainer's call.
 - Tests, Rust and JS, QUIC and QMux, with mocked time: a peer advertising a
   1 ms idle timeout can't raise our probe rate; one lost probe doesn't turn
   the peer stale; a configured `ping_interval` applied with `set_limits`
   after admission changes the probe rate; staleness clears on the next packet.
 - Update `migrate-0.22/runtime-auth-stats.md` (the `ws::KeepAlive` to
-  `ws::Ping` note) and `doc/` pages that name the deleted keys or types.
+  `ws::Ping` note, and the WebSocket `idle_timeout` and
+  `Error::IdleTimeoutRange` entries), `moq-ffi`'s `MoqQuicConfig` doc (it
+  says the WebSocket fallback ignores it), and `doc/` pages that name the
+  deleted keys or types.
 
 ## Related
 
