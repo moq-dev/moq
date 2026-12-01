@@ -147,7 +147,7 @@ class Scope {
 		if (!this.allowed) return true;
 		// A peer's prefix may fit the wire alone and overflow once joined: nothing allowed lies there.
 		const path = Path.tryJoin(this.root, prefix);
-		return path !== undefined && this.allowed.matches(path);
+		return path !== undefined && Path.check(path) === undefined && this.allowed.matches(path);
 	}
 
 	/** Whether this scope allows anything beneath the absolute `prefix`. */
@@ -1513,7 +1513,8 @@ export class Producer implements Table {
 			accepts: (prefix) => {
 				if (prefix.includes("*")) return false;
 				const path = Path.tryJoin(this.#scope.root, prefix);
-				return path !== undefined && this.#scope.overlaps(path);
+				// The wire still counts escaped `/`s, which `receive` checks when it encodes the path.
+				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
 			snapshot: (prefix) =>

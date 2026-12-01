@@ -3804,6 +3804,10 @@ test("a peer's route that overflows once rooted is skipped, not thrown", () => {
 		expect(wireOf(scoped).accepts(deep)).toBe(false);
 		const fits = Path.from(Array.from({ length: Path.MAX_PARTS - 1 }, (_, i) => `${i}`).join("/"));
 		expect(wireOf(scoped).accepts(fits)).toBe(true);
+		// One escaped `/` fits the parts alone, but the wire counts it while the previous release lives.
+		const escaped = Path.from(["a\\/b", ...Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `${i}`)].join("/"));
+		expect(wireOf(scoped).accepts(escaped)).toBe(false);
+		expect(() => wireOf(scoped).receive(escaped, WireRoute.default)).toThrow();
 	} finally {
 		origin.close();
 	}
