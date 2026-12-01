@@ -90,10 +90,11 @@ kuic, qmux, moq-net, moq-tokio, the relay, JS and FFI):
   - moq-uring: its re-exported `KeepAlive`/`KeepAliveError` and both
     `set_keep_alive`s (driver connection and `web` session).
   - moq-net `Error::KeepAlive`, if nothing else raises it.
-  - moq-tokio: `connect.websocket.idle_timeout` and
-    `websocket::Resolved::idle_timeout`. `Error::IdleTimeoutRange` stays,
-    since `quic.idle_timeout` validation returns it; its doc stops naming the
-    WebSocket key.
+  - moq-tokio: `connect.websocket.idle_timeout`,
+    `websocket::Resolved::idle_timeout`, and
+    `websocket::Error::IdleTimeoutRange`, which only that key returns. The
+    top-level `moq_tokio::Error::IdleTimeoutRange` stays, since
+    `quic.idle_timeout` validation returns it.
   - JS exported types: `@moq/qmux` `KeepAlive` and `@moq/net`
     `Connection.KeepAlive`.
   - qmux: public `ws::Ping` and the three `with_ping` builders (shipped in
