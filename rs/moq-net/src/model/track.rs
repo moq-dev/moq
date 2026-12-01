@@ -40582,6 +40582,51 @@ mod test {
 		);
 	}
 
+	/// A fill split off for a group's later frames keeps that group owed after the last
+	/// `Requests` handle leaves, though the whole-group fill sharing its route has gone.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_frame_start_fill_keeps_its_group_past_the_last_handle() {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		dynamic
+			.create_group(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let consumer = producer.consume();
+		let waiter = kio::Waiter::noop();
+		let whole = consumer.fetch_group(5, None);
+		let mut suffix = consumer.fetch_group(
+			5,
+			group::Fetch {
+				frame_start: 2,
+				..Default::default()
+			},
+		);
+		let mut fills = Vec::new();
+		while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		let (own, rest): (Vec<_>, Vec<_>) = fills
+			.into_iter()
+			.partition(|fill| fill.start() == Position { group: 5, frame: 2 });
+		let [own] = <[_; 1]>::try_from(own).ok().expect("the suffix asks once");
+		drop(whole);
+		drop(rest);
+		drop(dynamic);
+		let mut group = own.accept(5, None).unwrap().expect("a fresh group");
+		group.start_at(2).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *suffix, &waiter) else {
+			panic!("the suffix fetch reads its group");
+		};
+		assert_eq!(group.index(), 2);
+	}
+
 	/// A track whose fill dropped keys 0..5 below a created group 5, with the cache having
 	/// forgotten that drop.
 	#[cfg(feature = "async")]

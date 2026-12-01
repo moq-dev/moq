@@ -520,7 +520,8 @@ impl FillState {
 	}
 
 	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
-	/// covers no key, but until answered may answer any from its floor through its time.
+	/// covers no key, but until answered may answer any from its floor through its time, and a
+	/// fill split off for a group's later frames has no route but still owes what its joins read.
 	pub(super) fn taken(&self, except: Option<u64>) -> RangeSet<u64> {
 		let taken = |id: &u64| Some(*id) != except && self.pending.get(id).is_some_and(|pending| !pending.queued);
 		let mut runs: RangeSet<u64> = self
@@ -530,11 +531,17 @@ impl FillState {
 			.map(|(run, _)| run.clone())
 			.collect();
 		for (id, pending) in &self.pending {
+			if !taken(id) || pending.flight {
+				continue;
+			}
+			let result = pending.result.read();
 			if let Some(floor) = pending.floor
-				&& taken(id) && !pending.flight
-				&& !pending.result.read().resolved.contains(&pending.start.group)
+				&& !result.resolved.contains(&pending.start.group)
 			{
 				runs.insert(floor..pending.end);
+			}
+			for (run, _) in pending.wants.iter() {
+				runs.extend(result.resolved.gaps(run));
 			}
 		}
 		runs
