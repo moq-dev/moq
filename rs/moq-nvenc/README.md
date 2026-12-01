@@ -1,10 +1,10 @@
 # moq-nvenc
 
-> **Moved:** `moq-nvenc` is now [`nvenk`](https://crates.io/crates/nvenk), in
+> **Moved:** `moq-nvenc` is now [`kodecs-nvenc`](https://crates.io/crates/kodecs-nvenc), in
 > [moq-dev/kodecs](https://github.com/moq-dev/kodecs). This release only points
 > there and gets no further updates. Replace `moq-nvenc = "0.1"` with
-> `nvenk = "0.1"` and `moq_nvenc::` with `nvenk::`; see nvenk's
-> [MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/nvenk/MIGRATE.md)
+> `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `kodecs_nvenc::`; see kodecs-nvenc's
+> [MIGRATE.md](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md)
 > for the changes since moq-nvenc 0.1.2.
 
 Rust bindings for the NVIDIA Video Codec SDK (NVENC + NVDEC), vendored
