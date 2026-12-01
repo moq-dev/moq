@@ -4,7 +4,7 @@
 
 `kuic` owns one shared implementation of each connection-level state machine used by both QUIC and QMux:
 
-- One liveness, idle-timeout, and keep-alive timer machine (absorbing the probe interval, stale threshold, and floors [liveness knobs](/quest/m1/liveness-knobs.md) derives from `idle_timeout` and `ping_interval` across QUIC and QMux).
+- One liveness, idle-timeout, and keep-alive timer machine (absorbing the probe interval, stale threshold, and floors [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) derives from `idle_timeout` and `ping_interval` across QUIC and QMux).
 - One transport-parameter codec with an explicit QUIC vs QMux profile, removing `rs/kuic/src/connection/mux/params.rs`'s divergent second pass.
 - One shared `Datagrams` wrapper and one unified stream-ack, ordered `RESET_STREAM_AT`, and close-drain contract.
 

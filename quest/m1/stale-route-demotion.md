@@ -29,10 +29,10 @@ the 2026-11-26 choice not to force probing on local clients):
 - ✅ Route demotion applies to every session that can probe, publishers and
   local clients included, and a demoted route still serves when it is the
   only one (rejected: probing only peer and dialed links, opted in through
-  `keep_alive` config). Liveness comes from
-  [liveness knobs](/quest/m1/liveness-knobs.md), which derives `Stale` from
-  `idle_timeout` and `ping_interval` for every session and deletes the
-  soft/hard keep-alive surface.
+  `keep_alive` config). Liveness comes from liveness knobs
+  ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), which derives `Stale` from `idle_timeout` and
+  `ping_interval` for every session and deletes the soft/hard keep-alive
+  surface.
 - ✅ This quest builds on that one:
   [moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) rebases on it,
   reverts its keep-alive half (`[quic] keep_alive_soft`/`keep_alive_hard`,
@@ -110,10 +110,6 @@ Guidance:
   GOAWAY; `lite-05/06` and `moq-transport` route re-ranking and recovery;
   `origin.routes()` observing `RouteInfo::draining()` transitions in Rust and
   JS; and `moq-relay` config merging and drill coverage for peer-link probing with `ping_interval = "500ms"`.
-
-## Required
-
-- [Liveness knobs](/quest/m1/liveness-knobs.md) - the always-on `Stale` signal and `kuic::Limits.ping_interval`
 
 ## Related
 

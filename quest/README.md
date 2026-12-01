@@ -32,9 +32,9 @@ and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
 claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
-moves to m3 once the claim ends. The one exception is
-[liveness knobs](/quest/m1/liveness-knobs.md), which the cut requires
-(decided 2026-12-01, maintainer). Every other quest, additive API included,
+moves to m3 once the claim ends. The one exception was liveness knobs, which
+the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer).
+Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)
 
