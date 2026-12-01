@@ -115,10 +115,10 @@ bytes = { workspace = true }
 fast_image_resize = "6"
 # Catalog types (VideoConfig / VideoCodec) the decode consumer reads.
 hang = { workspace = true }
+kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
-k264 = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+kodecs-h264 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }

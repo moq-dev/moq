@@ -151,7 +151,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Parsed H.264 SPS (Sequence Parameter Set) NAL.
 ///
-/// Reads the SPS with [`k264`] and keeps the codec-config fields that the hang
+/// Reads the SPS with [`kodecs_h264`] and keeps the codec-config fields that the hang
 /// catalog records: profile_idc, level_idc, and the packed constraint_set
 /// flags. The first byte of `nal` must be the NAL header.
 #[derive(Debug, Clone)]
@@ -175,7 +175,7 @@ impl Sps {
 			return Err(Error::SpsTooShort);
 		}
 		let sps = read_sps(nal).ok_or(Error::SpsParse)?;
-		// k264 refuses a crop that leaves nothing visible.
+		// kodecs-h264 refuses a crop that leaves nothing visible.
 		let visible = sps.visible_rectangle();
 		let (coded_width, coded_height) = (visible.max.x - visible.min.x, visible.max.y - visible.min.y);
 		let constraints = [
@@ -202,12 +202,12 @@ impl Sps {
 
 /// Parse an SPS NAL unit (header included), `None` when it is malformed.
 ///
-/// k264 refuses the whole SPS when its VUI is cut short or breaks a constraint, but the codec
+/// kodecs-h264 refuses the whole SPS when its VUI is cut short or breaks a constraint, but the codec
 /// string and coded size only need the fields before it. So a refused SPS is read again without
 /// its VUI, and declares nothing the VUI would have.
-fn read_sps(nal: &[u8]) -> Option<k264::Sps> {
-	k264::Sps::parse(nal).ok().or_else(|| {
-		let sps = k264::Sps::parse_without_vui(nal).ok()?;
+fn read_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
+	kodecs_h264::Sps::parse(nal).ok().or_else(|| {
+		let sps = kodecs_h264::Sps::parse_without_vui(nal).ok()?;
 		tracing::debug!("H.264 SPS VUI refused; using the SPS without it");
 		Some(sps)
 	})
@@ -253,7 +253,7 @@ struct Vui {
 
 impl Vui {
 	/// Read the VUI of a parsed SPS (ITU-T H.264 E.1.1), `None` when it carries none.
-	fn new(sps: &k264::Sps) -> Option<Self> {
+	fn new(sps: &kodecs_h264::Sps) -> Option<Self> {
 		if !sps.vui_parameters_present_flag {
 			return None;
 		}
@@ -752,7 +752,7 @@ mod tests {
 			0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07, 0xd0, 0x00,
 			0x01, 0xd4, 0xc0, 0x80,
 		];
-		assert!(k264::Sps::parse(sps).is_err());
+		assert!(kodecs_h264::Sps::parse(sps).is_err());
 		let parsed = Sps::parse(sps).unwrap();
 		assert_eq!((parsed.profile, parsed.constraints, parsed.level), (0x42, 0xc0, 0x1f));
 		assert_eq!((parsed.coded_width, parsed.coded_height), (1280, 720));

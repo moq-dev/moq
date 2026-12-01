@@ -67,7 +67,7 @@ fn h264(nal: &[u8]) -> Option<Option<Color>> {
 	if nal.first()? & 0x9f != 7 {
 		return None;
 	}
-	let Ok(sps) = k264::Sps::parse(nal) else {
+	let Ok(sps) = kodecs_h264::Sps::parse(nal) else {
 		return Some(None);
 	};
 	let visible = sps.visible_rectangle();

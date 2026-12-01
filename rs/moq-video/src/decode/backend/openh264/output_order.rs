@@ -163,7 +163,7 @@ impl Sequences {
 
 /// A PPS NAL unit's own ID and the ID of the SPS it uses.
 fn pps_ids(nal: &[u8]) -> Option<(u8, u8)> {
-	let mut bits = k264::BitReader::ebsp(nal.get(1..)?);
+	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
 	let pps = bits.read_ue().ok()?;
 	let sps = bits.read_ue_max(31).ok()?;
 	Some((pps, sps))
@@ -171,7 +171,7 @@ fn pps_ids(nal: &[u8]) -> Option<(u8, u8)> {
 
 /// The `pic_parameter_set_id` of a slice NAL unit.
 fn slice_pps(nal: &[u8]) -> Option<u8> {
-	let mut bits = k264::BitReader::ebsp(nal.get(1..)?);
+	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
 	// first_mb_in_slice, then slice_type.
 	bits.read_ue::<u32>().ok()?;
 	bits.read_ue::<u32>().ok()?;
@@ -179,17 +179,17 @@ fn slice_pps(nal: &[u8]) -> Option<u8> {
 }
 
 /// Parses an SPS NAL unit, or `None` when it is malformed.
-fn parse_sps(nal: &[u8]) -> Option<k264::Sps> {
+fn parse_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
 	// The forbidden zero bit set makes no NAL unit openh264 would take.
 	if nal.first()? & 0x80 != 0 {
 		return None;
 	}
-	k264::Sps::parse(nal).ok()
+	kodecs_h264::Sps::parse(nal).ok()
 }
 
 /// Returns the SPS NAL unit `nal` relabelled, when it is one of a Main or High
 /// stream whose pictures come out in decoding order.
-fn relabel_sps(nal: &[u8], sps: &k264::Sps) -> Option<Vec<u8>> {
+fn relabel_sps(nal: &[u8], sps: &kodecs_h264::Sps) -> Option<Vec<u8>> {
 	let vui = &sps.vui_parameters;
 	let reorder =
 		(sps.vui_parameters_present_flag && vui.bitstream_restriction_flag).then_some(vui.max_num_reorder_frames);
@@ -207,10 +207,10 @@ fn relabel_sps(nal: &[u8], sps: &k264::Sps) -> Option<Vec<u8>> {
 		}
 		MAIN => {
 			let (&header, payload) = nal.split_first()?;
-			let rbsp = main_as_high(&k264::unescape(payload))?;
+			let rbsp = main_as_high(&kodecs_h264::unescape(payload))?;
 			let mut out = Vec::with_capacity(rbsp.len() + 4);
 			out.push(header);
-			k264::escape(&rbsp, &mut out);
+			kodecs_h264::escape(&rbsp, &mut out);
 			Some(out)
 		}
 		_ => None,
@@ -304,8 +304,8 @@ mod tests {
 		relabel_sps(nal, &parse_sps(nal)?)
 	}
 
-	fn parse(nal: &[u8]) -> k264::Sps {
-		k264::Sps::parse(nal).expect("a valid SPS")
+	fn parse(nal: &[u8]) -> kodecs_h264::Sps {
+		kodecs_h264::Sps::parse(nal).expect("a valid SPS")
 	}
 
 	/// A Main SPS comes back as Scalable Baseline in High syntax, and says

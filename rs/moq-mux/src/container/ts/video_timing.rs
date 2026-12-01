@@ -1,6 +1,6 @@
 //! POC is a timestamp only when the stream declares a proportional clock.
 //!
-//! k264 owns AVC syntax; `codec::h265::Sps` owns HEVC SPS/VUI syntax. The
+//! kodecs-h264 owns AVC syntax; `codec::h265::Sps` owns HEVC SPS/VUI syntax. The
 //! private HEVC reader stops at the first independent slice's POC prefix.
 //! Only owned POC state survives between calls.
 
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use k264::BitReader;
+use kodecs_h264::BitReader;
 use moq_net::Timestamp;
 
 use super::Unit;
@@ -33,8 +33,8 @@ pub(crate) struct Clock {
 	avc: AvcPoc,
 	hevc: Option<HevcPoc>,
 	anchor: Option<Anchor>,
-	avc_ctx: Option<Arc<k264::Parser>>,
-	avc_update: Option<Option<Arc<k264::Parser>>>,
+	avc_ctx: Option<Arc<kodecs_h264::Parser>>,
+	avc_update: Option<Option<Arc<kodecs_h264::Parser>>>,
 	hevc_ctx: Option<Arc<HevcContext>>,
 	hevc_update: Option<Option<Arc<HevcContext>>>,
 }
@@ -106,16 +106,16 @@ impl Clock {
 				Vec::new()
 			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
-				let nal = k264::Nalu::new(&bytes).map_err(|err| err.to_string())?;
+				let nal = kodecs_h264::Nalu::new(&bytes).map_err(|err| err.to_string())?;
 				if bytes[0] & 0x80 != 0 {
 					return Err("AVC NAL sets forbidden_zero_bit".to_owned());
 				}
 				let header = nal.header;
 				match header.type_ {
-					k264::NaluType::Sps => {
+					kodecs_h264::NaluType::Sps => {
 						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
 					}
-					k264::NaluType::Pps => {
+					kodecs_h264::NaluType::Pps => {
 						Arc::make_mut(&mut ctx).parse_pps(&nal).map_err(|err| err.to_string())?;
 					}
 					kind if kind.is_slice() => {
@@ -269,7 +269,7 @@ impl HevcPps {
 			r.skip_bits(1)?;
 			let output = r.read_bit()?;
 			let extra = r.read_bits::<u8>(3)?;
-			Ok::<_, k264::Error>(Self { id, sps, output, extra })
+			Ok::<_, kodecs_h264::Error>(Self { id, sps, output, extra })
 		})();
 		let pps = parsed.map_err(|err| err.to_string())?;
 		if pps.id > 63 || pps.sps > 15 {
@@ -286,7 +286,7 @@ fn hevc_prefix(
 	sets: &BTreeMap<u32, Arc<crate::codec::h265::Sps>>,
 ) -> Result<(i64, u32, Option<Rate>), String> {
 	let mut r = BitReader::new(rbsp);
-	let err = |err: k264::Error| err.to_string();
+	let err = |err: kodecs_h264::Error| err.to_string();
 	if !r.read_bit().map_err(err)? {
 		return Err("missing first independent HEVC slice".to_owned());
 	}
@@ -686,8 +686,8 @@ struct AvcSps {
 	num_ref_frames_in_pic_order_cnt_cycle: u8,
 	offset_for_ref_frame: Vec<i32>,
 }
-impl From<&k264::Sps> for AvcSps {
-	fn from(sps: &k264::Sps) -> Self {
+impl From<&kodecs_h264::Sps> for AvcSps {
+	fn from(sps: &kodecs_h264::Sps) -> Self {
 		let cycle = usize::from(sps.num_ref_frames_in_pic_order_cnt_cycle);
 		Self {
 			pic_order_cnt_type: sps.pic_order_cnt_type,

@@ -298,7 +298,7 @@ fn sei_has_recovery_point(nal: &[u8]) -> bool {
 			// recovery_frame_cnt, then exact_match_flag, broken_link_flag, and
 			// changing_slice_group_idc (D.1.8). Data after them is a payload extension, which a
 			// later spec revision may define.
-			let mut r = k264::BitReader::new(payload);
+			let mut r = kodecs_h264::BitReader::new(payload);
 			r.read_ue::<u32>().and_then(|_| r.read_bits::<u8>(4)).is_ok()
 		})
 }

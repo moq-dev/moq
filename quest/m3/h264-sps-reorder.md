@@ -67,7 +67,7 @@ Guidance:
 
 Verify two independent ways:
 
-- A property test checks that `k264` re-parses each rewritten SPS
+- A property test checks that `kodecs-h264` re-parses each rewritten SPS
   with every other field unchanged.
 - A decode comparison shows bit-identical pictures with and without the
   rewrite.

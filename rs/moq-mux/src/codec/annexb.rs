@@ -11,13 +11,13 @@ use bytes::{Buf, Bytes, BytesMut};
 ///
 /// These NAL units end in `rbsp_trailing_bits`, so a trailing zero byte is Annex B's
 /// `trailing_zero_8bits` left behind by the splitter, and is dropped.
-pub(crate) fn rbsp(nal: &[u8], header: usize) -> k264::BitReader<'_> {
-	k264::BitReader::ebsp(payload(nal, header))
+pub(crate) fn rbsp(nal: &[u8], header: usize) -> kodecs_h264::BitReader<'_> {
+	kodecs_h264::BitReader::ebsp(payload(nal, header))
 }
 
 /// The RBSP bytes of an H.264 or H.265 parameter set or SEI NAL unit, as [`rbsp`] reads them.
 pub(crate) fn rbsp_bytes(nal: &[u8], header: usize) -> std::borrow::Cow<'_, [u8]> {
-	k264::unescape(payload(nal, header))
+	kodecs_h264::unescape(payload(nal, header))
 }
 
 /// The `(payloadType, payload)` of each message in an H.264 or H.265 SEI RBSP, which share the

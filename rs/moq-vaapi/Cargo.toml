@@ -20,7 +20,7 @@ exclude = ["bindgen.sh", "libva-wrapper.h"]
 anyhow = { workspace = true }
 bitflags = { workspace = true }
 # The H.264 syntax the decoder parses and the encoder writes.
-k264 = { workspace = true }
+kodecs-h264 = { workspace = true }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = { workspace = true }
 thiserror = { workspace = true }

@@ -1,5 +1,5 @@
 // Vendored from discord/cros-codecs (BSD-3-Clause): the H.264 DPB, and the H.265
-// parser and DPB. k264 parses and writes the H.264 syntax.
+// parser and DPB. kodecs-h264 parses and writes the H.264 syntax.
 pub mod h264;
 pub mod h265;
 // Annex B NAL unit splitting for the H.265 parser, until k265 takes it over.

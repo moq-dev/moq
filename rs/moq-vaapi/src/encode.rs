@@ -56,7 +56,7 @@ use crate::{
 	VA_FOURCC_RGBX, VA_FOURCC_XRGB, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
 	VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_YUV420,
 };
-use k264::{
+use kodecs_h264::{
 	Level, NaluHeader, NaluType, Pps, PpsBuilder, Profile, SliceHeader, SliceHeaderBuilder, SliceType, Sps, SpsBuilder,
 };
 

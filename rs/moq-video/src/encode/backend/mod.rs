@@ -718,7 +718,7 @@ pub(crate) mod test_util {
 			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
 			let nal = &annexb[start..end];
 			match nal.first()? & 0x1f {
-				7 => k264::Sps::parse(nal).ok(),
+				7 => kodecs_h264::Sps::parse(nal).ok(),
 				_ => None,
 			}
 		})?;

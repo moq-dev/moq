@@ -9,11 +9,11 @@
 //! Every `ue(v)` stops at 2^32 - 2, as 9.2 bounds it, and every count that sizes a loop is bounded
 //! before the loop runs, so reading a hostile SPS costs no more than its length.
 
-use k264::BitReader;
+use kodecs_h264::BitReader;
 
 use super::{Error, NalType, Result};
 
-type ReadResult<T> = std::result::Result<T, k264::Error>;
+type ReadResult<T> = std::result::Result<T, kodecs_h264::Error>;
 
 /// The SPS fields up to `bit_depth_chroma_minus8` (ITU-T H.265 7.3.2.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +177,7 @@ fn read(nal: &[u8]) -> Result<(SpsHead, ReadResult<SpsTail>)> {
 	let mut r = crate::codec::annexb::rbsp(nal, 2);
 	let head = read_head(&mut r).map_err(|_| Error::SpsParse)?;
 	match read_tail(&mut r, &head) {
-		Err(k264::Error::Eof) => Err(Error::SpsParse),
+		Err(kodecs_h264::Error::Eof) => Err(Error::SpsParse),
 		tail => Ok((head, tail)),
 	}
 }
@@ -186,7 +186,7 @@ fn read(nal: &[u8]) -> Result<(SpsHead, ReadResult<SpsTail>)> {
 fn ensure(valid: bool, field: &'static str) -> ReadResult<()> {
 	match valid {
 		true => Ok(()),
-		false => Err(k264::Error::Invalid(field)),
+		false => Err(kodecs_h264::Error::Invalid(field)),
 	}
 }
 
@@ -240,7 +240,7 @@ fn read_head(r: &mut BitReader<'_>) -> ReadResult<SpsHead> {
 	let width = pic_width.checked_sub(left.saturating_add(right).saturating_mul(sub_width_c));
 	let height = pic_height.checked_sub(top.saturating_add(bottom).saturating_mul(sub_height_c));
 	let (Some(width @ 1..), Some(height @ 1..)) = (width, height) else {
-		return Err(k264::Error::Invalid("conformance_window"));
+		return Err(kodecs_h264::Error::Invalid("conformance_window"));
 	};
 
 	Ok(SpsHead {
@@ -416,7 +416,7 @@ fn read_rest(r: &mut BitReader<'_>) -> ReadResult<bool> {
 	loop {
 		match r.read_bit() {
 			Ok(bit) => set |= bit,
-			Err(k264::Error::Eof) => return Ok(set),
+			Err(kodecs_h264::Error::Eof) => return Ok(set),
 			Err(err) => return Err(err),
 		}
 	}
@@ -924,7 +924,7 @@ mod tests {
 			.map(|byte| byte.iter().fold(0, |out, &bit| out << 1 | u8::from(bit)))
 			.collect();
 		let mut nal = vec![0x42, 0x01];
-		k264::escape(&rbsp, &mut nal);
+		kodecs_h264::escape(&rbsp, &mut nal);
 		nal
 	}
 

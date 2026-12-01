@@ -59,7 +59,7 @@ use crate::{
 	VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420,
 	VA_SLICE_DATA_FLAG_ALL,
 };
-use k264::{
+use kodecs_h264::{
 	Level, MaxLongTermFrameIdx, Nalu, NaluType, Parser, Pps, Profile, RefPicListModification, Slice, SliceHeader,
 	SliceType, Sps,
 };
@@ -1806,6 +1806,8 @@ mod tests {
 			chroma_format_idc: 1,
 			pic_width_in_mbs_minus1: 19,
 			pic_height_in_map_units_minus1: 14,
+			// The DPB size comes from the level, and `Default` leaves `level_idc` at 0, which names none.
+			level_idc: Level::L3 as u8,
 			..Default::default()
 		}
 	}
@@ -2016,7 +2018,7 @@ mod tests {
 			VA_INVALID_ID,
 			&Dpb::default(),
 			&sps,
-			&k264::PpsBuilder::new(Arc::clone(&sps)).build(),
+			&kodecs_h264::PpsBuilder::new(Arc::clone(&sps)).build(),
 		);
 		let BufferType::PictureParameter(PictureParameter::H264(params)) = params else {
 			panic!("expected H.264 picture parameters");

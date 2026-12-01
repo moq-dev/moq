@@ -10,12 +10,12 @@ use std::rc::Weak;
 use tracing::debug;
 
 use crate::Resolution;
-pub use k264::Field;
-use k264::MaxLongTermFrameIdx;
-use k264::RefPicMarking;
-use k264::Slice;
-use k264::SliceType;
-use k264::Sps;
+pub use kodecs_h264::Field;
+use kodecs_h264::MaxLongTermFrameIdx;
+use kodecs_h264::RefPicMarking;
+use kodecs_h264::Slice;
+use kodecs_h264::SliceType;
+use kodecs_h264::Sps;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reference {

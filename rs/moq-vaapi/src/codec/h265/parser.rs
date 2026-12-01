@@ -15,8 +15,8 @@ use std::rc::Rc;
 use crate::bitstream_utils::BitReader;
 use crate::codec::nalu;
 use crate::codec::nalu::Header;
-use k264::Point;
-use k264::Rect;
+use kodecs_h264::Point;
+use kodecs_h264::Rect;
 
 // Given the max VPS id.
 const MAX_VPS_COUNT: usize = 16;
