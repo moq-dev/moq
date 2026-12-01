@@ -21,7 +21,9 @@ Decided 2026-11-30 (maintainer, `/quest-run`): ✅ split out the invariant famil
 
 #9961 rewrites `rs/moq-net/src/model/track.rs` (`Producer` accounting with crate-private `start_at`, new `Producer::drop_to`/`skip_to`, `append_group` no longer overwriting drops, `TrackState::drops`, `Holdings`, and `Cursor`) and `src/model/track/{fill,hole,miss}.rs`, plus `TrackRun` history starts (`src/lite/publisher.rs`) and `SubFillRun`'s forwarding of upstream drops (`src/lite/subscriber.rs`). So the cache and proven-gap soundness and the per-range accounting children each require it, while the group span and timestamp child (`time.rs`, `model/{time,group}.rs`, `lite/group.rs`, `track::Neighbors::admit`) and the wire bounds child (`coding/` and the `lite/` control codecs) touch none of that code and start now. [lite07-finalize](/quest/m2/lite07-finalize.md) requires this epic, so it still waits on every child.
 
-Wire bounds settled in [moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074), pending the Waiting decision below: a subscription's live ranges and their fold are model-checked with `kio::model` (`rs/moq-net/src/lite/bounds_tests.rs`); every decoder's length and count checks were audited site by site and measured at their worst case, with the nightly `lite`, `announce`, `path`, and `varint` fuzz targets as the second check; five per-message CPU counterexamples (SUBSCRIBE_UPDATE retunes and folds, ANNOUNCE_REQUEST parts, removals, and SYNCED) were fixed inline. Non-wire costs that scale with session state went to [lite07-update-cost](/quest/m3/lite07-update-cost.md) and [announce-state-cost](/quest/m3/announce-state-cost.md).
+Wire bounds settled in [moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074): a subscription's live ranges and their fold are model-checked with `kio::model` (`rs/moq-net/src/lite/bounds_tests.rs`); every decoder's length and count checks were audited site by site and measured at their worst case, with the nightly `lite`, `announce`, `path`, and `varint` fuzz targets as the second check; five per-message CPU counterexamples (SUBSCRIBE_UPDATE retunes and folds, ANNOUNCE_REQUEST parts, removals, and SYNCED) were fixed inline. Non-wire costs that scale with session state went to [lite07-update-cost](/quest/m3/lite07-update-cost.md) and [announce-state-cost](/quest/m3/announce-state-cost.md).
+
+Decided 2026-12-01 (maintainer, /quest-run): ✅ accept the site-by-site decoder-bounds audit, leaving decoder proofs to [codec-kani](/quest/m4/codec-kani.md) (rejected: restore the quest for Verus proofs before freeze).
 
 Guidance:
 - Start from `debug_assert!`, comments stating assumptions, unchecked indexing/arithmetic, cross-module contracts, and wire-boundary invariants not already covered by `route-algebra` (Agda) or existing `rs/moq-net/verify/` specs.
@@ -29,12 +31,6 @@ Guidance:
 - If any counterexample requires a `lite-07` wire change, file an `m2` fix quest (requiring `lite07-finalize` to wait on it) with the minimal failing trace and keep `drafts/draft-lcurley-moq-lite.md` and `js/net` in sync when fixed.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
-
-## Waiting
-
-- Maintainer: The wire bounds child asked for every peer-reachable bound to be proved with `kio::model` or Verus. [moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074) model-checked the stateful one (a subscription's live ranges and their fold). The stateless decoder bounds were instead checked site by site, measured at their worst case, and left to the nightly fuzz targets, and the child was deleted on that basis. Each decoder bound is a local length or count check before an allocation. Is that enough for lite-07 freeze?
-  - Accept the audit and fuzz coverage, leaving decoder proofs to [codec-kani](/quest/m4/codec-kani.md) (Recommended) - `kio::model` explores state machines, not byte strings, and proving every decode site in Verus means annotating the `Decoder` slicing each goes through, which Kani checks on the code as written; the audit found no decoder counterexample
-  - Restore the wire bounds child for Verus proofs of each decoder bound before freeze - stronger proofs, but holds this epic and lite-07 finalization on that annotation work
 
 ## Related
 
