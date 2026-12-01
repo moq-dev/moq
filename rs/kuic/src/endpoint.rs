@@ -230,8 +230,8 @@ impl Endpoint {
 	///
 	/// A response the endpoint sends itself is written to `buf` and described by the
 	/// [`DatagramEvent::Response`].
-	// Out of line, the event it returns is written in the caller's slot: inlined into a driver's
-	// loop, the event was rebuilt field by field, about 50 instructions per datagram
+	// Out of line: inlined into a driver's loop, it raised the send rows' instruction-cache misses
+	// 40% to 60% (`send_write_size`, counted) and saved the routing rows nothing
 	#[inline(never)]
 	pub fn handle(&mut self, now: Instant, received: Received, buf: &mut Vec<u8>) -> Option<DatagramEvent> {
 		let Received {
@@ -334,11 +334,11 @@ impl Endpoint {
 					None
 				}
 				// Each arm builds its whole event, so path 0's is written straight to the caller
-				RouteDatagramTo::Connection(ch, PathId::ZERO) => Some(DatagramEvent::ConnectionEvent(
+				RouteDatagramTo::Connection(ch) => Some(DatagramEvent::ConnectionEvent(
 					ch,
 					ConnectionEvent(ConnectionEventInner::Datagram(event)),
 				)),
-				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::PathEvent(
+				RouteDatagramTo::Path(ch, path) => Some(DatagramEvent::PathEvent(
 					ch,
 					PathEvent(Box::new(PathDatagram {
 						path,
@@ -460,7 +460,7 @@ impl Endpoint {
 		{
 			return Err(ConfigError::Multipath.into());
 		}
-		let Some(loc_cid) = self.new_cid(RouteDatagramTo::Connection(ch, PathId::ZERO)) else {
+		let Some(loc_cid) = self.new_cid(RouteDatagramTo::Connection(ch)) else {
 			return Err(ConnectError::CidsExhausted);
 		};
 		let params = TransportParameters::new(
@@ -503,7 +503,7 @@ impl Endpoint {
 		for _ in 0..num {
 			// Fewer IDs than asked for leave the peer with fewer to migrate to, which beats none left
 			// for the connections still to start.
-			let Some(id) = self.new_cid(RouteDatagramTo::Connection(ch, path)) else {
+			let Some(id) = self.new_cid(RouteDatagramTo::connection(ch, path)) else {
 				break;
 			};
 			let issued = self.path_meta(ch, path);
@@ -1109,9 +1109,7 @@ impl Endpoint {
 					}
 				}
 			} else {
-				self.index
-					.connection_ids
-					.insert(*cid, RouteDatagramTo::Connection(ch, PathId::ZERO));
+				self.index.connection_ids.insert(*cid, RouteDatagramTo::Connection(ch));
 			}
 		}
 	}
@@ -1304,8 +1302,21 @@ fn buffered_size(datagram_len: usize) -> u64 {
 #[derive(Copy, Clone, Debug)]
 enum RouteDatagramTo {
 	Incoming(usize),
-	/// A connection, on the path the connection ID was issued for
-	Connection(ConnectionHandle, PathId),
+	/// A connection, on path 0
+	Connection(ConnectionHandle),
+	/// A connection that negotiated multipath, on a path other than 0, which the connection ID
+	/// was issued for: a variant of its own, so path 0's datagrams match as they did before paths
+	Path(ConnectionHandle, PathId),
+}
+
+impl RouteDatagramTo {
+	/// Connection `ch`, on `path`
+	fn connection(ch: ConnectionHandle, path: PathId) -> Self {
+		match path {
+			PathId::ZERO => Self::Connection(ch),
+			path => Self::Path(ch, path),
+		}
+	}
 }
 
 /// Maps packets to existing connections
@@ -1382,7 +1393,7 @@ impl ConnectionIndex {
 			return;
 		}
 		self.connection_ids_initial
-			.insert(dst_cid, RouteDatagramTo::Connection(connection, PathId::ZERO));
+			.insert(dst_cid, RouteDatagramTo::Connection(connection));
 	}
 
 	/// Discard a connection ID
@@ -1425,13 +1436,13 @@ impl ConnectionIndex {
 		if datagram.dst_cid().is_empty() {
 			// Empty connection IDs rule out multipath, so only path 0 has them
 			if let Some(&ch) = self.incoming_connection_remotes.get(addresses) {
-				return Some(RouteDatagramTo::Connection(ch, PathId::ZERO));
+				return Some(RouteDatagramTo::Connection(ch));
 			}
 			if let Some(&idx) = self.incoming_attempt_remotes.get(addresses) {
 				return Some(RouteDatagramTo::Incoming(idx));
 			}
 			if let Some(&ch) = self.outgoing_connection_remotes.get(&addresses.remote) {
-				return Some(RouteDatagramTo::Connection(ch, PathId::ZERO));
+				return Some(RouteDatagramTo::Connection(ch));
 			}
 		}
 		let data = datagram.data();
@@ -1440,7 +1451,7 @@ impl ConnectionIndex {
 		}
 		self.connection_reset_tokens
 			.get(addresses.remote, &data[data.len() - RESET_TOKEN_SIZE..])
-			.map(|&(ch, path)| RouteDatagramTo::Connection(ch, path))
+			.map(|&(ch, path)| RouteDatagramTo::connection(ch, path))
 	}
 }
 

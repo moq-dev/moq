@@ -1783,9 +1783,13 @@ impl<R: Route> Conn<R> {
 				false => Error::TimedOut,
 			});
 		}
-		// A list of IDs, as a path's timers may free it or open another
-		for path in self.path_ids() {
-			self.handle_path_timeout(now, path);
+		// One path, as every one-path connection has, needs no list of IDs its timers could change
+		if self.paths.len() == 1 {
+			self.handle_path_timeout(now, self.paths.lowest());
+		} else {
+			for path in self.path_ids() {
+				self.handle_path_timeout(now, path);
+			}
 		}
 		for &timer in &Timer::VALUES {
 			if !self.timers.is_expired(timer, now) {

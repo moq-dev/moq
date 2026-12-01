@@ -1,4 +1,7 @@
-use std::{io, str, sync::Arc};
+use std::{
+	io, str,
+	sync::{Arc, OnceLock},
+};
 
 use bytes::BytesMut;
 use rind::aead;
@@ -279,8 +282,9 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
-	/// Whether every QUIC suite its provider offers protects packets per path
-	multipath: bool,
+	/// Whether every QUIC suite its provider offers protects packets per path, worked out the
+	/// first time a path limit asks, as it derives keys of each suite
+	multipath: OnceLock<bool>,
 }
 
 impl QuicClientConfig {
@@ -290,11 +294,10 @@ impl QuicClientConfig {
 			Arc::make_mut(&mut inner).enable_early_data = false;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		let multipath = multipath(inner.crypto_provider());
 		Self {
 			inner,
 			initial,
-			multipath,
+			multipath: OnceLock::new(),
 		}
 	}
 
@@ -333,7 +336,7 @@ impl crypto::ClientConfig for QuicClientConfig {
 	}
 
 	fn multipath(&self) -> bool {
-		self.multipath
+		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
 	}
 }
 
@@ -342,8 +345,9 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
-	/// Whether every QUIC suite its provider offers protects packets per path
-	multipath: bool,
+	/// Whether every QUIC suite its provider offers protects packets per path, worked out the
+	/// first time a path limit asks, as it derives keys of each suite
+	multipath: OnceLock<bool>,
 }
 
 impl QuicServerConfig {
@@ -353,11 +357,10 @@ impl QuicServerConfig {
 			Arc::make_mut(&mut inner).max_early_data_size = 0;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		let multipath = multipath(inner.crypto_provider());
 		Self {
 			inner,
 			initial,
-			multipath,
+			multipath: OnceLock::new(),
 		}
 	}
 
@@ -399,7 +402,7 @@ impl crypto::ServerConfig for QuicServerConfig {
 	}
 
 	fn multipath(&self) -> bool {
-		self.multipath
+		*self.multipath.get_or_init(|| multipath(self.inner.crypto_provider()))
 	}
 
 	fn initial_keys(&self, version: crate::Version, dst_cid: ConnectionId) -> Option<Keys> {

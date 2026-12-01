@@ -68,6 +68,9 @@ fn route(connections: usize, cids: usize) -> (Pair, Vec<BytesMut>) {
 	let pair = Pair::new(Setup {
 		clients: connections,
 		client_cid_len: if cids == 2 { 0 } else { 8 },
+		// One path whatever `MOQ_QUIC_BENCH_PATHS` asks, as a path limit issues more CIDs
+		server_paths: None,
+		client_paths: None,
 		..Default::default()
 	});
 	let issued = pair.server_cids.lock().unwrap().clone();

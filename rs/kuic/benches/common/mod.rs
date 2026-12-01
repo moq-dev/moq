@@ -834,9 +834,10 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 /// `server:4` the server's alone, which advertises it to a client that refuses it. Unset, both
 /// refuse it, as by default. Read once, so a benchmark that builds connections times none of it.
 static PATHS: std::sync::LazyLock<(Option<NonZeroU8>, Option<NonZeroU8>)> = std::sync::LazyLock::new(|| {
-	let Ok(paths) = std::env::var("MOQ_QUIC_BENCH_PATHS") else {
+	let paths = std::env::var("MOQ_QUIC_BENCH_PATHS").unwrap_or_default();
+	if paths.is_empty() {
 		return (None, None);
-	};
+	}
 	let parse = |paths: &str| -> Option<NonZeroU8> {
 		Some(
 			paths
