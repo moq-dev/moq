@@ -5238,7 +5238,8 @@ impl Established {
 /// it through the linger, or the session ended. A finished copy never subscribes again.
 ///
 /// The session holds no upstream subscription for the copy meanwhile, so it marks the
-/// copy unfed: a bounded read's holes are misses at once, which the fills answer. A
+/// copy unfed: a bounded read's holes in the history it reached are misses at once, which the
+/// fills answer, and a read of what it never reached subscribes (see [`wants_feed`]). A
 /// subscription whose ranges all lie below the Largest Object the publisher reported
 /// reads only history, so it is served that way too, as a FETCH would be, rather than
 /// subscribing.

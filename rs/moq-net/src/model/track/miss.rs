@@ -948,9 +948,9 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
 		let mut asks = RangeSet::new();
-		// A bounded window's holes no feed delivers are misses up to its bound, since nothing
-		// will produce a group to judge them below; those a subscription still feeds are
-		// awaited, kept out of every span this judges.
+		// A bounded window's holes no feed delivers in the history the copy reached are misses
+		// up to its bound, since nothing will produce a group to judge them below; those a
+		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
 		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
@@ -2099,10 +2099,11 @@ impl TrackState {
 	/// the feed got, and the groups below it a subscription still feeds above the newest
 	/// group, awaited instead. A copy's holes in the history it reached that no subscription
 	/// feeds are such misses; a key past that history may yet be produced, which the
-	/// subscription the read asks for delivers (see [`TrackState::reached`]). While a
-	/// subscription feeds the copy, only a fetch judges by its ranges: a subscriber's own
-	/// ranges feed it once the upstream catches up. A track's own publisher whose fills serve
-	/// history answers a fetch's every hole, past its live edge too.
+	/// subscription the read asks for delivers (see [`TrackState::reached`]). A received copy
+	/// no subscription feeds yet that reached nothing, such as a cold relay's, holds no such
+	/// history until it ends. While a subscription feeds the copy, only a fetch judges by its ranges: a
+	/// subscriber's own ranges feed it once the upstream catches up. A track's own publisher
+	/// whose fills serve history answers a fetch's every hole, past its live edge too.
 	pub(super) fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, RangeSet<u64>) {
 		let mut awaited = RangeSet::new();
 		let Some(bound) = bound else {
@@ -2114,7 +2115,14 @@ impl TrackState {
 			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
 			super::Fed::Groups(_) => return (None, awaited),
 		};
-		let end = self.reached_end().map_or(bound.end, |reached| bound.end.min(reached));
+		// A copy no subscription feeds yet that reached nothing holds no history: its session
+		// subscribes for the read, as `reached` says, unless nothing would arrive on it.
+		let reached = match self.reached_end() {
+			Some(reached) => reached,
+			None if fed.is_empty() && !self.misses_unfed() => 0,
+			None => bound.end,
+		};
+		let end = bound.end.min(reached);
 		let from = self.newest_produced.map_or(0, |newest| newest.saturating_add(1));
 		if from < end {
 			for run in fed.overlapping(&(from..end)) {
@@ -2130,9 +2138,18 @@ impl TrackState {
 	}
 
 	/// Whether holes are judged misses immediately without waiting for the live feed: when
-	/// nothing more arrives, or on a local track with a fill handler attached.
+	/// its session holds no subscription that feeds it, so nothing more reaches the cache
+	/// but what fills answer, or [`Self::misses_unfed`].
 	pub(super) fn immediate_misses(&self) -> bool {
-		self.nothing_arrives() || (!self.anchors.received() && self.fills.read().has_handlers())
+		self.fed.is_none() || self.misses_unfed()
+	}
+
+	/// Whether holes are misses at once whatever a subscription would feed: the track was
+	/// aborted or reached its end, or it is a local track with a fill handler attached.
+	fn misses_unfed(&self) -> bool {
+		self.outcome.aborted().is_some()
+			|| self.is_complete()
+			|| (!self.anchors.received() && self.fills.read().has_handlers())
 	}
 
 	/// The keys of `groups`, evicted before a reader took them, that a fill could not hold
