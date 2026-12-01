@@ -699,9 +699,8 @@ impl Shared {
 		self.auth.abort(match auth_err {
 			// A token reads `Cancel` as its peer ending the grant cleanly, and a session's clean
 			// close is the connection ending, not the grant.
-			moq_net::Error::Stream(moq_net::StreamError::Cancel) | moq_net::Error::Session(moq_net::SessionError::Cancel) => {
-				moq_net::Error::Closed
-			}
+			moq_net::Error::Stream(moq_net::StreamError::Cancel)
+			| moq_net::Error::Session(moq_net::SessionError::Cancel) => moq_net::Error::Closed,
 			err => err,
 		});
 	}

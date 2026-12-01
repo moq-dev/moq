@@ -236,7 +236,10 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 		);
 		match by_protocol {
 			true => assert!(
-				!matches!(err, Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)),
+				!matches!(
+					err,
+					Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)
+				),
 				"{err:?}"
 			),
 			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),

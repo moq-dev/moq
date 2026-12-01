@@ -28,7 +28,8 @@ export interface Datagram {
  * - `datagram`: authenticated plaintext.
  * - `authentication`: the datagram failed to authenticate; dropped, track continues.
  * - `duplicate`: the timestamp was already opened inside the retained window; dropped, track continues.
- * - `identity`: the timestamp's value is above `2^53-1`; dropped, track continues.
+ * - `identity`: the key is above `2^53-1`; dropped, track continues. Kept to mirror the other
+ *   cores: `@moq/net` drops such a datagram before it gets here, since no timestamp holds its key.
  * - `oversize`: the payload is shorter than the tag or longer than the datagram cap; dropped, track continues.
  */
 export type Event =

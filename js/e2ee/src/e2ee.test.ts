@@ -559,16 +559,12 @@ test("a datagram no publisher could seal is dropped with its code", async () => 
 	const sealedAt = await sealed(p, DATAGRAM, 0n, 0, "x");
 	p.dg.net.write({ timestamp: key(1n), payload: new Uint8Array(MAX_DATAGRAM_PAYLOAD + 1) });
 	p.dg.net.write({ timestamp: key(2n), payload: sealedAt.subarray(0, 3) });
-	p.dg.net.write({ timestamp: key(2n ** 53n), payload: sealedAt });
-	p.dg.net.write({ timestamp: key(2n ** 53n + 2n), payload: sealedAt.subarray(0, 3) });
 	await p.dg.producer.write(key(2n ** 53n - 1n), text("last"));
-	expect(await failure(p.dg.producer.write(key(2n ** 53n), text("x")))).toBe("identity");
+	// A key past 2^53-1 has no unscaled timestamp in JavaScript, so it never reaches a seal.
+	expect(() => key(2n ** 53n)).toThrow(RangeError);
 
 	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 1n });
 	expect(await p.dg.consumer.recv()).toEqual({ kind: "oversize", timestamp: 2n });
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n });
-	// Identity is checked before size, as in every core.
-	expect(await p.dg.consumer.recv()).toEqual({ kind: "identity", timestamp: 2n ** 53n + 2n });
 	expect(datagramText(await p.dg.consumer.recv())).toBe("last");
 });
 

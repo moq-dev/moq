@@ -2436,7 +2436,7 @@ export class Subscriber {
 				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
-				`dropping a datagram whose timestamp is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
+				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,
 			);
 			return;
 		}
