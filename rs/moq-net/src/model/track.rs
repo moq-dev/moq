@@ -31479,6 +31479,13 @@ mod test {
 		assert_eq!(twin.await.unwrap().index(), 5);
 		assert!(futures::poll!(wider.as_mut()).is_pending());
 		group.finish().unwrap();
+		// The fill routed for the group answered, and one from frame 2 still owes it.
+		let mut late = std::pin::pin!(consumer.fetch_group(0, from(2)));
+		assert!(futures::poll!(late.as_mut()).is_pending());
+		assert!(
+			dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
+			"a fetch from frame 2 joins the fill asking it"
+		);
 
 		let mut group = head.accept(None).unwrap().expect("a fresh group");
 		group

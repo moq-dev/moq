@@ -546,7 +546,21 @@ impl FillState {
 			.collect();
 		// Each run with whether the fill queued for it takes its route: a group split off a
 		// covering fill leaves the route with that fill.
-		let mut gaps: Vec<(ops::Range<u64>, bool)> = self.covers.gaps(&span).map(|gap| (gap, true)).collect();
+		let mut gaps: Vec<(ops::Range<u64>, bool)> = Vec::new();
+		for mut gap in self.covers.gaps(&span).collect::<Vec<_>>() {
+			// A fill split off for the first group's frame owes it unrouted, maybe past the
+			// routed fill it split from.
+			if gap.start == span.start {
+				let end = if gap.start + 1 == ask.end { ask.frame_end } else { None };
+				if let Some(other) = self.asking_from(gap.start, ask.start.frame, end) {
+					covered.push((gap.start..gap.start + 1, other));
+					gap.start += 1;
+				}
+			}
+			if !gap.is_empty() {
+				gaps.push((gap, true));
+			}
+		}
 		while let Some((mut groups, id)) = covered.pop() {
 			// Only the first covered group can start at a frame, for the reader or the fill. A
 			// reader asking other frames of it than the fill asks its source joins another fill
