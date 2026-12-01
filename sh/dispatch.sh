@@ -275,6 +275,9 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
+# The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
+module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
+    tools='cargo jq'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
@@ -504,6 +507,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
+        check:opus_license) run sh/opus-license.sh ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
             run python3 sh/coverage-tables.py js/room/verify/README.md

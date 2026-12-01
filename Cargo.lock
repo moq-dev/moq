@@ -3711,6 +3711,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-opus"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77df65d783ee8e2e454688d07c033c1e2543e9c19b48546f8ca87d07cbe3b8eb"
+dependencies = [
+ "arrayref",
+ "num-complex",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.0"
 dependencies = [
@@ -3720,18 +3732,6 @@ dependencies = [
  "rand_pcg",
  "stats_alloc",
  "tracing",
- "workspace-hack",
-]
-
-[[package]]
-name = "kopus"
-version = "0.1.0"
-dependencies = [
- "arrayref",
- "hex",
- "num-complex",
- "num-traits",
- "thiserror 2.0.21",
  "workspace-hack",
 ]
 
@@ -4223,7 +4223,7 @@ dependencies = [
  "dispatch2",
  "hang",
  "kio",
- "kopus",
+ "kodecs-opus",
  "moq-hls",
  "moq-mux",
  "moq-net",

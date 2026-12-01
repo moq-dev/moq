@@ -22,7 +22,6 @@ default-members = [
     "rs/kio",
     "rs/kio/macros",
     "rs/kongest",
-    "rs/kopus",
     "rs/kuic",
     "rs/kuic-sock",
     "rs/hang",
@@ -132,8 +131,8 @@ kio = { version = "0.6.2", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
+kodecs-opus = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
-kopus = { version = "0.1.0", path = "rs/kopus" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 kuic-sock = { version = "0.1.0", path = "rs/kuic-sock" }

@@ -131,9 +131,9 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
     fi
 done
 
-# The workspace's dual license, plus the BSD notice of the vendored Opus (rs/kopus) that
+# The workspace's dual license, plus the BSD notice of Opus (kodecs-opus) that
 # libmoq links through moq-audio, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/kopus/LICENSE:LICENSE-OPUS; do
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS; do
     cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 

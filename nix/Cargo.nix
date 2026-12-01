@@ -90,16 +90,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kopus" = rec {
-      packageId = "kopus";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kopus";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic" = rec {
       packageId = "kuic";
       build = internal.buildRustCrateWithFeatures {
@@ -16205,6 +16195,34 @@ rec {
         ];
 
       };
+      "kodecs-opus" = rec {
+        crateName = "kodecs-opus";
+        version = "0.1.0";
+        edition = "2021";
+        sha256 = "1sxqwg5hfzd8iipm8j4vq7ll698y7h1prl488r2jx3pfhgbnbpvp";
+        libName = "kodecs_opus";
+        dependencies = [
+          {
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+          "ent-dump" = [ "dep:hex" ];
+        };
+      };
       "kongest" = rec {
         crateName = "kongest";
         version = "0.1.0";
@@ -16255,48 +16273,6 @@ rec {
           "lab" = [ "dep:tracing" ];
         };
         resolvedDefaultFeatures = [ "lab" ];
-      };
-      "kopus" = rec {
-        crateName = "kopus";
-        version = "0.1.0";
-        edition = "2021";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/kopus;
-        };
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-            optional = true;
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "dep:hex" ];
-        };
-        resolvedDefaultFeatures = [ "ent-dump" ];
       };
       "kqueue" = rec {
         crateName = "kqueue";
@@ -18181,8 +18157,8 @@ rec {
             ];
           }
           {
-            name = "kopus";
-            packageId = "kopus";
+            name = "kodecs-opus";
+            packageId = "kodecs-opus";
           }
           {
             name = "moq-mux";

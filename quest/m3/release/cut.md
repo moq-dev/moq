@@ -37,9 +37,8 @@ against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published
 kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
-`kopus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
-c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at its own
-`0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
+`kodecs-opus` publishes from moq-dev/kodecs on its own version line; check that the
+`kodecs-opus` version `moq-audio` requires is on crates.io before publishing `moq-audio`.
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
 trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those

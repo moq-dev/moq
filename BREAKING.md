@@ -117,7 +117,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 
 ### 3.1 Package Lifecycle & Versioning
 
-- **Shared minor `0.22.0`** (`RELEASE.md`): Every eligible published Rust, JS, Python, Kotlin, Swift, Go, C, C++, and OBS package aligns on `0.22.0`. Exempt / separate version lines: `kio` (`0.7.0`), `kio-macros`, `qmux` (`0.8.0` or next minor above `0.7.0`), `kuic`, `kuic-sock`, and `kongest` (first publish at `0.1.0`), `@moq/qmux` (`0.4.0` above `web-transport`'s `0.3.5`), `dart/moq` (experimental), `kopus` (pre-`opus-safe`), and `moq-archive` (stays on its `0.0.x` experimental line per `RELEASE.md`).
+- **Shared minor `0.22.0`** (`RELEASE.md`): Every eligible published Rust, JS, Python, Kotlin, Swift, Go, C, C++, and OBS package aligns on `0.22.0`. Exempt / separate version lines: `kio` (`0.7.0`), `kio-macros`, `qmux` (`0.8.0` or next minor above `0.7.0`), `kuic`, `kuic-sock`, and `kongest` (first publish at `0.1.0`), `@moq/qmux` (`0.4.0` above `web-transport`'s `0.3.5`), `dart/moq` (experimental), `kodecs-opus` (published from moq-dev/kodecs), and `moq-archive` (stays on its `0.0.x` experimental line per `RELEASE.md`).
 - **Retired / removed packages** (justified: folded into core or moved out of scope):
   - `moq-pattern` / `@moq/pattern` (`#9800`): Wildcards never crossed the wire; grants use `Prefix`/`Prefixes` directly inside `moq-net` and `@moq/net/prefix`.
   - `moq-flate` / `@moq/flate` (`#7046`): Compression moved onto `track::Info::compression` so every track (including JSON) shares one implementation.
@@ -128,7 +128,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
   - `moq-e2ee`: Now `publish = false` until the finished E2EE format lands in `m3`.
 - **Newly published packages** (free shape until `0.22.0` ships):
-  - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kopus`, `moq-rtsp`, `moq-webrtc`.
+  - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kodecs-opus` (from moq-dev/kodecs), `moq-rtsp`, `moq-webrtc`.
   - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/stats`, `@moq/video`, `@moq/hang/cmaf`, `@moq/net/prefix`.
 
 ### 3.2 Wire Protocol, Catalog (`hang-04`), Stats & Archive Formats
