@@ -2721,10 +2721,18 @@ class Reader implements ResumeSource {
 
 	// The first group the serving copy holds from `placed` up that `budget` milliseconds leave
 	// fresh. Mirrors the Rust `Subscriber::fresh_start` on a reader following route copies.
-	freshStart(placed: bigint, budget: number): bigint {
+	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint {
 		this.sync();
 		const serving = this.#serving();
-		return serving ? hooks.freshStart(serving.sub, placed, budget) : placed;
+		return serving ? hooks.freshStart(serving.sub, placed, budget, cap) : placed;
+	}
+
+	// The drops of `[start, end)` the serving copy holds, with why. Mirrors the Rust
+	// `Subscriber::held_drops` on a reader following route copies.
+	heldDrops(start: bigint, end: bigint): DropRun[] {
+		this.sync();
+		const serving = this.#serving();
+		return serving ? hooks.heldDrops(serving.sub, start, end) : [];
 	}
 
 	// The reader's ranges as its window resolved them, whichever copy serves.

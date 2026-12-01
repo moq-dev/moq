@@ -3265,17 +3265,31 @@ impl TrackState {
 	/// where a join reading only what this copy holds now starts. Unlike [`Self::join_start`],
 	/// a key this copy has not accounted for does not stop it, since a group arriving there
 	/// later is not yet owed.
-	fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+	///
+	/// A copy whose upstream answers joins defers to that answer, as [`Self::join_start`] does:
+	/// groups owed from there may not have arrived yet. `cap` is the reader's exclusive end, the
+	/// edge its drift is judged against.
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
+		if self.joins_answered() {
+			return placed;
+		}
 		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL);
+		let edge = self.drift_edge(&Servable::ALL.below(cap));
 		let mut from = placed;
-		for (&key, _) in self.walked(placed..) {
+		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
 			if !self.is_stale(key, &edge, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
 		}
 		from
+	}
+
+	/// The drops of `run` this track holds, with why.
+	fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+		(self.drops.overlapping(&run))
+			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole.clone()))
+			.collect()
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
@@ -9311,11 +9325,20 @@ impl Consumer {
 	/// The first group held from `placed` up that `budget` leaves fresh, on the copy this handle
 	/// reads; see [`TrackState::fresh_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+	fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		if let Some(serving) = self.serving() {
-			return serving.fresh_start(placed, budget);
+			return serving.fresh_start(placed, budget, cap);
 		}
-		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget)))
+		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
+	}
+
+	/// The drops of `run` the copy this handle reads holds, with why.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+		if let Some(serving) = self.serving() {
+			return serving.held_drops(run);
+		}
+		self.with_state(|state| state.map_or(Vec::new(), |state| state.read().held_drops(run)))
 	}
 
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
@@ -15148,12 +15171,27 @@ impl Subscriber {
 	/// The first group held from `placed` up that `budget` leaves fresh, read on the copy this
 	/// subscriber reads; see [`TrackState::fresh_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget),
+			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
 			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
-				Some(routes) => routes.serving().map_or(placed, |copy| copy.fresh_start(placed, budget)),
+				Some(routes) => routes
+					.serving()
+					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
 				None => placed,
+			},
+		}
+	}
+
+	/// The drops of `run` this subscriber's track holds, with why, read on the copy a front's
+	/// reader serves from.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn held_drops(&self, run: ops::Range<u64>) -> Vec<(ops::Range<u64>, Hole)> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().held_drops(run),
+			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
+				Some(routes) => routes.serving().map_or_else(Vec::new, |copy| copy.held_drops(run)),
+				None => Vec::new(),
 			},
 		}
 	}

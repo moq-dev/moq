@@ -1840,29 +1840,31 @@ export class Publisher {
 		// replaces the runs it covers, as a skip may go out over a drop, so they stay sorted and
 		// disjoint. Where delivery resolved is lowered by an update that asks for groups below it.
 		let answer = startAnswer(this.version);
-		// Before lite-07, with no start named: the drops the scan reached below where delivery starts,
-		// held unsent until a start lowered to them owes them, and those owed since, to go out. Mirrors
-		// the Rust `TrackRun::below` and `TrackRun::history`.
-		const below = new Runs<DropRun>(sameHole);
+		// Before lite-07: the drops a start lowered to them owes, to go out. Mirrors the Rust
+		// `TrackRun::history`.
 		const released: DropRun[] = [];
 		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
 		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
 		// so the scan judges the whole history again, or after a change that landed before the
 		// SUBSCRIBE_START, everything the start left untold below it; a relay's front also learns of
-		// history below its copy's feed start from upstream. Those drops wait in `below` until a start
+		// history below its copy's feed start from upstream. Those drops stay untold until a start
 		// lowered to them owes them, one per gap and stale group otherwise. Mirrors the Rust
 		// `TrackRun::drop_floor`.
 		const dropFloor = (): bigint | undefined =>
 			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
 				? answer.from
 				: undefined;
-		// Lower where delivery starts to `start`, once resolved, owing the drops held below the old
-		// start from there up. Mirrors the Rust `TrackRun::lower_from`.
-		const lowerFrom = (start: bigint) => {
-			if (answer.kind === "started" && start < answer.from) {
-				for (const run of below.overlapping(start, answer.from))
-					released.push({ ...run, start: max(run.start, start), end: min(run.end, answer.from) });
-				below.set(start, answer.from);
+		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
+		// the old start from there up, within the last group `last` the ranges name, which the scan left
+		// untold. Mirrors the Rust `TrackRun::lower_from`.
+		const lowerFrom = (start: bigint, last = bounds.endGroup) => {
+			if (record && answer.kind === "started" && start < answer.from) {
+				const end = last === undefined ? answer.from : min(answer.from, last + 1n);
+				for (const run of start < end ? hooks.heldDrops(track, start, end) : [])
+					for (const gap of record.untold(run.start, run.skip ? run.end : reach(run.end))) {
+						record.tell(gap.start, gap.end);
+						released.push({ ...run, ...gap });
+					}
 			}
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
@@ -2013,15 +2015,10 @@ export class Publisher {
 					if (model.start < to) insertRun(send, model.start, to);
 				}
 			}
-			// A lite-06 join naming no start holds a final run until a start lowered to it owes it, as its
-			// scan does (see `dropFloor`): a group a wider budget re-offers below the start may yet lower
-			// it. A stale verdict is untold instead, so that group can be served.
-			const hold = dropFloor() !== undefined;
+			// Below reach they stay untold: a start lowered to them owes them (see `lowerFrom`), and
+			// otherwise only a rescan names them again.
 			for (const range of skipped.all) {
-				for (const gap of runGaps(send, range.start, range.end)) {
-					if (hold && range.stale === undefined) below.set(gap.start, gap.end, { ...range, ...gap });
-					else record?.untell(gap.start, gap.end);
-				}
+				for (const gap of runGaps(send, range.start, range.end)) record?.untell(gap.start, gap.end);
 				for (const part of send) {
 					const from = max(part.start, range.start);
 					const to = min(part.end, range.end);
@@ -2397,7 +2394,7 @@ export class Publisher {
 								// covers them. A raised one sends no early drop: the subscriber already
 								// stops owing below its floor, and a later update may lower it again to
 								// ask for the groups the wire was told nothing of.
-								lowerFrom(start);
+								lowerFrom(start, update.endGroup);
 							}
 							// Before lite-07, an update that names no start and changes the budget places delivery
 							// afresh, which judges the history again. A rescan would name it gap by gap and group by
@@ -2416,21 +2413,18 @@ export class Publisher {
 								update.maxDelay !== maxDelay
 							) {
 								const budget = update.maxDelay ?? NO_MAX_DELAY;
-								const placed = min(hooks.freshStart(track, floor, budget), answer.from);
+								const cap = update.endGroup === undefined ? undefined : update.endGroup + 1n;
+								const placed = min(hooks.freshStart(track, floor, budget, cap), answer.from);
 								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY);
 								if (vouched < placed) {
-									// What the scan held below the start is named with the rest, so the drop is one run.
-									const history: Run[] = [];
-									for (const run of below.overlapping(vouched, placed))
-										insertRun(history, max(run.start, vouched), min(run.end, placed));
-									below.set(vouched, placed);
+									// The scan leaves what it reached below the start untold, so it is named with
+									// the rest and the drop is one run per stretch untold. The wire is told, so these
+									// keys stay settled, as every drop leaves them.
+									const hole = staleHole(budget);
 									for (const gap of record?.untold(vouched, placed) ?? []) {
 										record?.tell(gap.start, gap.end);
-										insertRun(history, gap.start, gap.end);
+										if (!(await sendHole(gap.start, gap.end, hole))) return false;
 									}
-									const hole = staleHole(budget);
-									for (const run of history)
-										if (!(await sendHole(run.start, run.end, hole))) return false;
 								}
 							}
 							maxDelay = update.maxDelay;
@@ -2480,13 +2474,10 @@ export class Publisher {
 					case "error":
 						throw recv.error;
 					case "drop": {
-						// Below where delivery starts it waits until a start lowered to it owes it.
+						// Below where delivery starts it stays untold until a start lowered to it owes it.
 						const floor = dropFloor();
-						let start = recv.start;
-						if (floor !== undefined && start < floor) {
-							below.set(start, min(recv.end, floor), recv);
-							start = floor;
-						}
+						if (floor !== undefined && recv.start < floor) record?.untell(recv.start, min(recv.end, floor));
+						const start = floor !== undefined ? max(recv.start, floor) : recv.start;
 						if (start >= recv.end) continue;
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
 							holdSkipped(answer.skipped, start, recv.end, recv);

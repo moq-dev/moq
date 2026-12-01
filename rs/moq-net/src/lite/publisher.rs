@@ -5915,9 +5915,6 @@ struct TrackRun {
 	/// Before lite-07: the history an update named, told already, to go out as drops; see
 	/// [`Self::name_history`].
 	history: Vec<(Range<u64>, Hole)>,
-	/// Before lite-07, with no start named: the drops the scan reached below where delivery
-	/// starts, held unsent until a start lowered to them owes them (see [`Self::drop_floor`]).
-	below: RangeMap<u64, Hole>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6082,7 +6079,6 @@ impl TrackRun {
 			groups,
 			answer,
 			history: Vec::new(),
-			below: RangeMap::new(),
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6149,7 +6145,7 @@ impl TrackRun {
 		}
 		// Read first: the edit moves them.
 		let requested = self.requested.start();
-		let widest = self.track.subscription().widest();
+		let widest = (!self.ctx.version.has_ranges()).then(|| self.track.subscription().widest());
 		let edited = match upd.ranges {
 			lite::Applied::Edit {
 				retired,
@@ -6202,7 +6198,9 @@ impl TrackRun {
 		// it: a floor taken from a time start not placed yet would cut off the group holding it.
 		if !self.ctx.version.has_ranges() {
 			self.lower_floor(requested);
-			self.name_history(widest);
+			if let Some(widest) = widest {
+				self.name_history(widest);
+			}
 		}
 		// Moving the cursor wakes its readers, so an update that keeps the range moves nothing.
 		if (self.floor, self.cap) != range {
@@ -6267,21 +6265,18 @@ impl TrackRun {
 		};
 		// The groups the budget re-offers lower the start as they are served; below the first of
 		// them nothing is owed.
-		let placed = self.track.fresh_start(self.floor, budget).min(from);
+		let placed = (self.track.fresh_start(self.floor, budget, self.requested.end())).min(from);
 		let vouched = self.track.join_start(self.floor, Duration::MAX);
 		if vouched >= placed {
 			return;
 		}
-		// What the scan held below the start is named with the rest, so the drop is one run.
-		let mut history = rangemap::RangeSet::new();
-		for (range, _) in self.below.overlapping(&(vouched..placed)) {
-			history.insert(range.start.max(vouched)..range.end.min(placed));
-		}
-		self.below.remove(vouched..placed);
+		// The scan leaves what it reached below the start untold, so it is named with the rest
+		// and the drop is one run per stretch untold. The wire is told, so these keys stay
+		// settled, as every drop leaves them.
 		let record = self.track.record_mut();
-		for gap in record.untold(vouched..placed).iter() {
+		let history = record.untold(vouched..placed);
+		for gap in history.iter() {
 			record.tell(gap.clone(), Report::Final);
-			history.insert(gap.clone());
 		}
 		let hole = Hole::stale(budget);
 		self.history
@@ -6292,7 +6287,7 @@ impl TrackRun {
 	/// drop is owed. A budget change places its live join afresh, reaching back to the oldest
 	/// group held, so the scan judges the whole history again, or after a change that landed
 	/// before the SUBSCRIBE_START, everything the start left untold below it; a relay's front
-	/// also learns of history below its copy's feed start from upstream. Those drops wait here
+	/// also learns of history below its copy's feed start from upstream. Those drops stay untold
 	/// until a start lowered to them owes them, one per gap and stale group otherwise.
 	fn drop_floor(&self) -> Option<u64> {
 		match &self.answer {
@@ -6305,8 +6300,8 @@ impl TrackRun {
 		}
 	}
 
-	/// Before lite-07: start delivery no higher than `group`, owing the drops held below the old
-	/// start from there up.
+	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
+	/// below the old start from there up, within the ranges, which the scan left untold.
 	fn lower_from(&mut self, group: u64) {
 		let Answer::Single(Single::Started(from)) = &mut self.answer else {
 			return;
@@ -6314,13 +6309,19 @@ impl TrackRun {
 		if group >= *from {
 			return;
 		}
-		let owed = group..*from;
+		let owed = group..(*from).min(self.requested.end().unwrap_or(u64::MAX));
 		*from = group;
-		let held: Vec<_> = (self.below.overlapping(&owed))
-			.map(|(range, hole)| (range.start.max(owed.start)..range.end.min(owed.end), hole.clone()))
-			.collect();
-		self.below.remove(owed);
-		self.history.extend(held);
+		if owed.is_empty() {
+			return;
+		}
+		for (range, hole) in self.track.held_drops(owed) {
+			let range = range.start..self.track.span_end(range.end);
+			let record = self.track.record_mut();
+			for gap in record.untold(range).iter() {
+				record.tell(gap.clone(), Report::Final);
+				self.history.push((gap.clone(), hole.clone()));
+			}
+		}
 	}
 
 	/// Lite-07: retire the ranges with Range IDs `retired`, add `added`, and give each range in
@@ -7058,7 +7059,7 @@ impl TrackRun {
 		if let Some(floor) = self.drop_floor()
 			&& range.start < floor
 		{
-			self.below.insert(range.start..range.end.min(floor), hole.clone());
+			self.track.untell(range.start..range.end.min(floor));
 			range.start = floor;
 		}
 		match self.answer.is_unresolved() {
@@ -7594,17 +7595,11 @@ impl TrackRun {
 				}
 			}
 		}
-		// A lite-06 join naming no start holds a final run until a start lowered to it owes it, as
-		// its scan does (see [`Self::drop_floor`]): a group a wider budget re-offers below the
-		// start may yet lower it. A stale verdict is untold instead, so that group can be served.
-		// Otherwise only a rescan names them again.
-		let hold = self.drop_floor().is_some();
+		// Below reach they stay untold: a start lowered to them owes them (see
+		// [`Self::lower_from`]), and otherwise only a rescan names them again.
 		for (range, hole) in skipped.iter() {
 			for below in send.gaps(range) {
-				match hold && hole.stale_budget().is_none() {
-					true => self.below.insert(below, hole.clone()),
-					false => self.track.untell(below),
-				}
+				self.track.untell(below);
 			}
 			for part in send.overlapping(range) {
 				let part = part.start.max(range.start)..part.end.min(range.end);
@@ -14191,12 +14186,17 @@ mod serve_group_test {
 		/// Restate the subscription from `start` within `max` milliseconds, then serve until idle,
 		/// returning how many steps that took.
 		fn update(&mut self, start: Option<u64>, max: u64) -> usize {
+			self.update_to(start, None, max)
+		}
+
+		/// [`Self::update`], up to the last group `end` when given.
+		fn update_to(&mut self, start: Option<u64>, end: Option<u64>, max: u64) -> usize {
 			self.run.replace(lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,
 				priority: 1,
 				max_delay: Some(Duration::from_millis(max)),
-				ranges: vec![lite::Range::span(start, 0, None, None)],
+				ranges: vec![lite::Range::span(start, 0, end, None)],
 			});
 			let mut steps = 0;
 			while self.run.poll_step(&mut self.writer, &kio::Waiter::noop()).is_ready() {
@@ -14231,6 +14231,46 @@ mod serve_group_test {
 				);
 			}
 		}
+	}
+
+	/// A start lowered by an update that also ends the subscription owes only the drops up to
+	/// that end, not every one held below where delivery started.
+	#[kio::test]
+	async fn a_lowered_start_names_only_the_drops_within_its_end() {
+		for (version, routed) in [Version::Lite05, Version::Lite06]
+			.into_iter()
+			.flat_map(|v| [(v, false), (v, true)])
+		{
+			let mut join = GappedJoin::new(version, routed).await;
+			join.update_to(Some(1), Some(100), 100);
+			let lowered = join.drops().await;
+			assert!(
+				lowered.iter().all(|(first, _)| *first <= 100),
+				"{version:?} routed {routed}: {lowered:?}"
+			);
+			assert!(lowered.contains(&(21, 39)), "{version:?} routed {routed}: {lowered:?}");
+		}
+	}
+
+	/// A wider budget places its join on the groups a copy holds, judged against the reader's
+	/// cap rather than the newest group, and nowhere of its own on a copy whose upstream answers
+	/// joins: the groups owed there may not have arrived yet.
+	#[test]
+	fn a_fresh_start_judges_within_the_cap_and_defers_to_an_answering_upstream() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		for key in (0..1000).step_by(20) {
+			write_group(&mut track, key, key);
+		}
+		let reader = track.subscribe(track::Subscription::default());
+		let budget = Duration::from_millis(200);
+		assert_eq!(reader.fresh_start(0, budget, None), 780);
+		assert_eq!(reader.fresh_start(0, budget, Some(500)), 280);
+		track.answers_joins();
+		assert_eq!(reader.fresh_start(0, budget, None), 0);
 	}
 
 	/// A wider budget serves the cached groups it newly covers below the start, and names the gaps

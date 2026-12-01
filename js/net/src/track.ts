@@ -4098,20 +4098,34 @@ export class Subscriber {
 	// stale: where a join reading only what this copy holds now starts. Unlike `#joinStart`, a key
 	// this copy has not accounted for does not stop it, since a group arriving there later is not yet
 	// owed. Mirrors the Rust `TrackState::fresh_start`.
-	#freshStart(placed: bigint, budget: number): bigint {
-		if (this.#resume) return this.#resume.freshStart(placed, budget);
-		const whole = this.#drift(WHOLE);
+	// A copy whose upstream answers joins defers to that answer, as `#joinStart` does. `cap` is the
+	// reader's exclusive end, the edge its drift is judged against.
+	#freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint {
+		if (this.#resume) return this.#resume.freshStart(placed, budget, cap);
+		const producer = this.#state.producer;
+		if (producer === undefined || timeAnchors(producer).answersJoins) return placed;
+		const whole = this.#drift(WHOLE, cap);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		let from = placed;
 		const timeline = this.#state.timeline;
 		for (let i = timelineIndex(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
+			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
 			if (!this.#staleAt(group.start, drift)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
+	}
+
+	// The drops of `[start, end)` this track holds, with why, read on the copy a front's reader
+	// serves from. Mirrors the Rust `Subscriber::held_drops`.
+	#heldDrops(start: bigint, end: bigint): DropRun[] {
+		if (this.#resume) return this.#resume.heldDrops(start, end);
+		return this.#state.drops
+			.overlapping(start, end)
+			.map((run) => ({ ...run, start: max(run.start, start), end: min(run.end, end) }));
 	}
 
 	// The cached group starting at `key`, failed or not.
@@ -5934,7 +5948,8 @@ export class Subscriber {
 			return end === undefined ? undefined : min(end, cursor.end ?? end);
 		};
 		hooks.joinStart = (subscriber, placed, budget) => subscriber.#joinStart(placed, budget);
-		hooks.freshStart = (subscriber, placed, budget) => subscriber.#freshStart(placed, budget);
+		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
+		hooks.heldDrops = (subscriber, start, end) => subscriber.#heldDrops(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);
 			if (resumed) return resumed;

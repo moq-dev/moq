@@ -4317,6 +4317,56 @@ for (const routed of [false, true, "nested"] as const) {
 	}
 }
 
+// A start lowered by an update that also ends the subscription owes only the drops up to that end,
+// not every one held below where delivery started. Mirrors the Rust
+// `a_lowered_start_names_only_the_drops_within_its_end`.
+for (const routed of [false, true] as const) {
+	test(`lite draft-06: a lowered start names only the drops within its end${routed ? " on a front" : ""}`, async () => {
+		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+		const sub = await servedSubscription({
+			version: Version.DRAFT_06,
+			prefill: keys,
+			// The gap above group 80 lands later, so the drops owed before it are known in full.
+			dropped: keys.filter((key) => key !== 80n).map((key) => [key + 1n, key + 20n]),
+			maxDelay: 100,
+			routed,
+		});
+		try {
+			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+			const start = response.start.start;
+			if (start === undefined) throw new Error("expected a start");
+			for (let key = start - 20n; key < 1000n; key += 20n) {
+				const next = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+				if (!("drop" in next)) throw new Error("expected SUBSCRIBE_DROP");
+			}
+			await new SubscribeUpdate({ priority: 1, maxDelay: 100, startGroup: 1n, endGroup: 100n }).encode(
+				sub.client.writer,
+				Version.DRAFT_06,
+			);
+			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
+			hooks.dropTrackGroups(sub.track, 81n, 100n, { error: new StreamError(StreamCode.NotFound) });
+			const named: bigint[][] = [];
+			for (;;) {
+				const next = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+				if (!("drop" in next)) throw new Error("expected SUBSCRIBE_DROP");
+				named.push([next.drop.start, next.drop.end]);
+				if (next.drop.start === 81n) break;
+			}
+			// The gaps within the end, and then the one landing later: none past the end.
+			expect(named).toEqual([
+				[1n, 20n],
+				[21n, 40n],
+				[41n, 60n],
+				[61n, 80n],
+				[81n, 100n],
+			]);
+		} finally {
+			await sub.close();
+		}
+	});
+}
+
 // A relay's copy whose own feed starts above history it holds from an earlier feed vouches for none
 // of that history, so a wider budget names what the copy vouches for once and none of the rest: the
 // scan holds it below where delivery starts. Mirrors the Rust
