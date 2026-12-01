@@ -1862,6 +1862,12 @@ impl Subscriber {
 		self.reader().poll_skip(record, waiter)
 	}
 
+	/// What this front's track declared skipped below `below` since `seen`; see
+	/// [`track::Subscriber::skips_since`].
+	pub(super) fn skips_since(&self, seen: &mut track::SkipsSeen, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		self.reader().skips_since(seen, below, waiter)
+	}
+
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
@@ -2431,8 +2437,8 @@ struct Reader {
 	/// [`Skips`] holds, so it never outgrows that.
 	skips_queued: RangeSet<u64>,
 	/// The serving copy (by generation) and its floor whose skips below that floor a drop poll
-	/// last kept, and the copy's drop revision it read them at; see [`Reader::keep_floor_skips`].
-	floor_skips: Option<(u64, u64, u64)>,
+	/// last kept, and how far it read them; see [`Reader::keep_floor_skips`].
+	floor_skips: Option<(u64, u64, track::SkipsSeen)>,
 }
 
 impl Drop for Reader {
@@ -3153,15 +3159,34 @@ impl Reader {
 		let (Some(floor), Sub::Ready(sub)) = (copy.floor.filter(|floor| *floor > 0), &copy.sub) else {
 			return;
 		};
-		let mut seen = match self.floor_skips {
+		let mut seen = match self.floor_skips.take() {
 			Some((generation, at, seen)) if generation == copy.generation && at == floor => seen,
-			_ => 0,
+			_ => track::SkipsSeen::default(),
 		};
 		let runs = sub.skips_since(&mut seen, floor, waiter);
 		self.floor_skips = Some((copy.generation, floor, seen));
 		if !runs.is_empty() {
 			self.route.skips.learn(&runs);
 		}
+	}
+
+	/// The runs below `below` this front's track declared skipped that changed since `seen`:
+	/// those it kept, and its serving copy's. Parks `waiter` on both; see
+	/// [`track::Subscriber::skips_since`].
+	fn skips_since(&self, seen: &mut track::SkipsSeen, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		let mut found = self.route.skips.since(&mut seen.revision, false, &(0..below), waiter);
+		let serving = (self.copies.iter().rev()).find(|copy| !copy.replaced && !copy.backfill && !copy.fills);
+		if let Some(copy) = serving
+			&& let Sub::Ready(sub) = &copy.sub
+		{
+			let mut read = match seen.serving.take() {
+				Some((generation, read)) if generation == copy.generation => read,
+				_ => Box::default(),
+			};
+			found.extend(sub.skips_since(&mut read, below, waiter).iter().cloned());
+			seen.serving = Some((copy.generation, read));
+		}
+		found
 	}
 
 	/// What [`Retain::owed`] holds: the gaps [`Self::lacking`] finds, less what a copy still
@@ -8358,6 +8383,45 @@ mod test {
 		let b = wire_copy();
 		write(&b, 6);
 		routes.serve(b.consume());
+		b.skip_groups(1..3);
+		write(&b, 3);
+		b.skip_groups(4..6);
+		let mut held = Vec::new();
+		while let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			held.push(group);
+		}
+		assert!(
+			held.iter().any(|group| group.start == 3),
+			"the backfill's group is read"
+		);
+		let mut skips = Vec::new();
+		while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+			if matches!(hole, track::Hole::Skip) {
+				skips.push(run);
+			}
+		}
+		skips.sort_by_key(|run| run.start);
+		assert_eq!(skips, [1..3, 4..6]);
+	}
+
+	/// As [`a_skip_below_the_serving_copys_floor_reaches_its_reader`], with the serving copy
+	/// another front's logical track: that front answers from its own serving copy.
+	#[test]
+	fn a_skip_below_a_nested_serving_fronts_floor_reaches_its_reader() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		write(&a, 6);
+		recv(&mut sub);
+		let inner_routes = Producer::new();
+		let inner = self::logical(&inner_routes);
+		let b = wire_copy();
+		inner_routes.serve(b.consume());
+		write(&b, 6);
+		routes.serve(inner.consume());
 		b.skip_groups(1..3);
 		write(&b, 3);
 		b.skip_groups(4..6);

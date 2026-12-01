@@ -14746,29 +14746,25 @@ impl Subscriber {
 		}
 	}
 
-	/// The runs below `below` the publisher declared skipped that changed since drop revision
-	/// `seen` (every one from 0), moving `seen` to now. Parks `waiter` until the track changes.
-	/// Empty on a front's logical track, whose copies each answer for their own.
-	pub(super) fn skips_since(&self, seen: &mut u64, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
-		let Inner::Plain(cursor) = &self.inner else {
-			return RangeSet::new();
+	/// The runs below `below` declared skipped that changed since `seen` (every one from
+	/// [`SkipsSeen::default`]), moving `seen` to now. Parks `waiter` until that may change. A
+	/// front's logical track answers from its serving copy and the skips it kept.
+	pub(super) fn skips_since(&self, seen: &mut SkipsSeen, below: u64, waiter: &kio::Waiter) -> RangeSet<u64> {
+		let cursor = match &self.inner {
+			Inner::Plain(cursor) => cursor,
+			Inner::Resume(resume, _) => return resume.skips_since(seen, below, waiter),
 		};
-		let read = |state: &TrackState, seen: &mut u64| {
-			let found = (state.drops_changes.since(*seen))
+		// Read once under the lock: a closed channel still runs this before it says so.
+		let mut found = RangeSet::new();
+		let _ = cursor.state.poll(waiter, |state| {
+			found = (state.drops_changes.since(seen.revision))
 				.filter(|run| run.start < below && state.skipped(run.start))
 				.map(|run| run.start..run.end.min(below))
 				.collect();
-			*seen = state.drops_changes.revision();
-			found
-		};
-		let mut found = RangeSet::new();
-		match cursor.state.poll(waiter, |state| {
-			found = read(state, seen);
+			seen.revision = state.drops_changes.revision();
 			Poll::<()>::Pending
-		}) {
-			Poll::Ready(Err(state)) => read(&state, seen),
-			_ => found,
-		}
+		});
+		found
 	}
 
 	/// Hand out the group a [`Self::poll_peek_group`] on this subscriber reserved.
@@ -17317,6 +17313,15 @@ impl Subscriber {
 	pub fn assert_not_clone(&self, other: &Self) {
 		assert!(!self.is_clone(other), "should not be clone");
 	}
+}
+
+/// How far [`Subscriber::skips_since`] read, so the next call reads only what changed.
+#[derive(Default)]
+pub(super) struct SkipsSeen {
+	/// A plain track's drop revision, or a front's kept-skips revision.
+	pub(super) revision: u64,
+	/// A front's serving copy, by generation, and how far it was read.
+	pub(super) serving: Option<(u64, Box<SkipsSeen>)>,
 }
 
 /// Read into `found` the parts of `groups` `state` holds skipped: ready once they cover

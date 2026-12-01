@@ -511,7 +511,7 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
 
   [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds
   179k more: 4.162M at its parent to 4.341M (+4.3%), under the 10% screen. On `main` with it
-  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.345M to 4.164M. Each count is of
+  (`838b8cefe3`), the #10095 fix takes the 64-group export from 4.345M to 4.171M. Each count is of
   that commit's own build, so the same code reads tens of thousands apart between builds.
 
 Nightly's next base carries what remains, so it will not flag it again.
