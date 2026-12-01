@@ -442,13 +442,19 @@ fn stale_routes_drain() {
 			let mut routes = viewer.consume().routes();
 			let (_server, client) = keep_alive_pair(&network, version, &publisher, &viewer).await;
 
-			// The next route the reader sees at `live`.
+			// The next route the reader sees at `live`, which demotion and recovery must never
+			// withdraw: a drain is an update in place.
 			let mut next = async || loop {
 				let event = kio::clock::timeout(HARD, routes.next())
 					.await
 					.expect("a route in time")
 					.expect("the cursor is open");
-				if event.announce.prefix.as_str() == "live" && event.kind != origin::RouteKind::End {
+				if event.announce.prefix.as_str() == "live" {
+					assert!(
+						!matches!(event.kind, origin::RouteKind::End | origin::RouteKind::Offline),
+						"{version}: the route was withdrawn ({:?})",
+						event.kind
+					);
 					return event.announce.route;
 				}
 			};
