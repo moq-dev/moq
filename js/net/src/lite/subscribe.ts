@@ -1741,7 +1741,7 @@ async function encodeGroups(w: Writer, start: bigint, end: bigint, version: Vers
 
 /**
  * Names groups that will not be delivered: aborted or reset, evicted or expired with no copy
- * left, stale, or (on lite-07+ with {@link StreamCode.Skip}) starts declared never produced.
+ * left, stale, or (on lite-07+ with `StreamCode.Skip`) starts declared never produced.
  *
  * Draft-03+; publishers send it on Draft-05 and later.
  */

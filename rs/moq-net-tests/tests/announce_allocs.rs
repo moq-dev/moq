@@ -15,10 +15,9 @@ use std::cell::Cell;
 
 use moq_net::{
 	Client, Path, Prefixes, Server, Version,
+	clock::{Driver, Instant},
 	fuzz::{decode_path, decode_subscribe, encode_path, encode_subscribe},
-	origin,
-	time::{Driver, Instant},
-	track,
+	origin, track,
 	transport::memory,
 };
 

@@ -102,9 +102,6 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes_refused` ([`Presence`]): cumulative routes and claims that lite-07
-//!   sessions under the label forwarded and this node refused, each withdrawn while
-//!   the session stays open; [`Routes::refused`] splits it by reason.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -178,7 +175,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -395,7 +392,6 @@ impl SessionCounters {
 			received_bytes,
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
-			routes_refused: routes.refused.total(),
 			routes,
 			..Presence::default()
 		};
@@ -683,10 +679,6 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// Cumulative routes and claims a lite-07 session forwarded that this
-	/// node refused, withdrawing each and keeping the session: the total of
-	/// [`Routes::refused`].
-	pub routes_refused: u64,
 	/// What the label's lite-07 sessions did on the route layer.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
@@ -695,10 +687,18 @@ pub struct Presence {
 
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
-	pub const WIRE_FIELDS: usize = 9;
+	pub(crate) const WIRE_FIELDS: usize = 9;
+
+	/// Count the transport counters (`wire_*`, `credit_*`, `*_blocked_us`) from `start`'s
+	/// readings instead of from zero, leaving every other field as it is.
+	pub fn rebase_wire(&mut self, mut start: Presence) {
+		for (value, start) in self.wire_mut().into_iter().zip(start.wire_mut()) {
+			*value = value.saturating_sub(*start);
+		}
+	}
 
 	/// The fields summed from transports' [`crate::transport::Wire`] counters, in a fixed order.
-	pub fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
+	pub(crate) fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
 		[
 			&mut self.wire_tx,
 			&mut self.wire_rx,
@@ -732,7 +732,6 @@ impl Presence {
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused = self.routes_refused.saturating_add(other.routes_refused);
 		self.routes.add(other.routes);
 	}
 
@@ -2874,7 +2873,7 @@ mod tests {
 
 	fn drain(stats: &Registry) -> Report {
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		report
 	}
 
@@ -2890,12 +2889,12 @@ mod tests {
 			.collect();
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8);
 		assert_eq!(report.sessions.len(), 1);
 		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 		assert_eq!(report.sessions.len(), 1);
 		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -3045,7 +3044,7 @@ mod tests {
 		];
 		assert_eq!(registry.snapshot().control(), expected);
 		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
+		registry.report(&mut Report::default(), crate::clock::Instant::now());
 		assert_eq!(registry.snapshot().control(), expected);
 		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 	}
@@ -3442,12 +3441,12 @@ mod tests {
 		drop(session);
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 		meter.datagram(4);
 		drop(meter);
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 		assert!(report.sessions[0].closed);
 		assert_eq!(
@@ -3637,7 +3636,7 @@ mod tests {
 		drop(request);
 		drop(clone);
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 			let tier = Tier::new(crate::Path::new(label).unwrap());
 			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -3659,7 +3658,7 @@ mod tests {
 				bytes
 			);
 		}
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		let totals = stats.snapshot().sessions();
 		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);

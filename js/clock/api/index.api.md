@@ -135,7 +135,7 @@ export function timeoutSignal(duration: Duration, options?: {
 	signal?: AbortSignal;
 }): AbortSignal;
 
-export function until<T>(wait: Wait<T>): Promise<T | Unsettled<T>>;
+export function until<T>(wait: Wait<T>): Promise<T>;
 
 export function wall(): Wall;
 

@@ -1,15 +1,19 @@
 [workspace]
+# TODO(delete after the 0.22.0 cut): a checkout from before the kuic-sock rename keeps its
+# gitignored fuzz corpus in rs/moq-sock, which the rs/* glob would load as a member with no
+# manifest.
+exclude = ["rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
 members = [
     "rs/*",
     "rs/kio/macros",
+    "rs/kuic-sock/fuzz",
     "rs/kuic/fuzz",
     "rs/moq-auth/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
     "rs/moq-rtmp/fuzz",
-    "rs/moq-sock/fuzz",
     "rs/moq-uring/fuzz",
     "rs/qmux/fuzz",
 ]
@@ -20,6 +24,7 @@ default-members = [
     "rs/kongest",
     "rs/kopus",
     "rs/kuic",
+    "rs/kuic-sock",
     "rs/hang",
     # "rs/libmoq",     # requires C toolchain
     "rs/moq-archive",
@@ -44,7 +49,6 @@ default-members = [
     "rs/moq-rtmp",
     "rs/moq-rtsp",
     "rs/moq-shaper",
-    "rs/moq-sock",
     "rs/moq-srt",
     "rs/moq-stats",
     "rs/moq-tokio",
@@ -133,6 +137,7 @@ kongest = { version = "0.1.0", path = "rs/kongest" }
 kopus = { version = "0.1.0", path = "rs/kopus" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
+kuic-sock = { version = "0.1.0", path = "rs/kuic-sock" }
 libc = "0.2"
 libloading = "0.9"
 linux-raw-sys = { version = "0.12.1", features = ["ioctl"] }
@@ -157,7 +162,6 @@ moq-nvenc = { version = "0.1.2", path = "rs/moq-nvenc" }
 moq-relay = { version = "0.17.2", path = "rs/moq-relay", default-features = false }
 moq-rtmp = { version = "0.3.11", path = "rs/moq-rtmp" }
 moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }
-moq-sock = { version = "0.2.0", path = "rs/moq-sock" }
 moq-srt = { version = "0.3.11", path = "rs/moq-srt" }
 moq-stats = { version = "0.2.12", path = "rs/moq-stats" }
 moq-tokio = { version = "0.19.23", path = "rs/moq-tokio", default-features = false }

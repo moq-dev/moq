@@ -381,7 +381,7 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		if (Moq.Path.tryResolve(name, path) === undefined) {
 			console.warn(
-				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name}`,
+				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name} or exceeds the path limits`,
 			);
 			return;
 		}

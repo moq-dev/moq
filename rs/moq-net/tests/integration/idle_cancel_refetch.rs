@@ -37,11 +37,11 @@ async fn a_group_cut_by_an_idle_cancel_is_refetched_whole() {
 	broadcast.announce().unwrap();
 
 	let g0 = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
 		.unwrap();
 	g0.finish().unwrap();
 	let mut g1 = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
 		.unwrap();
 
 	let client = produce_origin(2);
@@ -86,7 +86,7 @@ async fn a_group_cut_by_an_idle_cancel_is_refetched_whole() {
 		.unwrap();
 	g1.finish().unwrap();
 	let _g2 = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
 		.unwrap();
 
 	let track = remote.track("audio").unwrap();

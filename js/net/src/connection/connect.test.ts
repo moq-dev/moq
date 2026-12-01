@@ -565,6 +565,25 @@ test("a keep-alive refuses a connect that would dial WebTransport, before dialin
 	}
 });
 
+test("a keep-alive passes the check once WebTransport is disabled, which then never dials", async () => {
+	let dialed = false;
+	function StubWebTransport() {
+		dialed = true;
+	}
+	const original = globalThis.WebTransport;
+	globalThis.WebTransport = StubWebTransport as unknown as typeof WebTransport;
+	try {
+		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
+		// With WebSocket off too, nothing is left to dial: the check passed and WebTransport stayed closed.
+		await expect(
+			connect(url, { keepAlive, webtransport: { enabled: false }, websocket: { enabled: false } }),
+		).rejects.toThrow("no transport available");
+		expect(dialed).toBe(false);
+	} finally {
+		globalThis.WebTransport = original;
+	}
+});
+
 test("a supplied transport that refuses the keep-alive is closed", async () => {
 	const pair = createMockTransportPair(ALPN_06);
 	let closed = false;
@@ -973,14 +992,14 @@ test("a dial nothing answers fails with ConnectTimeout after the default timeout
 	}
 });
 
-test("a timeout of 0 waits for the caller", async () => {
+test("a null timeout waits for the caller, and a zero one is refused", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const silent = silentWebTransport();
 	try {
 		const controller = new AbortController();
 		const attempt = track(
-			connect(url, { websocket: { enabled: false }, timeout: Duration.millis(0), signal: controller.signal }),
+			connect(url, { websocket: { enabled: false }, timeout: null, signal: controller.signal }),
 		);
 		await clock.advance(Duration.millis(600_000));
 		expect(attempt.outcome()).toBeUndefined();
@@ -989,6 +1008,7 @@ test("a timeout of 0 waits for the caller", async () => {
 		controller.abort(reason);
 		await settle();
 		expect(attempt.outcome()).toBe(reason);
+		await expect(connect(url, { timeout: Duration.ZERO })).rejects.toThrow(RangeError);
 	} finally {
 		silent.restore();
 		installed.close();
@@ -1441,7 +1461,7 @@ test("each WebSocket redial within an attempt waits twice as long", async () => 
 	const plan = webSocketPlan(clock, () => "hang");
 	const controller = new AbortController();
 	try {
-		const pending = connect(websocketUrl, { timeout: Duration.millis(0), signal: controller.signal });
+		const pending = connect(websocketUrl, { timeout: null, signal: controller.signal });
 		await clock.advance(Duration.millis(75_000));
 		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000, 30_000, 70_000]);
 		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 0]);

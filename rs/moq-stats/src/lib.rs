@@ -26,6 +26,11 @@
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
 //! [`totals_track`], [`presence_track`], and [`prefix_track`].
+//! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
+//! the time of the publish that opened it, so a presence or prefix track held again keeps its
+//! name and opens past every group an earlier hold wrote. A hold drops the keys below its first
+//! group as not found rather than skipping them, since a relay may still serve an earlier hold's
+//! groups there.
 //!
 //! Each bucket of leading broadcast-path segments is a compressed
 //! `<bucket>/bucket.<epoch>.json` track of [`BucketFrame`]s, one per counter run, carrying the bucket's per-path
@@ -219,13 +224,16 @@ pub const fn totals_track() -> &'static str {
 }
 
 /// The presence track name for a stats label: `<label>/presence.json`, or
-/// `presence.json` for the empty label. Served only while requested.
+/// `presence.json` for the empty label. Served only while requested, and keyed by
+/// wall-clock milliseconds: a hold opens its first group at the current time, past every
+/// group an earlier hold of the name wrote, and drops the keys below it as not found.
 pub fn presence_track(label: impl Into<Path>) -> String {
 	keyed_track(&label.into(), PRESENCE)
 }
 
 /// The prefix track name for a broadcast prefix: `<path>/prefix.json`, or
-/// `prefix.json` for the empty prefix. Served only while requested.
+/// `prefix.json` for the empty prefix. Served only while requested, and keyed by
+/// wall-clock milliseconds like [`presence_track`].
 pub fn prefix_track(path: impl Into<Path>) -> String {
 	keyed_track(&path.into(), PREFIX)
 }
@@ -369,9 +377,9 @@ pub enum Error {
 	#[error(transparent)]
 	Json(#[from] moq_json::Error),
 
-	/// A [`Producer`] was configured with a zero publish interval.
-	#[error("publish interval must be non-zero")]
-	ZeroInterval,
+	/// A [`Producer`] was configured with a publish interval under a millisecond.
+	#[error("publish interval must be at least 1 ms")]
+	ShortInterval,
 
 	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
 	#[error("invalid stats prefix: {0}")]

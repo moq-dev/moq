@@ -31,7 +31,7 @@ The relay is deployed on the public internet as shared infrastructure: one proce
 
 Most important, in this order:
 
-1. `rs/moq-relay` and the crates it serves the network with: `rs/moq-net`, `rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-sock`, `rs/moq-auth`.
+1. `rs/moq-relay` and the crates it serves the network with: `rs/moq-net`, `rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/kuic-sock`, `rs/moq-auth`.
 2. Authorization: a session publishing, subscribing, or seeing announcements outside its grant, or reaching another root (tenant) through path tricks, revalidation, mounts, or cluster links.
 3. `rs/moq-mux` and `rs/hang`: container, codec, and catalog parsing of publisher-controlled bytes.
 4. The ingest gateways: `rs/moq-rtmp`, `rs/moq-rtsp`, `rs/moq-srt`, `rs/moq-webrtc`, `rs/moq-hls`.

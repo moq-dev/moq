@@ -303,7 +303,7 @@ mod tests {
 		loop {
 			match old_catalog.recv_group().await {
 				Ok(Some(_)) => continue,
-				Err(moq_net::Error::Cancel) => break,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => break,
 				_ => panic!("the retired catalog must report deliberate cancellation"),
 			}
 		}

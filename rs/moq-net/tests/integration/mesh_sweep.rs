@@ -630,8 +630,8 @@ impl Mesh {
 
 /// Close both ends of a session, as a lost connection does.
 fn close(pair: MockPair) {
-	pair.client.abort(moq_net::Error::Cancel);
-	pair.server.abort(moq_net::Error::Cancel);
+	pair.client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	pair.server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// Apply one event to what `reader` shows, checking the per-event rules.

@@ -24,7 +24,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 
 fn write_group(track: &track::Producer, payload: &'static [u8]) {
 	let group = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), payload))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), payload))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -72,7 +72,7 @@ async fn an_empty_answer_fails_the_lingering_copy(version: &str) {
 		.unwrap()
 		.unwrap();
 
-	old.abort(Error::Cancel).unwrap();
+	old.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 	let new = route.broadcast().create_track("catalog", info).unwrap();
 
 	let resumed = kio::clock::timeout(TIMEOUT, consumer.track("catalog").unwrap().subscribe(None))
@@ -136,7 +136,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 		.unwrap();
 	route.announce().unwrap();
 	let g0 = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"0a"[..]))
 		.unwrap();
 
 	// A reader on the upper relay keeps its copy live after the lower relay leaves.
@@ -164,7 +164,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 		assert_eq!(next_group(&mut subscriber).await.unwrap(), (0, b"0a".to_vec()));
 		g0.finish().unwrap();
 		let g1 = track
-			.create_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), &b"1a"[..]))
 			.unwrap();
 		assert_eq!(next_group(&mut subscriber).await.unwrap(), (1, b"1a".to_vec()));
 		let mut kept = kio::clock::timeout(TIMEOUT, keeper.recv_group())
@@ -173,7 +173,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 			.unwrap()
 			.unwrap();
 		assert_eq!(kept.start, 1);
-		g1.abort(Error::Cancel).unwrap();
+		g1.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 		// The upper relay's copy stays live with group 1 reset and group 0 held.
 		loop {
 			match kio::clock::timeout(TIMEOUT, kept.read_frame()).await.unwrap() {
@@ -194,7 +194,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 	// The upper relay answers the resubscription before the feed moves on.
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let _g2 = track
-		.create_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(2), &b"2a"[..]))
 		.unwrap();
 	loop {
 		let (key, payload) = next_group(&mut subscriber).await.unwrap();

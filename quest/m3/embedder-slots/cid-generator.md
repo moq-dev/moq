@@ -13,7 +13,7 @@ shard CID encoder), re-exported together with `ConnectionId` and
 Embedders can configure a per-listener `Arc<dyn CidGenerator>` or a per-worker
 `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback (receiving the
 0-based worker index plus `Some(member.shard())` with `(index, count,
-generations)` for relay-bound `moq-sock::shard` groups, including two-generation
+generations)` for relay-bound `kuic-sock::shard` groups, including two-generation
 handoff groups, and `None` for externally steered worker sockets) so a caller
 can wrap `RandomConnectionIdGenerator::set_shard` to observe every
 server-issued CID on single-socket tokio listeners, multi-worker tokio
@@ -51,7 +51,7 @@ boilerplate unchanged).
     `cid_len * 8`).
   - Keep `RandomConnectionIdGenerator::set_shard` / `set_generations` as the
     **single** shard CID implementation (no duplicate `ShardCid` encoder that
-    could drift from `moq-sock::shard`). Embedders wrap a configured
+    could drift from `kuic-sock::shard`). Embedders wrap a configured
     `RandomConnectionIdGenerator` inside their own `CidGenerator` impl to
     observe issued CIDs without duplicating shard encoding.
   - Document the trait change in `rs/kuic/README.md` per `CONTRIBUTING.md`'s
@@ -59,14 +59,14 @@ boilerplate unchanged).
 - **Re-exports and wiring**:
   - Re-export `CidGenerator`, `ConnectionId`, and `RandomConnectionIdGenerator`
     in `moq-tokio`, `moq-uring`, and `moq-relay`, and re-export
-    `moq_sock::shard::Shard` alongside the worker callback API so callers on
+    `kuic_sock::shard::Shard` alongside the worker callback API so callers on
     all platforms can name it cleanly.
   - Allow `moq_tokio::server::Config`, `moq_uring::quic::server::Config`, and
     `moq_relay::Relay` (for both `--listen` and `--cluster-listen`, and via one
     per-worker callback `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` when
     multi-worker tokio or `io_uring` workers are enabled) to accept a custom
     generator.
-  - For relay-bound or handoff-adopted `moq-sock::shard` groups (`Workers::bind`
+  - For relay-bound or handoff-adopted `kuic-sock::shard` groups (`Workers::bind`
     / `Workers::from_group` on tokio, and `crate::uring::Workers::bind` on
     `io_uring`), pass `(member.worker(), Some(member.shard()))` to the
     per-worker callback so the custom generator receives the exact `index`,

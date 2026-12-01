@@ -60,7 +60,7 @@ async fn publish(version: Version, relay: &origin::Producer, hop: u64, name: &st
 	let server = async {
 		let (session, mut driver) = server.accept(now(), server_transport.clone()).await.unwrap();
 		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}));
 		(session, driver)
 	};
