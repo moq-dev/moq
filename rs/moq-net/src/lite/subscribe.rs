@@ -1521,7 +1521,7 @@ impl<'a> Message<'a> for SubscribeOld {
 		}
 		encode_groups(w, &self.groups, version)?;
 		// Rounded down, so a reader settles on it only when no wider than the verdict's budget.
-		w.varint(u64::try_from(self.max_age.as_millis()).unwrap_or(u64::MAX))
+		w.varint(u64::try_from(self.max_age.as_millis()).map_err(|_| EncodeError::BoundsExceeded)?)
 	}
 }
 

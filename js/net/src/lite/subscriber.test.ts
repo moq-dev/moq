@@ -23,7 +23,7 @@ import {
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks, NO_MAX_DELAY } from "../internal.ts";
+import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { concat, Reader, Writer } from "../stream.ts";
@@ -58,7 +58,9 @@ import {
 	SubscribeDrop,
 	SubscribeEnd,
 	SubscribeOk,
+	SubscribeOld,
 	type SubscribeResponse,
+	SubscribeSkip,
 	SubscribeStart,
 	SubscribeUpdate,
 } from "./subscribe.ts";
@@ -1743,9 +1745,7 @@ test.each([
 		first.reset(StreamCode.TooFarBehind);
 		await running;
 		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
-		await respond(request, version, [
-			{ drop: new SubscribeDrop({ start: 3n, end: 4n, error: StreamCode.TooFarBehind }) },
-		]);
+		await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
 		await drainReactions();
 		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
 	} finally {
@@ -1936,12 +1936,12 @@ test("a reset without its code ends the group", async () => {
 	}
 });
 
-// Lite-07: a fetch's Group Stream reset to make room competes for the same cap, and a reader asks
-// again only once it knows why. When Firefox drops the reset's code, the drop the publisher names
-// the group in says it, before or after the reset lands; when Chromium loses the reset itself, the
-// drop ends the stream, even one whose header the drop overtook.
+// Lite-07: a fetch's Group Stream reset to make room competes for the same cap. When Firefox drops
+// the reset's code, the drop the publisher names the group in ends it as not found here, before or
+// after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
+// whose header the drop overtook.
 test.each(["before", "after", "without", "overtaking"] as const)(
-	"a fetch whose reset lost its code ends with the reason its drop names (drop %s the reset)",
+	"a fetch whose reset lost its code ends as not found by its drop (drop %s the reset)",
 	async (order) => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
@@ -1954,7 +1954,7 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			await request.reading;
 			await respond(request, version, [{ start: answer(version, 0n) }]);
 
-			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.TooFarBehind }) };
+			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
 			if (order === "overtaking") {
 				await respond(request, version, [drop]);
 				await drainReactions();
@@ -1962,7 +1962,7 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 				late.write(await liteFrame(new Uint8Array([1])));
 				await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), late.reader);
 				request.inbound.close();
-				await expect(fetch).rejects.toMatchObject({ code: StreamCode.TooFarBehind });
+				await expect(fetch).rejects.toMatchObject({ code: StreamCode.NotFound });
 				return;
 			}
 			const stream = handStream(version);
@@ -1976,7 +1976,7 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			if (order !== "without") await running;
 			if (order === "after") await respond(request, version, [drop]);
 			request.inbound.close();
-			expect(await group.closed).toMatchObject({ code: StreamCode.TooFarBehind });
+			expect(await group.closed).toMatchObject({ code: StreamCode.NotFound });
 			await running;
 		} finally {
 			subscriber.close();
@@ -2009,8 +2009,10 @@ test.each([
 		await request.reading;
 		await respond(request, version, [{ start: answer(version, 0n) }]);
 
-		const error = kind === "stale" ? StreamCode.Old : StreamCode.NotFound;
-		const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n, error }) };
+		const drop: SubscribeResponse =
+			kind === "stale"
+				? { old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }
+				: { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
 		if (order === "before") {
 			await respond(request, version, [drop]);
 			await drainReactions();
@@ -2082,7 +2084,7 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 			fin = true;
 		});
 		await respond(request, version, [
-			{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.NotFound }) },
+			{ drop: new SubscribeDrop({ start: 0n, end: 1n }) },
 			{ end: new SubscribeEnd(1n) },
 		]);
 		await drainReactions();
@@ -2123,7 +2125,7 @@ test("a stream a drop overtook holds no end after it takes a failed copy's group
 		// Another subscription's copy of group 0, still arriving, then a stale drop, then this
 		// subscription's stream of the group, which the drop overtook and which waits on that copy.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
-		await respond(request, version, [{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.Old }) }]);
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
 		await drainReactions();
 		const lost = handStream(version);
 		lost.write(await liteFrame(new Uint8Array([1])));
@@ -3773,7 +3775,7 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 			await drainReactions();
 		};
 		const old = (key: bigint): SubscribeResponse => ({
-			drop: new SubscribeDrop({ start: key, end: key + 1n, error: StreamCode.Old }),
+			old: new SubscribeOld({ start: key, end: key + 1n, maxAge: 1000 }),
 		});
 		// A group stream's header: the tail accounts for it, and the track holds the group.
 		const arrive = (key: bigint) => {
@@ -3836,15 +3838,13 @@ test("a stale drop is recorded under the max age it names on lite-07", async () 
 		await request.reading;
 		await respond(request, version, [{ start: answer(version, 0n) }]);
 		await respond(request, version, [
-			{ drop: SubscribeDrop.stale(1n, 3n, 500, version) },
-			{ drop: SubscribeDrop.stale(4n, 5n, 5000, version) },
-			{ drop: SubscribeDrop.stale(6n, 7n, undefined, version) },
+			{ old: new SubscribeOld({ start: 1n, end: 3n, maxAge: 500 }) },
+			{ old: new SubscribeOld({ start: 4n, end: 5n, maxAge: 5000 }) },
 		]);
 		await drainReactions();
 		expect(recorded).toEqual([
 			[1n, 3n, 500],
 			[4n, 5n, 5000],
-			[6n, 7n, NO_MAX_DELAY],
 		]);
 	} finally {
 		spy.mockRestore();
@@ -3918,14 +3918,14 @@ test("a skip or final drop replaces an earlier stale one on lite-07", async () =
 			version,
 		);
 		const old = (start: bigint, end: bigint): SubscribeResponse => ({
-			drop: new SubscribeDrop({ start, end, error: StreamCode.Old }),
+			old: new SubscribeOld({ start, end, maxAge: 1000 }),
 		});
 		for (const resp of [
 			{ start: answer(version, 0n) },
 			old(1n, 3n),
 			old(4n, 5n),
-			{ drop: new SubscribeDrop({ start: 1n, end: 3n, error: StreamCode.Skip }) },
-			{ drop: new SubscribeDrop({ start: 4n, end: 5n, error: StreamCode.NotFound }) },
+			{ skip: new SubscribeSkip({ start: 1n, end: 3n }) },
+			{ drop: new SubscribeDrop({ start: 4n, end: 5n }) },
 		] satisfies SubscribeResponse[]) {
 			await encodeSubscribeResponse(writer, resp, version);
 		}
@@ -3984,17 +3984,17 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 		};
 		await send([
 			{ start: answer(version, 0n) },
-			{ drop: new SubscribeDrop({ start: 1n, end: 3n, error: StreamCode.NotFound }) },
+			{ drop: new SubscribeDrop({ start: 1n, end: 3n }) },
 		]);
 		if (!entry) throw new Error("no subscription");
 		hooks.createEmpty(entry.track, 5n).finish();
 
 		await send([
-			{ drop: new SubscribeDrop({ start: 1n, end: 3n, error: StreamCode.Skip }) },
+			{ skip: new SubscribeSkip({ start: 1n, end: 3n }) },
 			// A later drop leaves the skip in place.
-			{ drop: new SubscribeDrop({ start: 2n, end: 3n, error: StreamCode.NotFound }) },
+			{ drop: new SubscribeDrop({ start: 2n, end: 3n }) },
 			// Group 5 arrived, so the skip names only 4 and 6.
-			{ drop: new SubscribeDrop({ start: 4n, end: 7n, error: StreamCode.Skip }) },
+			{ skip: new SubscribeSkip({ start: 4n, end: 7n }) },
 		]);
 		expect(() => hooks.createEmpty(entry?.track as Producer, 1n)).toThrow(Skipped);
 		expect(() => hooks.createEmpty(entry?.track as Producer, 2n)).toThrow(Skipped);
@@ -4074,7 +4074,7 @@ test("a skip supersedes an unfinished copy on lite-07, and warns only for a fini
 			(err: unknown) => err,
 		);
 
-		await send([{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.Skip }) }]);
+		await send([{ skip: new SubscribeSkip({ start: 0n, end: 1n }) }]);
 		expect(await pending).toMatchObject({ code: StreamCode.Skip });
 		expect(() => hooks.createEmpty(copy, 0n)).toThrow(Skipped);
 		expect(warn).not.toHaveBeenCalled();
@@ -4083,7 +4083,7 @@ test("a skip supersedes an unfinished copy on lite-07, and warns only for a fini
 		const finished = hooks.createEmpty(copy, 1n);
 		finished.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(1n) });
 		finished.finish();
-		await send([{ drop: new SubscribeDrop({ start: 1n, end: 2n, error: StreamCode.Skip }) }]);
+		await send([{ skip: new SubscribeSkip({ start: 1n, end: 2n }) }]);
 		expect(warn).toHaveBeenCalledTimes(1);
 		const kept = await reader.recvGroup();
 		expect(kept?.start).toBe(1n);
@@ -4098,14 +4098,10 @@ test("a skip supersedes an unfinished copy on lite-07, and warns only for a fini
 	}
 });
 
-// A group stream reset before its header arrived reaches a relay only as a SUBSCRIBE_DROP with the
-// reset's code. Such a drop is the subscription's alone: the copy records no not-found group, so a
-// reader asks for the group again.
-test.each([
-	["TOO_FAR_BEHIND", StreamCode.TooFarBehind],
-	["EVICTED", StreamCode.Evicted],
-	["CANCEL", StreamCode.Cancel],
-] as const)("a lost-header %s drop on lite-07 records nothing, so a fill asks again", async (_, code) => {
+// A group stream reset before its header arrived reaches a relay only as a SUBSCRIBE_DROP. Such a
+// drop is the subscription's alone: the copy records no not-found group, so a reader asks for the
+// group again.
+test("a lost-header drop on lite-07 records nothing, so a fill asks again", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -4144,7 +4140,7 @@ test.each([
 		group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(1n) });
 		group.finish();
 
-		await send([{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: code }) }]);
+		await send([{ drop: new SubscribeDrop({ start: 0n, end: 1n }) }]);
 		// No drop is held for the key, and a reader of it asks the fill handler.
 		const reader = copy.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
 		const first = hooks.tryRecvGroup(reader, true);
@@ -4476,7 +4472,7 @@ test("an unknown subscribe response type closes the session", async () => {
 		await answerTrackInfo(streams[0], Version.DRAFT_07);
 		await (await opened(1)).reading;
 		// An unassigned response type is a session protocol violation.
-		streams[1].inbound.enqueue(new Uint8Array([5, 0]));
+		streams[1].inbound.enqueue(new Uint8Array([6, 0]));
 		expect(await track.closed).toBeInstanceOf(ProtocolViolation);
 		await drainReactions();
 		expect(closes.map((info) => info?.closeCode)).toEqual([SessionCode.ProtocolViolation]);
