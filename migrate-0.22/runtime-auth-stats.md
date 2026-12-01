@@ -277,7 +277,7 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
 ### Auto-trait changes
 
 - `Connection` lost `UnwindSafe` and `RefUnwindSafe`: cause not traced without a build (a field it gained since 0.19.38, such as a moq-net auth or bandwidth handle, is not unwind-safe); BREAKING.md lists it without calling it intended; see Waiting.
-- `mdns::Discovery` lost `UnwindSafe` and `RefUnwindSafe`: its secret now carries the provider's SHA-256 primitives as `&'static dyn` rustls traits ([#10027](https://github.com/moq-dev/moq/pull/10027)), which are not unwind-safe; likely accidental and harmless; BREAKING.md does not list it; see Waiting.
+- `mdns::Discovery` lost `UnwindSafe` and `RefUnwindSafe`: its secret now carries the provider's SHA-256 primitives as `&'static dyn` rustls traits ([#10027](https://github.com/moq-dev/moq/pull/10027)), which are not unwind-safe; likely accidental and harmless; see Waiting.
 
 ### Disposition
 
@@ -1029,7 +1029,7 @@ tokio::spawn(publisher.run());
 
 Listed under `## Waiting` in [the delta pass](/quest/m3/release/migrate-audit.md) until answered.
 
-- `moq_tokio::Connection` and `mdns::Discovery` lost `UnwindSafe` and `RefUnwindSafe` since 0.19.38 (BREAKING.md lists only `Connection`, without calling it intended). `Discovery` holds the provider's `&'static dyn` SHA-256 primitives ([#10027](https://github.com/moq-dev/moq/pull/10027)); `Connection`'s cause is not traced without a build.
+- `moq_tokio::Connection` and `mdns::Discovery` lost `UnwindSafe` and `RefUnwindSafe` since 0.19.38. `Discovery` holds the provider's `&'static dyn` SHA-256 primitives ([#10027](https://github.com/moq-dev/moq/pull/10027)); `Connection`'s cause is not traced without a build.
   - Accept and document (Recommended): no known caller relies on unwind safety, and restoring it means `UnwindSafe` bounds on rustls trait objects. Add to moq-tokio's guide: "`Connection` and `mdns::Discovery` are no longer `UnwindSafe`; wrap them in `std::panic::AssertUnwindSafe` to move them into `catch_unwind`."
   - Restore in code: keeps the auto-traits, but needs a quest to find `Connection`'s cause and wrap the provider handles.
 - Most of moq-tokio's `## Unreleased` entries (and several of moq-uring's) describe `quic::driver` and `quic::web`, which 0.19.38 never exported and which are now public only with `test-support`, documented as changing in any release ([#8957](https://github.com/moq-dev/moq/pull/8957)). This audit drops them.
