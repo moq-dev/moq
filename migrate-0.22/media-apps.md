@@ -351,21 +351,24 @@ Windows no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`; loading fails ther
 - Covered by the Missing notes above: #8461, #8693, #9363.
 - No note needed: #4032 (updated callers only).
 
-## rs/moq-v4l (moq-v4l 0.1.0 -> 0.22.0)
+## rs/moq-v4l (moq-v4l 0.1.0: retired; now kodecs-v4l 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-v4l` and its `MIGRATE.md` moved to moq-dev/kodecs as `kodecs-v4l`
+([#10052](https://github.com/moq-dev/moq/pull/10052)), so this crate gets no
+0.22 release; its final patch only points at `kodecs-v4l`. The note below has
+no guide in this repository to live in: put it in the cut's top-level release
+notes, where `doc/setup/upgrade.md` links `kodecs-v4l`'s guide.
 
 ### Missing notes
 
-#### Controls are gone, and a variant typo is fixed ([#7459](https://github.com/moq-dev/moq/pull/7459))
+#### moq-v4l is now kodecs-v4l ([#10052](https://github.com/moq-dev/moq/pull/10052), [#7459](https://github.com/moq-dev/moq/pull/7459), [#9366](https://github.com/moq-dev/moq/pull/9366))
 
-`moq_v4l::control`, `moq_v4l::Control`, and `Device::{query_controls, control, set_control, set_controls}` are removed, along with the empty `v4l2::videodev` module. Use the raw `v4l2` ioctl layer for controls. `buffer::Type::VbiCaputre` is `VbiCapture` (still value 4).
+Replace `moq-v4l = "0.1"` with `kodecs-v4l = "0.1"` and `moq_v4l::` with `kodecs_v4l::`. Against `moq-v4l` 0.1.0, `kodecs-v4l` 0.1.0 also:
 
-#### File descriptors close themselves ([#9366](https://github.com/moq-dev/moq/pull/9366))
-
-`v4l2::open` returns `io::Result<OwnedFd>`, and `v4l2::close` is removed: keep the `OwnedFd`, drop it to close, and pass `fd.as_raw_fd()` to `ioctl` and `mmap`. `io::mmap::Stream` has no lifetime parameter: write `Stream` for `Stream<'_>` or `Stream<'static>`. Output mmap streams now stream, and `with_buffers` fails on zero buffers.
+- Removes `control`, `Control`, `Device::{query_controls, control, set_control, set_controls}`, and the empty `v4l2::videodev` module. Use the raw `v4l2` ioctl layer for controls.
+- Spells `buffer::Type::VbiCaputre` as `VbiCapture` (still value 4).
+- Returns `io::Result<OwnedFd>` from `v4l2::open` and removes `v4l2::close`: keep the `OwnedFd`, drop it to close, and pass `fd.as_raw_fd()` to `ioctl` and `mmap`.
+- Drops `io::mmap::Stream`'s lifetime parameter: write `Stream` for `Stream<'_>` or `Stream<'static>`. Output mmap streams now stream, and `with_buffers` fails on zero buffers.
 
 ### Auto-trait changes
 
@@ -373,7 +376,7 @@ None.
 
 ### Disposition
 
-- Covered by the Missing notes above: #7459, #9366.
+- Covered by the Missing note above: #10052, #7459, #9366.
 
 ## rs/moq-vaapi (moq-vaapi 0.2.1 -> 0.22.0)
 
