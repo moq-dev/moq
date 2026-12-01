@@ -32,5 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Nightly reruns only the benchmarks it is asked for](/quest/m3/nightly-benchmarks-input.md) - selects benches by the names these add
 - [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) - the other swole bump moq waits on
