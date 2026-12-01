@@ -323,15 +323,48 @@ export function removeRun<R extends Run>(runs: readonly R[], start: bigint, end:
 }
 
 /**
- * Before lite-07: the keys a subscription owes the drops of once its start is lowered from `from` to
- * `start` (undefined for an update lowering none), `last` the last group its ranges name now, if
- * any. Adds the stretch newly asked for, and keeps of what was owed only what the ranges still name,
- * so updates that keep lowering the start below a lower end leave one stretch, not one per update.
- * Updates `owed` in place. Mirrors the Rust `TrackRun::lower_from` and the clip in `TrackRun::update`.
+ * Before lite-07: the keys a subscription owes the drops of once its start is lowered, sorted and
+ * disjoint, looked up one at a time as they go out. Mirrors the Rust `TrackRun::owed`.
  */
-export function oweLowered(owed: Run[], from: bigint, start: bigint | undefined, last: bigint | undefined): void {
-	if (start !== undefined && start < from) insertRun(owed, start, last === undefined ? from : min(from, last + 1n));
-	if (last !== undefined) cutRun(owed, last + 1n, UNBOUNDED);
+export class Owed {
+	/** The keys owed, sorted and disjoint. */
+	readonly runs: Run[] = [];
+	// Where delivery started before its start was first lowered, below which a lowered start owes
+	// drops. Mirrors the Rust `TrackRun::unlowered`.
+	#unlowered?: bigint;
+	// The last group the ranges named at the last update, if any.
+	#last?: bigint;
+
+	/** Owing nothing yet, for ranges naming `last` as their last group, if any. */
+	constructor(last: bigint | undefined) {
+		this.#last = last;
+	}
+
+	/**
+	 * Delivery started at `from` and is lowered to `start`: owe the stretch newly asked for, within
+	 * the last group `last` the ranges name. Mirrors the Rust `TrackRun::lower_from`.
+	 */
+	lower(from: bigint, start: bigint, last: bigint | undefined): void {
+		if (start >= from) return;
+		this.#unlowered ??= from;
+		insertRun(this.runs, start, last === undefined ? from : min(from, last + 1n));
+	}
+
+	/**
+	 * After an update moved the ranges' last group to `last`, delivery starting at `from`: keep owed
+	 * only what the ranges still name, so updates that keep lowering the start below a lower end leave
+	 * one stretch, not one per update, and owe again what a raised end uncovers below where delivery
+	 * first started, which a narrower end cut out. Keys told since are not named twice: only untold
+	 * ones go out. Mirrors the Rust `TrackRun::reopen`.
+	 */
+	update(from: bigint, last: bigint | undefined): void {
+		if (last !== undefined) cutRun(this.runs, last + 1n, UNBOUNDED);
+		const ended = this.#last;
+		this.#last = last;
+		if (ended === undefined || this.#unlowered === undefined) return;
+		const end = last === undefined ? this.#unlowered : min(last + 1n, this.#unlowered);
+		insertRun(this.runs, max(ended + 1n, from), end);
+	}
 }
 
 /** Take `[start, end)` out of sorted, disjoint `runs` in place, each part keeping its run's fields. */

@@ -8423,6 +8423,35 @@ test("a lowered start owes a kept skip inside a route failure", async () => {
 	}
 });
 
+// A lowered start owes a front's reader a skip it kept whole, one run, though the serving copy's route
+// failures lie inside it: what the skip settles covers their keys too. Mirrors the Rust
+// `a_lowered_start_owes_a_kept_skip_whole_across_route_failures`.
+test("a lowered start owes a kept skip whole across route failures", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		ta.producer.skipGroups(0n, 10n);
+		front.serve(b.consume());
+		tb.write(10n);
+		await settle();
+		expect(drain(sub)).toEqual([10n]);
+		hooks.dropTrackGroups(tb.producer, 2n, 3n, { error: new StreamError(0x3 as StreamCode) });
+		hooks.dropTrackGroups(tb.producer, 5n, 6n, { error: new StreamError(0x3 as StreamCode) });
+		const settled = settledDrops(sub, 0n, 10n).map(({ start, end }) => [start, end]);
+		expect(settled).toEqual([[0n, 10n]]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
 // A lowered start walks the many skips a front's reader kept, one lookup each, rather than copying
 // every one left at each step. Mirrors the Rust `a_lowered_start_walks_many_kept_skips`.
 test("a lowered start walks many kept skips", async () => {

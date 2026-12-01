@@ -1890,17 +1890,15 @@ class Reader implements ResumeSource {
 			// The serving copy may never have learned a skip this reader kept, which goes first where
 			// both start, as trySkip reports it first.
 			let held: DropRun;
-			let other: Run | undefined;
 			const kept = skip !== undefined && !(drop && drop.start < skip.start);
 			if (skip && kept) {
-				[held, other, skip] = [{ ...skipHole(), ...skip }, drop, undefined];
+				[held, skip] = [{ ...skipHole(), ...skip }, undefined];
 			} else if (drop) {
-				[held, other, drop] = [{ ...drop }, skip, undefined];
+				// Judged only up to the next skip, so passing a drop that is no verdict never steps over
+				// that skip. The rest is looked up again. A skip goes whole: whatever it returns settles
+				// every key it covers, a drop there included.
+				[held, drop] = [{ ...drop, end: skip ? min(drop.end, skip.start) : drop.end }, undefined];
 			} else return undefined;
-			// Judged only up to where the other begins, or ends where both begin, so neither what this
-			// returns nor what it passes reaches past any of the other: the caller settles everything
-			// below the run returned. The rest is looked up again.
-			if (other) held.end = min(held.end, other.start > held.start ? other.start : other.end);
 			let open: Run | undefined;
 			// Within the reader's window, as trySkip clips it.
 			if (held.skip) {

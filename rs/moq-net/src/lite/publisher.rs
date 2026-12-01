@@ -5918,6 +5918,9 @@ struct TrackRun {
 	/// Before lite-07: the keys a lowered start owes the drops of, looked up one per step; see
 	/// [`Self::lower_from`].
 	owed: rangemap::RangeSet<u64>,
+	/// Before lite-07: where delivery started before its start was first lowered, below which a
+	/// lowered start owes drops; see [`Self::reopen`].
+	unlowered: Option<u64>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6083,6 +6086,7 @@ impl TrackRun {
 			answer,
 			history: VecDeque::new(),
 			owed: rangemap::RangeSet::new(),
+			unlowered: None,
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6149,6 +6153,7 @@ impl TrackRun {
 		}
 		// Read first: the edit moves them.
 		let requested = self.requested.start();
+		let ended = self.requested.end();
 		let widest = (!self.ctx.version.has_ranges()).then(|| self.track.subscription().widest());
 		let edited = match upd.ranges {
 			lite::Applied::Edit {
@@ -6213,11 +6218,7 @@ impl TrackRun {
 		if let Some(start) = lowered {
 			self.lower_from(start);
 		}
-		// Only what the ranges still name stays owed, so updates that keep lowering the start below
-		// a lower end leave one stretch owed rather than one per update.
-		if let Some(end) = self.requested.end() {
-			self.owed.remove(end..u64::MAX);
-		}
+		self.reopen(ended);
 		if let Some(widest) = widest {
 			self.name_history(widest);
 		}
@@ -6328,9 +6329,31 @@ impl TrackRun {
 			return;
 		}
 		let owed = group..(*from).min(self.requested.end().unwrap_or(u64::MAX));
+		self.unlowered.get_or_insert(*from);
 		*from = group;
 		if !owed.is_empty() {
 			self.owed.insert(owed);
+		}
+	}
+
+	/// Before lite-07, after an update that moved the ranges' end from `ended`: keep owed only what
+	/// the ranges still name, so updates that keep lowering the start below a lower end leave one
+	/// stretch owed rather than one per update, and owe again what a raised end uncovers below
+	/// where delivery first started, which a narrower end cut out. Keys told since go out no
+	/// twice: [`Self::name_owed`] names only what is untold.
+	fn reopen(&mut self, ended: Option<u64>) {
+		let end = self.requested.end();
+		if let Some(end) = end {
+			self.owed.remove(end..u64::MAX);
+		}
+		let (Some(unlowered), Some(ended), Answer::Single(Single::Started(from))) =
+			(self.unlowered, ended, &self.answer)
+		else {
+			return;
+		};
+		let reopened = ended.max(*from)..end.unwrap_or(u64::MAX).min(unlowered);
+		if !reopened.is_empty() {
+			self.owed.insert(reopened);
 		}
 	}
 
@@ -14237,6 +14260,16 @@ mod serve_group_test {
 
 		/// [`Self::update`], up to the last group `end` when given.
 		fn update_to(&mut self, start: Option<u64>, end: Option<u64>, max: u64) -> usize {
+			self.restate(start, end, max);
+			let mut steps = 0;
+			while self.run.poll_step(&mut self.writer, &kio::Waiter::noop()).is_ready() {
+				steps += 1;
+			}
+			steps
+		}
+
+		/// Restate the subscription as [`Self::update_to`] does, without serving.
+		fn restate(&mut self, start: Option<u64>, end: Option<u64>, max: u64) {
 			self.run.replace(lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,
@@ -14244,11 +14277,6 @@ mod serve_group_test {
 				max_delay: Some(Duration::from_millis(max)),
 				ranges: vec![lite::Range::span(start, 0, end, None)],
 			});
-			let mut steps = 0;
-			while self.run.poll_step(&mut self.writer, &kio::Waiter::noop()).is_ready() {
-				steps += 1;
-			}
-			steps
 		}
 
 		/// Every drop named since the join, as its first and last group.
@@ -14358,6 +14386,29 @@ mod serve_group_test {
 		}
 	}
 
+	/// A group a wider budget re-offers lowers the start, owing the gaps above it. An update ending
+	/// the subscription at that group cuts them out, and one restoring the end owes them again,
+	/// though it moves no start: a front's skip poll reports a kept skip once, so the scan may
+	/// never name what was cut out.
+	#[kio::test]
+	async fn a_restored_end_owes_what_a_narrower_one_cut_out() {
+		let mut join = GappedJoin::new(Version::Lite06, false).await;
+		let start = join.start;
+		join.restate(None, None, 200);
+		while join.run.owed.is_empty() {
+			assert!(
+				join.run.poll_step(&mut join.writer, &kio::Waiter::noop()).is_ready(),
+				"a re-offered group"
+			);
+		}
+		let served = join.run.owed.iter().next().expect("owed").start;
+		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..start)]);
+		join.restate(None, Some(served), 200);
+		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..served + 1)]);
+		join.restate(None, None, 200);
+		assert_eq!(join.run.owed.iter().collect::<Vec<_>>(), [&(served..start)]);
+	}
+
 	/// Updates that keep lowering the start, each ending the subscription below the last start,
 	/// keep one stretch owed while the subscriber withholds credit, not one per update.
 	#[kio::test]
@@ -14365,13 +14416,7 @@ mod serve_group_test {
 		let mut join = GappedJoin::new(Version::Lite06, false).await;
 		for step in 1..=10 {
 			let start = join.start - 20 * step;
-			join.run.replace(lite::SubscribeUpdate {
-				wanted_group: None,
-				order: crate::track::Order::Descending,
-				priority: 1,
-				max_delay: Some(Duration::from_millis(100)),
-				ranges: vec![lite::Range::span(Some(start), 0, Some(start), None)],
-			});
+			join.restate(Some(start), Some(start), 100);
 			assert_eq!(join.run.owed.iter().count(), 1, "start {start}: {:?}", join.run.owed);
 		}
 	}

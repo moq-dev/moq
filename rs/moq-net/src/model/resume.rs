@@ -4015,26 +4015,22 @@ impl Reader {
 			}
 			// The serving copy may never have learned a skip this reader kept, which goes first
 			// where both start, as the skip poll reports it first.
-			let (kept, other) = match (&skip, &drop) {
+			let kept = match (&skip, &drop) {
 				(None, None) => return None,
-				(Some(skip), Some((drop, _))) if drop.start < skip.start => (false, Some(skip.clone())),
-				(Some(_), Some((drop, _))) => (true, Some(drop.clone())),
-				(skip, _) => (skip.is_some(), None),
+				(Some(skip), Some((drop, _))) => drop.start >= skip.start,
+				(skip, _) => skip.is_some(),
 			};
-			let (mut held, hole) = match kept {
+			let (held, hole) = match kept {
 				true => (skip.take().expect("chosen"), track::Hole::Skip),
-				false => drop.take().expect("chosen"),
+				// Judged only up to the next skip, so passing a drop that is no verdict never steps
+				// over that skip. The rest is looked up again. A skip goes whole: whatever it returns
+				// settles every key it covers, a drop there included.
+				false => {
+					let (mut held, hole) = drop.take().expect("chosen");
+					held.end = held.end.min(skip.as_ref().map_or(u64::MAX, |skip| skip.start));
+					(held, hole)
+				}
 			};
-			// Judged only up to where the other begins, or ends where both begin, so neither what
-			// this returns nor what it passes reaches past any of the other: the caller settles
-			// everything below the run returned. The rest is looked up again.
-			if let Some(other) = other {
-				held.end = held.end.min(if other.start > held.start {
-					other.start
-				} else {
-					other.end
-				});
-			}
 			let open = match &hole {
 				// Within the reader's window, as the skip poll clips it.
 				track::Hole::Skip => {
@@ -9079,6 +9075,28 @@ mod test {
 			.map(|(run, _)| run)
 			.collect();
 		assert_eq!(skipped, [2..3]);
+	}
+
+	/// A lowered start owes a front's reader a skip it kept whole, one run, though the serving
+	/// copy's route failures lie inside it: what the skip settles covers their keys too.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_lowered_start_owes_a_kept_skip_whole_across_route_failures() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		a.skip_groups(0..10);
+		let b = wire_copy();
+		routes.serve(b.consume());
+		write(&b, 10);
+		assert_eq!(drain(&mut sub, false), [10]);
+		b.drop_groups(2..3, StreamError::from_code(0x3));
+		b.drop_groups(5..6, StreamError::from_code(0x3));
+		let settled: Vec<_> = (settled_drops(&sub, 0..10).into_iter()).map(|(run, _)| run).collect();
+		assert_eq!(settled, [0..10]);
 	}
 
 	/// A lowered start walks the many skips a front's reader kept, one lookup each, rather than

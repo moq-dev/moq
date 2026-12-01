@@ -11,7 +11,7 @@ import { fromTransport, ProtocolViolation, SessionCode, StreamCode, StreamError,
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks, NO_MAX_DELAY, oweLowered, staleHole } from "../internal.ts";
+import { hooks, NO_MAX_DELAY, Owed, staleHole } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
@@ -4324,14 +4324,28 @@ for (const routed of [false, true, "nested"] as const) {
 // stretch owed while the subscriber withholds credit, not one per update. Mirrors the Rust
 // `lowering_updates_owe_one_stretch`.
 test("lowering updates owe one stretch", () => {
-	const owed: { start: bigint; end: bigint }[] = [];
+	const owed = new Owed(undefined);
 	let from = 1000n;
 	for (let step = 1n; step <= 10n; step++) {
 		const start = from - 20n;
-		oweLowered(owed, from, start, start);
+		owed.lower(from, start, start);
+		owed.update(start, start);
 		from = start;
-		expect(owed).toEqual([{ start, end: start + 1n }]);
+		expect(owed.runs).toEqual([{ start, end: start + 1n }]);
 	}
+});
+
+// A start lowered from 880 to a re-offered group at 860 owes the gaps above it. An update ending the
+// subscription at that group cuts them out, and one restoring the end owes them again, though it moves
+// no start. Mirrors the Rust `a_restored_end_owes_what_a_narrower_one_cut_out`.
+test("a restored end owes what a narrower one cut out", () => {
+	const owed = new Owed(undefined);
+	owed.lower(880n, 860n, undefined);
+	expect(owed.runs).toEqual([{ start: 860n, end: 880n }]);
+	owed.update(860n, 860n);
+	expect(owed.runs).toEqual([{ start: 860n, end: 861n }]);
+	owed.update(860n, undefined);
+	expect(owed.runs).toEqual([{ start: 860n, end: 880n }]);
 });
 
 // A drop learned after the start resolved, reaching up to it, is named as the join names that run:
