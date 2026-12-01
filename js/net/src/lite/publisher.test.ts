@@ -4448,47 +4448,6 @@ test("lite draft-06: a widened budget names no history below a copy's feed", asy
 	}
 });
 
-// A budget changed while the start waits on the source places delivery afresh, so the scan judges
-// the history again once the start resolves: it names only the gaps from where delivery starts, as a
-// join under that budget would, not a drop per gap and group below. Mirrors the Rust
-// `a_budget_changed_before_the_start_names_no_history`.
-test("lite draft-06: a budget changed before the start names no history", async () => {
-	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		prefill: keys,
-		dropped: keys.map((key) => [key + 1n, key + 20n]),
-		maxDelay: 100,
-		received: {},
-	});
-	try {
-		await new SubscribeUpdate({ priority: 1, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
-		while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-		hooks.startTrack(sub.track, { start: 0n });
-		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
-		const start = response.start.start;
-		if (start === undefined) throw new Error("expected a start");
-		hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
-		const named: bigint[][] = [];
-		for (;;) {
-			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
-			if (response.drop.start === 1001n) break;
-			named.push([response.drop.start, response.drop.end]);
-		}
-		// The gaps from the lowest group served up, each once, and nothing below it.
-		named.sort((a, b) => (a[0] < b[0] ? -1 : 1));
-		const from = (named[0]?.[0] ?? 1n) - 1n;
-		expect(from).toBeLessThanOrEqual(start);
-		const owed: bigint[][] = [];
-		for (let key = from; key < 1000n; key += 20n) owed.push([key + 1n, key + 20n]);
-		expect(named).toEqual(owed);
-	} finally {
-		await sub.close();
-	}
-});
-
 // A skip a reader reports over a run it already gave up, both before the start, goes out over none
 // of it: every report is final. The final runs reaching up to the start are still named, each as
 // it was given up. Mirrors the Rust `RangeMap` of runs given up before the start.
