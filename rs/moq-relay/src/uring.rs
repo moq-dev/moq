@@ -1227,9 +1227,12 @@ mod tests {
 		client.bind = Some("127.0.0.1:0".parse().unwrap());
 		let client = client.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("moql://127.0.0.1:{port}/pause").parse().unwrap();
-		let served = tokio::spawn(client.clone().connect(url.clone()));
+		let served = tokio::spawn({
+			let (client, url) = (client.clone(), url.clone());
+			async move { client.connect(url).await }
+		});
 		let first = admissions.next().await.unwrap();
-		let stalled = tokio::spawn(client.connect(url));
+		let stalled = tokio::spawn(async move { client.connect(url).await });
 		let mut second = admissions.next().await.unwrap();
 
 		let window = std::time::Duration::from_secs(1);
