@@ -21,7 +21,6 @@ Decided 2026-11-30 (maintainer, on [moq-dev/moq#10053](https://github.com/moq-de
   accepted: the swap to the published ktmp closes it.
 - kodecs publishing is on hold
   ([moq-dev/kodecs#11](https://github.com/moq-dev/kodecs/pull/11#issuecomment-7293532000)),
-  recorded as a maintainer comment there.
   so ktmp 0.1.0 waits for the maintainer to lift it.
 
 [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053) moved the
