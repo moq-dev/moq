@@ -87,8 +87,8 @@ pub(crate) enum ConnectionEvent {
 	Rebind,
 }
 
-fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> moq_sock::udp::Transmit<'a> {
-	moq_sock::udp::Transmit {
+fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> kuic_sock::udp::Transmit<'a> {
+	kuic_sock::udp::Transmit {
 		destination: t.remote,
 		ecn: t.ecn.map(udp_ecn),
 		contents: buffer,
@@ -97,11 +97,11 @@ fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> moq_sock::udp::Transmit<'
 	}
 }
 
-fn udp_ecn(ecn: EcnCodepoint) -> moq_sock::udp::EcnCodepoint {
+fn udp_ecn(ecn: EcnCodepoint) -> kuic_sock::udp::EcnCodepoint {
 	match ecn {
-		EcnCodepoint::Ect0 => moq_sock::udp::EcnCodepoint::Ect0,
-		EcnCodepoint::Ect1 => moq_sock::udp::EcnCodepoint::Ect1,
-		EcnCodepoint::Ce => moq_sock::udp::EcnCodepoint::Ce,
+		EcnCodepoint::Ect0 => kuic_sock::udp::EcnCodepoint::Ect0,
+		EcnCodepoint::Ect1 => kuic_sock::udp::EcnCodepoint::Ect1,
+		EcnCodepoint::Ce => kuic_sock::udp::EcnCodepoint::Ce,
 	}
 }
 

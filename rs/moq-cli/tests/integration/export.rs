@@ -96,7 +96,7 @@ async fn relay() -> Relay {
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
-		.chain(moq_net::Versions::all().iter().copied())
+		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let relay = moq_relay::Relay::load(config).await.expect("test relay");
@@ -566,7 +566,7 @@ async fn the_same_identity_within_the_follow_continues() {
 	let old = relay.origin.request("demo", None).await.unwrap();
 	assert_eq!(old.info().identity.as_ref(), Some(&identity));
 	let clock = catalog.snapshot().sync.clock;
-	connection.abort(moq_net::Error::Cancel);
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	connection.closed().await.unwrap();
 	kio::clock::timeout(TIMEOUT, old.closed())
 		.await

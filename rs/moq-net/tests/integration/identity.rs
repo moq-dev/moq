@@ -155,8 +155,12 @@ async fn next_hop_lost(version: &str) {
 		panic!("{version}: the standby route changed the preferred one: {event:?}");
 	}
 
-	first_hop.server.abort(moq_net::Error::Cancel);
-	first_hop.client.abort(moq_net::Error::Cancel);
+	first_hop
+		.server
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	first_hop
+		.client
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let event = kio::clock::timeout(Duration::from_secs(10), announced.next()).await;
 	match version.to_string().as_str() {
 		// The relay already serves the claim through both neighbors, so the standby

@@ -157,8 +157,8 @@ async fn main() -> anyhow::Result<()> {
 							count += 1;
 						}
 					}
-					moq_mux::container::Read::Gap { .. } => anyhow::bail!("gap in finished tail"),
 					moq_mux::container::Read::End { .. } => {}
+					other => anyhow::bail!("unexpected read in finished tail: {other:?}"),
 				}
 			}
 			ensure!(count == args.frames, "wrong finished tail: {count} frames");

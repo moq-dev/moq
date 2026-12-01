@@ -99,7 +99,7 @@ impl Chain {
 		for key in 0..GROUPS {
 			let group = self
 				.source
-				.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
+				.append_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -332,7 +332,7 @@ async fn wider_newcomers_after_the_first_pull_nothing_upstream() {
 	let source = broadcast.broadcast().create_track("video", timed()).unwrap();
 	for key in 0..GROUPS {
 		let group = source
-			.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
+			.append_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -390,7 +390,7 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 		route.announce().unwrap();
 		for key in 0..GROUPS {
 			let group = source
-				.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
+				.append_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}

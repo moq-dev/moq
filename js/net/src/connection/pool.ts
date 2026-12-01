@@ -101,10 +101,10 @@ export interface ConnectionProps {
 
 	/**
 	 * Maximum time for each connection attempt, the dial and the MoQ handshake (default:
-	 * 30000ms; `0` waits forever). An attempt that outlives it is retried like any other
+	 * 30 s; `null` waits forever). An attempt that outlives it is retried like any other
 	 * failure. The same bound as the `timeout` option of {@link Connection.connect}.
 	 */
-	timeout?: Duration;
+	timeout?: Duration | null;
 
 	/**
 	 * How to react to the relay's GOAWAY; an unset field uses its default. Every connection

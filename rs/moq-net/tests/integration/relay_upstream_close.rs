@@ -173,7 +173,7 @@ async fn round(name: &str, end: End) -> Vec<Outcome> {
 			// Simulated time advances only once every task is idle: the relay has read
 			// everything the unheld upstream hop carried.
 			kio::clock::sleep(Duration::from_millis(100)).await;
-			upstream.server.abort(Error::Cancel);
+			upstream.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 	drop((tracks, broadcast, publisher, upstream));

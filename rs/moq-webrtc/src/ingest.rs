@@ -48,7 +48,7 @@ impl IngestSink {
 /// aborts its tracks instead of leaving them unfinished. A finished or aborted sink has nothing left.
 impl Drop for IngestSink {
 	fn drop(&mut self) {
-		session::MediaSink::abort(self, moq_net::Error::Cancel);
+		session::MediaSink::abort(self, moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 }
 
@@ -300,6 +300,9 @@ mod tests {
 
 		drop(sink);
 		drop(catalog);
-		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			track.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 	}
 }

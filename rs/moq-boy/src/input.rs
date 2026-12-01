@@ -219,7 +219,7 @@ mod tests {
 	/// An origin whose viewer broadcasts the handler reads, as the emulator scopes it.
 	fn setup() -> (moq_net::origin::Producer, tokio::sync::mpsc::Receiver<Command>) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		let consumer = origin.consume();
 		tokio::spawn(async move { handle_viewers(&consumer, &tx).await });
@@ -439,7 +439,7 @@ mod tests {
 			.await
 			.expect("never asked")
 			.expect("the claim closed")
-			.reject(moq_net::Error::NotFound);
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 
 		let mut viewer = Viewer::new(&origin, "alice");

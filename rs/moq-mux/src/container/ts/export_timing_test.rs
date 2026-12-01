@@ -289,7 +289,7 @@ impl Live {
 					}
 				}
 				if keyframe {
-					self.group = Some(Lazy::appending(&self.video));
+					self.group = Some(Lazy::new(&self.video));
 				}
 				if stall(tick) {
 					self.stalling = true;
@@ -369,7 +369,7 @@ impl Live {
 			self.send_audio();
 		}
 		self.audio_index = end;
-		let mut group = Lazy::appending(&self.video);
+		let mut group = Lazy::new(&self.video);
 		for frame in newer {
 			write_video(&mut group, frame);
 		}
@@ -1102,7 +1102,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				live.group.take().unwrap().finish().unwrap();
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
-				let mut marker = Lazy::appending(&live.video);
+				let mut marker = Lazy::new(&live.video);
 				HangWire::legacy(crate::container::Kind::Video)
 					.write(
 						&mut marker.writer(),

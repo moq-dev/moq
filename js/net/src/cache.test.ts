@@ -107,7 +107,7 @@ test("the sweep forgets runs past the idle window", async () => {
 		hooks.receiveTrack(producer);
 		// A local track keeps what it skipped above its newest group, which its end relies on.
 		const local = pooled(pool, "local");
-		local.skipGroups(5n, 10n);
+		hooks.skipTrackGroups(local, 5n, 10n);
 		hooks.dropTrackGroups(producer, 0n, 1n, old());
 		hooks.dropTrackGroups(producer, 2n, 3n, old());
 		await clock.advance(500);
@@ -131,8 +131,8 @@ test("a kept local skip expires once the edge passes it or the track closes", as
 		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
 		const passed = pooled(pool);
 		const closed = pooled(pool, "closed");
-		passed.skipGroups(0n, 10n);
-		closed.skipGroups(0n, 10n);
+		passed.skipTo(10n);
+		closed.skipTo(10n);
 		await clock.advance(3_000);
 		expect(dropsHeld(passed)).toEqual([0n]);
 		expect(dropsHeld(closed)).toEqual([0n]);

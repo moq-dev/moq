@@ -5,7 +5,7 @@
 //! an older relay answers, the new one takes every listening socket the old one
 //! holds by file descriptor instead of binding its own: nothing queued on them is
 //! lost, and the QUIC port's reuseport group keeps the numbering its connection IDs
-//! name (see [`moq_sock::shard`]). The new relay then serves, takes every new QUIC
+//! name (see [`kuic_sock::shard`]). The new relay then serves, takes every new QUIC
 //! handshake, and tells the old one, which stops accepting and drains: each session
 //! gets a GOAWAY and stays until it leaves or the drain deadline passes. A cluster
 //! peer that redials (see [`moq_tokio::Restart::Handoff`]) reaches the new relay, so the
@@ -26,7 +26,7 @@
 //! # Protocol
 //!
 //! Over the stream socket, the old relay sends a big-endian `u32` length and a JSON
-//! hello, then one byte per batch of at most [`moq_sock::fd::MAX`] descriptors,
+//! hello, then one byte per batch of at most [`kuic_sock::fd::MAX`] descriptors,
 //! each batch attached to its byte, in the order the hello lists them. The new relay
 //! answers with one byte once it serves, and both hold the connection open: its end
 //! is how each learns the other exited. Both check that the peer runs as the same
@@ -186,7 +186,7 @@ mod imp {
 	use std::path::{Path, PathBuf};
 
 	use anyhow::Context;
-	use moq_sock::shard;
+	use kuic_sock::shard;
 	use tokio::io::Interest;
 	use tokio::net::UnixStream;
 
@@ -614,7 +614,7 @@ mod imp {
 				.iter()
 				.flat_map(|(_, fds)| fds.iter().map(AsFd::as_fd))
 				.collect();
-			for batch in fds.chunks(moq_sock::fd::MAX) {
+			for batch in fds.chunks(kuic_sock::fd::MAX) {
 				send(stream, &[BATCH], batch).await?;
 			}
 			tracing::info!(sockets = fds.len(), "handed every socket to the relay taking over");
@@ -666,7 +666,7 @@ mod imp {
 		}
 
 		let total: usize = hello.sockets.iter().map(|entry| entry.fds).sum();
-		let batches = total.div_ceil(moq_sock::fd::MAX);
+		let batches = total.div_ceil(kuic_sock::fd::MAX);
 		while data.len() < batches || fds.len() < total {
 			anyhow::ensure!(
 				recv(stream, &mut data, &mut fds).await? > 0,
@@ -682,7 +682,7 @@ mod imp {
 	async fn send(stream: &UnixStream, mut data: &[u8], mut fds: &[BorrowedFd<'_>]) -> io::Result<()> {
 		while !data.is_empty() {
 			stream.writable().await?;
-			match stream.try_io(Interest::WRITABLE, || moq_sock::fd::send(stream.as_fd(), data, fds)) {
+			match stream.try_io(Interest::WRITABLE, || kuic_sock::fd::send(stream.as_fd(), data, fds)) {
 				Ok(sent) => {
 					data = &data[sent..];
 					fds = &[];
@@ -700,7 +700,9 @@ mod imp {
 		let mut buf = [0; 4096];
 		loop {
 			stream.readable().await?;
-			match stream.try_io(Interest::READABLE, || moq_sock::fd::recv(stream.as_fd(), &mut buf, fds)) {
+			match stream.try_io(Interest::READABLE, || {
+				kuic_sock::fd::recv(stream.as_fd(), &mut buf, fds)
+			}) {
 				Ok(read) => {
 					data.extend_from_slice(&buf[..read]);
 					return Ok(read);

@@ -35,6 +35,7 @@ import {
 	type FillStarts,
 	type FoldTerms,
 	finalKey,
+	givenHole,
 	groupBounds,
 	type Held,
 	type Hole,
@@ -1593,6 +1594,10 @@ export class Producer {
 	#produced: Run[] = [];
 	// One past the last append: every key below it arrived, was given up, or was skipped.
 	#appended?: bigint;
+	// The span of keys at or above `#appended` this track's own publisher dropped through a fill,
+	// kept as one span so readers asking disjoint keys cost no state: settling reports what in it
+	// nothing produced or gave up not found rather than skipped. Mirrors the Rust `dropped_span`.
+	#droppedSpan?: Run;
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
 	#meta = false;
@@ -1618,7 +1623,11 @@ export class Producer {
 				return this.#createGroup(key, 0, { fetched: true });
 			},
 			drop: (start, end, hole) => {
-				this.#drop(start, end, hole);
+				// A drop the publisher's own fill gave is never later called a skip, even once the
+				// cache forgets it.
+				for (const run of this.#drop(start, end, hole)) {
+					if (hole.stale === undefined) this.#recordLost(run.start, run.end);
+				}
 			},
 			holds: (key) => {
 				const entry = this.#cached.get(key);
@@ -1628,6 +1637,25 @@ export class Producer {
 			cached: (key) => this.#cached.get(key)?.group,
 			closed: () => this.#state.closed.peek() !== undefined,
 			released: this.#state.closed,
+			createGroup: (frame) => this.#create(frame),
+			createFrame: (info) => {
+				this.#checkFirst(info.size);
+				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
+				return opened(group, () => group.createFrame(info));
+			},
+			dropGroups: (start, end, error) => {
+				const hole = givenHole(error);
+				if (hole.skip) {
+					this.#skipReceived(start, end);
+					return;
+				}
+				this.#keepSettled(start, end);
+				this.#drop(start, end, hole, true);
+			},
+			skipGroups: (start, end) => {
+				this.#skipReceived(start, end);
+			},
+			skipUnclaimed: (taken) => this.#skipUnclaimed(taken),
 		});
 		this.#account = this.#openAccount(new cache.Pool({ expiry: cache.DEFAULT_EXPIRY }));
 	}
@@ -1933,6 +1961,7 @@ export class Producer {
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end);
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
+		hooks.createGroup = (producer, frame) => producer.#create(frame);
 		hooks.appendEmpty = (producer, start) => producer.#appendAt(producer.#keyOf(start));
 		hooks.supersedeStale = (producer) => {
 			const held = producer.#state.drops.all.filter((run) => run.stale !== undefined);
@@ -2311,6 +2340,10 @@ export class Producer {
 	 * uncached group fails with `NotFound`. A reader only asks for what its budget still wants,
 	 * so a reader at the live edge never asks. The track stays one track: answered groups land
 	 * in its cache, and every reader of it sees them.
+	 *
+	 * A handle is also the only way to create a group below the newest one
+	 * ({@link Requests.createGroup}), so the last one closing skips every start below the newest
+	 * group this producer never produced, except those a fill already handed out still answers.
 	 */
 	requests(): Requests {
 		return requestsOf(this.#fills);
@@ -2983,7 +3016,7 @@ export class Producer {
 		if (info === undefined && start.scale !== undefined)
 			throw new Error("a timed group start needs the track's timescale: accept() it first");
 		const rescaled = info === undefined ? start : rescale(info, start);
-		return rescaled.key ?? BigInt(rescaled.value);
+		return BigInt(rescaled.value);
 	}
 
 	// A new group of this track: a metadata copy's holds each frame's header alone.
@@ -3027,11 +3060,12 @@ export class Producer {
 	 * {@link TimestampMismatch}, like a rewound frame, before any group exists.
 	 *
 	 * Appending says the producer will not go back, so it skips every start below the new group
-	 * that it never produced, from just past its previous append (before the first, from the
-	 * lowest group it created, or from 0 when it creates the track's first group), as
-	 * {@link skipGroups} would, replacing any drop there:
-	 * consecutive appends name the span between their starts. Those starts are then final:
-	 * creating one throws {@link Skipped}.
+	 * that it never produced or dropped, from just past its previous append, {@link skipTo}, or
+	 * {@link dropTo} (from 0 before the first, even after {@link Requests.createGroup}), as
+	 * {@link skipTo} would: consecutive appends name the span between their starts. A drop given
+	 * there stays a drop. The skipped starts are then final: creating one throws {@link Skipped}.
+	 * Appending below an earlier {@link skipTo} or {@link dropTo} throws {@link TimestampMismatch}
+	 * (or {@link Skipped} at a skipped start).
 	 *
 	 * The same broadcast, track, and group start always name the same content, and nothing
 	 * checks it: the broadcast remembers nothing of an earlier producer of the name. A recreated
@@ -3076,6 +3110,8 @@ export class Producer {
 		if (key < this.#received) throw new TimestampMismatch();
 		this.#writable(key);
 		this.#refuseSkipped(key);
+		// Below a head `dropTo` settled: the producer said it will not go back.
+		if (this.#appended !== undefined && key < this.#appended) throw new TimestampMismatch();
 		const group = this.#newGroup(key);
 		this.#bind(group);
 		this.#cap(group);
@@ -3086,27 +3122,42 @@ export class Producer {
 	}
 
 	/**
-	 * Declare that this producer will never produce `[start, end)`: none will arrive, so a reader
-	 * waiting on one moves past it, the declared end does not wait for them, and a relay serving
-	 * this track forwards the skip (lite-07 SUBSCRIBE_SKIP). Unlike a drop, it ends no reader.
+	 * Declare that this producer will never produce a group below `end` it has not already: a gap
+	 * appended at the head, as {@link appendGroup} at `end` would leave below its group, from just
+	 * past its previous append or skip (from 0 before the first). Readers waiting on those starts
+	 * move past them, the declared end does not wait for them, and a relay serving this track
+	 * forwards the skip (lite-07 SUBSCRIBE_SKIP). Unlike a drop, it ends no reader. A group created
+	 * at or past `end` stays produced. Mirrors the Rust `skip_to`.
 	 *
-	 * This and {@link appendGroup} are the only sources of a skip: a gap between created groups
-	 * says nothing, since groups may be created out of order, so only the producer knows a
-	 * key will never exist. A skip is final: creating a group at a skipped key throws
-	 * {@link Skipped}, and a later drop of it is ignored.
-	 *
-	 * A skip replaces any drop of the same keys, whatever its error: a reader the drop
-	 * already ended stays ended, and every later reader and relay sees the skip. A group already
-	 * cached keeps what it is, since it was produced after all. Mirrors the Rust `skip_groups`.
+	 * A skip is final: creating a group at a skipped start throws {@link Skipped}, and a later drop
+	 * of it is ignored. A start this producer already dropped stays dropped. An `end` at or below an
+	 * earlier append, skip, or drop skips nothing; {@link Requests.skipGroups} skips at any start.
 	 */
-	skipGroups(start: bigint, end: bigint): void {
-		checkKey(start);
+	skipTo(end: bigint): void {
 		checkEnd(end);
-		this.#skipReceived(start, end);
+		if (this.#state.closed.peek() !== undefined) return;
+		this.#settleHead(end, skipHole());
 	}
 
-	// `skipGroups`, returning the cached keys it left alone: a skip naming a group that
-	// arrived contradicts it, which a subscriber reports.
+	/**
+	 * Declare that this producer no longer has any group below `end` it has not produced: each is
+	 * dropped with `error` at the head, the counterpart of {@link skipTo} (lite-07 SUBSCRIBE_DROP).
+	 * Unlike a skip it says nothing of whether the group ever existed, so a relay still caching one
+	 * keeps serving it. A publisher re-created under a track name an earlier one used drops below
+	 * its first group this way. A drop is not final: a {@link Requests} handle may create the start
+	 * again. Appends then skip only from `end`, and one below it throws {@link TimestampMismatch}.
+	 * A start already skipped or dropped keeps its verdict, and an `end` at or below an earlier
+	 * append, skip, or drop drops nothing. The reserved `StreamCode.Skip` code skips
+	 * instead, as {@link skipTo} does. Mirrors the Rust `drop_to`.
+	 */
+	dropTo(end: bigint, error: Error): void {
+		checkEnd(end);
+		if (this.#state.closed.peek() !== undefined) return;
+		this.#settleHead(end, givenHole(error));
+	}
+
+	// Skip any `[start, end)`, returning the cached keys it left alone: a skip naming a group
+	// that arrived contradicts it, which a subscriber reports.
 	#skipReceived(start: bigint, end: bigint): Run[] {
 		if (this.#state.closed.peek() !== undefined) return [];
 		const cached: Run[] = [];
@@ -3129,30 +3180,92 @@ export class Producer {
 
 	// Record a key this track's own publisher produced, for the next append to skip around.
 	#produce(key: bigint): void {
-		if (this.#wire || (this.#appended !== undefined && key < this.#appended)) return;
-		insertRun(this.#produced, key, key + 1n);
+		this.#keepSettled(key, key + 1n);
 	}
 
-	// Settle an append at `key`: skip every key below it this track's own publisher
-	// never produced, from just past its previous append (before the first, from the lowest it
-	// produced, or 0 when the append is its own track's first group), since appending says it will
-	// not go back. The skip replaces a drop given there, as `skipGroups` does. From 0, a reader
-	// asking from the oldest group of a time-keyed track never waits on keys below its first
-	// group's wall-clock start.
+	// Record `[start, end)` this track's own publisher produced or dropped, so a later append,
+	// skip, or closed handle never skips it, even once the cache forgets the drop.
+	#keepSettled(start: bigint, end: bigint): void {
+		if (this.#wire) return;
+		const from = this.#appended !== undefined && start < this.#appended ? this.#appended : start;
+		if (from < end) insertRun(this.#produced, from, end);
+	}
+
+	// Settle an append at `key`: skip what below it this track's own publisher never produced or
+	// dropped, as {@link skipTo} does, since appending says it will not go back. From 0, a reader asking from the
+	// oldest group of a time-keyed track never waits on keys below its first group's wall-clock start.
 	#settleAppend(key: bigint): void {
-		// The append's own group may be in `#produced` already, so only one below it counts.
-		// A received copy records nothing it produced, so it skips below no first group.
-		const first = this.#produced[0]?.start;
-		const from = this.#appended ?? (first !== undefined && first < key ? first : this.#wire ? undefined : 0n);
-		if (from !== undefined && from < key) {
-			const kept = [...this.#produced];
-			for (const cached of this.#cached.keys()) {
-				if (cached >= from && cached < key) insertRun(kept, cached, cached + 1n);
-			}
-			this.#skipGaps(kept, from, key);
-		}
-		this.#produced = [];
+		// The append's own group is among the produced already.
+		this.#settleHead(key, skipHole());
 		this.#appended = key + 1n;
+		this.#produced = removeRun(this.#produced, 0n, key + 1n);
+	}
+
+	// Give up with `hole` every key below `end` this track's own publisher never produced, skipped,
+	// or dropped, from just past its previous append, skip, or drop (or 0 before the first, even
+	// when groups were created earlier). A drop given there keeps its verdict. A group created at or
+	// past `end` stays produced, for an append that must pass it. Mirrors the Rust
+	// `TrackState::settle_head`.
+	#settleHead(end: bigint, hole: Hole): void {
+		// A received copy records nothing it produced, so it settles nothing before its first append.
+		const from = this.#appended ?? (this.#wire ? undefined : 0n);
+		if (from === undefined || from >= end) return;
+		const kept = this.#kept(from, end);
+		for (const run of this.#state.drops.overlapping(from, end)) insertRun(kept, run.start, run.end);
+		for (const gap of runGaps(kept, from, end)) this.#settleRun(gap.start, gap.end, hole);
+		this.#produced = removeRun(this.#produced, 0n, end);
+		this.#appended = end;
+		const span = this.#droppedSpan;
+		if (span) this.#droppedSpan = span.end > end ? { start: max(span.start, end), end: span.end } : undefined;
+	}
+
+	// Give up `[start, end)` with `hole`, except inside `#droppedSpan`, where it is a not-found
+	// drop whatever `hole` says. Mirrors the Rust `TrackState::settle_run`.
+	#settleRun(start: bigint, end: bigint, hole: Hole): void {
+		const span = this.#droppedSpan;
+		const lost = span ? { start: max(span.start, start), end: min(span.end, end) } : undefined;
+		if (lost === undefined || lost.start >= lost.end) {
+			this.#drop(start, end, hole);
+			return;
+		}
+		this.#drop(start, lost.start, hole);
+		this.#drop(lost.start, lost.end, { error: new StreamError(StreamCode.NotFound, { message: "group dropped" }) });
+		this.#drop(lost.end, end, hole);
+	}
+
+	// Widen `#droppedSpan` over `[start, end)`, which this track's own publisher dropped through a
+	// fill. Mirrors the Rust `TrackState::record_lost`.
+	#recordLost(start: bigint, end: bigint): void {
+		if (this.#wire) return;
+		const from = this.#appended !== undefined && start < this.#appended ? this.#appended : start;
+		if (from >= end) return;
+		const span = this.#droppedSpan;
+		this.#droppedSpan = span ? { start: min(span.start, from), end: max(span.end, end) } : { start: from, end };
+	}
+
+	// The keys of `[from, end)` this track's own publisher produced, or still caches.
+	#kept(from: bigint, end: bigint): Run[] {
+		const kept = [...this.#produced];
+		for (const cached of this.#cached.keys()) {
+			if (cached >= from && cached < end) insertRun(kept, cached, cached + 1n);
+		}
+		return kept;
+	}
+
+	// Once no {@link Requests} handle is left to create them, skip the keys below the newest group
+	// this track's own publisher never produced, skipped, or gave up, from just past its previous
+	// append or skip (or 0), except `taken`, which a fill already handed out still answers: its
+	// close does this again. A declared end changes nothing: no writer is left to create below the
+	// newest group. Mirrors the Rust `TrackState::skip_unclaimed`.
+	#skipUnclaimed(taken: readonly Run[]): void {
+		if (this.#copy || this.#state.closed.peek() !== undefined) return;
+		const from = this.#appended ?? 0n;
+		const newest = this.#received - 1n;
+		if (from >= newest) return;
+		const kept = this.#kept(from, newest);
+		for (const run of taken) insertRun(kept, run.start, run.end);
+		for (const run of this.#state.drops.overlapping(from, newest)) insertRun(kept, run.start, run.end);
+		for (const gap of runGaps(kept, from, newest)) this.#settleRun(gap.start, gap.end, skipHole());
 	}
 
 	// Refuse a key the publisher declared skipped: a skip is final.
@@ -3160,51 +3273,15 @@ export class Producer {
 		if (this.#state.drops.at(key)?.skip) throw new Skipped(key);
 	}
 
-	/**
-	 * Record that the publisher gave up `[start, end)` with `error`: none will arrive, so a reader
-	 * waiting on one moves past it, a group still arriving in them ends with `error`, the declared
-	 * end does not wait for them, and a relay serving this track forwards the drop. For a producer
-	 * that knows a group existed but cannot produce it, such as a replay whose copy was pruned; one
-	 * that never will produce it says so with {@link skipGroups}. Mirrors the Rust `drop_groups`.
-	 */
-	dropGroups(start: bigint, end: bigint, error: Error): void {
-		checkKey(start);
-		checkEnd(end);
-		this.#drop(start, end, { error }, true);
-	}
-
-	/**
-	 * Create a group whose first frame is `frame`: the group starts at its timestamp, its key on the
-	 * track, converted as {@link appendGroup} converts it. Mirrors the Rust `create_group`.
-	 *
-	 * It says nothing about the keys around it: groups may be created out of order, and an
-	 * aborted or evicted key created again. A gap it leaves is skipped only once the
-	 * producer says it will not fill it, with {@link skipGroups} or {@link appendGroup}. A
-	 * key already skipped throws {@link Skipped}, and the reserved key 2^64-1 a
-	 * `RangeError`.
-	 *
-	 * A key another group holds is replaced: the new group takes the slot, and readers already
-	 * draining the old one keep it. The same broadcast, track, and group key always name the
-	 * same content, and nothing checks it, as with {@link appendGroup}. Its frames are checked
-	 * like {@link appendGroup}'s.
-	 */
-	createGroup(frame: Frame): GroupProducer {
+	// A group whose first frame is `frame` at its key, below the newest group or not, replacing any
+	// group there: what {@link Requests.createGroup} writes.
+	#create(frame: Frame): GroupProducer {
 		this.#checkFirst(frame.payload.byteLength);
 		const group = this.#createGroup(this.#keyOf(frame.timestamp), 0, { replace: true });
 		return opened(group, () => {
 			group.writeFrame(frame);
 			return group;
 		});
-	}
-
-	/**
-	 * {@link createGroup} with its first frame streamed: the group exists once this returns, and
-	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `create_frame`.
-	 */
-	createFrame(info: FrameInfo): FrameProducer {
-		this.#checkFirst(info.size);
-		const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
-		return opened(group, () => group.createFrame(info));
 	}
 
 	// `replace` lets a live copy of the key go; without it only a copy that failed, or one a
@@ -3735,7 +3812,8 @@ export interface WireRecord {
 
 /**
  * A track its producer finished: its end is declared unless it closed first, and it can still
- * take an older group below that end, be read, or be aborted or closed, but not append. {@link Producer.finish} returns it,
+ * take an older group below that end through {@link Finished.requests}, be read, or be aborted or
+ * closed, but not append. {@link Producer.finish} returns it,
  * mirroring the Rust `track::Finished`; the producer itself still refuses a group at or past the
  * end.
  *
@@ -3748,11 +3826,10 @@ export interface Finished {
 	readonly closed: GetPromise<Error | null>;
 	/** The track's info, once accepted. */
 	info(): Promise<Info>;
-	/** Create an older group below the end, which arrived late; see {@link Producer.createGroup}. */
-	createGroup(frame: Frame): GroupProducer;
-	/** {@link createGroup} with its first frame streamed; see {@link Producer.createFrame}. */
-	createFrame(info: FrameInfo): FrameProducer;
-	/** Serve the groups readers miss below the end; see {@link Producer.requests}. */
+	/**
+	 * Serve the groups readers miss below the end, or create an older one that arrived late with
+	 * {@link Requests.createGroup}; see {@link Producer.requests}.
+	 */
 	requests(): Requests;
 	/** Subscribe to this in-process track; see {@link Producer.subscribe}. */
 	subscribe(options?: Subscription): Subscriber;

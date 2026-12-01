@@ -577,7 +577,10 @@ async fn a_routing_neighbour_keeps_a_whole_permit() {
 	// A grant that names everything confines nothing, as a relay's token for a peer does.
 	routed.limit(&limited("")).unwrap();
 	let narrowed = routed.limit(&limited("live"));
-	assert!(matches!(narrowed, Err(Error::Unauthorized)), "{narrowed:?}");
+	assert!(
+		matches!(narrowed, Err(Error::Stream(crate::StreamError::Unauthorized))),
+		"{narrowed:?}"
+	);
 }
 
 /// A session that closes leaves what it served in the origin, shown but unavailable,
@@ -775,12 +778,12 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 	let (_client, _server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	);
@@ -832,7 +835,6 @@ fn routes(registry: &crate::stats::Registry) -> crate::stats::Routes {
 	let [(_, presence)] = sessions.as_slice() else {
 		panic!("one label: {sessions:?}");
 	};
-	assert_eq!(presence.routes_refused, presence.routes.refused.total());
 	presence.routes
 }
 

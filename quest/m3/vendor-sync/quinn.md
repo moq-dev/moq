@@ -2,7 +2,7 @@
 
 ## Goal
 
-kuic, moq-sock's `udp`, moq-tokio's `quic::driver`, and kongest's
+kuic, kuic-sock's `udp`, moq-tokio's `quic::driver`, and kongest's
 Cubic and BBR3 carry every security and correctness fix quinn has landed since
 the last sync, each ported with its regression test or recorded as not
 applying. The fork ledger in `rs/kuic/README.md` says how far upstream was
@@ -56,9 +56,9 @@ stays after the cut and a fix ships in a patch release.
 
 Learned: a fix missing from the ledger is often already held, since the fork
 reworked the same code (`stop` under `RESET_STREAM_AT`, the stale-accept
-check under `handshake_timeout`, socket setup in `moq_sock::bind`), so check
+check under `handshake_timeout`, socket setup in `kuic_sock::bind`), so check
 the fork's code before porting. A fix to quinn's `Endpoint::client` or
-`server` lands in `moq_sock::bind`, which the driver's test helpers bind
+`server` lands in `kuic_sock::bind`, which the driver's test helpers bind
 through. Most of `0.11.x` backports `main`; compare its commits by subject.
 kongest was extracted from kuic since the last run, so a
 congestion or pacer fix now lands in `rs/kongest`, while the ledger
