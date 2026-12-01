@@ -469,8 +469,40 @@ Fixed in PRs from this triage:
 
 New children:
 - [the lite-07 session bench cells' double upstream ask](/quest/m0/nightly/relay-cold-fetch-double-ask.md), from [moq-dev/moq#9889](https://github.com/moq-dev/moq/pull/9889)
-- [the 11-30 paired bench regressions](/quest/m0/nightly/shared-bench-11-30.md)
+- the 11-30 paired bench regressions, accepted below
 
 Fixed on `main` since: `Tests (test drill impaired)`'s `bursts_cross_a_transport_peer` (`too far behind`), by [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030) (2 of 10 pinned runs failed before it, 0 of 10 after).
 
 Not a failure on `main`: the session benches' lite-06 `Unsupported` at `mod.rs:1142` came from the paired base build at `3be969a37`, before [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) skipped lite-06 fetch cells.
+
+Accepted 2026-12-01 (agent recommendation, for review): the five paired regressions
+[46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) confirmed against
+`3be969a376`. No scheduled Nightly had run since. Counted in user instructions per call of each
+case's timed routine on one pinned core (`perf stat --control` enabled around each call only), at
+both ends and bisected over the commits that touched moq-net, moq-stats, or moq-mux:
+
+- `stats/tick/1000p_4t_10pct`, `stats/prefix/10000p_2d_0h`, and `stats/roots/10000p_1r`: all from
+  [moq-dev/moq#10013](https://github.com/moq-dev/moq/pull/10013), which puts each path's
+  `announced` start on its bucket track. Per tick, `tick` went from 120.3M to 134.7M (+12.0%),
+  `prefix` from 302.4M to 338.4M (+11.9%), and `roots` from 611.7M to 683.2M (+11.7%). The field
+  adds 40 bytes to each path's entry (the 4,000-entry snapshot grew from 1,205,378 to 1,365,378
+  bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole snapshot, so a tick costs
+  in proportion to its bytes. Leaving the field empty with the rest of #10013 in place counts
+  120.29M, so its locked readout costs nothing measurable. The whole-snapshot rescan predates
+  #10013 and is now [a follow-up](/quest/m3/stats-tick-rescan.md).
+- `annexb-export-bytes/1tracks-64frames/4096` and `annexb-export-queued-groups/64/1`: an export of
+  64 one-frame groups went from 3.747M to 4.164M (+11.1%) in two steps, both costs per group a
+  reader reads (a one-group export moved 0.7%):
+  - [moq-dev/moq#9968](https://github.com/moq-dev/moq/pull/9968), +228k: a reader that drops
+    harvests every skip its copy declared into the logical track's `Skips`, here the 64 runs that
+    frame-0 keys leave between consecutive groups (155k: 46k to collect them, 109k to insert,
+    ledger, and bill them), and each drop poll folds `Skips` in first (79k). The harvest is what
+    keeps those skips once the front parks the copy as a lazy handle, so it is not redundant.
+  - [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579), +188k: the structural coalescing
+    that bounds a reader's records on sparse keys, spread over record `BTreeMap` work and
+    `window::Budget` clones with no single spot to trim.
+
+  [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), merged since, adds 179k more (4.162M
+  to 4.341M, +4.3%), under the 10% screen.
+
+Nightly's next base carries these costs, so it will not flag them again.
