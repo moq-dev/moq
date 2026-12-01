@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use hang::catalog::VideoConfig;
+use kio::clock::Instant;
 use moq_mux::container::Container as _;
 use tokio::sync::Semaphore;
 
@@ -539,7 +540,7 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<En
 					// `accept` wins, and the other gets `None`.
 					current = (!producer.has_group(start)).then_some(Writing(None, start));
 				}
-				Some(Item::Frame(frame)) => {
+				Some(Item::Frame { frame, ready }) => {
 					// No open group: attached mid-group, skipped a duplicate, or
 					// recovering from a lost group. Wait for the next boundary, unless
 					// nobody is left to serve it.
@@ -554,7 +555,7 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<En
 					// this rung's copy on its own thread. Supported GPU paths feed the
 					// encoder without touching the CPU. The resize carries the source's
 					// color space across, which is what the encoder signals.
-					encoder.encode(rung, frame).await?;
+					encoder.encode(rung, frame, ready).await?;
 					claim_drain(&mut current, producer, &active, &mut encoder)?;
 				}
 				Some(Item::End(end)) => {
@@ -1135,12 +1136,12 @@ fn claim_drain(
 			write(output, active, encoded)?;
 			continue;
 		}
-		let size = encoded.payload.len() as u64;
+		let size = encoded.frame.payload.len() as u64;
 		let start = key_time(output.1, producer.info().timescale)?;
-		match producer.claim_group(Frame::new(start, encode(encoded)?))? {
+		match producer.claim_group(Frame::new(start, encode(encoded.frame)?))? {
 			Some(group) => {
 				output.0 = Some(group);
-				active.produced(1, size);
+				active.produced(1, size, encoded.ready.map(|ready| ready.elapsed()));
 			}
 			None => *current = None,
 		}
@@ -1154,26 +1155,23 @@ fn claim_drain(
 /// Metered per frame, so the frames written before a failure are banked anyway:
 /// they are on the group and a consumer may already have read them, so dropping
 /// them from the meters would understate the bill exactly when something went wrong.
-fn write(
-	output: &mut moq_net::group::Producer,
-	active: &crate::active::Guard,
-	encoded: moq_video::encode::Encoded,
-) -> Result<(), Error> {
-	let size = encoded.payload.len() as u64;
+fn write(output: &mut moq_net::group::Producer, active: &crate::active::Guard, encoded: Encoded) -> Result<(), Error> {
+	let Encoded { frame, ready } = encoded;
+	let size = frame.payload.len() as u64;
 	match output.latest() {
 		// Frame 0 rides at the group's key, which names the group; its prefix keeps the
 		// picture's presentation time, which a composition offset can put past the key.
 		None => {
 			let start = key_time(output.start, output.timescale())?;
-			output.write_frame(Frame::new(start, encode(encoded)?))?;
+			output.write_frame(Frame::new(start, encode(frame)?))?;
 		}
 		Some(_) => hang::container::Frame {
-			timestamp: encoded.timestamp,
-			payload: encoded.payload,
+			timestamp: frame.timestamp,
+			payload: frame.payload,
 		}
 		.write_to(output)?,
 	}
-	active.produced(1, size);
+	active.produced(1, size, ready.map(|ready| ready.elapsed()));
 	Ok(())
 }
 
@@ -1247,10 +1245,15 @@ impl Pipeline {
 	/// Hand every decoded frame to the encoder.
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
-			self.encoder.encode(&self.rung, raw).await?;
+			self.encoder.encode(&self.rung, raw, Instant::now()).await?;
 		}
 		Ok(())
 	}
+}
+
+struct Encoded {
+	frame: moq_video::encode::Encoded,
+	ready: Option<Instant>,
 }
 
 /// A rung's encoder, opened from the first frame it is handed: it writes that
@@ -1264,7 +1267,10 @@ struct Encoder {
 	/// The open encoder and the space it signals.
 	open: Option<(moq_video::encode::Sink, moq_video::Color)>,
 	/// The tail of encoders closed by a switch, received ahead of the open one's output.
-	tail: VecDeque<moq_video::encode::Encoded>,
+	tail: VecDeque<Encoded>,
+	/// Pending input times, matched by presentation timestamp because an encoder can buffer,
+	/// reorder, or skip pictures. Kept only as far back as the live feed can buffer a rung.
+	timing: VecDeque<(moq_net::Timestamp, Instant)>,
 	/// A cut asked for while no encoder was open, applied when one opens.
 	pending_cut: bool,
 	/// This encoder's place in the session budget, taken by its owner before the first open
@@ -1294,7 +1300,12 @@ impl Encoder {
 	/// Encode one frame, at any size, reopening first if its space changed.
 	///
 	/// The previous encoder's tail is received ahead of the frame, in order.
-	async fn encode(&mut self, rung: &Rung, frame: impl Into<Arc<moq_video::Frame>>) -> Result<(), Error> {
+	async fn encode(
+		&mut self,
+		rung: &Rung,
+		frame: impl Into<Arc<moq_video::Frame>>,
+		ready: Instant,
+	) -> Result<(), Error> {
 		let frame = frame.into();
 		// The space the encoder will see, after it scales the frame: an unlabelled
 		// source means what its own size implies, and the resize labels it so.
@@ -1311,10 +1322,7 @@ impl Encoder {
 			// The new parameter sets only reach a decoder on an IDR. Owed before the old encoder
 			// drains, so a drain that fails still leaves the next encoder owing it.
 			self.pending_cut = true;
-			sink.flush().await?;
-			while let Some(encoded) = sink.receive()? {
-				self.tail.push_back(encoded);
-			}
+			self.drain_sink(&mut sink).await?;
 			// Closed before its replacement opens, so a switch never needs a second hardware session.
 			drop(sink);
 		}
@@ -1333,27 +1341,55 @@ impl Encoder {
 				&mut self.open.insert((sink, color)).0
 			}
 		};
+		let timestamp = frame.timestamp;
 		sink.encode(frame).await?;
+		if self.timing.len() == crate::feed::CAPACITY {
+			self.timing.pop_front();
+		}
+		self.timing.push_back((timestamp, ready));
 		Ok(())
 	}
 
 	/// Pop the next encoded frame: a closed encoder's tail first, then the open one's.
-	fn receive(&mut self) -> Result<Option<moq_video::encode::Encoded>, Error> {
+	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
 		if let Some(encoded) = self.tail.pop_front() {
 			return Ok(Some(encoded));
 		}
 		match &mut self.open {
-			Some((sink, _)) => Ok(sink.receive()?),
+			Some((sink, _)) => Ok(sink.receive()?.map(|frame| self.stamp(frame))),
 			None => Ok(None),
 		}
 	}
 
 	/// Ready the frames the encoder still holds.
 	async fn flush(&mut self) -> Result<(), Error> {
-		if let Some((sink, _)) = &mut self.open {
-			sink.flush().await?;
+		if let Some((mut sink, color)) = self.open.take() {
+			self.drain_sink(&mut sink).await?;
+			self.open = Some((sink, color));
 		}
 		Ok(())
+	}
+
+	async fn drain_sink(&mut self, sink: &mut moq_video::encode::Sink) -> Result<(), Error> {
+		sink.flush().await?;
+		while let Some(frame) = sink.receive()? {
+			let encoded = self.stamp(frame);
+			self.tail.push_back(encoded);
+		}
+		// A flush completes the submitted pictures. Forget any skipped timestamps before
+		// the next group (or encoder) can reuse them.
+		self.timing.clear();
+		Ok(())
+	}
+
+	fn stamp(&mut self, frame: moq_video::encode::Encoded) -> Encoded {
+		let ready = self
+			.timing
+			.iter()
+			.position(|(timestamp, _)| *timestamp == frame.timestamp)
+			.and_then(|i| self.timing.remove(i))
+			.map(|(_, ready)| ready);
+		Encoded { frame, ready }
 	}
 }
 
@@ -2214,9 +2250,15 @@ mod tests {
 
 		let mut encoder = Encoder::default();
 		encoder.cut().await.unwrap();
-		encoder.encode(&rung, frame(Color::BT709, 0)).await.unwrap();
-		encoder.encode(&rung, frame(Color::BT709, 33_333)).await.unwrap();
-		encoder.encode(&rung, frame(pq, 66_666)).await.unwrap();
+		let first = Instant::now();
+		let second = first.saturating_add(std::time::Duration::from_millis(1));
+		let third = second.saturating_add(std::time::Duration::from_millis(1));
+		encoder.encode(&rung, frame(Color::BT709, 0), first).await.unwrap();
+		encoder
+			.encode(&rung, frame(Color::BT709, 33_333), second)
+			.await
+			.unwrap();
+		encoder.encode(&rung, frame(pq, 66_666), third).await.unwrap();
 		encoder.flush().await.unwrap();
 		let mut encoded = Vec::new();
 		while let Some(unit) = encoder.receive().unwrap() {
@@ -2225,15 +2267,19 @@ mod tests {
 
 		let timestamps: Vec<u64> = encoded
 			.iter()
-			.map(|e| e.timestamp.as_micros().unwrap() as u64)
+			.map(|e| e.frame.timestamp.as_micros().unwrap() as u64)
 			.collect();
 		assert_eq!(
 			timestamps,
 			[0, 33_333, 66_666],
 			"the old tail comes out ahead of the switch"
 		);
-		assert!(encoded[0].keyframe);
-		assert!(encoded[2].keyframe, "the switched frame");
+		assert!(encoded[0].frame.keyframe);
+		assert!(encoded[2].frame.keyframe, "the switched frame");
+		assert_eq!(
+			encoded.iter().map(|e| e.ready.unwrap()).collect::<Vec<_>>(),
+			[first, second, third]
+		);
 	}
 
 	/// An unlabelled HD frame means BT.709, and scaling it to an SD rung keeps
@@ -2253,9 +2299,9 @@ mod tests {
 		let mut encoder = Encoder::default();
 		encoder.cut().await.unwrap();
 		assert_eq!(rung.rendition.applied(), None);
-		encoder.encode(&rung, frame).await.unwrap();
+		encoder.encode(&rung, frame, Instant::now()).await.unwrap();
 		encoder.flush().await.unwrap();
-		assert!(encoder.receive().unwrap().expect("the frame").keyframe);
+		assert!(encoder.receive().unwrap().expect("the frame").frame.keyframe);
 		// The rendition reports the opened encoder's preset, the one the caller requested by default.
 		let applied = rung.rendition.applied().expect("the encoder opened");
 		assert_eq!(applied.preset, Some(moq_video::encode::Preset::LowLatency));
@@ -2297,8 +2343,8 @@ mod tests {
 	/// A frame that reached the group is billable even when a later frame in the
 	/// same batch fails: it is on the track and a consumer may already have read
 	/// it, so the meters must not lose it with the error.
-	#[test]
-	fn write_banks_the_frames_that_reached_the_group() {
+	#[kio::test]
+	async fn write_banks_the_frames_that_reached_the_group() {
 		let rung = Resolved {
 			name: "video/120p".to_string(),
 			short_side: 120,
@@ -2321,20 +2367,29 @@ mod tests {
 
 		// The second frame cannot be expressed in the container's timescale, so it
 		// fails to write while the first is already on the group.
-		let good = moq_video::encode::Encoded::new(
-			moq_net::Timestamp::from_micros(0).unwrap(),
-			Bytes::from_static(b"hello"),
-			true,
-		);
-		let bad = moq_video::encode::Encoded::new(
-			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
-			Bytes::from_static(b"world"),
-			false,
-		);
+		let good = Encoded {
+			ready: Some(Instant::now()),
+			frame: moq_video::encode::Encoded::new(
+				moq_net::Timestamp::from_micros(0).unwrap(),
+				Bytes::from_static(b"hello"),
+				true,
+			),
+		};
+		let bad = Encoded {
+			ready: Some(Instant::ZERO),
+			frame: moq_video::encode::Encoded::new(
+				moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+				Bytes::from_static(b"world"),
+				false,
+			),
+		};
 
+		kio::clock::sleep(std::time::Duration::from_millis(6)).await;
 		write(&mut group, &guard, good).unwrap();
+		kio::clock::sleep(std::time::Duration::from_millis(50)).await;
 		assert!(write(&mut group, &guard, bad).is_err());
 		assert_eq!(rendition.frames(), 1);
+		assert_eq!(rendition.lateness().p99(), Some(std::time::Duration::from_millis(7)));
 		assert_eq!(rendition.bytes(), 5);
 		// One frame is still a start, so the rendition reads as encoding.
 		assert!(cursor.try_next().expect("edge").encoding);

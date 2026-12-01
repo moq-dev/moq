@@ -39,8 +39,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, ready};
+use std::time::Duration;
 
 use crate::catalog::Resolved;
+
+mod lateness;
+
+pub use lateness::Lateness;
 
 /// A rendition starting or stopping, delivered by [`Consumer`].
 ///
@@ -118,6 +123,14 @@ impl Rendition {
 		self.0.counts.lock().bytes
 	}
 
+	/// Time from each decoded picture arriving at this rung to its encoded frame reaching the track.
+	///
+	/// Counts across all of the rendition's pipelines, including time waiting in the shared live
+	/// feed. Snapshots stay readable while idle and never create demand for the rendition.
+	pub fn lateness(&self) -> Lateness {
+		self.0.counts.lock().lateness.clone()
+	}
+
 	/// The latency and compression controls this rendition's encoder applied,
 	/// or `None` before one has opened.
 	///
@@ -133,10 +146,13 @@ impl Rendition {
 	}
 
 	/// Bank encoded output. Called on the writing path, off the cursor's lock.
-	fn produced(&self, frames: u64, bytes: u64) {
+	fn produced(&self, frames: u64, bytes: u64, elapsed: Option<Duration>) {
 		let mut counts = self.0.counts.lock();
 		counts.frames += frames;
 		counts.bytes += bytes;
+		if let Some(elapsed) = elapsed {
+			counts.lateness.record(elapsed, frames);
+		}
 	}
 }
 
@@ -155,13 +171,14 @@ struct Meter {
 	applied: kio::Lock<Option<moq_video::encode::Applied>>,
 }
 
-/// Everything a caller bills against, behind one lock the cursors never touch.
+/// Output counters behind one lock independent of the cursor.
 #[derive(Default)]
 struct Counts {
 	/// Frames written to the output track.
 	frames: u64,
 	/// Bytes of encoded bitstream written to the output track.
 	bytes: u64,
+	lateness: Lateness,
 }
 
 /// One rendition's entry in the shared ladder.
@@ -301,11 +318,11 @@ impl Guard {
 	/// The first call is what makes the rendition encoding, waking the cursors.
 	/// Later calls only touch this rendition's counters, so a per-frame call
 	/// costs one uncontended lock and no wakeups.
-	pub(crate) fn produced(&self, frames: u64, bytes: u64) {
+	pub(crate) fn produced(&self, frames: u64, bytes: u64, elapsed: Option<Duration>) {
 		if frames == 0 {
 			return;
 		}
-		self.rendition.produced(frames, bytes);
+		self.rendition.produced(frames, bytes, elapsed);
 
 		if self.producing.swap(true, Ordering::Relaxed) {
 			return;
@@ -460,7 +477,7 @@ mod tests {
 		assert!(cursor.try_next().is_none());
 
 		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(1, 1_000);
+		guard.produced(1, 1_000, None);
 		assert!(cursor.next().await.unwrap().encoding);
 		assert!(cursor.try_next().is_none());
 
@@ -486,7 +503,7 @@ mod tests {
 		assert_eq!(rendition.frames(), 0);
 
 		// The first frame is what makes it encoding.
-		guard.produced(1, 1_000);
+		guard.produced(1, 1_000, None);
 		assert!(cursor.next().await.unwrap().encoding);
 		assert_eq!(rendition.frames(), 1);
 
@@ -505,13 +522,13 @@ mod tests {
 		let mut cursor = active.consume();
 
 		let live = active.attach(&active.rendition(&high));
-		live.produced(2, 2_000);
+		live.produced(2, 2_000, None);
 		let rendition = cursor.next().await.unwrap().rendition;
 
 		let fetch = active.attach(&active.rendition(&high));
-		fetch.produced(1, 500);
+		fetch.produced(1, 500, None);
 		let other = active.attach(&active.rendition(&low));
-		other.produced(1, 400);
+		other.produced(1, 400, None);
 		// Only the second NAME is an edge.
 		let update = cursor.next().await.unwrap();
 		assert_eq!(update.rendition.name(), "video/240p");
@@ -541,7 +558,7 @@ mod tests {
 		let active = Producer::default();
 		let rung = resolved("video/480p", 480);
 		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(1, 1_000);
+		guard.produced(1, 1_000, None);
 
 		let mut cursor = active.consume();
 		let update = cursor.next().await.unwrap();
@@ -572,7 +589,7 @@ mod tests {
 		assert_eq!(rendition.frames(), 0);
 
 		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(30, 30_000);
+		guard.produced(30, 30_000, None);
 		drop(guard);
 
 		// The cursor converged without ever reporting the start or the stop.
@@ -592,7 +609,7 @@ mod tests {
 		let mut cursor = active.consume();
 
 		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(10, 10_000);
+		guard.produced(10, 10_000, None);
 		let rendition = cursor.next().await.unwrap().rendition;
 
 		drop(guard);
@@ -601,7 +618,7 @@ mod tests {
 
 		// A second session keeps accumulating rather than restarting at zero.
 		let guard = active.attach(&active.rendition(&rung));
-		guard.produced(5, 5_000);
+		guard.produced(5, 5_000, None);
 		assert!(cursor.next().await.unwrap().encoding);
 		assert_eq!(rendition.frames(), 15);
 		assert_eq!(rendition.bytes(), 15_000);
@@ -635,7 +652,7 @@ mod tests {
 		assert!(cursor.try_next().is_some());
 		assert!(cursor.try_next().is_some());
 		let guard = active.attach(&active.rendition(&busy));
-		guard.produced(1, 100);
+		guard.produced(1, 100, None);
 		assert!(cursor.next().await.unwrap().encoding);
 		drop(guard);
 		assert!(!cursor.next().await.unwrap().encoding);
@@ -665,7 +682,7 @@ mod tests {
 		let rendition = active.rendition(&rung);
 		active.retire(&rung.name);
 		let guard = active.attach(&rendition);
-		guard.produced(3, 300);
+		guard.produced(3, 300, None);
 
 		let update = cursor.next().await.unwrap();
 		assert!(update.encoding);
