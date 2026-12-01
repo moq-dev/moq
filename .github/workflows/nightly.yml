@@ -957,6 +957,7 @@ jobs:
         run: cargo install --locked cargo-fuzz
       # Cache the target's corpus under the crate that owns it today. A glob over rs/* would
       # restore a renamed crate's old directory, which Cargo's rs/* workspace then fails to load.
+      # A rename starts its targets' corpora over. Matches sh/rs/fuzz.sh's lookup.
       - name: Locate corpus
         id: corpus
         env:
