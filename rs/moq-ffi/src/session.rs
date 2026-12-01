@@ -508,9 +508,14 @@ mod tests {
 			}
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
+		// A clean close is the session's own cancel, a shutdown; a stream's CANCELLED is a
+		// peer's code like any other.
+		let clean = map_closed_error(moq_net::Error::Session(moq_net::SessionError::Cancel).into());
+		assert!(matches!(clean, MoqError::Closed), "got {clean:?}");
+		assert!(clean.is_shutdown());
 		assert!(matches!(
 			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
-			MoqError::Cancelled
+			MoqError::Protocol { .. }
 		));
 
 		// A local stop is an expected teardown, not a failed connection: the bindings'

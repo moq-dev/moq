@@ -1011,7 +1011,7 @@ mod tests {
 		let server = tokio::spawn(async move {
 			tokio::select! {
 				reason = lease.ended() => panic!("the replacement did not keep the session: {reason}"),
-				_ = closing => lease.close_session(&moq_net::Error::Stream(moq_net::StreamError::Cancel), Default::default()),
+				_ = closing => lease.close_session(&moq_net::Error::Session(moq_net::SessionError::Cancel), Default::default()),
 			}
 		});
 

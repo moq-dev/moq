@@ -179,7 +179,7 @@ async fn assert_closes(old: &moq_net::Session) {
 		.await
 		.expect("the old session waited for the handover cap");
 	assert!(
-		matches!(closed, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		matches!(closed, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"the old session ended with {closed} rather than closing cleanly"
 	);
 }

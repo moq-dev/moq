@@ -1270,7 +1270,7 @@ mod tests {
 
 		// Anything the peer is told is "no error" is a clean close.
 		let (err, failed) = ended(Error::GoingAway);
-		assert!(matches!(err, Error::Stream(crate::StreamError::Cancel)), "{err:?}");
+		assert!(matches!(err, Error::Session(SessionError::Cancel)), "{err:?}");
 		assert_eq!(failed, Failures::default());
 	}
 
@@ -1323,7 +1323,7 @@ mod tests {
 			drop(driver);
 			assert!(matches!(
 				futures::executor::block_on(session.closed()),
-				Error::Stream(crate::StreamError::Cancel)
+				Error::Session(SessionError::Cancel)
 			));
 		}
 	}

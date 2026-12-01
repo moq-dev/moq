@@ -15,7 +15,7 @@ async function measure(tracks: number, readers: number): Promise<{ join: number;
 			// A scale-less datagram's timestamp is its bare key.
 			producer.write({ timestamp: Timestamp.unscaled(i), payload });
 			for (const consumer of consumers[index]) {
-				if ((await consumer.recv())?.timestamp.key !== BigInt(i)) throw new Error("missing datagram");
+				if ((await consumer.recv())?.timestamp.value !== i) throw new Error("missing datagram");
 			}
 		}
 	}

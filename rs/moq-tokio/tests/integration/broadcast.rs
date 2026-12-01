@@ -2602,7 +2602,7 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.expect("server task panicked")
 		.expect("server task failed");
 	assert!(
-		matches!(reason, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		matches!(reason, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"session closed after unauthorized announce interest: {reason}"
 	);
 }

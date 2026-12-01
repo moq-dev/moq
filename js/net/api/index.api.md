@@ -702,7 +702,6 @@ export namespace Time {
 		static fromNanos(ns: number): Time.Timestamp;
 		static fromSecs(secs: number): Time.Timestamp;
 		isBefore(other: Time.Timestamp): boolean;
-		readonly key: bigint | undefined;
 		static now(): Time.Timestamp;
 		readonly scale: Time.Timescale | undefined;
 		static unscaled(key: bigint | number): Time.Timestamp;

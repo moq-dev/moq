@@ -134,7 +134,8 @@ impl std::fmt::Display for Timescale {
 /// sources can be compared and converted without lossy detours through a single fixed scale.
 ///
 /// A scale-less track has no time: each frame's timestamp is [`Self::unscaled`], whose value
-/// is its group's key. Anything that needs a scale ([`Self::convert`], `as_secs`, `as_millis`,
+/// is its group's key (`@moq/net`'s `Timestamp.unscaled` mirrors it, holding a key only through
+/// `2^53 - 1`). Anything that needs a scale ([`Self::convert`], `as_secs`, `as_millis`,
 /// and so on) is [`TimeOverflow`] on one, and it orders against no scaled timestamp.
 ///
 /// # An instant, not a number

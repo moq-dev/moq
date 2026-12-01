@@ -77,7 +77,7 @@ export class Producer {
 		// Converted before allocating, so a refused start allocates nothing. The group starts at its
 		// first frame: a scale-less track's frame names the key it starts.
 		const timestamp = NetTrack.rescale(this.#writer.track, frame.timestamp);
-		const key = timestamp.key ?? BigInt(timestamp.value);
+		const key = BigInt(timestamp.value);
 		this.#reserve(key);
 		this.#next = key + 1n;
 		const plaintext = frame.plaintext.slice();

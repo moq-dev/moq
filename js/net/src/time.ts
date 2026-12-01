@@ -6,8 +6,8 @@
  * @module
  */
 import { Instant, now } from "@moq/clock";
+import { StreamCode, Stream as StreamError } from "./error.ts";
 import { toNumber } from "./util/bigint.ts";
-import { checkKey } from "./util/key.ts";
 
 /** Units per second for a {@link Timestamp}'s value, e.g. `1000` for milliseconds. */
 export type Timescale = number & { readonly _brand: "timescale" };
@@ -59,17 +59,17 @@ function assertTimestampValue(value: number): void {
  * wire timestamp after a scale change.
  *
  * A scale-less track has no time: each frame's timestamp is {@link Timestamp.unscaled}, whose
- * {@link key} is its group's key and whose {@link value} is 0. Anything that needs a scale ({@link as}, {@link asMillis},
+ * {@link value} is its group's key and whose {@link scale} is `undefined`, as Rust's
+ * `Timestamp::unscaled(key)`. A key past `Number.MAX_SAFE_INTEGER` is refused, so such a group's
+ * frames cannot be read here. Anything that needs a scale ({@link as}, {@link asMillis},
  * {@link asMicros}) throws a `RangeError` on one, and {@link isBefore} orders it against no
  * scaled timestamp.
  */
 export class Timestamp {
-	/** The raw value in `scale` units, or 0 when unscaled, whose group key is {@link key}. */
+	/** The raw value in `scale` units, or an unscaled timestamp's group key. */
 	readonly value: number;
 	/** Units per second the {@link value} is measured in, or `undefined` when unscaled. */
 	readonly scale: Timescale | undefined;
-	/** The group key of an unscaled timestamp, exact at any u64, or `undefined` when it is scaled. */
-	readonly key: bigint | undefined;
 
 	/** Build a timestamp of `value` units at `scale`. */
 	constructor(value: number, scale: Timescale) {
@@ -80,18 +80,18 @@ export class Timestamp {
 
 	/**
 	 * A scale-less track's timestamp: `key` is its group's key (or a datagram's key), with no
-	 * time. Any u64 key is accepted, including one past `Number.MAX_SAFE_INTEGER`.
+	 * time. Throws a `RangeError` past `Number.MAX_SAFE_INTEGER`, which a `number` cannot hold.
 	 */
 	static unscaled(key: bigint | number): Timestamp {
-		if (typeof key === "number") {
-			if (!Number.isSafeInteger(key) || key < 0) throw new RangeError(`invalid timestamp key: ${key}`);
-			key = BigInt(key);
+		if (typeof key === "bigint") {
+			if (key < 0n || key > BigInt(Number.MAX_SAFE_INTEGER))
+				throw new RangeError(`invalid timestamp key: ${key}`);
+			key = Number(key);
 		}
-		const timestamp = new Timestamp(0, Timescale.SECOND);
+		if (!Number.isSafeInteger(key) || key < 0) throw new RangeError(`invalid timestamp key: ${key}`);
+		const timestamp = new Timestamp(key, Timescale.SECOND);
 		// Set here rather than through the constructor, so `new Timestamp` only ever builds a scaled one.
-		const unscaled = timestamp as { scale: Timescale | undefined; key: bigint | undefined };
-		unscaled.scale = undefined;
-		unscaled.key = checkKey(key);
+		(timestamp as { scale: Timescale | undefined }).scale = undefined;
 		return timestamp;
 	}
 
@@ -157,8 +157,9 @@ export class Timestamp {
 	 * by key; a scaled and an unscaled one don't order, so neither is before the other.
 	 */
 	isBefore(other: Timestamp): boolean {
-		const [a, b] = [this.key, other.key];
-		if (a !== undefined || b !== undefined) return a !== undefined && b !== undefined && a < b;
+		if (this.scale === undefined || other.scale === undefined) {
+			return this.scale === other.scale && this.value < other.value;
+		}
 		if (this.scale === other.scale) return this.value < other.value;
 		// Cross-scale products can pass 2^53, so they are compared exactly in BigInt, as Rust does in u128.
 		const [ma, ea] = binary(this.value);
@@ -170,13 +171,18 @@ export class Timestamp {
 
 /**
  * A received frame's timestamp: the one its wire carried, or on a scale-less track, which
- * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key).
- * Mirrors Rust's `Timestamp::received`.
+ * carries none, {@link Timestamp.unscaled} at its group's `key` (a datagram's key). A key past
+ * `Number.MAX_SAFE_INTEGER` is a valid group this side cannot hold, so it fails only that
+ * stream, with `NotSupported`. Mirrors Rust's `Timestamp::received`.
  *
  * @internal
  */
 export function received(timestamp: Timestamp | undefined, key: bigint): Timestamp {
-	return timestamp ?? Timestamp.unscaled(key);
+	if (timestamp) return timestamp;
+	if (key > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new StreamError(StreamCode.NotSupported, { message: `no unscaled timestamp holds key ${key}` });
+	}
+	return Timestamp.unscaled(key);
 }
 
 // `timestamp`'s scale, or a `RangeError` when unscaled: a group key has no time to convert.
