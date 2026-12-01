@@ -2,7 +2,7 @@
 
 ## Goal
 
-`rs/moq-net`'s producers enforce the `moq-lite-07` draft's span rule ("Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group", and `GROUP_END`'s End is "no greater than the next Group's start"): a call that would break it is refused with `Error::TimestampMismatch`, like a rewound frame, and `src/model/spans_model.rs`'s span rules pass `kio::model::check` instead of being pinned as counterexamples.
+`rs/moq-net`'s producers enforce the `moq-lite-07` draft's span rule ("Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group", and `GROUP_END`'s End is "no greater than the next Group's start"): a call that would break it is refused with `Error::TimestampMismatch`, like a rewound frame, a lite session refuses a received group that breaks it the same way, so a relay serves only conforming spans downstream, and `src/model/spans_model.rs`'s span rules pass `kio::model::check` instead of being pinned as counterexamples.
 
 Non-goals: wire changes (the draft already states the rule; only enforcement is missing); `js/net` until [rs2ts-js](/quest/m5/rs2ts-js.md) replaces it.
 
