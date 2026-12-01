@@ -1841,6 +1841,30 @@ impl TrackState {
 			})
 	}
 
+	/// Whether a subscription upstream still owes this received copy a group `subscription`
+	/// reads, one it feeds that the cache does not hold whole yet: dropping the demand behind
+	/// that subscription would cut a group the read waits on. Costs the groups cached there.
+	fn feeds(&self, subscription: &Subscription) -> bool {
+		if !self.anchors.received() {
+			return false;
+		}
+		let (Some(start), Some(end)) = (subscription.start(), subscription.end()) else {
+			return false;
+		};
+		let owed = |run: ops::Range<u64>| {
+			let whole = (self.lookup.range(run.clone()))
+				.filter(|(_, slot)| slot.copies().any(group::Handle::is_finished))
+				.count();
+			(whole as u64) < run.end - run.start
+		};
+		match &self.fed {
+			Fed::All => start < end && owed(start..end),
+			Fed::Groups(fed) => {
+				(fed.overlapping(&(start..end))).any(|run| owed(run.start.max(start)..run.end.min(end)))
+			}
+		}
+	}
+
 	/// Whether this is a track's own publisher's copy with a fill handler, which answers a
 	/// fetch's every miss, past its live edge too. A received copy's handler is its session,
 	/// which only an accepted copy is known not to be, and a logical track caches nothing.
@@ -7029,6 +7053,13 @@ impl Producer {
 		self.state.read().reached(subscription)
 	}
 
+	/// Whether this copy's subscription upstream still owes a group `subscription` reads,
+	/// which dropping that read from the demand would cut; see [`TrackState::feeds`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn feeds(&self, subscription: &Subscription) -> bool {
+		self.state.read().feeds(subscription)
+	}
+
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
 	/// kept however far the cache has moved past it: every group below it is history there.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -9207,6 +9238,15 @@ impl Consumer {
 		self.with_state(|state| state.is_some_and(|state| state.read().reached(subscription)))
 	}
 
+	/// Whether a subscription upstream still owes the copy this handle reads a group
+	/// `subscription` reads; see [`TrackState::feeds`].
+	fn feeds(&self, subscription: &Subscription) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.feeds(subscription);
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().feeds(subscription)))
+	}
+
 	/// Ask the identity this handle reads for a new group; see [`Subscriber::ask`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn ask(&self, ask: Ask) {
@@ -9741,12 +9781,17 @@ impl Subscribing {
 
 		let resume = self.state.read().routes.clone();
 		// Resolved, so a history read is judged now: a logical track asks the copy serving it
-		// too, which holds what the front has not read yet.
+		// too, which holds what the front has not read yet. One a subscription still owes a
+		// group stays in the demand: it went out with this read's request, and leaving would
+		// cancel it under the read.
 		self.subscription.settle(|subscription| {
-			self.state.read().reached(subscription)
-				|| (resume.as_ref())
-					.and_then(|routes| routes.serving())
-					.is_some_and(|copy| copy.reached(subscription))
+			let (fed, reached) = {
+				let state = self.state.read();
+				(state.feeds(subscription), state.reached(subscription))
+			};
+			let serving = resume.as_ref().and_then(|routes| routes.serving());
+			let fed = fed || serving.as_ref().is_some_and(|copy| copy.feeds(subscription));
+			!fed && (reached || serving.is_some_and(|copy| copy.reached(subscription)))
 		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(

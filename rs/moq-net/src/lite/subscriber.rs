@@ -15991,8 +15991,11 @@ impl ServeLoop {
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
 		// A read of history the copy already reached opens no feed: its fills answer it, which
-		// lite-07 asks on a subscription's ranges whatever groups they span.
-		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
+		// lite-07 asks on a subscription's ranges whatever groups they span. One the feed still
+		// owes a group keeps it, since dropping it would cut the group the read waits on.
+		let pref = pref.filter(|pref| {
+			!serve.subscriber.version.has_ranges() || !self.serving.reached(pref) || self.serving.feeds(pref)
+		});
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
