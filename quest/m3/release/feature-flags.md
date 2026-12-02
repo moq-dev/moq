@@ -92,6 +92,11 @@ What to check first in this pass:
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
+The interim review covers `main` through
+[eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5).
+The [draft PR](https://github.com/moq-dev/moq/pull/10381) records the findings,
+the V4L2 packaging decision, and the remaining re-check.
+
 ## Related
 
 - [Cost audit](/quest/m3/audit-cost.md) - owns per-crate build cost and which
