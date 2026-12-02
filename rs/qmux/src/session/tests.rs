@@ -342,6 +342,59 @@ impl Transport for Gated {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
+	use moq_net::transport::Liveness;
+
+	let mut config = config(Version::QMux02);
+	config.rtt_interval = None;
+	config.idle_timeout = None;
+	config.limits.ping_interval = Some(Duration::from_secs(30));
+	let gate = Arc::new(Gate::default());
+	let (client, server) = tokio::io::duplex(PIPE);
+	let (client, server) = tokio::join!(
+		Session::connect(
+			Gated {
+				inner: Stream::new(client),
+				gate: gate.clone(),
+			},
+			config.clone(),
+		),
+		Session::accept(Stream::new(server), config)
+	);
+	let client = spawn(client.unwrap());
+	let _server = spawn(server.unwrap());
+	gate.set(true);
+	client
+		.send_datagram(Bytes::from_static(b"blocked"), SendOptions::default())
+		.unwrap();
+	tokio::task::yield_now().await;
+	assert!(
+		gate.flush.lock().unwrap().take().is_some(),
+		"the driver is still flushing"
+	);
+	// Spend the transmit waiter. The next step only flushes and cannot take more records.
+	client
+		.send_datagram(Bytes::from_static(b"queued"), SendOptions::default())
+		.unwrap();
+	tokio::task::yield_now().await;
+	assert!(
+		gate.flush.lock().unwrap().is_some(),
+		"the driver parked without transmit room"
+	);
+
+	let mut limits = kuic::Limits::default();
+	limits.ping_interval = Some(Duration::from_secs(1));
+	client.set_limits(limits).unwrap();
+	let stale = kio::clock::timeout(
+		Duration::from_secs(3),
+		kio::wait(|waiter| client.poll_liveness(waiter, Liveness::Live)),
+	)
+	.await
+	.expect("the shortened deadline wakes the blocked driver");
+	assert_eq!(stale, Liveness::Stale);
+}
+
 /// What the transport only buffered is not yet sent: a stream's bytes and its finish count as
 /// acknowledged once a flush pushed them out, not when the transport took them.
 #[tokio::test(start_paused = true)]
