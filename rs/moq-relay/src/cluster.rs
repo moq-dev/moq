@@ -5430,7 +5430,9 @@ mod tests {
 		let mut announced = cluster.origin.consume().routes();
 		let forwarded = try_next_announced(&mut announced).expect("forwarded");
 		assert_eq!(forwarded.prefix.as_str(), "forwarded");
-		assert!(forwarded.route.peer_node().is_some());
+		// Announced in process, so no session landed it: the peer link shows only in the
+		// local view leaving it out below.
+		assert_eq!(forwarded.route.peer_node(), None);
 		let ingest = try_next_announced(&mut announced).expect("ingest");
 		assert_eq!(ingest.route.peer_node(), None);
 
