@@ -568,9 +568,9 @@ impl<S: Stream> Client<S> {
 								.into());
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
-							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, .. })
-								if is_status_failure(&code) =>
+							// .Start) come through here too, so only fail on an error level or code.
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+								if error || is_status_failure(&code) =>
 							{
 								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
 							}
