@@ -1615,6 +1615,7 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 /// back undrained, the session never having closed.
 #[tokio::test]
 async fn a_stale_peer_link_drains_its_routes_until_heard() {
+	kio::clock::host_time(); // real relays on real sockets
 	// Stale after twice the probe interval, well before the idle timeout closes the session.
 	const PING: Duration = Duration::from_millis(500);
 	const IDLE: Duration = Duration::from_secs(10);

@@ -214,8 +214,9 @@ quiet link sooner without probing every viewer that often. A peer link unheard f
 twice the effective interval counts as stale: the relay ranks the routes it learned
 there as draining, so subscribers prefer another live path, and restores them once
 the peer is heard again. The session stays open until its idle timeout. Every link
-that can probe demotes this way, at the derived interval when this is unset; only
-qmux-00 links, which have no PING, never demote.
+that can probe demotes this way, at the derived interval when this is unset. A
+qmux-00 link has no PING and never demotes, nor does a QMux link whose idle timeout
+both ends turned off with no `ping_interval`, since it sends no probes.
 
 These are the defaults. Each subscription and FETCH holds a stream, as does each
 PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`
