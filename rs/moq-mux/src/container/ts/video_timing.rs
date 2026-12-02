@@ -574,7 +574,14 @@ mod tests {
 		// Neither an SEI with an invalid header (nuh_temporal_id_plus1 0) nor a truncated PPS of
 		// an id the picture does not use costs it its POC.
 		let mut data = Vec::new();
-		for nal in [hex(VPS), hex(SPS), hex(PPS), vec![0x4e, 0x00, 0x05], vec![0x44, 0x01, 0x50], first] {
+		for nal in [
+			hex(VPS),
+			hex(SPS),
+			hex(PPS),
+			vec![0x4e, 0x00, 0x05],
+			vec![0x44, 0x01, 0x50],
+			first,
+		] {
 			data.extend_from_slice(&[0, 0, 0, 1]);
 			data.extend_from_slice(&nal);
 		}
