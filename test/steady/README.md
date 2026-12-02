@@ -74,5 +74,6 @@ relay's swung to +140 B/group over 180-600 s.
 Over lite-06, measured on 2026-12-01 at 60 groups a second, every process
 levels off too (300-900 s: import +14.6, relay -7.2, export -2.9 B/group).
 Lite-06 has no `SUBSCRIBE_SKIP`, so the keys between groups arrive as drops,
-which the export still reports as "media skipped upstream" on every group
-([quest](/quest/m1/lite06-sparse-skips.md)).
+which the export still reports as "media skipped upstream" on every group:
+each group holds one durationless picture, so the reader has no step to prove
+the boundary with. Lite-07 declares those keys skipped and logs none.
