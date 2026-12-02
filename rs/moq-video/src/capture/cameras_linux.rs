@@ -80,7 +80,15 @@ fn follow(
 			let cameras = super::v4l2::cameras()?;
 			#[cfg(feature = "pipewire")]
 			let cameras = match &registry {
-				Some(registry) => registry.cameras(cameras)?,
+				Some(registry) => {
+					let cameras = registry.cameras(cameras)?;
+					// A camera that came or went while listing may be missing
+					// from the list, and its news is already taken off the fd.
+					if registry.changed() {
+						pace.changed();
+					}
+					cameras
+				}
 				None => cameras,
 			};
 			publisher.publish(cameras);
@@ -296,12 +304,15 @@ mod vivid {
 		sudo("modprobe -r vivid");
 		until(&mut watch, "vivid unload", |cameras| vivid(cameras).is_none()).await;
 		// The runner's user is not in the video group, so the nodes become
-		// openable, and listed, only once their permissions change: vivid's
-		// own, leaving the host's other cameras as they were.
-		sudo(
+		// openable, and listed, only once they are its own: the nodes whose
+		// driver is vivid, leaving the host's other cameras as they were.
+		// SAFETY: takes no arguments.
+		let user = unsafe { libc::getuid() };
+		sudo(&format!(
 			"modprobe vivid && udevadm settle && for node in /sys/class/video4linux/video*; do \
-			 case \"$(cat \"$node/name\")\" in vivid-*) chmod a+rw \"/dev/${node##*/}\";; esac; done",
-		);
+			 if [ \"$(basename \"$(readlink -f \"$node/device/driver\")\")\" = vivid ]; then \
+			 chown {user} \"/dev/${{node##*/}}\" || exit 1; fi; done"
+		));
 		let cameras = until(&mut watch, "vivid load", |cameras| vivid(cameras).is_some()).await;
 		assert_eq!(vivid(&cameras).unwrap().kind, Some(CameraKind::Virtual));
 	}

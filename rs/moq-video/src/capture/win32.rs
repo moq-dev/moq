@@ -1399,20 +1399,32 @@ mod tests {
 
 	const CALCULATOR: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
 
+	/// Every top-level window, shown or not, by the id a listing gives it.
+	fn every_window() -> HashSet<String> {
+		unsafe extern "system" fn collect(handle: HWND, data: LPARAM) -> windows::core::BOOL {
+			// SAFETY: `every_window` passes a `Vec<HWND>` it holds across the enumeration.
+			unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(handle);
+			true.into()
+		}
+		let mut handles: Vec<HWND> = Vec::new();
+		// SAFETY: `handles` outlives the enumeration, which calls `collect`
+		// only before returning.
+		unsafe { EnumWindows(Some(collect), LPARAM((&mut handles as *mut Vec<HWND>) as isize)) }.unwrap();
+		handles
+			.into_iter()
+			.map(|handle| format!("window:{}", handle.0 as usize))
+			.collect()
+	}
+
 	#[tokio::test]
 	#[ignore = "requires an interactive Windows desktop; opens Character Map and Calculator"]
 	async fn windows_names_and_icons_unpackaged_and_packaged_apps() {
 		kio::clock::host_time();
 		let mut watch = Watch::desktop(WindowEvents::default()).await.unwrap();
-		// Windows open before the test are the user's, and left alone.
-		let before: HashSet<String> = watch
-			.next()
-			.await
-			.unwrap()
-			.windows
-			.into_iter()
-			.map(|window| window.id)
-			.collect();
+		watch.next().await.unwrap();
+		// Windows open before the test are the user's, and left alone, even a
+		// hidden or cloaked one that the launch below brings back.
+		let before = every_window();
 		let charmap = r"C:\Windows\System32\charmap.exe";
 		let mut child = std::process::Command::new(charmap).spawn().unwrap();
 		// Explorer hands the launch to the app and exits.

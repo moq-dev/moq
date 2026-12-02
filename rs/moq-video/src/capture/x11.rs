@@ -95,7 +95,7 @@ pub(super) fn desktop() -> Result<Desktop, Error> {
 }
 
 /// One listing, with every client window it looked at, listed or not.
-fn list(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<(Desktop, Vec<XWindow>), Error> {
+fn list(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<(Desktop, Clients), Error> {
 	let monitors = monitors(connection, root)?;
 	let ids: Vec<String> = monitors.iter().map(Monitor::id).collect();
 	let screens: Vec<Screen<'_>> = monitors
@@ -114,7 +114,7 @@ fn list(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<(De
 		.collect();
 	let clients = clients(connection, root, atoms)?;
 	let mut windows = Vec::new();
-	for &id in &clients {
+	for &id in &clients.windows {
 		if let Some(window) = window(connection, root, atoms, id, &screens)? {
 			windows.push(window);
 		}
@@ -205,7 +205,7 @@ pub(super) fn icon(app: &str, size: u32) -> Result<Option<Icon>, Error> {
 	let root = connection.setup().roots[screen].root;
 	let atoms = Atoms::intern(&connection)?;
 	let mut open = false;
-	for window in clients(&connection, root, &atoms)? {
+	for window in clients(&connection, root, &atoms)?.windows {
 		if class(&connection, window).as_deref() != Some(app) {
 			continue;
 		}
@@ -335,9 +335,9 @@ fn follow(
 		.check()
 		.map_err(source)?;
 	select_randr(&connection, root)?;
-	// Clients whose own changes this hears, so a retitle is heard even for a
-	// window not yet listed.
-	let mut selected = std::collections::HashSet::new();
+	// The events selected on each client and container, so a retitle is
+	// heard even for a window not yet listed.
+	let mut selected: std::collections::HashMap<XWindow, u32> = std::collections::HashMap::new();
 	let mut pace = Pace::default();
 	pace.changed();
 	loop {
@@ -352,17 +352,28 @@ fn follow(
 		}
 		if pace.due(Instant::now()) {
 			let (desktop, clients) = list(&connection, root, &atoms)?;
-			for client in clients {
-				if selected.insert(client) {
-					// Unchecked: a client gone by now reports an error event, ignored.
-					let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
-					connection
-						.change_window_attributes(client, &ChangeWindowAttributesAux::new().event_mask(mask))
-						.map_err(gone)?;
-					// A change between reading the client and selecting its
-					// events went unheard, so list once more.
-					pace.changed();
+			let client = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+			// A container also reports the children mapped and unmapped in it.
+			let container = client | EventMask::SUBSTRUCTURE_NOTIFY;
+			let wanted = (clients.windows.iter().map(|&window| (window, client)))
+				.chain(clients.containers.iter().map(|&window| (window, container)));
+			for (window, mask) in wanted {
+				let had = selected.get(&window).copied().unwrap_or(0);
+				let mask = had | u32::from(mask);
+				if mask == had {
+					continue;
 				}
+				selected.insert(window, mask);
+				// Unchecked: a window gone by now reports an error event, ignored.
+				connection
+					.change_window_attributes(
+						window,
+						&ChangeWindowAttributesAux::new().event_mask(EventMask::from(mask)),
+					)
+					.map_err(gone)?;
+				// A change between reading the window and selecting its events
+				// went unheard, so list once more.
+				pace.changed();
 			}
 			connection.flush().map_err(gone)?;
 			publisher.publish(desktop);
@@ -399,13 +410,19 @@ fn follow(
 }
 
 /// Whether an event can change the listing. A property other than the client
-/// list, a title, or a class (such as `_NET_WM_USER_TIME`, which changes on
-/// every keypress) cannot.
+/// list, a title, a class, or `WM_STATE` (such as `_NET_WM_USER_TIME`, which
+/// changes on every keypress) cannot.
 fn relevant(event: &Event, atoms: &Atoms) -> bool {
 	match event {
 		Event::PropertyNotify(event) => {
 			let atom = event.atom;
-			[atoms.client_list, atoms.client_list_stacking, atoms.name].contains(&atom)
+			[
+				atoms.client_list,
+				atoms.client_list_stacking,
+				atoms.name,
+				atoms.wm_state,
+			]
+			.contains(&atom)
 				|| atom == u32::from(AtomEnum::WM_NAME)
 				|| atom == u32::from(AtomEnum::WM_CLASS)
 		}
@@ -1086,10 +1103,20 @@ fn select_randr(connection: &RustConnection, root: XWindow) -> Result<(), Error>
 	Ok(())
 }
 
+/// The client windows, and the windows looked inside to find them.
+#[derive(Default)]
+struct Clients {
+	/// Front to back.
+	windows: Vec<XWindow>,
+	/// Without the window manager's client lists: each window looked inside,
+	/// such as a frame, whose new children and `WM_STATE` the watch hears of.
+	containers: Vec<XWindow>,
+}
+
 /// The client windows, front to back: the window manager's stacking list
-/// reversed, else its client list, else the client each of the root's
-/// children holds, top first.
-fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<Vec<XWindow>, Error> {
+/// reversed, else its client list, else the clients the root's children hold,
+/// top first.
+fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<Clients, Error> {
 	let read = |atom| -> Result<Vec<XWindow>, Error> {
 		Ok(connection
 			.get_property(false, root, atom, AtomEnum::WINDOW, 0, u32::MAX)
@@ -1103,11 +1130,17 @@ fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<
 	let mut stacking = read(atoms.client_list_stacking)?;
 	if !stacking.is_empty() {
 		stacking.reverse();
-		return Ok(stacking);
+		return Ok(Clients {
+			windows: stacking,
+			containers: Vec::new(),
+		});
 	}
-	let clients = read(atoms.client_list)?;
-	if !clients.is_empty() {
-		return Ok(clients);
+	let windows = read(atoms.client_list)?;
+	if !windows.is_empty() {
+		return Ok(Clients {
+			windows,
+			containers: Vec::new(),
+		});
 	}
 	let mut children = connection
 		.query_tree(root)
@@ -1116,17 +1149,20 @@ fn clients(connection: &RustConnection, root: XWindow, atoms: &Atoms) -> Result<
 		.map_err(codec)?
 		.children;
 	children.reverse();
-	children
-		.into_iter()
-		.map(|child| held(connection, atoms, child))
-		.collect()
+	let mut clients = Clients::default();
+	for child in children {
+		held(connection, atoms, child, &mut clients)?;
+	}
+	Ok(clients)
 }
 
-/// The client a top-level window holds: the window itself or its first
-/// descendant, breadth first, with `WM_STATE`, which a window manager sets on
-/// each client it manages, as one without the client lists frames each client
-/// in a window of its own. Under no window manager, the window itself.
-fn held(connection: &RustConnection, atoms: &Atoms, window: XWindow) -> Result<XWindow, Error> {
+/// Add the clients a top-level window holds, front to back: each window at or
+/// beneath it with `WM_STATE`, which a window manager sets on each client it
+/// manages, without looking inside a client. A window manager without the
+/// client lists frames each client in a window of its own, and may hold
+/// several frames in a virtual root. Holding none, as under no window
+/// manager, it is its own client.
+fn held(connection: &RustConnection, atoms: &Atoms, window: XWindow, clients: &mut Clients) -> Result<(), Error> {
 	// A window can go while this looks; it then holds nothing.
 	let managed = |window| -> Result<bool, Error> {
 		Ok(connection
@@ -1135,22 +1171,24 @@ fn held(connection: &RustConnection, atoms: &Atoms, window: XWindow) -> Result<X
 			.reply()
 			.is_ok_and(|reply| reply.type_ != u32::from(AtomEnum::NONE)))
 	};
-	if managed(window)? {
-		return Ok(window);
-	}
-	let mut parents = std::collections::VecDeque::from([window]);
-	while let Some(parent) = parents.pop_front() {
-		let Ok(tree) = connection.query_tree(parent).map_err(codec)?.reply() else {
+	let found = clients.windows.len();
+	let mut pending = vec![window];
+	while let Some(next) = pending.pop() {
+		if managed(next)? {
+			clients.windows.push(next);
+			continue;
+		}
+		clients.containers.push(next);
+		let Ok(tree) = connection.query_tree(next).map_err(codec)?.reply() else {
 			continue;
 		};
-		for child in tree.children {
-			if managed(child)? {
-				return Ok(child);
-			}
-			parents.push_back(child);
-		}
+		// Children come bottom first, and the stack hands back the last first.
+		pending.extend(tree.children);
 	}
-	Ok(window)
+	if clients.windows.len() == found {
+		clients.windows.push(window);
+	}
+	Ok(())
 }
 
 fn blend_cursor(rgb: &mut [u8], width: u32, height: u32, origin_x: i32, origin_y: i32, cursor: &GetCursorImageReply) {
@@ -1424,7 +1462,7 @@ mod tests {
 				..Default::default()
 			})
 		};
-		for atom in [1, 2, 3, AtomEnum::WM_NAME.into(), AtomEnum::WM_CLASS.into()] {
+		for atom in [1, 2, 3, 6, AtomEnum::WM_NAME.into(), AtomEnum::WM_CLASS.into()] {
 			assert!(relevant(&property(atom), &atoms), "{atom}");
 		}
 		// `_NET_WM_USER_TIME` and the like change on every keypress.
@@ -1798,23 +1836,26 @@ mod tests {
 				self.open_in(root, class, title, at, pixel)
 			}
 
-			/// Open a client inside a frame, as a window manager without the
-			/// EWMH client lists does: the frame, then the client.
-			fn framed(&self, class: &str, title: &str, at: Rectangle) -> (XWindow, XWindow) {
-				let root = self.connection.setup().roots[self.screen].root;
-				let frame = self.open_in(root, "", "", at, 0);
-				let inside = Rectangle {
-					x: 0,
-					y: 20,
-					width: at.width,
-					height: at.height - 20,
-				};
-				let client = self.open_in(frame, class, title, inside, 0);
+			fn root(&self) -> XWindow {
+				self.connection.setup().roots[self.screen].root
+			}
+
+			/// Open a client inside a frame in `parent`, as a window manager
+			/// without the EWMH client lists does: the frame, then the client.
+			fn framed(&self, parent: XWindow, class: &str, title: &str, at: Rectangle) -> (XWindow, XWindow) {
+				let frame = self.open_in(parent, "", "", at, 0);
+				let client = self.open_in(frame, class, title, inside(at), 0);
+				self.manage(client);
+				(frame, client)
+			}
+
+			/// Mark `window` a client the window manager manages.
+			fn manage(&self, window: XWindow) {
 				// `NormalState` and no icon window.
 				self.connection
 					.change_property32(
 						PropMode::REPLACE,
-						client,
+						window,
 						self.atoms.wm_state,
 						self.atoms.wm_state,
 						&[1, 0],
@@ -1822,7 +1863,6 @@ mod tests {
 					.unwrap()
 					.check()
 					.unwrap();
-				(frame, client)
 			}
 
 			fn open_in(&self, parent: XWindow, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
@@ -1895,6 +1935,16 @@ mod tests {
 
 			fn close(&self, window: XWindow) {
 				self.connection.destroy_window(window).unwrap().check().unwrap();
+			}
+		}
+
+		/// Where a frame at `at` holds its client: below a 20-pixel title bar.
+		fn inside(at: Rectangle) -> Rectangle {
+			Rectangle {
+				x: 0,
+				y: 20,
+				width: at.width,
+				height: at.height - 20,
 			}
 		}
 
@@ -1990,9 +2040,10 @@ mod tests {
 
 		#[test]
 		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
-		fn xvfb_lists_the_client_inside_a_frame() {
+		fn xvfb_lists_the_clients_inside_frames_and_a_virtual_root() {
 			let client = Client::new();
 			let (frame, window) = client.framed(
+				client.root(),
 				"MoqFramed",
 				"framed",
 				Rectangle {
@@ -2002,18 +2053,78 @@ mod tests {
 					height: 220,
 				},
 			);
+			// A virtual root holds a frame per client.
+			let at = |x| Rectangle {
+				x,
+				y: 0,
+				width: 300,
+				height: 220,
+			};
+			let virtual_root = client.open_in(
+				client.root(),
+				"",
+				"",
+				Rectangle {
+					x: 700,
+					y: 830,
+					width: 700,
+					height: 240,
+				},
+				0,
+			);
+			let (_, left) = client.framed(virtual_root, "MoqVirtual", "left", at(0));
+			let (_, right) = client.framed(virtual_root, "MoqVirtual", "right", at(350));
 			let desktop = desktop().unwrap();
 			assert!(
 				listed(&desktop, frame).is_none(),
 				"the frame is not a window of its own"
 			);
-			let listed = listed(&desktop, window).expect("the client inside the frame");
-			assert_eq!((listed.app.as_str(), listed.title.as_str()), ("MoqFramed", "framed"));
+			let framed = listed(&desktop, window).expect("the client inside the frame");
+			assert_eq!((framed.app.as_str(), framed.title.as_str()), ("MoqFramed", "framed"));
 			assert_eq!(
-				listed.placements.first().map(|at| (at.x, at.y, at.width, at.height)),
+				framed.placements.first().map(|at| (at.x, at.y, at.width, at.height)),
 				Some((300, 620, 300, 200))
 			);
+			let titles = [left, right].map(|window| listed(&desktop, window).map(|listed| listed.title.as_str()));
+			assert_eq!(
+				titles,
+				[Some("left"), Some("right")],
+				"both clients in the virtual root"
+			);
 			client.close(frame);
+			client.close(virtual_root);
+		}
+
+		#[tokio::test]
+		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
+		async fn xvfb_watch_hears_a_client_managed_inside_an_open_frame() {
+			kio::clock::host_time();
+			let client = Client::new();
+			let at = Rectangle {
+				x: 20,
+				y: 830,
+				width: 300,
+				height: 220,
+			};
+			let frame = client.open_in(client.root(), "", "", at, 0);
+			let mut watch = watch().await.unwrap();
+			watch.next().await.unwrap();
+			// The listing that follows the first selections comes within a
+			// pace; past it, only the frame's own events can report the client.
+			kio::clock::sleep(crate::capture::watch::PACE * 3).await;
+			// The window manager maps the client into its frame, then marks it
+			// managed, with nothing on the root to hear.
+			let window = client.open_in(frame, "MoqManaged", "managed", inside(at), 0);
+			client.manage(window);
+			until(&mut watch, "the managed client", |desktop| {
+				listed(desktop, window).is_some()
+			})
+			.await;
+			client.close(frame);
+			until(&mut watch, "the frame close", |desktop| {
+				listed(desktop, window).is_none()
+			})
+			.await;
 		}
 
 		#[tokio::test]

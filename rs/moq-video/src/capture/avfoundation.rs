@@ -497,14 +497,15 @@ struct Pace {
 impl Pace {
 	/// Whether a frame arriving at `now` may go out, taking its slot if so.
 	fn take(&mut self, now: kio::clock::Instant) -> bool {
-		// A frame a little early for its slot still takes it, so the camera's
-		// timing jitter cannot halve the rate.
-		if now.saturating_add(self.interval / 8) < self.next {
+		// A frame up to this far either side of its slot keeps to the
+		// schedule, so the camera's timing jitter cannot halve the rate.
+		let jitter = self.interval / 8;
+		if now.saturating_add(jitter) < self.next {
 			return false;
 		}
-		// Keep to the schedule, but start a new one after a gap rather than
-		// letting a burst catch up.
-		let slot = match now > self.next.saturating_add(self.interval) {
+		// A later frame starts a new schedule from itself, so the frames
+		// after a stall cannot take the slots it missed back to back.
+		let slot = match now > self.next.saturating_add(jitter) {
 			true => now,
 			false => self.next,
 		};
@@ -670,6 +671,12 @@ mod tests {
 		assert!(pace.take(at(20_000)));
 		assert!(!pace.take(at(20_033)));
 		assert!(pace.take(at(21_000)));
+		// A frame late for its slot, though by less than a whole interval,
+		// starts one too: the frame after it is not due for another second.
+		assert!(pace.take(at(22_950)));
+		assert!(!pace.take(at(22_983)));
+		assert!(!pace.take(at(23_800)));
+		assert!(pace.take(at(23_850)));
 	}
 
 	#[test]

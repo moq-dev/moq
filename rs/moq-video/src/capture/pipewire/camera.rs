@@ -400,7 +400,13 @@ impl Registry {
 			.loop_()
 			.iterate(pw::loop_::Timeout::Finite(Duration::ZERO));
 		self.check()?;
-		Ok(self.changed.replace(false))
+		Ok(self.changed())
+	}
+
+	/// Whether a camera came or went since this last said, including during a
+	/// listing, which dispatches the registry too.
+	pub(in crate::capture) fn changed(&self) -> bool {
+		self.changed.replace(false)
 	}
 
 	/// The PipeWire cameras merged into `v4l2`, as [`cameras`] lists them.

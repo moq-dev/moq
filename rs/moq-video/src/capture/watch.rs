@@ -177,17 +177,17 @@ impl<T: PartialEq> Publisher<T> {
 		let Ok(mut latest) = self.producer.write() else {
 			return false;
 		};
-		match &mut *latest {
-			Latest::Starting => *latest = Latest::Listed { version: 1, value },
+		// Read before writing: borrowing the guard mutably marks the list
+		// changed, which would wake every reader for an identical list.
+		let version = match &*latest {
+			Latest::Starting => 1,
 			Latest::Listed {
 				version,
 				value: current,
-			} if *current != value => {
-				*version += 1;
-				*current = value;
-			}
+			} if *current != value => version + 1,
 			Latest::Listed { .. } | Latest::Failed(_) => return false,
-		}
+		};
+		*latest = Latest::Listed { version, value };
 		true
 	}
 
@@ -261,8 +261,18 @@ mod tests {
 		assert!(now(&mut watch).is_pending(), "nothing listed yet");
 		assert!(publisher.publish(vec![1, 2]));
 		assert!(matches!(now(&mut watch), Poll::Ready(Ok(list)) if list == [1, 2]));
-		assert!(now(&mut watch).is_pending());
+		// A parked reader stays parked through an identical list.
+		struct Count(std::sync::atomic::AtomicUsize);
+		impl std::task::Wake for Count {
+			fn wake(self: std::sync::Arc<Self>) {
+				self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			}
+		}
+		let woken = std::sync::Arc::new(Count(Default::default()));
+		let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
+		assert!(watch.poll_next(&waiter).is_pending());
 		assert!(!publisher.publish(vec![1, 2]), "the same list wakes nobody");
+		assert_eq!(woken.0.load(std::sync::atomic::Ordering::Relaxed), 0);
 		assert!(now(&mut watch).is_pending());
 		assert!(publisher.publish(vec![2]));
 		assert!(publisher.publish(vec![3]));

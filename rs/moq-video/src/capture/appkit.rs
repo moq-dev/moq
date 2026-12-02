@@ -15,12 +15,13 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::Poll;
 
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use objc2_application_services::{AXIsProcessTrusted, AXObserver, AXUIElement};
+use objc2_application_services::{AXError, AXIsProcessTrusted, AXObserver, AXUIElement};
 use objc2_core_foundation::{
 	CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopCommonModes,
 	kCFRunLoopDefaultMode,
@@ -147,32 +148,78 @@ const MAIN_RUN_LOOP: std::time::Duration = std::time::Duration::from_secs(5);
 /// Fail unless the main run loop is running, naming `what` needs it.
 ///
 /// AVFoundation, `NSWorkspace`, and CoreGraphics deliver their change
-/// notifications through it, so without one a watch would stay silent. An
-/// app's main thread spends part of each turn outside the loop, handling the
-/// event it took, so this asks the loop to run a block rather than sampling
-/// whether it is inside one now.
+/// notifications through it, so without one a watch would stay silent. A loop
+/// inside a turn passes at once, which includes a call from one of its own
+/// callbacks. Otherwise, since an app's main thread spends part of each turn
+/// outside the loop handling the event it took, this asks the loop to run a
+/// block rather than refusing on one sample.
 pub(super) async fn main_run_loop(what: &str) -> Result<(), Error> {
 	let refused = || {
 		Error::Unsupported(format!(
 			"{what} on macOS needs the main run loop running, as an app's is, since the system reports those changes through it"
 		))
 	};
-	let main = CFRunLoop::main().ok_or_else(refused)?;
-	let (ran, turned) = tokio::sync::oneshot::channel();
+	let turned = match main_loop() {
+		None => return Err(refused()),
+		Some(MainLoop::Running) => return Ok(()),
+		Some(MainLoop::Probe(turned)) => turned,
+	};
+	let turned = kio::wait(|waiter| {
+		turned
+			.poll(waiter, |ran| match **ran {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			})
+			.map(|ran| ran.is_ok())
+	});
+	match kio::clock::timeout(MAIN_RUN_LOOP, turned).await {
+		Ok(true) => Ok(()),
+		Ok(false) | Err(_) => Err(refused()),
+	}
+}
+
+/// What [`main_loop`] found.
+enum MainLoop {
+	/// Inside a turn now, such as when asked from one of its callbacks.
+	Running,
+	/// Turns true once the loop runs the probe's block.
+	Probe(kio::Consumer<bool>),
+}
+
+/// The probe still queued on the main run loop, shared by every watch waiting
+/// on it, so a process whose loop never turns holds one block however often
+/// it asks.
+static PROBE: Mutex<Option<kio::Consumer<bool>>> = Mutex::new(None);
+
+/// Whether the main run loop is turning now, else a probe of its next turn;
+/// `None` without one. Synchronous, so no block or run loop is held across
+/// the caller's wait.
+fn main_loop() -> Option<MainLoop> {
+	let main = CFRunLoop::main()?;
+	if main.current_mode().is_some() {
+		return Some(MainLoop::Running);
+	}
+	let mut probe = PROBE.lock().unwrap();
+	// One that ran says only that the loop turned then, so ask again.
+	if let Some(queued) = probe.as_ref().filter(|queued| !*queued.read()) {
+		return Some(MainLoop::Probe(queued.clone()));
+	}
+	let ran = kio::Producer::new(false);
+	let turned = ran.consume();
 	let ran = Mutex::new(Some(ran));
 	let block = block2::RcBlock::new(move || {
-		if let Some(ran) = ran.lock().unwrap().take() {
-			let _ = ran.send(());
+		if let Some(ran) = ran.lock().unwrap().take()
+			&& let Ok(mut ran) = ran.write()
+		{
+			*ran = true;
 		}
 	});
 	// SAFETY: kCFRunLoopCommonModes is a static CFString, and the run loop
 	// copies the block, which captures only owned, thread-safe values.
 	unsafe { main.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&block)) };
 	main.wake_up();
-	match kio::clock::timeout(MAIN_RUN_LOOP, turned).await {
-		Ok(Ok(())) => Ok(()),
-		Ok(Err(_)) | Err(_) => Err(refused()),
-	}
+	*probe = Some(turned.clone());
+	Some(MainLoop::Probe(turned))
 }
 
 /// Follow the desktop, learning of window changes as `events` says.
@@ -453,8 +500,38 @@ const NOTIFICATIONS: [&str; 9] = [
 
 /// One app's observer, kept while the app runs.
 struct Observer {
-	_observer: CFRetained<AXObserver>,
+	observer: CFRetained<AXObserver>,
+	element: CFRetained<AXUIElement>,
 	source: CFRetained<CFRunLoopSource>,
+	/// The notifications the app refused for now, such as while it is still
+	/// launching, asked for again on each listing.
+	missing: Vec<&'static str>,
+}
+
+impl Observer {
+	/// Ask for each missing notification, keeping those the app refused for
+	/// now.
+	fn register(&mut self, pid: i32, info: *mut c_void) {
+		self.missing.retain(|name| {
+			let notification = CFString::from_str(name);
+			// SAFETY: `info` points at the signal, which outlives the observer.
+			let error = unsafe { self.observer.add_notification(&self.element, &notification, info) };
+			match error {
+				AXError::Success | AXError::NotificationAlreadyRegistered => false,
+				// This app never sends it, so asking again is wasted.
+				AXError::NotificationUnsupported => false,
+				_ => {
+					tracing::trace!(
+						pid,
+						notification = name,
+						error = error.0,
+						"could not observe an app notification"
+					);
+					true
+				}
+			}
+		});
+	}
 }
 
 /// Observe every app `content` lists that is not observed yet, and drop the
@@ -481,7 +558,10 @@ fn sync(
 		keep
 	});
 	for pid in running {
-		if observers.contains_key(&pid) {
+		if let Some(observer) = observers.get_mut(&pid) {
+			if !observer.missing.is_empty() {
+				observer.register(pid, info);
+			}
 			continue;
 		}
 		let mut raw = std::ptr::null_mut();
@@ -498,31 +578,19 @@ fn sync(
 		let observer = unsafe { CFRetained::from_raw(observer) };
 		// SAFETY: `pid` is a running process; the element is a +1 reference.
 		let element: CFRetained<AXUIElement> = unsafe { AXUIElement::new_application(pid) };
-		let mut registered = true;
-		for name in NOTIFICATIONS {
-			let name = CFString::from_str(name);
-			// SAFETY: `info` points at the signal, which outlives the observer.
-			let error = unsafe { observer.add_notification(&element, &name, info) };
-			if error.0 != 0 {
-				tracing::trace!(pid, notification = %name, error = error.0, "could not observe an app notification");
-				registered = false;
-			}
-		}
-		// An app still launching may refuse; leave it unobserved, so the next
-		// listing tries again.
-		if !registered {
-			continue;
-		}
 		// SAFETY: the observer is valid; the source is a +0 reference retained here.
 		let source = unsafe { observer.run_loop_source() };
 		run_loop.add_source(Some(&source), mode);
-		observers.insert(
-			pid,
-			Observer {
-				_observer: observer,
-				source,
-			},
-		);
+		let mut observer = Observer {
+			observer,
+			element,
+			source,
+			missing: NOTIFICATIONS.to_vec(),
+		};
+		// What the app accepts is heard at once; what it refuses, such as
+		// while it is still launching, is asked for again on the next listing.
+		observer.register(pid, info);
+		observers.insert(pid, observer);
 	}
 }
 

@@ -793,6 +793,19 @@ where
 mod tests {
 	use super::*;
 
+	/// A picker starts listings and watches from spawned tasks, which need
+	/// their futures `Send` on every platform.
+	#[test]
+	fn listing_and_watch_futures_are_send() {
+		fn send<T: Send>(_: T) {}
+		send(cameras());
+		send(desktop());
+		send(icon("app", 32));
+		send(Watch::cameras());
+		send(Watch::desktop(WindowEvents::default()));
+		send(Watch::desktop(WindowEvents::Accessibility));
+	}
+
 	#[test]
 	fn source_labels_add_the_source_kind() {
 		assert_eq!(Source::Camera(None).label(), "camera");
