@@ -133,7 +133,7 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
   parsing in `@moq/watch`).
 - ✅ Plan `cea608` end-to-end first
   ([caption import](/rs/moq-mux/src/container/captions.rs) and
-  [watch rendering](/quest/m3/transcribe/caption-watch.md)), with `cea708` as
+  [watch rendering](/js/watch/src/text/cea608/index.ts)), with `cea708` as
   a follow-up ([caption-708](/quest/m4/caption-708.md)) (rejected: extracting
   both now while rendering only 608; planning both end-to-end upfront).
 - ✅ Keep MSF's `accessibility` field out of hang and `@moq/watch`, with no
