@@ -285,25 +285,55 @@ c-tests *args:
 # declare, so CI runs this after `cargo hakari disable && cargo update
 # --workspace`; do the same locally, then `git checkout Cargo.lock rs/workspace-hack`.
 
-# Compile the full feature matrix, including isolated combinations and their tests.
-features:
+# Each shard is one of CI's parallel Features jobs, sized to finish well inside
+# its hour.
+#
+# isolated: per-crate feature subsets that a workspace build would unify away.
+# media: the media boundaries and their dependency absence contracts.
+# crates: no-default-features crate builds and moq-cli's capture tests.
+# lint: workspace all-features clippy and docs.
+# test: workspace all-features nextest, moq's only all-features test run.
+
+# Compile the full feature matrix, including isolated combinations and their tests, or only the named shards.
+[positional-arguments]
+features *shards:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
-    run just rs net-features --all
-    run just rs coroutines
-    run just rs quic-features --all
-    run just rs media-features --all
-    run bash sh/local.sh cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
-    run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
-    run just rs test -p moq-cli --no-default-features --features capture -E 'test(capture_window)'
-    run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(capture_window)'
-    # Alone, since the workspace's `kio/sim` dev-dependencies would unify `kio/async` back in.
-    run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
-    run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
-    run bash sh/local.sh cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
-    run bash sh/rs/nextest.sh cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
+    shards=("$@")
+    ((${#shards[@]})) || shards=(isolated media crates lint test)
+    for shard in "${shards[@]}"; do
+        case $shard in
+            isolated)
+                run just rs net-features --all
+                run just rs coroutines
+                run just rs quic-features --all
+                ;;
+            media)
+                run just rs media-features --all
+                ;;
+            crates)
+                run bash sh/local.sh cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
+                run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
+                run just rs test -p moq-cli --no-default-features --features capture -E 'test(capture_window)'
+                run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(capture_window)'
+                # Alone, since the workspace's `kio/sim` dev-dependencies would unify `kio/async` back in.
+                run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
+                run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
+                ;;
+            lint)
+                run bash sh/local.sh cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
+                run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
+                ;;
+            test)
+                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
+                ;;
+            *)
+                echo "usage: just rs features [isolated|media|crates|lint|test]..." >&2
+                exit 2
+                ;;
+        esac
+    done
     finish
 
 # Compile and test the explicit-time model without async helpers or sessions.

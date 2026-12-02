@@ -21,8 +21,15 @@ jobs:
       matrix:
         # The queue checks default features only. Nightly and release PRs
         # keep the feature matrix and optimized artifacts; release binding
-        # workflows cover their optimized libraries separately.
-        recipe: ["rs features"]
+        # workflows cover their optimized libraries separately. One job per
+        # `just rs features` shard keeps each well inside the hour: together
+        # they outgrew it.
+        recipe:
+          - rs features isolated
+          - rs features media
+          - rs features crates
+          - rs features lint
+          - rs features test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
