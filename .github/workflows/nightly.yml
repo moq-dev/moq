@@ -538,8 +538,9 @@ jobs:
       matrix:
         # The largest model gets a runner of its own, as do the warm model
         # (its configs take about an hour together), the credit models
-        # (about 35 minutes), and the four large subscribe configs in two pairs
-        # (about 85 and 120 minutes here, past one leg's limit together); the
+        # (about 35 minutes), and the four large subscribe configs over two legs
+        # (about 100 minutes each here, past one leg's limit together;
+        # SubscribeDedupThree's estimate is scaled from a local run); the
         # `rest` leg takes every other config, so a new one is checked without
         # editing this list. A new leg goes last, since each leg's cache key
         # holds its index.
@@ -553,10 +554,10 @@ jobs:
             paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
           - name: credit
             paths: rs/moq-net/verify/credit
-          - name: subscribe accounting
-            paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg
-          - name: subscribe dedup
-            paths: rs/moq-net/verify/subscribe/SubscribeDedup.cfg rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg
+          - name: subscribe
+            paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg rs/moq-net/verify/subscribe/SubscribeDedup.cfg
+          - name: subscribe dedup three
+            paths: rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

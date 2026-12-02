@@ -12,7 +12,7 @@ Bisected with `cargo bench -p moq-net --features async --bench track -- 'track_s
 
 The bench's module doc states the contract: "the repeat parks again without walking, so a slope over the gaps means a repeated read revisits them again". Fix the read path so a repeat parks without walking the gaps, rather than shrinking the bench. Measure the fix as the 11-29 and 12-01 bisects did: user instructions per call on one pinned core, before and after, beside the wall-clock bench.
 
-Decided 2026-12-02 (maintainer, /quest-plan): ✅ m1, so 0.22 likely ships without the cliff (rejected: m0, blocking every release; m3, the routing for a weekly bench regression, which would likely ship it).
+Decided 2026-12-02 (maintainer, /quest-plan): ✅ m1, ranking it ahead of m3 so it likely lands before 0.22 ships #9961, though the cut does not wait on it (rejected: m0, blocking every release; m3, the routing for a weekly bench regression). It is listed among m1's exceptions in [the questline](/quest/README.md).
 
 Public API: none. Wire: none.
 
