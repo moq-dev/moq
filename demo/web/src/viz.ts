@@ -260,6 +260,8 @@ export function bufferBars(parent: Signals.Effect, watch: MoqWatch): HTMLElement
 
 	// Set the playback delay, in milliseconds.
 	const setDelay = (ms: number) => {
+		// Inside a <moq-sync> whose delay applies, the group sets it, not this control.
+		if (watch.sync.grouped.peek()) return;
 		watch.delay = Duration.millis(Math.max(0, Math.min(BUFFER_MAX, ms)));
 	};
 
