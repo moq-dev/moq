@@ -7,8 +7,11 @@ grouped into milestones ordered by priority.
 
 ## Plan
 
-m0 holds urgent work of any type: release-line maintenance, broken CI and
-Nightly, and any fix that cannot wait for its milestone, breaking or not.
+m0 holds what blocks every release: broken CI and Nightly, the regressions
+and flakes they find, and any fix that cannot wait for its milestone, breaking
+or not. Porting a fix onto `release` is release work, not a blocker: the fix
+lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
+it never holds the backport it describes.
 m1 holds this cycle's additive work: improvements and fixes that need no
 semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
@@ -29,8 +32,16 @@ regression or flake that a Nightly batch or a release check finds is filed in
 m0, and a maintainer accepts it by deleting its quest with the decision
 recorded. Work that can only run after a release, such as archiving a mirror
 once a package publishes, joins m3 or waits under `## Parked`, so it never holds
-the release it waits on. `kixel.quest release` is to fail a candidate while
-`main`'s `quest/m0/` holds any quest (a kixel-ai/quest follow-up).
+the release it waits on. The `release` branch's merge queue (to be renamed
+`stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
+into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
+`quest land` is to file a red Nightly batch suite or release check in m0, as
+kixel-ai/quest's
+[m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
+and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
+quests plan (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
+replacing the `kixel.quest release` check moq had planned, which let backports
+pass).
 
 Until the `0.22.0` cut (decided 2026-11-28, maintainer, /quest-run), m0 to m2
 focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2

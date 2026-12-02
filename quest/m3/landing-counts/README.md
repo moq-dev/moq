@@ -39,11 +39,8 @@ This README's own work, after the children:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/quest: a failing Nightly batch suite opens an m0 quest PR naming its range and its summary (here, the bisected PR and moved rows), and `kixel.quest release` fails a candidate while `main`'s `quest/m0/` holds any quest. Check that kixel-ai/quest's quest tree has both planned or shipped (planned from moq-dev/moq's `quest/m3/landing-counts/` follow-ups).
-
 ## Related
 
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper
