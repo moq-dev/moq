@@ -11,7 +11,7 @@
 Media muxers and demuxers for [Media over QUIC](https://moq.dev). Takes
 containerized or raw-codec media in, produces a [hang](https://github.com/moq-dev/moq/tree/main/rs/hang) broadcast - or the other way around.
 
-**Containers:** fMP4 / CMAF, MKV / WebM, MPEG-TS, FLV, LOC, hang Legacy.
+**Containers:** fMP4 / CMAF, regular MP4 (import and seek index), MKV / WebM, MPEG-TS, FLV, LOC, hang Legacy.
 **Codecs:** H.264, H.265, AV1, AAC, Opus.
 
 The crate splits along two axes:

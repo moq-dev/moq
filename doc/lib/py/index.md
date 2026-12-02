@@ -23,6 +23,8 @@ broadcast and does not keep it open. `ContainerProducer` takes chunks split anyw
 so a raw byte stream needs no other importer.
 `ContainerFormat.fmp4()` splits each fragment into one frame per sample.
 `ContainerFormat.mp4()` does the same for a regular MP4, its `moov` before or after its media.
+A file with more than 64 MiB of media before a trailing `moov` is refused;
+`ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` moves the `moov` to the front.
 Media timestamps are exact `moq.Timestamp(value, scale)` records, so a 90 kHz tick survives a read and republish.
 `Timestamp.from_timedelta` is exact; `.to_timedelta()` rounds down to a whole microsecond.
 Every write takes a timestamp, and the library never substitutes zero or now.

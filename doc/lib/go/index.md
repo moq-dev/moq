@@ -34,6 +34,8 @@ and do not keep it open; release the handle with `Close` on the calling goroutin
 `NewContainerProducer` takes chunks split anywhere, so a raw byte stream needs no other importer.
 `Fmp4ContainerFormat()` splits each fragment into one frame per sample, and `Mp4ContainerFormat()`
 does the same for a regular MP4, its `moov` before or after its media.
+A file with more than 64 MiB of media before a trailing `moov` is refused;
+`ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` moves the `moov` to the front.
 For arrival-order reads, decode each group from `moq.TrackConsumer.RecvGroup` with
 `media.NewGroupConsumer` and the track's catalog `Rendition`; frames carry container media time as they land. `media.FetchGroup`
 fetches and decodes one past group.

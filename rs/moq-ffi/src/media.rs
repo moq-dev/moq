@@ -450,7 +450,8 @@ impl MoqContainerFormat {
 	}
 
 	/// Regular MP4, with its `moov` before or after its media, or fragmented, split into one frame
-	/// per sample.
+	/// per sample. With the `moov` last, its media is held until the `moov` arrives, and a write
+	/// past 64 MiB of it fails; `ffmpeg -movflags +faststart` moves the `moov` to the front.
 	#[uniffi::constructor]
 	pub fn mp4() -> Arc<Self> {
 		Arc::new(Self(moq_mux::import::ContainerFormat::Mp4))
