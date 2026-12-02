@@ -48,14 +48,18 @@ focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
 only when the cut's `Required` or [lite-07 finalization](/quest/m2/lite07-finalize.md)
 needs it, directly or transitively, or when it makes a semver-breaking API or
 wire change, which cannot ship in a patch. m0 holds the cut's operational
-blockers: green Nightly, Interop, and Video runs, the flakes that turn them
-red, and the cut's other m0 `Required` entries. m2 holds the breaking changes
+blockers: moq's release checks, which every release candidate runs on itself
+(decided 2026-12-01), the failures and flakes that turn them red, and the
+cut's other m0 `Required` entries. m2 holds the breaking changes
 and the non-breaking work the cut or lite-07 finalization requires; a quest
 stays in m2 only for a reason of its own, since the cut waiting on m2 is not
 one. m1 holds only in-flight work open PRs claimed before the decision: a
 claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
-moves to m3 once the claim ends. The one exception was liveness knobs, which
-the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer).
+moves to m3 once the claim ends. The exceptions are liveness knobs, which
+the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer),
+and [SRT handshake panics](/quest/m1/srt-handshake-panics.md), which stop a
+whole SRT listener (decided 2026-12-01, maintainer, `/quest-import` of
+[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)).
 Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)
@@ -133,9 +137,12 @@ The [release execution](/quest/m3/release/README.md) starts once m2 is done.
 It publishes artifacts before downstream adoption and rollout can complete.
 Critical fixes continue to reach the existing release through backports.
 
-Test flakes join m0 without asking (decided 2026-11-05, maintainer): a test
-that fails intermittently in CI, Nightly, or the merge queue becomes a child
-of m0's open `test-flakes-N` epic, or of a fresh one carrying the last epic's
-rules from git history when none is open. Skills that plan
-follow-ups plan a reported flake there without asking whether or where; the
-planning PR's review is the check.
+Test flakes join the open `test-flakes-N` epic without asking (decided
+2026-11-05, maintainer): a test that fails intermittently in CI or the merge
+queue becomes its child, or a child of a fresh one carrying the last epic's
+rules from git history when none is open. That epic lives in m3 since
+2026-12-01 (maintainer, `/quest-import` of
+[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
+test-flakes-5 moved there; a flake a Nightly batch or release check finds is
+filed in m0, as above. Skills that plan follow-ups plan a reported flake
+without asking whether or where; the planning PR's review is the check.

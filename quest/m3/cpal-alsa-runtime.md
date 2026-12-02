@@ -1,80 +1,69 @@
-# [S] A cpal release loads libasound at runtime
+# [L] moq-audio's Linux audio leaves cpal for hosts loaded at runtime
 
 ## Goal
 
-A cpal release on crates.io whose Linux build no longer makes libasound a
-load-time requirement, either by loading it at runtime (dlopen) or by putting
-the ALSA host behind a feature that the PulseAudio host can replace. Once the
-release is out, delete this quest.
-
-## Waiting
-
-- RustAudio/cpal: ships that release, as asked in
-  [RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421) (or
-  diwic/alsa-sys, if the loading lives there). Check: build a capture and
-  playback `moq-cli` against that release (with runtime loading,
-  `--features capture`; with an optional host, cpal's ALSA host off and
-  `pulseaudio` on) and confirm `readelf -d` lists no `libasound.so.2` under
-  `NEEDED`. A clean `readelf` is not enough on its own: the binary must also
-  start, list devices, and play on a host without libasound, as
-  [capture-alsa-link](/quest/m3/capture-alsa-link.md) verifies.
+On Linux, moq-audio's capture, playback, and device listing run on three
+hosts it drives itself, each loaded at runtime and skipped when its library
+is missing: PipeWire through `kodecs-pipewire`, PulseAudio through the
+pure-Rust `pulseaudio` crate (a protocol client, no library), and ALSA
+through `kodecs-alsa`. A Linux build then needs no system headers,
+pkg-config, or libclang, carries no load-time requirement on libasound or
+libpipewire, and still finds devices on a host with no sound server. macOS
+and Windows stay on `cpal` (CoreAudio, WASAPI), which leaves the Linux
+dependency graph.
 
 ## Plan
 
-Moved from m5 to m3 2026-11-13 (maintainer, /quest-plan):
-[cli-packaging](/quest/m3/cli-packaging.md) in m3 requires it, and no quest
-requires one in a later milestone. ✅ m3 (rejected: moving cli-packaging and
-nixpkgs-cli to m5, which waits for the cut).
+Decided 2026-12-01 (maintainer, /quest-import of
+[moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
+follow-up): ✅ Linux audio moves off upstream `cpal` onto `kodecs-pipewire`,
+pure-Rust `pulseaudio`, and `kodecs-alsa`, waiting on kodecs's publishes
+(rejected: replanning only once both publish; keeping the wait on
+[RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421)). This
+replaces the 2026-10-08 plan to park until cpal loads libasound at runtime
+and the 2026-11-15 one to fork cpal, alsa, and alsa-sys once that wait
+blocked: #1421 got no decision (a cpal maintainer replied that an optional
+ALSA host would break existing builds), and kodecs now plans both crates,
+loaded with `dlopen` and built from checked-in bindings (rejected there: a
+cpal fork; a cross-platform `kodecs-audio` wrapper).
 
-Decided 2026-10-08: the capture chain (this quest,
-[capture-alsa-link](/quest/m3/capture-alsa-link.md), and
-[Ship capture and playback](/quest/m3/cli-packaging.md)) parks until cpal
-ships runtime ALSA loading, with no fork taken meanwhile.
+Guidance:
 
-Moved to m5 2026-11-12 (maintainer, /quest-audit): it waits only on an upstream cpal release. Superseded 2026-11-13: it is back in m3, per the decision above.
+- A Linux host layer behind moq-audio's existing `capture` and `playback`
+  API, with `cpal` a dependency for macOS and Windows only. Cover what
+  moq-audio takes from cpal today (devices, the default device, input and
+  output streams with a period, sample formats), not a general audio API.
+- Host order: PipeWire, PulseAudio, then ALSA, so a machine running a sound
+  server keeps its routing and device names and a headless one still reaches
+  ALSA. Both kodecs crates expose `load() -> Result<(), LoadError>` with an
+  injectable loader, as `kodecs-nvenc` does: call it at setup, fall through
+  on a `LoadError`, and fail loudly only when no host loads.
+- PulseAudio periods: ask for about 20 ms in both directions, since the
+  server's default is 2 s
+  ([PulseAudio capture periods](/quest/m3/pulseaudio-capture-period.md));
+  carry that quest's rule over if it landed on cpal's host first.
+- moq-audio's `pipewire` and `pulseaudio` features only customize cpal
+  today. With every host loaded at runtime they may have nothing left to
+  pick; decide in the PR whether they stay as host opt-outs or go (removing
+  a feature breaks moq-audio's dependents), with moq-cli's matching flags.
+- Tests: each host for real in `just rs audio-devices` (the private null
+  sink serves PulseAudio; kodecs tests ALSA's `null` PCM and a private
+  headless PipeWire daemon the same way), a missing-library test per host,
+  and `readelf -d` on a `capture,playback` build listing neither
+  `libasound.so.2` nor `libpipewire-0.3.so.0` under `NEEDED`.
+- Update moq-audio's and moq-cli's feature comments that call libasound a
+  build-time link.
 
-Filed 2026-11-02 (maintainer-approved, /quest-unblock): [RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421), recommending runtime loading first (most naturally in alsa-sys) and an optional ALSA host second. Related, not duplicates: RustAudio/cpal#1404 (FreeBSD-only `alsa` feature), cpal#929, and diwic/alsa-sys#10 (static linking).
+Public API: `capture` and `playback` are unchanged; moq-audio's host
+features may change (above). Wire: none.
 
-State as of 2026-11-12: #1421 is open. A cpal maintainer replied on
-2026-11-04 that an optional ALSA host would break existing builds and that
-`default_host()` would then have no host to return on a headless Linux
-build, and asked whether static linking would do; nothing is decided. cpal's
-latest release is still 0.18.2 (2026-08-16), the version pinned here.
+## Waiting
 
-State as of 2026-10-05: cpal 0.18.2 and cpal master (0.19.0)
-both depend on `alsa` unconditionally on Linux and the BSDs. `alsa` 0.12.1
-depends on `alsa-sys` 0.6.1, whose build script links libasound through
-pkg-config and offers no runtime-loading mode.
-
-Two upstream shapes, either of which unblocks
-[Audio capture without runtime system libraries](/quest/m3/capture-alsa-link.md):
-
-- **Runtime loading.** An `alsa-sys` feature that resolves the `snd_*`
-  symbols through dlopen (bindgen can emit such a wrapper), forwarded by
-  cpal, with the ALSA host reporting itself unavailable when libasound is
-  missing so host selection falls through. Keeps raw ALSA on hosts without a
-  sound server.
-- **Optional ALSA host.** A default-on cpal feature for the ALSA host. cpal's
-  `pulseaudio` host is a pure-Rust protocol client, so a build with ALSA off
-  and `pulseaudio` on needs no system audio library, but loses devices on
-  hosts that run no sound server.
-
-Runtime loading matches the vaapi and nvidia pattern and the quest's
-fall-through goal, so prefer it.
-
-Fallback if upstream declines: fork `cpal`, `alsa`, and `alsa-sys` as
-published crates, as moq-v4l was. It is the only in-tree route that reaches
-`cargo install moq-cli`, at the cost of carrying three forks for one library.
-Decided 2026-11-15 (maintainer, /quest-complete, on
-[cli-packaging](/quest/m3/cli-packaging.md)): keep waiting, and take the
-fork only once the wait becomes a blocker.
-
-Rejected in-tree routes, for whoever retries this: a `[patch.crates-io]` fork
-of `alsa-sys` does not reach `cargo install moq-cli` or crates.io consumers
-of moq-audio, and defining the `snd_*` symbols in moq-audio so `--as-needed`
-drops libasound interposes them process-wide and breaks silently when cpal
-calls a symbol the shim misses.
+- moq-dev/kodecs: `kodecs-alsa` and `kodecs-pipewire` are published on
+  crates.io. Check with `cargo info kodecs-alsa` and
+  `cargo info kodecs-pipewire`.
 
 ## Related
 
-- [Ship capture and playback](/quest/m3/cli-packaging.md) - needs the microphone path to start without libasound
+- [Ship capture and playback](/quest/m3/cli-packaging.md) - needs the microphone path to start without system libraries
+- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - the same crate for screen and camera capture

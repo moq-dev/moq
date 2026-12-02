@@ -368,9 +368,11 @@ candidate:
   `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
   notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
   0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
-- The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
-  compatibility in its Release gate, which a backport PR still skips (planned by the audit's
-  PR). Read both results on the cut PR rather than repeating them by hand.
+- The cut's candidate runs Released wire compatibility in moq's release checks
+  ([release checks](/quest/m0/release-checks.md)), which backports run too. Read that result
+  on the candidate rather than repeating it by hand. The moq-transport matrix is Interop,
+  signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
+  Interop run covering the candidate's `main` commit for context, not as a gate.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
@@ -381,7 +383,7 @@ candidate:
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
-- [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
-- [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
+- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the cut is a `main -> release` PR, which lands only after `release-checks.yml` passes on its own candidate (decided 2026-12-01; Interop is never a release gate, so interop green no longer blocks the cut)
 - [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - an ordered oldest-first read through a warmed relay can hang (decided 2026-11-30)
+- [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - a breaking `moq_hls::Server` API change, m2 work held at its claimed m3 path (decided 2026-12-01)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

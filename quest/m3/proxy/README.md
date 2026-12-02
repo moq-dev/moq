@@ -2,60 +2,44 @@
 
 ## Goal
 
-A session can open `PROXY <broadcast>`: one bidirectional stream of opaque
-bytes, routed hop by hop to that broadcast's publisher the way a subscription
-is, with no group cache and no fan-out. Each hop holds about a stream's flow
-control window. Through a hop whose version lacks PROXY, moq-net carries the
-same stream as two tracks under a hidden `.proxy/` namespace and converts it
-back at the next hop that has it, so an application sees one API on every
-path and never branches on the version. That covers every moq-transport hop
-and a moq-lite hop on a version before PROXY's, as between moq.pro's relays
-mid-rollout, where two releases run side by side (AGENTS.md). A relay on
-cdn.moq.pro forwards it.
-
-Boundaries:
-
-- The bytes are opaque. Identity, framing, and meaning are the
-  application's, carried in band.
-- A hop failure resets the stream, as a broken TCP path would. Only the
-  `.proxy/` track form can resume, from its cache.
-- No fan-out and no caching on the moq-lite form.
+This epic and its children (`stream.md`, `moqt.md`, `grants.md`) are
+deleted, unbuilt, once no downstream plan reads the epic's absence as PROXY
+having shipped. It proposed `PROXY <broadcast>`, one bidirectional stream of
+opaque bytes routed hop by hop, carried as `.proxy/` tracks through hops
+without it, behind new `dial` and `listen` grants. No code, API, or wire
+changes.
 
 ## Plan
 
-Decided 2026-11-20 (maintainer, /quest-plan from Kixel's
-[proxy](https://github.com/kixel-ai/kixel.ai/blob/main/quest/m1/proxy.md)
-(formerly `stream-memory.md`) question):
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10157](https://github.com/moq-dev/moq/issues/10157), replacing
+[moq-dev/moq#9816](https://github.com/moq-dev/moq/pull/9816)): ✅ delete the
+epic (rejected: keeping PROXY parked in m3, clutter for a direction the
+maintainer rejected). It helps only ordered byte streams, at the cost of a
+new wire stream type, conversion machinery, and a new grant surface, and
+`AGENTS.md` asks before building TCP tunnels a large live-media platform
+would not use. Client/server flows stay on plain two-track sockets
+(`.server` / `.client`), documented in the standalone draft
+`draft-lcurley-moq-socket`
+([moq-dev/moq#9817](https://github.com/moq-dev/moq/pull/9817)). Bounding a
+1:1 socket's per-hop cache is
+[unbounded groups](/quest/m3/unbounded-groups/README.md)' job.
+✅ Landing order (maintainer, 2026-11-28): downstream planning references
+that read this epic's absence as "PROXY shipped" go first (rejected: delete
+first and update them after); the wait below holds the whole epic until
+then.
 
-- ✅ A generic primitive here, a proxied stream to an announced broadcast,
-  that Kixel's TCP byte streams use first (rejected: a TCP feature with an
-  exception to AGENTS.md's rule that TCP tunnels belong to Kixel). Kixel's
-  copies of a byte stream hold up to a group's 32 MiB cache per hop, and TCP
-  gains nothing from a cache or fan-out.
-- ✅ It reaches cdn.moq.pro too (rejected: only Kixel's own hops, which would
-  need nothing here; Kixel's hops first and the CDN later).
-- ✅ `PROXY <broadcast>`, reusing broadcast routing, as one bidirectional
-  stream (rejected: addressing by endpoint ID, which needs its own routing).
-- ✅ moq-net converts PROXY to and from moq-transport, as tracks under a
-  `.proxy/` namespace (rejected: a dialer that tries PROXY and falls back to
-  tracks itself; a dialer that reads the first hop's version, which cannot see
-  later hops).
-- ✅ The moq-transport form is Kixel's two-track byte stream, moved here
-  ([moqt](/quest/m3/proxy/moqt.md)) (rejected: a fresh encoding).
-- ✅ Identity is in band, the application's job (rejected: the relay vouching
-  for the dialer, which needs an identity type moq-net lacks).
-- ✅ Explicit `dial` and `listen` grants ([grants](/quest/m3/proxy/grants.md))
-  (rejected: reading a broadcast meaning dial and publishing it meaning listen,
-  which would let any viewer's token open a stream to a media publisher).
-  Confirmed by the maintainer in the plan's review, 2026-11-20.
+This README's remaining work: once the wait clears, `quest rm -r
+quest/m3/proxy` in a deletion-only PR. The rejected design's decisions are in
+git history.
 
-m3: it is a wire change a named consumer, Kixel, waits on, and it should not
-gate the cut. kixel-ai/kixel.ai's `quest/m1/proxy.md` adopts it once
-cdn.moq.wtf runs it.
+## Waiting
 
-Decided in the plan's review, 2026-11-20 (maintainer): ✅ the
-conversion keys on each hop's negotiated version lacking PROXY, not on
-moq-transport alone, so a mixed-release relay pair or a moq-lite version
-before PROXY's carries the track form rather than refusing (rejected: converting on
-moq-transport hops only, which breaks streams mid-rollout). This extends the
-moq-transport decision above; it adds no dialer-side fallback.
+- kixel-ai/kixel.ai: `quest/m1/proxy.md` no longer checks that
+  `quest/m3/proxy/` 404s on moq main (its `## Waiting` item reading the
+  epic's deletion as PROXY having shipped). Check that file on kixel.ai's
+  `main`.
+
+## Closes
+
+- [#10157](https://github.com/moq-dev/moq/issues/10157)

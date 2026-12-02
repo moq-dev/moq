@@ -10,23 +10,23 @@ so it only needs to stay green.
 
 ## Waiting
 
-- moq-dev/moq: the next scheduled Interop run on `main` passes, now that the
-  catalog fix ([moq-dev/moq#9333](https://github.com/moq-dev/moq/pull/9333)),
-  the open-GOP fixture ([moq-dev/moq#9306](https://github.com/moq-dev/moq/pull/9306)),
-  the datagram assertion ([moq-dev/moq#9197](https://github.com/moq-dev/moq/pull/9197)),
-  and the range table's `relay-warm` marker
-  ([moq-dev/moq#9408](https://github.com/moq-dev/moq/pull/9408)) have landed. The
-  Chromium `reattach reaches live` failure of 2026-11-22 passed on 2026-11-23 (see Plan). Check
-  with `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
-  then the run's STEPS summary. The JS route port that [moq-dev/moq#8290](https://github.com/moq-dev/moq/pull/8290)
-  waited on landed in [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443),
-  so the pass now runs the datagram step, and the `replacement` case runs by
-  default on both engines and every wire since
-  [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293). Close this quest
-  only after the [relay fill fix](https://github.com/moq-dev/moq/pull/10020)
-  has landed and a scheduled Interop run on `main` passes, including `Relay fills`.
+- moq-dev/moq: the next scheduled Interop run on `main` passes. Check with
+  `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
+  then the run's STEPS summary. The last blockers have landed: the
+  [relay fill fix](https://github.com/moq-dev/moq/pull/10020), after which the
+  2026-11-30 run [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)
+  (`87254a8bf0`) passed `Relay fills`, and the open-GOP fixture fix
+  ([moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)) for that
+  run's only failure, `Harness regressions`' `page: Decoding error.`. The
+  `replacement` case runs by default on both engines and every wire since
+  [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293), and the
+  datagram step runs since [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443).
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, cross-repo release model): ✅ Interop is never a release gate; it is batch signal, and its alert stays open until it passes. This supersedes the 2026-11-29 decision below that the `0.22.0` cut waits for a green scheduled Interop run, and [cut](/quest/m3/release/cut.md) no longer requires this epic. Its Goal stands as signal: a red Interop run should still mean a new break.
+
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [test-flakes-5](/quest/m3/test-flakes-5/README.md), keeping its Goal as signal (rejected: keeping both in m0), since m0 holds what blocks a release and Interop blocks none.
 
 Found 2026-11-19 by the Nightly triage of run
 [44562804083](https://github.com/moq-dev/moq/actions/runs/44562804083):

@@ -35,6 +35,30 @@ separate `moq-tokio`-only trait; exposing only a narrow shard config plus
 `on_cid` callback; leaving `&mut self` + `InvalidCid` + factory-closure
 boilerplate unchanged).
 
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10152](https://github.com/moq-dev/moq/issues/10152)): ✅ embedder-only relay
+inputs ride serde-skipped `Config` fields, read by the one
+`Relay::load(config)`, as `listen.implementation` already does (rejected: a
+separate embedder struct through `Relay::load_with(config, embed)`, which adds
+a second loader, a parallel path into each listener, and the `foo_with_x`
+shape the API rules discourage). The same rule covers pre-bound sockets in
+[external sockets](/quest/m3/embedder-slots/external-sockets.md).
+
+Resume from branch `quest/m3/embedder-slots/cid-generator` (closed draft
+[moq-dev/moq#10136](https://github.com/moq-dev/moq/pull/10136)), which
+implements this and awaits `/quest-review`. Kept from it:
+
+- The generator rides `listen::Config::cids` and `cluster::listen::Config::cids`,
+  never serialized or parsed, so one field reaches `server::Config.listen`,
+  the tokio workers, the `io_uring` workers, and `Relay::load(config)`.
+- One callback type, `moq_tokio::quic::Cids`, serves both the per-listener and
+  per-worker forms; a shared generator converts in through
+  `From<Arc<dyn CidGenerator>>`.
+- `moq-uring` takes the generator on `quic::endpoint::Config`, beside the other
+  endpoint-wide keys (`reset_secret`, `provider`).
+
+Scope:
+
 - **Trait cleanup in `kuic` (`rs/kuic/src/cid_generator.rs`,
   `rs/kuic/src/config/endpoint.rs`)**:
   - Rename `ConnectionIdGenerator` -> `CidGenerator` and switch
@@ -61,11 +85,11 @@ boilerplate unchanged).
     in `moq-tokio`, `moq-uring`, and `moq-relay`, and re-export
     `kuic_sock::shard::Shard` alongside the worker callback API so callers on
     all platforms can name it cleanly.
-  - Allow `moq_tokio::server::Config`, `moq_uring::quic::server::Config`, and
-    `moq_relay::Relay` (for both `--listen` and `--cluster-listen`, and via one
-    per-worker callback `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` when
-    multi-worker tokio or `io_uring` workers are enabled) to accept a custom
-    generator.
+  - Let `moq-tokio`, `moq-uring`, and `moq-relay` (for both `--listen` and
+    `--cluster-listen`, and via one per-worker callback
+    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` when multi-worker tokio
+    or `io_uring` workers are enabled) accept a custom generator through the
+    serde-skipped fields above.
   - For relay-bound or handoff-adopted `kuic-sock::shard` groups (`Workers::bind`
     / `Workers::from_group` on tokio, and `crate::uring::Workers::bind` on
     `io_uring`), pass `(member.worker(), Some(member.shard()))` to the
@@ -92,3 +116,7 @@ boilerplate unchanged).
   short-header packets to the owning worker without stateless resets, preserves
   `validate()` / `entropy_bits()`, keeps `grease_quic_bit` disabled on
   `io_uring`, and rejects conflicting `listen.lb.id` configuration.
+
+## Closes
+
+- [#10152](https://github.com/moq-dev/moq/issues/10152) - an embedder supplies each QUIC endpoint's CidGenerator
