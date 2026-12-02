@@ -154,9 +154,9 @@ pub(crate) fn core(description: &[u8]) -> Option<[u8; 2]> {
 				return None;
 			}
 		}
-		// Already the core, up to its frameLengthFlag, unless dependsOnCoreCoder
-		// says a core delay follows.
-		2 if field(14, 1)? == 0 => return Some([description[0], description[1]]),
+		// Already the core, up to its frameLengthFlag, unless dependsOnCoreCoder or
+		// extensionFlag says more of its GASpecificConfig follows.
+		2 if field(14, 2)? == 0 => return Some([description[0], description[1]]),
 		_ => return None,
 	}
 	Some(((u64::from(PROFILE_LC) << 11 | index << 7 | channels << 3) as u16).to_be_bytes())
@@ -308,6 +308,8 @@ mod tests {
 		assert_eq!(core(&[0x13, 0x00, 0x00, 0x00]), None);
 		// A core that depends on a core coder.
 		assert_eq!(core(&[0x13, 0x12]), None);
+		// A core whose extensionFlag carries extensionFlag3 into a third byte.
+		assert_eq!(core(&[0x12, 0x11, 0x00]), None);
 		// An explicit 24-bit core rate doesn't fit the two-byte form.
 		assert_eq!(core(&[0x2F, 0x80, 0x00, 0x00, 0x00, 0x00]), None);
 		assert_eq!(core(&[0x2B]), None);
