@@ -1,7 +1,7 @@
 name: Alert
 
 # Posts cron, release, and deployment failures to the Discord #alerts channel,
-# and files each failed run on a release tag as a GitHub issue.
+# and files each failed publishing run as a GitHub issue.
 # PRs and branch validation stay on GitHub; the landing gate runs on the
 # maintainer's host.
 #
@@ -86,14 +86,14 @@ jobs:
     # where workflow_run runs. It is not a release credential, so it stays out
     # of `publish`, which admits only release refs.
     environment: alert
-    # File a failed release tag as an issue (`just gh alert issue`). This job
+    # File a failed publish as an issue (`just gh alert issue`). This job
     # reads only the run's metadata and never runs the run's code.
     permissions:
       contents: read
       issues: write
-    # One tag's publishers can fail seconds apart. Serialize per ref so the
-    # second run finds the first's issue; `queue: max` keeps every run, where
-    # the default queue would cancel all but one pending alert.
+    # Publishers on one ref can fail seconds apart. Serialize per ref so a
+    # repeat failure finds the first one's issue; `queue: max` keeps every
+    # run, where the default queue would cancel all but one pending alert.
     concurrency:
       group: alert-${{ github.event.workflow_run.head_branch }}
       queue: max
@@ -119,12 +119,13 @@ jobs:
 
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
-      - name: File a release issue
+      - name: File an issue
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_REF: ${{ github.event.workflow_run.head_branch }}
         run: just gh alert issue

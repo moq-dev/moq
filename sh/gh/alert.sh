@@ -3,7 +3,7 @@
 # Alerting for cron, release, and deployment failures.
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
-#   alert.sh issue            File a failed run on a release tag as a GitHub issue.
+#   alert.sh issue            File a failed publishing run as a GitHub issue.
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
@@ -16,7 +16,8 @@
 #   RUN_TITLE         display_title, usually the commit subject.
 #   RUN_ACTOR         Triggering actor login.
 #
-# Environment (issue): the RUN_* values above, plus
+# Environment (issue): the RUN_* values above (RUN_NAME, RUN_EVENT, and
+# RUN_REF required), plus
 #   GH_TOKEN            A token with issues: write.
 #   GITHUB_REPOSITORY   owner/repo.
 
@@ -66,26 +67,25 @@ discord() {
         "$DISCORD_WEBHOOK"
 }
 
-# A failed run on a release tag leaves that version missing from a channel, and
-# a Discord post alone let one sit for days. File it as one issue per tag, which
-# triage picks up; a further failure on the same tag comments on that issue.
-# Other refs get only the Discord post.
+# A failed publish leaves a release missing from a channel, and a Discord post
+# alone let one sit for days. File it as an issue, which triage picks up: one
+# per workflow and ref, so a further failure comments on the open one. The ref
+# is the tag for a tag push, or `main`/`release` for a publisher chained by
+# workflow_run or dispatched. Cron suites (`schedule`) get only the Discord post.
 issue() {
     : "${GH_TOKEN:?GH_TOKEN is required}"
     : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+    : "${RUN_NAME:?RUN_NAME is required}"
+    : "${RUN_EVENT:?RUN_EVENT is required}"
     : "${RUN_REF:?RUN_REF is required}"
 
-    # head_branch names a branch or a tag, so ask which. matching-refs lists by
-    # prefix and answers an empty list, not an error, when nothing matches.
-    local refs
-    refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RUN_REF" --jq '.[].ref')
-    if ! grep -qFx "refs/tags/$RUN_REF" <<<"$refs"; then
-        echo "$RUN_REF is not a tag; no issue filed"
+    if [[ "$RUN_EVENT" == schedule ]]; then
+        echo "$RUN_NAME is a cron run; no issue filed"
         return 0
     fi
 
-    local title="Publishing $RUN_REF failed"
-    local line="- [${RUN_NAME:-workflow} ${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
+    local title="$RUN_NAME failed on $RUN_REF"
+    local line="- [${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
     # Look up by label through the issues listing, not search: the search index
     # lags, so a run right after another could miss the issue it just opened.
     local found open
@@ -100,7 +100,7 @@ issue() {
 
     local body
     body=$(printf '%s\n' \
-        "A release workflow failed on \`$RUN_REF\`, so that version is missing from at least one channel." \
+        "\`$RUN_NAME\` failed on \`$RUN_REF\`, so a release may be missing from its channel." \
         "" \
         "$line" \
         "" \
