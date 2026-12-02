@@ -224,6 +224,35 @@ pub struct Consumer {
 	frame: Duration,
 	/// The group of the latest end read, until a later group or a loss arrives.
 	declared: Option<u64>,
+	/// Packets the decoder holds output for, and the breaks read behind them, in
+	/// stream order. Empty whenever the decoder readies each packet at once.
+	steps: VecDeque<Step>,
+}
+
+/// A packet the decoder was handed and has not readied output for.
+#[derive(Clone)]
+struct Held {
+	timestamp: moq_net::Timestamp,
+	/// The group it arrived in, or `None` for a concealed loss.
+	group: Option<u64>,
+	/// Whether it is the encoder's first packet.
+	track_start: bool,
+	/// Whether it was checked against the timeline yet, which waits for every
+	/// earlier packet's output.
+	begun: bool,
+}
+
+/// What the decoder's output still has to be placed against, in stream order.
+enum Step {
+	Packet(Held),
+	Gap {
+		timestamp: moq_net::Timestamp,
+		duration: Duration,
+	},
+	End {
+		group: u64,
+		end: moq_net::Timestamp,
+	},
 }
 
 struct ActivitySpan {
@@ -357,10 +386,11 @@ impl Consumer {
 			boundary: None,
 			frame: Duration::ZERO,
 			declared: None,
+			steps: VecDeque::new(),
 		})
 	}
 
-	/// The decoder backend name in use, e.g. `"libopus"` or `"symphonia"`.
+	/// The decoder backend name in use, e.g. `"libopus"`, `"symphonia"`, or `"mediafoundation"`.
 	pub fn name(&self) -> &str {
 		self.decoder.name()
 	}
@@ -471,116 +501,226 @@ impl Consumer {
 				return Ok(Some(frame));
 			}
 
-			let (mux_frame, track_start) = match self.next().await? {
+			match self.next().await? {
 				Some(Encoded::Frame { group, frame, .. }) => {
 					let first = !std::mem::replace(&mut self.started, true);
-					// A later group after a declared end comes from a fresh encoder; the end's
-					// own group carries the stopped encoder's final packets, trimmed below.
-					if self.end.is_some() && group != self.end_group {
-						self.restart()?;
-						self.fresh_encoder();
-					}
 					// A group with nothing below it, which its publisher declares by skipping
 					// every start before it, is the track's first, and a group delivers from its
 					// frame 0 or not at all, so reading it first means decoding from the
 					// encoder's first packet. A finished group's end marker may come first; it
 					// carries no media.
-					(frame, first && self.track.is_skipped(0..group))
+					let track_start = first && self.track.is_skipped(0..group);
+					self.submit(
+						&frame.payload,
+						Held {
+							timestamp: frame.timestamp,
+							group: Some(group),
+							track_start,
+							begun: false,
+						},
+					)?;
 				}
-				// Behind whatever the resampler held from before the loss.
 				Some(Encoded::Gap {
 					timestamp, duration, ..
 				}) => {
 					self.started = true;
-					let resume = resume(timestamp, duration)?;
-					// Groups lost past a declared end were the fresh encoder's, so the packet
-					// after them still comes from it, and decodes as its first, unprimed: a wire
-					// before lite-07 names the run the publisher skipped across its silence a
-					// drop, so after every pause this gap is that silence, not lost media, and
-					// stays silent rather than concealed.
-					let fresh = self.end.is_some();
-					// Lost media continues the codec's history as far as it conceals, and only
-					// the rest is a hole.
-					let timestamp = match self.conceal(resume)? {
-						Some(end) if !discontinuous(end, resume)? => continue,
-						Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
-						None => timestamp,
-					};
-					self.boundary = Some(Duration::try_from(timestamp)?);
-					self.restart()?;
-					self.warmup_pending = !self.warmup.is_zero();
-					if fresh {
-						self.fresh_encoder();
+					self.steps.push_back(Step::Gap { timestamp, duration });
+					self.advance()?;
+				}
+				Some(Encoded::End { group, end, .. }) => {
+					self.steps.push_back(Step::End { group, end });
+					self.advance()?;
+				}
+				// A read kind added later carries nothing this decoder plays.
+				Some(_) => continue,
+				None => {
+					// The codec hands back whatever it still holds, ahead of the resampler's tail.
+					self.decoder.flush()?;
+					self.advance()?;
+					if !self.steps.is_empty() {
+						return Err(self.contract());
 					}
-					self.ready.push_back(Read::Gap {
-						timestamp,
-						duration: resume.checked_sub(timestamp)?.try_into()?,
-					});
-					continue;
+					if let Some(frame) = self.flush()? {
+						self.ready.push_back(Read::Frame(frame));
+					}
+					return Ok(self.ready.pop_front());
+				}
+			}
+		}
+	}
+
+	/// Submit one packet, an empty one concealing a lost packet, and place whatever
+	/// output the decoder readies.
+	///
+	/// A packet submitted while the decoder holds an earlier one's output is checked
+	/// against the timeline only once that output is placed, since until then
+	/// nothing says where the earlier packet ends.
+	fn submit(&mut self, payload: &[u8], mut packet: Held) -> Result<(), Error> {
+		if self.steps.is_empty() {
+			self.begin(&packet)?;
+			packet.begun = true;
+		}
+		self.steps.push_back(Step::Packet(packet));
+		if let Err(err) = self.decoder.decode(payload) {
+			self.steps.pop_back();
+			return Err(err);
+		}
+		self.advance()
+	}
+
+	/// Place the decoder's ready output, and the breaks between it, in stream order.
+	///
+	/// Each packet comes out as exactly one output, in order, though a codec that
+	/// pipelines (Media Foundation) readies it only after later packets or the
+	/// flush. Placing each output by the packet it came from keeps the timeline the
+	/// same whether the codec holds output or not.
+	fn advance(&mut self) -> Result<(), Error> {
+		loop {
+			match self.steps.front_mut() {
+				None => {
+					// One output per packet: an output past the packets has no place.
+					if self.decoder.receive()?.is_some() {
+						return Err(self.contract());
+					}
+					return Ok(());
+				}
+				Some(Step::Packet(packet)) if !packet.begun => {
+					packet.begun = true;
+					let packet = packet.clone();
+					self.begin(&packet)?;
+				}
+				Some(Step::Packet(_)) => {
+					let delay = self.decoder.delay_remaining();
+					let Some(decoded) = self.decoder.receive()? else {
+						return Ok(());
+					};
+					// Codec delay trimmed off the front is media this packet covered even
+					// though no samples came out, so it still moves the packet after it along.
+					let trimmed = delay - self.decoder.delay_remaining();
+					let Some(Step::Packet(packet)) = self.steps.pop_front() else {
+						unreachable!("the front step is a packet");
+					};
+					self.place(decoded, trimmed, &packet)?;
+				}
+				Some(Step::Gap { .. }) => {
+					let Some(Step::Gap { timestamp, duration }) = self.steps.pop_front() else {
+						unreachable!("the front step is a gap");
+					};
+					self.lost(timestamp, duration)?;
 				}
 				// The resampler keeps running: the stopped encoder's final packets follow in
 				// the marker's group and continue its media. What it still holds comes out
 				// after the end, starting before it, once a fresh encoder or the track's end
 				// drains it.
-				Some(Encoded::End { group, end, .. }) => {
+				Some(Step::End { .. }) => {
+					let Some(Step::End { group, end }) = self.steps.pop_front() else {
+						unreachable!("the front step is an end");
+					};
 					self.boundary = Some(Duration::try_from(end)?);
 					self.end = Some(end);
 					self.end_group = group;
 					self.frames_decoded = 0;
 					self.terminal_start = None;
 					self.ready.push_back(Read::End { end });
-					continue;
-				}
-				// A read kind added later carries nothing this decoder plays.
-				Some(_) => continue,
-				None => return Ok(self.flush()?.map(Read::Frame)),
-			};
-
-			let timestamp = mux_frame.timestamp;
-
-			// Undeclared holes are routine: a skipped stalled group, a packet the
-			// decoder refused, an ingest that resynced. Drop the timeline's state at
-			// the edge, before the packet after it goes anywhere near the decoder.
-			//
-			// Skipped once an end marker arrives, because from there the terminal
-			// phase reconstructs each batch's time from the marker rather than
-			// reading it off the packet, so there is nothing left to compare.
-			if self.end.is_none()
-				&& let Some(next) = self.next_start
-				&& discontinuous(next, timestamp)?
-			{
-				// A hole is lost media, concealed as far as the codec can.
-				let next = self.conceal(timestamp)?.unwrap_or(next);
-				if discontinuous(next, timestamp)? {
-					if let Some(frame) = self.gap()? {
-						self.ready.push_back(Read::Frame(frame));
-					}
-					// From where the timeline should have continued to where it did, which an
-					// overlap leaves empty.
-					let start = earlier(
-						next.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?,
-						timestamp,
-					);
-					self.ready.push_back(Read::Gap {
-						timestamp: start,
-						duration: timestamp.checked_sub(start)?.try_into()?,
-					});
 				}
 			}
-
-			self.decode(&mux_frame.payload, timestamp, track_start)?;
 		}
+	}
+
+	/// The error for a decoder that broke the one-output-per-packet contract.
+	fn contract(&self) -> Error {
+		Error::Codec(format!(
+			"{} did not ready exactly one output per packet, and playback places one per packet",
+			self.decoder.name()
+		))
+	}
+
+	/// Settle where `packet` lands once every earlier packet's output is placed: a
+	/// fresh encoder past a declared end restarts the timeline, and a timestamp
+	/// that misses where the last packet ended is a hole.
+	fn begin(&mut self, packet: &Held) -> Result<(), Error> {
+		// A later group after a declared end comes from a fresh encoder; the end's
+		// own group carries the stopped encoder's final packets, trimmed below.
+		if let Some(group) = packet.group
+			&& self.end.is_some()
+			&& group != self.end_group
+		{
+			self.restart()?;
+			self.fresh_encoder();
+		}
+
+		// Undeclared holes are routine: a skipped stalled group, a packet the
+		// decoder refused, an ingest that resynced. Drop the timeline's state at
+		// the edge, before the packet after it is placed.
+		//
+		// Skipped once an end marker arrives, because from there the terminal
+		// phase reconstructs each batch's time from the marker rather than
+		// reading it off the packet, so there is nothing left to compare.
+		let timestamp = packet.timestamp;
+		if self.end.is_none()
+			&& let Some(next) = self.next_start
+			&& discontinuous(next, timestamp)?
+		{
+			// A hole is lost media, concealed as far as the codec can.
+			let next = self.conceal(timestamp)?.unwrap_or(next);
+			if discontinuous(next, timestamp)? {
+				if let Some(frame) = self.gap()? {
+					self.ready.push_back(Read::Frame(frame));
+				}
+				// From where the timeline should have continued to where it did, which an
+				// overlap leaves empty.
+				let start = earlier(
+					next.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?,
+					timestamp,
+				);
+				self.ready.push_back(Read::Gap {
+					timestamp: start,
+					duration: timestamp.checked_sub(start)?.try_into()?,
+				});
+			}
+		}
+		Ok(())
+	}
+
+	/// Handle media the container reports lost, behind whatever the resampler held
+	/// from before the loss.
+	fn lost(&mut self, timestamp: moq_net::Timestamp, duration: Duration) -> Result<(), Error> {
+		let resume = resume(timestamp, duration)?;
+		// Groups lost past a declared end were the fresh encoder's, so the packet
+		// after them still comes from it, and decodes as its first, unprimed: a wire
+		// before lite-07 names the run the publisher skipped across its silence a
+		// drop, so after every pause this gap is that silence, not lost media, and
+		// stays silent rather than concealed.
+		let fresh = self.end.is_some();
+		// Lost media continues the codec's history as far as it conceals, and only
+		// the rest is a hole.
+		let timestamp = match self.conceal(resume)? {
+			Some(end) if !discontinuous(end, resume)? => return Ok(()),
+			Some(end) => earlier(end.convert(resume.scale().ok_or(moq_net::TimeOverflow)?)?, resume),
+			None => timestamp,
+		};
+		self.boundary = Some(Duration::try_from(timestamp)?);
+		self.restart()?;
+		self.warmup_pending = !self.warmup.is_zero();
+		if fresh {
+			self.fresh_encoder();
+		}
+		self.ready.push_back(Read::Gap {
+			timestamp,
+			duration: resume.checked_sub(timestamp)?.try_into()?,
+		});
+		Ok(())
 	}
 
 	/// Conceal the packets lost between where the timeline should continue and `resume`, up to
 	/// [`CONCEAL_MAX`], returning where the concealed audio ends. `None` when nothing is
-	/// concealed: nothing decoded since the last break, a declared end is pending, or the codec
-	/// cannot conceal.
+	/// concealed: nothing decoded since the last break, a declared end is pending, the codec
+	/// cannot conceal, or a later packet already went to the decoder ahead of the loss.
 	fn conceal(&mut self, resume: moq_net::Timestamp) -> Result<Option<moq_net::Timestamp>, Error> {
 		let Some(start) = self.next_start else {
 			return Ok(None);
 		};
-		if self.end.is_some() || self.frame.is_zero() || !self.decoder.conceals() {
+		if self.end.is_some() || self.frame.is_zero() || !self.decoder.conceals() || !self.steps.is_empty() {
 			return Ok(None);
 		}
 		// A millisecond-stamped resume may land up to a millisecond before the packet ending there.
@@ -596,36 +736,36 @@ impl Consumer {
 		let rate = self.decoder.sample_rate();
 		let samples = ((self.frame.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize;
 		for packet in 0..packets {
-			self.decode(&[], advance(start, packet * samples, rate)?, false)?;
+			let held = Held {
+				timestamp: advance(start, packet * samples, rate)?,
+				group: None,
+				track_start: false,
+				begun: true,
+			};
+			self.steps.push_back(Step::Packet(held));
+			if let Err(err) = self.decoder.decode(&[]) {
+				self.steps.pop_back();
+				return Err(err);
+			}
+			self.advance()?;
 		}
 		let end = advance(start, packets * samples, rate)?;
 		self.next_start = Some(end);
 		Ok(Some(end))
 	}
 
-	/// Decode one packet, an empty one concealing a lost packet, and queue its output.
-	fn decode(&mut self, payload: &[u8], timestamp: moq_net::Timestamp, track_start: bool) -> Result<(), Error> {
+	/// Place one packet's decoded output, `trimmed` frames of codec delay already
+	/// cut off its front, and queue the frames it makes.
+	fn place(&mut self, decoded: super::Decoded, trimmed: usize, packet: &Held) -> Result<(), Error> {
+		let timestamp = packet.timestamp;
 		let rate = self.decoder.sample_rate();
 		let epoch = *self.epoch.get_or_insert(timestamp);
-		let delay = self.decoder.delay_remaining();
-		self.decoder.decode(payload)?;
-		// Each packet is placed by its own samples, which a decoder that holds or splits
-		// its output would hand back somewhere else.
-		let contract = |name: &str| {
-			Error::Codec(format!(
-				"{name} did not ready exactly one output for one packet, and playback places exactly one"
-			))
-		};
-		let Some(decoded) = self.decoder.receive()? else {
-			return Err(contract(self.decoder.name()));
-		};
-		if self.decoder.receive()?.is_some() {
-			return Err(contract(self.decoder.name()));
-		}
+		// A concealed packet carries no group and primes nothing.
+		let concealed = packet.group.is_none();
 		// Anchored only once a packet decodes: a refused one primed nothing. The track's
 		// first packet has no history to warm up from: the codec's pre-skip, trimmed by
 		// the decoder, is all the priming its encoder declared.
-		if std::mem::take(&mut self.warmup_pending) && !track_start {
+		if std::mem::take(&mut self.warmup_pending) && !packet.track_start {
 			let warmup = self.warmup.saturating_sub(self.primed);
 			if !warmup.is_zero() {
 				let warmup =
@@ -633,9 +773,6 @@ impl Consumer {
 				self.warmup_until = Some(timestamp.checked_add(warmup)?);
 			}
 		}
-		// Codec delay trimmed off the front is media this packet covered even
-		// though no samples came out, so it still moves the packet after it along.
-		let trimmed = delay - self.decoder.delay_remaining();
 		self.delay_trimmed += trimmed;
 		let activity = decoded.activity;
 		let mut decoded = decoded.samples;
@@ -643,7 +780,7 @@ impl Consumer {
 		// timestamps: those carry every tune-in and hole along with the spacing.
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
 		// Concealment is the same length as the packet before it, and primes nothing.
-		if covered > 0 && !payload.is_empty() {
+		if covered > 0 && !concealed {
 			self.target.set_frame(covered as f64 * 1000.0 / rate as f64);
 			self.frame = Duration::from_secs_f64(covered as f64 / rate as f64);
 			self.primed = self.primed.saturating_add(self.frame).min(self.warmup);
@@ -2061,6 +2198,48 @@ mod tests {
 		Stamps,
 		/// The publisher declares an end first, then its groups never arrive.
 		Declared,
+	}
+
+	/// Runs `scenario` with a decoder that readies each packet at once and with one
+	/// that holds it until the next packet or the flush, concealing nothing either
+	/// way, and checks both read the same.
+	async fn holding_matches<T, F>(scenario: impl Fn() -> F)
+	where
+		T: PartialEq + std::fmt::Debug,
+		F: std::future::Future<Output = T>,
+	{
+		super::super::backend::lag::set(Some(false));
+		let ready = scenario().await;
+		super::super::backend::lag::set(Some(true));
+		let held = scenario().await;
+		super::super::backend::lag::set(None);
+		assert_eq!(held, ready);
+	}
+
+	/// A codec that holds output (Media Foundation) is placed where one that readies
+	/// it at once is: across holes, losses, declared ends, warmups, and resampling.
+	#[tokio::test(start_paused = true)]
+	async fn held_output_lands_where_ready_output_does() {
+		for loss in [Loss::Groups, Loss::Stamps, Loss::Declared] {
+			holding_matches(|| opus_loss(EncodeConfig::new(48_000, Layout::Mono), 5..7, loss)).await;
+		}
+		for cut in [Break::Declared, Break::Lost, Break::Undeclared, Break::DeclaredGap] {
+			for first in [0, 2, 6] {
+				holding_matches(|| warmup_output(cut, first)).await;
+			}
+		}
+		for joined in [false, true] {
+			holding_matches(|| opus_track_output(joined, 6)).await;
+		}
+		for declared in [false, true] {
+			holding_matches(|| after_loss(declared, None)).await;
+		}
+		let stamps: Vec<Timestamp> = [0, 20_000, 40_000, 90_000, 110_000, 130_400, 150_000]
+			.into_iter()
+			.map(|micros| Timestamp::from_micros(micros).unwrap())
+			.collect();
+		holding_matches(|| pcm_gaps(44_100, 48_000, 882, &stamps)).await;
+		holding_matches(|| pcm_gaps(48_000, 48_000, 960, &stamps)).await;
 	}
 
 	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.

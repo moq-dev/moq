@@ -35,17 +35,46 @@ fn validate(config: &moq_mux::codec::aac::Config) -> Result<(), Error> {
 	Ok(())
 }
 
-/// The AudioSpecificConfig to open a decoder with, validated as AAC-LC.
-///
-/// Prefers the catalog `description` verbatim, since re-encoding the parsed
-/// fields would drop any extension it carries. Without one, the decoder's config is
-/// synthesized from the declared profile, rate, and channels. Legacy and LOC packets
-/// then carry ADTS headers that must agree with it; CMAF samples remain raw.
+/// [`config`], validated as the AAC-LC mono or stereo symphonia decodes.
 ///
 /// The profile is read back out of the resulting config rather than taken from
 /// the catalog codec string: the description is what the decoder acts on, and
 /// the two disagree when a gateway copies through a codec string it never parsed.
-pub(crate) fn description(catalog: &hang::catalog::AudioConfig, profile: u8) -> Result<bytes::Bytes, Error> {
+pub(crate) fn description(
+	catalog: &hang::catalog::AudioConfig,
+	profile: u8,
+) -> Result<(bytes::Bytes, moq_mux::codec::aac::Config), Error> {
+	if catalog.description.is_none() {
+		// Refuse what symphonia can't open before synthesis, so the error stays the
+		// decoder's rather than the config encoder's.
+		validate(&moq_mux::codec::aac::Config::new(
+			profile,
+			catalog.sample_rate,
+			catalog.channel_count,
+		))?;
+	}
+	let (description, parsed) = config(catalog, profile)?;
+	// HE-AAC has two spellings: one leads with SBR or PS, and the backward-compatible one
+	// leads with LC and hides SBR in a sync extension after the core. The parse reports both
+	// as profile 5 or 29, so `validate` refuses either. Symphonia reads that extension only
+	// when the leading object type is already SBR or PS, so a stream accepted here would be
+	// quietly half-decoded.
+	validate(&parsed)?;
+	Ok((description, parsed))
+}
+
+/// The AudioSpecificConfig to open a decoder with, and what it parses to.
+///
+/// Prefers the catalog `description` verbatim, since re-encoding the parsed
+/// fields would drop any extension it carries. Without one, an AAC-LC config is
+/// synthesized from the declared rate and channels; legacy and LOC packets then
+/// carry ADTS headers that must agree with it (see [`adts`]), while CMAF samples
+/// remain raw. ADTS can't signal SBR or PS, so an HE-AAC stream in it declares
+/// its LC core and signals the rest in band.
+pub(crate) fn config(
+	catalog: &hang::catalog::AudioConfig,
+	profile: u8,
+) -> Result<(bytes::Bytes, moq_mux::codec::aac::Config), Error> {
 	let description = match &catalog.description {
 		Some(description) => {
 			// A single byte can't hold even the object type and rate index. Symphonia
@@ -64,29 +93,76 @@ pub(crate) fn description(catalog: &hang::catalog::AudioConfig, profile: u8) -> 
 					"aac catalog without a description must declare a sample rate and channel count".into(),
 				));
 			}
+			if profile != PROFILE_LC {
+				return Err(Error::Unsupported(format!(
+					"aac catalog without a description must be AAC-LC (got mp4a.40.{profile})"
+				)));
+			}
+			// Synthesis keeps only the low 24 bits, which would open the decoder at
+			// the wrong rate.
+			if catalog.sample_rate > MAX_SAMPLE_RATE {
+				return Err(Error::Unsupported(format!(
+					"aac sample rate must fit 24 bits (got {})",
+					catalog.sample_rate
+				)));
+			}
 
-			let config = moq_mux::codec::aac::Config::new(profile, catalog.sample_rate, catalog.channel_count);
-
-			// Only AAC-LC decodes, and synthesis still truncates the sample rate to 24
-			// bits. Encode refuses a channel count that does not pick a
-			// channelConfiguration, but check the catalog first so the error stays the
-			// decoder's.
-			validate(&config)?;
-
-			config.encode().map_err(moq_mux::Error::from)?
+			moq_mux::codec::aac::Config::new(profile, catalog.sample_rate, catalog.channel_count)
+				.encode()
+				.map_err(moq_mux::Error::from)?
 		}
 	};
 
 	let parsed = moq_mux::codec::aac::Config::parse(&mut description.as_ref())
 		.map_err(|err| Error::Unsupported(format!("invalid AAC description: {err}")))?;
-	// HE-AAC has two spellings: one leads with SBR or PS, and the backward-compatible one
-	// leads with LC and hides SBR in a sync extension after the core. The parse reports both
-	// as profile 5 or 29, so `validate` refuses either. Symphonia reads that extension only
-	// when the leading object type is already SBR or PS, so a stream accepted here would be
-	// quietly half-decoded.
-	validate(&parsed)?;
+	Ok((description, parsed))
+}
 
-	Ok(description)
+/// The AAC-LC core's AudioSpecificConfig, for a `description` that leads with
+/// SBR or PS (explicit hierarchical signaling); `None` for any other.
+///
+/// SBR and PS data rides in band either way, so a decoder that finds it there
+/// needs only the core. `None` too for a core rate past the frequency table,
+/// which two bytes can't carry.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn core(description: &[u8]) -> Option<[u8; 2]> {
+	let bits = u16::from_be_bytes([*description.first()?, *description.get(1)?]);
+	if !matches!(bits >> 11, 5 | 29) {
+		return None;
+	}
+	// The core's samplingFrequencyIndex and channelConfiguration follow the object
+	// type; the extension's rate and the core's object type come after them.
+	let index = (bits >> 7) & 0xF;
+	let channels = (bits >> 3) & 0xF;
+	if index == 0xF {
+		return None;
+	}
+	Some((u16::from(PROFILE_LC) << 11 | index << 7 | channels << 3).to_be_bytes())
+}
+
+/// Whether the packets carry ADTS headers: legacy and LOC packets without a
+/// catalog description do, and demuxed CMAF samples never do.
+pub(crate) fn adts(catalog: &hang::catalog::AudioConfig) -> bool {
+	catalog.description.is_none() && !matches!(catalog.container, hang::catalog::Container::Cmaf { .. })
+}
+
+/// The raw AAC block in an ADTS `packet`, refused unless the header agrees with
+/// the synthesized `config` and carries one block.
+pub(crate) fn adts_payload<'a>(packet: &'a [u8], config: &moq_mux::codec::aac::Config) -> Result<&'a [u8], Error> {
+	let header =
+		moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Error::Decode(format!("aac: {err}")))?;
+	if header.object_type != config.profile
+		|| header.sample_rate != config.sample_rate
+		|| u32::from(header.channel_config) != config.channel_count
+		|| header.blocks != 1
+	{
+		return Err(Error::Decode(
+			"ADTS header disagrees with the AAC-LC catalog or carries multiple blocks".into(),
+		));
+	}
+	header
+		.payload(packet)
+		.map_err(|err| Error::Decode(format!("aac: {err}")))
 }
 
 #[cfg(test)]
@@ -104,14 +180,14 @@ mod tests {
 		// produce the 2-byte form instead.
 		config.description = Some(bytes::Bytes::from_static(&[0x17, 0x80, 0x56, 0x22, 0x08]));
 
-		let description = description(&config, 2).unwrap();
+		let (description, _) = description(&config, 2).unwrap();
 		assert_eq!(description.as_ref(), &[0x17, 0x80, 0x56, 0x22, 0x08]);
 	}
 
 	#[test]
 	fn description_is_synthesized_from_catalog_fields() {
 		// AAC-LC (2), 44100 Hz (index 4), mono (config 1).
-		let description = description(&catalog(2, 44_100, 1), 2).unwrap();
+		let (description, _) = description(&catalog(2, 44_100, 1), 2).unwrap();
 		assert_eq!(description.as_ref(), &[0x12, 0x08]);
 	}
 
@@ -192,6 +268,19 @@ mod tests {
 		config.description = Some(bytes::Bytes::from_static(&[0x2B, 0x11, 0x88, 0x00]));
 
 		assert!(matches!(description(&config, 2), Err(Error::Unsupported(_))));
+	}
+
+	#[test]
+	fn core_strips_explicit_sbr_and_ps() {
+		// HE-AAC v1, 24 kHz stereo core extended to 48 kHz: AAC-LC at 24 kHz stereo.
+		assert_eq!(core(&[0x2B, 0x11, 0x88, 0x00]), Some([0x13, 0x10]));
+		// HE-AAC v2, the same rates over a mono core.
+		assert_eq!(core(&[0xEB, 0x09, 0x88]), Some([0x13, 0x08]));
+		// Already LC, backward-compatible SBR included: nothing to strip.
+		assert_eq!(core(&[0x12, 0x10, 0x56, 0xE5, 0x98]), None);
+		// An explicit 24-bit core rate doesn't fit the two-byte form.
+		assert_eq!(core(&[0x2F, 0x80, 0x00, 0x00, 0x00, 0x00]), None);
+		assert_eq!(core(&[0x2B]), None);
 	}
 
 	#[test]

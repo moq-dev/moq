@@ -6,9 +6,9 @@
 //!
 //! [`open`] tries the platform decoders before the software ones, skipping any
 //! that does not advertise the catalog codec, and refuses when none opens the
-//! track. Which backend decodes a codec stays the library's choice. The software tier is libopus for Opus, a passthrough for PCM, and
-//! symphonia for AAC-LC mono and stereo. No platform
-//! decoder is wired in yet.
+//! track. Which backend decodes a codec stays the library's choice. The
+//! platform tier is Media Foundation on Windows. The software tier is libopus
+//! for Opus, a passthrough for PCM, and symphonia for AAC-LC mono and stereo.
 
 use hang::catalog::{AudioCodec, AudioConfig};
 
@@ -21,6 +21,8 @@ use crate::{Error, Layout};
 mod conformance;
 
 mod libopus;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod pcm;
 mod symphonia;
 
@@ -78,7 +80,14 @@ struct Candidate {
 }
 
 /// Operating-system decoders, in priority order.
-const PLATFORM: &[Candidate] = &[];
+const PLATFORM: &[Candidate] = &[
+	#[cfg(target_os = "windows")]
+	Candidate {
+		name: mediafoundation::NAME,
+		supports: mediafoundation::supports,
+		open: mediafoundation::MediaFoundation::open,
+	},
+];
 
 const SOFTWARE: &[Candidate] = &[
 	Candidate {
@@ -103,7 +112,10 @@ const SOFTWARE: &[Candidate] = &[
 
 /// Open the first backend that advertises the catalog codec and accepts the track.
 pub(crate) fn open(catalog: &AudioConfig, config: &Config) -> Result<Box<dyn Backend>, Error> {
-	select(catalog, candidates(config.backend, PLATFORM, SOFTWARE))
+	let backend = select(catalog, candidates(config.backend, PLATFORM, SOFTWARE))?;
+	#[cfg(test)]
+	let backend = lag::wrap(backend);
+	Ok(backend)
 }
 
 /// The candidates `choice` allows, in the order to try them.
@@ -151,6 +163,97 @@ fn select(catalog: &AudioConfig, candidates: Vec<&Candidate>) -> Result<Box<dyn 
 	}
 
 	Err(Error::Unsupported(format!("unsupported audio codec: {codec}")))
+}
+
+/// Test-only: every backend this thread opens, wrapped to conceal nothing and
+/// optionally to hold each packet's output until the next packet or the flush,
+/// the way Media Foundation does, so playback can be checked against a pipelining
+/// codec on any host.
+#[cfg(test)]
+pub(super) mod lag {
+	use std::cell::Cell;
+	use std::collections::VecDeque;
+
+	use super::Backend;
+	use crate::decode::Decoded;
+	use crate::{Error, Layout};
+
+	thread_local! {
+		static WRAP: Cell<Option<bool>> = const { Cell::new(None) };
+	}
+
+	/// Wrap what this thread opens from now on: `Some(true)` holds output, and
+	/// `Some(false)` only stops concealment. `None` stops wrapping.
+	pub(crate) fn set(wrap: Option<bool>) {
+		WRAP.set(wrap);
+	}
+
+	pub(super) fn wrap(inner: Box<dyn Backend>) -> Box<dyn Backend> {
+		match WRAP.get() {
+			Some(hold) => Box::new(Lagged {
+				inner,
+				hold,
+				held: None,
+				ready: VecDeque::new(),
+			}),
+			None => inner,
+		}
+	}
+
+	struct Lagged {
+		inner: Box<dyn Backend>,
+		hold: bool,
+		held: Option<Decoded>,
+		ready: VecDeque<Decoded>,
+	}
+
+	impl Backend for Lagged {
+		fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+			self.inner.decode(packet)?;
+			while let Some(output) = self.inner.receive()? {
+				match self.hold {
+					true => self.ready.extend(self.held.replace(output)),
+					false => self.ready.push_back(output),
+				}
+			}
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Option<Decoded>, Error> {
+			Ok(self.ready.pop_front())
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			self.inner.flush()?;
+			self.ready.extend(self.held.take());
+			while let Some(output) = self.inner.receive()? {
+				self.ready.push_back(output);
+			}
+			Ok(())
+		}
+
+		fn reset(&mut self) -> Result<(), Error> {
+			self.held = None;
+			self.ready.clear();
+			self.inner.reset()
+		}
+
+		fn sample_rate(&self) -> u32 {
+			self.inner.sample_rate()
+		}
+
+		fn layout(&self) -> Layout {
+			self.inner.layout()
+		}
+
+		fn delay(&self) -> usize {
+			self.inner.delay()
+		}
+
+		fn name(&self) -> &str {
+			self.inner.name()
+		}
+	}
 }
 
 #[cfg(test)]

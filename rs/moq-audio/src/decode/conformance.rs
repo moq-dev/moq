@@ -5,29 +5,66 @@
 
 use std::time::Duration;
 
-use super::{Backend, PLATFORM, SOFTWARE};
-use crate::decode;
+use super::{Backend, Candidate, PLATFORM, SOFTWARE};
+use crate::{Error, decode};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Errors {
 	rms: f64,
 	peak: f64,
 }
 
+const fn power(bits: u32) -> f64 {
+	1.0 / (1u64 << bits) as f64
+}
+
 // Each bound is the next binary power above the largest measured reference
 // difference, including the consumer's preroll-trimmed result. See test_data/README.md.
-const AAC: Errors = Errors {
-	rms: 1.0 / (1u64 << 24) as f64,
-	peak: 1.0 / (1u64 << 20) as f64,
+const SYMPHONIA: Errors = Errors {
+	rms: power(24),
+	peak: power(20),
 };
 const OPUS: Errors = Errors {
-	rms: 1.0 / (1u64 << 26) as f64,
-	peak: 1.0 / (1u64 << 23) as f64,
+	rms: power(26),
+	peak: power(23),
 };
-const SURROUND: Errors = Errors {
-	rms: 1.0 / (1u64 << 13) as f64,
-	peak: 1.0 / (1u64 << 8) as f64,
+const OPUS_SURROUND: Errors = Errors {
+	rms: power(13),
+	peak: power(8),
 };
+/// Media Foundation's AAC-LC parts from FFmpeg and symphonia, which agree with each
+/// other, by up to 1% of full scale around transients.
+const MEDIA_FOUNDATION_LC: Errors = Errors {
+	rms: power(9),
+	peak: power(6),
+};
+const MEDIA_FOUNDATION_HE: Errors = Errors {
+	rms: power(18),
+	peak: power(14),
+};
+
+/// How a backend handles a vector.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+	/// Decodes it to within these bounds of the reference.
+	Matches(Errors),
+	/// Opens it and decodes only the AAC-LC core at half the rate: in-band SBR
+	/// looks like plain LC to a config.
+	Core,
+}
+
+/// The backends that decode plain AAC-LC mono or stereo.
+const LC: &[(&str, Expect)] = &[
+	("symphonia", Expect::Matches(SYMPHONIA)),
+	("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_LC)),
+];
+/// HE-AAC signaled in its config, which only Media Foundation decodes.
+const HE: &[(&str, Expect)] = &[("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_HE))];
+/// HE-AAC signaled only in band.
+const HE_IN_BAND: &[(&str, Expect)] = &[
+	("symphonia", Expect::Core),
+	("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_HE)),
+];
 
 #[derive(Clone, Copy)]
 enum Container {
@@ -41,7 +78,12 @@ struct Vector {
 	reference: &'static [u8],
 	rate: u32,
 	channels: u32,
-	errors: Errors,
+	/// Each backend that decodes this vector, and how close it must come. Every
+	/// other compiled candidate for the codec must refuse it.
+	backends: &'static [(&'static str, Expect)],
+	/// A catalog description in place of the container's, signaling the same
+	/// stream another way.
+	description: Option<&'static [u8]>,
 }
 
 const VECTORS: &[Vector] = &[
@@ -51,7 +93,8 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-speech.f32"),
 		rate: 44_100,
 		channels: 1,
-		errors: AAC,
+		backends: LC,
+		description: None,
 	},
 	Vector {
 		name: "aac-44100-stereo",
@@ -59,7 +102,8 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-44100-stereo.f32"),
 		rate: 44_100,
 		channels: 2,
-		errors: AAC,
+		backends: LC,
+		description: None,
 	},
 	Vector {
 		name: "aac-48000-stereo",
@@ -67,7 +111,65 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-48000-stereo.f32"),
 		rate: 48_000,
 		channels: 2,
-		errors: AAC,
+		backends: LC,
+		description: None,
+	},
+	Vector {
+		name: "aac-surround",
+		container: Container::Cmaf(include_bytes!("test_data/aac-surround.mp4")),
+		reference: include_bytes!("test_data/aac-surround.f32"),
+		rate: 48_000,
+		channels: 6,
+		backends: &[("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_LC))],
+		description: None,
+	},
+	// SBR signaled explicitly up front.
+	Vector {
+		name: "aac-he-v1",
+		container: Container::Cmaf(include_bytes!("test_data/aac-he-v1.mp4")),
+		reference: include_bytes!("test_data/aac-he-v1.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE,
+		description: None,
+	},
+	// The same packets with SBR signaled backward-compatibly, after the LC core.
+	Vector {
+		name: "aac-he-v1-compatible",
+		container: Container::Cmaf(include_bytes!("test_data/aac-he-v1.mp4")),
+		reference: include_bytes!("test_data/aac-he-v1.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE,
+		description: Some(&[0x13, 0x10, 0x56, 0xE5, 0x98]),
+	},
+	// SBR only in band, under ADTS headers that declare the LC core.
+	Vector {
+		name: "aac-he-v1-adts",
+		container: Container::Ts(include_bytes!("test_data/aac-he-v1.ts")),
+		reference: include_bytes!("test_data/aac-he-v1.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE_IN_BAND,
+		description: None,
+	},
+	Vector {
+		name: "aac-he-v2",
+		container: Container::Cmaf(include_bytes!("test_data/aac-he-v2.mp4")),
+		reference: include_bytes!("test_data/aac-he-v2.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE,
+		description: None,
+	},
+	Vector {
+		name: "aac-he-v2-adts",
+		container: Container::Ts(include_bytes!("test_data/aac-he-v2.ts")),
+		reference: include_bytes!("test_data/aac-he-v2.f32"),
+		rate: 48_000,
+		channels: 2,
+		backends: HE_IN_BAND,
+		description: None,
 	},
 	Vector {
 		name: "opus-speech",
@@ -75,7 +177,8 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/opus-speech.f32"),
 		rate: 48_000,
 		channels: 1,
-		errors: OPUS,
+		backends: &[("libopus", Expect::Matches(OPUS))],
+		description: None,
 	},
 	Vector {
 		name: "opus-surround",
@@ -83,9 +186,28 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/opus-surround.f32"),
 		rate: 48_000,
 		channels: 6,
-		errors: SURROUND,
+		backends: &[("libopus", Expect::Matches(OPUS_SURROUND))],
+		description: None,
 	},
 ];
+
+impl Vector {
+	/// How `backend` handles this vector, or `None` when it must refuse it.
+	fn expect(&self, backend: &str) -> Option<Expect> {
+		self.backends
+			.iter()
+			.find(|(name, _)| *name == backend)
+			.map(|(_, expect)| *expect)
+	}
+}
+
+/// Every candidate this host compiles in that advertises `codec`.
+fn candidates(codec: &hang::catalog::AudioCodec) -> impl Iterator<Item = &'static Candidate> {
+	SOFTWARE
+		.iter()
+		.chain(PLATFORM)
+		.filter(move |candidate| (candidate.supports)(codec))
+}
 
 fn samples(bytes: &[u8]) -> Vec<f32> {
 	let (words, tail) = bytes.as_chunks::<4>();
@@ -93,7 +215,7 @@ fn samples(bytes: &[u8]) -> Vec<f32> {
 	words.iter().map(|word| f32::from_le_bytes(*word)).collect()
 }
 
-fn compare(vector: &Vector, name: &str, got: &[f32]) {
+fn compare(vector: &Vector, name: &str, errors: Errors, got: &[f32]) {
 	let reference = samples(vector.reference);
 	assert_eq!(got.len(), reference.len(), "{} {name}: sample count", vector.name);
 	let mut square = 0.0f64;
@@ -108,22 +230,22 @@ fn compare(vector: &Vector, name: &str, got: &[f32]) {
 	}
 	let rms = (square / got.len() as f64).sqrt();
 	assert!(
-		rms <= vector.errors.rms,
+		rms <= errors.rms,
 		"{} {name}: RMS error {rms} exceeds {}",
 		vector.name,
-		vector.errors.rms
+		errors.rms
 	);
 	assert!(
-		peak <= vector.errors.peak,
+		peak <= errors.peak,
 		"{} {name}: peak error {peak} exceeds {}",
 		vector.name,
-		vector.errors.peak
+		errors.peak
 	);
 	eprintln!(
 		"{} {name}: frames={} error_rms={} error_peak={} reference_rms={}",
 		vector.name,
 		got.len() / vector.channels as usize,
-		(square / got.len() as f64).sqrt(),
+		rms,
 		peak,
 		(signal / got.len() as f64).sqrt()
 	);
@@ -155,7 +277,11 @@ fn import(
 	};
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.audio.renditions.iter().next().expect("fixture audio");
-	(source, consumer, name.clone(), config.clone())
+	let mut config = config.clone();
+	if let Some(description) = vector.description {
+		config.description = Some(bytes::Bytes::from_static(description));
+	}
+	(source, consumer, name.clone(), config)
 }
 
 /// Independent references pin frequency, level, speaker order, packet history, and pre-skip.
@@ -185,25 +311,61 @@ async fn every_backend_matches_independent_reference() {
 				other => panic!("fixture has only frames and ends: {other:?}"),
 			}
 		}
-		let mut backends: Vec<Box<dyn Backend>> = Vec::new();
-		for candidate in SOFTWARE.iter().chain(PLATFORM) {
-			if (candidate.supports)(&config.codec) {
-				backends.push((candidate.open)(&config).unwrap());
-			}
-		}
-		assert!(!backends.is_empty(), "{}: no decoder tested", vector.name);
-		for mut decoder in backends {
-			assert_eq!(decoder.sample_rate(), vector.rate);
-			assert_eq!(decoder.layout().channels(), vector.channels);
+
+		for candidate in candidates(&config.codec) {
+			let Some(expect) = vector.expect(candidate.name) else {
+				let refused = (candidate.open)(&config).err();
+				assert!(
+					matches!(refused, Some(Error::Unsupported(_))),
+					"{} {}: expected a refusal, got {refused:?}",
+					vector.name,
+					candidate.name
+				);
+				continue;
+			};
+			let mut decoder: Box<dyn Backend> = (candidate.open)(&config).unwrap();
+			let errors = match expect {
+				Expect::Matches(errors) => errors,
+				Expect::Core => {
+					assert_eq!(
+						decoder.sample_rate(),
+						vector.rate / 2,
+						"{} {}",
+						vector.name,
+						candidate.name
+					);
+					continue;
+				}
+			};
+			assert_eq!(decoder.sample_rate(), vector.rate, "{} {}", vector.name, candidate.name);
+			assert_eq!(
+				decoder.layout().channels(),
+				vector.channels,
+				"{} {}",
+				vector.name,
+				candidate.name
+			);
 			let delay = decoder.delay() * vector.channels as usize;
 
-			let mut pcm = Vec::new();
+			// One output per packet, in order, though a pipelining codec readies one
+			// only after later packets or the flush.
+			let mut outputs = Vec::new();
 			for packet in &packets {
 				decoder.decode(packet).unwrap();
-				pcm.extend(decoder.receive().unwrap().expect("one output per packet").samples);
-				assert!(decoder.receive().unwrap().is_none(), "one output per packet");
+				outputs.extend(std::iter::from_fn(|| decoder.receive().unwrap()));
 			}
-			compare(vector, decoder.name(), &pcm[delay..]);
+			decoder.flush().unwrap();
+			outputs.extend(std::iter::from_fn(|| decoder.receive().unwrap()));
+			assert_eq!(
+				outputs.len(),
+				packets.len(),
+				"{} {}: one output per packet",
+				vector.name,
+				candidate.name
+			);
+
+			let pcm: Vec<f32> = outputs.into_iter().flat_map(|output| output.samples).collect();
+			compare(vector, candidate.name, errors, &pcm[delay..]);
 		}
 	}
 }
@@ -219,6 +381,26 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 				..Default::default()
 			},
 			..Default::default()
+		};
+		// Auto takes the first candidate, platform before software, that opens the track.
+		let Some(expect) = PLATFORM
+			.iter()
+			.chain(SOFTWARE)
+			.filter(|candidate| (candidate.supports)(&config.codec))
+			.find_map(|candidate| vector.expect(candidate.name))
+		else {
+			let refused = decode::Consumer::new(&broadcast, &config, name, options).await.err();
+			assert!(
+				matches!(refused, Some(Error::UnsupportedConfig(_))),
+				"{}: expected a refusal, got {:?}",
+				vector.name,
+				refused.map(|err| err.to_string())
+			);
+			continue;
+		};
+
+		let Expect::Matches(errors) = expect else {
+			continue;
 		};
 		let mut decoder = decode::Consumer::new(&broadcast, &config, name, options).await.unwrap();
 		let mut pcm = Vec::new();
@@ -247,6 +429,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 			}
 		}
 		// Decoded from the track's first packet, so no warmup is trimmed.
-		compare(vector, "consumer", &pcm);
+		let name = format!("consumer ({})", decoder.name());
+		compare(vector, &name, errors, &pcm);
 	}
 }

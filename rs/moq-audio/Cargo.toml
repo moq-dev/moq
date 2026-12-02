@@ -125,6 +125,12 @@ objc2-core-media = { workspace = true, features = [
 objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
 
+# Windows-only: the Media Foundation decoder MFTs (AAC, and whichever of MP3,
+# FLAC, AC-3, and E-AC-3 the host registers). Links only system import libs,
+# like moq-video's Media Foundation backends, so it is not behind a feature.
+[target.'cfg(target_os="windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
 [dev-dependencies]
 criterion = { package = "bench-harness", path = "../bench-harness" }
 kio = { workspace = true, features = ["sim"] }
