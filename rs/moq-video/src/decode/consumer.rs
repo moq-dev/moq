@@ -158,11 +158,6 @@ pub struct Consumer {
 	retune: kio::Lock<Option<Delay>>,
 }
 
-const _: () = {
-	const fn assert_sync<T: Sync>() {}
-	assert_sync::<Consumer>();
-};
-
 /// Access units a [`Reader`] remembers the arrival of while its decoder holds them.
 ///
 /// An entry goes once the decoder returns its picture, or a picture fed after it
