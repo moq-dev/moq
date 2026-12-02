@@ -275,6 +275,16 @@ void Defaults(obs_data_t *settings)
 	}
 }
 
+void SetInt(obs_data_t *settings, const Field &field, long long value)
+{
+	// Configure tells a default from a user value for the idle timeout, whose default
+	// differs per transport, so a dialog saving every field must not pin the shown one.
+	if (value == field.int_default)
+		obs_data_unset_user_value(settings, field.key);
+	else
+		obs_data_set_int(settings, field.key, value);
+}
+
 void AddProperties(obs_properties_t *props)
 {
 	obs_properties_t *group = obs_properties_create();

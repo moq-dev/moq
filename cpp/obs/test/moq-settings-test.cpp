@@ -67,6 +67,18 @@ bool obs_data_has_user_value(obs_data_t *data, const char *name)
 	return data->strings.count(name) || data->ints.count(name) || data->bools.count(name);
 }
 
+void obs_data_set_int(obs_data_t *data, const char *name, long long val)
+{
+	data->ints[name] = val;
+}
+
+void obs_data_unset_user_value(obs_data_t *data, const char *name)
+{
+	data->strings.erase(name);
+	data->ints.erase(name);
+	data->bools.erase(name);
+}
+
 void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
 {
 	data->default_strings[name] = val;
@@ -234,6 +246,34 @@ int main()
 		CHECK(MoQSettings::Configure(&settings, config).empty());
 		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
 	}
+
+	// The advanced dialog saves every field. The idle timeout it shows untouched, or set back
+	// to the default, stays a default, so the WebSocket fallback keeps its own 30 s.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		const MoQSettings::Field *idle = nullptr;
+		for (const MoQSettings::Field &field : MoQSettings::Fields())
+			if (std::string(field.key) == "quic_idle_timeout_ms")
+				idle = &field;
+		CHECK(idle != nullptr);
+		if (idle) {
+			MoQSettings::SetInt(&settings, *idle, obs_data_get_int(&settings, idle->key));
+			CHECK(!obs_data_has_user_value(&settings, idle->key));
+			moq::ClientConfig config;
+			CHECK(MoQSettings::Configure(&settings, config).empty());
+			CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
+
+			MoQSettings::SetInt(&settings, *idle, 20000);
+			CHECK(MoQSettings::Configure(&settings, config).empty());
+			CHECK(config.quic.idle_timeout == std::chrono::milliseconds(20000));
+
+			MoQSettings::SetInt(&settings, *idle, idle->int_default);
+			CHECK(!obs_data_has_user_value(&settings, idle->key));
+		}
+	}
+	printf("saving an untouched idle timeout keeps it a default: ok\n");
 
 	// An explicit interval remains available when a NAT needs more frequent pings.
 	{

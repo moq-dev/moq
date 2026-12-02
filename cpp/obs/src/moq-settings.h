@@ -74,6 +74,10 @@ const std::vector<Field> &Fields();
 // Register the defaults from Fields(). Call from the service's get_defaults.
 void Defaults(obs_data_t *settings);
 
+// Store an Int field's value from a UI. A value equal to the field's default clears the user
+// value instead of storing it, so saving an untouched field keeps it a default.
+void SetInt(obs_data_t *settings, const Field &field, long long value);
+
 // Add the checkable "Advanced" group to a properties list.
 void AddProperties(obs_properties_t *props);
 
