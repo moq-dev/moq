@@ -1448,6 +1448,57 @@ mod tests {
 		let _ = child.wait();
 	}
 
+	/// Open a small, slow picture of `source` and read one frame of it.
+	async fn picture(source: capture::Source) -> Result<crate::Frame, Error> {
+		let config = capture::Config {
+			source,
+			width: Some(160),
+			height: Some(120),
+			framerate: Some(crate::FrameRate::integer(1)),
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		let mut stream = capture::open(&config).await?;
+		let frame = stream.read().await?.expect("a picture");
+		assert!(
+			matches!(frame.surface, crate::Surface::I420(_)),
+			"pictures are CPU pixels"
+		);
+		Ok(frame)
+	}
+
+	#[tokio::test]
+	#[ignore = "requires an interactive Windows desktop and a camera; opens a test window and the camera"]
+	async fn windows_pictures_a_window_restored_from_minimized_and_a_camera() {
+		kio::clock::host_time();
+		let fixture = Fixture::new();
+		let window = fixture.open("moq capture-list picture", 300, 300, 640, 480);
+		fixture.show(window, SW_MINIMIZE);
+		let mut watch = Watch::desktop(WindowEvents::default()).await.unwrap();
+		let desktop = until(&mut watch, "the window minimized", |desktop| {
+			listed(desktop, window).is_some_and(|listed| listed.minimized)
+		})
+		.await;
+		// A picker shows a minimized window without a picture until it is restored.
+		let source = listed(&desktop, window).unwrap().source();
+		assert!(matches!(
+			picture(source.clone()).await,
+			Err(Error::SourceUnavailable(_))
+		));
+		fixture.show(window, SW_RESTORE);
+		until(&mut watch, "the window restored", |desktop| {
+			listed(desktop, window).is_some_and(|listed| !listed.minimized)
+		})
+		.await;
+		let frame = picture(source).await.unwrap();
+		eprintln!("window pictured at {:?}", frame.size());
+
+		let cameras = capture::cameras().await.unwrap();
+		let camera = cameras.first().expect("requires a camera");
+		let frame = picture(camera.source()).await.unwrap();
+		eprintln!("{} pictured at {:?}", camera.name, frame.size());
+	}
+
 	/// This process's CPU time, user plus kernel.
 	fn cpu() -> Duration {
 		use windows::Win32::Foundation::FILETIME;

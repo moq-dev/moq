@@ -83,5 +83,15 @@ refuses anything else rather than opening the picker.
 Windows display and window capture use Windows.Graphics.Capture on Windows 10
 2004 or newer; application capture and system audio are not provided there.
 
+A source picker lists with `capture::desktop()`: the displays, the windows with
+where each sits on each display, and the apps that own them, each app with an
+identity that survives a restart and an icon from `capture::icon`.
+`capture::cameras()` says what kind each camera is where the system does.
+`capture::Watch` follows either list as it changes, driven by system events
+rather than polling. A preview is an ordinary capture opened small and at one
+frame per second, which costs under 1.5% of a core per display. On
+Wayland the system picker owns displays and windows, so listing them returns
+`Error::Unsupported`.
+
 API: [docs.rs/moq-video](https://docs.rs/moq-video). Pair with
 [`moq-audio`](/lib/rs/moq-audio).

@@ -3,7 +3,7 @@
 ## Goal
 
 A display capture in `moq_video::capture` can name apps to leave out, by the
-identity [the capture listing](/quest/m3/capture-list.md) gives them. No
+identity the capture listing (`capture::App::id`) gives them. No
 frame it delivers shows a window of an excluded app, including a window that
 opens later and an app that starts after the capture did. The set can change
 while the capture runs, and an app added to it is gone from the next frame.
@@ -94,10 +94,6 @@ Decided 2026-11-12 (maintainer, /quest-audit before the cut): ✅ this quest
 stays after the cut, and the m2 fence made `Source::Display` take a `#[non_exhaustive]`
 `capture::DisplaySelection` for the exclusion to join (rejected: pulling this
 quest into m2; a second moq-video break). The exclusion is then additive.
-
-## Required
-
-- [A capture listing a picker can draw](/quest/m3/capture-list.md) - the app identity an exclusion names
 
 ## Related
 

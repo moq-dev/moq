@@ -450,7 +450,8 @@ jobs:
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
         # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
-        # virtual camera, a module load no pull request job should make.
+        # virtual camera and reloads it under a camera watch, module loads no
+        # pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on

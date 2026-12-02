@@ -285,9 +285,10 @@ height) at a bitrate derived from that size, like the web publisher's simulcast.
 Each one encodes only while watched, and with `--video demand` the source stays
 open while any rendition is. The renditions share the connection smallest
 first: under congestion the smallest keeps playing while larger ones pause.
-`moq devices` prints every source id. On Windows, `display:N` is an
-enumeration index rather than a stable monitor id, so re-run `moq devices` if a
-saved selector picks the wrong screen.
+`moq devices` prints every source id, each camera's kind where the system
+says, and each window's app. A display id stays the same for as long as that monitor
+stays connected: the monitor's device path on Windows, and `x11:` followed by
+the RandR monitor name on X11.
 
 On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit

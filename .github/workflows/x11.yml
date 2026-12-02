@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   capture:
-    name: SHM and GetImage
+    name: Listing, SHM, and GetImage
     runs-on: ubuntu-24.04-arm
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
@@ -34,6 +34,11 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+      # Listing, icons, the watch, and a picture against windows the test opens.
+      - name: Listing
+        run: nix develop --command just rs x11-list
+        env:
+          NEXTEST_PROFILE: ci
       - name: Capture comparison
         id: capture
         run: nix develop --command just rs x11-bench-ci

@@ -222,6 +222,14 @@ impl Mode {
 /// Capture configuration. All fields are hints; the backend picks the closest
 /// supported mode.
 ///
+/// A picker's preview of a [`Display`] or [`Window`] is an ordinary capture
+/// opened small and slow: a thumbnail `width` and `height`, a `framerate` of 1,
+/// and [`Output::Cpu`]. For one display at one picture per second, this
+/// process spends about 0.05% of a core on macOS (1920x1080 pictured at
+/// 320x180; the system scales it), 1.4% on Windows (2560x1440, which Windows
+/// Graphics Capture delivers at its own size, so resize it), and 1.1% on X11
+/// (1920x1080 pictured at 320x180, plus the X server's copy).
+///
 /// `#[non_exhaustive]`: construct via [`Config::default`] and set fields, so
 /// new options can be added without breaking callers.
 #[derive(Clone, Debug)]
@@ -615,7 +623,7 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 /// permission, Windows through the window manager, and Linux through X11. On a
 /// Wayland session the system picker owns windows and displays, so this fails
 /// with [`Error::Unsupported`], even with XWayland running: ask the picker with
-/// [`Source::Portal`].
+/// `Source::Portal`.
 pub async fn desktop() -> Result<Desktop, Error> {
 	#[cfg(target_os = "macos")]
 	{
