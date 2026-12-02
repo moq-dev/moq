@@ -62,6 +62,16 @@ its unpublished 0.6.0 (decided 2026-11-01). Run candidate
 compatibility, draft, package, and all-language interop checks, and verify
 publication outcomes. Separate artifact install proofs and package-specific
 tags follow this cut. This planning PR cuts and publishes nothing.
+The cut PR can't pass the `release` merge queue's `just api-diff --deny`, so the maintainer merges it
+past the queue as a merge commit (RELEASE.md). Before any backport lands after it, finish moving
+`release` onto the merge queue: the cut brings `queue.yml` and `queue-pr.yml` and removes `check.yml`
+and `release-gate.yml`, so the maintainer edits the `release` ruleset (24392632) to require
+`Merge queue / CI` (GitHub Actions) in place of `Check` and `Release gate`, and adds a merge queue rule
+like `main`'s (squash, one entry at a time) with a 180-minute check timeout, above the release
+build's 170-minute limit. Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
+(`services.quest-land.repositories`, `base = "release"`), so a dropped backport gets the fixer and
+re-enqueues. Enable it only once the ruleset has the merge queue: on a base without one, the watcher
+runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
 gets the regenerated `nix/Cargo.nix` commit
