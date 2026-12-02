@@ -73,10 +73,10 @@ Scope in `rs/moq-hls`:
      own `authorize()` and generation check on the shared result.
 
 Public API: the branch breaks `Server::new(origin, server::Config)` and
-`Server::respond(&route, Request)`, with a migration in #10151's Impact, and
-adds `server::READY_TIMEOUT`. Breaking, so it lands before the `0.22.0` cut
-or waits for the next cycle's API-break phase, where the cut's re-sort puts
-it. Wire: none beyond the Identity rename
+`Server::respond(&route, Request)`, with a migration in
+[moq-dev/moq#10135](https://github.com/moq-dev/moq/pull/10135)'s Impact, and
+adds `server::READY_TIMEOUT`. Breaking, so it lands before the `0.22.0` cut,
+which requires it. Wire: none beyond the Identity rename
 ([moq-dev/moq#9720](https://github.com/moq-dev/moq/pull/9720)).
 
 ## Closes

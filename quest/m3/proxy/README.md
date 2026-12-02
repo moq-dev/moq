@@ -1,4 +1,4 @@
-# Proxied streams
+# [XS] Delete the proxied streams epic
 
 ## Goal
 
@@ -26,11 +26,12 @@ would not use. Client/server flows stay on plain two-track sockets
 [unbounded groups](/quest/m3/unbounded-groups/README.md)' job.
 ✅ Landing order (maintainer, 2026-11-28): downstream planning references
 that read this epic's absence as "PROXY shipped" go first (rejected: delete
-first and update them after); the wait below holds the whole epic until
-then.
+first and update them after). Its three children were deleted in this
+import, since a wait on this README does not hold them; the README stays
+until the wait below clears.
 
-This README's remaining work: once the wait clears, `quest rm -r
-quest/m3/proxy` in a deletion-only PR. The rejected design's decisions are in
+This README's remaining work: once the wait clears, `quest rm
+quest/m3/proxy/README.md` in a deletion-only PR. The rejected design's decisions are in
 git history.
 
 ## Waiting

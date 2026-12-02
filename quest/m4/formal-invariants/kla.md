@@ -44,6 +44,9 @@ twice (the issue's "safety stays on `kio::model`" predates the pick).
   PR's Impact gives the migration (`kio::model::X` is `kla::X`, with `kla`
   as a dev-dependency). Update `rs/kio/README.md` and the `lib.rs`
   docs that name `kio::model`.
+- It sits in m4 although `kio` breaks, since it waits on kixel-ai/rust2
+  publishing `kla` and nothing waits on it; `kio` versions on its own, so its
+  0.8 ships with the first breaking release after it lands, not in a patch.
 - Repoint the quests that still name `kio::model` (`rg -l 'kio::model'
   quest`, the lite-07 wire-invariant quests among them) at `kla`.
 

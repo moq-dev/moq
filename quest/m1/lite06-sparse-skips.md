@@ -8,8 +8,8 @@ level off after warm-up, and the export stops warning "media skipped
 upstream" on every group. That covers tracks whose frames carry no duration:
 the passthrough track `0.m2ts` and the media-aware export's verbatim `N.ts`
 tracks (one frame per group), which log a false gap at group boundaries on
-lite-06 and none on lite-07. The Nightly runs the steady chain on lite-06 as
-well as lite-07.
+lite-06 and none on lite-07. The weekly steady run covers lite-06 as well as
+lite-07.
 
 ## Plan
 
@@ -33,18 +33,18 @@ and +10 B/group (export). What still remains on lite-06:
   `delivered` (a real drop must never hide a late-arriving group).
 - The export's `Ordered` reader still returns each drop between groups as a
   gap, which `moq-mux` logs as "media skipped upstream" on every group.
-- Full 900 s steady verification and a lite-06 lane in Nightly.
+- Full 900 s steady verification and a lite-06 lane in the weekly steady run.
 
 Options, to settle before building:
 
 - Distinguish sparse-key inter-group gaps on lite-06 (or suppress the export's
   per-group warning on gaps that no group started in) and verify a full 900 s
-  lite-06 steady run before adding it to Nightly.
+  lite-06 steady run before adding it to the weekly steady run.
 - Leave lite-06 as-is until lite-07 is published and becomes the default.
 
 Recommendation: verify the full 900 s lite-06 steady run (fixing any remaining
 `delivered` growth if present), suppress the noisy per-group warning on gaps
-that no group started in, and add lite-06 to the Nightly steady run. Keep any
+that no group started in, and add lite-06 to the weekly steady run. Keep any
 version difference inside `moq-net`.
 
 Decided 2026-11-30 (maintainer, `/quest-run`): ✅ keep this quest (rejected:

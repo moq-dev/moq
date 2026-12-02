@@ -1,12 +1,11 @@
-# [XS] Interop and Video pass on main
+# [XS] Interop passes on main
 
 ## Goal
 
-The scheduled Interop and Video workflows pass on `main`, so a red run
-means a new break. Interop has failed every scheduled run since
-2026-10-22. Video has passed every scheduled run since 2026-11-02 (for
-example [42063654592](https://github.com/moq-dev/moq/actions/runs/42063654592)),
-so it only needs to stay green.
+The scheduled Interop workflow passes on `main`, so a red run means a new
+break. Interop has failed every scheduled run since 2026-10-22. Video, a
+release-check member since 2026-12-01, belongs to m0's
+[scheduled CI epic](/quest/m0/nightly/README.md).
 
 ## Waiting
 

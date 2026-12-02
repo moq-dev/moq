@@ -28,9 +28,15 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of
 [landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
 every release: the cut, a release-plz patch, and a backport (rejected: only the
 cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
-regression or flake that a Nightly batch or a release check finds is filed in
-m0, and a maintainer accepts it by deleting its quest with the decision
-recorded. Work that can only run after a release, such as archiving a mirror
+regression or flake in a suite the release checks run, whether a release check
+or a Nightly batch finds it, is filed in m0, and a maintainer accepts it by
+deleting its quest with the decision recorded. A signal-only suite's failure
+(Interop, quic-interop, ietf-conformance, Smoke, Cache, sizes, the OSS
+scanner, the emulated legs, and the weekly tier) goes to m3 instead: Interop's
+to [interop green](/quest/m3/interop-green/README.md), the rest to the open
+`test-flakes-N` epic or the ci epic (narrowed 2026-12-01, `/quest-import` of
+[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164), since those
+suites gate no release). Work that can only run after a release, such as archiving a mirror
 once a package publishes, joins m3 or waits under `## Parked`, so it never holds
 the release it waits on. The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
@@ -143,6 +149,6 @@ queue becomes its child, or a child of a fresh one carrying the last epic's
 rules from git history when none is open. That epic lives in m3 since
 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
-test-flakes-5 moved there; a flake a Nightly batch or release check finds is
-filed in m0, as above. Skills that plan follow-ups plan a reported flake
+test-flakes-5 moved there; a flake in a suite the release checks run is filed
+in m0, as above. Skills that plan follow-ups plan a reported flake
 without asking whether or where; the planning PR's review is the check.

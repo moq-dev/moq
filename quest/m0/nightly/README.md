@@ -2,12 +2,14 @@
 
 ## Goal
 
-Every scheduled suite on `main` passes every run, so a red run, and the alert
-it raises, means a new break instead of noise: Nightly and the suites
-[its batches](/quest/m3/ci/nightly-batch.md) call (TS, Smoke, Instructions, Cache),
-Video, and the weekly GStreamer CI image and Smoke toolchain update. Interop's
-failures belong to [interop green](/quest/m3/interop-green/README.md), in m3,
-since Interop gates no release. Since 2026-12-01 no release reads a scheduled
+Every scheduled run of a suite [moq's release checks](/quest/m0/release-checks.md)
+also run passes on `main`, so a red run, and the alert it raises, means a new
+break instead of noise: Nightly's member jobs and the members
+[its batches](/quest/m3/ci/nightly-batch.md) call (TS, Instructions, Video).
+Signal-only suites gate no release and live in m3: Interop's failures belong to
+[interop green](/quest/m3/interop-green/README.md), and Smoke, Cache, the
+weekly tier (benches, TLA+, miri), and the GStreamer image and Smoke toolchain
+updaters to the ci epic. Since 2026-12-01 no release reads a scheduled
 run: every release candidate runs [moq's release checks](/quest/m0/release-checks.md)
 itself, and those share most of their suites with Nightly. Nightly is the
 backstop for what the PR gate skips on purpose (benches, examples, feature
@@ -361,7 +363,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 
 New children:
 - the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); its remaining 1-in-8 stall, a first Initial counted without its AEAD tag, fixed in [moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017)
-- [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md)
+- [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -419,7 +421,7 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
 - 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
-  [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md): it does not reproduce on x86_64.
+  [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md): it does not reproduce on x86_64.
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
 this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic
@@ -546,7 +548,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-
 Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow beside the Nightly triage above:
 
 - Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `features / Features (rs features)` was cancelled at its 60-minute job limit during the workspace nextest, after ten nights of growth. New child: [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md), since Features is a release check.
-- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md) read its cells' head times there and no longer waits.
+- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md) read its cells' head times there and no longer waits.
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 

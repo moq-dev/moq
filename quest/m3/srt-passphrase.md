@@ -18,9 +18,12 @@ the passphrase; the fork's earlier trim, which deleted encryption).
 
 Resume from branch `feat/srt-passphrase` (closed draft
 [moq-dev/moq#10127](https://github.com/moq-dev/moq/pull/10127)): the code
-and tests are written and only `/quest-review` is missing. Rebase it onto
-`main`, drop its `quest/m3/srt-fork.md` edit (this import made it), and
-review. Its shape:
+and tests are written and only `/quest-review` is missing. Merge `main` into
+it, drop its `quest/m3/srt-fork.md` edit (this import made it), and review.
+If [SRT handshake panics](/quest/m1/srt-handshake-panics.md) landed first,
+port the keying onto `kodecs-srt` and its private driver instead, add no
+`srt-protocol` dependency, and drop the listener guards the fork makes
+redundant. Its shape:
 
 - `moq_srt::Passphrase`, validated to SRT's 10 to 79 bytes, whose `Debug`
   hides the text.
