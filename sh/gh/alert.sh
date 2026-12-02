@@ -24,6 +24,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKFLOWS_DIR="$(cd "$SCRIPT_DIR/../../.github/workflows" && pwd)"
+# Marks the issues `issue` files, so it finds them again.
+ISSUE_LABEL=release-failure
 
 # Post a red embed naming the workflow, what it was reacting to, and a link.
 # jq builds the body so a commit subject with quotes or newlines can't produce
@@ -84,10 +86,12 @@ issue() {
 
     local title="Publishing $RUN_REF failed"
     local line="- [${RUN_NAME:-workflow} ${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
+    # Look up by label through the issues listing, not search: the search index
+    # lags, so a run right after another could miss the issue it just opened.
     local found open
-    found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
-        --search "\"$title\" in:title" --json number,title)
-    open=$(jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty' <<<"$found")
+    found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=$ISSUE_LABEL&per_page=100" \
+        --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
+    open=$(awk -F '\t' -v title="$title" '$2 == title { print $1; exit }' <<<"$found")
 
     if [[ -n "$open" ]]; then
         gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$line"
@@ -101,7 +105,7 @@ issue() {
         "$line" \
         "" \
         "Rerun the failed jobs if the cause was transient. Otherwise fix it on \`main\`, backport it to \`release\`, and ship the next release: a tag's code cannot change.")
-    gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+    gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$ISSUE_LABEL" --body "$body"
 }
 
 # Watch cron and publishing workflows. Ordinary CI stays on GitHub, avoiding

@@ -59,8 +59,8 @@ permissions:
   contents: read
 
 jobs:
-  discord:
-    name: Discord
+  alert:
+    name: Alert
     # `cancelled` is excluded: concurrency groups cancel in-flight runs as a
     # matter of course, and paging on that would be pure noise. The exception is
     # the package-repo and maven.moq.dev publishers, whose `queue: max` never
@@ -91,6 +91,12 @@ jobs:
     permissions:
       contents: read
       issues: write
+    # One tag's publishers can fail seconds apart. Serialize per ref so the
+    # second run finds the first's issue; `queue: max` keeps every run, where
+    # the default queue would cancel all but one pending alert.
+    concurrency:
+      group: alert-${{ github.event.workflow_run.head_branch }}
+      queue: max
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

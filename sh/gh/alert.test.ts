@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/alert.yml").text());
-const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.discord.if});`);
+const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.alert.if});`);
 const watched = workflow.on.workflow_run.workflows as string[];
 const condition = (run: { name: string; event: string; conclusion: string }) =>
 	watched.includes(run.name) &&
@@ -71,20 +71,30 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 	}
 });
 
-// A stub `gh` that answers the tag lookup and issue search, logging every call.
+// A stub `gh` that answers only the exact tag lookup and open-issue listing,
+// logging every call. Any other read fails the run, so a changed query fails
+// the test instead of silently matching.
 const fileIssue = async (env: { ref: string; tags: string[]; open: { number: number; title: string }[] }) => {
 	const root = mkdtempSync(join(tmpdir(), "moq-alert-issue-"));
 	try {
 		const log = join(root, "calls");
-		writeFileSync(join(root, "tags.json"), JSON.stringify(env.tags.map((tag) => `refs/tags/${tag}`).join("\n")));
-		writeFileSync(join(root, "open.json"), JSON.stringify(env.open));
+		const tags = join(root, "tags");
+		const open = join(root, "open");
+		writeFileSync(tags, env.tags.map((tag) => `refs/tags/${tag}\n`).join(""));
+		writeFileSync(open, env.open.map(({ number, title }) => `${number}\t${title}\n`).join(""));
+		const refs = `api repos/moq-dev/moq/git/matching-refs/tags/${env.ref} --jq .[].ref`;
+		const issues =
+			"api --paginate repos/moq-dev/moq/issues?state=open&labels=release-failure&per_page=100 " +
+			'--jq .[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"';
 		writeFileSync(
 			join(root, "gh"),
 			`#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
-case "$1 $2" in
-	"api "*) jq -r . ${JSON.stringify(join(root, "tags.json"))} ;;
-	"issue list") cat ${JSON.stringify(join(root, "open.json"))} ;;
+case "$*" in
+	${JSON.stringify(refs)}) cat ${JSON.stringify(tags)} ;;
+	${JSON.stringify(issues)}) cat ${JSON.stringify(open)} ;;
+	"issue create "* | "issue comment "*) ;;
+	*) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 `,
 			{ mode: 0o755 },
@@ -122,7 +132,7 @@ test("the first failure on a tag opens an issue, matching the exact title", asyn
 	});
 	const created = calls.filter((call) => call.startsWith("issue create"));
 	expect(created).toHaveLength(1);
-	expect(created[0]).toContain("--title Publishing moq-cli-v0.14.19 failed");
+	expect(created[0]).toContain("--title Publishing moq-cli-v0.14.19 failed --label release-failure");
 	expect(calls.some((call) => call.startsWith("issue comment"))).toBe(false);
 });
 
