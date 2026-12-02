@@ -39,9 +39,10 @@ lifted.
 - The libv4l-rs vendor sync (last checked through `30f6dbae`) moved to
   kodecs's `quest/m1/vendor-sync-v4l.md`.
 
-`moq-v4l` 0.1.1, the pointer release, is on crates.io: it keeps the 0.1.0
-code, so every released `moq-video` that depends on `moq-v4l` keeps
-building, and only its README and description change, naming `kodecs-v4l`.
+[`moq-v4l` 0.1.1](https://crates.io/crates/moq-v4l/0.1.1), the pointer
+release, is on crates.io: it keeps the 0.1.0 implementation and API, so every
+released `moq-video` that depends on `moq-v4l` keeps building, and its README,
+description, and crate docs name `kodecs-v4l`.
 
 kodecs's `release.yml` still passes `CARGO_REGISTRY_TOKEN` and lacks
 `id-token: write`, so a trusted publisher alone changes nothing. Once the
