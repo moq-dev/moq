@@ -638,36 +638,57 @@ impl Backend for V4l2 {
 /// the floor goes first then, since a driver that keeps the floor at or below
 /// the ceiling refuses the ceiling otherwise. Any other ceiling goes first, so
 /// a floor above the driver's default ceiling is not refused for crossing it.
+///
+/// A floor lowered only to make room for the ceiling is lowered only when the
+/// driver has a ceiling control, and is put back when the driver refuses the
+/// ceiling, so a ceiling that does not take leaves the floor as it was. A
+/// floor `qp` asks for itself stays set either way.
 fn set_qp(device: &Device, qp: Qp) -> String {
+	const FLOOR: u32 = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
+	const CEILING: u32 = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
+	// Writes `value` and names what the driver took, `None` when it refuses.
+	let write = |id: u32, value: u8, name: &str| {
+		device.try_control(id, value.into()).then(|| match device.control(id) {
+			Ok(took) => format!(", QP {name} {took}"),
+			Err(_) => format!(", QP {name} {value} unconfirmed"),
+		})
+	};
 	let bound = |id: u32, value: Option<u8>, name: &str| {
 		let value = value?;
 		if !device.has_control(id) {
 			return Some(format!(", no QP {name}"));
 		}
-		Some(match device.try_control(id, value.into()) {
-			true => match device.control(id) {
-				Ok(took) => format!(", QP {name} {took}"),
-				Err(_) => format!(", QP {name} {value} unconfirmed"),
-			},
-			false => format!(", QP {name} {value} refused"),
-		})
+		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
 	};
 	// The driver's floor, read only when a ceiling might have to lower it.
-	let driver_floor = qp
-		.max
-		.and_then(|_| device.control(V4L2_CID_MPEG_VIDEO_H264_MIN_QP).ok());
-	let lowered = qp
-		.max
-		.filter(|&max| driver_floor.is_some_and(|floor| floor > i32::from(max)));
-	let min = qp.min.or(lowered);
-	let (floor, ceiling) = match lowered {
-		Some(_) => {
-			let floor = bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min, "floor");
-			(floor, bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling"))
+	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
+	let lowered = qp.max.zip(driver_floor).filter(|&(max, floor)| floor > i32::from(max));
+	let (floor, ceiling) = match (qp.min, lowered) {
+		// Only the ceiling asked for, below the driver's floor.
+		(None, Some((max, was))) => {
+			if !device.has_control(CEILING) {
+				(None, Some(", no QP ceiling".to_string()))
+			} else {
+				let floor = bound(FLOOR, Some(max), "floor");
+				match write(CEILING, max, "ceiling") {
+					Some(ceiling) => (floor, Some(ceiling)),
+					None => {
+						let ceiling = Some(format!(", QP ceiling {max} refused"));
+						match device.try_control(FLOOR, was) {
+							true => (None, ceiling),
+							false => (floor, ceiling),
+						}
+					}
+				}
+			}
 		}
-		None => {
-			let ceiling = bound(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp.max, "ceiling");
-			(bound(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, min, "floor"), ceiling)
+		(Some(_), Some(_)) => {
+			let floor = bound(FLOOR, qp.min, "floor");
+			(floor, bound(CEILING, qp.max, "ceiling"))
+		}
+		(_, None) => {
+			let ceiling = bound(CEILING, qp.max, "ceiling");
+			(bound(FLOOR, qp.min, "floor"), ceiling)
 		}
 	};
 	[floor, ceiling].into_iter().flatten().collect()
