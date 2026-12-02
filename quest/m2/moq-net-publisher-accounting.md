@@ -1,10 +1,10 @@
-# [L] Make unaccounted producer groups impossible and unify local and relay cache parity
+# [M] Make unaccounted producer groups impossible and unify local and relay cache parity
 
 ## Goal
 
 A `moq-net` (Rust and `@moq/net`) publisher can never leave groups unaccounted for, and local, cold-relayed, and warmed-relayed readers deliver identical content and gaps regardless of what a copy happens to hold in cache.
 
-Non-goals: changing the `moq-lite-07` wire format; changing non-`07` legacy anchor emulation (handled separately by [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md)).
+Non-goals: changing the `moq-lite-07` wire format; changing non-`07` legacy anchor emulation (handled separately by [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md)); the `@moq/net` divergences its harness pins in `known`, split to [js-publisher-accounting-parity](/quest/m3/js-publisher-accounting-parity.md).
 
 ## Plan
 
@@ -30,37 +30,34 @@ Caused by:
 - [moq-dev/moq#9534](https://github.com/moq-dev/moq/pull/9534) - made only `append_group` skip below the first group while `create_group` left `0..K` unaccounted, causing local vs warmed-relay divergence.
 - [moq-dev/moq#9639](https://github.com/moq-dev/moq/pull/9639) - left direct local readers skipping over holes that relayed readers asked a history handler for, and left `handlers == 0` open tracks hanging indefinitely.
 
-Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961):
+Progress:
 
-- Done:
-  - The append-only producer and `Requests` writer in Rust, JS, moq-ffi, libmoq, and every binding wrapper.
-  - The owed-only-while-handled rule.
-  - `append_group` accounting from 0.
-  - Removal of the local-only `owed()`/`Cursor::passes` bypass.
-  - The `SubFillRun` whole-group drop.
-  - The own-publisher history range start.
-  - Differential harnesses in Rust (`rs/moq-net/tests/integration/publisher_accounting.rs`) and JS (`js/net/src/publisher_accounting.test.ts`, with a `known` list of JS divergences).
-  - Every downstream crate moved onto the new API.
-- Remains:
-  - Time-start parity across hops, with two cases left out of the Rust harness:
-    - A time start inside an evicted group: relays read `group 4000, end`, while a direct read also names `gap 2500..3001 not found`. This is `Holdings::containing` falling back to an older cached group.
-    - A time start before every group: a warmed relay reads only `group 11` of `group 10, group 11`. This is `Window::found`/`TrackRun::history_start`.
-  - The `TrackState::reached_end` eviction dependence.
-  - Frame-slice `NotFound` scoping cases.
-  - OLD drops: an ordered front still passes a copy's OLD drops below a hand-out, because lite-06 sends skips as OLD. Decide whether lite-07, whose drops carry codes, should report them, and add an OLD harness case.
-  - A received copy with no budget tells an ordered reader `gap 1..2 (not found)` for a key the feed still owes, then hands it that group later (`next_group_waits_on_an_owed_group_within_the_budget`).
-  - JS divergences the JS harness pins in `known`:
-    - The 0-hop origin path loses not-found gaps.
-    - A relay copy, warm or cold, names evicted groups not found only after the finish.
-  - Skip-expiry re-creation: once a skip the last handle's release recorded ages out of the cache, a new `Requests` handle can create a key that was skipped. A write boundary that outlives the skip record would refuse it.
-  - Archive holes: a live replay skips the keys between archived entries, while a historical fill of the same hole reports it not found. The index stores entries only, so it cannot tell a skipped key from a lost one. Recording the source's skips in the index would let both paths answer the same.
-  - Closing [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830), as decided.
+- Done in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961): the append-only producer and `Requests` writer in Rust, JS, moq-ffi, libmoq, and every binding wrapper; the owed-only-while-handled rule; `append_group` accounting from 0; removal of the local-only `owed()`/`Cursor::passes` bypass; the `SubFillRun` whole-group drop; the own-publisher history range start; the differential harnesses (`rs/moq-net/tests/integration/publisher_accounting.rs`, `js/net/src/publisher_accounting.test.ts`, with a `known` list of JS divergences); every downstream crate on the new API.
+- Done in [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178):
+  - Time-start parity across hops. A time start reaching back past every group the publisher holds answered SUBSCRIBE_START at the next group held while naming the lost keys below it, so relays passed over them. Both initial and update-added ranges now start at the first key the source names from that time (`SourceStart::Named`). Both time-start cases are back in the Rust and JS harnesses; a time start before every group already matched on every path.
+  - Frame-slice `NotFound` scoping: [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) and [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) made a lite-07 `SUBSCRIBE_DROP` subscription-scoped and record nothing track-wide, and a drop answering a slice fill refuses only that request. A unit test now pins it (`a_dropped_suffix_fill_refuses_only_its_own_fetch`).
+  - The no-budget owed gap no longer reproduces: a zero-budget ordered reader of a received copy passes the owed key and reports it `old` once it lands, never `not found` followed by the group. That already held on #9961's merge commit.
+  - `TrackState::reached_end`: eviction only shrinks it (a newest group no longer held whole), which moves an exact bounded read from fills to an upstream subscription. Both deliver what upstream holds, so what a read gets does not depend on it.
+  - [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) is closed.
+  - Split to m3, since nothing before the cut needs them: the JS divergences ([js-publisher-accounting-parity](/quest/m3/js-publisher-accounting-parity.md)), skip-expiry re-creation ([skip-record-expiry](/quest/m3/skip-record-expiry.md)), and archive holes ([archive-hole-verdicts](/quest/m3/archive-hole-verdicts.md)).
+- Remains: OLD drops, which wait on the decision below. Since [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138), lite-07 names staleness with its own `SUBSCRIBE_OLD`, carrying the `Max Age` it was judged by (`Hole::Old { max_age: Some(_) }`), while every drop before lite-07 reads as superseded with no budget (`Hole::Old { max_age: None }`). So the old reason for passing them, that lite-06 sends skips as OLD, holds only before lite-07. A live join reaching back past every group (`Start::Live { min: None, max: 1.5 s }`) over appends at `0, 1000, 2000, 3000, 4000` (time keys) shows the divergence:
+  - A direct read reports the cached groups the join's `max` already expired: `gap 0..1 old, gap 1000..1001 old, group 2000, group 3000, group 4000` (as the local `a_cached_group_the_seek_passes_as_stale_is_a_gap` expects).
+  - A lite-07 publisher places the join past those groups (`TrackRun`'s `join_start`, as `Start::Live` documents), answering SUBSCRIBE_START at `2000`. A relay, cold or warm, reads `group 2000, group 3000, group 4000`. The warm copy is even sent `SUBSCRIBE_OLD` for `0..1` and `1000..1001`, but below its start.
+  - In-range staleness agrees on every path today. With groups created at `2000` and `5000` through a held `Requests` handle, the stale owed keys `2001..5000` are passed with no gap, directly and through a relay. The relay's front drops its copy's `SUBSCRIBE_OLD 2001..5000` in `resume::Reader::take_drops_below`, which passes every `Old` run.
+  - Once decided, add the live-join case to both harnesses. Build its subscription without the harness's `with_max`, which would replace the join's own budget.
 
 Validation:
 - Differential tests in Rust and JS comparing direct, cold-relay, and warmed-relay readers (both arrival and ordered, with and without a `Requests` handler, with out-of-order creates, appends, eviction, and ranges before the first group) asserting identical delivered groups and gaps.
 - `just check`, `just test interop --all`, and the `verify-subscribe` and `verify-resume` models.
 
-Public API: breaking. `track::Producer` loses `create_group`, `create_frame`, `claim_group`, `skip_groups` and `drop_groups` to `track::Requests`, gains `skip_to(end)` and `drop_to(end, err)`, and `start_at` becomes crate-internal. The same move applies in JS, moq-ffi, libmoq, and the wrappers. Wire: none (`lite-07` already specifies that a publisher accounts for every start in an asked range).
+Public API: none for the Remains. Wire: none, unless the decision below moves where a lite-07 publisher starts a live join.
+
+## Waiting
+
+- Maintainer: should a lite-07 live join reaching back past every group report the groups its `max` already expired? A direct read reports each cached one as an `old` gap, but a lite-07 publisher starts the join past them, so a relayed read reports nothing (see Remains). One of the two must change for local and relayed reads to match.
+  - Start past them everywhere (Recommended) - the local window places such a join where the publisher does, as `Start::Live` documents, so no path reports them; in-range staleness keeps passing on every path, as today. No wire change; a local reader stops seeing `old` gaps below its first fresh group, and `a_cached_group_the_seek_passes_as_stale_is_a_gap` changes.
+  - Report them everywhere - the publisher starts the join at its reach-back start and names each expired group with `SUBSCRIBE_OLD`, and the relay front reports lite-07 OLD runs as `old` gaps. Costs up to two messages per expired group (an OLD plus the skip after it on a time-keyed track) on every such join, and changes what a lite-07 SUBSCRIBE_START means for a join.
+  - Report them locally only - accept the divergence and pin it in the harness; it leaves a reader's gaps depending on its hop, which the Goal rules out.
 
 ## Related
 
