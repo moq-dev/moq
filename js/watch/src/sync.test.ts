@@ -1498,6 +1498,59 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
 
+	it("presents nothing early when the clock of the member placing the playhead changes", async () => {
+		const group = new Sync({ delay: Duration.millis(2000) });
+		const wall = new Signal<Catalog.Clock | undefined>(zero(6000));
+		const b = member(group, wall);
+		const a = member(group, 6000);
+		await flush();
+		// B places the playhead; A, 100ms faster, follows it.
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		a.video.received(Duration.millis(1100), at(5000));
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(2000));
+
+		// B's frame 2500 is due at 4000 + 2000 + 2500 = 8500.
+		const parked = b.video.wait(Duration.millis(2500));
+		// B's catalog moves its PTS zero 5s earlier: B still places the playhead, at the same instant in
+		// its own media time, so nothing it holds comes due any sooner.
+		wall.set(zero(1000));
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(2000));
+		expect(b.sync.position()).toBe(5000 - 6000);
+		await clock.advance(Duration.millis(3499));
+		expect(Bun.peek.status(parked)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		expect(await parked).toBe(true);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("holds the place of a restarting member whose clock arrived after its first frame", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const wall = new Signal<Catalog.Clock | undefined>(undefined);
+		const b = member(group, wall);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5100));
+		await flush();
+		// Media without a clock plays alone, until the clock arrives.
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		wall.set(zero(1000));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		// B's timeline restarts: it keeps its place, so A doesn't jump ahead and back.
+		b.video.reset();
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.
