@@ -69,7 +69,13 @@ gate`. Before queueing it, the maintainer edits the `release` ruleset (24392632)
 `Merge queue / CI` (GitHub Actions) in place of `Check` and `Release gate`, and adds a merge queue rule
 with the merge method `merge`, one entry at a time, and a 240-minute check timeout, which leaves a
 release build its 170-minute limit after waiting behind `main` groups for the shared runners. If `queue-pr.yml` didn't report on the cut PR, dispatch it on `main` for the
-PR's head. The queue then runs `just gate` and the cut's reporting API diff on the merge. Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
+PR's head. The queue then runs `just gate` and the cut's reporting API diff on the merge.
+Decided 2026-12-01 (maintainer, /quest-run, [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760#issuecomment-7332772988)):
+✅ the `release` queue runs `just gate` and `just api-diff --deny` (rejected: Nightly on pushes to
+`release`; local checks only). Its Linux-only coverage, without the old Release gate's feature matrix,
+Platform, and release dry-runs, stays until
+[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)'s `release-checks.yml` replaces
+`just gate` there; whether to add `just rs features` sooner waits on the maintainer in that PR. Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
 (`services.quest-land.repositories`, `base = "release"`), so a dropped backport gets the fixer and
 re-enqueues. Enable it only once the ruleset has the merge queue: on a base without one, the watcher
 runs its own serial queue, whose branches nothing in this repository builds.
