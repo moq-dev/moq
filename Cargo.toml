@@ -230,7 +230,7 @@ serde_with = "3"
 slab = "0.4.12"
 socket2 = "0.6"
 # default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
-str0m = { version = "0.26", default-features = false }
+str0m = { version = "0.25", default-features = false }
 tempfile = "3"
 thiserror = "2"
 time = "0.3"
