@@ -369,8 +369,8 @@ GiveUp(g) ==
     /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, started, sends>>
 
 \* The first SUBSCRIBE_START goes out once the publisher applied the readers' ranges, then
-\* every message it held: a shed group names the narrowest Max Age asked now or while it
-\* was held (`TrackRun::hole`), and the bound resets (`release_held`).
+\* every message it held: a shed group names the narrowest Max Age asked now or as each
+\* held group was given up (`TrackRun::hole`), and the bound resets (`release_held`).
 PubStart ==
     /\ ~started
     /\ pubR # {}
