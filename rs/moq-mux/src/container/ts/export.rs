@@ -5356,7 +5356,7 @@ fn ensure_raw(container: &Container, kind: &str, name: &str) -> Result<()> {
 		Container::Cmaf { .. } => bail_unsupported!("TS export does not support CMAF {kind} track '{name}'"),
 		other => bail_unsupported!(
 			"TS export does not support container '{}' on {kind} track '{name}'",
-			other.kind()
+			crate::error::container_kind(other)
 		),
 	}
 }

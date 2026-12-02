@@ -108,7 +108,11 @@ pub(crate) fn supported(rendition: &str, container: &hang::catalog::Container) -
 	match container {
 		Container::Legacy | Container::Cmaf { .. } | Container::Loc | Container::Raw | Container::Cts => true,
 		other => {
-			tracing::warn!(rendition, kind = other.kind(), "ignoring unknown container");
+			tracing::warn!(
+				rendition,
+				kind = crate::error::container_kind(other),
+				"ignoring unknown container"
+			);
 			false
 		}
 	}

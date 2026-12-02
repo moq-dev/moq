@@ -43,20 +43,6 @@ pub enum Container {
 	Unknown(UnknownContainer),
 }
 
-impl Container {
-	/// The `kind` as it appears on the wire.
-	pub fn kind(&self) -> &str {
-		match self {
-			Self::Legacy => "legacy",
-			Self::Cmaf { .. } => "cmaf",
-			Self::Loc => "loc",
-			Self::Raw => "raw",
-			Self::Cts => "cts",
-			Self::Unknown(unknown) => unknown.kind(),
-		}
-	}
-}
-
 /// The raw JSON of a container whose `kind` is not recognized.
 ///
 /// Kept intact so a relay or transcoder that reparses and republishes a catalog round-trips

@@ -1603,7 +1603,7 @@ fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 		hang::catalog::Container::Legacy => moq_msf::Packaging::Legacy,
 		hang::catalog::Container::Raw => moq_msf::Packaging::Raw,
 		hang::catalog::Container::Cts => moq_msf::Packaging::Cts,
-		other => moq_msf::Packaging::Unknown(other.kind().to_string()),
+		other => moq_msf::Packaging::Unknown(crate::error::container_kind(other)),
 	}
 }
 
