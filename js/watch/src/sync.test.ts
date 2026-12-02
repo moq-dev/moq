@@ -1498,6 +1498,31 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
 
+	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.
+		const link = new Signal<Sync | undefined>(group);
+		const a = new Sync({ sync: link, clock: zero(1000) });
+		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = member(group, 3000);
+		await flush();
+		video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		// `<moq-watch>` unlinks on disconnect and links again on connect: in one turn, writes to the
+		// link coalesce, so A never leaves and keeps its place in line.
+		link.set(undefined);
+		link.set(group);
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a, b.sync, group]) sync.close();
+	});
+
 	it("settles an even tie on the earlier playhead, whatever order the others joined in", async () => {
 		for (const order of [
 			["y", "z"],
