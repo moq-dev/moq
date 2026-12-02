@@ -1,8 +1,8 @@
 //! H.265 sequence parameter sets (ITU-T H.265 7.3.2.2.1), read with kodecs-h265.
 //!
-//! Real encoders break constraints deep in the SPS: a VUI the parser refuses still leaves the
-//! fields before it, which the codec string, coded size and hvcC header need, so
-//! [`Sps::parse_or_head`] falls back to them. Cameras also ship `matrix_coeffs` 0 on 4:2:0,
+//! Real encoders break constraints deep in the SPS: a complete SPS whose VUI values the parser
+//! refuses still leaves the fields before it, which the codec string, coded size and hvcC header
+//! need, so [`Sps::parse_or_head`] falls back to them. Cameras also ship `matrix_coeffs` 0 on 4:2:0,
 //! which E.3.1 forbids and libavcodec and GStreamer decode anyway; such a colour description
 //! reads as absent here, while the rest of the VUI stands.
 
@@ -73,7 +73,8 @@ impl Sps {
 		})
 	}
 
-	/// Parse an SPS NAL unit, falling back to the fields before its VUI when the rest is refused.
+	/// Parse an SPS NAL unit, falling back to the fields before its VUI when the VUI's values are
+	/// refused. A truncated SPS is refused either way.
 	pub(crate) fn parse_or_head(nal: &[u8]) -> Result<Self> {
 		let sps = kodecs_h265::Sps::parse(nal)
 			.inspect_err(|err| tracing::warn!(?err, "H.265 SPS refused; using the fields before its VUI"))
@@ -262,10 +263,12 @@ mod tests {
 		assert_eq!(sps.color(), None);
 	}
 
-	/// The fallback covers a refused VUI, not a refused field before it.
+	/// The fallback covers a refused VUI, not a refused field before it or a truncated SPS.
 	#[test]
 	fn the_fields_before_the_vui_must_parse() {
 		assert!(Sps::parse_or_head(&fixtures::SPS[..8]).is_err());
+		assert!(Sps::parse(fixtures::SPS).unwrap().vui().is_some());
+		assert!(Sps::parse_or_head(&fixtures::SPS[..fixtures::SPS.len() - 6]).is_err());
 		assert!(Sps::parse_or_head(fixtures::PPS).is_err());
 		assert!(Sps::parse_or_head(fixtures::VPS).is_err());
 		// TemporalId 1, then a single sub-layer without temporal nesting.

@@ -188,6 +188,12 @@ impl Clock {
 				Vec::new()
 			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
+				// Only parameter sets and slices bear on timing; a damaged SEI or metadata unit must
+				// not cost the access unit its clock.
+				let kind = kodecs_h265::NaluType::new(bytes.first().map_or(0, |byte| byte >> 1 & 0x3f));
+				if !kind.is_vcl() && kind != kodecs_h265::NaluType::Sps && kind != kodecs_h265::NaluType::Pps {
+					continue;
+				}
 				let nal = kodecs_h265::Nalu::new(&bytes).map_err(|err| err.to_string())?;
 				let header = nal.header;
 				match header.type_ {
@@ -558,6 +564,25 @@ mod tests {
 		let second = hex(SECOND);
 		assert!(ctx.parse_slice_header(kodecs_h265::Nalu::new(&second).unwrap()).is_ok());
 		assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second).unwrap()).is_err());
+
+		// An SEI with an invalid header (nuh_temporal_id_plus1 0) beside the picture does not
+		// cost it its POC.
+		let mut data = Vec::new();
+		for nal in [hex(VPS), hex(SPS), hex(PPS), vec![0x4e, 0x00, 0x05], first] {
+			data.extend_from_slice(&[0, 0, 0, 1]);
+			data.extend_from_slice(&nal);
+		}
+		let unit = Unit {
+			data: data.into(),
+			pts: Some(Timestamp::from_micros(0).unwrap()),
+			reorder: None,
+			end_sequence: false,
+			parameters: false,
+			_retained: super::super::Retained::new(Arc::default()),
+		};
+		let mut clock = Clock::default();
+		clock.hevc(&unit, std::iter::empty()).unwrap();
+		assert!(clock.hevc.is_some());
 	}
 }
 

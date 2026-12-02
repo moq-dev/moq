@@ -890,12 +890,18 @@ fn build_slice_param(
 			}
 		}
 	}
-	// An 8-bit picture's luma offsets lie in -128..=127 (7.4.7.3), which `format` ensures.
-	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| offsets.map(|offset| offset as i8);
+	// An 8-bit picture's luma offsets lie in -128..=127 (7.4.7.3); VA holds no more.
+	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| -> anyhow::Result<[i8; MAX_VA_REFERENCES]> {
+		let mut out = [0; MAX_VA_REFERENCES];
+		for (out, offset) in out.iter_mut().zip(offsets) {
+			*out = i8::try_from(offset).context("luma offset out of range for a VA slice")?;
+		}
+		Ok(out)
+	};
 	let (delta_luma_weight_l1, luma_offset_l1, delta_chroma_weight_l1) = if b {
 		(
 			pwt.delta_luma_weight_l1,
-			luma_offset(pwt.luma_offset_l1),
+			luma_offset(pwt.luma_offset_l1)?,
 			pwt.delta_chroma_weight_l1,
 		)
 	} else {
@@ -921,7 +927,7 @@ fn build_slice_param(
 		pwt.luma_log2_weight_denom,
 		pwt.delta_chroma_log2_weight_denom,
 		pwt.delta_luma_weight_l0,
-		luma_offset(pwt.luma_offset_l0),
+		luma_offset(pwt.luma_offset_l0)?,
 		pwt.delta_chroma_weight_l0,
 		chroma_offset_l0,
 		delta_luma_weight_l1,
