@@ -17,7 +17,7 @@ match CI. `just check` and `just fix` refuse to run outside it; set
 | `just ci-select` | Report whether CI and Rust build setup are needed, without running checks. |
 | `just fix` | Format and lint the repository, and regenerate committed JS API reports (`js/*/api/`) for affected packages. |
 | `just check` | Lint the repository, and compile and test affected packages. |
-| `just ci` | Run the merge queue's gate locally, strictly, before every push. No CI runs on pull requests; for `main`, only the queue gates landing. |
+| `just ci` | Run the merge queue's gate locally, strictly, before every push. No CI runs on pull requests; for `main` and `release`, only the queue gates landing. |
 | `just gate` | `just ci` over every package, as nightly and `release`'s merge queue run it. `just gate rs` runs only the named module. |
 | `just fix --all`, `just check --all` | The same, over every package. |
 | `just api-diff` | Diff every published API against its last release, the JS reports against ones rendered from `origin/release`. `release`'s merge queue runs it with `--deny`, which fails a backport on any break. |

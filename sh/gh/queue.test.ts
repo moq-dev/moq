@@ -120,14 +120,17 @@ assert.equal(build.jobs.build.name, "CI");
 assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
 assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
-// A hung build must report before the queue's timeout: 90 minutes on main, 180 on
+// A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
 assert.equal(
 	build.jobs.build["timeout-minutes"],
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	"${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}",
 );
-assert.ok(!JSON.stringify(build).includes("secrets."), "the merge queue build gets no secrets");
+assert.ok(
+	!JSON.stringify(build).includes("secrets."),
+	"the merge queue build gets no secrets, only the read-only job token",
+);
 const buildCheckout = build.jobs.build.steps.find((step: { uses?: string }) =>
 	step.uses?.startsWith("actions/checkout@"),
 );

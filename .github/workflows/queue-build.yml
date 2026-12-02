@@ -26,14 +26,15 @@ jobs:
     runs-on: [self-hosted, moq-queue]
     # A merge group is one PR at build concurrency 1; `just ci` takes about 5-15
     # minutes. Backstop a hang below the queue's response window (90 minutes on
-    # `main`, 180 on `release`, set in each branch's ruleset), so on a free
+    # `main`, 240 on `release`, set in each branch's ruleset), so on a free
     # runner the failed build still drops the group before it expires; time
     # waiting for a runner counts against that window too. A `release` group
     # checks every module and then diffs the published API.
     timeout-minutes: ${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}
     env:
       # The group's base: the diff `main`'s dispatcher selects from, as the host
-      # gate passed its own BASE, and the API baseline on `release`.
+      # gate passed its own BASE, and the JS API baseline on `release` (Rust and
+      # FFI diff against their published releases).
       BASE: ${{ github.event.merge_group.base_sha }}
       # A failure goes to the fixer whatever else fails, so stop at the first
       # failed module (moq-dev/moq#7466).
@@ -80,6 +81,7 @@ jobs:
       # breaks ship in the shared minor bump, so its diff only reports unless
       # the cycle is still additive (RELEASE.md).
       - name: API diff
+        id: api-diff
         if: github.event.merge_group.base_ref == 'refs/heads/release'
         env:
           API_DIFF_BASE: ${{ github.event.merge_group.base_sha }}
@@ -92,6 +94,16 @@ jobs:
             [[ "$phase" == additive ]] || args=()
           fi
           exec nix develop --command just api-diff "${args[@]}"
+
+      # A cut's report can outgrow the job summary, which then points here.
+      - name: Keep the API diff report
+        if: ${{ !cancelled() && steps.api-diff.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-diff
+          path: target/api-diff/
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Upload build timings
         if: ${{ !cancelled() }}

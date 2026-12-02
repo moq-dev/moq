@@ -1,8 +1,9 @@
 name: Quest
 
-# Validates the quest tree on `release`, which takes merges without the merge
-# queue. `main` lands only through the merge queue, whose `just ci` runs
-# `quest check`. Pull request branches, quest branches included, get no CI:
+# Validates the quest tree on pushes to `release`. From the next cut on, every
+# PR into `release` lands through the merge queue, whose `just gate` runs
+# `quest check`, so this covers what reaches `release` past the queue, such as
+# an admin bypass. Pull request branches, quest branches included, get no CI:
 # their authors run `just check` before pushing.
 #
 # The paths mirror the quest module in sh/dispatch.sh's impact map: the

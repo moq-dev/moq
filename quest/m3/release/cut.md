@@ -62,12 +62,13 @@ its unpublished 0.6.0 (decided 2026-11-01). Run candidate
 compatibility, draft, package, and all-language interop checks, and verify
 publication outcomes. Separate artifact install proofs and package-specific
 tags follow this cut. This planning PR cuts and publishes nothing.
-This cut moves `release` onto the merge queue. The cut PR brings `queue.yml` and `queue-pr.yml` and
+This cut moves `release` onto the merge queue. Open the cut PR from a branch pinned at the candidate
+SHA, since `main` keeps landing and each landing would drop it from the queue. The cut PR brings `queue.yml` and `queue-pr.yml` and
 removes `check.yml` and `release-gate.yml`, so its own PR runs report neither `Check` nor `Release
 gate`. Before queueing it, the maintainer edits the `release` ruleset (24392632) to require
 `Merge queue / CI` (GitHub Actions) in place of `Check` and `Release gate`, and adds a merge queue rule
-with the merge method `merge`, one entry at a time, and a 180-minute check timeout, above the release
-build's 170-minute limit. If `queue-pr.yml` didn't report on the cut PR, dispatch it on `main` for the
+with the merge method `merge`, one entry at a time, and a 240-minute check timeout, which leaves a
+release build its 170-minute limit after waiting behind `main` groups for the shared runners. If `queue-pr.yml` didn't report on the cut PR, dispatch it on `main` for the
 PR's head. The queue then runs `just gate` and the cut's reporting API diff on the merge. Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
 (`services.quest-land.repositories`, `base = "release"`), so a dropped backport gets the fixer and
 re-enqueues. Enable it only once the ruleset has the merge queue: on a base without one, the watcher

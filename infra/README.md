@@ -159,7 +159,8 @@ PRs land through GitHub's merge queue, one at a time, squashed on `main` and
 as merge commits on `release`. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
 self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
-their local caches and `/dev/kvm`), without secrets and read-only
+their local caches and `/dev/kvm`), without secrets beyond the read-only job
+token (a `release` group's API diff lists release assets with it), and read-only
 (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Once
 kixel-ai/dotfiles registers them in moq-dev's `moq-queue` runner group, which
 admits only moq-dev/moq, and only `queue-build.yml` at `refs/heads/main`, no
