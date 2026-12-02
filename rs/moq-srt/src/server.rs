@@ -52,7 +52,7 @@ pub enum Reject {
 
 impl Reject {
 	/// libsrt's predefined rejection for each, which a libsrt caller reports as 1401, 1403,
-	/// 1503, or 1400.
+	/// 1503, or 1400 (2401, 2403, 2503, or 2400 on the wire, which adds 1000 to every reason).
 	fn reason(self) -> RejectReason {
 		RejectReason::Server(match self {
 			Self::Unauthorized => ServerRejectReason::Unauthorized,
@@ -435,9 +435,8 @@ impl Publish {
 
 	/// Reject the publish with a verdict the client can distinguish on the wire.
 	///
-	/// This hands the verdict to the listener rather than sending it: the [`Server`]
-	/// has to outlive the client's handshake, or the packet is never transmitted and
-	/// the client times out instead of learning why it was refused.
+	/// This hands the verdict to the listener, which sends it even if the [`Server`] has
+	/// since been dropped.
 	pub async fn reject(self, reason: Reject) -> Result<()> {
 		Ok(self.0.request.reject(reason.reason())?)
 	}
@@ -496,8 +495,7 @@ impl Play {
 
 	/// Reject the play with a verdict the client can distinguish on the wire.
 	///
-	/// As with a publish, the [`Server`] has to outlive the client's handshake for
-	/// the verdict to reach the wire.
+	/// As with a publish, the listener sends it even if the [`Server`] has since been dropped.
 	pub async fn reject(self, reason: Reject) -> Result<()> {
 		Ok(self.0.request.reject(reason.reason())?)
 	}
@@ -748,7 +746,7 @@ mod tests {
 
 	/// Dial `addr` with `stream_id` as the gateway's own client does.
 	async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-		crate::srt::call(addr, stream_id.to_string(), options(latency))
+		crate::srt::call(addr, stream_id.parse().unwrap(), options(latency))
 			.await
 			.unwrap()
 	}
@@ -842,7 +840,11 @@ mod tests {
 
 		let mut encrypted = options(latency);
 		encrypted.encryption.passphrase = Some(Passphrase::try_from("a passphrase".to_string()).unwrap());
-		let caller = tokio::spawn(crate::srt::call(addr, "#!::r=secret,m=request".to_string(), encrypted));
+		let caller = tokio::spawn(crate::srt::call(
+			addr,
+			"#!::r=secret,m=request".parse().unwrap(),
+			encrypted,
+		));
 		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
 			panic!("m=request must create a play request");
 		};

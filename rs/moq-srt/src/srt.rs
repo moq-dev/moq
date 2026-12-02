@@ -19,6 +19,7 @@ use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
 };
 use kodecs_srt::options::SocketOptions;
+use kodecs_srt::options::StreamId;
 use kodecs_srt::packet::{Packet, ReceivePacketResult, RejectReason};
 use kodecs_srt::protocol::pending_connection::ConnectionResult;
 use kodecs_srt::protocol::pending_connection::connect::Connect;
@@ -62,6 +63,7 @@ impl Connection {
 		let task = Task {
 			connection: DuplexConnection::new(connection),
 			socket,
+			buffer: Vec::new(),
 			packets,
 			outgoing,
 			released,
@@ -103,8 +105,8 @@ impl Connection {
 
 /// Where a connection's task reads its datagrams from.
 enum Packets {
-	/// A caller's own socket.
-	Socket(Arc<UdpSocket>, Vec<u8>),
+	/// A caller's own socket, whether it is IPv6, and a buffer to read into.
+	Socket(Arc<UdpSocket>, bool, Vec<u8>),
 	/// A listener's socket, through the listener's task, which closes it to end the connection.
 	Listener(mpsc::Receiver<(Packet, SocketAddr)>),
 }
@@ -113,25 +115,26 @@ impl Packets {
 	/// The next datagram, or `None` once the listener drops the connection.
 	async fn recv(&mut self) -> Option<ReceivePacketResult> {
 		match self {
-			Self::Socket(socket, buffer) => Some(receive(socket, buffer).await),
+			Self::Socket(socket, ipv6, buffer) => Some(receive(socket, *ipv6, buffer).await),
 			Self::Listener(packets) => Some(Ok(packets.recv().await?)),
 		}
 	}
 }
 
-/// Receive and parse one datagram.
-async fn receive(socket: &UdpSocket, buffer: &mut Vec<u8>) -> ReceivePacketResult {
+/// Receive and parse one datagram on a socket bound to an IPv6 address if `ipv6`.
+async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> ReceivePacketResult {
 	buffer.resize(MAX_DATAGRAM, 0);
 	let (size, from) = socket.recv_from(buffer).await?;
-	let packet = Packet::parse(&mut &buffer[..size], socket.local_addr()?.is_ipv6())?;
+	let packet = Packet::parse(&mut &buffer[..size], ipv6)?;
 	Ok((packet, from))
 }
 
-/// Serialize and send one packet, logging a failure: the protocol recovers from a lost datagram.
-async fn send(socket: &UdpSocket, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
-	let mut buffer = Vec::with_capacity(packet.wire_size());
-	packet.serialize(&mut buffer);
-	let sent = socket.send_to(&buffer, to).await;
+/// Serialize one packet into `buffer` and send it, logging a failure: the protocol recovers
+/// from a lost datagram.
+async fn send(socket: &UdpSocket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
+	buffer.clear();
+	packet.serialize(buffer);
+	let sent = socket.send_to(buffer, to).await;
 	if let Err(err) = &sent {
 		tracing::debug!(%to, %err, "failed to send an SRT packet");
 	}
@@ -142,6 +145,8 @@ async fn send(socket: &UdpSocket, (packet, to): &(Packet, SocketAddr)) -> io::Re
 struct Task {
 	connection: DuplexConnection,
 	socket: Arc<UdpSocket>,
+	/// Reused to serialize each packet.
+	buffer: Vec<u8>,
 	packets: Packets,
 	outgoing: mpsc::Receiver<(Instant, Bytes)>,
 	released: mpsc::Sender<(Instant, Bytes)>,
@@ -149,41 +154,53 @@ struct Task {
 }
 
 impl Task {
+	/// Drive the connection as [`DuplexConnection::handle_input`] does, except that a payload
+	/// the handle has no room for waits for room while the task keeps serving the network and
+	/// the handle's sends: a handle that stops reading backs the peer off through flow control
+	/// rather than stalling the connection.
 	async fn run(mut self) {
-		use connection::{Action, Input};
-
 		// Until the handle drops, which asks the connection to flush and close.
 		let mut sending = true;
-		let mut input = Input::Timer;
+		// A payload TSBPD released, waiting for room in `released`.
+		let mut held = None;
 		loop {
 			let now = Instant::now();
-			input = match self.connection.handle_input(now, input) {
-				Action::Close => break,
-				Action::ReleaseData(data) => {
+			if self.connection.should_close(now) {
+				break;
+			}
+			if self.connection.should_update_statistics(now) {
+				self.connection.update_statistics(now);
+				self.report.send_replace(self.connection.statistics().clone());
+				continue;
+			}
+			if let Some(packet) = self.connection.next_packet(now) {
+				let _ = send(&self.socket, &mut self.buffer, &packet).await;
+				continue;
+			}
+			if held.is_none() {
+				held = self.connection.next_data(now);
+			}
+			let wait = self
+				.connection
+				.next_timer(now, held.is_none())
+				.saturating_duration_since(now);
+			tokio::select! {
+				_ = clock::sleep(wait) => {}
+				permit = self.released.reserve(), if held.is_some() => {
 					// The handle may be gone while the connection drains; the data has nowhere to go.
-					let _ = self.released.send(data).await;
-					Input::DataReleased
-				}
-				Action::SendPacket(packet) => {
-					let _ = send(&self.socket, &packet).await;
-					Input::PacketSent
-				}
-				Action::UpdateStatistics(statistics) => {
-					self.report.send_replace(statistics.clone());
-					Input::StatisticsUpdated
-				}
-				Action::WaitForData(wait) => tokio::select! {
-					_ = clock::sleep(wait) => Input::Timer,
-					packet = self.packets.recv() => match packet {
-						Some(packet) => Input::Packet(packet),
-						None => break,
-					},
-					data = self.outgoing.recv(), if sending => {
-						sending = data.is_some();
-						Input::Data(data)
+					if let (Ok(permit), Some(data)) = (permit, held.take()) {
+						permit.send(data);
 					}
+				}
+				packet = self.packets.recv() => match packet {
+					Some(packet) => self.connection.handle_packet_input(Instant::now(), packet),
+					None => break,
 				},
-			};
+				data = self.outgoing.recv(), if sending => {
+					sending = data.is_some();
+					self.connection.handle_data_input(Instant::now(), data);
+				}
+			}
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
@@ -192,17 +209,20 @@ impl Task {
 
 /// A handshake waiting for [`Server`](crate::Server) to accept or reject it.
 ///
-/// Dropping it unanswered drops the handshake, as if it never arrived.
+/// Dropping it unanswered refuses the handshake with libsrt's `PEER` reason.
 pub(crate) struct Incoming {
 	session: SessionId,
+	/// Which of the session's handshakes this is, since a caller's address can start another.
+	generation: u64,
 	request: AccessControlRequest,
-	responses: mpsc::UnboundedSender<Response>,
-	answered: bool,
+	/// Taken by the answer, so the handshake is answered at most once.
+	responses: Option<mpsc::UnboundedSender<Response>>,
 }
 
 /// An answer to an [`Incoming`], and where to deliver its connection if it opens.
 struct Response {
 	session: SessionId,
+	generation: u64,
 	answer: AccessControlResponse,
 	accepted: Option<oneshot::Sender<Connection>>,
 }
@@ -237,21 +257,22 @@ impl Incoming {
 		answer: AccessControlResponse,
 		accepted: Option<oneshot::Sender<Connection>>,
 	) -> io::Result<()> {
-		self.answered = true;
 		let response = Response {
 			session: self.session,
+			generation: self.generation,
 			answer,
 			accepted,
 		};
 		self.responses
-			.send(response)
-			.map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "the SRT listener closed"))
+			.take()
+			.and_then(|responses| responses.send(response).ok())
+			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the SRT listener closed"))
 	}
 }
 
 impl Drop for Incoming {
 	fn drop(&mut self) {
-		if !self.answered {
+		if self.responses.is_some() {
 			let _ = self.answer(AccessControlResponse::Dropped, None);
 		}
 	}
@@ -276,10 +297,12 @@ impl Listener {
 		let task = ListenerTask {
 			listener: MultiplexListener::new(Instant::now(), local_addr, options.into()),
 			socket,
+			ipv6: local_addr.is_ipv6(),
 			requests: requests_tx,
 			responses_tx,
 			responses,
-			accepting: HashMap::new(),
+			generation: 0,
+			asked: HashMap::new(),
 			open: HashMap::new(),
 		};
 		tokio::spawn(task.run());
@@ -301,12 +324,16 @@ impl Listener {
 struct ListenerTask {
 	listener: MultiplexListener,
 	socket: Arc<UdpSocket>,
+	ipv6: bool,
 	requests: mpsc::Sender<Incoming>,
 	/// Cloned into each [`Incoming`]; unbounded because each holds one answer at most.
 	responses_tx: mpsc::UnboundedSender<Response>,
 	responses: mpsc::UnboundedReceiver<Response>,
-	/// Accepted handshakes, waiting for the listener to open their connections.
-	accepting: HashMap<SessionId, oneshot::Sender<Connection>>,
+	/// The generation the last [`Incoming`] got.
+	generation: u64,
+	/// Each session's handshake waiting on an answer, by generation, so an answer that outlived
+	/// its handshake never applies to a later one from the same address.
+	asked: HashMap<SessionId, u64>,
 	/// Each open connection's datagram queue.
 	open: HashMap<SessionId, mpsc::Sender<(Packet, SocketAddr)>>,
 }
@@ -314,44 +341,62 @@ struct ListenerTask {
 impl ListenerTask {
 	async fn run(mut self) {
 		let mut buffer = Vec::new();
+		let mut out = Vec::new();
 		let mut tick = Instant::now();
 		let mut input = Input::Timer;
+		// Where an acceptance in `input` delivers its connection: the listener opens it, or
+		// refuses it, in answer to that input alone.
+		let mut accepted = None;
 		loop {
 			let now = Instant::now();
 			let action = self.listener.handle_input(now, input);
+			let opening: Option<(SessionId, oneshot::Sender<Connection>)> = accepted.take();
 			let next = NextInputContext::for_action(&action);
 			let result = match action {
-				Action::SendPacket(packet) => send(&self.socket, &packet).await.map_err(drop),
+				Action::SendPacket(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
 				Action::RequestAccess(session, request) => {
+					self.generation += 1;
 					let incoming = Incoming {
 						session,
+						generation: self.generation,
 						request,
-						responses: self.responses_tx.clone(),
-						answered: false,
+						responses: Some(self.responses_tx.clone()),
 					};
-					// A full queue, or a dropped listener, drops the handshake on its way back.
-					let _ = self.requests.try_send(incoming);
-					Ok(())
+					match self.requests.try_send(incoming) {
+						Ok(()) => {
+							self.asked.insert(session, self.generation);
+							Ok(())
+						}
+						// A full queue, or a dropped listener: forget the handshake without a
+						// verdict, so the caller's next conclusion asks again.
+						Err(err) => {
+							let mut incoming = err.into_inner();
+							incoming.responses = None;
+							Err(())
+						}
+					}
 				}
 				Action::RejectConnection(session, packet) => {
-					self.accepting.remove(&session);
+					self.asked.remove(&session);
 					match packet {
-						Some(packet) => send(&self.socket, &packet).await.map_err(drop),
+						Some(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
 						None => Ok(()),
 					}
 				}
 				Action::OpenConnection(session, opened) => {
 					let (packet, connection) = *opened;
+					// Conclude before the connection can send anything the caller isn't ready for.
+					if let Some(packet) = packet {
+						let _ = send(&self.socket, &mut out, &packet).await;
+					}
 					let (packets, queue) = mpsc::channel(PACKET_QUEUE);
 					let connection = Connection::spawn(connection, self.socket.clone(), Packets::Listener(queue));
 					// If the acceptor gave up, dropping the connection closes it.
-					if let Some(accepted) = self.accepting.remove(&session) {
+					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(connection);
 					}
+					self.asked.remove(&session);
 					self.open.insert(session, packets);
-					if let Some(packet) = packet {
-						let _ = send(&self.socket, &packet).await;
-					}
 					Ok(())
 				}
 				Action::DelegatePacket(session, packet) => match self.open.get(&session) {
@@ -365,7 +410,7 @@ impl ListenerTask {
 				},
 				Action::DropConnection(session) => {
 					self.open.remove(&session);
-					self.accepting.remove(&session);
+					self.asked.remove(&session);
 					Ok(())
 				}
 				Action::UpdateStatistics(_) => Ok(()),
@@ -373,20 +418,26 @@ impl ListenerTask {
 					if self.idle() {
 						break;
 					}
-					input = tokio::select! {
-						biased;
-						Some(response) = self.responses.recv() => {
-							if let Some(accepted) = response.accepted {
-								self.accepting.insert(response.session, accepted);
+					input = loop {
+						break tokio::select! {
+							biased;
+							Some(response) = self.responses.recv() => {
+								// An answer that outlived its handshake has nothing left to apply to.
+								if self.asked.get(&response.session) != Some(&response.generation) {
+									continue;
+								}
+								self.asked.remove(&response.session);
+								accepted = response.accepted.map(|accepted| (response.session, accepted));
+								Input::AccessResponse(Some((response.session, response.answer)))
 							}
-							Input::AccessResponse(Some((response.session, response.answer)))
-						}
-						packet = receive(&self.socket, &mut buffer) => Input::Packet(packet),
-						_ = clock::sleep_until(tick) => {
-							tick = Instant::now().saturating_add(TICK);
-							self.open.retain(|_, packets| !packets.is_closed());
-							Input::Timer
-						}
+							// Ahead of the socket, so sustained traffic can't starve it.
+							_ = clock::sleep_until(tick) => {
+								tick = Instant::now().saturating_add(TICK);
+								self.open.retain(|_, packets| !packets.is_closed());
+								Input::Timer
+							}
+							packet = receive(&self.socket, self.ipv6, &mut buffer) => Input::Packet(packet),
+						};
 					};
 					continue;
 				}
@@ -403,7 +454,6 @@ impl ListenerTask {
 			&& self.responses.is_empty()
 			// Only the task's own sender remains, so no `Incoming` is still out there.
 			&& self.responses_tx.strong_count() == 1
-			&& self.accepting.is_empty()
 			&& self.open.values().all(|packets| packets.is_closed())
 	}
 }
@@ -413,7 +463,7 @@ impl ListenerTask {
 ///
 /// A rejection fails with [`io::ErrorKind::ConnectionRefused`] around the
 /// [`ConnectionReject`](kodecs_srt::protocol::pending_connection::ConnectionReject).
-pub(crate) async fn call(remote: SocketAddr, stream_id: String, options: SocketOptions) -> io::Result<Connection> {
+pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: SocketOptions) -> io::Result<Connection> {
 	let local: SocketAddr = match remote {
 		SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
 		SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -422,8 +472,10 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: String, options: SocketO
 	let timeout = options.connect.timeout;
 	let mut connect = Connect::new(remote, local.ip(), options.into(), Some(stream_id), rand::random());
 
+	let ipv6 = local.is_ipv6();
 	let handshake = async {
 		let mut buffer = Vec::new();
+		let mut out = Vec::new();
 		let mut tick = Instant::now();
 		loop {
 			let result = tokio::select! {
@@ -431,21 +483,21 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: String, options: SocketO
 					tick = Instant::now().saturating_add(TICK);
 					connect.handle_tick(Instant::now())
 				}
-				packet = receive(&socket, &mut buffer) => connect.handle_packet(packet, Instant::now()),
+				packet = receive(&socket, ipv6, &mut buffer) => connect.handle_packet(packet, Instant::now()),
 			};
 			match result {
 				ConnectionResult::SendPacket(packet) => {
-					let _ = send(&socket, &packet).await;
+					let _ = send(&socket, &mut out, &packet).await;
 				}
 				ConnectionResult::Connected(packet, connection) => {
 					if let Some(packet) = packet {
-						let _ = send(&socket, &packet).await;
+						let _ = send(&socket, &mut out, &packet).await;
 					}
 					return Ok(connection);
 				}
 				ConnectionResult::Reject(packet, reject) => {
 					if let Some(packet) = packet {
-						let _ = send(&socket, &packet).await;
+						let _ = send(&socket, &mut out, &packet).await;
 					}
 					return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reject));
 				}
@@ -458,17 +510,62 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: String, options: SocketO
 	let connection = clock::timeout(timeout, handshake)
 		.await
 		.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the SRT handshake timed out"))??;
-	let buffer = Vec::new();
 	Ok(Connection::spawn(
 		connection,
 		socket.clone(),
-		Packets::Socket(socket, buffer),
+		Packets::Socket(socket, ipv6, Vec::new()),
 	))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A handle that never reads what its peer floods it with can still send: the payloads it
+	/// leaves unread back the peer off instead of stalling its connection.
+	#[tokio::test]
+	async fn an_unread_connection_keeps_sending() {
+		clock::host_time(); // real SRT sockets
+		// Twice what the queues each way hold, so either filling would stall.
+		const MESSAGES: usize = 2 * DATA_QUEUE;
+		let options = crate::server::options(Duration::from_millis(50));
+
+		let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+			.await
+			.unwrap();
+		let caller = tokio::spawn(call(listener.local_addr(), "flood".parse().unwrap(), options));
+		let mut quiet = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut flood = caller.await.unwrap().unwrap();
+
+		let payload = Bytes::from_static(&[7; 1316]);
+		// The peer streams at about 10 Mb/s for as long as it can, and reads nothing either.
+		let flooding = tokio::spawn({
+			let payload = payload.clone();
+			async move {
+				while flood.send(Instant::now(), payload.clone()).await.is_ok() {
+					clock::sleep(Duration::from_millis(1)).await;
+				}
+			}
+		});
+		// Until the quiet side has taken in more than its handle's queue holds, so a task that
+		// waited for room there would be stuck already.
+		let mut statistics = quiet.statistics();
+		clock::timeout(Duration::from_secs(10), async {
+			while statistics.borrow_and_update().rx_unique_data < MESSAGES as u64 {
+				statistics.changed().await.expect("the quiet side closed");
+			}
+		})
+		.await
+		.expect("the quiet side stopped receiving");
+		clock::timeout(Duration::from_secs(10), async {
+			for _ in 0..MESSAGES {
+				quiet.send(Instant::now(), payload.clone()).await.unwrap();
+			}
+		})
+		.await
+		.expect("sending stalled behind unread payloads");
+		flooding.abort();
+	}
 
 	/// A connection's last report counts everything it did, however long its statistics
 	/// interval: here, longer than the connection lives.
@@ -482,7 +579,7 @@ mod tests {
 		let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
 			.await
 			.unwrap();
-		let caller = tokio::spawn(call(listener.local_addr(), "report".to_string(), options));
+		let caller = tokio::spawn(call(listener.local_addr(), "report".parse().unwrap(), options));
 		let mut sender = listener.accept().await.expect("a handshake").accept().await.unwrap();
 		let mut receiver = caller.await.unwrap().unwrap();
 

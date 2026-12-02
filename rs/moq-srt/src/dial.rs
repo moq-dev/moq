@@ -20,6 +20,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kodecs_srt::options::StreamId;
+
 use crate::server::{options, serve_publish, serve_subscribe, settled, track};
 use crate::srt::Connection;
 use crate::{Config, Export, Import, Result};
@@ -31,6 +33,10 @@ pub struct Client {
 	addr: SocketAddr,
 	/// The resource to request, sent as the stream id's `r=` value.
 	resource: String,
+	/// The stream id [`publish`](Self::publish) sends.
+	publish: StreamId,
+	/// The stream id [`pull`](Self::pull) sends.
+	request: StreamId,
 	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
 	/// release delay, but no less than a second.
 	latency: Duration,
@@ -40,16 +46,23 @@ impl Client {
 	/// Dial `addr` for `resource`, sent as the stream id's `r=` value, as `config` says.
 	///
 	/// Fails with [`Error::InvalidResource`](crate::Error::InvalidResource) if `resource`
-	/// contains `,` or `=`, which delimit the stream id.
+	/// contains `,` or `=`, which delimit the stream id, or makes a stream id longer than
+	/// SRT's 512 bytes.
 	pub fn new(addr: SocketAddr, resource: impl Into<String>, config: Config) -> Result<Self> {
 		let resource = resource.into();
 		if resource.contains([',', '=']) {
 			return Err(crate::Error::InvalidResource(resource));
 		}
+		let stream_id = |mode: Mode| StreamId::try_from(format!("#!::r={resource},m={}", mode.as_str())).ok();
+		let (Some(publish), Some(request)) = (stream_id(Mode::Publish), stream_id(Mode::Request)) else {
+			return Err(crate::Error::InvalidResource(resource));
+		};
 		let Config { latency } = config;
 		Ok(Self {
 			addr,
 			resource,
+			publish,
+			request,
 			latency,
 		})
 	}
@@ -93,8 +106,11 @@ impl Client {
 	}
 
 	async fn call(&self, mode: Mode) -> Result<Connection> {
-		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
-		let socket = crate::srt::call(self.addr, stream_id, options(self.latency)).await?;
+		let stream_id = match mode {
+			Mode::Publish => &self.publish,
+			Mode::Request => &self.request,
+		};
+		let socket = crate::srt::call(self.addr, stream_id.clone(), options(self.latency)).await?;
 		let settings = socket.settings();
 		tracing::info!(
 			addr = %self.addr,
@@ -254,13 +270,8 @@ mod tests {
 		assert!(is_play, "m=request should route to a server Play request");
 	}
 
-	/// Reject a caller server-side and hand back the error it saw.
-	///
-	/// The server is driven inline rather than on its own task: [`Publish::reject`]
-	/// only hands the verdict to the listener, so dropping the [`Server`] before the
-	/// caller's handshake completes stops the listener that still owes it the
-	/// rejection packet, and the caller times out instead.
-	async fn rejected(mode: Mode, reason: Reject, expected: ServerRejectReason) {
+	/// Reject a caller server-side and check the rejection it saw, and the code on the wire.
+	async fn rejected(mode: Mode, reason: Reject, expected: ServerRejectReason, code: i32) {
 		let (mut server, addr) = loopback().await;
 		let client = Client::new(addr, "cam0", Config::default()).unwrap();
 
@@ -287,15 +298,34 @@ mod tests {
 			err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()),
 			Some(&ConnectionReject::Rejected(RejectReason::Server(expected)))
 		);
+		assert_eq!(i32::from(RejectReason::Server(expected)), code);
 	}
+
+	// libsrt puts a rejection on the wire as 1000 plus its reason, so its predefined
+	// `SRT_REJX_UNAUTHORIZED` (1401) and `SRT_REJX_DOWN` (1503) travel as 2401 and 2503.
 
 	#[tokio::test]
 	async fn publish_rejection_carries_unauthorized_code() {
-		rejected(Mode::Publish, Reject::Unauthorized, ServerRejectReason::Unauthorized).await;
+		rejected(
+			Mode::Publish,
+			Reject::Unauthorized,
+			ServerRejectReason::Unauthorized,
+			2401,
+		)
+		.await;
 	}
 
 	#[tokio::test]
 	async fn play_rejection_carries_unavailable_code() {
-		rejected(Mode::Request, Reject::Unavailable, ServerRejectReason::Down).await;
+		rejected(Mode::Request, Reject::Unavailable, ServerRejectReason::Down, 2503).await;
+	}
+
+	#[test]
+	fn a_resource_too_long_for_the_stream_id_is_refused() {
+		let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+		let fits = "a".repeat(512 - "#!::r=,m=publish".len());
+		Client::new(addr, fits.clone(), Config::default()).expect("a 512-byte stream id fits");
+		let err = Client::new(addr, format!("{fits}a"), Config::default()).unwrap_err();
+		assert!(matches!(err, crate::Error::InvalidResource(_)), "{err}");
 	}
 }
