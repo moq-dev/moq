@@ -603,6 +603,7 @@ impl<S: Stream> Export<S> {
 					crate::jitter::Arrival {
 						arrived,
 						read: kio::clock::now(),
+						deadline_floor: None,
 						decode: frame.timestamp.try_into()?,
 						restart: track.source.markers(),
 						sync: track.kind == TrackKind::Audio || frame.keyframe,
@@ -1002,7 +1003,7 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
 			name: name.to_string(),
 		}
 		.into()),
-		Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
+		other => Err(crate::Error::unsupported_container(other)),
 	}
 }
 

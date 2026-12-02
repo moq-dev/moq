@@ -94,7 +94,7 @@ fn include(c: &mut Criterion) {
 				b.iter(|| black_box(broadcaster.master_playlist(None)))
 			});
 			group.bench_function(BenchmarkId::new("lookup", &shape), |b| {
-				b.iter(|| black_box(runtime.block_on(server.respond(&route, None))))
+				b.iter(|| black_box(runtime.block_on(server.respond(&route, Default::default()))))
 			});
 			// Let cancelled driver tasks release their subscriptions before the next shape.
 			drop((server, broadcaster, _publications, _catalogs, _origin));

@@ -61,6 +61,10 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # Its package and publish jobs read the signing key and the maven.moq.dev
+    # write key from the `publish` Environment, which a called workflow sees
+    # only through inherited secrets.
+    secrets: inherit
 
   # Dart ships these targets plus two Apple ones it builds itself, and publishes
   # to pub.dev from this tag run.

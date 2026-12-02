@@ -19749,6 +19749,10 @@ rec {
             packageId = "bytes";
           }
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
             name = "hang";
             packageId = "hang";
           }
@@ -19842,10 +19846,6 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
           }
           {
             name = "moq-archive";
