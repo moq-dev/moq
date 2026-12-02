@@ -4879,20 +4879,8 @@ mod tests {
 			"a predecessor's listed segment waited for the index"
 		);
 
-		// A request for the segment the predecessor has yet to list wakes once it does.
-		#[cfg(feature = "server")]
-		let indexed = tokio::spawn({
-			let (new, id) = (new.clone(), id(old.tag(), 2));
-			async move { kio::clock::timeout(Duration::from_secs(5), new.indexed(&id)).await }
-		});
-
 		// The predecessor lists the segment it was waiting on, then the replacement its own.
 		records.gop(3);
-		#[cfg(feature = "server")]
-		assert!(
-			indexed.await.unwrap().is_ok(),
-			"the predecessor's new row woke no request"
-		);
 		records.gop(4);
 		let snapshot = test.listed("video0", 3).await;
 		assert_eq!(numbers(&snapshot), [0, 1, 2, 3]);

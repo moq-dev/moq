@@ -164,7 +164,7 @@ struct Identities {
 	/// Every identity a listed URL still names, the current one included. A replaced identity
 	/// stays until its broadcast closes, so a player already on it plays out what it listed.
 	by_id: HashMap<Arc<str>, Broadcaster>,
-	/// When a request was last served from the path, or its last lease dropped.
+	/// When the path was last used: first followed, or since, a lease that served something dropped.
 	used: Instant,
 }
 
@@ -213,12 +213,37 @@ struct Leased {
 }
 
 impl Leased {
-	/// `broadcaster`, holding the path followed until it and its clones drop, and counting as a
-	/// use of it.
-	fn serve(&self, broadcaster: Broadcaster) -> Broadcaster {
-		self.followed.touch();
+	/// A visit to `broadcaster`, which holds the path followed until it and its clones drop.
+	fn visit(&self, broadcaster: Broadcaster) -> Visit {
+		Visit {
+			broadcaster: broadcaster.leased(self.lease.clone()),
+			lease: self.lease.clone(),
+		}
+	}
+}
+
+/// One lookup of a followed path. Its broadcaster holds the path followed while it or a clone
+/// lives, and the lookup counts as a use of the path only once [`used`](Self::used).
+pub(crate) struct Visit {
+	pub(crate) broadcaster: Broadcaster,
+	lease: Arc<Lease>,
+}
+
+impl Visit {
+	/// Count this lookup as a use of its path, which keeps the path followed for a linger after
+	/// its lease drops.
+	fn used(self) -> Broadcaster {
 		self.lease.served.store(true, Ordering::Relaxed);
-		broadcaster.leased(self.lease.clone())
+		self.broadcaster
+	}
+
+	/// `response`, counting this lookup as a use of its path only if it succeeded: a refusal, or a
+	/// request abandoned before answering, never keeps a tail lingering.
+	pub(crate) fn answer(&self, response: axum::response::Response) -> axum::response::Response {
+		if response.status().is_success() {
+			self.lease.served.store(true, Ordering::Relaxed);
+		}
+		response
 	}
 }
 
@@ -257,7 +282,7 @@ impl Followed {
 		Ok(Some((identity.clone(), serves && !identity.is_closed())))
 	}
 
-	/// Note a request served from the path, which keeps it followed for another linger.
+	/// Note a use of the path, which keeps it followed for another linger.
 	fn touch(&self) {
 		self.identities.lock().unwrap().used = kio::clock::now();
 	}
@@ -399,12 +424,12 @@ impl Server {
 	///
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub async fn broadcaster(&self, name: &str) -> Option<Broadcaster> {
-		self.current(name, false).await.ok()
+		self.current(name, false).await.ok().map(Visit::used)
 	}
 
 	/// The identity serving `name` now, or with `live` unset, the last one while its tail lingers.
 	/// The path stays followed while the returned handle or a clone of it lives.
-	pub(crate) async fn current(&self, name: &str, live: bool) -> Result<Broadcaster, Unserved> {
+	pub(crate) async fn current(&self, name: &str, live: bool) -> Result<Visit, Unserved> {
 		let leased = self.followed(name).await?;
 		let (current, serving) = leased.followed.current();
 		match serving {
@@ -413,19 +438,19 @@ impl Server {
 			Serving::Current if live && current.is_closed() => return Err(Unserved::NotLive),
 			Serving::Current | Serving::Nothing => {}
 		}
-		Ok(leased.serve(current))
+		Ok(leased.visit(current))
 	}
 
 	/// The [`Broadcaster`] for the publisher identity `id` of `name`, while it serves, or with
 	/// `live` unset, while its ended tail lingers. The path stays followed while the returned
 	/// handle or a clone of it lives.
-	pub(crate) async fn identity(&self, name: &str, id: &str, live: bool) -> Result<Option<Broadcaster>, Unserved> {
+	pub(crate) async fn identity(&self, name: &str, id: &str, live: bool) -> Result<Option<Visit>, Unserved> {
 		let leased = self.followed(name).await?;
 		let identity = leased
 			.followed
 			.identity(id)?
 			.filter(|(_, serves)| !live || *serves)
-			.map(|(identity, _)| leased.serve(identity));
+			.map(|(identity, _)| leased.visit(identity));
 		Ok(identity)
 	}
 
@@ -595,11 +620,12 @@ impl Follow {
 			if self.idle.deadline() != idle {
 				self.idle.as_mut().reset(idle);
 			}
-			if waiter.poll_future(self.idle.as_mut()).is_ready()
-				&& followed.poll_unleased(waiter).is_ready()
-				&& inner.forget_idle(&self.name, &followed, self.linger)
-			{
-				return Poll::Ready(());
+			if waiter.poll_future(self.idle.as_mut()).is_ready() && followed.poll_unleased(waiter).is_ready() {
+				if inner.forget_idle(&self.name, &followed, self.linger) {
+					return Poll::Ready(());
+				}
+				// A use or lease landed since: neither wait above registered for it, so re-arm on it.
+				continue;
 			}
 			followed.forget_closed(waiter);
 
@@ -862,7 +888,7 @@ mod tests {
 		.await;
 		let kept = server.identity("live", &old_token, false).await.unwrap();
 		assert!(
-			kept.is_some_and(|kept| kept.is_clone(&first)),
+			kept.is_some_and(|kept| kept.broadcaster.is_clone(&first)),
 			"the old identity serves"
 		);
 
@@ -968,11 +994,17 @@ mod tests {
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
 		settle().await;
-		let token = server.current("live", true).await.expect("announced").token().clone();
+		let token = server
+			.current("live", true)
+			.await
+			.expect("announced")
+			.broadcaster
+			.token()
+			.clone();
 
 		first.withdraw();
 		eventually(async || server.current("live", true).await.err() == Some(Unserved::NotLive)).await;
-		assert_eq!(server.current("live", false).await.unwrap().token(), &token);
+		assert_eq!(server.current("live", false).await.unwrap().broadcaster.token(), &token);
 
 		let next = origin
 			.route("live", moq_net::origin::RouteOptions::default())
@@ -982,7 +1014,7 @@ mod tests {
 			server
 				.current("live", true)
 				.await
-				.is_ok_and(|current| *current.token() == next_token)
+				.is_ok_and(|current| *current.broadcaster.token() == next_token)
 		})
 		.await;
 		drop(first);
@@ -1058,7 +1090,7 @@ mod tests {
 		assert!(!current.is_closed());
 		let kept = server.identity("live", open.token(), false).await.unwrap();
 		assert!(
-			kept.is_some_and(|kept| kept.token() == open.token() && !kept.is_closed()),
+			kept.is_some_and(|kept| kept.broadcaster.token() == open.token() && !kept.broadcaster.is_closed()),
 			"the open identity lost its URLs"
 		);
 	}

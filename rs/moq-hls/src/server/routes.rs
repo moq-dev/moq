@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 
-use super::{Server, Unserved};
+use super::{Server, Unserved, Visit};
 use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
@@ -100,10 +100,14 @@ impl Server {
 }
 
 async fn master(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
-	let broadcaster = match server.current(broadcast, live).await {
-		Ok(broadcaster) => broadcaster,
+	let visit = match server.current(broadcast, live).await {
+		Ok(visit) => visit,
 		Err(unserved) => return refuse(unserved),
 	};
+	visit.answer(master_of(&visit.broadcaster, query).await)
+}
+
+async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
@@ -115,10 +119,14 @@ async fn master(server: &Server, broadcast: &str, query: Option<&str>, live: boo
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
-	let broadcaster = match server.current(broadcast, live).await {
-		Ok(broadcaster) => broadcaster,
+	let visit = match server.current(broadcast, live).await {
+		Ok(visit) => visit,
 		Err(unserved) => return refuse(unserved),
 	};
+	visit.answer(manifest_of(&visit.broadcaster, query).await)
+}
+
+async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
 	if broadcaster.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
@@ -138,11 +146,15 @@ async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: b
 }
 
 async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
-	// The broadcaster holds the path followed until the response is ready.
-	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+	// The visit holds the path followed until the response is ready.
+	let (visit, rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
+	visit.answer(media_of(&rendition, query).await)
+}
+
+async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 	let demand = rendition.demand();
 	if rendition.is_lazy() {
 		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
@@ -164,13 +176,14 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 }
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
-	// The broadcaster holds the path followed until the response is ready.
-	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+	// The visit holds the path followed until the response is ready.
+	let (visit, rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
 	let response = media_result(rendition.init(hash).await, server, "init segment not available");
+	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
 	} else {
@@ -179,8 +192,8 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 }
 
 async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
-	// The broadcaster holds the path followed until the response is ready.
-	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+	// The visit holds the path followed until the response is ready.
+	let (visit, rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
@@ -188,7 +201,11 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
 	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
-	let response = media_result(rendition.segment(id).await, server, "segment not available");
+	let response = visit.answer(media_result(
+		rendition.segment(id).await,
+		server,
+		"segment not available",
+	));
 	if rendition.is_lazy() {
 		demanded(response, demand)
 	} else {
@@ -268,13 +285,15 @@ impl Refusal {
 	}
 }
 
-/// Resolve a rendition and the broadcaster serving it, waiting for the catalog to populate.
-async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Broadcaster, Arc<Rendition>), Refusal> {
-	let broadcaster = server
+/// Resolve a rendition and the visit to the broadcaster serving it, waiting for the catalog to
+/// populate.
+async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendition>), Refusal> {
+	let visit = server
 		.identity(at.route.broadcast.as_str(), at.identity, at.live)
 		.await
 		.map_err(Refusal::Unserved)?
 		.ok_or(Refusal::Ended)?;
+	let broadcaster = &visit.broadcaster;
 	let rendition = match &at.route.include {
 		// Resolve a cold edge's include before looking up its rendition. This
 		// bounds discovery only; the requested rendition's first encode waits below.
@@ -287,7 +306,8 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Broadcaster, Arc<
 			broadcaster.rendition(at.kind, at.rendition)
 		}
 	};
-	Ok((broadcaster, rendition.ok_or(Refusal::Unknown)?))
+	let rendition = rendition.ok_or(Refusal::Unknown)?;
+	Ok((visit, rendition))
 }
 
 fn m3u8(body: String) -> Response {
@@ -508,6 +528,76 @@ mod tests {
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let body = String::from_utf8(body.to_vec()).unwrap();
 		assert!(body.contains("id=\"video/video0\""), "{body}");
+	}
+
+	/// A publisher that drops its tracks before its route ends serves its renditions as a tail, so
+	/// the first manifest a player loads from it waits for the video init that tail lists, rather
+	/// than answering without the inline-codec video it can never add later.
+	#[tokio::test(start_paused = true)]
+	async fn the_first_manifest_of_a_tail_lists_inline_video() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let inline = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		let (mut catalog, _registration, track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), inline, timed());
+		write_three_gops(&mut media);
+
+		// Followed, but nothing has built the video init yet.
+		let server = Server::new(origin.consume(), Default::default());
+		let broadcaster = server.broadcaster("live").await.expect("announced");
+		broadcaster.ready().await;
+		// Finished cleanly, so its playlists end rather than fail.
+		drop((media.finish().unwrap(), track));
+		let deadline = kio::clock::now().saturating_add(TIMEOUT);
+		while !broadcaster.is_empty() {
+			assert!(kio::clock::now() < deadline, "the emptied catalog never arrived");
+			kio::clock::sleep(Duration::from_millis(50)).await;
+		}
+		catalog.finish().unwrap();
+		drop(broadcast);
+		kio::clock::timeout(TIMEOUT, broadcaster.closed())
+			.await
+			.expect("never closed");
+
+		let response = oneshot(server.router(), "/live/manifest.mpd").await;
+		let status = response.status();
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		let body = String::from_utf8(body.to_vec()).unwrap();
+		assert_eq!(status, StatusCode::OK, "{body}");
+		assert!(body.contains("id=\"video/video0\""), "{body}");
+	}
+
+	/// Only a request answered successfully keeps its path followed: a player polling its
+	/// playlist keeps it, while a stream of refused lookups lets it go after a linger.
+	#[tokio::test(start_paused = true)]
+	async fn only_a_successful_request_keeps_its_path_followed() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
+		write_three_gops(&mut media);
+
+		let server = Server::new(origin.consume(), Default::default());
+		let app = server.router();
+		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
+		wait_listed(&app, &playlist, "seg/c913b6a2.0.m4s").await;
+		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
+		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
+
+		for _ in 0..4 {
+			kio::clock::sleep(half).await;
+			assert_eq!(status(&app, &playlist).await, StatusCode::OK);
+		}
+		assert_ne!(followed.strong_count(), 0, "a polled path was forgotten");
+
+		for _ in 0..4 {
+			kio::clock::sleep(half).await;
+			assert_eq!(
+				status(&app, &format!("/live/@{AT}/video/missing/media.m3u8")).await,
+				StatusCode::NOT_FOUND
+			);
+		}
+		assert_eq!(followed.strong_count(), 0, "refused lookups kept the path followed");
 	}
 
 	/// A denied video can never be listed, so it never holds the manifest until the first-video

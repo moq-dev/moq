@@ -608,8 +608,10 @@ impl Producer {
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
 		{
 			let poll = self.state.poll_ref(waiter, |current| {
+				// An ended tail's renditions too, which a first manifest lists just the same.
 				let mut video = current
-					.renditions
+					.listed()
+					.0
 					.values()
 					.filter(|rendition| {
 						rendition.kind == Kind::Video
