@@ -1727,20 +1727,21 @@ export class Producer {
 	// the gap below it too, given up early as a fold would. Nothing below the tail's floor is
 	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
 	// declared start the lowest arrival stands in for that floor, which a lower one still moves
-	// down, so a run reaching it extends it down instead: that opens no gap. A declared start on a
-	// copy whose wire names every start is the exception: it fixes the floor for good and such a
-	// copy never folds a gap by grace, so a reader reaching below the start is owed the source's
-	// answer for the run there. Mirrors the Rust `TrackState::forget_drops`.
+	// down, so a run reaching it extends it down instead: that opens no gap. A proven copy never
+	// folds a gap, so what it leaves unaccounted under the floor would hold a reader reaching there
+	// forever: its arrivals forget it instead, so the reader asks the source for it. Mirrors the
+	// Rust `TrackState::forget_drops`.
 	#forgot(forgotten: readonly Run[]): void {
 		for (const run of forgotten) {
 			const floor = this.#tailFloor();
-			let start: bigint;
-			if (this.#feedStart() === undefined) {
-				const lowest = this.#arrivals.lowest();
-				const reaches = lowest !== undefined && run.start < lowest && lowest <= run.end;
-				start = reaches ? run.start : max(run.start, floor);
-			} else {
-				start = this.#proven ? run.start : max(run.start, floor);
+			const lowest = this.#arrivals.lowest();
+			const reaches =
+				this.#feedStart() === undefined && lowest !== undefined && run.start < lowest && lowest <= run.end;
+			let start = reaches ? run.start : max(run.start, floor);
+			const accounted = min(start, run.end);
+			if (this.#proven && run.start < accounted) {
+				this.#arrivals.forgetBelow(accounted);
+				this.#owe();
 			}
 			if (start >= run.end) continue;
 			// The highest run starting at or below the run's end touches it when it ends at or past

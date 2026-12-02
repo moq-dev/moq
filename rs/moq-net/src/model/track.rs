@@ -2636,29 +2636,30 @@ impl TrackState {
 	/// would. Nothing below the tail's floor is accounted, since nothing waits on it and
 	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
 	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
-	/// reaching it extends it down instead: that opens no gap. A declared start on a copy whose
-	/// wire names every start is the exception: it fixes the floor for good, and such a copy
-	/// never folds a gap by grace, so a reader reaching below the start, such as an oldest read
-	/// whose fill asks the history under it, is owed the source's answer for the run there
-	/// rather than a wait on a live feed that never delivers it.
+	/// reaching it extends it down instead: that opens no gap. A proven copy never folds a gap,
+	/// so what it leaves unaccounted under the floor would hold a reader reaching there, such as
+	/// an oldest read, forever: its arrivals forget it instead, as they forget a run past their
+	/// bound, so the reader asks the source for it rather than wait on the live feed.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
-		self.account_given(run);
+		let accounted = self.account_given(run.clone()).unwrap_or(run.end);
+		if self.proven && run.start < accounted {
+			self.arrivals.forget_below(accounted);
+			self.cache.wakes().arrived(run.start..accounted);
+		}
 	}
 
 	/// Account `run`, which the publisher accounted for without a group, in the arrivals as
 	/// [`Self::forget_drops`] says, returning the key the accounting starts from, if any.
 	fn account_given(&mut self, run: ops::Range<u64>) -> Option<u64> {
 		let floor = self.tail_floor();
-		let start = match self.start {
-			FeedStart::Unknown => {
-				let reaches = (self.arrivals.lowest()).is_some_and(|lowest| run.start < lowest && lowest <= run.end);
-				if reaches { run.start } else { run.start.max(floor) }
-			}
-			_ if self.proven => run.start,
-			_ => run.start.max(floor),
-		};
+		let reaches = self.start == FeedStart::Unknown
+			&& self
+				.arrivals
+				.lowest()
+				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
+		let start = if reaches { run.start } else { run.start.max(floor) };
 		if start >= run.end {
 			return None;
 		}
@@ -2686,7 +2687,7 @@ impl TrackState {
 	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
 	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
 	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// What lies below the tail's floor is accounted only as [`Self::forget_drops`] says.
+	/// Nothing below the tail's floor is accounted, since nothing waits on it.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
 		self.account_given(run.clone());
 		let now = self.cache.pool().now_wall();
@@ -41086,6 +41087,9 @@ mod test {
 			["gap0..3", "g3"],
 			"the fill's answer settles the keys under the start"
 		);
+		// Forgetting them left the floor alone, so a start cleared later opens no gap under it.
+		producer.start_at(None).unwrap();
+		assert_eq!(producer.state.read().tail_floor(), 2);
 	}
 
 	/// A bounded read owes the keys its local floor keeps out until a skip accounts for them.

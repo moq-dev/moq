@@ -84,6 +84,15 @@ export class Ledger {
 		return this.#forgotten;
 	}
 
+	/**
+	 * Forget, on a proven ledger, whatever it was told below `end` and does not cover, as shedding
+	 * its lowest runs does: a key there is asked again rather than waited for. Mirrors the Rust
+	 * `Ledger::forget_below`.
+	 */
+	forgetBelow(end: bigint): void {
+		this.#forgotten = this.#forgotten === undefined ? end : max(this.#forgotten, end);
+	}
+
 	/** Make this a proven ledger from now on, keeping what it accounted for. Mirrors the Rust `Ledger::prove`. */
 	prove(): void {
 		this.#proven = true;

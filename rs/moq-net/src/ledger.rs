@@ -363,6 +363,13 @@ impl Ledger {
 		self.forgotten
 	}
 
+	/// Forget, on a proven ledger, whatever it was told below `end` and does not cover, as
+	/// shedding its lowest runs does: a key there is asked again rather than waited for.
+	pub fn forget_below(&mut self, end: u64) {
+		debug_assert!(self.proven, "only a proven ledger forgets what it never gives up on");
+		self.forgotten = Some(self.forgotten.map_or(end, |below| below.max(end)));
+	}
+
 	/// How long a gap is waited for once a later group opened it.
 	pub fn grace(&self) -> Duration {
 		self.grace
