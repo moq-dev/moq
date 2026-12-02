@@ -1894,6 +1894,51 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("places a tile whose frames arrive in sparse bursts once enough of them settle", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		await flush();
+		// B's ingest sends one fragment per 2s GOP: its 50 frames all arrive at one instant, its newest
+		// 140ms behind A's path. It is no backlog, so once a few fragments settle it places the playhead.
+		for (let fragment = 0; fragment < 3; fragment++) {
+			const arrival = 7200 + fragment * 2000;
+			for (let i = 0; i < 50; i++) b.video.received(Duration.millis(arrival - 4100 - 2000 + i * 40), at(arrival));
+			steady(a.video, 4000, arrival - 1960, 1960);
+			await flush();
+		}
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(160));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("never flags a following member whose catalog goes a turn before its tracks end", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
+		const b = member(group, wall);
+		// B plays audio only: it follows the playhead A places, never placing it.
+		b.sync.video.set(false);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 3950, 5000, 2100);
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		const flags: boolean[] = [];
+		const dispose = b.sync.out.outOfSync.subscribe((flag) => flags.push(flag));
+		wall.set(undefined);
+		await flush();
+		b.video.reset();
+		await flush();
+		dispose();
+		expect(flags).toEqual([]);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("moves no one when members in step settle at different times", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);

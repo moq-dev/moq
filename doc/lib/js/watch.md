@@ -144,7 +144,8 @@ past the cap. Once frames arrive, it joins at the shared playhead if it has a
 `sync.clock` and fits within the cap, and plays alone otherwise. The first
 frames of a tile that joins, is shown again, or whose publisher restarts are
 often the backlog of the group it joined, older than the live edge: until its
-arrivals settle (about 2 s), such a tile follows the playhead without moving it,
+arrivals settle (about 2 s, longer for a source sending sparse bursts), such a
+tile follows the playhead without moving it,
 showing its catch-up frames as they land, so one tile's backlog doesn't stall a
 wall that is already playing. While a wall starts, before any tile has settled,
 every tile places the playhead from its first frames. While a restarting tile

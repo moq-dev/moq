@@ -27,6 +27,11 @@ export const DELAY_MAX = Container.DELAY_MAX;
 // estimator's window, so the clock and the target measure lateness against the same fastest frame.
 const FOLLOW = 2000;
 
+// How many distinct arrival instants, over a whole `FOLLOW` window, show a timeline's arrivals have
+// settled: more than a link that stalls after its first frame delivers, as few as a source sending
+// one burst per GOP does.
+const SETTLE = 3;
+
 /** Signals the sync reads. */
 export type SyncInput = {
 	/** How far playback trails the live edge. See {@link Delay}. */
@@ -237,16 +242,18 @@ export class Clock {
 	// lasting step in its path delay is measured against.
 	readonly need = new Signal<Duration>(Duration.ZERO);
 
-	// Whether the current timeline's arrivals have settled: a whole `FOLLOW` window of them passed,
-	// none more than half a window after the one before, with no track's anchor dropping in total by
-	// more than half the need, as a join's backlog makes it drop while it drains toward the live edge,
-	// however slowly. Evidence the reference stopped moving, not time elapsed. Cleared with the
-	// reference.
+	// Whether the current timeline's arrivals have settled: arrivals at `SETTLE` distinct instants
+	// spanning a whole `FOLLOW` window passed with no track's anchor dropping in total by more than
+	// half the need, as a join's backlog makes it drop while it drains toward the live edge, however
+	// slowly. Evidence the reference stopped moving, not time elapsed: a link that stalls after its
+	// first frame has too few instants to show it, and a source sending sparse bursts, as GOP-sized
+	// fragments, settles once enough of them agree. Cleared with the reference.
 	readonly settled = new Signal(false);
-	// The arrival at which the current timeline began, its anchors last dropped that much, or its
-	// arrivals last stalled; and the latest arrival.
+	// The arrival at which the current timeline began or its anchors last dropped that much, the
+	// latest arrival, and how many distinct arrival instants came since that drop.
 	#drop: number | undefined;
 	#last: number | undefined;
+	#instants = 0;
 
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
@@ -307,17 +314,22 @@ export class Clock {
 		const current = this.out.reference.peek();
 		const before = part.anchor;
 		part.anchor = this.fold(part.anchor, ref);
-		// A track's first arrival, its anchor dropping in total more than half the need, or a stall of
-		// half a window restarts the wait for the arrivals to settle; a whole window without any settles
-		// them.
+		// A track's first arrival, or its anchor dropping in total more than half the need, restarts the
+		// wait for the arrivals to settle; enough distinct arrival instants over a whole window without
+		// either settles them.
 		const at = millis(arrival);
-		const stalled = this.#last !== undefined && at - this.#last > FOLLOW / 2;
-		if (this.#last === undefined || at > this.#last) this.#last = at;
+		if (this.#last === undefined || at > this.#last) {
+			this.#last = at;
+			this.#instants++;
+		}
 		if (before === undefined || part.mark === undefined) part.mark = part.anchor;
-		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2 || stalled) {
+		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
 			this.#drop = at;
-		} else if (this.#drop !== undefined && at - this.#drop >= FOLLOW) this.settled.set(true);
+			this.#instants = 1;
+		} else if (this.#drop !== undefined && at - this.#drop >= FOLLOW && this.#instants >= SETTLE) {
+			this.settled.set(true);
+		}
 		// Startup holds the opening still, so only a playing clock follows a step.
 		const followed = this.playing.peek() && this.follow(part, millis(arrival), ref);
 
@@ -427,6 +439,7 @@ export class Clock {
 		this.settled.set(false);
 		this.#drop = undefined;
 		this.#last = undefined;
+		this.#instants = 0;
 		this.out.reference.set(undefined);
 	}
 
@@ -621,6 +634,8 @@ type Member = {
 	// Whether it held the playhead the last pass placed: only such a member counts as already in step
 	// on a tie, not one that merely followed it, as a hidden tile does.
 	holding: boolean;
+	// The PTS zero its current timeline is read on, kept while its catalog is gone for now.
+	zero?: number;
 };
 
 /**
@@ -1002,8 +1017,11 @@ export class Sync {
 			const moved = zero !== undefined && zero !== standing.zero;
 			if (refused || clock === null || moved || !video || epoch !== standing.epoch) standing = { kind: "new" };
 		}
-		// Its catalog gone for now while it plays: still on the clock it was placed on.
-		if (zero === undefined && clock === undefined && standing.kind === "placed") zero = standing.zero;
+		// Its catalog gone for now while its timeline plays on, as before its tracks end: still on the
+		// clock it was read on, placed or not.
+		if (zero !== undefined) member.zero = zero;
+		else if (clock === undefined && !refused && reference !== undefined) zero = member.zero;
+		if (reference === undefined && clock === undefined) member.zero = undefined;
 		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
 		if (standing.kind === "placed" && fresh !== undefined && zero !== undefined) {
 			standing = { kind: "placed", zero, epoch, place: fresh };
