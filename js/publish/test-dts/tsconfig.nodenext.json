@@ -1,0 +1,14 @@
+{
+	// What a NodeNext consumer sees: every relative specifier in the published declarations has to
+	// carry the extension Node resolves, which the default `bundler` resolution forgives.
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"noEmit": true,
+		"emitDeclarationOnly": false,
+		"skipLibCheck": false,
+		"types": []
+	},
+	"include": ["nodenext.ts"]
+}

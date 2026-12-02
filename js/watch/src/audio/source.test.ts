@@ -2,9 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
-import { stubSupport } from "../webcodecs.test-util";
-import { Source } from "./source";
+import type { Broadcast } from "../broadcast.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import { Source } from "./source.ts";
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.

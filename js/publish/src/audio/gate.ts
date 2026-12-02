@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
-import { Analysis } from "./analysis";
-import type { AudioFrame } from "./capture";
-import { Vad } from "./vad";
+import { Analysis } from "./analysis.ts";
+import type { AudioFrame } from "./capture.ts";
+import { Vad } from "./vad.ts";
 
 // How long a talker stays silent before the gate shuts, as libopus waits before DTX
 // (NB_SPEECH_FRAMES_BEFORE_DTX, 10 frames of 20 ms). It carries a word's tail and some background

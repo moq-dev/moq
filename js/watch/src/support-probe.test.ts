@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Effect } from "@moq/signals";
-import { SupportProbe } from "./support-probe";
+import { SupportProbe } from "./support-probe.ts";
 
 test("a supported rendition named __proto__ is published as its own ID", async () => {
 	const probe = new SupportProbe<{ codec: string }>("video", { supported: async () => true, key: (c) => c.codec });
