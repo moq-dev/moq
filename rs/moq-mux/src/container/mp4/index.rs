@@ -937,7 +937,8 @@ impl Table {
 impl Declared {
 	/// Append the samples of one track fragment whose data offsets count from `base`, and return
 	/// where its data ends. A fragment without a `tfdt` continues from the track's last sample,
-	/// and one with a `tfdt` must start after the previous fragment, or the tables, did.
+	/// and one with a `tfdt` must start after the previous fragment, or the tables, did, and no
+	/// earlier than its last sample ends.
 	///
 	/// The fragment must name the track's one sample description, in its `tfhd` or its `trex`.
 	fn fragment(
@@ -955,10 +956,12 @@ impl Declared {
 			Some(tfdt) => i64::try_from(tfdt.base_media_decode_time).map_err(|_| Error::PtsOverflow)?,
 			None => self.next_dts,
 		};
-		// A stale `tfdt` lands two different samples on the same time, as the fMP4 import refuses.
-		if let Some(previous) = self.decode_base
-			&& traf.tfdt.is_some()
-			&& dts <= previous
+		// A stale `tfdt` lands two different samples on the same time, as the fMP4 import refuses,
+		// and one before the last sample listed ends rewinds the decode order.
+		let stale = || self.decode_base.filter(|&previous| dts <= previous);
+		let rewound = || (dts < self.next_dts).then_some(self.next_dts);
+		if traf.tfdt.is_some()
+			&& let Some(previous) = stale().or_else(rewound)
 		{
 			return Err(Error::NonMonotonicDecodeTime {
 				track: self.id,
@@ -1599,13 +1602,16 @@ pub(super) mod tests {
 	}
 
 	/// A fragment whose `tfdt` doesn't pass the previous fragment's start on its track is refused,
-	/// whether that one stated its own or continued the one before.
+	/// whether that one stated its own or continued the one before, and so is one that passes it
+	/// but starts before its last sample ends, rewinding the decode order.
 	#[test]
 	fn a_stale_tfdt_is_refused() {
 		for fragments in [
 			&[Some(0), Some(0)][..],
 			&[Some(0), None, Some(200)],
 			&[Some(500), Some(300)],
+			&[Some(0), Some(100)],
+			&[Some(0), None, Some(300)],
 		] {
 			let mut data = fragmented_moov();
 			for &tfdt in fragments {
@@ -1619,6 +1625,13 @@ pub(super) mod tests {
 				"{fragments:?}"
 			);
 		}
+		// A `tfdt` where the last sample ends, or past it, is not stale.
+		let mut data = fragmented_moov();
+		for tfdt in [Some(0), Some(200), Some(500)] {
+			append_fragment(&mut data, 2, tfdt);
+		}
+		let samples = index(data).unwrap().remove(0).samples;
+		assert_eq!(pts(&samples), [0, 100, 200, 300, 500, 600]);
 	}
 
 	/// Without base offsets, a track fragment's data follows the previous one's, a skipped
