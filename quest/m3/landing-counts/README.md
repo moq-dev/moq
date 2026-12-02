@@ -39,6 +39,12 @@ This README's own work, after the children:
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- Maintainer: the Goal promises each landing's counts "against the commit before it", but [batch-count](/quest/m3/landing-counts/batch-count.md) compares only a range's base and head, so a -5% landing followed by +4.2% in the same six-hour range nets out and is never filed. Found re-reviewing [moq-dev/moq#10141](https://github.com/moq-dev/moq/pull/10141). Which guarantee holds?
+  - Per range (Recommended) - reword the Goal to "each batch range's head against its base: a net rise over 1% across the range is bisected to its landing; rises offset within one range are not caught". Costs nothing more.
+  - Per landing - count every adjacent pair in the range, multiplying the count's cost by the range's landing count.
+
 ## Related
 
 - [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
