@@ -1,4 +1,4 @@
-# [S] `just check` passes on macOS for a change that selects every crate
+# [S] just check passes on macOS for a change that selects every crate
 
 ## Goal
 
