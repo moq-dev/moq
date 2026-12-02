@@ -35,7 +35,7 @@
 mod archive_tests;
 mod driver;
 mod grid;
-mod include;
+pub(crate) mod include;
 pub mod master;
 mod mpd;
 mod playlist;
@@ -140,6 +140,8 @@ pub struct Broadcaster {
 	include: Option<include::Producer>,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
+	/// Held while this handle or a clone of it lives, for whoever handed it out.
+	_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What the last [`Broadcaster`] clone releases.
@@ -171,11 +173,7 @@ impl Broadcaster {
 	}
 
 	/// [`new`](Self::new), reading includes from `origin` when given.
-	pub(crate) fn start(
-		source: moq_mux::Source,
-		config: Config,
-		origin: Option<moq_net::origin::Consumer>,
-	) -> (Self, Driver) {
+	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
 		let broadcast = source.broadcast();
 		// An identity names the stream on every edge, so each serves it under the same URLs.
 		let token = broadcast
@@ -184,7 +182,7 @@ impl Broadcaster {
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let (spawner, mut driver) = driver::Spawner::new();
-		let include = origin.map(|origin| include::Producer::new(origin, config.window, spawner.clone()));
+		let include = includes.map(|sources| include::Producer::new(sources, config.window, spawner.clone()));
 		let renditions = renditions::Producer::new(config.window, spawner);
 		// The watcher owns its own producer clone; dropping the `Broadcaster` ends it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
@@ -203,6 +201,7 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
+			_lease: None,
 		};
 		(broadcaster, driver)
 	}
@@ -213,6 +212,13 @@ impl Broadcaster {
 		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
+	}
+
+	/// This handle, holding `lease` until it and every clone of it drop.
+	#[cfg(feature = "server")]
+	pub(crate) fn leased(mut self, lease: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+		self._lease = Some(lease);
+		self
 	}
 
 	/// Return true if this is a clone of the same broadcaster.
@@ -1280,11 +1286,27 @@ mod tests {
 			renditions
 		};
 
-		let emptied = set(&[&both, &none]);
+		let emptied = set(&[&both]);
+		let mut cursor = emptied.subscribe();
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Added(_))
+			));
+		}
+		emptied.sync(&upstream, &none);
 		assert!(emptied.is_empty());
+		for _ in 0..2 {
+			assert!(matches!(
+				next_event(&mut cursor).await,
+				Some(renditions::Event::Removed { .. })
+			));
+		}
 		emptied.close();
 		assert_eq!(listed(&emptied), ["video0", "audio0"]);
 		assert!(emptied.get(Kind::Audio, "audio0").is_some());
+		// A recording saw them go, and the tail it never records brings none back.
+		assert!(matches!(cursor.next().await, Err(crate::Error::IncompleteRecording)));
 
 		// Only the update that emptied the set counts: the audio went while video was listed.
 		let dwindled = set(&[&both, &video, &none]);
@@ -4857,8 +4879,20 @@ mod tests {
 			"a predecessor's listed segment waited for the index"
 		);
 
+		// A request for the segment the predecessor has yet to list wakes once it does.
+		#[cfg(feature = "server")]
+		let indexed = tokio::spawn({
+			let (new, id) = (new.clone(), id(old.tag(), 2));
+			async move { kio::clock::timeout(Duration::from_secs(5), new.indexed(&id)).await }
+		});
+
 		// The predecessor lists the segment it was waiting on, then the replacement its own.
 		records.gop(3);
+		#[cfg(feature = "server")]
+		assert!(
+			indexed.await.unwrap().is_ok(),
+			"the predecessor's new row woke no request"
+		);
 		records.gop(4);
 		let snapshot = test.listed("video0", 3).await;
 		assert_eq!(numbers(&snapshot), [0, 1, 2, 3]);

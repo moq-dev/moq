@@ -130,6 +130,9 @@ struct State {
 	/// the set: a publisher that drops its tracks before its broadcast ends cleanly, and the set
 	/// takes them back on [`close`](Producer::close), so the ended tail serves what it listed.
 	emptied: Option<Listing>,
+	/// [`close`](Producer::close) took the emptied listing back: it serves the ended tail, while a
+	/// cursor, which already saw those renditions removed, reports nothing more.
+	restored: bool,
 	/// Each media track a catalog without a join interval yet lists, by the reference it was held
 	/// on, held subscribed so an on-demand publisher produces the media its interval is measured
 	/// from (see [`hold`]).
@@ -427,6 +430,7 @@ impl Producer {
 		if let Some((renditions, audio)) = state.emptied.take() {
 			state.renditions = renditions;
 			state.audio = audio;
+			state.restored = true;
 		}
 		state.close();
 	}
@@ -905,10 +909,10 @@ impl Consumer {
 		{
 			return Poll::Ready(Err(err));
 		}
-		match self
-			.state
-			.poll(waiter, |current| next_event(&current.renditions, &self.seen))
-		{
+		match self.state.poll(waiter, |current| match current.restored {
+			true => Poll::Pending,
+			false => next_event(&current.renditions, &self.seen),
+		}) {
 			Poll::Ready(Ok(event)) => Poll::Ready(Ok(Some(event))),
 			Poll::Ready(Err(state)) => Poll::Ready(match &state.finished {
 				Some(result) => result.clone().map(|()| None),

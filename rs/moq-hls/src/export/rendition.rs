@@ -1657,13 +1657,12 @@ impl Rendition {
 		if self.generation().as_deref() != id.generation.as_deref() {
 			return Poll::Ready(());
 		}
-		// A predecessor's segment this playlist still lists is indexed, as `segment` finds it.
-		if self
-			.lineage()
-			.iter()
-			.any(|rendition| rendition.live.holds(&id.tag, id.at))
-		{
-			return Poll::Ready(());
+		// A predecessor's segment this playlist lists is indexed, as `segment` finds it, and one
+		// still listing may index it yet.
+		for rendition in self.lineage() {
+			if rendition.live.poll_holds(waiter, &id.tag, id.at).is_ready() {
+				return Poll::Ready(());
+			}
 		}
 		self.live.poll_indexed(waiter, &id.tag, id.at)
 	}

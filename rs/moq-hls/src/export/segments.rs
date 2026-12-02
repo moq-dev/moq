@@ -237,6 +237,18 @@ impl State {
 		matches!(self.phase, Phase::Live)
 	}
 
+	/// Whether a row lists segment `at` of the track tagged `tag`, as [`Producer::row`] and
+	/// [`Producer::segment_number_at`] find it.
+	fn holds(&self, tag: &str, at: At) -> bool {
+		self.rows.iter().any(|row| {
+			&*row.tag == tag
+				&& match at {
+					At::Sequence(segment) => row.segment == segment,
+					At::Pts(time) => !row.stop && row.media.as_millis() == Ok(time as u128),
+				}
+		})
+	}
+
 	fn failure(&self) -> Option<crate::Error> {
 		match &self.phase {
 			Phase::Failed(err) => Some(err.clone()),
@@ -473,9 +485,19 @@ impl Producer {
 
 	/// Whether the window lists segment `at` of the record track tagged `tag`.
 	pub fn holds(&self, tag: &str, at: At) -> bool {
-		match at {
-			At::Sequence(segment) => self.row(tag, segment).is_some(),
-			At::Pts(time) => self.segment_number_at(tag, time).is_some(),
+		self.state.read().holds(tag, at)
+	}
+
+	/// Poll until the window lists segment `at` of the track tagged `tag`.
+	#[cfg(feature = "server")]
+	pub fn poll_holds(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		match self.state.poll_ref(waiter, |state| match state.holds(tag, at) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			Poll::Ready(Err(state)) if state.holds(tag, at) => Poll::Ready(()),
+			_ => Poll::Pending,
 		}
 	}
 
