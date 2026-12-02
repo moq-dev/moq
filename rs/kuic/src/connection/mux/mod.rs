@@ -447,7 +447,7 @@ impl Connection {
 
 	/// Whether the connection can probe a quiet peer: on the drafts that carry QX_PING (01 and
 	/// later). With neither side's idle timeout nor a configured PING interval it never does, and
-	/// the peer stays live.
+	/// the peer stays live; the session is silent only with [`Config::rtt_interval`] off too.
 	pub fn probes(&self) -> bool {
 		self.config.version.uses_records()
 	}

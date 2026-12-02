@@ -51,8 +51,9 @@ pub struct Config {
 	pub limits: Limits,
 
 	/// Close the session after this long without hearing from the peer, or `None` to never time
-	/// out. Zero is refused. The smaller of the two peers' values applies, floored at one second
-	/// so a peer can't drive the probe rate.
+	/// out. Zero is refused. On the record-framed drafts (QMux01+) the smaller of the two peers'
+	/// values applies, floored at one second so a peer can't drive the probe rate; QMux00
+	/// negotiates none and runs this value as set.
 	///
 	/// A peer unheard for 3/10 of it, or for [`Limits::ping_interval`], gets a probe and counts as
 	/// stale after twice that. The record-framed drafts (QMux01+) negotiate it and probe with

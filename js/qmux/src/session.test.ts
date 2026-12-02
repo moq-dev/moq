@@ -956,13 +956,23 @@ describe("Session integration (scripted peer)", () => {
 			await live;
 
 			// Then it goes silent for good: stale again, and the session closes only at the idle
-			// timeout, which our first probe after its answer restarted.
+			// timeout, which our first probe after its answer restarted. An idle close sends no
+			// CONNECTION_CLOSE, so watch the session itself for an early end.
+			let ended = false;
+			session.closed.then(
+				() => {
+					ended = true;
+				},
+				() => {
+					ended = true;
+				},
+			);
 			await clock.advance(Duration.secs(6));
 			await settle();
 			expect(session.stale).toBe(true);
 			await clock.advance(Duration.millis(6_900));
 			await settle();
-			expect(peer.has("connection_close")).toBe(false);
+			expect(ended).toBe(false);
 			await clock.advance(Duration.millis(200));
 			const err = await expectSessionFailure(session);
 			expect(err.message).toContain("idle timeout");
