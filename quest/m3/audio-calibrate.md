@@ -52,8 +52,22 @@ Native rows stay report-only; enforcing them belongs to
 
 ## Waiting
 
-- moq-dev/moq: seven scheduled Nightly runs on `main` after
-  [moq-dev/moq#9475](https://github.com/moq-dev/moq/pull/9475) merges. Find them with `gh run list --workflow nightly.yml --event
-  schedule` and download each with `gh run download <id> -n
-  audio-quality-run` as it lands, since artifacts expire after 7 days. Never
-  dispatch the nightly by hand.
+- Maintainer: only four clean scheduled Nightly runs on `main` since
+  [moq-dev/moq#9475](https://github.com/moq-dev/moq/pull/9475) carry an
+  `audio-quality-run` artifact: 11-27 to 11-30 (46038678705, 46162157084,
+  46281080323, 46499174170), all within budget. 11-23 and 11-24 uploaded none;
+  11-25 and 11-26 carried regressions fixed by 11-27 (native Opus trimming 350
+  to 760 ms/min with target p95 510 to 850 ms on both nights, and 11-26's
+  chromium Opus underrun storm, up to 1306 underruns/min). No scheduled run had
+  landed for 12-01 by 12-02 03:10 UTC. Every night's rows are kept in
+  [moq-dev/moq#10189](https://github.com/moq-dev/moq/pull/10189)'s body, since
+  the artifacts expire after 7 days. How should the seven nights be made up?
+  - Add the next three clean scheduled nights (Recommended) - keeps the rule's
+    seven, reusing 11-27 to 11-30 from the PR body after their artifacts expire
+  - Seven fresh nights after moq-dev/moq#10037 (merged 12-01) - no pre-fix night,
+    a week longer, though its 100 ms run matched the clean nights on the bursty rows
+  - Calibrate now from the four - ships sooner, but breaks the seven-night rule
+- moq-dev/moq: the scheduled Nightly runs that make up the seven. Find them with
+  `gh run list --workflow nightly.yml --event schedule` and download each with
+  `gh run download <id> -n audio-quality-run` as it lands, keeping its rows in
+  the PR body. Never dispatch the nightly by hand.
