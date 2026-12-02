@@ -74,8 +74,8 @@ Every consumer conforms to `AsyncSequence`, so `for try await x in consumer` wor
 Incoming server `Request` values expose the query-free `path` before acceptance. It is consistent across transports and is empty for the root or missing path. The encoded `query` may contain credentials.
 
 Create a separate live track with `BroadcastProducer.createDatagrams(name:info:)` and
-subscribe with `BroadcastConsumer.datagrams(name:)`. `DatagramProducer.append(_:timestamp:)`
-assigns a sequence, `insert(_:)` preserves one, and `DatagramConsumer.recv()` or its
+subscribe with `BroadcastConsumer.datagrams(name:)`. `DatagramProducer.write(_:timestamp:)`
+keys each datagram by its timestamp, and `DatagramConsumer.recv()` or its
 `AsyncSequence` reads in arrival order. Demand is aggregate subscriber `priority()` /
 `priorityChanged(last:)`; `BroadcastRequests.datagrams()` handles on-demand tracks.
 Keep payloads below the path MTU. Delivery needs a datagram-capable transport and lite-05

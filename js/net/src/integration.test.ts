@@ -912,7 +912,7 @@ test("integration: a group reset carries the peer's code to the subscriber", asy
 	expect(await consumer.readString()).toBe("frame");
 
 	// Reset the group stream the way a peer that dropped the group does.
-	group.abort(new Reset(2));
+	hooks.abortGroup(group, new Reset(2));
 
 	// The subscriber reads the code back off a typed error rather than whichever shape the
 	// transport produced, so nothing has to feature-detect a browser global.
@@ -953,7 +953,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 
 	// The publisher's own cache dropped the rest of the group. Nothing hand-builds a transport
 	// error here, which is the point: the condition is raised the way the library raises it.
-	group.abort(new TooFarBehind());
+	hooks.abortGroup(group, new TooFarBehind());
 
 	const err = await consumer.readFrame().then(
 		() => undefined,
@@ -2891,7 +2891,7 @@ test.each(["request", "follow"] as const)(
 );
 
 // The peer's close code a killed session carries.
-const DEATH = SessionCode(71);
+const DEATH = SessionCode.app(7);
 
 /**
  * Serve one track with a group left open, kill the publisher's session once the subscriber has
@@ -3003,7 +3003,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	const group = await track.recvGroup();
 	expect(await group?.readString()).toBe("head");
 
-	const reset = StreamCode(70);
+	const reset = StreamCode.app(6);
 	for (const producer of served) producer.abort(new StreamError(reset));
 	const closed = await withTimeout(Promise.resolve(track.closed), Duration.millis(2000), "the track never ended");
 	expect(closed).toBeInstanceOf(StreamError);

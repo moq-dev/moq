@@ -96,7 +96,7 @@ batch completion time including one final readback, not end-to-end latency.
 ## Encode
 
 The codec is chosen via `encode::Codec`. Backends are tried in order (hardware
-first, then software) and the first that opens wins; `encode::Kind` narrows the
+first, then software) and the first that opens wins; `encode::Backend` narrows the
 choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
@@ -153,7 +153,7 @@ only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`moq-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
-no build-time toolkit, since `moq-v4l` checks its bindings in. `vpx` is opt-in because
+no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
 consumers do not compile wgpu.
@@ -168,7 +168,7 @@ memory type index, while DMA-BUF memory carries its DRM modifier and explicit
 plane offsets and row pitches, including producer padding.
 
 Set `encode::Config::input` to the image's device before opening or probing the
-encoder. `Kind::Auto` selects an importing backend on that device and refuses
+encoder. `Backend::Auto` selects an importing backend on that device and refuses
 unsupported devices without a CPU fallback. Feed each published image through
 `Surface::Vulkan`; NVENC privately imports it into CUDA, shares one full-size
 NV12 conversion per capture and color space, and scales each rendition on the

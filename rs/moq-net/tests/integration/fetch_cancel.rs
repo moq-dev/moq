@@ -8,6 +8,7 @@
 //! partway through the group. A group cut short is aborted, never cached as whole.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AtStart;
 
 use std::time::Duration;
@@ -24,10 +25,18 @@ fn timed() -> moq_net::track::Info {
 fn produce_origin(hop: u64) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.proxy = true;
+	// The publisher forgets an idle group well before a relay does, so a refetch past it is
+	// answered only by a relay's cached copy.
+	if hop == 1 {
+		config.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_expiry(PUBLISHER_EXPIRY));
+	}
 	let (producer, driver) = origin::Producer::new(config);
 	support::harness::spawn(driver);
 	producer
 }
+
+/// How long the publisher keeps an idle group, well inside a relay's linger.
+const PUBLISHER_EXPIRY: Duration = Duration::from_secs(1);
 
 /// Where the reader gives up.
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +92,7 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 		Stage::MidResponse => {
 			let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"head"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"head")))
 				.unwrap();
 
 			let mut fetched = waiting.await.unwrap();
@@ -104,7 +113,7 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 
 			// No hop cached the head as the whole group: a fresh fetch reads it all.
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"tail"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"tail")))
 				.unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(Duration::from_secs(5), track.fetch_group(0, None))
@@ -120,10 +129,10 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 		Stage::Drained => {
 			let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"head"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"head")))
 				.unwrap();
 			group
-				.write_frame(group.at_start(), Bytes::from_static(b"tail"))
+				.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"tail")))
 				.unwrap();
 
 			let mut fetched = waiting.await.unwrap();
@@ -141,8 +150,9 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 			drop(fetched);
 			kio::clock::sleep(Duration::from_secs(1)).await;
 
-			// The publisher can no longer serve it, so only a cached copy answers.
-			group.abort(moq_net::Error::Cancel).unwrap();
+			// The publisher forgets it, so only a cached copy answers.
+			drop(group);
+			kio::clock::sleep(PUBLISHER_EXPIRY * 3).await;
 			let mut fetched = kio::clock::timeout(Duration::from_secs(5), track.fetch_group(0, None))
 				.await
 				.unwrap_or_else(|_| panic!("{ctx}: the refetch stalled"))
@@ -199,14 +209,14 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 	};
 	let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 	group
-		.write_frame(group.at_start(), Bytes::from_static(b"segment"))
+		.write_frame(Frame::new(group.at_start(), Bytes::from_static(b"segment")))
 		.unwrap();
 	let group = group.finish().unwrap();
 	let mut fetched = waiting.await.unwrap();
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"segment");
 	drop(fetched);
-	// The publisher lets the group go, so only another FETCH would bring it back.
-	group.abort(moq_net::Error::Cancel).unwrap();
+	// The publisher forgets the group, so only another FETCH would bring it back.
+	drop(group);
 
 	// The track goes unread between segments, well inside the linger.
 	kio::clock::sleep(Duration::from_secs(5)).await;

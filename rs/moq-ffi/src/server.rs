@@ -255,7 +255,7 @@ impl Settings {
 		listen.tls.generate = config.tls.generate;
 
 		// moq-tokio only checks these when `listen` binds, which would report them as `Bind`.
-		let quic: moq_tokio::quic::Config = config.quic.into();
+		let quic: moq_tokio::quic::Config = config.quic.try_into()?;
 		quic.validate().map_err(|err| MoqError::Config {
 			reason: err.to_string(),
 		})?;

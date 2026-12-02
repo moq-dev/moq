@@ -8,6 +8,7 @@
 //! This covers raw QUIC (moqt://) and WebTransport (https://) transports,
 //! exercising every protocol version the library supports.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track with no publisher max age: the frames written here carry timestamps,
@@ -41,10 +42,10 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 
 	// Write a group containing a single frame.
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -138,8 +139,8 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 		.expect("server task failed");
 }
 
-/// Lite05 publisher↔subscriber round-trip exercising the per-frame timestamp
-/// delta encoding.
+/// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
+/// delta, which the subscriber drops, so each frame carries its group's key.
 async fn lite05_timestamp_roundtrip(scheme: &str) {
 	use moq_net::{Timescale, Timestamp};
 
@@ -160,15 +161,15 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 	// Three frames with growing gaps, so each timestamp delta differs.
 	let frames = [10_000u64, 20_000, 40_000];
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			Timestamp::new(frames[0], Timescale::MICRO).unwrap(),
 			format!("frame@{}", frames[0]).into_bytes(),
-		)
+		))
 		.expect("failed to append group");
 	for &us in &frames[1..] {
 		let payload = format!("frame@{us}").into_bytes();
 		group
-			.write_frame(Timestamp::new(us, Timescale::MICRO).unwrap(), payload)
+			.write_frame(Frame::new(Timestamp::new(us, Timescale::MICRO).unwrap(), payload))
 			.expect("failed to write frame");
 	}
 	group.finish().expect("failed to finish group");
@@ -238,8 +239,8 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 			.expect("group closed prematurely");
 
 		let ts = frame_sub.timestamp;
-		assert_eq!(ts.scale(), Some(Timescale::MICRO));
-		assert_eq!(ts.value(), expected_us);
+		assert_eq!(ts.scale(), None);
+		assert_eq!(ts.value(), group_sub.start);
 
 		let payload = frame_sub.read_all().await.expect("failed to read frame");
 		assert_eq!(payload, bytes::Bytes::from(format!("frame@{expected_us}")));
@@ -271,16 +272,16 @@ async fn transport_fetch_roundtrip(version: &str) {
 		.expect("failed to create track");
 	for sequence in 0..3u64 {
 		let mut group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				bytes::Bytes::from(format!("{sequence}-0")),
-			)
+			))
 			.expect("failed to append group");
 		group
-			.write_frame(
+			.write_frame(Frame::new(
 				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				bytes::Bytes::from(format!("{sequence}-1")),
-			)
+			))
 			.expect("failed to write frame");
 		group.finish().expect("failed to finish group");
 	}
@@ -350,7 +351,7 @@ async fn transport_fetch_roundtrip(version: &str) {
 		.await
 		.expect("fetch timed out");
 	assert!(
-		matches!(refused, Err(moq_net::Error::NotFound)),
+		matches!(refused, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 		"expected the publisher's refusal, got {:?}",
 		refused.err()
 	);
@@ -373,12 +374,10 @@ async fn fetch_moq_transport_22() {
 }
 
 /// Lite05 can't declare an untimed track, so a track that sets no timescale goes out
-/// in milliseconds, its frames stamped with their group's start. The subscriber receives
-/// `Some(ts)` at that scale.
+/// in milliseconds, its frames stamped with their group's start. The subscriber drops the
+/// stamps, so the track arrives scale-less.
 #[tokio::test]
 async fn broadcast_moq_lite_05_untimed_track() {
-	use moq_net::Timescale;
-
 	let pub_origin = moq_tokio::origin::spawn();
 	let broadcast = pub_origin
 		.route("test", moq_net::origin::RouteOptions::default())
@@ -386,10 +385,10 @@ async fn broadcast_moq_lite_05_untimed_track() {
 	let track = broadcast.broadcast().create_track("video", None).expect("create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::unscaled(track.largest().map_or(0, |largest| largest.group + 1)),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -456,13 +455,13 @@ async fn broadcast_moq_lite_05_untimed_track() {
 		.expect("group closed");
 
 	// lite-05 can't declare a scale-less track, so it declares milliseconds and stamps each
-	// frame with its group key.
+	// frame with its group key, which the subscriber drops: the frame carries its group key.
 	assert_eq!(
 		frame_sub.timestamp,
-		moq_net::Timestamp::from_millis(group_sub.start).unwrap(),
+		moq_net::Timestamp::unscaled(group_sub.start),
 		"a scale-less track's frames carry their group key"
 	);
-	assert_eq!(track_sub.info().timescale, Some(Timescale::MILLI));
+	assert_eq!(track_sub.info().timescale, None);
 
 	drop(connection);
 	server_handle
@@ -493,16 +492,16 @@ async fn broadcast_moq_transport_22_current_group_join() {
 	// The group is left open, so the subscriber joins part way through it: the two head
 	// frames are published before the SUBSCRIBE and the tail frame after.
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"head-0".as_ref(),
-		)
+		))
 		.expect("append group");
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_millis(group.start).unwrap(),
 			b"head-1".as_ref(),
-		)
+		))
 		.expect("write head");
 
 	let mut server_config = moq_tokio::listen::Config::default();
@@ -571,10 +570,10 @@ async fn broadcast_moq_transport_22_current_group_join() {
 	assert_eq!(read(&mut joined).await.as_deref(), Some(b"head-0".as_ref()));
 
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_millis(group.start).unwrap(),
 			b"tail-2".as_ref(),
-		)
+		))
 		.expect("write tail");
 	group.finish().expect("finish group");
 
@@ -777,10 +776,10 @@ async fn broadcast_route_migration() {
 		.expect("create track");
 	for sequence in 0..2u64 {
 		let group = track_a
-			.create_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("a{sequence}").into_bytes(),
-			)
+			))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -800,10 +799,10 @@ async fn broadcast_route_migration() {
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let group = track_b
-			.create_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("b{sequence}").into_bytes(),
-			)
+			))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -894,7 +893,7 @@ async fn broadcast_route_migration() {
 	// The new subscription is live: what B produces from here on flows through it.
 	{
 		let group = standby_track
-			.create_group(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -948,7 +947,9 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 	let ms = |ms: u64| Timestamp::from_millis(ms).unwrap();
 	// A group keyed by its frame's millisecond.
 	let write = |track: &moq_net::track::Producer, at: u64| {
-		let group = track.create_group(ms(at), b"frame".as_ref()).expect("create group");
+		let group = track
+			.append_group(Frame::new(ms(at), b"frame".as_ref()))
+			.expect("create group");
 		group.finish().expect("finish group");
 	};
 	// Where the fresh groups start, after the stale ones.
@@ -1089,10 +1090,10 @@ async fn rejoin_replays_a_current_warm_cache(version: &str, open: bool) {
 		.expect("create track");
 	let live = track.clone();
 	let group = live
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(live.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"v0".as_ref(),
-		)
+		))
 		.expect("append group");
 	let (mut group, _finished) = match open {
 		true => (Some(group), None),
@@ -1170,14 +1171,16 @@ async fn rejoin_replays_a_current_warm_cache(version: &str, open: bool) {
 			}
 			let group = group.as_mut().expect("open");
 			let at = moq_net::Timestamp::from_millis(group.start + round as u64).unwrap();
-			group.write_frame(at, update.as_bytes()).expect("write frame");
+			group
+				.write_frame(Frame::new(at, update.as_bytes()))
+				.expect("write frame");
 		} else {
 			assert_eq!(read(&mut reading, &ctx).await, format!("v{}", round - 1), "{ctx}");
 			let next = live
-				.append_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(live.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 					update.as_bytes(),
-				)
+				))
 				.expect("append group");
 			next.finish().expect("finish group");
 			reading = recv(&mut sub, &ctx).await;
@@ -1218,7 +1221,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 		.expect("create track");
 	{
 		let group = track
-			.create_group(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1289,7 +1292,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let group = track
-			.create_group(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1436,11 +1439,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 	// a background redial would re-announce behind them.
 	let session = kio::clock::timeout(
 		TIMEOUT,
-		client
-			.with_subscriber(sub_origin)
-			.with_reconnect(false)
-			.connect(url)
-			.established(),
+		client.with_subscriber(sub_origin).with_reconnect(false).connect(url),
 	)
 	.await
 	.expect("connect timeout")
@@ -1585,10 +1584,10 @@ async fn broadcast_websocket() {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1705,10 +1704,10 @@ async fn broadcast_websocket_fallback() {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1814,7 +1813,7 @@ async fn broadcast_websocket_fallback() {
 
 /// The newest moq-lite version both sides advertise by default.
 ///
-/// Bump this whenever [`moq_net::Versions::all`] gains a newer Lite variant
+/// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
 /// so the regression tests below keep tracking "the newest", not a frozen value.
 /// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
 /// set, so they don't count as "the newest" here until promoted.
@@ -1835,10 +1834,10 @@ async fn broadcast_websocket_uses_newest_version() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -1917,10 +1916,10 @@ async fn quic_driver_task_inherits_connection_span() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2044,10 +2043,10 @@ async fn resubscribe_keeps_flowing_moq_lite_03() {
 		.expect("create track");
 
 	let group0 = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"a".as_ref(),
-		)
+		))
 		.expect("append group 0");
 	group0.finish().expect("finish group 0");
 
@@ -2123,10 +2122,10 @@ async fn resubscribe_keeps_flowing_moq_lite_03() {
 
 	// A new group published after the resubscribe must reach the consumer.
 	let group1 = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"b".as_ref(),
-		)
+		))
 		.expect("append group 1");
 	group1.finish().expect("finish group 1");
 
@@ -2189,10 +2188,10 @@ async fn idle_subscription_releases_the_viewer_count() {
 		.expect("create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -2341,10 +2340,9 @@ async fn reconnect_stops_on_websocket_unauthorized() {
 	let client = client_config.init(Default::default()).expect("failed to init client");
 	let url: url::Url = format!("ws://{addr}").parse().unwrap();
 
-	let reconnect = client.connect(url);
-	let err = kio::clock::timeout(TIMEOUT, reconnect.closed())
+	let err = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
-		.expect("reconnect close timed out")
+		.expect("connect timed out")
 		.expect_err("reconnect unexpectedly succeeded");
 	assert_connect_error(&err, moq_tokio::ConnectError::Unauthorized);
 
@@ -2383,7 +2381,7 @@ async fn one_shot_goaway_ends_the_connection() {
 	});
 
 	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
 		.await
 		.expect("a one-shot GOAWAY must end the connection, not wait for the peer")
 		.expect("leaving on request is a clean close, not an error");
@@ -2417,7 +2415,7 @@ async fn one_shot_connect_surfaces_the_session_close() {
 			server_accepts.fetch_add(1, Ordering::SeqCst);
 			let session = request.with_publisher(&pub_origin).ok().await?;
 			wait_established.recv().await;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -2431,7 +2429,7 @@ async fn one_shot_connect_surfaces_the_session_close() {
 		.expect("failed to init client")
 		.with_reconnect(false);
 
-	let connection = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");
@@ -2496,7 +2494,7 @@ async fn a_dead_session_unannounces_while_the_reconnect_retries() {
 	client_config.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 	let client = client_config.init(Default::default()).expect("failed to init client");
 
-	let connection = kio::clock::timeout(TIMEOUT, client.with_subscriber(sub_origin).connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, client.with_subscriber(sub_origin).connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");
@@ -2510,7 +2508,7 @@ async fn a_dead_session_unannounces_while_the_reconnect_retries() {
 		.await
 		.expect("server session timed out")
 		.expect("server task gone");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 	// The retraction lands promptly, while the connection is still retrying.
 	let (update, active) = next_announce(&mut announcements).await;
@@ -2536,10 +2534,10 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2604,7 +2602,7 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.expect("server task panicked")
 		.expect("server task failed");
 	assert!(
-		matches!(reason, moq_net::Error::Cancel),
+		matches!(reason, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"session closed after unauthorized announce interest: {reason}"
 	);
 }
@@ -2633,10 +2631,10 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 			.create_track("data", timed())
 			.expect("create track");
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				path.as_bytes(),
-			)
+			))
 			.expect("append group");
 		group.finish().expect("finish group");
 		broadcasts.push((broadcast, track));
@@ -2713,7 +2711,13 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 	let refused = sub_consumer.request("room/bob/chat", None).await.err();
 	assert!(matches!(refused, Some(moq_net::Error::Unroutable)), "{refused:?}");
 	let refused = sub_consumer.request("lobby/alice/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unauthorized)), "{refused:?}");
+	assert!(
+		matches!(
+			refused,
+			Some(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+		),
+		"{refused:?}"
+	);
 
 	// Ending the session retracts alice's chat after every announcement the session
 	// delivered, so anything outside the grants shows up before that retraction.
@@ -2835,10 +2839,10 @@ async fn publish_only_client_to_subscribe_only_server() {
 		.create_track("video", timed())
 		.expect("failed to create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -2917,10 +2921,10 @@ async fn goaway_test(scheme: &str, version: &str, expect_wire_timeout: bool) {
 		.expect("failed to create track");
 
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"pre-goaway".as_ref(),
-		)
+		))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -3136,7 +3140,7 @@ async fn connect_once(
 	client: moq_tokio::Client,
 	url: url::Url,
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
-	let connection = client.clone().with_reconnect(false).connect(url).established().await?;
+	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
 }
 
@@ -3155,7 +3159,7 @@ async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
 		// Accept and immediately sever, over and over.
 		while let Ok(request) = server.accept().await {
 			let session = request.with_publisher(&pub_origin).ok().await?;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -3169,7 +3173,7 @@ async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
 	let client = client_config.init(Default::default()).expect("failed to init client");
 
 	let connection = client.connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
 		.await
 		.expect("the loop reset its give-up window instead of exhausting it")
 		.expect_err("a flapping peer must exhaust the retry window");
@@ -3229,12 +3233,13 @@ async fn reconnect_ends_on_a_first_session_rejection() {
 		});
 
 		let connection = test_client().connect(url);
-		kio::clock::timeout(TIMEOUT, connection.closed())
+		let monitor = connection.monitor();
+		kio::clock::timeout(TIMEOUT, connection)
 			.await
 			.unwrap_or_else(|_| panic!("{code:?} kept the loop redialing"))
 			.expect_err("a rejected first session must surface as an error");
 		assert_eq!(
-			connection.connects(),
+			monitor.state().connects,
 			0,
 			"{code:?} showed the refused session as connected"
 		);
@@ -3262,7 +3267,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 		let first = server.accept().await.expect("no first session").ok().await?;
 		let _ = accepted.send(());
 		let _ = first_ended.await;
-		first.abort(moq_net::Error::Cancel);
+		first.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		while let Ok(request) = server.accept().await {
 			let _ = accepted.send(());
 			request.reject(moq_net::SessionError::Unauthorized);
@@ -3274,10 +3279,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 	config.tls.insecure = Some(true);
 	config.backoff.healthy = Some(HEALTHY.into());
 	let connection = config.init(Default::default()).unwrap().connect(url);
-	let connection = kio::clock::timeout(TIMEOUT, connection.established())
-		.await
-		.unwrap()
-		.unwrap();
+	let connection = kio::clock::timeout(TIMEOUT, connection).await.unwrap().unwrap();
 	kio::clock::timeout(TIMEOUT, accepts.recv()).await.unwrap().unwrap();
 	kio::clock::sleep(HEALTHY).await;
 	end_first.send(()).unwrap();
@@ -3306,7 +3308,7 @@ async fn one_shot_surfaces_a_session_level_rejection() {
 	});
 
 	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection.closed())
+	kio::clock::timeout(TIMEOUT, connection)
 		.await
 		.expect("close timed out")
 		.expect_err("a rejected session must surface as an error");
@@ -3334,7 +3336,7 @@ async fn abort_carries_its_code_to_the_peer() {
 		Ok::<_, anyhow::Error>(())
 	});
 
-	let connection = kio::clock::timeout(TIMEOUT, test_client().connect(url).established())
+	let connection = kio::clock::timeout(TIMEOUT, test_client().connect(url))
 		.await
 		.expect("connect timed out")
 		.expect("connect failed");

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { bufferControl } from "./buffer-control";
+import type MoqWatch from "../../element.ts";
+import { bufferControl } from "./buffer-control.ts";
 
 test("leaves the delay alone inside a <moq-sync>, whose own delay applies instead", async () => {
 	// The only DOM the component touches: elements that record their listeners and attributes.

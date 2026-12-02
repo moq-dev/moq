@@ -76,7 +76,7 @@ fn transport(
 		moq_net::transport::Address::Uri,
 	);
 	if let Some(ping) = ping {
-		transport = transport.with_ping(ping).unwrap();
+		transport = transport.with_ping(ping);
 	}
 	transport.bind(&Config {
 		max_record_size,
@@ -249,4 +249,26 @@ async fn a_record_pins_none_of_the_sockets_buffer() {
 			"a {size}-byte record pins the socket's buffer"
 		);
 	}
+}
+
+/// Only draft-00, which has no QX_PING and negotiates no idle timeout, runs WebSocket Pings, on
+/// the session's PING interval against its idle timeout
+#[test]
+fn only_draft00_pings() {
+	let secs = Duration::from_secs;
+	let config = |version| Config {
+		version,
+		idle_timeout: Some(secs(30)),
+		..Config::default()
+	};
+	for version in [crate::Version::QMux01, crate::Version::QMux02] {
+		assert!(Ping::for_session(&config(version)).is_none(), "{version:?}");
+	}
+	let ping = Ping::for_session(&config(crate::Version::QMux00)).expect("draft-00 pings");
+	assert_eq!((ping.interval, ping.timeout), (secs(9), secs(30)));
+	let quiet = Config {
+		idle_timeout: None,
+		..config(crate::Version::QMux00)
+	};
+	assert!(Ping::for_session(&quiet).is_none());
 }

@@ -33,12 +33,12 @@ func TestStreamAbortProtocolDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := producer.Abort(404); err != nil {
+	if err := producer.Abort(); err != nil {
 		t.Fatal(err)
 	}
 	_, err = group.ReadFrame(ctx)
 	details, ok := moq.ProtocolErrorOf(err)
-	if !ok || details.Scope != moq.ErrorScopeStream || details.Code != 468 || details.Kind != moq.ProtocolKindApp {
+	if !ok || details.Scope != moq.ErrorScopeStream || details.Code != 1 || details.Kind != moq.ProtocolKindCancel {
 		t.Fatalf("lost protocol details: %+v, %v", details, err)
 	}
 }
@@ -89,7 +89,6 @@ func TestErrorSentinels(t *testing.T) {
 		{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
 		{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
 		{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
-		{"Reject", ffi.NewMoqErrorReject(""), moq.ErrReject},
 		{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
 		{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
 		{"Unauthorized", ffi.NewMoqErrorUnauthorized(), moq.ErrUnauthorized},

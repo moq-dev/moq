@@ -3,8 +3,8 @@ import { Duration, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import * as MediaClock from "../media-clock";
-import { Order } from "../order";
+import * as MediaClock from "../media-clock.ts";
+import { Order } from "../order.ts";
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.

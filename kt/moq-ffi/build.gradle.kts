@@ -138,6 +138,8 @@ if (androidEnabled) {
             }
         }
         sourceSets.getByName("main").jniLibs.directories.add("src/androidMain/jniLibs")
+        // sh/kt/package.sh stages the Opus (kodecs-opus) notice here for the AAR's classes.jar.
+        sourceSets.getByName("main").resources.directories.add("src/androidMain/resources")
     }
 }
 

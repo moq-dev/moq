@@ -1,8 +1,8 @@
 import { Report, Echo as Schema } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "./broadcast";
-import type { Received } from "./feedback";
+import type { Broadcast } from "./broadcast.ts";
+import type { Received } from "./feedback.ts";
 
 /** A viewer report as written: per-rendition counters and the connection's round-trip time. */
 type Snapshot = { transport?: { rtt: number }; renditions: Record<string, Received> };
@@ -98,7 +98,10 @@ export class Echo {
 			// The catalog consumer already refuses a path above the root; this only narrows the type.
 			const prefix = Moq.Path.tryResolve(base, echo.path);
 			if (prefix === undefined) return undefined;
-			return { origin, base, path: Moq.Path.join(prefix, Moq.Path.from(`${checkName(name)}${Schema.SUFFIX}`)) };
+			// A feedback route that would pass the path limits is retracted, like one above the root.
+			const path = Moq.Path.tryJoin(prefix, Moq.Path.from(`${checkName(name)}${Schema.SUFFIX}`));
+			if (path === undefined) return undefined;
+			return { origin, base, path };
 		});
 
 		this.#signals.run((effect) => {

@@ -7,6 +7,7 @@
 //!
 //! Run with `cargo bench -p moq-net --features fuzz --bench tail`.
 
+use moq_net::frame::Frame;
 use std::{hint::black_box, task::Poll, time::Duration};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -42,14 +43,15 @@ impl Held {
 						max: Some(Duration::from_secs(3600)),
 					},
 				)]));
-				track.start_at(0).unwrap();
+				moq_net::fuzz::start_at(&mut track, 0).unwrap();
 				let end = track::Position::group(groups as u64 + 1);
 				moq_net::fuzz::received(&track);
 				track.finish_at(end).unwrap();
 				// Group 0 never arrives: the hole that holds the reader.
+				let writer = track.requests();
 				for key in 1..=groups as u64 {
-					track
-						.create_group(moq_net::Timestamp::unscaled(key), &b"x"[..])
+					writer
+						.create_group(Frame::new(moq_net::Timestamp::unscaled(key), &b"x"[..]))
 						.unwrap()
 						.finish()
 						.unwrap();

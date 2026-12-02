@@ -92,9 +92,9 @@ impl Estimate {
 /// #     config: hang::catalog::VideoConfig,
 /// #     frame: moq_mux::container::Frame,
 /// # ) -> moq_mux::Result<()> {
-/// use moq_mux::catalog::hang::Container;
+/// use moq_mux::catalog::hang::Wire;
 /// use moq_mux::container::Kind;
-/// let mut track = reserved.video(net, Container::legacy(Kind::Video), config)?;
+/// let mut track = reserved.video(net, Wire::legacy(Kind::Video), config)?;
 /// track.write(frame)?;
 /// # Ok(())
 /// # }
@@ -187,11 +187,9 @@ impl Estimator {
 
 	/// Observe a frame's reorder delay (`PTS - DTS`), which raises the jitter to the decode buffer a
 	/// B-frame stream needs. Only a container knows this; the elementary stream carries no decode
-	/// time. An [unscaled](Timestamp::unscaled) delay has no time, so it raises nothing.
-	pub fn reorder(&mut self, delay: Timestamp) {
-		if let Ok(delay) = Duration::try_from(delay) {
-			self.burst(delay);
-		}
+	/// time.
+	pub fn reorder(&mut self, delay: Duration) {
+		self.burst(delay);
 	}
 
 	/// Record the media duration emitted together by a container importer.
@@ -674,7 +672,7 @@ mod tests {
 			estimator.write(micros(pts), 1);
 		}
 		assert_eq!(estimator.estimate().jitter, None);
-		estimator.reorder(micros(80_000));
+		estimator.reorder(Duration::from_millis(80));
 		assert_eq!(estimator.estimate().jitter, Some(Duration::from_millis(80)));
 	}
 
@@ -853,8 +851,8 @@ mod tests {
 		if declare_reorder {
 			// What the MPEG-TS and fMP4 importers report for this GOP: its largest PTS - DTS, with
 			// decoding starting one frame before the first PTS.
-			tracks[0].reorder(micros(60_000));
-			tracks[1].reorder(micros(60_000));
+			tracks[0].reorder(Duration::from_millis(60));
+			tracks[1].reorder(Duration::from_millis(60));
 		}
 		let decode_order = [0, 60, 20, 40].into_iter().chain((1..50u64).flat_map(|gop| {
 			let base = gop * 60;

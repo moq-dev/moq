@@ -92,10 +92,10 @@ impl Viewer {
 		let (session, driver) = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(origin.clone())
-			.connect(moq_net::time::Instant::now(), transport)
+			.connect(moq_net::clock::Instant::now(), transport)
 			.await
 			.expect("client handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 
 		let consumer = origin.consume();
 		let broadcast = kio::clock::timeout(TIMEOUT, consumer.follow("room", None).unwrap().available())
@@ -251,8 +251,11 @@ async fn measure(version: &str, cell: Cell) {
 		ticks.tick().await;
 		sent.push(kio::clock::now());
 		datagrams
-			.append(Timestamp::from_millis(index).unwrap(), payload(index))
-			.expect("append datagram");
+			.write(moq_net::datagram::Datagram::new(
+				Timestamp::from_millis(index).unwrap(),
+				payload(index),
+			))
+			.expect("write datagram");
 	}
 	done.notify_waiters();
 

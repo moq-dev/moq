@@ -127,6 +127,30 @@ public final class TrackRequests: AsyncSequence, Sendable {
         try await ffi.requestedFill().map { Fill($0) }
     }
 
+    /// Create a group at its first frame's `timestamp`, below the newest group or not, for
+    /// out-of-order or replayed tracks. A group below it the track never produced stays owed
+    /// while this handle (or another) lives, so a reader waits on it; once the last one is
+    /// cancelled or released, those groups are skipped. A group already skipped throws.
+    public func createGroup(_ payload: Data, timestamp: Timestamp) throws -> GroupProducer {
+        GroupProducer(try ffi.createGroup(frame: Frame(payload: payload, timestamp: timestamp)))
+    }
+
+    /// Declare that groups `start` up to the exclusive `end`, below the newest group or not,
+    /// will never be produced, so readers move past them. A skip is final: creating a group
+    /// there then throws, while a group already finished keeps what it is and one still being
+    /// written ends skipped.
+    public func skipGroups(start: UInt64, end: UInt64) throws {
+        try ffi.skipGroups(start: start, end: end)
+    }
+
+    /// Declare that groups `start` up to the exclusive `end`, below the newest group or not, will
+    /// not be produced: each drops as not found, so readers move past it. Unlike a skip it says
+    /// nothing of whether a group ever existed, and a drop is not final: `createGroup` may create
+    /// one again. A group already written keeps what it is.
+    public func dropGroups(start: UInt64, end: UInt64) throws {
+        try ffi.dropGroups(start: start, end: end)
+    }
+
     /// Cancel all current and future fill waits.
     public func cancel() {
         ffi.cancel()

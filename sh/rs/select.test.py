@@ -167,7 +167,7 @@ class SelectTest(unittest.TestCase):
         for path in (
             "rs/kio/src/lib.rs",
             "rs/moq-tokio/src/lib.rs",
-            "rs/moq-quic/src/lib.rs",
+            "rs/kuic/src/lib.rs",
             "rs/moq-video/src/lib.rs",
             "Cargo.lock",
         ):
@@ -520,7 +520,7 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-stats/benches/producer_tick.rs", "moq-stats/bench"),
             ("rs/moq-net/benches/codec.rs", "moq-net/fuzz"),
             ("rs/moq-relay/benches/session.rs", "moq-relay/test-support"),
-            ("rs/moq-quic/benches/wire.rs", "moq-quic/fuzz"),
+            ("rs/kuic/benches/wire.rs", "kuic/fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
@@ -778,7 +778,7 @@ if [[ $1 == tree ]]; then
  echo 'root v1'
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
-  *'--features nvidia'*) echo 'moq-nvenc v1' ;;
+  *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;

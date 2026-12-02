@@ -60,7 +60,7 @@ impl DropSet {
 		// One run short: subscribing adds it.
 		let built = runs.saturating_sub(1);
 		for run in 0..built {
-			track.drop_groups(run * (span + 1)..run * (span + 1) + span, crate::StreamError::Old);
+			track.drop_groups(run * (span + 1)..run * (span + 1) + span);
 		}
 		let mut set = Self {
 			_broadcast: broadcast,
@@ -110,7 +110,7 @@ impl DropSet {
 		let span = self.shape.3;
 		let start = self.next;
 		self.next += span + 1;
-		self.track.drop_groups(start..start + span, crate::StreamError::Old);
+		self.track.drop_groups(start..start + span);
 		for reader in &mut self.readers {
 			assert!(reader.poll_drop(&self.waiter).is_ready(), "the new run is owed");
 			assert!(reader.poll_drop(&self.waiter).is_pending(), "nothing else is");
@@ -549,10 +549,21 @@ impl AnnounceWriter {
 	}
 }
 
+/// Free a finished group's cached frames, as the pool's eviction does.
+pub fn evict(group: group::Finished) {
+	let _ = group.handle().abort(crate::Error::Stream(crate::StreamError::Evicted));
+}
+
 /// Mark `track` as a copy received from a remote publisher, as a subscriber session does, for
 /// the tail bench.
 pub fn received(track: &track::Producer) {
 	track.received();
+}
+
+/// Declare the first group `track`'s live feed serves, as a subscriber session does on a
+/// SUBSCRIBE_START, for the tail and ranges benches.
+pub fn start_at(track: &mut track::Producer, key: u64) -> crate::Result<()> {
+	track.start_at(key)
 }
 
 /// `origin` as a session connected to the peer with hop id `peer` serves it, for the
@@ -1249,7 +1260,7 @@ impl LiteSample {
 			.unwrap(),
 			Self::Datagram => lite::Datagram {
 				subscribe: 3,
-				sequence: 1_234,
+				sequence: Some(1_234),
 				timestamp: 1_234_567_890,
 				payload: bytes::Bytes::new(),
 			}
@@ -1702,6 +1713,8 @@ pub fn path(data: &[u8]) -> bool {
 			|| s.contains("//")
 		{
 			Err(crate::path::Error::EmptySegment)
+		} else if escaped_segments(s).len() > Path::MAX_PARTS && !s.is_empty() {
+			Err(crate::path::Error::TooDeep)
 		} else {
 			Ok(())
 		};
@@ -1751,7 +1764,8 @@ pub fn path(data: &[u8]) -> bool {
 	match target.join(&base) {
 		Ok(joined) => assert!(joined.has_prefix(&target), "join escaped its base"),
 		Err(_) => assert!(
-			target.len() + 1 + base.len() > Path::MAX_BYTES,
+			target.len() + 1 + base.len() > Path::MAX_BYTES
+				|| target.parts().count() + base.parts().count() > Path::MAX_PARTS,
 			"a join within the limit failed"
 		),
 	}
@@ -2456,8 +2470,8 @@ mod tests {
 
 		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
 		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let entry = report
 			.traffic
 			.iter()

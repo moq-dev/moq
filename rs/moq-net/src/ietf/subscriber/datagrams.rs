@@ -56,7 +56,7 @@ impl kio::Task for Requested {
 			}
 			if request.poll_unused(waiter).is_ready() && request.close_unused() {
 				drop(state);
-				self.reject(Error::Cancel);
+				self.reject(Error::Stream(crate::StreamError::Cancel));
 				return Poll::Ready(());
 			}
 			request.priority()
@@ -84,7 +84,7 @@ impl kio::Task for Requested {
 }
 impl Drop for Requested {
 	fn drop(&mut self) {
-		self.reject(Error::Cancel);
+		self.reject(Error::Stream(crate::StreamError::Cancel));
 	}
 }
 
@@ -149,6 +149,6 @@ impl Shared {
 }
 impl Drop for Shared {
 	fn drop(&mut self) {
-		self.end(Err(Error::Cancel));
+		self.end(Err(Error::Stream(crate::StreamError::Cancel)));
 	}
 }

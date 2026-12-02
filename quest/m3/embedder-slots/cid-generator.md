@@ -1,8 +1,8 @@
-# [M] Composable CidGenerator across moq-quic, moq-tokio, moq-uring, and moq-relay
+# [M] Composable CidGenerator across kuic, moq-tokio, moq-uring, and moq-relay
 
 ## Goal
 
-`moq-quic` improves `ConnectionIdGenerator` into an ergonomic `CidGenerator`
+`kuic` improves `ConnectionIdGenerator` into an ergonomic `CidGenerator`
 trait (changing `generate_cid(&mut self)` to `generate_cid(&self)`, returning
 `bool` from `validate(&self, cid: ConnectionId)`, defaulting `cid_lifetime` to
 `None`, dropping the empty `InvalidCid` error struct and the
@@ -13,7 +13,7 @@ shard CID encoder), re-exported together with `ConnectionId` and
 Embedders can configure a per-listener `Arc<dyn CidGenerator>` or a per-worker
 `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback (receiving the
 0-based worker index plus `Some(member.shard())` with `(index, count,
-generations)` for relay-bound `moq-sock::shard` groups, including two-generation
+generations)` for relay-bound `kuic-sock::shard` groups, including two-generation
 handoff groups, and `None` for externally steered worker sockets) so a caller
 can wrap `RandomConnectionIdGenerator::set_shard` to observe every
 server-issued CID on single-socket tokio listeners, multi-worker tokio
@@ -28,21 +28,45 @@ greasing disabled on `io_uring`.
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ clean up `moq-quic`'s trait
+Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ clean up `kuic`'s trait
 directly and re-export it across `moq-tokio`, `moq-uring`, and `moq-relay`,
 covering both tokio and `io_uring` backends (rejected: wrapping behind a
 separate `moq-tokio`-only trait; exposing only a narrow shard config plus
 `on_cid` callback; leaving `&mut self` + `InvalidCid` + factory-closure
 boilerplate unchanged).
 
-- **Trait cleanup in `moq-quic` (`rs/moq-quic/src/cid_generator.rs`,
-  `rs/moq-quic/src/config/endpoint.rs`)**:
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10152](https://github.com/moq-dev/moq/issues/10152)): ✅ embedder-only relay
+inputs ride serde-skipped `Config` fields, read by the one
+`Relay::load(config)`, as `listen.implementation` already does (rejected: a
+separate embedder struct through `Relay::load_with(config, embed)`, which adds
+a second loader, a parallel path into each listener, and the `foo_with_x`
+shape the API rules discourage). The same rule covers pre-bound sockets in
+[external sockets](/quest/m3/embedder-slots/external-sockets.md).
+
+Resume from branch `quest/m3/embedder-slots/cid-generator` (closed draft
+[moq-dev/moq#10136](https://github.com/moq-dev/moq/pull/10136)), which
+implements this and awaits `/quest-review`. Kept from it:
+
+- The generator rides `listen::Config::cids` and `cluster::listen::Config::cids`,
+  never serialized or parsed, so one field reaches `server::Config.listen`,
+  the tokio workers, the `io_uring` workers, and `Relay::load(config)`.
+- One callback type, `moq_tokio::quic::Cids`, serves both the per-listener and
+  per-worker forms; a shared generator converts in through
+  `From<Arc<dyn CidGenerator>>`.
+- `moq-uring` takes the generator on `quic::endpoint::Config`, beside the other
+  endpoint-wide keys (`reset_secret`, `provider`).
+
+Scope:
+
+- **Trait cleanup in `kuic` (`rs/kuic/src/cid_generator.rs`,
+  `rs/kuic/src/config/endpoint.rs`)**:
   - Rename `ConnectionIdGenerator` -> `CidGenerator` and switch
     `generate_cid(&mut self) -> ConnectionId` to `generate_cid(&self) -> ConnectionId`
     so callers pass `Arc<dyn CidGenerator>` directly without
     `Arc<dyn Fn() -> Box<...>>` factory closures (delete the old
     `endpoint::CidGenerator` factory type alias in
-    `rs/moq-quic/src/config/endpoint.rs` so the trait name has no clash, and
+    `rs/kuic/src/config/endpoint.rs` so the trait name has no clash, and
     store `Option<Arc<dyn CidGenerator>>` on `EndpointConfig`).
   - Change `validate(&self, cid: ConnectionId) -> bool` and delete the empty
     `InvalidCid` struct.
@@ -51,22 +75,22 @@ boilerplate unchanged).
     `cid_len * 8`).
   - Keep `RandomConnectionIdGenerator::set_shard` / `set_generations` as the
     **single** shard CID implementation (no duplicate `ShardCid` encoder that
-    could drift from `moq-sock::shard`). Embedders wrap a configured
+    could drift from `kuic-sock::shard`). Embedders wrap a configured
     `RandomConnectionIdGenerator` inside their own `CidGenerator` impl to
     observe issued CIDs without duplicating shard encoding.
-  - Document the trait change in `rs/moq-quic/README.md` per `CONTRIBUTING.md`'s
+  - Document the trait change in `rs/kuic/README.md` per `CONTRIBUTING.md`'s
     fork policy.
 - **Re-exports and wiring**:
   - Re-export `CidGenerator`, `ConnectionId`, and `RandomConnectionIdGenerator`
     in `moq-tokio`, `moq-uring`, and `moq-relay`, and re-export
-    `moq_sock::shard::Shard` alongside the worker callback API so callers on
+    `kuic_sock::shard::Shard` alongside the worker callback API so callers on
     all platforms can name it cleanly.
-  - Allow `moq_tokio::server::Config`, `moq_uring::quic::server::Config`, and
-    `moq_relay::Relay` (for both `--listen` and `--cluster-listen`, and via one
-    per-worker callback `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` when
-    multi-worker tokio or `io_uring` workers are enabled) to accept a custom
-    generator.
-  - For relay-bound or handoff-adopted `moq-sock::shard` groups (`Workers::bind`
+  - Let `moq-tokio`, `moq-uring`, and `moq-relay` (for both `--listen` and
+    `--cluster-listen`, and via one per-worker callback
+    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` when multi-worker tokio
+    or `io_uring` workers are enabled) accept a custom generator through the
+    serde-skipped fields above.
+  - For relay-bound or handoff-adopted `kuic-sock::shard` groups (`Workers::bind`
     / `Workers::from_group` on tokio, and `crate::uring::Workers::bind` on
     `io_uring`), pass `(member.worker(), Some(member.shard()))` to the
     per-worker callback so the custom generator receives the exact `index`,
@@ -80,7 +104,7 @@ boilerplate unchanged).
     always rely on the QUIC fixed bit.
   - Refuse combining a custom `CidGenerator` with `listen.lb.id` with a loud
     configuration error so one source always owns CID generation.
-- **Release timing**: breaking API change to `moq-quic`'s
+- **Release timing**: breaking API change to `kuic`'s
   `ConnectionIdGenerator` trait (`m3` until the `0.22.0` cut, sorting into the
   next cycle's API-break phase per `/quest/README.md`; include the migration
   note in the PR's `## Impact`).
@@ -92,3 +116,7 @@ boilerplate unchanged).
   short-header packets to the owning worker without stateless resets, preserves
   `validate()` / `entropy_bits()`, keeps `grease_quic_bit` disabled on
   `io_uring`, and rejects conflicting `listen.lb.id` configuration.
+
+## Closes
+
+- [#10152](https://github.com/moq-dev/moq/issues/10152) - an embedder supplies each QUIC endpoint's CidGenerator

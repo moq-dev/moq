@@ -12,7 +12,7 @@ use crate::import::track::Written;
 /// QUIC stream) holds 100 ms, as [`Join`](crate::container::Join) says. The codec's packet loss
 /// concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 	/// How long each access unit plays, from the AudioSpecificConfig, or `None` for an object type
 	/// coding frames of another length.
 	frame: Option<moq_net::Timestamp>,
@@ -38,7 +38,7 @@ impl Import {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// The caller's config names the container; the writer is built from that same value so the
 		// wire cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&config)?;
+		let wire = crate::catalog::hang::Wire::try_from(&config)?;
 		let frame = config.description.as_deref().and_then(super::frame_duration);
 		// Build the writer before advertising the rendition: it is fallible (enrolling the track in
 		// the broadcast timeline can collide), and a rendition published for a track we then fail to
@@ -63,7 +63,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
 		self.track.finish()
 	}
 

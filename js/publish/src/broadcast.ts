@@ -5,11 +5,11 @@ import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { CatalogProducer, serveCatalog } from "./catalog";
-import { Order } from "./order";
-import { type Identity, identity, type Listing, Publication, type Slot } from "./publication";
-import type { Kind, Rendition } from "./rendition";
-import { makeRendition } from "./rendition-internal";
+import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { Order } from "./order.ts";
+import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
+import type { Kind, Rendition } from "./rendition.ts";
+import { makeRendition } from "./rendition-internal.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
@@ -381,7 +381,7 @@ export class Broadcast {
 		const name = effect.get(this.in.name);
 		if (Moq.Path.tryResolve(name, path) === undefined) {
 			console.warn(
-				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name}`,
+				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name} or exceeds the path limits`,
 			);
 			return;
 		}

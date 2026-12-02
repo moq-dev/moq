@@ -46,44 +46,18 @@ impl Producer {
 	/// [`Error::Exhausted`](crate::Error::Exhausted), [`Error::Oversize`](crate::Error::Oversize),
 	/// or a net error.
 	pub fn append_group(&mut self, timestamp: Timestamp, plaintext: &[u8]) -> Result<group::Producer> {
-		self.open(timestamp, plaintext, |track, timestamp, payload| {
-			track.append_group(timestamp, payload)
-		})
-	}
-
-	/// Start a group with `plaintext` as its first frame at `timestamp`, which is where the group
-	/// starts, as [`moq_net::track::Producer::create_group`] does. The start must be above every
-	/// start this name allocated under the generation.
-	///
-	/// # Errors
-	///
-	/// As [`Self::append_group`].
-	pub fn create_group(&mut self, timestamp: Timestamp, plaintext: &[u8]) -> Result<group::Producer> {
-		self.open(timestamp, plaintext, |track, timestamp, payload| {
-			track.create_group(timestamp, payload)
-		})
-	}
-
-	/// Allocate the start at `timestamp`, encrypt frame 0 there, and create the group with `create`.
-	///
-	/// Refusals before encryption allocate nothing. Once frame 0 is encrypted its identity is
-	/// spent, so the start stays allocated even when the net group is refused: a retry never
-	/// repeats a nonce with different bytes.
-	fn open(
-		&mut self,
-		timestamp: Timestamp,
-		plaintext: &[u8],
-		create: impl FnOnce(&moq_net::track::Producer, Timestamp, bytes::Bytes) -> moq_net::Result<moq_net::group::Producer>,
-	) -> Result<group::Producer> {
 		let timestamp = self.inner.info().rescale(timestamp)?;
 		let key = &self.claim.key;
 		let inner = &self.inner;
+		// Refusals before encryption allocate nothing. Once frame 0 is encrypted its identity is
+		// spent, so the start stays allocated even when the net group is refused: a retry never
+		// repeats a nonce with different bytes.
 		let (_, created) = self.claim.allocate(Some(timestamp.value()), |start| {
 			let payload = key
 				.lock()
 				.expect("track key")
 				.protect(start, 0, plaintext, MAX_GROUPED_PAYLOAD)?;
-			Ok(create(inner, timestamp, payload))
+			Ok(inner.append_group(moq_net::frame::Frame::new(timestamp, payload)))
 		})?;
 		Ok(self.group(created?))
 	}
@@ -108,7 +82,7 @@ impl Producer {
 	///
 	/// A net error if the track is already closed.
 	pub fn abort(self) -> Result<()> {
-		self.inner.abort(moq_net::Error::Cancel)?;
+		self.inner.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))?;
 		Ok(())
 	}
 }

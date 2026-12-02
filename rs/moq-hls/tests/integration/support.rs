@@ -49,7 +49,7 @@ impl Pair {
 					.connect(kio::clock::now(), client_transport)
 					.await
 					.expect("client session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
@@ -57,7 +57,7 @@ impl Pair {
 					.accept(kio::clock::now(), server_transport)
 					.await
 					.expect("server session");
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -82,7 +82,7 @@ impl Pair {
 
 fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {
 	let (origin, driver) = moq_net::origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	origin
 }
 
@@ -94,9 +94,9 @@ pub struct Publisher {
 	/// The catalog.
 	pub catalog: moq_mux::catalog::Producer,
 	/// The media track, until [`Self::finish`].
-	pub media: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>,
+	pub media: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
 	/// The media track once [`Self::finish`] ended it.
-	pub finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>,
+	pub finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
 }
 
 impl Publisher {
@@ -110,7 +110,7 @@ impl Publisher {
 		let media = reserved
 			.video(
 				track,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 				video_config(),
 			)
 			.expect("rendition");

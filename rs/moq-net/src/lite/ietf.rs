@@ -735,12 +735,12 @@ pub(crate) async fn test_hop(
 	let (client, server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	);
@@ -758,6 +758,7 @@ pub(crate) async fn test_hop(
 mod hop_tests {
 	use super::*;
 	use crate::Timescale;
+	use crate::frame::Frame;
 	use crate::{Timestamp, frame, model::ProduceTest, track};
 	use std::time::Duration;
 
@@ -1085,7 +1086,7 @@ mod hop_tests {
 		let info = kio::clock::timeout(TIMEOUT, copy.info()).await.unwrap().unwrap();
 		assert!(info.properties.is_none());
 
-		let mut group = track.append_group(ts(5), b"key".to_vec()).unwrap();
+		let mut group = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
 		let mut received = recv(&mut subscriber).await;
 		let frame = next(&mut received).await.unwrap();
 		assert_eq!(
@@ -1093,7 +1094,7 @@ mod hop_tests {
 			(ts(5), &b"key"[..])
 		);
 		assert!(frame.fields.is_none() && received.wire().is_none());
-		group.write_frame(ts(6), b"delta".to_vec()).unwrap();
+		group.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		group.finish().unwrap();
 		let frame = next(&mut received).await.unwrap();
 		assert_eq!(
@@ -1116,8 +1117,8 @@ mod hop_tests {
 			.broadcast()
 			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
 			.unwrap();
-		let mut first = track.create_group(ts(5), b"key".to_vec()).unwrap();
-		first.write_frame(ts(6), b"delta".to_vec()).unwrap();
+		let mut first = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		first.finish().unwrap();
 		let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
 		let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1153,7 +1154,7 @@ mod hop_tests {
 				..track::Info::timed()
 			};
 			let track = broadcast.broadcast().create_track("video", info).unwrap();
-			let head = track.create_group(ts(100), b"frame".to_vec()).unwrap();
+			let head = track.append_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 			head.finish().unwrap();
 			let (downstream, sessions) = test_hop(&upstream, "room", offer).await;
 			let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1195,7 +1196,7 @@ mod hop_tests {
 					.await
 					.unwrap()
 					.unwrap();
-			let group = track.create_group(ts(150), b"frame".to_vec()).unwrap();
+			let group = track.append_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
 			group.finish().unwrap();
 			let mut received = recv(&mut subscriber).await;
 			assert_eq!(received.start, 150);
@@ -1204,9 +1205,9 @@ mod hop_tests {
 			assert_eq!(&frame.payload.contiguous(0)[..], b"frame");
 			assert!(next(&mut received).await.is_none());
 			// Provenance exempts nothing from the rewind check.
-			let mut rewound = track.create_group(ts(200), b"frame".to_vec()).unwrap();
+			let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
-				rewound.write_frame(ts(50), b"frame".to_vec()),
+				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
 				Err(crate::Error::TimestampMismatch)
 			));
 			drop(sessions);
@@ -1228,8 +1229,8 @@ mod hop_tests {
 		assert_eq!(subscriber.info().compression, crate::track::Compression::Deflate);
 
 		let payload = |n: u8| vec![n; 300];
-		let mut group = track.append_group(ts(5), payload(1)).unwrap();
-		group.write_frame(ts(6), payload(2)).unwrap();
+		let mut group = track.append_group(Frame::new(ts(5), payload(1))).unwrap();
+		group.write_frame(Frame::new(ts(6), payload(2))).unwrap();
 		group.finish().unwrap();
 		let mut received = recv(&mut subscriber).await;
 		for (millis, n) in [(5, 1), (6, 2)] {

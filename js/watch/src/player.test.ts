@@ -2,12 +2,12 @@ import { expect, mock, test } from "bun:test";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Signal } from "@moq/signals";
-import { stubSupport } from "./webcodecs.test-util";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 // Bun does not run Vite's worklet loader; these tests never create an AudioContext.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
 
-const { Player } = await import("./player");
+const { Player } = await import("./player.ts");
 
 async function flush() {
 	for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -20,7 +20,7 @@ test("Player refuses the renamed reload, announced, and buffer inputs", () => {
 });
 
 test("Player links to a shared sync through its catalog clock, and plays alone without one", async () => {
-	const { Sync } = await import("./sync");
+	const { Sync } = await import("./sync.ts");
 	const group = new Sync();
 	const clock = { wall: Catalog.u53(1_000_000), timescale: 1_000_000 };
 	const timed = new Player({ catalogFormat: "manual", catalog: { sync: { clock } }, sync: group });

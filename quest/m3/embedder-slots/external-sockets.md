@@ -39,23 +39,23 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `quic: crate::quic::Config` settings field), serving the caller's socket
     for single-socket QUIC when set (including for `--cluster-listen`).
   - Keep `moq_tokio::worker::Workers` and `Group` (and their existing
-    infallible `sockets(&self) -> &moq_sock::shard::Bound` accessors at
-    `rs/moq-tokio/src/worker/group.rs:168,315`) unchanged for relay-managed
-    `moq-sock::shard` groups. Add a distinct additive worker group type
+    infallible `sockets(&self) -> &kuic_sock::shard::Bound` accessors at
+    `rs/moq-tokio/src/worker/group.rs`) unchanged for relay-managed
+    `kuic-sock::shard` groups. Add a distinct additive worker group type
     (for example `ExternalWorkers` / `ExternalGroup` on Linux) sharing the
     internal `Worker` / `Member` / `Spawner` serving machinery to accept
     caller-supplied `Vec<std::net::UdpSocket>` paired with the per-worker
     `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback from
     `cid-generator.md` (invoked with `(worker_index, None)`; fail loud if the
     vector is empty, if sockets do not share one local address, or if no
-    generator is supplied) in place of calling `moq_sock::shard::bind`.
+    generator is supplied) in place of calling `kuic_sock::shard::bind`.
 - **`moq-uring` and `rs/moq-relay/src/uring.rs`**:
   - Allow `io_uring` relay workers to accept caller-supplied
     `Vec<std::net::UdpSocket>` from the shared socket source paired with the
     same per-worker `CidGenerator` callback (invoked with `(worker_index, None)`;
     fail loud if empty, if sockets do not share one local address, or if no
     generator is supplied, and set `grease_quic_bit = false`) in place of
-    binding a `moq_sock::shard` group itself.
+    binding a `kuic_sock::shard` group itself.
   - When external `io_uring` worker sockets are supplied, resolve the group's
     local address from those pre-bound sockets before checking `listen.bind`,
     so both `Config::check_runtime` (`rs/moq-relay/src/config.rs:416`) and
@@ -65,13 +65,20 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `io_uring` workers.
 - **`moq-relay` (`rs/moq-relay/src/handoff.rs`, `rs/moq-relay/src/relay.rs`,
   `rs/moq-relay/src/config.rs`, `rs/moq-relay/src/runtime.rs`)**:
-  - Add an additive `#[non_exhaustive]` `Sockets` input struct (default empty)
-    with optional fields for `quic` (single `UdpSocket` or Linux worker
-    `Vec<UdpSocket>`), `cluster` (`UdpSocket`), `web_https` (`TcpListener`),
-    `web_http` (`TcpListener`), `tcp` (`TcpListener`), `unix` (`UnixListener`
-    on Unix), and `internal` (`TcpListener`), and
-    `Relay::load_with_sockets(config, sockets)` (leaving `Relay::load(config)`
-    and `runtime::Config::workers: Workers` unchanged and additive).
+  - Carry each pre-bound socket in an additive serde-skipped field beside its
+    listener's config, as `listen.cids` carries the generator: `quic` (single
+    `UdpSocket` or Linux worker `Vec<UdpSocket>`), `cluster` (`UdpSocket`),
+    `web_https` (`TcpListener`), `web_http` (`TcpListener`), `tcp`
+    (`TcpListener`), `unix` (`UnixListener` on Unix), and `internal`
+    (`TcpListener`), all read by the one `Relay::load(config)`, leaving
+    `runtime::Config::workers: Workers` unchanged. Decided 2026-12-01
+    (maintainer, /quest-import of
+    [#10152](https://github.com/moq-dev/moq/issues/10152)): ✅ serde-skipped
+    `Config` fields (rejected: a `Sockets` struct passed to
+    `Relay::load_with_sockets(config, sockets)`; see
+    [cid-generator](/quest/m3/embedder-slots/cid-generator.md)). Sockets are
+    not `Clone` while `listen::Config` is, so each field needs a cloneable
+    wrapper, such as a take-once handle; one left unconsumed still fails loud.
   - Unify socket sourcing inside `crate::handoff::Sockets` by adding an
     embedder-supplied source alongside the existing predecessor-handoff source,
     plus `Role::Cluster` and `Sockets::udp(role)` so single-socket QUIC and
@@ -82,7 +89,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
       `config.handoff.socket.is_some()` while any external socket is supplied,
       fail loud before opening the handoff socket).
     - Unlike predecessor handoff (which is Linux-only, exports cloned fds for a
-      successor, attaches `moq-sock::shard` steering, and silently drops
+      successor, attaches `kuic-sock::shard` steering, and silently drops
       unconsumed predecessor sockets across config changes), the external
       source works cross-platform for single-socket UDP, TCP, and Unix
       listeners (with worker vectors Linux-only), skips fd exports and shard
@@ -94,7 +101,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     semantics rather than requiring an explicit bind field:
     - **QUIC worker vector** (`Role::Quic` with `Vec<UdpSocket>`): enabled
       under the effective worker configuration (both tokio workers, where
-      `materialize_bind` in `rs/moq-tokio/src/worker/group.rs:249` serves QUIC
+      `materialize_bind` in `rs/moq-tokio/src/worker/group.rs` serves QUIC
       even when `listen.bind == None` alongside a TCP or Unix bind, and
       `io_uring` workers, where the supplied sockets supply the local address
       even when `listen.bind == None`).
@@ -122,7 +129,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 - **Release timing**: although this quest's own public API additions are
   additive (`Relay::load(config)`, `runtime::Config::workers: Workers`, and
   `Workers::sockets()` / `Group::sockets()` stay unchanged), it requires
-  `cid-generator.md`, which breaks `moq_quic::ConnectionIdGenerator`. Schedule
+  `cid-generator.md`, which breaks `kuic::ConnectionIdGenerator`. Schedule
   both quests in the post-cut API-break phase (`m2` after the `0.22.0` cut) so
   the re-sort never places this quest in `m1` with an `m2` prerequisite (per
   `/quest/README.md`).

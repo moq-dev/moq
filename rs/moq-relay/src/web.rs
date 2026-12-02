@@ -1120,11 +1120,7 @@ async fn serve_fetch(
 			Ok(group) => group,
 			// A miss upstream arrives as the stream reset that refused the FETCH. A group past
 			// the track's max age is gone, so it is a miss too.
-			Err(
-				moq_net::Error::NotFound
-				| moq_net::Error::Old
-				| moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Old),
-			) => {
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Old)) => {
 				return Err(StatusCode::NOT_FOUND);
 			}
 			Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1217,6 +1213,7 @@ impl IntoResponse for ServeGroup {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// A listen config with `timeout`, where `None` waits forever.
 	fn listen(timeout: Option<std::time::Duration>) -> moq_tokio::listen::Config {
@@ -1278,10 +1275,10 @@ mod tests {
 			.unwrap();
 		const PAYLOAD: &[u8] = b"<!doctype html><script>alert(1)</script>";
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				PAYLOAD,
-			)
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let mut refused = Builder::new(
@@ -1470,7 +1467,7 @@ mod tests {
 		decider.await.unwrap();
 
 		let mut report = Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		let [entry] = report.sessions.as_slice() else {
 			panic!("expected one attributed entry: {:?}", report.sessions);
 		};
@@ -1522,10 +1519,10 @@ mod tests {
 			)
 			.unwrap();
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				b"hello".as_ref(),
-			)
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let state = Builder::new(auth, cluster, certificates, Config::default())
@@ -1584,7 +1581,7 @@ mod tests {
 		}
 		let _leases = decider.await.unwrap();
 		let mut report = Report::default();
-		state.cluster.stats.report(&mut report, moq_net::time::Instant::now());
+		state.cluster.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 2);
 		assert_eq!(report.sessions.len(), 2);
 		for label in ["first", "second"] {
@@ -1640,7 +1637,10 @@ mod tests {
 		// edge: past the 500ms max age, so it is no longer served.
 		for millis in [0, 1000, 2000] {
 			let group = track
-				.append_group(moq_net::Timestamp::from_millis(millis).unwrap(), b"frame".as_ref())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(millis).unwrap(),
+					b"frame".as_ref(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2183,7 +2183,7 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url.clone());
-			kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+			kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 		};
 		let mut https_ca = moq_tokio::tls::Connect::default();
 		https_ca.root = vec![ca.clone()];
@@ -2266,7 +2266,7 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone());
 			async move {
-				kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+				kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 					.await
 					.expect("the tls:// dial timed out")
 			}
@@ -3001,10 +3001,10 @@ mod tests {
 			let (session, driver) = moq_net::Client::new()
 				.with_versions("moq-lite-06".parse::<moq_net::Version>().unwrap().into())
 				.with_publisher(origin.consume())
-				.connect(moq_net::time::Instant::now(), transport)
+				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		}
 
@@ -3031,7 +3031,7 @@ mod tests {
 					let draining = session.draining();
 					let goaway = socket_step(kio::wait(|waiter| draining.poll(waiter))).await.unwrap();
 					assert_eq!(goaway.uri(), "");
-					session.abort(moq_net::Error::Cancel);
+					session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 					socket_step(web.running).await.unwrap().unwrap();
 				}
 			}
@@ -3078,7 +3078,7 @@ mod tests {
 				.with_no_client_auth();
 			client.alpn_protocols = vec![b"h2".to_vec()];
 			let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-			let admission = moq_net::server::Admission::default();
+			let admission = moq_tokio::server::Admission::default();
 			let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 			let addr = bound.local_addr().unwrap();
 			let listener =
@@ -3141,7 +3141,7 @@ mod tests {
 			let draining = session.draining();
 			let goaway = socket_step(kio::wait(|waiter| draining.poll(waiter))).await;
 			assert_eq!(goaway.unwrap().uri(), "");
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			socket_step(web.running).await.unwrap().unwrap();
 		}
 

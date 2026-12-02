@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { u53 } from "@moq/hang/catalog";
 import * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
-import { toHang } from "./msf";
+import { toHang } from "./msf.ts";
 
 test("copies delay onto the hang rendition", () => {
 	const catalog: Msf.Catalog = {
@@ -215,6 +215,18 @@ test("custom roles map only when the codec identifies text", () => {
 	}
 	const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec: "utf8" }] });
 	expect(text.text?.renditions.text?.role).toBe("commentary");
+});
+
+test("a track without a role, or with the audiodescription or signlanguage role, is no rendition", () => {
+	const catalog = toHang({
+		tracks: [
+			{ name: "plain", packaging: "legacy", codec: "avc1.640028", width: 1280, height: 720 },
+			{ name: "audio-only", packaging: "legacy", codec: "opus", samplerate: 48000 },
+			{ name: "described", packaging: "legacy", role: "audiodescription", codec: "vtt" },
+			{ name: "signed", packaging: "legacy", role: "signlanguage", codec: "vtt" },
+		],
+	});
+	expect(catalog).toEqual({});
 });
 
 test("unsupported optional text packaging keeps playable audio and video", () => {

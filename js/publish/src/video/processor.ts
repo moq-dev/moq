@@ -1,10 +1,10 @@
 import { Duration, Instant, now } from "@moq/clock";
-import { hosted } from "../assets";
-import * as MediaClock from "../media-clock";
-import type { FromWorker, ToWorker } from "./capture-worker";
+import { hosted } from "../assets.ts";
+import * as MediaClock from "../media-clock.ts";
+import type { FromWorker, ToWorker } from "./capture-worker.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorker from "./capture-worker.ts?worklet";
-import type { StreamTrack } from "./types";
+import type { StreamTrack } from "./types.ts";
 
 /**
  * Turns a camera track into a stream of frames, using the best pipeline the engine has.

@@ -13,6 +13,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -73,8 +74,8 @@ async fn dial(
 }
 
 fn kill(pair: MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 fn payload(group: u64, frame: u64) -> Vec<u8> {
@@ -212,10 +213,15 @@ impl Topology {
 	fn group(&mut self) -> Vec<(u64, Vec<u8>)> {
 		let key = self.key;
 		self.key += 1;
-		let mut group = self.track.append_group(timestamp(key, 0), payload(key, 0)).unwrap();
+		let mut group = self
+			.track
+			.append_group(Frame::new(timestamp(key, 0), payload(key, 0)))
+			.unwrap();
 		let mut written = vec![(group.start, payload(key, 0))];
 		for frame in 1..FRAMES {
-			group.write_frame(timestamp(key, frame), payload(key, frame)).unwrap();
+			group
+				.write_frame(Frame::new(timestamp(key, frame), payload(key, frame)))
+				.unwrap();
 			written.push((group.start, payload(key, frame)));
 		}
 		group.finish().unwrap();

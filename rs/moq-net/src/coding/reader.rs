@@ -36,6 +36,15 @@ pub struct Reader<S: RecvStream, V> {
 	/// too, judging the next frame by this one.
 	frame: u64,
 	stats: crate::stats::Session,
+	/// Whether the transport evicted the stream here: the error it read is this side's
+	/// decision, not a code the peer reset it with.
+	evicted: bool,
+}
+
+/// Read a transport failure as an [`Error`], noting when it was this side's eviction.
+fn read_error<V: StreamCodes, E: crate::transport::Error>(version: &V, evicted: &mut bool, err: E) -> Error {
+	*evicted |= err.close_kind() == crate::transport::CloseKind::Evicted;
+	version.transport_error(err)
 }
 
 /// How much payload may pile up behind a parked consumer before
@@ -163,7 +172,14 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			unreleased: 0,
 			frame: 0,
 			stats: Default::default(),
+			evicted: false,
 		}
+	}
+
+	/// Whether the transport evicted this stream, so its error is this side's decision rather
+	/// than the peer's reset.
+	pub(crate) fn evicted(&self) -> bool {
+		self.evicted
 	}
 
 	pub(crate) fn with_stats(mut self, stats: &crate::stats::Session) -> Self {
@@ -178,10 +194,10 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 
 	/// Poll the stream for a lease of at least `want` bytes.
 	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<S::Lease<'_>, Error>> {
-		let version = &self.version;
+		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_lease(waiter, want)
-			.map_err(|err| version.transport_error(err))
+			.map_err(|err| read_error(version, evicted, err))
 	}
 
 	/// Poll `decode` against the leased bytes, leasing more until it stops coming up
@@ -224,9 +240,9 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		let form = self.version.into();
 		loop {
 			let want = self.want.max(1);
-			let version = &self.version;
+			let (version, evicted) = (&self.version, &mut self.evicted);
 			let mut lease = ready!(self.stream.poll_lease(waiter, want))
-				.map_err(|err| Fault::Reset(version.transport_error(err)))?;
+				.map_err(|err| Fault::Reset(read_error(version, evicted, err)))?;
 
 			// Decode against the first chunk, or a copy of as much as the last attempt needed
 			// when that spans chunks. Only a message cut across chunks pays for the copy.
@@ -443,10 +459,10 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	/// Its credit returns as it is read.
 	pub fn poll_read_chunk(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Error>> {
 		self.want = 0;
-		let version = &self.version;
+		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_read_chunk(waiter, max)
-			.map_err(|err| version.transport_error(err))
+			.map_err(|err| read_error(version, evicted, err))
 	}
 
 	/// Poll until the stream finishes, discarding everything on it. Reading rather than
@@ -510,10 +526,10 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			let mut lease = match match paced {
 				// The stream alone, so `unreleased` can count while the lease is out.
 				Poll::Ready(Ok(())) => {
-					let version = &self.version;
+					let (version, evicted) = (&self.version, &mut self.evicted);
 					self.stream
 						.poll_lease(waiter, frame.remaining().min(1))
-						.map_err(|err| version.transport_error(err))
+						.map_err(|err| read_error(version, evicted, err))
 				}
 				Poll::Ready(Err(err)) => break Err(err),
 				Poll::Pending => Poll::Pending,
@@ -644,7 +660,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			}
 			Poll::Pending if self.stream.pause() => {
 				let err = ready!(self.stream.poll_reset(waiter));
-				Poll::Ready(Err(self.version.transport_error(err)))
+				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, err)))
 			}
 			Poll::Pending => Poll::Ready(Ok(())),
 		}
@@ -699,7 +715,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	/// still ends it. See [`RecvStream::poll_reset`].
 	pub(crate) fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let err = ready!(self.stream.poll_reset(waiter));
-		Poll::Ready(self.version.transport_error(err))
+		Poll::Ready(read_error(&self.version, &mut self.evicted, err))
 	}
 
 	/// Rank the stream for eviction under receive pressure. See [`RecvStream::set_priority`].
@@ -731,12 +747,14 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			unreleased: self.unreleased,
 			frame: self.frame,
 			stats: self.stats,
+			evicted: self.evicted,
 		}
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use crate::frame::Frame;
 	use std::{collections::VecDeque, sync::Arc};
 
 	use futures::FutureExt;
@@ -894,9 +912,12 @@ mod tests {
 		const VERSION: crate::lite::Version = crate::lite::Version::Lite05;
 
 		for (err, expected) in [
-			(Error::Cancel, StreamError::Cancel.to_code()),
+			(Error::Stream(StreamError::Cancel), StreamError::Cancel.to_code()),
 			(Error::Lagged, StreamError::TooFarBehind.to_code()),
-			(Error::Unauthorized, StreamError::Unauthorized.to_code()),
+			(
+				Error::Stream(StreamError::Unauthorized),
+				StreamError::Unauthorized.to_code(),
+			),
 		] {
 			let mut reader = stop_log(VERSION);
 			reader.abort(&err);
@@ -917,10 +938,10 @@ mod tests {
 	#[test]
 	fn abort_stops_with_the_negotiated_protocols_code() {
 		let mut lite = stop_log(crate::lite::Version::Lite05);
-		lite.abort(&Error::Old);
+		lite.abort(&Error::Stream(StreamError::Old));
 
 		let mut ietf = stop_log(crate::ietf::Version::Draft22);
-		ietf.abort(&Error::Old);
+		ietf.abort(&Error::Stream(StreamError::Old));
 
 		assert_eq!(lite.stream.get_ref().stops, vec![StreamError::Old.to_code()]);
 		assert_eq!(ietf.stream.get_ref().stops, vec![crate::ietf::error::INTERNAL_ERROR]);
@@ -1025,6 +1046,49 @@ mod tests {
 			Poll::Ready(Ok(lease)) => lease.remaining(),
 			_ => panic!("a lease of nothing never waits"),
 		}
+	}
+
+	/// A peer's EVICTED reset and the transport evicting the stream here read as the same
+	/// error, but only the local eviction marks the reader, so its group is not taken for
+	/// the peer's.
+	#[test]
+	fn only_a_local_eviction_marks_the_reader() {
+		#[derive(Debug, thiserror::Error)]
+		#[error("closed")]
+		struct Closed {
+			kind: crate::transport::CloseKind,
+			stream: Option<u32>,
+		}
+
+		impl crate::transport::Error for Closed {
+			fn session_error(&self) -> Option<(u32, String)> {
+				None
+			}
+			fn stream_error(&self) -> Option<u32> {
+				self.stream
+			}
+			fn close_kind(&self) -> crate::transport::CloseKind {
+				self.kind
+			}
+		}
+
+		let version = crate::lite::Version::Lite05;
+		let mut evicted = false;
+		let peer = Closed {
+			kind: crate::transport::CloseKind::Transport,
+			stream: Some(crate::StreamError::Evicted.to_code()),
+		};
+		let err = read_error(&version, &mut evicted, peer);
+		assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
+		assert!(!evicted, "a peer's reset is not this side's eviction");
+
+		let local = Closed {
+			kind: crate::transport::CloseKind::Evicted,
+			stream: None,
+		};
+		let err = read_error(&version, &mut evicted, local);
+		assert!(matches!(err, Error::Stream(crate::StreamError::Evicted)), "{err:?}");
+		assert!(evicted);
 	}
 
 	/// A message cut across chunks decodes from a copy, waiting for exactly what its
@@ -1199,7 +1263,9 @@ mod tests {
 		let idle = group.consume();
 		let payload = Bytes::from(vec![0u8; 1 << 20]);
 		for _ in 0..17 {
-			group.write_frame(crate::Timestamp::ZERO, payload.clone()).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::ZERO, payload.clone()))
+				.unwrap();
 		}
 		(group, idle)
 	}
@@ -1532,7 +1598,7 @@ mod tests {
 		let mut group = crate::group::Info { start: 0 }.produce();
 		let _idle = group.consume();
 		group
-			.write_frame(crate::Timestamp::ZERO, Bytes::from_static(b"x"))
+			.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"x")))
 			.unwrap();
 		let mut frame = group
 			.create_frame(crate::frame::Info {

@@ -171,8 +171,8 @@ impl Config {
 	///
 	/// Returns a no-op producer when [`Self::enabled`] is false, so
 	/// [`Cluster::new`](crate::cluster::Cluster::new) can build one unconditionally,
-	/// keep the producer, and run the publisher on its driver. Fails on a zero
-	/// interval.
+	/// keep the producer, and run the publisher on its driver. Fails on an interval
+	/// under 1 ms.
 	pub(crate) fn build(
 		&self,
 		origin: origin::Producer,
@@ -183,7 +183,10 @@ impl Config {
 		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();
 		// Checked here too, so the error names the config key.
-		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
+		anyhow::ensure!(
+			interval.is_none_or(|interval| interval >= Duration::from_millis(1)),
+			"stats.interval must be at least 1ms"
+		);
 		let node = self
 			.node
 			.as_deref()

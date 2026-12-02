@@ -3,7 +3,7 @@
 
 import { type Instant, now, sleepUntil } from "@moq/clock";
 import { type GetPromise, type Getter, race, Signal } from "@moq/signals";
-import { NotFound, StreamCode, toStreamCode } from "../error.ts";
+import { NotFound } from "../error.ts";
 import { fillChanged, wantedRuns } from "../fill.ts";
 import { hooks, insertRun, type Run, removeRun, runGaps, subtractRuns } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
@@ -16,16 +16,22 @@ import { hasRanges, type Version } from "./version.ts";
 const NO_PRIORITY = -128;
 
 /**
- * Why the subscription that asked for groups will not deliver them.
+ * Why the subscription that asked for groups will not deliver them, and the error a reader asking
+ * for them gets. Mirrors the Rust `Refusal`.
  *
- * `lost` when the source no longer has them, which the track records so no reader asks again:
- * only a genuine miss its publisher named. Anything else answers only the fills owing them now,
- * since another request may still get them: a stale drop judges a budget, and a range starting
- * past them is the subscriber's own choice.
+ * - `lost`: the source can never have them, past the track's end, which the track records so no
+ *   reader asks again.
+ * - `stale`: judged stale under a budget (a SUBSCRIBE_OLD, or any drop before lite-07).
+ * - `scoped`: a lite-07 SUBSCRIBE_DROP, the subscription's alone.
+ * - `passing`: not delivered on this subscription, which says nothing of the source.
+ *
+ * A fill that asked for `stale` or `scoped` groups is recovered once, since another request may
+ * still get them. Anything but `lost` answers only the fills owing them now. A SUBSCRIBE_SKIP's
+ * groups are `passing`: the skip the track records answers the fills owing them first.
  */
 export interface Refusal {
+	kind: "lost" | "stale" | "scoped" | "passing";
 	error: Error;
-	lost: boolean;
 }
 
 /** Groups a subscription refused, and why. */
@@ -33,14 +39,24 @@ export interface Refused extends Run {
 	refusal: Refusal;
 }
 
-/** The publisher gave the groups up with `error`: lost only when it never had them. */
+/** The source does not have the groups, as past the track's end: lost, so the track records it. */
 export function dropped(error: Error): Refusal {
-	return { error, lost: toStreamCode(error) === StreamCode.NotFound };
+	return { kind: "lost", error };
 }
 
 /** Not delivered on this subscription, which says nothing of the source. */
 export function passing(error: Error): Refusal {
-	return { error, lost: false };
+	return { kind: "passing", error };
+}
+
+/** Judged stale, so an asked fill is recovered once. */
+export function stale(error: Error): Refusal {
+	return { kind: "stale", error };
+}
+
+/** Dropped by a lite-07 subscription alone, so an asked fill is recovered once. */
+export function scoped(error: Error): Refusal {
+	return { kind: "scoped", error };
 }
 
 /** `runs` with `[start, end)` refused by `refusal` instead, so a repeated refusal costs nothing. */
@@ -59,11 +75,6 @@ export interface RecoveryHandle {
 	/** Resolves once it is over, with the groups it refused. */
 	done: Promise<Refused[]>;
 	/**
-	 * TEMPORARY MIGRATION, delete at the next version cut with the Rust `Recovery::walk`: once it
-	 * is over, the keys it stalled on, which FETCH asks a key at a time instead.
-	 */
-	walk(): Run[];
-	/**
 	 * The groups it refused since the last call, each handed over once, which answer the fills
 	 * owing them before it is over. Its {@link done} resolves with only those never taken.
 	 */
@@ -81,8 +92,6 @@ export interface RecoveryHandle {
 class Recovery {
 	readonly handle: RecoveryHandle;
 	refused?: Refused[];
-	// TEMPORARY MIGRATION, see `RecoveryHandle.walk`.
-	walk: Run[] = [];
 	// The groups it refused and handed over, which it no longer covers, so a later request for
 	// them asks again rather than waiting on its other streams.
 	readonly released: Run[] = [];
@@ -91,7 +100,6 @@ class Recovery {
 	constructor(handle: RecoveryHandle, ended: () => void) {
 		this.handle = handle;
 		void handle.done.then((refused) => {
-			this.walk = handle.walk();
 			this.refused = refused;
 			ended();
 		});
@@ -163,10 +171,6 @@ export class RangeFills {
 	// Groups recovered once already, which a second stale drop refuses.
 	#recovered: Run[] = [];
 	#recoveries = new Set<Recovery>();
-	// TEMPORARY MIGRATION, see `RecoveryHandle.walk`: fills handed back to FETCH, and how many of
-	// those taken are still being fetched.
-	#walking: track.FillGroups[] = [];
-	#walksOut = 0;
 	#closed = false;
 
 	/** The fills of `copy`, whose upstream speaks `version`, each recovery opened by `recover`. */
@@ -181,24 +185,9 @@ export class RangeFills {
 		return this.#held.length === 0 && this.ask.groups.length === 0 && this.#recoveries.size === 0;
 	}
 
-	/**
-	 * TEMPORARY MIGRATION, see `RecoveryHandle.walk`: take the fills a stalled recovery handed back,
-	 * each counted as recovering until {@link walked} reports it fetched.
-	 */
-	takeWalks(): track.FillGroups[] {
-		this.#walksOut += this.#walking.length;
-		return this.#walking.splice(0);
-	}
-
-	/** TEMPORARY MIGRATION, see {@link takeWalks}: a fill taken from it was fetched. */
-	walked(): void {
-		this.#walksOut--;
-		this.#bump();
-	}
-
-	/** Whether a recovery, or a fill one handed to FETCH, is still out. */
+	/** Whether a recovery is still out. */
 	get recovering(): boolean {
-		return this.#recoveries.size > 0 || this.#walksOut > 0;
+		return this.#recoveries.size > 0;
 	}
 
 	push(fill: track.FillGroups): void {
@@ -207,13 +196,13 @@ export class RangeFills {
 	}
 
 	/**
-	 * The subscription will not deliver `[start, end)`: a fill owing one is refused with `error`,
-	 * or recovered once when it was dropped as stale.
+	 * The subscription will not deliver `[start, end)`: a fill owing one is answered with `refusal`,
+	 * or recovered once first when the refusal says another request may still get it.
 	 */
-	refuse(start: bigint, end: bigint, error: Error): void {
+	refuse(start: bigint, end: bigint, refusal: Refusal): void {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped before it.
 		for (const run of clip(this.ask.groups, start, end)) {
-			if (toStreamCode(error) === StreamCode.Old) {
+			if (refusal.kind === "stale" || refusal.kind === "scoped") {
 				const done = clip(this.#recovered, run.start, run.end);
 				for (const fresh of runGaps(done, run.start, run.end))
 					insertRun(this.#toRecover, fresh.start, fresh.end);
@@ -221,10 +210,10 @@ export class RangeFills {
 				// recovery still out asks for it, whose answer it waits on.
 				for (const again of done)
 					for (const stands of runGaps(this.#recovering, again.start, again.end))
-						this.#setRefused(stands.start, stands.end, dropped(error));
+						this.#setRefused(stands.start, stands.end, refusal);
 				continue;
 			}
-			this.#setRefused(run.start, run.end, dropped(error));
+			this.#setRefused(run.start, run.end, refusal);
 		}
 		this.#bump();
 	}
@@ -273,12 +262,10 @@ export class RangeFills {
 			this.#recoveries.add(new Recovery(this.#recover(run, priority), () => this.#bump()));
 		}
 		// What a finished recovery did not deliver stands refused.
-		const walk: Run[] = [];
 		for (const done of this.#recoveries) {
 			if (!done.refused) continue;
 			this.#recoveries.delete(done);
 			for (const refused of done.refused) this.#setRefused(refused.start, refused.end, refused.refusal);
-			for (const run of done.walk) insertRun(walk, run.start, run.end);
 		}
 		// What a recovery still out refused since the last poll answers the fills owing it now,
 		// rather than waiting on its other streams, including a fill handed to FETCH below. Taken
@@ -289,25 +276,6 @@ export class RangeFills {
 				this.#setRefused(refused.start, refused.end, refused.refusal);
 				insertRun(recovery.released, refused.start, refused.end);
 			}
-		}
-		// TEMPORARY MIGRATION, see `RecoveryHandle.walk`: a fill owing keys a stalled recovery left
-		// goes to FETCH whole, as before per-run recoveries, once it takes what was refused already,
-		// which it may not have reached yet.
-		if (walk.length > 0) {
-			const kept: track.FillGroups[] = [];
-			for (const fill of this.#held) {
-				if (clip(walk, fill.start, fill.end).length === 0) {
-					kept.push(fill);
-					continue;
-				}
-				for (const refused of this.#refused) {
-					const start = max(refused.start, fill.start);
-					const end = min(refused.end, fill.end);
-					if (start < end) answer(refused.refusal, fill, start, end);
-				}
-				this.#walking.push(fill);
-			}
-			this.#held = kept;
 		}
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
@@ -517,9 +485,9 @@ function nextRun(fill: track.FillGroups): Run | undefined {
 // Answer `[start, end)` of `fill`: a lost group is named dropped, as a FETCH's miss is, and
 // anything else is refused for now, recorded nowhere.
 /**
- * TEMPORARY MIGRATION, delete at the next version cut with `RecoveryHandle.walk`: how long a capped
- * recovery may go without progress before what it still owes is left to FETCH. Mirrors the Rust
- * `Stall`.
+ * TEMPORARY MIGRATION, delete at the next version cut, once no relay of the previous release is left:
+ * how long a capped recovery may go without progress before what it still owes is refused. Mirrors
+ * the Rust `Stall`.
  *
  * A relay of the previous release never answers the keys below the first group. A current one
  * answers them once its own upstream does, which may take longer than the grace behind a slow or
@@ -567,7 +535,7 @@ export class Stall {
 }
 
 function answer(refusal: Refusal, fill: track.FillGroups, start: bigint, end: bigint): void {
-	if (refusal.lost) fill.dropGroups(start, end);
+	if (refusal.kind === "lost") fill.dropGroups(start, end);
 	else fill.refuseGroups(start, end, refusal.error);
 }
 

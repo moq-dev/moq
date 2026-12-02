@@ -1,11 +1,12 @@
+use moq_net::frame::Frame;
 /// Where a [`Container`](super::Container) writes a group's frames: the group, or the track whose
 /// next group the first frame creates, keyed by that frame's timestamp.
 pub struct Writer<'a> {
 	track: &'a moq_net::track::Producer,
 	group: &'a mut Option<moq_net::group::Producer>,
-	/// How the first frame creates the group, for tests.
+	/// The fill handler a test creates the group through, out of order, instead of appending.
 	#[cfg(test)]
-	open: Open,
+	requests: Option<&'a moq_net::track::Requests>,
 }
 
 impl<'a> Writer<'a> {
@@ -15,18 +16,18 @@ impl<'a> Writer<'a> {
 			track,
 			group,
 			#[cfg(test)]
-			open: Open::Append,
+			requests: None,
 		}
 	}
 
-	/// [`Self::new`], opening the group as `open` says so a test can write groups out of order.
+	/// [`Self::new`], creating the group through `requests` so a test can write groups out of order.
 	#[cfg(test)]
-	pub(crate) fn opening(
+	pub(crate) fn creating(
 		track: &'a moq_net::track::Producer,
 		group: &'a mut Option<moq_net::group::Producer>,
-		open: Open,
+		requests: Option<&'a moq_net::track::Requests>,
 	) -> Self {
-		Self { track, group, open }
+		Self { track, group, requests }
 	}
 
 	/// Write a frame, appending the group to the track with it when it is the first.
@@ -36,26 +37,14 @@ impl<'a> Writer<'a> {
 		data: B,
 	) -> moq_net::Result<()> {
 		match self.group {
-			Some(group) => group.write_frame(timestamp, data),
+			Some(group) => group.write_frame(Frame::new(timestamp, data)),
 			None => {
 				#[cfg(test)]
-				match self.open {
-					Open::Append => {}
-					Open::Create => {
-						*self.group = Some(self.track.create_group(timestamp, data)?);
-						return Ok(());
-					}
-					Open::Follow => {
-						let key = self.track.info().rescale(timestamp)?.value();
-						let from = self.track.largest().map_or(0, |largest| largest.group + 1);
-						if from < key {
-							self.track.skip_groups(from..key);
-						}
-						*self.group = Some(self.track.create_group(timestamp, data)?);
-						return Ok(());
-					}
+				if let Some(requests) = self.requests {
+					*self.group = Some(requests.create_group(Frame::new(timestamp, data))?);
+					return Ok(());
 				}
-				*self.group = Some(self.track.append_group(timestamp, data)?);
+				*self.group = Some(self.track.append_group(Frame::new(timestamp, data))?);
 				Ok(())
 			}
 		}
@@ -75,16 +64,4 @@ impl<'a> Writer<'a> {
 	pub fn timescale(&self) -> Option<moq_net::Timescale> {
 		self.track.info().timescale
 	}
-}
-
-/// How a test's first frame creates its group.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) enum Open {
-	/// `append_group`, skipping every start it passes.
-	Append,
-	/// `create_group`, leaving the starts around it unproduced.
-	Create,
-	/// `create_group`, skipping the starts between the newest group and it.
-	Follow,
 }

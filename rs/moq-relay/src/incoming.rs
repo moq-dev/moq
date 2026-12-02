@@ -57,8 +57,8 @@ pub(crate) trait Incoming: Sized {
 	}
 
 	/// Apply QUIC limits before answering SETUP, which then opens the receive window the
-	/// handshake held back. A transport without moq-quic ignores them.
-	fn with_quic_limits(self, _limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	/// handshake held back. A transport without kuic ignores them.
+	fn with_quic_limits(self, _limits: kuic::Limits) -> anyhow::Result<Self> {
 		Ok(self)
 	}
 
@@ -112,7 +112,7 @@ impl Incoming for moq_tokio::server::Request {
 		}))
 	}
 
-	fn with_quic_limits(self, limits: moq_quic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		Ok(moq_tokio::server::Request::with_quic_limits(self, limits)?)
 	}
 
@@ -229,7 +229,7 @@ impl Incoming for Accepted {
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
 		// The session's close reaches its supervisor, which reports it; the driver
 		// ending is only the protocol stopping.
-		moq_net::time::run(driver).await;
+		moq_net::clock::run(driver).await;
 		Ok(())
 	}
 }

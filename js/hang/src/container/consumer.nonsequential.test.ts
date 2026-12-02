@@ -103,7 +103,7 @@ test("Consumer waits on a non-sequential hang group because it has no per-frame 
 	consumer.close();
 });
 
-// A skip past a group already begun records where it ended, as Rust's `skip_to` does, so a later group
+// A skip past a group already begun records where it ended, as Rust's `TrackState::skip_to` does, so a later group
 // continuing its timeline reads on without a gap. Sparse sequence numbers leave only the timeline to
 // prove nothing is missing, and the empty group in between says nothing of it.
 test("Consumer reads on without a gap past a group it skipped", async () => {
@@ -166,7 +166,7 @@ test("Consumer reads one-packet Opus groups at sparse sequences back to back", a
 	const packet = new Uint8Array([31 << 3, 0]);
 	// Appending declares the starts between groups skipped; `after` is the start of the group before.
 	const publish = (start: number, after?: number) => {
-		if (after !== undefined) track.skipGroups(BigInt(after + 1), BigInt(start));
+		if (after !== undefined) hooks.skipTrackGroups(track, BigInt(after + 1), BigInt(start));
 		const group = hooks.createEmpty(track, BigInt(start));
 		group.writeFrame({ payload: encodeLegacyFrame(start, packet), timestamp: Time.Timestamp.fromMicros(start) });
 		group.finish();

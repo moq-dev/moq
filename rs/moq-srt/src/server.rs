@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use futures::{SinkExt, Stream, StreamExt};
 use moq_mux::container::Frame;
+use moq_net::clock::Instant;
 use moq_net::origin;
-use moq_net::time::Instant;
 use moq_net::transport::Wire;
 use srt_tokio::access::{AccessControlList, ConnectionMode, RejectReason, StandardAccessControlEntry};
 use srt_tokio::options::{PacketCount, SocketOptions, StreamId};
@@ -676,7 +676,7 @@ pub(crate) async fn serve_subscribe(
 		// program clock re-anchors the pacing rather than mapping the new timeline
 		// through the old anchor. srt-tokio paces on std's clock, where a late payload
 		// keeps its past instant, so TSBPD still sees its spacing from its neighbors.
-		for (at, payload) in egress.push(&frame, subscriber.discontinuity(), moq_net::time::Instant::now()) {
+		for (at, payload) in egress.push(&frame, subscriber.discontinuity(), moq_net::clock::Instant::now()) {
 			socket.send((at.into_std(), payload)).await?;
 		}
 	}
@@ -754,7 +754,7 @@ mod tests {
 	/// already buffered from an earlier pacing instant.
 	#[test]
 	fn chunker_flushes_before_the_pacing_instant_changes() {
-		let first = moq_net::time::Instant::now();
+		let first = moq_net::clock::Instant::now();
 		let second = first.saturating_add(Duration::from_millis(25));
 		let mut chunker = SrtChunker::default();
 
@@ -1002,7 +1002,7 @@ mod tests {
 	fn the_33_bit_wrap_is_not_a_rewind() {
 		// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
 		const WRAP: u64 = (1u64 << 33) * 100 / 9;
-		let start = moq_net::time::Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
 		let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
@@ -1029,7 +1029,7 @@ mod tests {
 	#[test]
 	fn a_new_clock_re_anchors_the_pacing() {
 		const SLOT: Duration = Duration::from_millis(25);
-		let start = moq_net::time::Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
 		// Ten minutes into the program, on the muxer's 25ms grid.
@@ -1061,7 +1061,7 @@ mod tests {
 	#[test]
 	fn a_new_clock_flushes_the_partial_chunk_first() {
 		const SLOT: Duration = Duration::from_millis(25);
-		let start = moq_net::time::Instant::now();
+		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
 		// A partial chunk buffered under the first generation, then a new clock paced at
@@ -1103,7 +1103,7 @@ mod tests {
 	/// (or dropped as too late) instead of on the media clock.
 	#[tokio::test]
 	async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-		use moq_mux::catalog::hang::Container as MuxContainer;
+		use moq_mux::catalog::hang::Wire as MuxContainer;
 		use moq_mux::container::{Producer, ts};
 		use moq_net::Timestamp;
 
@@ -1116,7 +1116,7 @@ mod tests {
 		const OFFSET: u64 = 600_000_000;
 
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let route = origin
 			.route("marker", moq_net::origin::RouteOptions::default())
 			.unwrap();
@@ -1231,7 +1231,7 @@ mod tests {
 	struct Identity {
 		_route: moq_net::origin::Route,
 		catalog: moq_mux::catalog::Producer<moq_mux::container::ts::Ext>,
-		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 	}
 
 	impl Identity {
@@ -1258,7 +1258,7 @@ mod tests {
 				.insert(track.to_string(), config);
 			let audio = moq_mux::container::Producer::new(
 				audio,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 			);
 			Self {
 				_route: route,
@@ -1353,7 +1353,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_stitched_replacement_keeps_the_srt_connection() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let mut old = Identity::publish(&origin, "old.aac");
 		let (mut receiver, egress) = egress(&origin, Duration::from_secs(10), true).await;
 
@@ -1393,7 +1393,7 @@ mod tests {
 	async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
 		const FOLLOW: Duration = Duration::from_secs(1);
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let mut live = Identity::publish(&origin, "a.aac");
 		let (mut receiver, egress) = egress(&origin, FOLLOW, false).await;
 
@@ -1422,7 +1422,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let mut live = Identity::publish(&origin, "a.aac");
 		let (mut receiver, egress) = egress(&origin, Duration::from_secs(600), false).await;
 

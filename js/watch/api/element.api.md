@@ -13,9 +13,24 @@ import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
 import { Video } from "@moq/watch";
 
+export class MoqSync extends HTMLElement {
+	constructor();
+	attributeChangedCallback(name: "delay" | "cap", oldValue: string | null, newValue: string | null): void;
+	get cap(): Clock.Duration;
+	set cap(value: Clock.Duration);
+	readonly controls: {
+		cap: Signals.Signal<Clock.Duration>;
+		delay: Signals.Signal<Delay>;
+	};
+	get delay(): Delay;
+	set delay(value: Delay);
+	static observedAttributes: readonly ["delay", "cap"];
+	readonly sync: Sync;
+}
+
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "url" | "delay" | "lookahead" | "stretch" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -91,20 +106,4 @@ export default class extends HTMLElement {
 	get volume(): number;
 	set volume(value: number);
 }
-
-export class MoqSync extends HTMLElement {
-	constructor();
-	attributeChangedCallback(name: "delay" | "cap", oldValue: string | null, newValue: string | null): void;
-	get cap(): Clock.Duration;
-	set cap(value: Clock.Duration);
-	readonly controls: {
-		cap: Signals.Signal<Clock.Duration>;
-		delay: Signals.Signal<Delay>;
-	};
-	get delay(): Delay;
-	set delay(value: Delay);
-	static observedAttributes: readonly ["delay", "cap"];
-	readonly sync: Sync;
-}
-
 ```

@@ -4,7 +4,7 @@ import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
-import type { Liveness } from "../connection/keep_alive.ts";
+import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
@@ -89,7 +89,7 @@ export interface ConnectionProps {
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
 	probeTarget?: Getter<number>;
-	/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+	/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 	liveness?: Getter<Liveness>;
 	/** This link's price, declared in our SETUP and winning over the peer's (lite-06+). */
 	cost?: Cost;
@@ -138,7 +138,7 @@ export class Connection implements Session {
 	/** The peer's PROBE estimates; see {@link Session.probe}. */
 	readonly probe: Getter<Probe>;
 
-	/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+	/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 	readonly liveness: Getter<Liveness> | undefined;
 
 	// Our tokens and grants, and the answers to the peer's; see {@link Session.auth}.

@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy } from "@moq/hang/container";
-import { Group, Error as NetError, Origin, Path, Time } from "@moq/net";
+import { Group, Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../../../../../js/watch/src/broadcast.ts";
 import { arrivals, Capture, format } from "./capture.ts";
@@ -185,10 +185,10 @@ test("the observer reads the publisher's largest group as its subscription began
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		track.createGroup(frame(7));
+		track.appendGroup(frame(7));
 		while (capture.largest() === undefined) await yieldNow();
 		// Live groups landing after the answer raise the track's largest, not the join's.
-		track.createGroup(frame(12));
+		track.appendGroup(frame(12));
 		const seen: Arrival[] = [];
 		while (seen.length < 2) {
 			seen.push(...capture.drain());
@@ -248,7 +248,7 @@ test("closing the observer waits for in-flight groups and keeps their decode fai
 });
 
 test("a reset group truncates its arrivals without failing capture", async () => {
-	const error = await captureGroupEnd((group) => group.abort(new NetError.TooFarBehind()));
+	const error = await captureGroupEnd((group) => group.abort());
 	expect(error).toBeUndefined();
 });
 

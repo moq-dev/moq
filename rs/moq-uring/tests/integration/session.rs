@@ -11,6 +11,7 @@
 #![cfg(feature = "quic")]
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 
@@ -50,7 +51,7 @@ fn lite_session_over_the_worker() {
 			.build()
 			.expect("tokio runtime");
 		rt.block_on(async move {
-			tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+			tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 		});
 	});
 
@@ -64,10 +65,10 @@ fn lite_session_over_the_worker() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -93,7 +94,7 @@ fn lite_session_over_the_worker() {
 		let (session, driver) = moq_net::Server::new()
 			.with_publisher(&pub_origin)
 			.accept(
-				moq_net::time::Instant::now(),
+				moq_net::clock::Instant::now(),
 				moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 			)
 			.await
@@ -114,7 +115,7 @@ fn lite_session_over_the_worker() {
 			let (session, driver) = moq_net::Client::new()
 				.with_subscriber(sub.clone())
 				.connect(
-					moq_net::time::Instant::now(),
+					moq_net::clock::Instant::now(),
 					moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 				)
 				.await
@@ -147,7 +148,7 @@ fn lite_session_over_the_worker() {
 				.expect("track closed prematurely");
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			frame.payload
 		})
 		.expect("worker");
@@ -181,9 +182,9 @@ fn two_lite_sessions_share_the_server_socket() {
 			.expect("tokio runtime");
 		rt.block_on(async move {
 			tokio::join!(
-				moq_net::time::run(pub_driver),
-				moq_net::time::run(sub_a_driver),
-				moq_net::time::run(sub_b_driver),
+				moq_net::clock::run(pub_driver),
+				moq_net::clock::run(sub_a_driver),
+				moq_net::clock::run(sub_b_driver),
 			);
 		});
 	});
@@ -196,10 +197,10 @@ fn two_lite_sessions_share_the_server_socket() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -226,7 +227,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let (session, driver) = moq_net::Server::new()
 					.with_publisher(&pub_origin)
 					.accept(
-						moq_net::time::Instant::now(),
+						moq_net::clock::Instant::now(),
 						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 					)
 					.await
@@ -252,7 +253,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let (session, driver) = moq_net::Client::new()
 					.with_subscriber(sub.clone())
 					.connect(
-						moq_net::time::Instant::now(),
+						moq_net::clock::Instant::now(),
 						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 					)
 					.await
@@ -286,7 +287,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let frame = group.read_frame().await.expect("read frame").expect("frame");
 				assert_eq!(&frame.payload[..], PAYLOAD);
 
-				session.abort(moq_net::Error::Cancel);
+				session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			}
 		})
 		.expect("worker");

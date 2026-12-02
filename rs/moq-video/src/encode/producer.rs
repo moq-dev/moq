@@ -182,7 +182,7 @@ impl Producer {
 	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
 	/// request names the track, so [`Options::track`] must be `None`. A config this machine can't
-	/// encode rejects the request with [`NotFound`](moq_net::Error::NotFound), and a
+	/// encode rejects the request with [`NotFound`](moq_net::StreamError::NotFound), and a
 	/// rendition the catalog refuses ends the accepted track with it.
 	pub async fn requested<E: CatalogExt>(
 		request: moq_net::track::Request,
@@ -202,7 +202,7 @@ impl Producer {
 		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
 		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
 		if let (Err(_), Some(request)) = (&opened, request) {
-			request.reject(moq_net::Error::NotFound);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		}
 		opened
 	}
@@ -265,7 +265,7 @@ impl Producer {
 		) {
 			Ok(publisher) => publisher,
 			Err(err) => {
-				let _ = held.abort(moq_net::Error::NotFound);
+				let _ = held.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				return Err(err);
 			}
 		};
@@ -895,9 +895,9 @@ mod tests {
 	use crate::encode::backend::probe;
 	use crate::encode::encoder;
 
-	fn config(kind: encoder::Kind, ceiling: Rate) -> Config {
+	fn config(kind: encoder::Backend, ceiling: Rate) -> Config {
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = kind;
+		config.backend = kind;
 		config.bitrate = Some(ceiling);
 		config
 	}
@@ -925,7 +925,7 @@ mod tests {
 		let track = broadcast
 			.create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let config = config(encoder::Kind::Named(probe::NAME.into()), ceiling);
+		let config = config(encoder::Backend::Named(probe::NAME.into()), ceiling);
 		Producer::with_track(track, catalog, config, rendition(), bandwidth, lower).unwrap()
 	}
 
@@ -933,7 +933,7 @@ mod tests {
 	fn frame(micros: &mut u64) -> Frame {
 		let size = crate::Size::new(320, 240);
 		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(crate::Surface::I420(i420), Timestamp::from_micros(*micros).unwrap());
+		let frame = Frame::new(Timestamp::from_micros(*micros).unwrap(), crate::Surface::I420(i420));
 		*micros += 33_333;
 		frame
 	}
@@ -1400,7 +1400,7 @@ mod tests {
 		let unlimited = moq_net::bandwidth::Allocator::unlimited();
 		let lower = probed(&broadcast, &catalog, "lower", Rate::from_mbps(2), unlimited, None);
 
-		let mut options = Options::new(config(encoder::Kind::Named(probe::NAME.into()), Rate::from_mbps(2)));
+		let mut options = Options::new(config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(2)));
 		options.lower = Some(lower.rung());
 		assert!(Producer::new(&broadcast, catalog.clone(), options).await.is_err());
 		assert_eq!(catalog.snapshot().video.renditions.len(), 1);
@@ -1416,7 +1416,7 @@ mod tests {
 		let unlimited = moq_net::bandwidth::Allocator::unlimited();
 		let lower = probed(&broadcast, &catalog, "lower", Rate::from_kbps(500), unlimited, None);
 
-		let mut options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 		options.lower = Some(lower.rung());
 		let higher = Producer::new(&broadcast, catalog, options).await.unwrap();
 		// Read back from the track it created.
@@ -1431,7 +1431,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 		let mut first = options.clone();
 		first.track = Some("video".into());
 		let mut producer = Producer::new(&broadcast, catalog.clone(), first).await.unwrap();
@@ -1475,7 +1475,7 @@ mod tests {
 		drop(track);
 
 		let request = requests.requested_track().await.unwrap();
-		let options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 		let refused = Producer::requested(request, catalog.clone(), options).await;
 		assert!(matches!(refused, Err(Error::Net(moq_net::Error::MalformedTrack))));
 		assert!(!catalog.snapshot().video.renditions.contains_key("video"));
@@ -1503,9 +1503,12 @@ mod tests {
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let mut reader = other.consume().track("video").unwrap().subscribe(None).await.unwrap();
-		let config = config(encoder::Kind::Named(probe::NAME.into()), Rate::from_mbps(1));
+		let config = config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(1));
 		assert!(Producer::with_track(track, &catalog, config, rendition(), unlimited, None).is_err());
-		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// A request names its track, so a requested producer given a name of its own fails and
@@ -1517,10 +1520,13 @@ mod tests {
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let pending = broadcast.consume().track("video").unwrap().subscribe(None);
 		let request = requests.requested_track().await.unwrap();
-		let mut options = Options::new(config(encoder::Kind::Named(probe::NAME.into()), Rate::from_mbps(1)));
+		let mut options = Options::new(config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(1)));
 		options.track = Some("other".into());
 		assert!(Producer::requested(request, catalog, options).await.is_err());
-		assert!(matches!(pending.await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			pending.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// Subscribe to `video`, skipping no group however far behind the reader falls.
@@ -1557,7 +1563,7 @@ mod tests {
 	async fn a_discontinuity_marks_the_break_once() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 		options.track = Some("video".into());
 		let mut producer = Producer::new(&broadcast, catalog, options).await.unwrap();
 		let consumer = subscribe(&broadcast).await;
@@ -1579,7 +1585,7 @@ mod tests {
 	async fn a_disabled_rung_resumes_on_a_new_group() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 		options.track = Some("video".into());
 		let mut producer = Producer::new(&broadcast, catalog, options).await.unwrap();
 		let consumer = subscribe(&broadcast).await;
@@ -1605,7 +1611,7 @@ mod tests {
 	async fn a_resume_past_the_declared_level_moves_the_claim() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(2)));
+		let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(2)));
 		options.track = Some("video".into());
 		let mut producer = Producer::new(&broadcast, catalog, options).await.unwrap();
 		let mut micros = 0;
@@ -1637,7 +1643,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let config = config(encoder::Kind::Software, Rate::from_mbps(1));
+		let config = config(encoder::Backend::Software, Rate::from_mbps(1));
 		let rendition = config.probe().await.unwrap();
 		let unlimited = moq_net::bandwidth::Allocator::unlimited();
 		let mut producer = Producer::with_track(track.clone(), &catalog, config, rendition, unlimited, None).unwrap();
@@ -1645,7 +1651,9 @@ mod tests {
 
 		producer.write(frame(&mut micros)).await.unwrap();
 		// The track breaks, so the break marker the disable writes fails.
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		let disabled = producer.apply(rate::Target::Disabled).await;
 
 		assert!(disabled.is_err(), "the break marker should fail on a broken track");

@@ -16,6 +16,9 @@ lost bytes, which QUIC uses the same way. No SRT-specific public handle.
 
 ## Plan
 
+The fork is kodecs's `kodecs-srt` (decided 2026-11-30), so the statistics land in
+`kodecs-srt` first and reach `moq-srt` through a version bump.
+
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)):
 

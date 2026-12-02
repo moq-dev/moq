@@ -215,7 +215,7 @@ async fn egress_opus_reads_the_rendition_container() {
 	let producer = moq_net::broadcast::Info::new().produce();
 	let mut writer = moq_mux::container::Producer::new(
 		producer.create_track("audio", timed()).expect("track"),
-		moq_mux::catalog::hang::Container::loc(moq_mux::container::Kind::Audio),
+		moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Audio),
 	);
 	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]);
 	writer
@@ -315,7 +315,7 @@ async fn egress_h264_avc1_counts_the_payload_as_read() {
 	let producer = moq_net::broadcast::Info::new().produce();
 	let mut writer = moq_mux::container::Producer::new(
 		producer.create_track("video", timed()).expect("track"),
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 	writer
 		.write(moq_mux::container::Frame {

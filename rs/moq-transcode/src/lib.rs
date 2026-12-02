@@ -40,7 +40,7 @@ mod rung;
 #[cfg(test)]
 mod testing;
 
-pub use config::{Config, Sessions};
+pub use config::{Config, Decoder, Encoder, Sessions};
 pub use ladder::{Ladder, Rung};
 
 pub use error::Error;
@@ -165,7 +165,7 @@ impl Transcoder {
 		// wait on their own.
 		let (source_name, source_config, scale, mut snapshot) = tokio::select! {
 			result = prologue => result?,
-			() = source.closed() => return Err(moq_net::Error::Cancel.into()),
+			() = source.closed() => return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 		};
 		// The ladder, the shared decode behind it, and the rungs serving off it.
 		// Resolved again on every source catalog snapshot, so a source that resizes
@@ -209,7 +209,7 @@ impl Transcoder {
 					};
 					match rung {
 						Some(rung) => { tasks.spawn(rung::serve(rung, request)); }
-						None => request.reject(moq_net::Error::NotFound),
+						None => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 					}
 				},
 				update = catalogs.next(), if !ended => match update {
@@ -293,12 +293,13 @@ impl Drop for Transcoder {
 	fn drop(&mut self) {
 		// The owner exists before `run` is polled. A cancelled prologue must end the
 		// already registered catalog too. Abort preserves an earlier clean finish or error.
-		self.derived.abort(moq_net::Error::Cancel);
+		self.derived.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 
 	use super::*;
 	use crate::testing::{self, *};
@@ -319,7 +320,10 @@ mod tests {
 			.await
 			.unwrap();
 		drop(transcoder.run());
-		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(
+			catalog.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
 		assert!(
 			!consumer.is_closed(),
 			"the caller's handle decides the output's lifetime"
@@ -437,7 +441,10 @@ mod tests {
 
 			self.updates += 1;
 			let at = Self::stamp(self.updates);
-			let group = self.catalog.append_group(at, catalog.to_json().unwrap()).unwrap();
+			let group = self
+				.catalog
+				.append_group(Frame::new(at, catalog.to_json().unwrap()))
+				.unwrap();
 			group.finish().unwrap();
 		}
 
@@ -461,8 +468,14 @@ mod tests {
 	) {
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: Some(moq_net::path::Relative::new(".").unwrap()),
 			..Default::default()
 		};
@@ -577,7 +590,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(name) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("track {name}: {err}"),
 			}
 		};
@@ -605,7 +618,7 @@ mod tests {
 	fn write_keyframe(group: &mut moq_net::group::Producer) {
 		let mut encoder = moq_video::encode::Encoder::new(&{
 			let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-			config.kind = moq_video::encode::Kind::Software;
+			config.backend = moq_video::encode::Backend::Software;
 			config
 		})
 		.unwrap();
@@ -626,7 +639,7 @@ mod tests {
 	/// Wrap a gray 320x240 RGBA buffer as a raw frame at `timestamp` microseconds.
 	fn gray_frame(rgba: &[u8], timestamp: u64) -> moq_video::Frame {
 		let surface = moq_video::Surface::rgba(rgba, moq_video::Size::new(320, 240)).unwrap();
-		moq_video::Frame::new(surface, moq_net::Timestamp::from_micros(timestamp).unwrap())
+		moq_video::Frame::new(moq_net::Timestamp::from_micros(timestamp).unwrap(), surface)
 	}
 
 	/// Build a 320x240 avc3 source broadcast: a catalog plus a video track with
@@ -660,7 +673,7 @@ mod tests {
 
 		let track = broadcast.create_track("video", info).unwrap();
 		for sequence in 0..groups {
-			let group = media_group(&track, Open::Create, testing::frames(sequence * frames, frames));
+			let group = media_group(&track, Open::Append, testing::frames(sequence * frames, frames));
 			group.finish().unwrap();
 		}
 
@@ -712,7 +725,7 @@ mod tests {
 		}
 
 		for sequence in 0..3 {
-			let group = media_group(&source._track, Open::Create, frames(sequence * 5, 5));
+			let group = media_group(&source._track, Open::Append, frames(sequence * 5, 5));
 			let timestamps: Vec<_> = (0..5).map(|index| (sequence * 5 + index) * FRAME).collect();
 			group.finish().unwrap();
 
@@ -752,8 +765,14 @@ mod tests {
 				Rung::new(60, moq_net::bandwidth::Rate::from_bps(50_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -782,8 +801,14 @@ mod tests {
 				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Hardware,
-			decoder: moq_video::decode::Kind::Hardware,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Hardware,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Hardware,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -795,7 +820,7 @@ mod tests {
 	/// test skips cleanly on GPU-less CI.
 	fn hardware_available() -> bool {
 		let mut encode = moq_video::encode::Config::new(160, 120, moq_video::FrameRate::new(30, 1).unwrap());
-		encode.kind = moq_video::encode::Kind::Hardware;
+		encode.backend = moq_video::encode::Backend::Hardware;
 		if moq_video::encode::Encoder::new(&encode).is_err() {
 			return false;
 		}
@@ -807,7 +832,7 @@ mod tests {
 			level: 30,
 		});
 		let mut decode = moq_video::decode::Config::new();
-		decode.kind = moq_video::decode::Kind::Hardware;
+		decode.backend = moq_video::decode::Backend::Hardware;
 		moq_video::decode::Decoder::new(&video, &decode).is_ok()
 	}
 
@@ -820,7 +845,7 @@ mod tests {
 			level: 30,
 		});
 		let mut decode = moq_video::decode::Config::new();
-		decode.kind = moq_video::decode::Kind::Named("vaapi".to_string());
+		decode.backend = moq_video::decode::Backend::Named("vaapi".to_string());
 		moq_video::decode::Decoder::new(&video, &decode).is_ok()
 	}
 
@@ -832,8 +857,14 @@ mod tests {
 		let source = source_broadcast(1, 5);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Named("vaapi".to_string()),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Named("vaapi".to_string()),
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -849,7 +880,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -876,8 +907,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Named("vaapi".to_string()),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Named("vaapi".to_string()),
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -902,8 +939,14 @@ mod tests {
 		let source = source_broadcast(2, 5);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Hardware,
-			decoder: moq_video::decode::Kind::Hardware,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Hardware,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Hardware,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -917,7 +960,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -946,8 +989,14 @@ mod tests {
 				Rung::new(60, moq_net::bandwidth::Rate::from_bps(50_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			sessions: sessions.clone(),
 			..Default::default()
@@ -959,7 +1008,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -997,8 +1046,14 @@ mod tests {
 		let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			sessions: sessions.clone(),
 			..Default::default()
@@ -1010,7 +1065,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1048,8 +1103,14 @@ mod tests {
 		let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			sessions,
 			..Default::default()
@@ -1061,7 +1122,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1100,12 +1161,18 @@ mod tests {
 		let source_fetches = source._track.requests();
 		// The live edge, left open: a live encode that opened its copy would hold the session
 		// until it ends, which it never does here.
-		let live = media_group(&source._track, Open::Create, frames(9, 1));
+		let live = media_group(&source._track, Open::Create(&source_fetches), frames(9, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			sessions: Sessions::new(std::num::NonZeroUsize::MIN),
 			..Default::default()
@@ -1117,7 +1184,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1169,8 +1236,14 @@ mod tests {
 		let source_fetches = source._track.requests();
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			sessions: Sessions::new(std::num::NonZeroUsize::MIN),
 			..Default::default()
@@ -1182,7 +1255,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1240,8 +1313,14 @@ mod tests {
 				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1254,7 +1333,7 @@ mod tests {
 		let mut rung = subscribe(&consumer, "video/120p").await;
 		let mut catalogs =
 			moq_mux::catalog::hang::Consumer::<()>::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 		let mut output = rung.recv_group().await.unwrap().expect("the rung's first group");
 
 		// The source ends its catalog while its media is still mid-group.
@@ -1286,8 +1365,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: Some(moq_net::path::Relative::new(".").unwrap()),
 			..Default::default()
 		};
@@ -1309,7 +1394,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1406,8 +1491,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1418,7 +1509,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1463,8 +1554,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1527,8 +1624,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1540,7 +1643,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1577,7 +1680,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -1605,8 +1708,14 @@ mod tests {
 				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: Some(moq_net::path::Relative::new(".").unwrap()),
 			..Default::default()
 		};
@@ -1618,7 +1727,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1672,7 +1781,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -1704,12 +1813,18 @@ mod tests {
 	#[tokio::test]
 	async fn retirement_rides_out_an_open_live_group() {
 		let mut source = source_catalog(320, 240);
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1720,7 +1835,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1775,8 +1890,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1787,7 +1908,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1847,8 +1968,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1859,7 +1986,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -1932,8 +2059,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -1944,7 +2077,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2022,12 +2155,18 @@ mod tests {
 		let _source_fetches = source._track.requests();
 
 		// Two frames, so the output's largest moves once both are encoded.
-		let group = media_group(&source._track, Open::Create, frames(0, 2));
+		let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2038,7 +2177,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2092,12 +2231,18 @@ mod tests {
 			// demand for as long as the caller holds it and nothing else serves it.
 			let _source_fetches = source._track.requests();
 
-			let group = media_group(&source._track, Open::Create, frames(0, 2));
+			let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 			let config = Config {
 				ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				source: None,
 				..Default::default()
 			};
@@ -2108,7 +2253,7 @@ mod tests {
 			let catalog = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2130,7 +2275,7 @@ mod tests {
 
 			// Queue the next source group first, so it is waiting for the live
 			// path by the time it sees the demand go.
-			let _next = media_group(&source._track, Open::Create, frames(2, 1));
+			let _next = media_group(&source._track, Open::Append, frames(2, 1));
 			drop(fetching);
 
 			// Race the two outcomes rather than bound the wait: the decoder and
@@ -2171,8 +2316,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2183,7 +2334,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2224,7 +2375,7 @@ mod tests {
 		assert!(max.is_some(), "the feed asks for its publisher's history");
 
 		// The live path opens output group 0 on the source's first frame.
-		let lost = media_group(&source._track, Open::Create, frames(0, 2));
+		let lost = media_group(&source._track, Open::Append, frames(0, 2));
 		let rung = consumer.track("video/120p").unwrap();
 		let mut edge = rung.clone();
 		while edge.largest().await.map(|position| (position.group, position.frame)) != Some((0, 1)) {}
@@ -2232,7 +2383,7 @@ mod tests {
 		// The group is lost before its end. The rung aborts its copy right away
 		// rather than at a next group that may never come, and never finishes it
 		// short: a group name always means the same content.
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort();
 		let partial = async {
 			let mut partial = rung.fetch_group(0, None).await?;
 			while partial.read_frame().await?.is_some() {}
@@ -2241,7 +2392,7 @@ mod tests {
 		assert!(partial.await.is_err(), "the lost group was finished short");
 
 		// The next group arrives whole.
-		let next = media_group(&source._track, Open::Create, frames(2, 2));
+		let next = media_group(&source._track, Open::Append, frames(2, 2));
 		next.finish().unwrap();
 
 		loop {
@@ -2271,8 +2422,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2282,7 +2439,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2307,7 +2464,7 @@ mod tests {
 		reach(0).await;
 		let lost = media_group(&source._track, Open::Append, frames(60, 2));
 		reach(60 * FRAME).await;
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort();
 		let last = media_group(&source._track, Open::Append, frames(150, 2));
 		last.finish().unwrap();
 		reach(150 * FRAME).await;
@@ -2338,8 +2495,14 @@ mod tests {
 		let source = source_broadcast(2, 5);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2362,7 +2525,7 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2397,8 +2560,14 @@ mod tests {
 		let source = source_broadcast_on(2, 5, info);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2409,7 +2578,7 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
@@ -2470,8 +2639,14 @@ mod tests {
 		let _withheld = source.broadcast.requests();
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: Some(moq_net::path::Relative::new(".").unwrap()),
 			..Default::default()
 		};
@@ -2481,7 +2656,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2541,8 +2716,14 @@ mod tests {
 			.insert("video".into(), moved);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2574,8 +2755,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2587,7 +2774,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2624,7 +2811,7 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 			"a retired rung aborts, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
@@ -2693,8 +2880,14 @@ mod tests {
 				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
 			])
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2706,7 +2899,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2733,8 +2926,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Named("missing".to_string()),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Named("missing".to_string()),
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2765,8 +2964,14 @@ mod tests {
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2780,7 +2985,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2801,8 +3006,14 @@ mod tests {
 		let source = source_broadcast(1, 3);
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -2812,7 +3023,7 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
@@ -2837,8 +3048,14 @@ mod tests {
 			let source = source_catalog(320, 240);
 			let config = Config {
 				ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				source: None,
 				..Default::default()
 			};
@@ -2847,11 +3064,15 @@ mod tests {
 			let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
 
 			let mut rung = subscribe(&consumer, "video/120p").await;
-			let group = media_group(&source._track, Open::Create, frames(0, 1));
+			let group = media_group(&source._track, Open::Append, frames(0, 1));
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),
-				false => source._track.clone().abort(moq_net::Error::Cancel).unwrap(),
+				false => source
+					._track
+					.clone()
+					.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+					.unwrap(),
 			}
 
 			let ended = loop {
@@ -2863,7 +3084,7 @@ mod tests {
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
 				false => assert!(
-					matches!(ended, Err(moq_net::Error::Cancel)),
+					matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 					"an aborted source aborts the rung"
 				),
 			}

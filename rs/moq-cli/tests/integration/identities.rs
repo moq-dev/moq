@@ -3,6 +3,7 @@
 //! Wait for route events over real sockets. The origin's controlled-time tests cover update holds;
 //! elapsed host time here also includes scheduling and cannot bound that behavior.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_mux::catalog::Stream;
@@ -28,7 +29,7 @@ async fn relay() -> Relay {
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
-		.chain(moq_net::Versions::all().iter().copied())
+		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let relay = moq_relay::Relay::load(config).await.unwrap();
@@ -49,10 +50,10 @@ fn client(version: &str) -> moq_tokio::Client {
 
 fn write(track: &track::Producer, tag: &str) {
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			tag.as_bytes().to_vec(),
-		)
+		))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -144,12 +145,7 @@ async fn replacement(version: &str) {
 	let first_origin = moq_tokio::origin::spawn();
 	let mut first = publish(&first_origin, &a, "A");
 	let first_client = client(LITE_07).with_publisher(&first_origin);
-	let _first_connection = first_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _first_connection = first_client.clone().connect(relay.url.clone()).await.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
 	let viewer = viewer_origin.consume();
 	let watch = |path| {
@@ -159,12 +155,7 @@ async fn replacement(version: &str) {
 	let mut catalog_follow = watch("live/catalog.hang");
 	let mut media_follow = watch("live/media");
 	let viewer_client = client(version).with_subscriber(viewer_origin);
-	let _viewer_connection = viewer_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let _viewer_connection = viewer_client.clone().connect(relay.url.clone()).await.unwrap();
 	assert!(matches!(
 		catalog_follow.next().await,
 		Some(origin::RouteEvent {
@@ -202,12 +193,7 @@ async fn replacement(version: &str) {
 	// B claims both paths while A's session, catalog, and media producer remain open.
 	let second_origin = moq_tokio::origin::spawn();
 	let second_client = client(LITE_07).with_publisher(&second_origin);
-	let second_connection = second_client
-		.clone()
-		.connect(relay.url.clone())
-		.established()
-		.await
-		.unwrap();
+	let second_connection = second_client.clone().connect(relay.url.clone()).await.unwrap();
 	let second = publish(&second_origin, &b, "B");
 	write(&second.media, "B:1");
 	write(&second.media, "B:2");
@@ -300,7 +286,7 @@ async fn replacement(version: &str) {
 	assert!(new_frame.starts_with("B:"), "fresh subscription read {new_frame}");
 
 	// A still serves its held reader. Withdrawing B reveals A to fresh readers too.
-	second_connection.abort(moq_net::Error::Cancel);
+	second_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	drop(second);
 	drop(second_origin);
 	changed(&mut catalog_follow).await;
@@ -417,7 +403,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _worker_connection = client(LITE_07)
 		.with_publisher(&worker_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	let viewer_origin = moq_tokio::origin::spawn();
@@ -426,7 +411,6 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 	let _viewer_connection = client(LITE_07)
 		.with_subscriber(viewer_origin)
 		.connect(relay.url.clone())
-		.established()
 		.await
 		.unwrap();
 	assert!(matches!(

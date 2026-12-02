@@ -4,6 +4,7 @@
 //! a publisher origin, a relay origin, and a viewer origin joined with lite sessions.
 
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -42,9 +43,22 @@ fn at(key: u64) -> Timestamp {
 	Timestamp::new(key, Timescale::SECOND).unwrap()
 }
 
-/// Write group `key`, and finish it.
+/// Write group `key` below the newest group or not, and finish it.
+fn create(writer: &track::Requests, key: u64) {
+	writer
+		.create_group(Frame::new(at(key), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
+}
+
+/// Write group `key` past every group the track holds, and finish it.
 fn write(source: &track::Producer, key: u64) {
-	source.create_group(at(key), &b"x"[..]).unwrap().finish().unwrap();
+	source
+		.append_group(Frame::new(at(key), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
 }
 
 /// A publisher, a relay subscribing to it, and a viewer subscribing to the relay.
@@ -255,7 +269,7 @@ async fn a_huge_run_settles_in_one_step() {
 			let mut wide = chain.subscribe(everything()).await;
 			write(&chain.source, 0);
 			if let Huge::Skipped = huge {
-				chain.source.skip_groups(1..FAR);
+				chain.source.requests().skip_groups(1..FAR);
 			}
 			// Presented at its key, as a lite-07 group starts at its first frame.
 			write(&chain.source, FAR);
@@ -322,8 +336,10 @@ async fn reported_drop_through(versions: [&str; 2]) {
 	let name = format!("{} then {}", versions[0], versions[1]);
 	kio::clock::timeout(TIMEOUT * 10, async {
 		let chain = Chain::new(versions, [forever(), forever(), forever()]).await;
+		// Held while group 7 may still be created below the newest group.
+		let writer = chain.source.requests();
 		for key in (0..GROUPS).filter(|key| *key != 7) {
-			write(&chain.source, key);
+			create(&writer, key);
 		}
 		let mut first = chain.subscribe(reading(B1, [Range::ALL])).await;
 		assert_eq!(received(&mut first).await, [5, 6, 8, 9].into(), "{name}");
@@ -331,7 +347,8 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		// Group 7 lands once its successor is older than B1 by the wall clock, so the
 		// publisher reports it stale under B1.
 		kio::clock::sleep(B1 + Duration::from_secs(1)).await;
-		write(&chain.source, 7);
+		create(&writer, 7);
+		drop(writer);
 		assert_eq!(received(&mut first).await, BTreeSet::new(), "{name}");
 
 		// The widened reader still wants the stale group, which a request of its own fills
@@ -397,7 +414,10 @@ async fn an_origin_eviction_drop_is_forwarded_final() {
 			let write = |key: u64| {
 				let group = chain
 					.source
-					.create_group(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+					.append_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
 			};
@@ -479,7 +499,10 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 			for key in 0..WRITTEN {
 				let group = chain
 					.source
-					.create_group(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+					.append_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
 				// Newest first, the origin would serve the last written: let group 0 take the
@@ -536,8 +559,8 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
 	let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 	for key in 0..2 {
-		let group = chain.source.create_group(at(key), &b"x"[..]).unwrap();
-		group.abort(moq_net::Error::App(1)).unwrap();
+		let group = chain.source.append_group(Frame::new(at(key), &b"x"[..])).unwrap();
+		group.abort();
 	}
 	write(&chain.source, 2);
 	assert_eq!(received(&mut reader).await, [2].into());
@@ -567,11 +590,14 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 			let chain = Chain::new([LITE07, LITE07], [forever(), pool.clone(), forever()]).await;
 			let mut local = chain.subscribe_relay(reading(budget, [Range::ALL])).await;
 			let mut remote = chain.subscribe(reading(budget, [Range::ALL])).await;
-			let odd = write_odd(&chain, RUNS);
+			// Held while the even keys may still be created below the odd ones.
+			let writer = chain.source.requests();
+			let odd = write_odd(&writer, RUNS);
 			for (reader, name) in [(&mut local, "local"), (&mut remote, "remote")] {
 				assert_eq!(received(reader).await, odd, "stale={stale}: the {name} reader");
 			}
-			settle_even(&chain, RUNS, stale.then_some(budget * 2)).await;
+			settle_even(&writer, RUNS, stale.then_some(budget * 2)).await;
+			drop(writer);
 			for (reader, name) in [(&mut local, "local"), (&mut remote, "remote")] {
 				assert_eq!(
 					received(reader).await,
@@ -617,9 +643,9 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 
 /// Write the odd keys below `2 * runs`, presented a millisecond apart so only the wall
 /// clock makes one stale, and return them.
-fn write_odd(chain: &Chain, runs: u64) -> BTreeSet<u64> {
+fn write_odd(writer: &track::Requests, runs: u64) -> BTreeSet<u64> {
 	for run in 0..runs {
-		write(&chain.source, 2 * run + 1);
+		create(writer, 2 * run + 1);
 	}
 	(0..runs).map(|run| 2 * run + 1).collect()
 }
@@ -627,18 +653,18 @@ fn write_odd(chain: &Chain, runs: u64) -> BTreeSet<u64> {
 /// Settle the even keys below `2 * runs` as disjoint runs. With `stale`, each group lands
 /// that long after its successor, so a reader with a shorter budget drops it as stale; without,
 /// each is aborted, a drop no budget changes.
-async fn settle_even(chain: &Chain, runs: u64, stale: Option<Duration>) {
+async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration>) {
 	match stale {
 		Some(late) => {
 			kio::clock::sleep(late).await;
 			for run in 0..runs {
-				write(&chain.source, 2 * run);
+				create(writer, 2 * run);
 			}
 		}
 		None => {
 			for run in 0..runs {
-				let group = chain.source.create_group(at(2 * run), &b"x"[..]).unwrap();
-				group.abort(moq_net::Error::App(1)).unwrap();
+				let group = writer.create_group(Frame::new(at(2 * run), &b"x"[..])).unwrap();
+				group.abort();
 			}
 		}
 	}

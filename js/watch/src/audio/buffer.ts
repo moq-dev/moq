@@ -1,7 +1,7 @@
 import { Duration, Instant, now } from "@moq/clock";
 import { Effect, type Getter, Signal } from "@moq/signals";
-import { Peak, ringHold, ringSamples } from "./latency";
-import type { Clock, Data, End, Init, Latency, Playing, Reading, Received, Reset, State, Truncate } from "./render";
+import { Peak, ringHold, ringSamples } from "./latency.ts";
+import type { Clock, Data, End, Init, Latency, Playing, Reading, Received, Reset, State, Truncate } from "./render.ts";
 
 // The stretch's 30 ms processing window, in microseconds. @internal
 const WINDOW = 30_000;

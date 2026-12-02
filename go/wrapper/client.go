@@ -41,8 +41,11 @@ type ClientConfig struct {
 	// connection credential, unless the URL carries its own ?jwt=; each other
 	// one widens the session's grant. Replace them with Session.Tokens.
 	Tokens []string
-	// Timeout bounds one connect, dial and handshake together. Zero waits forever.
+	// Timeout bounds one connect, dial and handshake together. Nil uses 30s, and
+	// zero is refused.
 	Timeout *time.Duration
+	// TimeoutUnlimited waits forever for a connect instead. Refused with Timeout set.
+	TimeoutUnlimited bool
 	// Race is the Happy Eyeballs stagger: how long before the next resolved
 	// address is also dialed. Zero dials every address at once.
 	Race *time.Duration
@@ -51,7 +54,8 @@ type ClientConfig struct {
 	ResolutionDelay *time.Duration
 	// TLS sets certificate trust and the mTLS identity.
 	TLS ClientTLS
-	// QUIC tunes the QUIC transport; the WebSocket fallback ignores it.
+	// QUIC tunes the QUIC transport; the WebSocket fallback takes only its
+	// MaxStreams, IdleTimeout, IdleTimeoutUnlimited, and PingInterval.
 	QUIC QUICConfig
 	// WebSocket configures the fallback raced against QUIC for http(s) URLs.
 	WebSocket WebSocketConfig
@@ -98,8 +102,13 @@ type QUICConfig struct {
 	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
+	// Nil uses 10s, or 30s on the WebSocket fallback, and zero is refused.
 	IdleTimeout *time.Duration
-	// PingInterval is how often an idle connection sends a PING. Zero uses the default.
+	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
+	// timeout still applies. Refused with IdleTimeout set.
+	IdleTimeoutUnlimited bool
+	// PingInterval is how long the peer may go unheard before a PING probes it.
+	// Nil derives it from the effective idle timeout, and zero is refused.
 	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
@@ -125,11 +134,12 @@ func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
 	// The native side refuses zero streams and an empty qlog directory, and reads a null
 	// keylog as off, so Go's zero values map to null.
 	cfg := ffi.MoqQuicConfig{
-		IdleTimeout:       q.IdleTimeout,
-		PingInterval:      q.PingInterval,
-		Gso:               q.GSO,
-		MtuDiscovery:      q.MTUDiscovery,
-		CongestionControl: optional(q.CongestionControl),
+		IdleTimeout:          q.IdleTimeout,
+		IdleTimeoutUnlimited: q.IdleTimeoutUnlimited,
+		PingInterval:         q.PingInterval,
+		Gso:                  q.GSO,
+		MtuDiscovery:         q.MTUDiscovery,
+		CongestionControl:    optional(q.CongestionControl),
 	}
 	if q.MaxStreams != 0 {
 		cfg.MaxStreams = &q.MaxStreams
@@ -184,12 +194,13 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		return ffi.MoqClientConfig{}, err
 	}
 	cfg := ffi.MoqClientConfig{
-		Bind:            str(c.Bind),
-		Versions:        c.Versions,
-		Tokens:          c.Tokens,
-		Timeout:         c.Timeout,
-		Race:            c.Race,
-		ResolutionDelay: c.ResolutionDelay,
+		Bind:             str(c.Bind),
+		Versions:         c.Versions,
+		Tokens:           c.Tokens,
+		Timeout:          c.Timeout,
+		TimeoutUnlimited: c.TimeoutUnlimited,
+		Race:             c.Race,
+		ResolutionDelay:  c.ResolutionDelay,
 		Tls: ffi.MoqClientTls{
 			Insecure:     c.TLS.Insecure,
 			Roots:        c.TLS.Roots,
@@ -216,10 +227,8 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 
 // Backoff is the retry pacing for automatic reconnects: the delay starts at
 // Initial, multiplies by Multiplier after each failed attempt, and caps at Max.
-// After Timeout of consecutive failures the connection gives up for good. Until the
-// peer has accepted a session's credential or drained a session with a GOAWAY
-// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
-// closed session, such as a refused credential, ends the connection with its
+// After Timeout of consecutive failures the connection gives up for good. It
+// paces only redials of an established session: Dial returns the first dial's
 // error rather than retrying.
 //
 // A nil duration means the native default (1s, 5s, and no give-up), so a partial
@@ -263,11 +272,12 @@ type Client struct {
 	closeErr  error
 }
 
-// Dial starts a MoQ connection and returns without waiting for its first native dial to succeed. Cancel ctx
-// to abort an in-flight connect. Until the peer has accepted a session's credential or drained a session with a GOAWAY
-// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed
-// dial or a closed session, such as a refused credential, closes the session with its error (see Session.Closed)
-// rather than retrying.
+// Dial connects to url and returns once the first session is established: the peer
+// accepted its credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
+// never answer it, it stayed up 1s. It returns the error instead if the first dial
+// fails or the peer closes the session before then, such as ErrConnect or a refused
+// credential (see IsAuth), and never retries it: call Dial again. Once established,
+// the session reconnects with Backoff unless Once is set. Cancel ctx to abort the dial.
 func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()
 	if err != nil {
@@ -331,7 +341,7 @@ func (c *Client) Session() *Session {
 }
 
 // Close gracefully shuts down the session and stops the client. Safe to call
-// more than once.
+// more than once. After Session().Cancel it returns the cancel's error.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		if c.session != nil {

@@ -1094,7 +1094,7 @@ fn a_long_gop_does_not_cost_a_stack_frame_per_sample() {
 }
 
 /// A live A/V broadcast: one Legacy Opus track beside the H.264 one.
-fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Container>) {
+fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Wire>) {
 	use hang::catalog::{AudioCodec, AudioConfig, Container};
 
 	let mut live = Live::avc3();
@@ -1455,7 +1455,7 @@ async fn video_cut_preserves_the_exact_duration_without_a_successor() {
 const OPUS: &[u8] = &[0x08, 0xaa, 0xbb, 0xcc];
 
 /// Write `count` 20 ms Opus packets from `start_us`, in 100 ms groups.
-fn write_audio(audio: &mut crate::container::Producer<crate::catalog::hang::Container>, start_us: u64, count: u64) {
+fn write_audio(audio: &mut crate::container::Producer<crate::catalog::hang::Wire>, start_us: u64, count: u64) {
 	for i in 0..count {
 		audio.write(raw_frame(start_us + i * 20_000, OPUS, i % 5 == 0)).unwrap();
 	}
@@ -1580,7 +1580,7 @@ async fn returning_rendition_keeps_its_track_id() {
 }
 
 /// Add an Opus rendition to `live`, returning its producer and name.
-fn add_opus(live: &mut Live) -> (crate::container::Producer<crate::catalog::hang::Container>, String) {
+fn add_opus(live: &mut Live) -> (crate::container::Producer<crate::catalog::hang::Wire>, String) {
 	use hang::catalog::{AudioCodec, AudioConfig, Container};
 
 	let audio = live.add_track(".opus", |catalog, name| {
@@ -2531,7 +2531,7 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 	};
 	let fragment = super::encode_fragment(info, &samples).unwrap();
 
-	let mut group = Lazy::appending(&track);
+	let mut group = Lazy::new(&track);
 	group
 		.write_frame(moq_net::Timestamp::from_secs(10).unwrap(), fragment)
 		.unwrap();

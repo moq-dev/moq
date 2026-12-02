@@ -741,7 +741,7 @@ export class Sync {
 		let delay = Duration.ZERO;
 		if (lock !== undefined && reference !== undefined) {
 			delay = Duration.millis(Math.max(0, lock - reference));
-		} else if (mode instanceof Duration) {
+		} else if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			delay = effect.get(this.#target);
@@ -843,7 +843,7 @@ export class Sync {
 		if (!own.lookahead.isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
 		if (shared.delay === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';
 		if (!shared.lookahead.isZero()) return "Watch.Sync: a group can't hold a lookahead";
-		if (shared.delay instanceof Duration && shared.delay.gt(shared.cap)) {
+		if (Duration.is(shared.delay) && shared.delay.gt(shared.cap)) {
 			return "Watch.Sync: a group's delay can't exceed its cap";
 		}
 		return undefined;
@@ -861,7 +861,7 @@ export class Sync {
 			const apart = effect.get(member.apart);
 			const zero = effect.get(member.zero);
 			const place = effect.get(member.place);
-			const target = (mode instanceof Duration ? mode : effect.get(member.target)).asMillis();
+			const target = (Duration.is(mode) ? mode : effect.get(member.target)).asMillis();
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:

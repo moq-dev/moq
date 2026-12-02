@@ -156,9 +156,9 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 	/// One CMAF frame per fragment.
 	Passthrough(Box<Passthrough<E>>),
 	/// One Legacy frame per sample.
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
 	/// One Legacy frame per sample.
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 /// A track republishing its source fragments whole, writing groups by hand.
@@ -236,10 +236,10 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			.close(None)
 			.and_then(|()| Ok(self.track.clone().finish().map(drop)?))
 		{
-			if let Some(group) = self.group.take() {
-				let _ = group.abort(err.reason());
-			}
+			// Held through the track's abort, which ends the open group with the cause too.
+			let group = self.group.take();
 			let _ = self.track.clone().abort(err.reason());
+			drop(group);
 			return Err(err);
 		}
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -430,7 +430,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let result = self.drain(data);
 		if let Err(err) = &result {
 			if let Some(Body::Media(mut mdat)) = self.body.take() {
-				mdat.abort(moq_net::Error::MalformedTrack);
+				mdat.abort();
 			}
 			self.buffer = BytesMut::new();
 			self.moof = None;
@@ -528,7 +528,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						*remaining -= count;
 					}
 					if let Err(err) = written {
-						mdat.abort(moq_net::Error::MalformedTrack);
+						mdat.abort();
 						return Err(err);
 					}
 					let published = mdat.chunks.is_empty();
@@ -724,7 +724,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let track = self
 			.broadcast
 			.unique_track(suffix, self.catalog.track_info(kind.priority()));
-		let wire = crate::catalog::hang::Container::new(&Container::Legacy, wire_kind)?;
+		let wire = crate::catalog::hang::Wire::new(&Container::Legacy, wire_kind)?;
 		Ok(match kind {
 			Kind::Video => Output::Video(reserved.video(track, wire, self.init_video(trak, moov)?)?),
 			Kind::Audio => Output::Audio(reserved.audio(track, wire, self.init_audio(trak, moov)?)?),
@@ -752,7 +752,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		config.lang = Some(trak.mdia.mdhd.language.clone());
 		// The picker label is the HandlerBox name; `vlab` is an opaque source identifier.
 		config.label = (!trak.mdia.hdlr.name.is_empty()).then(|| trak.mdia.hdlr.name.clone());
-		let wire = crate::catalog::hang::Container::new(&config.container, crate::container::Kind::Data)?;
+		let wire = crate::catalog::hang::Wire::new(&config.container, crate::container::Kind::Data)?;
 		let track = self
 			.broadcast
 			.unique_track(".mp4-t", self.catalog.track_info(hang::catalog::PRIORITY.text));
@@ -1412,13 +1412,12 @@ struct Mdat {
 }
 
 impl Mdat {
-	fn abort(&mut self, err: moq_net::Error) {
+	/// Give up every frame still being written, and the groups they hold.
+	fn abort(&mut self) {
 		for pending in &mut self.tracks {
 			match pending.writer.take() {
-				Some(Writer::Fragment(writer)) => {
-					let _ = writer.abort(err.clone());
-				}
-				Some(Writer::Sample(sample)) => sample.abort(err.clone()),
+				Some(Writer::Fragment(writer)) => writer.abort(),
+				Some(Writer::Sample(sample)) => sample.abort(),
 				None => {}
 			}
 		}
@@ -1922,7 +1921,7 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 		};
 		// A decode-order container learns the delay from `decode`; the others need it told.
 		if sample.pts > sample.dts {
-			producer.reorder(Timestamp::new(sample.pts - sample.dts, timescale)?);
+			producer.reorder(Timestamp::new(sample.pts - sample.dts, timescale)?.try_into()?);
 		}
 		let timestamp = placement.offset.apply(sample.timestamp)?;
 		// Mapped only where read: an edit list can place the first decode time before the
@@ -1969,7 +1968,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.deferred = Deferred::default();
 		let truncated = match self.body.take() {
 			Some(Body::Media(mut mdat)) if !mdat.chunks.is_empty() => {
-				mdat.abort(moq_net::Error::WrongSize);
+				mdat.abort();
 				true
 			}
 			_ => false,
@@ -2004,21 +2003,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
 	/// rather than ending them as a complete recording.
 	pub fn abort(mut self, err: moq_net::Error) {
-		if let Some(Body::Media(mdat)) = &mut self.body {
-			mdat.abort(err.clone());
-		}
+		// The frames still being written are held through their tracks' aborts, which end their
+		// groups with `err` too.
+		let body = self.body.take();
 		for track in std::mem::take(&mut self.text).into_values() {
 			track.producer.abort(err.clone());
 		}
 		// Dropping each track's rendition retires its catalog entry.
 		for track in std::mem::take(&mut self.tracks).into_values() {
 			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => {
-				if let Some(group) = passthrough.group.take() {
-					let _ = group.abort(err.clone());
-				}
+				let group = passthrough.group.take();
 				let _ = passthrough.track.abort(err.clone());
+				drop(group);
 			});
 		}
+		drop(body);
 	}
 
 	/// Close the current group on every track, keying the groups after it at their own times: for
@@ -2160,7 +2159,7 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// publishes it again, as when an HLS import replaces this init segment's importer.
 	fn drop(&mut self) {
 		if let Some(Body::Media(mdat)) = &mut self.body {
-			mdat.abort(moq_net::Error::Cancel);
+			mdat.abort();
 		}
 		for track in self.text.values_mut() {
 			if let Err(err) = track.producer.end() {
@@ -2869,12 +2868,8 @@ mod tests {
 			// In place, so the tracks can be inspected after the failure.
 			let err = import.finish_in_place().unwrap_err();
 			assert!(matches!(err, crate::Error::Mp4(_)), "{err:?}");
-			let second = start(&consumer, 5_512);
-			assert_eq!(
-				groups(&mut consumer),
-				[(0, Some(2)), (second, None)],
-				"passthrough: {passthrough}"
-			);
+			// The failed group was given up before the reader took it, so it is never handed out.
+			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
 			let finished = match &import.tracks[&id].output {
 				Output::Audio(output) => output.finished(),
 				Output::Passthrough(output) => output.track.finished(),

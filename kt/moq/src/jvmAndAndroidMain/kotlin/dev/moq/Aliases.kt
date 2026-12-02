@@ -168,10 +168,7 @@ typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
-/**
- * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
- * track.
- */
+/** A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track. */
 typealias Datagram = uniffi.moq.MoqDatagram
 
 /**
@@ -188,7 +185,7 @@ typealias FrameHeader = uniffi.moq.MoqFrameHeader
 
 /**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
- * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
+ * `scale` and the group key (a datagram's key) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
@@ -343,10 +340,8 @@ typealias ConnectionState = uniffi.moq.MoqConnectionState
 /**
  * Retry pacing for the automatic reconnect: initial delay, multiplier, ceiling, and give-up window.
  * A null field keeps its default, zero means zero (retry at once, or give up at the first failure),
- * and `maxUnlimited` lifts the ceiling. Until the peer has accepted a session's credential or
- * drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed
- * up 1s), a failed dial or a closed session, such as a refused credential, ends the connection with
- * its error rather than retrying.
+ * and `maxUnlimited` lifts the ceiling. It paces only redials of an established session: the first
+ * connect throws its error rather than retrying.
  */
 typealias Backoff = uniffi.moq.MoqBackoff
 
@@ -370,7 +365,7 @@ typealias Retry = uniffi.moq.MoqRetry
 // (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
 // constructors through the alias (`AudioFormat.opus()`).
 
-/** Writes live datagrams with an independent sequence counter and no cache. */
+/** Writes live datagrams keyed by their timestamp, with no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer
 
 /** Reads a live datagram track in arrival order from its own cursor. */

@@ -57,6 +57,7 @@ pub use producer::{Finished, Guard, Producer};
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use bytes::Bytes;
@@ -244,17 +245,12 @@ mod test {
 		assert_eq!(values, vec![1, 2, 3]);
 	}
 
-	/// A failed snapshot group is that group's gap, whatever it failed with: a superseded group
-	/// the relay reclaimed, or a publisher's own abort. A snapshot reader only wants the newest
-	/// value, so it drops the group and takes the replacement.
+	/// A failed snapshot group is that group's gap, whether its publisher gave it up for now or
+	/// skipped it for good. A snapshot reader only wants the newest value, so it drops the group
+	/// and takes the replacement.
 	#[test]
 	fn a_lost_group_waits_for_its_replacement() {
-		// Lost on this side, reset by the publisher, or aborted by it: the same gap either way.
-		for lost in [
-			moq_net::Error::Old,
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::App(7),
-		] {
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -264,13 +260,16 @@ mod test {
 
 			// Group 0 delivers a value, then stays open with the reader parked on its next frame.
 			let group = track
-				.create_group(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 			assert!(consumer.poll_latest(&waiter).is_pending());
 
 			// The group is lost out from under the reader.
-			group.abort(lost).unwrap();
+			match skip {
+				true => group.skip(),
+				false => group.abort(),
+			}
 			assert!(
 				consumer.poll_latest(&waiter).is_pending(),
 				"a lost group must not end the reader"
@@ -278,10 +277,10 @@ mod test {
 
 			// The replacement arrives and the reader picks up where the value now lives.
 			let _group = track
-				.create_group(
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(1).unwrap(),
 					Bytes::from_static(br#"{"a":2}"#),
-				)
+				))
 				.unwrap();
 			assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 2 })));
 		}
@@ -299,11 +298,11 @@ mod test {
 		let waiter = kio::Waiter::noop();
 
 		let group = track
-			.create_group(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#))
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(br#"{"a":1}"#)))
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort();
 		let _track = track.finish().unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}
@@ -1055,10 +1054,10 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(10_000).unwrap(),
 				bytes::Bytes::from_static(b"{}"),
-			)
+			))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1176,10 +1175,10 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::ZERO,
 				Bytes::from(serde_json::to_vec(&json!({ "a": 1 })).unwrap()),
-			)
+			))
 			.unwrap();
 		let mut consumer = Consumer::<Value>::new(track.consume(), consumer::Config::default());
 		let _track = track.finish().unwrap();

@@ -1,9 +1,9 @@
-//! Datagram tracks: live, unreliable payloads addressed by their own sequence.
+//! Datagram tracks: live, unreliable payloads addressed by their timestamp.
 //!
 //! A datagram track is fixed as one when it is created, independent of any stream track of
 //! the same name. Each datagram is one self-contained payload carried in a single QUIC
-//! datagram: best-effort, unordered, and never retransmitted, cached, or fetched. It has a
-//! sequence from the track's own counter and a timestamp, and no group.
+//! datagram: best-effort, unordered, and never retransmitted, cached, or fetched. Its
+//! [`Timestamp`] is its one key, as a group's start is, and it has no group.
 //!
 //! A broadcast creates a [`Producer`] with
 //! [`broadcast::Producer::create_datagrams`](crate::broadcast::Producer::create_datagrams),
@@ -16,7 +16,7 @@
 //! encoded body exceeds the transport's datagram size, and sessions that can't carry
 //! datagrams at all (moq-lite before 05, or stream-only transports like WebSocket) never
 //! deliver them. Moq-transport maps a datagram track onto SUBSCRIBE and OBJECT_DATAGRAM,
-//! with the sequence as the group ID and object ID 0.
+//! with the timestamp's value as the group ID and object ID 0.
 //!
 //! Moq-lite 07 asks for a datagram track on a request of its own. Moq-lite 05 and 06 carry a
 //! name's groups and datagrams on one subscription, as moq-transport does: a session serves
@@ -65,16 +65,37 @@ const MAX_BUFFERED_BYTES: usize = 64 * 1024;
 /// The default subscriber priority of a [`Consumer`].
 const DEFAULT_PRIORITY: i8 = 0;
 
-/// A single unreliable payload: its sequence, its timestamp, and the bytes.
+/// A single unreliable payload: its timestamp and the bytes.
+///
+/// The timestamp is the datagram's key, as a group's start is: the same key always carries the
+/// same payload, and new content takes a fresh key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
-	/// The datagram track's own sequence number.
-	pub sequence: u64,
-	/// Presentation timestamp in the track's timescale, or on a scale-less track
-	/// [`Timestamp::unscaled`] at its sequence.
+	/// The datagram's key: its presentation time in the track's timescale, or on a scale-less
+	/// track a bare [`Timestamp::unscaled`] key.
 	pub timestamp: Timestamp,
 	/// The datagram payload.
 	pub payload: Bytes,
+}
+
+impl Datagram {
+	/// A datagram keyed by `timestamp`.
+	pub fn new<B: crate::IntoBytes>(timestamp: Timestamp, payload: B) -> Self {
+		Self {
+			timestamp,
+			payload: payload.into_bytes(),
+		}
+	}
+}
+
+/// A buffered datagram with the key it arrived under on a hop that can't derive it.
+#[derive(Clone)]
+struct Stored {
+	datagram: Datagram,
+	/// The key the datagram carried on a legacy hop: a moq-lite 05/06 sequence, or a
+	/// moq-transport Group ID. A hop to the same kind of peer sends it again verbatim, since
+	/// two payloads at one timestamp stay distinct under it. `None` from a producer.
+	wire: Option<u64>,
 }
 
 /// Publisher-side properties of a datagram track, fixed when it is created.
@@ -129,14 +150,11 @@ impl Info {
 struct State {
 	// `None` while a request waits for a handler to accept it.
 	info: Option<Info>,
-	buffer: VecDeque<Datagram>,
+	buffer: VecDeque<Stored>,
 	// The payload bytes `buffer` holds.
 	bytes: usize,
 	// The absolute index of `buffer[0]`, so consumers keep a cursor past what was dropped.
 	offset: u64,
-	// The sequence `append` assigns next: one past the highest written, or `None` once
-	// `u64::MAX` was written and no sequence follows it.
-	next: Option<u64>,
 	// Set once the track ends: `Ok` for a finish.
 	end: Option<Result<()>>,
 	// Live producer-side handles: producers and an unanswered request.
@@ -156,18 +174,14 @@ impl State {
 		}
 	}
 
-	fn push(&mut self, datagram: Datagram) {
-		self.bytes += datagram.payload.len();
+	fn push(&mut self, stored: Stored) {
+		self.bytes += stored.datagram.payload.len();
 		while self.buffer.len() >= MAX_BUFFERED || (!self.buffer.is_empty() && self.bytes > MAX_BUFFERED_BYTES) {
 			let dropped = self.buffer.pop_front().expect("not empty");
-			self.bytes -= dropped.payload.len();
+			self.bytes -= dropped.datagram.payload.len();
 			self.offset += 1;
 		}
-		self.next = match (self.next, datagram.sequence.checked_add(1)) {
-			(Some(next), Some(after)) => Some(next.max(after)),
-			_ => None,
-		};
-		self.buffer.push_back(datagram);
+		self.buffer.push_back(stored);
 	}
 
 	/// End the track, returning its listing to withdraw once this lock is released, since
@@ -238,7 +252,7 @@ impl super::WeakEntry for Weak {
 
 /// Writes datagrams to a datagram track.
 ///
-/// Clones share the track and its sequence counter. The track ends on [`Self::finish`],
+/// Clones share the track. The track ends on [`Self::finish`],
 /// [`Self::abort`], or the last producer dropping, which consumers see as
 /// [`Error::Dropped`].
 pub struct Producer {
@@ -254,7 +268,6 @@ impl Producer {
 	pub(super) fn new(name: Arc<str>, info: Option<Info>) -> Self {
 		let state = State {
 			info,
-			next: Some(0),
 			producers: 1,
 			..Default::default()
 		};
@@ -295,50 +308,33 @@ impl Producer {
 		&self.info
 	}
 
-	/// Append a datagram with the next sequence number, returning that sequence.
+	/// Write a datagram, keyed by its timestamp.
 	///
-	/// A scale-less track has no time, so its datagram's [`Timestamp::unscaled`] names the
-	/// sequence instead, as its key names a group. A timestamp that doesn't match the track
-	/// is [`Error::TimestampMismatch`]. Keep payloads well under the 1200-byte minimum path
-	/// MTU: a hop drops a datagram that does not fit.
-	pub fn append<B: crate::IntoBytes>(&mut self, timestamp: Timestamp, payload: B) -> Result<u64> {
-		let mut state = self.state.lock();
-		let sequence = match timestamp.scale() {
-			Some(_) => state.next.ok_or(crate::coding::BoundsExceeded)?,
-			None => timestamp.value(),
-		};
-		self.push(
-			&mut state,
-			Datagram {
-				sequence,
-				timestamp,
-				payload: payload.into_bytes(),
-			},
-		)?;
-		Ok(sequence)
+	/// The same timestamp must always carry the same payload, and new content takes a fresh
+	/// one, as a group's start does; the track doesn't check, and delivers a repeat or an older
+	/// key, since datagrams are unordered. A timestamp that doesn't match the track's
+	/// [`timescale`](Info::timescale) is [`Error::TimestampMismatch`]. Keep payloads well under
+	/// the 1200-byte minimum path MTU: a hop drops a datagram that does not fit.
+	pub fn write(&mut self, datagram: Datagram) -> Result<()> {
+		self.push(datagram, None)
 	}
 
-	/// Insert a datagram with an explicit sequence, as a relay forwarding one does.
-	///
-	/// [`Self::append`] continues past the highest sequence inserted. Nothing checks the
-	/// sequence otherwise: datagrams are unordered, so a repeat or an older one is delivered.
-	pub fn insert(&mut self, datagram: Datagram) -> Result<()> {
-		let mut state = self.state.lock();
-		self.push(&mut state, datagram)
+	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
+	/// kind of peer can send that key again.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn write_wire(&mut self, datagram: Datagram, wire: u64) -> Result<()> {
+		self.push(datagram, Some(wire))
 	}
 
-	fn push(&self, state: &mut State, mut datagram: Datagram) -> Result<()> {
+	fn push(&mut self, mut datagram: Datagram, wire: Option<u64>) -> Result<()> {
 		if datagram.payload.len() > MAX_PAYLOAD {
 			return Err(Error::FrameTooLarge);
 		}
+		let mut state = self.state.lock();
 		state.closed()?;
 		datagram.timestamp = self.info.rescale(datagram.timestamp)?;
-		// A scale-less datagram's timestamp is its sequence.
-		if datagram.timestamp.scale().is_none() && datagram.timestamp.value() != datagram.sequence {
-			return Err(Error::TimestampMismatch);
-		}
 		self.stats.meter().datagram(datagram.payload.len() as u64);
-		state.push(datagram);
+		state.push(Stored { datagram, wire });
 		Ok(())
 	}
 
@@ -402,7 +398,7 @@ impl Producer {
 		Poll::Ready(())
 	}
 
-	/// End the track with [`Error::Cancel`] if it has no consumer, returning whether it ended.
+	/// End the track with `Error::Stream(StreamError::Cancel)` if it has no consumer, returning whether it ended.
 	///
 	/// Atomic with a consumer joining, so a session letting an unread track go never strands
 	/// a reader that arrived meanwhile: that reader either keeps the track or finds it ended
@@ -413,7 +409,7 @@ impl Producer {
 		if !state.priorities.is_empty() {
 			return false;
 		}
-		let unlist = state.end(Err(Error::Cancel));
+		let unlist = state.end(Err(Error::Stream(crate::StreamError::Cancel)));
 		drop(state);
 		drop(unlist);
 		true
@@ -533,6 +529,9 @@ pub struct Consumer {
 	delegated: bool,
 }
 
+/// A datagram with the key a legacy hop delivered it under, if one did.
+type Delivered = (Datagram, Option<u64>);
+
 impl Consumer {
 	/// Join a live track, or `None` once it ended.
 	fn join(name: Arc<str>, state: &kio::Shared<State>, stats: stats::Scope, priority: Option<i8>) -> Option<Self> {
@@ -610,6 +609,12 @@ impl Consumer {
 	/// A consumer that fell behind skips the datagrams the track no longer holds.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
+		let next = ready!(self.poll_recv_wire(waiter))?;
+		Poll::Ready(Ok(next.map(|(datagram, _)| datagram)))
+	}
+
+	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
+	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
 		let state = ready!(self.state.poll(waiter, |state| {
 			match state.end.is_some() || state.has_next(cursor) {
@@ -623,13 +628,13 @@ impl Consumer {
 			return Poll::Ready(end.map(|()| None));
 		}
 		let index = self.cursor.max(state.offset);
-		let datagram = state.buffer[(index - state.offset) as usize].clone();
+		let Stored { datagram, wire } = state.buffer[(index - state.offset) as usize].clone();
 		drop(state);
 		self.cursor = index + 1;
 		if !self.delegated {
 			self.stats.meter().datagram(datagram.payload.len() as u64);
 		}
-		Poll::Ready(Ok(Some(datagram)))
+		Poll::Ready(Ok(Some((datagram, wire))))
 	}
 
 	/// This consumer's subscriber priority.
@@ -693,7 +698,7 @@ impl Drop for Consumer {
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
-				let unlisted = state.end(Err(Error::Cancel));
+				let unlisted = state.end(Err(Error::Stream(crate::StreamError::Cancel)));
 				debug_assert!(
 					unlisted.is_none(),
 					"only a created track is listed, and it has its info"
@@ -726,7 +731,7 @@ mod tests {
 
 	fn sequence(consumer: &mut Consumer) -> u64 {
 		match recv(consumer) {
-			Poll::Ready(Ok(Some(datagram))) => datagram.sequence,
+			Poll::Ready(Ok(Some(datagram))) => datagram.timestamp.value(),
 			other => panic!("expected a datagram, got {other:?}"),
 		}
 	}
@@ -742,7 +747,7 @@ mod tests {
 		assert_eq!(producer.priority(), Some(-7));
 		drop(reader);
 		assert_eq!(producer.priority(), None);
-		producer.append(seq(0), &b"tail"[..]).unwrap();
+		producer.write(Datagram::new(seq(0), &b"tail"[..])).unwrap();
 		producer.finish();
 		for consumer in [&mut observer, &mut copy] {
 			let Poll::Ready(Ok(Some(datagram))) = consumer.poll_recv(&kio::Waiter::noop()) else {
@@ -757,52 +762,41 @@ mod tests {
 	}
 
 	#[test]
-	fn append_counts_its_own_sequence_past_inserts() {
+	fn datagrams_are_delivered_in_arrival_order_whatever_their_key() {
 		let mut producer = Info::default().with_timescale(Timescale::MILLI).produce("dg");
 		let mut consumer = producer.consume();
-		assert_eq!(producer.append(ms(0), "a").unwrap(), 0);
-		producer
-			.insert(Datagram {
-				sequence: 10,
-				timestamp: ms(10),
-				payload: Bytes::from_static(b"b"),
-			})
-			.unwrap();
-		// An older one is still delivered, and moves nothing back.
-		producer
-			.insert(Datagram {
-				sequence: 3,
-				timestamp: ms(3),
-				payload: Bytes::from_static(b"c"),
-			})
-			.unwrap();
-		assert_eq!(producer.append(ms(11), "d").unwrap(), 11);
+		for millis in [0, 10, 3, 11] {
+			producer.write(Datagram::new(ms(millis), "x")).unwrap();
+		}
 		let got: Vec<u64> = (0..4).map(|_| sequence(&mut consumer)).collect();
 		assert_eq!(got, [0, 10, 3, 11]);
 		assert!(recv(&mut consumer).is_pending());
 	}
 
-	/// Past `u64::MAX` no sequence remains, so `append` refuses instead of repeating it.
 	#[test]
-	fn append_refuses_once_the_sequence_is_spent() {
+	fn a_legacy_key_rides_beside_the_datagram() {
 		let mut producer = Info::default().with_timescale(Timescale::MILLI).produce("dg");
-		producer
-			.insert(Datagram {
-				sequence: u64::MAX,
-				timestamp: ms(0),
-				payload: Bytes::from_static(b"last"),
-			})
-			.unwrap();
-		assert!(matches!(producer.append(ms(1), "x"), Err(Error::BoundsExceeded(_))));
+		let mut consumer = producer.consume();
+		producer.write_wire(Datagram::new(ms(5), "a"), 42).unwrap();
+		producer.write(Datagram::new(ms(5), "b")).unwrap();
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some((first, wire)))) = consumer.poll_recv_wire(&waiter) else {
+			panic!("expected a datagram");
+		};
+		assert_eq!((first.payload.as_ref(), wire), (&b"a"[..], Some(42)));
+		let Poll::Ready(Ok(Some((_, wire)))) = consumer.poll_recv_wire(&waiter) else {
+			panic!("expected a datagram");
+		};
+		assert_eq!(wire, None);
 	}
 
 	#[test]
 	fn a_consumer_starts_live() {
 		let mut producer = Info::default().produce("dg");
-		producer.append(seq(0), "old").unwrap();
+		producer.write(Datagram::new(seq(0), "old")).unwrap();
 		let mut consumer = producer.consume();
 		assert!(recv(&mut consumer).is_pending());
-		producer.append(seq(1), "new").unwrap();
+		producer.write(Datagram::new(seq(1), "new")).unwrap();
 		assert_eq!(sequence(&mut consumer), 1);
 	}
 
@@ -811,7 +805,7 @@ mod tests {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
 		for sequence in 0..MAX_BUFFERED as u64 + 5 {
-			producer.append(seq(sequence), "x").unwrap();
+			producer.write(Datagram::new(seq(sequence), "x")).unwrap();
 		}
 		assert_eq!(sequence(&mut consumer), 5);
 	}
@@ -822,7 +816,7 @@ mod tests {
 		let mut consumer = producer.consume();
 		let payload = Bytes::from(vec![0; MAX_BUFFERED_BYTES / 4]);
 		for sequence in 0..8 {
-			producer.append(seq(sequence), payload.clone()).unwrap();
+			producer.write(Datagram::new(seq(sequence), payload.clone())).unwrap();
 		}
 		// Four fit, so the oldest four went.
 		assert_eq!(sequence(&mut consumer), 4);
@@ -830,7 +824,9 @@ mod tests {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
 		for sequence in 0..2 {
-			producer.append(seq(sequence), vec![0; MAX_PAYLOAD]).unwrap();
+			producer
+				.write(Datagram::new(seq(sequence), vec![0; MAX_PAYLOAD]))
+				.unwrap();
 		}
 		assert_eq!(sequence(&mut consumer), 1);
 	}
@@ -839,8 +835,13 @@ mod tests {
 	fn timestamps_must_match_the_track() {
 		let mut timed = Info::default().with_timescale(Timescale::MILLI).produce("dg");
 		let mut consumer = timed.consume();
-		assert!(matches!(timed.append(seq(0), "x"), Err(Error::TimestampMismatch)));
-		timed.append(Timestamp::from_secs(1).unwrap(), "x").unwrap();
+		assert!(matches!(
+			timed.write(Datagram::new(seq(0), "x")),
+			Err(Error::TimestampMismatch)
+		));
+		timed
+			.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x"))
+			.unwrap();
 		let Poll::Ready(Ok(Some(datagram))) = recv(&mut consumer) else {
 			panic!("expected a datagram");
 		};
@@ -848,17 +849,10 @@ mod tests {
 		assert_eq!(datagram.timestamp, Timestamp::from_millis(1000).unwrap());
 		let mut untimed = Info::default().produce("dg");
 		assert!(matches!(
-			untimed.append(Timestamp::from_secs(1).unwrap(), "x"),
+			untimed.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x")),
 			Err(Error::TimestampMismatch)
 		));
-		// A scale-less datagram's timestamp names its sequence, so another is a mismatch.
-		let wrong = Datagram {
-			sequence: 4,
-			timestamp: seq(5),
-			payload: Bytes::from_static(b"x"),
-		};
-		assert!(matches!(untimed.insert(wrong), Err(Error::TimestampMismatch)));
-		assert_eq!(untimed.append(seq(4), "x").unwrap(), 4);
+		untimed.write(Datagram::new(seq(4), "x")).unwrap();
 	}
 
 	#[test]
@@ -867,7 +861,7 @@ mod tests {
 		let mut finished = producer.consume();
 		producer.clone().finish();
 		assert!(matches!(recv(&mut finished), Poll::Ready(Ok(None))));
-		assert!(matches!(producer.append(seq(0), "x"), Err(Error::Closed)));
+		assert!(matches!(producer.write(Datagram::new(seq(0), "x")), Err(Error::Closed)));
 
 		let producer = Info::default().produce("dg");
 		let mut dropped = producer.consume();
@@ -879,8 +873,8 @@ mod tests {
 	fn a_finish_delivers_what_is_buffered() {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
-		producer.append(seq(0), "a").unwrap();
-		producer.append(seq(1), "b").unwrap();
+		producer.write(Datagram::new(seq(0), "a")).unwrap();
+		producer.write(Datagram::new(seq(1), "b")).unwrap();
 		producer.finish();
 		assert_eq!(sequence(&mut consumer), 0);
 		assert_eq!(sequence(&mut consumer), 1);
@@ -889,7 +883,7 @@ mod tests {
 		// A consumer arriving after the finish never reads them.
 		let mut producer = Info::default().produce("dg");
 		let _reading = producer.consume();
-		producer.append(seq(0), "a").unwrap();
+		producer.write(Datagram::new(seq(0), "a")).unwrap();
 		producer.clone().finish();
 		let mut late = producer.consume();
 		assert!(matches!(recv(&mut late), Poll::Ready(Ok(None))));
@@ -897,12 +891,12 @@ mod tests {
 		// Nobody left to read them, they go: on a finish with no consumer, or with the last
 		// consumer of a finished track.
 		let mut producer = Info::default().produce("dg");
-		producer.append(seq(0), "a").unwrap();
+		producer.write(Datagram::new(seq(0), "a")).unwrap();
 		producer.clone().finish();
 		assert!(producer.state.read().buffer.is_empty());
 		let mut producer = Info::default().produce("dg");
 		let reading = producer.consume();
-		producer.append(seq(0), "a").unwrap();
+		producer.write(Datagram::new(seq(0), "a")).unwrap();
 		producer.clone().finish();
 		assert_eq!(producer.state.read().buffer.len(), 1);
 		drop(reading);
@@ -912,9 +906,12 @@ mod tests {
 		// An abort drops them.
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
-		producer.append(seq(0), "a").unwrap();
-		producer.abort(Error::Cancel);
-		assert!(matches!(recv(&mut consumer), Poll::Ready(Err(Error::Cancel))));
+		producer.write(Datagram::new(seq(0), "a")).unwrap();
+		producer.abort(Error::Stream(crate::StreamError::Cancel));
+		assert!(matches!(
+			recv(&mut consumer),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+		));
 	}
 
 	#[test]
@@ -965,11 +962,14 @@ mod tests {
 
 		let request = Request::new("dg".into());
 		let mut consumer = request.weak().try_consume(stats::Scope::default()).unwrap();
-		request.reject(Error::NotFound);
-		assert!(matches!(recv(&mut consumer), Poll::Ready(Err(Error::NotFound))));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			recv(&mut consumer),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+		));
 		assert!(matches!(
 			consumer.poll_info(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::NotFound))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
 		));
 	}
 }

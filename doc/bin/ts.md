@@ -70,7 +70,9 @@ H.264/H.265 access units can span PES, and one PES can hold several. Each
 access unit needs a PTS, or a declared proportional POC clock: AVC needs
 `fixed_frame_rate_flag` and `temporal_poc_flag` in the TS timing descriptor
 plus fixed-rate SPS VUI, and HEVC needs VUI's
-`vui_poc_proportional_to_timing_flag`. Missing timing ends the import rather
+`vui_poc_proportional_to_timing_flag`. An AVC stream using slice groups (FMO,
+Baseline and Extended profiles only) gets no POC clock, so each of its access
+units needs a PTS. Missing timing ends the import rather
 than repeat a timestamp. Sections and whole PES take their place from the
 media clock, or from the first PCR when the PMT declares only data; one before
 the first PCR is dropped. Audio-only and data-only programs work too; a
@@ -239,12 +241,12 @@ Passthrough carries damaged packets as they came.
 
 ## Evidence
 
-Every claim above has an automated test. **PR** runs in the Rust gate on every
-pull request (`just rs test -p moq-mux`, on a paused clock). **Nightly** runs in
-the [TS workflow](https://github.com/moq-dev/moq/blob/main/.github/workflows/ts.yml)
-every night and on release PRs: a relay round trip through the CLI, graded by
-TSDuck, FFmpeg, and the harness's own models. **Nightly only** skips release
-PRs. The [harness README](https://github.com/moq-dev/moq/blob/main/test/ts/README.md)
+Every claim above has an automated test. **PR** runs in the merge queue's Rust
+gate (`just rs test -p moq-mux`, on a paused clock). **Nightly** runs in the
+[TS workflow](https://github.com/moq-dev/moq/blob/main/.github/workflows/ts.yml)
+every night: a relay round trip through the CLI, graded by TSDuck, FFmpeg, and
+the harness's own models. **Nightly only** marks that workflow's long,
+real-time runs. The [harness README](https://github.com/moq-dev/moq/blob/main/test/ts/README.md)
 details each grader and its negative controls.
 
 ### Semantic profile

@@ -12,6 +12,7 @@
 //! no catalog.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -52,8 +53,8 @@ async fn link(version: Version, from: &origin::Producer, to: &origin::Producer, 
 }
 
 fn abort(pair: MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// Let every task settle. Time is paused, so this returns once the runtime is idle.
@@ -137,7 +138,7 @@ impl Topology {
 
 	fn write(&mut self, payload: &str) {
 		let at = Timestamp::from_millis(self.written.len() as u64 * 10).unwrap();
-		self.group.write_frame(at, payload.as_bytes()).unwrap();
+		self.group.write_frame(Frame::new(at, payload.as_bytes())).unwrap();
 		self.written.push(payload.to_string());
 	}
 

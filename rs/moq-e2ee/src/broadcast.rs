@@ -77,7 +77,7 @@ impl Producer {
 				semantic.to_string(),
 			))),
 			Err(err) => {
-				request.reject(moq_net::Error::Cancel);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
 			}
 		}
@@ -86,7 +86,7 @@ impl Producer {
 	/// Create the datagram track for `semantic` under its physical name.
 	///
 	/// A name this generation already produced datagrams for, even on another broadcast,
-	/// resumes above every datagram sequence it allocated. A stream track of the same name is
+	/// resumes above every datagram timestamp it wrote. A stream track of the same name is
 	/// independent.
 	///
 	/// # Errors
@@ -120,7 +120,7 @@ impl Producer {
 /// Yields each requested track under its semantic name, as
 /// [`moq_net::broadcast::Requests`] does for a plaintext broadcast. A requested name that this
 /// generation did not issue, such as one a relay forged or another epoch's, is answered as
-/// [`moq_net::Error::NotFound`] after at most one open, and keeps no state. A name it did issue
+/// `moq_net::Error::Stream(StreamError::NotFound)` after at most one open, and keeps no state. A name it did issue
 /// is claimed only when the handler accepts its request.
 #[derive(Clone)]
 pub struct Requests {
@@ -148,7 +148,7 @@ impl Requests {
 					let generation = self.generation.clone();
 					return Poll::Ready(Ok(track::Request::new(request, generation, claim, semantic)));
 				}
-				Err(_) => request.reject(moq_net::Error::NotFound),
+				Err(_) => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 			}
 		}
 	}
@@ -205,7 +205,7 @@ fn open(generation: &generation::Producer, name: &str, domain: Domain) -> Result
 /// tracks.
 ///
 /// Created by [`Requests::datagrams`]. A requested name this generation did not issue is
-/// answered as [`moq_net::Error::NotFound`] after at most one open, and keeps no state.
+/// answered as `moq_net::Error::Stream(StreamError::NotFound)` after at most one open, and keeps no state.
 #[derive(Clone)]
 pub struct DatagramRequests {
 	inner: moq_net::broadcast::DatagramRequests,
@@ -227,7 +227,7 @@ impl DatagramRequests {
 					let generation = self.generation.clone();
 					return Poll::Ready(Ok(datagram::Request::new(request, generation, claim, semantic)));
 				}
-				Err(_) => request.reject(moq_net::Error::NotFound),
+				Err(_) => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 			}
 		}
 	}
@@ -275,7 +275,7 @@ impl Lister {
 	///
 	/// # Errors
 	///
-	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, or [`moq_net::Error::NotFound`]
+	/// [`Error::Identity`] if `semantic` exceeds 65535 bytes, or `moq_net::Error::Stream(StreamError::NotFound)`
 	/// if this answer does not list that kind and name.
 	pub fn remove(&self, kind: moq_net::broadcast::Kind, semantic: &str) -> Result<()> {
 		let name = self.generation.name(semantic)?;

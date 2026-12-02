@@ -10,6 +10,7 @@
 //! it never arrives: the subscription must still start, at the oldest group the copy holds.
 
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::track::{Info, Range, Subscription};
@@ -24,7 +25,7 @@ const STEP: u64 = 100;
 
 fn write(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }

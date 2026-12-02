@@ -2,15 +2,25 @@
 
 ## Goal
 
-With two or more available paths, a moq-quic connection sends each packet
+With two or more available paths, a kuic connection sends each packet
 once, on the lowest-RTT path that has congestion window room, so its rate
 approaches the sum of the paths' capacities. Data lost on one path is
 retransmitted on whichever path the scheduler picks next, so a dying link
-costs one loss-detection delay and no extra bytes. Real-time media arrives
-no later than it would on the best single path. Backup paths stay idle
+costs one loss-detection delay and no extra bytes. Media delivery latency
+(p50 and p99 by priority) is compared against the fastest single path alongside
+aggregate goodput on the bufferbloat cases; any unequal-RTT latency regression
+for latency-critical priorities is recorded with the policy trade-off and
+routed to [redundancy](/quest/m4/quic-multipath-redundancy.md) or a follow-up
+priority-pinning policy rather than silently accepted. Backup paths stay idle
 while an available one lives.
 
 ## Plan
+
+Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
+✅ compare media p50/p99 by priority against fastest-only while measuring
+aggregate goodput (rejected: keeping a hard "no later than best single path"
+requirement and pinning latency-critical streams to the fastest path), so the
+scheduler policy is grounded in the bufferbloat measurements below.
 
 Decided in the [epic](/quest/m3/quic-multipath/README.md): striping first,
 with the scheduler designed as configurable and

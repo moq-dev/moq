@@ -59,10 +59,10 @@ hyper = { workspace = true }
 # `server-auto` reclaims the socket from under the auto builder `axum_server` serves with.
 hyper-util = { workspace = true, features = ["server-auto"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
+# The flow-control limits both QUIC runtimes take, for widening a peer's connection.
+kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
 moq-net = { workspace = true }
-# The flow-control limits both QUIC runtimes take, for widening a peer's connection.
-moq-quic = { workspace = true }
 moq-stats = { workspace = true, features = ["async"] }
 # `relay` offers the lite-07 `ietf` extension on the relay's own links.
 moq-tokio = { workspace = true, features = ["env-filter", "relay", "toml", "watch"] }
@@ -97,10 +97,10 @@ moq-uring = { workspace = true, features = ["quic"] }
 web-transport-proto = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The reuseport group and descriptor passing a handoff carries the sockets with.
+kuic-sock = { workspace = true }
 # `geteuid`, so a handoff only trusts a relay of the same user.
 libc = { workspace = true }
-# The reuseport group and descriptor passing a handoff carries the sockets with.
-moq-sock = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 sd-notify = { workspace = true }
@@ -111,8 +111,8 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
+kongest = { path = "../kongest" }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
-moq-congestion = { path = "../moq-congestion" }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
 moq-net = { path = "../moq-net", features = ["fuzz", "relay", "test-support"] }

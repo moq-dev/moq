@@ -133,13 +133,14 @@ int32_t moq_publish_media_finish(uint32_t media);
 int32_t moq_publish_media_frame(uint32_t media, const uint8_t *payload, uintptr_t payload_size, moq_timestamp timestamp);
 int32_t moq_publish_track(uint32_t broadcast, const char *name, uintptr_t name_len, const moq_track_info *info);
 int32_t moq_publish_track_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
-int32_t moq_publish_track_create_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_track_frame(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_frame(uint32_t group, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_start(uint32_t group, uint64_t *dst);
 int32_t moq_publish_group_finish(uint32_t group);
 int32_t moq_publish_group_finish_at(uint32_t group, uint64_t end);
 int32_t moq_publish_group_ready(uint32_t group, uint64_t size, moq_status_callback on_ready, void *user_data);
+int32_t moq_publish_group_abort(uint32_t group);
+int32_t moq_publish_group_skip(uint32_t group);
 int32_t moq_publish_track_finish(uint32_t track);
 int32_t moq_publish_track_largest(uint32_t track, uint64_t *group, uint64_t *frame, bool *present);
 int32_t moq_publish_timebase(uint32_t broadcast);
@@ -160,6 +161,9 @@ int32_t moq_publish_requests(uint32_t broadcast, moq_status_callback on_request,
 int32_t moq_publish_track_requests(uint32_t track, moq_status_callback on_group, void *user_data);
 int32_t moq_track_request_requests(uint32_t request, moq_status_callback on_group, void *user_data);
 int32_t moq_publish_requests_cancel(uint32_t dynamic);
+int32_t moq_publish_requests_create_group(uint32_t dynamic, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
+int32_t moq_publish_requests_skip(uint32_t dynamic, uint64_t start, uint64_t end);
+int32_t moq_publish_requests_drop(uint32_t dynamic, uint64_t start, uint64_t end);
 int32_t moq_track_request_name(uint32_t request, moq_string *dst);
 int32_t moq_track_request_accept(uint32_t request, const moq_track_info *info);
 int32_t moq_track_request_video(uint32_t request, const moq_video_init *config);
@@ -288,6 +292,6 @@ is true for a new target and false to hold the last one. Apply the target's `bit
 to your encoder and `enabled` through `moq_publish_media_set_enabled`.
 The shared controller drops immediately, ramps raises, ignores small changes,
 and holds without an estimate. A rung disables only with a probing session,
-which on native transports requires moq-quic with BBR3, so bandwidth can recover.
+which on native transports requires kuic with BBR3, so bandwidth can recover.
 Close controls with `moq_rate_control_close` and reservations with
 `moq_reservation_close`; neither owns or closes the media track.

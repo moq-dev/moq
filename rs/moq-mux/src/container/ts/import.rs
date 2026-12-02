@@ -2200,7 +2200,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	broadcast: &mut moq_net::broadcast::Producer,
 	catalog: &mut crate::catalog::Producer<E>,
 	entry: catalog::Track,
-) -> Result<crate::container::Producer<crate::catalog::hang::Container>> {
+) -> Result<crate::container::Producer<crate::catalog::hang::Wire>> {
 	// Verbatim payloads ride the legacy container, which normalizes the per-frame
 	// timestamp to microseconds on the wire (see `hang::container::Frame::encode`),
 	// so the track declares that timescale to match.
@@ -2216,10 +2216,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	// timeline track can collide), and the `VerbatimEntry` that removes this catalog
 	// entry on drop only exists once this function returns successfully, so an entry
 	// published first would be stranded.
-	let media = catalog.media_raw(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	)?;
+	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
 	let mut guard = catalog.edit()?;
 	let Some(mpegts) = guard.ext.mpegts_mut() else {
@@ -2264,7 +2261,7 @@ impl<E: catalog::Catalog> Drop for VerbatimEntry<E> {
 /// The byte-level reassembly lives in [`SectionReassembler`]; this type owns the
 /// track and catalog entry and places each section on the PCR clock.
 struct SectionStream<E: catalog::Catalog> {
-	track: crate::container::Producer<crate::catalog::hang::Container>,
+	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
 	reassembler: SectionReassembler,
@@ -2446,7 +2443,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 /// waits for the next PES on the stream, or for the stream to end, to tell whether a sequence
 /// header begins in it.
 struct PesPacketStream<E: catalog::Catalog> {
-	track: crate::container::Producer<crate::catalog::hang::Container>,
+	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
 	/// The PMT `stream_type`, which says whether an unbounded PES is video.
@@ -5017,7 +5014,7 @@ pub(super) mod test {
 		for _ in 0..3 {
 			import.damage(pid, &error).unwrap();
 		}
-		import.abort(moq_net::Error::Cancel);
+		import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()
@@ -5443,7 +5440,7 @@ pub(super) mod test {
 	// so the cue publishes.
 	#[tokio::test(start_paused = true)]
 	async fn pmt_without_cuei_then_with_cuei_upgrades() {
-		use crate::catalog::hang::{Catalog, Container};
+		use crate::catalog::hang::{Catalog, Wire};
 		use crate::container::Consumer;
 		use crate::container::ts::catalog::Ext;
 
@@ -5516,7 +5513,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -6205,10 +6202,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Audio),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -6269,10 +6264,8 @@ pub(super) mod test {
 			.expect("a video track")
 			.clone();
 		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -7386,10 +7379,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let published = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await;
 		assert!(
 			matches!(published, Ok(Ok(Some(_)))),
@@ -7689,7 +7680,7 @@ pub(super) mod test {
 	// A cue is placed at its first section byte, independently of the video PTS.
 	#[tokio::test(start_paused = true)]
 	async fn scte35_cue_stamped_with_pcr_placement() {
-		use crate::catalog::hang::{Catalog, Container};
+		use crate::catalog::hang::{Catalog, Wire};
 		use crate::container::Consumer;
 		use crate::container::ts::catalog::Ext;
 		use moq_net::Timestamp;
@@ -7736,7 +7727,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -8036,7 +8027,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
 		let mut breaks = 0;
 		while let Ok(Ok(Some(read))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read()).await {
@@ -9357,7 +9348,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			if !frame.payload.is_empty() {
@@ -11422,7 +11413,7 @@ pub(super) mod test {
 				.unwrap();
 			let mut reader = crate::container::Consumer::new(
 				track,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 			);
 			assert_eq!(reader.read_frame().await.unwrap().unwrap().payload.as_ref(), CUE);
 			import.handle_pmt(pmt(None)).unwrap();

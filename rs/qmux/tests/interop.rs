@@ -1,5 +1,5 @@
 //! Wire interop with the last release before the stream state machine moved into
-//! `moq-quic`, in both roles and on every version both speak.
+//! `kuic`, in both roles and on every version both speak.
 //!
 //! Each scenario runs over an in-memory byte stream on paused time: a transfer large enough
 //! to need credit updates each way, a bidirectional echo, a reset code each way, a datagram

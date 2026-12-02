@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
 
 test("leaves the presets inert inside a <moq-sync>, whose own delay applies instead", async () => {
 	// The only DOM the tab touches: elements that record their listeners, classes, and text.
@@ -68,7 +68,7 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 	globalThis.customElements ??= { define: () => {}, get: () => undefined } as unknown as CustomElementRegistry;
 	const effect = new Effect();
 	try {
-		const { latencyTab } = await import("./latency");
+		const { latencyTab } = await import("./latency.ts");
 		latencyTab(effect, watch);
 		await yieldNow();
 		const chips = created.filter((stub) => stub.type === "button");

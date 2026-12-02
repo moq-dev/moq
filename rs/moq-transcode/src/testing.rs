@@ -1,6 +1,7 @@
 //! Source media for tests: gray 320x240 H.264 at 30 fps, in groups created by their first frame.
 
 use bytes::{Bytes, BytesMut};
+use moq_net::frame::Frame;
 
 /// One frame at 30 fps, in microseconds.
 pub(crate) const FRAME: u64 = 33_333;
@@ -9,7 +10,7 @@ pub(crate) const FRAME: u64 = 33_333;
 pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 	let mut encoder = moq_video::encode::Encoder::new(&{
 		let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		config
 	})
 	.unwrap();
@@ -27,7 +28,7 @@ pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 	for index in first..first + count {
 		let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
 		let timestamp = moq_net::Timestamp::from_micros(index * FRAME).unwrap();
-		encoder.encode(&moq_video::Frame::new(surface, timestamp)).unwrap();
+		encoder.encode(&moq_video::Frame::new(timestamp, surface)).unwrap();
 		drain(&mut encoder);
 	}
 	encoder.flush().unwrap();
@@ -37,17 +38,18 @@ pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 
 /// How the first frame opens its group.
 #[derive(Clone, Copy)]
-pub(crate) enum Open {
-	/// `create_group`, leaving the starts around it unproduced.
-	Create,
-	/// `append_group`, skipping every start since the newest group.
+pub(crate) enum Open<'a> {
+	/// `create_group` through the track's fill handler, at any start, leaving the starts around
+	/// it owed while a handler lives.
+	Create(&'a moq_net::track::Requests),
+	/// `append_group`, skipping every start since the previous append.
 	Append,
 }
 
 /// A group on `track` holding `frames`, keyed by the first one's timestamp.
 pub(crate) fn media_group(
 	track: &moq_net::track::Producer,
-	open: Open,
+	open: Open<'_>,
 	frames: Vec<hang::container::Frame>,
 ) -> moq_net::group::Producer {
 	let mut frames = frames.into_iter();
@@ -55,8 +57,8 @@ pub(crate) fn media_group(
 	let mut buf = BytesMut::new();
 	first.encode(&mut buf).unwrap();
 	let mut group = match open {
-		Open::Create => track.create_group(first.timestamp, buf.freeze()),
-		Open::Append => track.append_group(first.timestamp, buf.freeze()),
+		Open::Create(requests) => requests.create_group(Frame::new(first.timestamp, buf.freeze())),
+		Open::Append => track.append_group(Frame::new(first.timestamp, buf.freeze())),
 	}
 	.unwrap();
 	extend(&mut group, frames);
@@ -70,10 +72,14 @@ pub(crate) fn extend(group: &mut moq_net::group::Producer, frames: impl IntoIter
 	}
 }
 
-/// A group on `track` at `start` in the track's timescale, holding one empty frame: a stand-in
+/// A group created through `writer` at `start` in `track`'s timescale, holding one empty frame: a stand-in
 /// whose media nothing reads.
-pub(crate) fn stand_in(track: &moq_net::track::Producer, start: u64) -> moq_net::group::Producer {
+pub(crate) fn stand_in(
+	track: &moq_net::track::Producer,
+	writer: &moq_net::track::Requests,
+	start: u64,
+) -> moq_net::group::Producer {
 	let timescale = track.info().timescale.expect("a timed track");
 	let timestamp = moq_net::Timestamp::new(start, timescale).unwrap();
-	track.create_group(timestamp, Bytes::new()).unwrap()
+	writer.create_group(Frame::new(timestamp, Bytes::new())).unwrap()
 }

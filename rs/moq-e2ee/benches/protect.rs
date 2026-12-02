@@ -54,7 +54,7 @@ fn bench_protect(c: &mut Criterion) {
 		b.iter(|| {
 			ms += 1;
 			producer
-				.append(Timestamp::from_millis(ms).unwrap(), black_box(&opus))
+				.write(Timestamp::from_millis(ms).unwrap(), black_box(&opus))
 				.unwrap()
 		});
 	});

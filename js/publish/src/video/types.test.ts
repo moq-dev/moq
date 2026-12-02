@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { normalizeSource, type StreamTrack } from "./types";
+import { normalizeSource, type StreamTrack } from "./types.ts";
 
 // A MediaStreamTrack stand-in: the check is structural, never a prototype check, so it stays
 // correct for a track that came from another realm (an iframe, a worker).

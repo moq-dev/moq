@@ -124,7 +124,7 @@ that follows the estimate, as above, stops; one that cannot retune while live,
 or uses CQP or CRF, keeps sending. A stopped encoder keeps encoding, since OBS
 cannot pause one encoder of a live output, and resumes at that encoder's next
 keyframe once the estimate recovers. This needs the session to probe for
-bandwidth, which takes moq-quic with BBR3.
+bandwidth, which takes kuic with BBR3.
 
 ## Set up from a web page
 
@@ -187,7 +187,7 @@ local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
 PING interval, segmentation offload, MTU discovery, and qlog traces), and the
 WebSocket fallback race. A PING interval of 0
-uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
+uses the effective idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable

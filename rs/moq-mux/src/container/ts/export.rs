@@ -321,7 +321,7 @@ struct Pending {
 	skip: u64,
 	/// How many of those jumps cut a group short ([`ExportSource::cuts`]).
 	cut: u64,
-	/// When it landed in this node's cache ([`moq_net::frame::Frame::arrived`]), so a stall
+	/// When it landed in this node's cache ([`moq_net::frame::Frame::created`]), so a stall
 	/// that holds the export back too does not hide that it came late.
 	arrived: kio::clock::Instant,
 	/// When it was read.
@@ -5467,12 +5467,12 @@ mod tests {
 	/// order, each frame presented at `(ms, keyframe)`, clocked as [`super::Track::queue`] clocks
 	/// it: on a clock per group at the catalog `reorder` depth, or inferred when it declares none.
 	async fn video_steps(reorder: Option<usize>, frames: &[(u64, bool)]) -> u64 {
-		use crate::catalog::hang::Container;
+		use crate::catalog::hang::Wire;
 		use crate::container::{Kind as MediaKind, Producer};
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
-		let _publisher = Producer::new(publisher, Container::legacy(MediaKind::Video));
+		let _publisher = Producer::new(publisher, Wire::legacy(MediaKind::Video));
 		let source = crate::source::announced(&broadcast.consume()).await;
 		let source = super::ExportSource::for_stream(
 			&source,
@@ -5579,7 +5579,7 @@ mod tests {
 	/// The same available video/audio backlog must choose the same start in either fill order.
 	#[tokio::test(start_paused = true)]
 	async fn track_fill_observes_every_available_track_before_acquisition() {
-		use crate::catalog::hang::Container;
+		use crate::catalog::hang::Wire;
 		use crate::container::{Kind as MediaKind, Producer};
 
 		for order in [[0, 1], [1, 0]] {
@@ -5587,7 +5587,7 @@ mod tests {
 			let mut publishers = Vec::new();
 			for name in ["video", "audio"] {
 				let track = broadcast.create_track(name, hang::container::track_info(0)).unwrap();
-				publishers.push(Producer::new(track, Container::legacy(MediaKind::Data)));
+				publishers.push(Producer::new(track, Wire::legacy(MediaKind::Data)));
 			}
 			let source = crate::source::announced(&broadcast.consume()).await;
 			let mut tracks = Vec::new();

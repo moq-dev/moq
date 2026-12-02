@@ -6,6 +6,7 @@
 //! pin the storage traffic that composition produces: a segment GETs only objects of the requested
 //! rendition, and a cached one none.
 
+use moq_net::frame::Frame;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -152,14 +153,16 @@ impl Recording {
 		for &frames in groups {
 			let mut group = source
 				.media
-				.append_group(
+				.append_group(Frame::new(
 					Timestamp::from_micros(frames[0]).unwrap(),
 					legacy(track, frames[0], true),
-				)
+				))
 				.unwrap();
 			for &micros in &frames[1..] {
 				let timestamp = Timestamp::from_micros(micros).unwrap();
-				group.write_frame(timestamp, legacy(track, micros, false)).unwrap();
+				group
+					.write_frame(Frame::new(timestamp, legacy(track, micros, false)))
+					.unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -232,7 +235,7 @@ struct Replay {
 impl Replay {
 	async fn open(store: &Store<Counting>, cache: u64) -> Self {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		let driver = tokio::spawn(moq_net::time::run(driver));
+		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let serving = moq_archive::consumer::Config::default().with_cache(cache);
 		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)

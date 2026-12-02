@@ -15,15 +15,15 @@ import {
 	Signal,
 } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { base64ToBytes } from "../base64";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media";
-import type { Sync, Track } from "../sync";
-import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead";
-import { Recovery } from "./recovery";
-import type { Source } from "./source";
-import { accepted } from "./supported";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import type { Sync, Track } from "../sync.ts";
+import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
+import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { Recovery } from "./recovery.ts";
+import type { Source } from "./source.ts";
+import { accepted } from "./supported.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);

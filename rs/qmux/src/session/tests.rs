@@ -248,7 +248,7 @@ async fn read_exact(recv: &mut RecvStream, want: usize) -> Result<Bytes, Error> 
 }
 
 /// What `send` answers about the bytes below `offset`, without waiting.
-fn acked(send: &SendStream, offset: &moq_quic::send::Offset) -> Poll<Result<(), Error>> {
+fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Error>> {
 	send.poll_acked(&kio::Waiter::noop(), offset)
 }
 
@@ -456,17 +456,17 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
 	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	let mut limits = moq_quic::Limits::default();
+	let mut limits = kuic::Limits::default();
 	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-	limits.receive_rate = Some(moq_quic::Rate::Unlimited);
-	limits.send_rate = Some(moq_quic::Rate::Unlimited);
+	limits.receive_rate = Some(kuic::Rate::Unlimited);
+	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
 	assert_eq!(
 		poll::Session::receive_window(&server).unwrap().connection,
 		std::num::NonZeroU64::new(16 << 20)
 	);
 
-	limits.send_rate = Some(moq_quic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
 	limits.send_rate = None;
 	limits.receive_window = std::num::NonZeroU64::new(1024);
@@ -675,34 +675,13 @@ async fn datagrams_need_records() {
 	));
 }
 
-/// A ping timeout that would expire before the first Pong could return is refused.
-#[tokio::test]
-async fn websocket_ping_needs_room_for_a_pong() {
-	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-
-	use crate::transport::WsTransport;
-	use crate::ws::Ping;
-
-	for (interval, timeout) in [(0, 30), (5, 5), (5, 1)] {
-		let (socket, _peer) = tokio::io::duplex(PIPE);
-		let ws = WebSocketStream::from_raw_socket(socket, Role::Client, None).await;
-		let ping = Ping::new(Duration::from_secs(interval), Duration::from_secs(timeout));
-		let result = WsTransport::new(ws, Address::Uri).with_ping(ping);
-		assert!(
-			matches!(result, Err(Error::InvalidConfig(_))),
-			"{interval}s / {timeout}s"
-		);
-	}
-}
-
 /// A sender that never runs out of output still sends its WebSocket Pings, so
 /// a peer that pings nothing and sends nothing back does not let it time out.
 #[tokio::test(start_paused = true)]
 async fn websocket_ping_runs_during_continuous_output() {
 	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
-	use crate::transport::WsTransport;
-	use crate::ws::Ping;
+	use crate::transport::{Ping, WsTransport};
 
 	// The sender's direction drains at 4 KiB per millisecond, far below what it queues
 	let (a, a_relay) = tokio::io::duplex(PIPE);
@@ -726,9 +705,10 @@ async fn websocket_ping_runs_during_continuous_output() {
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
 	config.idle_timeout = None;
-	let a = WsTransport::new(a, Address::Uri)
-		.with_ping(Ping::new(Duration::from_millis(10), Duration::from_millis(500)))
-		.unwrap();
+	let a = WsTransport::new(a, Address::Uri).with_ping(Ping {
+		interval: Duration::from_millis(10),
+		timeout: Duration::from_millis(500),
+	});
 	let b = WsTransport::new(b, Address::Uri);
 	let sender = spawn(Session::new(a, Side::Client, config.clone()).unwrap());
 	let _receiver = spawn(Session::new(b, Side::Server, config).unwrap());

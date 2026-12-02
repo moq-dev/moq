@@ -66,9 +66,14 @@ Building it:
   surface. Enable the video encode queue, H.264 and H.265 encode, external
   memory, and external semaphore extensions. Import the timeline and wait on
   the producer's ready value on the GPU. Signal its done value once the
-  encode has read the image, so slots recycle.
-- Input: one compute pass reads the imported BGRA image and writes each
+  encode has read the image, so slots recycle. Pair the timeline with
+  release and acquire barriers for the external image in both directions,
+  with matching layouts. Test rendering and encoding on separate devices
+  with a reused slot so synchronization and ownership are both exercised.
+- Input: one compute pass reads the imported image and writes each
   rendition's NV12 encode input picture, converting and scaling in one step.
+  Cover the renderer's RGBA export as well as a BGRA surface from an external
+  producer.
 - Low latency is reachable with:
   - CBR with `virtualBufferSizeInMs`;
   - tuning mode `LOW_LATENCY` or `ULTRA_LOW_LATENCY`;
@@ -102,6 +107,10 @@ only if it costs nothing beyond cargo, per the rule in
 `rs/moq-video/Cargo.toml`.
 
 Public API: a new encoder backend and feature. Wire: none.
+
+## Hosts
+
+- linux - the zero-copy hardware proof needs RADV on an AMD GPU with Vulkan Video encode support
 
 ## Related
 

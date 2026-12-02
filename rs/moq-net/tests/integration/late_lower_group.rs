@@ -9,6 +9,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -52,11 +53,11 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 
 /// Four frames starting at `key` seconds, so a group created late still starts
 /// below the one after it.
-fn write_group(track: &moq_net::track::Producer, key: u64) {
+fn write_group(writer: &moq_net::track::Requests, key: u64) {
 	let at = |frame: u64| Timestamp::from_millis(key * 1000 + frame).unwrap();
-	let mut group = track.create_group(at(0), &b"x"[..]).unwrap();
+	let mut group = writer.create_group(Frame::new(at(0), &b"x"[..])).unwrap();
 	for frame in 1..4 {
-		group.write_frame(at(frame), &b"x"[..]).unwrap();
+		group.write_frame(Frame::new(at(frame), &b"x"[..])).unwrap();
 	}
 	group.finish().unwrap();
 }
@@ -150,9 +151,12 @@ async fn session(version: &str, relay: bool, start: Option<u64>) -> Vec<(u64, us
 	// Idle time lets the subscription settle, and again lets SUBSCRIBE_START land,
 	// before the lower group is created.
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 1);
+	// Held while a group may still be created below the newest one.
+	let writer = track.requests();
+	write_group(&writer, 1);
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 0);
+	write_group(&writer, 0);
+	drop(writer);
 	let track = track.finish().unwrap();
 
 	let got = kio::clock::timeout(TIMEOUT * 3, reader)
@@ -181,9 +185,12 @@ async fn in_process(start: Option<u64>) -> Vec<(u64, usize)> {
 	let mut sub = track.subscribe(subscription);
 	let reader = kio::clock::sim::spawn(async move { read_all(&mut sub).await });
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 1);
+	// Held while a group may still be created below the newest one.
+	let writer = track.requests();
+	write_group(&writer, 1);
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 0);
+	write_group(&writer, 0);
+	drop(writer);
 	let track = track.finish().unwrap();
 	let got = kio::clock::timeout(TIMEOUT * 3, reader)
 		.await
@@ -278,7 +285,9 @@ async fn merged(version: &str) -> (Vec<(u64, usize)>, Vec<(u64, usize)>) {
 		.expect("no subscriber appeared")
 		.unwrap();
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 1);
+	// Held while a group may still be created below the newest one.
+	let writer = track.requests();
+	write_group(&writer, 1);
 
 	// The live reader is on group 1 before the other joins.
 	let first = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -291,7 +300,8 @@ async fn merged(version: &str) -> (Vec<(u64, usize)>, Vec<(u64, usize)>) {
 
 	// Idle time lets the merged demand reach the publisher before the lower group exists.
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 0);
+	write_group(&writer, 0);
+	drop(writer);
 	let track = track.finish().unwrap();
 
 	let mut live_read = vec![(1, 4)];

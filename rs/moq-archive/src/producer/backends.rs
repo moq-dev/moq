@@ -1,10 +1,12 @@
 //! The same recording on every backend, including the S3 HTTP adapter rather than a listing fake.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::http::{Method, Uri};
+use axum::http::{Method, StatusCode, Uri};
+use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -33,8 +35,10 @@ fn source(groups: u64, chat: &[(u64, &[&str])]) -> (broadcast::Producer, [track:
 		.unwrap();
 	for sequence in 0..groups {
 		let pts = |frame: u64| Timestamp::from_millis(sequence * 1_000 + frame * 500).unwrap();
-		let mut group = video.create_group(pts(0), format!("v{sequence}.0")).unwrap();
-		group.write_frame(pts(1), format!("v{sequence}.1")).unwrap();
+		let mut group = video
+			.append_group(Frame::new(pts(0), format!("v{sequence}.0")))
+			.unwrap();
+		group.write_frame(Frame::new(pts(1), format!("v{sequence}.1"))).unwrap();
 		group.finish().unwrap();
 	}
 	let text = source
@@ -43,9 +47,9 @@ fn source(groups: u64, chat: &[(u64, &[&str])]) -> (broadcast::Producer, [track:
 	for (sequence, frames) in chat {
 		let at = moq_net::Timestamp::unscaled(*sequence);
 		let (first, rest) = frames.split_first().expect("a group holds a frame");
-		let mut group = text.create_group(at, first.to_string()).unwrap();
+		let mut group = text.append_group(Frame::new(at, first.to_string())).unwrap();
 		for frame in rest {
-			group.write_frame(at, frame.to_string()).unwrap();
+			group.write_frame(Frame::new(at, frame.to_string())).unwrap();
 		}
 		group.finish().unwrap();
 	}
@@ -69,20 +73,23 @@ async fn finish(tracks: &mut [track::Producer]) {
 	}
 }
 
-/// Wait until every one of `paths` is stored, without moving the archive clock.
+/// Wait until every one of `paths` is stored, without moving the archive clock. It lists, since
+/// a store may refuse a missing key's HEAD rather than report it Not Found.
 #[expect(clippy::disallowed_methods, reason = "the real backends progress on tokio time")]
 async fn stored<S: ObjectStore>(store: &Store<S>, paths: &[Path]) {
 	tokio::time::timeout(Duration::from_secs(10), async {
-		for path in paths {
-			loop {
-				match store.inner().head(path).await {
-					Ok(_) => break,
-					Err(object_store::Error::NotFound { .. }) => {
-						tokio::time::sleep(Duration::from_millis(10)).await;
-					}
-					Err(err) => panic!("{path}: {err}"),
-				}
+		loop {
+			let listed: Vec<Path> = store
+				.inner()
+				.list(Some(store.prefix()))
+				.map_ok(|meta| meta.location)
+				.try_collect()
+				.await
+				.unwrap();
+			if paths.iter().all(|path| listed.contains(path)) {
+				break;
 			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 	})
 	.await
@@ -92,9 +99,9 @@ async fn stored<S: ObjectStore>(store: &Store<S>, paths: &[Path]) {
 /// Finish the first input tracks to flush all their groups, but keep the broadcast open and
 /// cancel before end markers. The second run resumes both, continuing the untimed group.
 #[expect(clippy::disallowed_methods, reason = "the real backends progress on tokio time")]
-async fn record<S: ObjectStore + Clone>(store: &Store<S>) {
+async fn record<S: ObjectStore + Clone>(store: &Store<S>, config: Config) {
 	let (first, mut tracks) = source(4, &[(0, &["c0"])]);
-	let run = tokio::spawn(Producer::new(store.clone(), first.consume(), Config::default()).run());
+	let run = tokio::spawn(Producer::new(store.clone(), first.consume(), config.clone()).run());
 	finish(&mut tracks).await;
 	stored(
 		store,
@@ -126,7 +133,7 @@ async fn record<S: ObjectStore + Clone>(store: &Store<S>) {
 	assert!(run.await.unwrap_err().is_cancelled());
 
 	let (second, mut tracks) = source(6, &[(0, &["c0", "c1"]), (1, &["c2"])]);
-	let run = tokio::spawn(Producer::new(store.clone(), second.consume(), Config::default()).run());
+	let run = tokio::spawn(Producer::new(store.clone(), second.consume(), config).run());
 	finish(&mut tracks).await;
 	second.close();
 	tokio::time::timeout(Duration::from_secs(10), run)
@@ -167,7 +174,7 @@ async fn recordings_are_byte_identical_on_every_backend() {
 	// Idle and mid-group flushing are covered on a paused clock in producer::tests.
 	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let memory = Store::new(InMemory::new(), "rec");
-	record(&memory).await;
+	record(&memory, Config::default()).await;
 	let expected = objects(&memory).await;
 	assert_eq!(
 		expected.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -204,25 +211,37 @@ async fn recordings_are_byte_identical_on_every_backend() {
 
 	let dir = tempfile::tempdir().unwrap();
 	let local = Store::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap(), "rec");
-	record(&local).await;
+	record(&local, Config::default()).await;
 	assert_eq!(objects(&local).await, expected, "local disk");
 
-	let server = Server::new().await;
-	record(&server.store).await;
+	let server = Server::new(false).await;
+	record(&server.store, Config::default()).await;
 	assert_eq!(objects(&server.store).await, expected, "S3");
-	let requests = server.requests.lock().unwrap();
-	assert!(
-		requests
-			.iter()
-			.any(|request| request.method == Method::PUT && request.conditional),
-		"timed objects are created conditionally"
+	{
+		let requests = server.requests.lock().unwrap();
+		assert!(
+			requests
+				.iter()
+				.any(|request| request.method == Method::PUT && request.conditional),
+			"timed objects are created conditionally"
+		);
+		assert!(
+			requests
+				.iter()
+				.any(|request| request.uri.path().contains("chat%252Ejson")),
+			"a percent-encoded key survives URL encoding"
+		);
+	}
+
+	let limited = Server::new(true).await;
+	record(&limited.store, Config::default().with_exclusive(true)).await;
+	assert_eq!(
+		objects(&limited.store).await,
+		expected,
+		"S3 without conditional create, refusing missing keys"
 	);
-	assert!(
-		requests
-			.iter()
-			.any(|request| request.uri.path().contains("chat%252Ejson")),
-		"a percent-encoded key survives URL encoding"
-	);
+	let requests = limited.requests.lock().unwrap();
+	assert!(!requests.iter().any(|request| request.conditional));
 }
 
 struct Request {
@@ -231,7 +250,9 @@ struct Request {
 	conditional: bool,
 }
 
-/// An S3 endpoint over a temporary directory, recording each request it serves.
+/// An S3 endpoint over a temporary directory, recording each request it serves. A `limited` one
+/// answers a create-only PUT with 501 Not Implemented and a missing key's GET or HEAD with 403
+/// Forbidden, as Backblaze B2 does under a key scoped to a prefix.
 struct Server {
 	store: Store<AmazonS3>,
 	requests: Arc<Mutex<Vec<Request>>>,
@@ -240,7 +261,7 @@ struct Server {
 }
 
 impl Server {
-	async fn new() -> Self {
+	async fn new(limited: bool) -> Self {
 		// The S3 client is reqwest on rustls, which has no provider of its own.
 		moq_crypto::provider::install_default();
 		let dir = tempfile::tempdir().unwrap();
@@ -252,16 +273,26 @@ impl Server {
 			let service = service.clone();
 			let seen = seen.clone();
 			async move {
+				let method = request.method().clone();
+				let conditional = request.headers().get("if-none-match").is_some_and(|value| value == "*");
 				seen.lock().unwrap().push(Request {
-					method: request.method().clone(),
+					method: method.clone(),
 					uri: request.uri().clone(),
-					conditional: request.headers().get("if-none-match").is_some_and(|value| value == "*"),
+					conditional,
 				});
-				service
+				if limited && method == Method::PUT && conditional {
+					return StatusCode::NOT_IMPLEMENTED.into_response();
+				}
+				let mut response = service
 					.call(request.map(s3s::Body::http_body_unsync))
 					.await
 					.unwrap()
-					.map(Body::new)
+					.map(Body::new);
+				let read = method == Method::GET || method == Method::HEAD;
+				if limited && read && response.status() == StatusCode::NOT_FOUND {
+					*response.status_mut() = StatusCode::FORBIDDEN;
+				}
+				response
 			}
 		});
 		let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

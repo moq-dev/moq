@@ -114,7 +114,7 @@ fn insert_track_alias(aliases: &TrackAliases, alias: u64, request_id: RequestId)
 	let mut aliases = aliases.write().map_err(|_| {
 		// The table is never explicitly closed, and this call holds a producer.
 		debug_assert!(false, "alias table closed while binding a live subscription");
-		Error::Cancel
+		Error::Stream(crate::StreamError::Cancel)
 	})?;
 	let table = &mut *aliases;
 
@@ -485,14 +485,14 @@ impl Fill {
 	/// A clean end already settled the head, so [`Fill::Ended`] stays. So does
 	/// [`Fill::Failed`], so a tail still opening on this fill is dropped as headless.
 	fn cancel(&mut self) {
-		self.abort(Error::Cancel);
+		self.abort(Error::Stream(crate::StreamError::Cancel));
 	}
 
 	/// [`Self::cancel`], with `err` as the reason the head was cut short.
 	fn abort(&mut self, err: Error) {
 		match std::mem::replace(self, Fill::Done) {
 			Fill::Ready { producer, .. } => {
-				let _ = producer.abort(err);
+				let _ = producer.handle().abort(err);
 			}
 			Fill::Ended => *self = Fill::Ended,
 			Fill::Failed { key } => *self = Fill::Failed { key },
@@ -698,15 +698,19 @@ impl RangeWriter {
 
 	/// Settle the run once its stream ends: the groups after the last one written do not
 	/// exist, except that the last group bounded by an object may still hold later objects.
-	/// A failed stream aborts the group it was writing and refuses the rest for now.
-	fn settle(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+	/// A failed stream aborts the group it was writing and refuses the rest for now: as this
+	/// side's cache policy when the transport evicted it here (`evicted`), else as the peer's reset.
+	fn settle(&mut self, res: Result<(), Error>, evicted: bool) -> Result<(), Error> {
 		let fill = self.fetch.fill.clone();
 		let end = self.fetch.last + 1;
 		let res = match res {
 			Ok(()) => Self::close_group(&mut self.current),
 			Err(err) => {
 				if let Some((_, Some(producer))) = self.current.take() {
-					let _ = producer.abort(err.clone());
+					let _ = match evicted {
+						true => producer.abort_local(err.clone()),
+						false => producer.abort(err.clone()),
+					};
 				}
 				Err(err)
 			}
@@ -716,7 +720,7 @@ impl RangeWriter {
 				match self.fetch.end {
 					Some(_) if self.next < end => {
 						fill.drop_groups(self.next..self.fetch.last);
-						fill.reject_groups(self.fetch.last..end, Error::NotFound);
+						fill.reject_groups(self.fetch.last..end, Error::Stream(crate::StreamError::NotFound));
 					}
 					_ => fill.drop_groups(self.next..end),
 				}
@@ -791,7 +795,7 @@ pub(super) async fn refusing_upstream(
 	let script = log.writes.lock().unwrap().clone();
 	let (tasks, task_set) = crate::util::TaskSet::new();
 	let subscriber = Subscriber::new(
-		crate::time::sim(),
+		crate::clock::sim(),
 		crate::driver::Transport::new(crate::lite::test_transport::ScriptedSession::new(script)),
 		crate::model::ProduceTest::produce(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap())),
 		Control::new(false),
@@ -1170,7 +1174,7 @@ pub(super) struct Subscriber {
 	// Scoped to a minted source on the clone that serves its requests.
 	validity: crate::model::broadcast::RequestValidity,
 	// Arms the track-alias and request-id timeouts.
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	// Traffic stats are attributed through this tagged origin handle.
 	origin: origin::Producer,
@@ -1199,11 +1203,11 @@ pub(super) struct Subscriber {
 	state: Lock<State>,
 	tasks: Tasks,
 	version: Version,
-	// Set once the peer sends a GOAWAY; this session's routes then rank below every
-	// available route (draining), so a replacement session outranks it. Requests keep opening,
-	// deliberately past draft-22 section 9.2's SHOULD NOT: refusing them would
-	// fail requests that land before the replacement is up.
-	going_away: crate::goaway::GoingAway,
+	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
+	// rank below every available route (draining), so a replacement session outranks it.
+	// Requests keep opening, deliberately past draft-22 section 9.2's SHOULD NOT: refusing
+	// them would fail requests that land before the replacement is up.
+	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
 	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
@@ -1230,20 +1234,20 @@ struct NamespaceRequest {
 ///
 /// SUBSCRIBE_OK can be reordered behind the stream it describes, so an alias we have not
 /// seen is worth waiting on briefly (draft-22 section 9.9). Three outcomes:
-/// the subscription, [`Error::Cancel`] for an alias we retired, and [`Error::NotFound`]
+/// the subscription, `Error::Stream(StreamError::Cancel)` for an alias we retired, and `Error::Stream(StreamError::NotFound)`
 /// once the wait expires without any binding at all.
 struct ResolveAlias {
 	aliases: kio::Consumer<AliasTable>,
 	alias: u64,
-	timeout: crate::time::Deadline,
+	timeout: crate::clock::Deadline,
 }
 
 impl ResolveAlias {
-	fn new(runtime: &crate::time::Deadlines, aliases: kio::Consumer<AliasTable>, alias: u64) -> Self {
+	fn new(runtime: &crate::clock::Deadlines, aliases: kio::Consumer<AliasTable>, alias: u64) -> Self {
 		Self {
 			aliases,
 			alias,
-			timeout: crate::time::Deadline::after(runtime, TRACK_ALIAS_TIMEOUT),
+			timeout: crate::clock::Deadline::after(runtime, TRACK_ALIAS_TIMEOUT),
 		}
 	}
 
@@ -1254,17 +1258,19 @@ impl ResolveAlias {
 			// A subscription we already cancelled, whose publisher has not caught up with
 			// our STOP_SENDING. Discard the group now rather than waiting out the timeout
 			// for a binding that is never coming.
-			Some(Alias::Retired) => Poll::Ready(Err(Error::Cancel)),
+			Some(Alias::Retired) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			// Nothing reads a paused subscription, so its groups are refused.
-			Some(Alias::Paused(_)) => Poll::Ready(Err(Error::Cancel)),
-			Some(Alias::Resuming(_)) | None if aliases.ended => Poll::Ready(Err(Error::Cancel)),
+			Some(Alias::Paused(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
+			Some(Alias::Resuming(_)) | None if aliases.ended => {
+				Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+			}
 			Some(Alias::Resuming(_)) | None => Poll::Pending,
 		});
 		if let Poll::Ready(result) = resolved {
-			return Poll::Ready(result.unwrap_or(Err(Error::Cancel)));
+			return Poll::Ready(result.unwrap_or(Err(Error::Stream(crate::StreamError::Cancel))));
 		}
 		if self.timeout.poll(waiter).is_ready() {
-			return Poll::Ready(Err(Error::NotFound));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
 		}
 		Poll::Pending
 	}
@@ -1273,7 +1279,7 @@ impl ResolveAlias {
 /// Await [`ResolveAlias`].
 #[cfg(test)]
 async fn resolve_track_alias(
-	runtime: &crate::time::Deadlines,
+	runtime: &crate::clock::Deadlines,
 	aliases: kio::Consumer<AliasTable>,
 	alias: u64,
 ) -> Result<RequestId, Error> {
@@ -1287,7 +1293,7 @@ impl Subscriber {
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
 	)]
 	pub fn new(
-		runtime: crate::time::Deadlines,
+		runtime: crate::clock::Deadlines,
 		session: Transport,
 		origin: origin::Producer,
 		control: Control,
@@ -1299,6 +1305,7 @@ impl Subscriber {
 		tasks: Tasks,
 		going_away: crate::goaway::GoingAway,
 	) -> Self {
+		let draining = crate::goaway::Draining::new(going_away, session.liveness());
 		Self {
 			runtime,
 			session,
@@ -1312,7 +1319,7 @@ impl Subscriber {
 			state: Default::default(),
 			tasks,
 			version,
-			going_away,
+			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
 			listings: Default::default(),
@@ -1491,7 +1498,7 @@ impl Subscriber {
 	fn register_alias(&self, request_id: RequestId, alias: u64) -> Result<(), Error> {
 		let mut state = self.state.lock();
 		if !state.subscribes.contains_key(&request_id) {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 
 		if let Err(err) = insert_track_alias(&state.aliases, alias, request_id) {
@@ -1699,8 +1706,8 @@ impl Subscriber {
 		// The request never reached the peer whole, so it holds nothing to wait on.
 		if !writer.is_flushed() {
 			tracing::debug!(%prefix, "subscribe_namespace abandoned before it was sent");
-			reader.abort(&Error::Cancel);
-			writer.abort(&Error::Cancel);
+			reader.abort(&Error::Stream(crate::StreamError::Cancel));
+			writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			return None;
 		}
 		tracing::debug!(%prefix, "unsubscribe_namespace");
@@ -1711,7 +1718,7 @@ impl Subscriber {
 				Some(writer)
 			}
 			false => {
-				writer.abort(&Error::Cancel);
+				writer.abort(&Error::Stream(crate::StreamError::Cancel));
 				None
 			}
 		};
@@ -1810,7 +1817,7 @@ impl Subscriber {
 								// The interest names a pattern's literal head, so the peer
 								// legitimately advertises namespaces beneath it that the
 								// scope excludes; those are filtered here, not fatal.
-								Err(Error::Unauthorized) => {
+								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
 								Err(err) => return Poll::Ready(Err(err)),
@@ -2238,7 +2245,7 @@ fn poll_limited(
 	}
 	match excluded {
 		true => Poll::Ready(crate::auth::Refusal {
-			error: Error::Unauthorized,
+			error: Error::Stream(crate::StreamError::Unauthorized),
 			reason: crate::auth::unauthorized_reason(path),
 		}),
 		false => Poll::Pending,
@@ -2524,7 +2531,7 @@ impl ServePublishNamespace {
 		if token.is_none() && !this.auth.within_limit(crate::auth::Direction::Subscribe, path.as_str()) {
 			tracing::debug!(%path, "refusing publish_namespace outside the limit");
 			let reason = crate::auth::unauthorized_reason(&path);
-			this.buffer_error(stream, &Error::Unauthorized, &reason)?;
+			this.buffer_error(stream, &Error::Stream(crate::StreamError::Unauthorized), &reason)?;
 			return Ok(ServeNamespaceState::Close { flush: true });
 		}
 		let existing = this.state.lock().broadcasts.get(&path).map(|entry| entry._slot.clone());
@@ -2783,7 +2790,7 @@ impl PublishNamespaceUpdates {
 				// Already finished: the advertisement outlived the peer's send direction until now.
 				Turn::WriterClosed(result) if *finished => return Poll::Ready(result.map(|()| Withdraw::Done)),
 				Turn::WriterClosed(result) => {
-					stream.reader.abort(&Error::Cancel);
+					stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					result?;
 					if !super::request_stream::fin_cancels(this.version) {
 						*step = UpdateStep::Closed;
@@ -2975,8 +2982,10 @@ impl Subscriber {
 			return Ok(None);
 		}
 		let mut route = entry.route.clone();
-		route.draining |= self.going_away.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route)?);
+		route.draining = self.draining.is_set();
+		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		// Stored as forwarded, so `drain_route` compares against what readers see.
+		entry.route = route;
 		entry.generation += 1;
 		tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace authorized again");
 		Ok(Some(entry.generation))
@@ -2989,7 +2998,7 @@ impl Subscriber {
 	fn update_announce(&mut self, path: Path, id: u64, advert: Advertised) -> Result<(), Error> {
 		let mut state = self.state.lock();
 		if !state.broadcasts.contains_key(&path) {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 		self.attach(&mut state, path, id, advert, None, false)?;
 		Ok(())
@@ -3015,9 +3024,9 @@ impl Subscriber {
 	) -> Result<(), Error> {
 		let Advertised { mut route } = advert;
 
-		// A namespace published after the peer's GOAWAY starts out draining, so
-		// a late arrival on a dying connection can't take over as primary.
-		route.draining = self.going_away.is_set();
+		// A namespace published after the peer's GOAWAY, or while it is stale, starts out
+		// draining, so a late arrival on a dying connection can't take over as primary.
+		route.draining = self.draining.is_set();
 
 		match state.broadcasts.entry(path.clone()) {
 			Entry::Occupied(entry) => {
@@ -3066,7 +3075,7 @@ impl Subscriber {
 					});
 					return Ok(());
 				}
-				// Propagates Error::Unauthorized if the namespace is out of scope.
+				// Propagates Error::Stream(StreamError::Unauthorized) if the namespace is out of scope.
 				let dynamic = self.origin.forward(&path, route.clone())?;
 
 				entry.insert(BroadcastState {
@@ -3106,7 +3115,7 @@ impl Subscriber {
 			Entry::Occupied(mut entry) => {
 				let state = entry.get_mut();
 				let Some(index) = state.adverts.iter().position(|(advert, _)| *advert == id) else {
-					return Err(Error::NotFound);
+					return Err(Error::Stream(crate::StreamError::NotFound));
 				};
 				state.adverts.remove(index);
 				state.tokens -= usize::from(token);
@@ -3139,7 +3148,7 @@ impl Subscriber {
 					state.live = Default::default();
 				}
 			}
-			Entry::Vacant(_) => return Err(Error::NotFound),
+			Entry::Vacant(_) => return Err(Error::Stream(crate::StreamError::NotFound)),
 		};
 
 		Ok(())
@@ -3156,21 +3165,23 @@ impl Subscriber {
 		tasks.poll(waiter)
 	}
 
-	/// Rank one attached route last (the peer sent a GOAWAY): every other candidate
-	/// outranks it while it stays selectable as the last path, at its real cost.
-	/// Idempotent, since the signal stays set.
-	fn drain_route(&self, path: &Path) {
+	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it was
+	/// heard again): every other candidate outranks a draining one while it stays
+	/// selectable as the last path, at its real cost.
+	fn drain_route(&self, path: &Path, draining: bool) {
 		let mut state = self.state.lock();
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return;
 		};
-		if entry.route.draining {
+		// Every standing advert too, even when the current route already matches: a newer
+		// advert may have attached after the change, and withdrawing it restores an older one.
+		for (_, route) in &mut entry.adverts {
+			route.draining = draining;
+		}
+		if entry.route.draining == draining {
 			return;
 		}
-		entry.route.draining = true;
-		for (_, route) in &mut entry.adverts {
-			route.draining = true;
-		}
+		entry.route.draining = draining;
 		if let Some(dynamic) = &entry.dynamic {
 			let _ = dynamic.update(entry.route.clone());
 		}
@@ -3263,6 +3274,9 @@ struct RunRoute {
 	/// Retracted or torn down: no request will ever arrive again, but the broadcasts
 	/// already served keep their tracks in flight.
 	draining: bool,
+	/// Whether the route last ranked as draining, or `None` before the first pass, which
+	/// sets it from the signal: it may have moved since the route attached.
+	demoted: Option<bool>,
 }
 
 impl RunRoute {
@@ -3274,6 +3288,7 @@ impl RunRoute {
 			broadcasts: TaskSet::owned(),
 			epoch: 0,
 			draining: false,
+			demoted: None,
 		}
 	}
 
@@ -3285,13 +3300,17 @@ impl RunRoute {
 		if this.session.poll_closed(waiter).is_ready() {
 			return Poll::Ready(None);
 		}
-		// A draining peer usually stops publishing namespaces, so react
-		// to the GOAWAY itself; waiting for another message would leave
-		// the route primary until the session finally closed.
-		// Idempotent, since the signal stays set.
-		if this.going_away.poll(waiter).is_ready() {
-			this.drain_route(path);
+		// A draining peer usually stops publishing namespaces, and a stale one says
+		// nothing at all, so react to the signal itself; waiting for another message would
+		// leave the route primary until the session finally closed.
+		let mut last = self.demoted.unwrap_or_else(|| !this.draining.is_set());
+		while let Poll::Ready(draining) = this.draining.poll_changed(waiter, last) {
+			last = draining;
 		}
+		// Every pass, not only on an observed change: a namespace attached since the last one
+		// sampled the signal itself, possibly mid-flip.
+		this.drain_route(path, last);
+		self.demoted = Some(last);
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
 		// own gates, with `Unauthorized`.
@@ -3371,8 +3390,10 @@ impl kio::Task for RunRoute {
 						crate::model::broadcast::RequestValidity::token(Some(kio::Producer::new(()).consume()))
 					})
 			};
-			let source =
-				crate::model::broadcast::SourceGuard::new(this.origin.create_source(requested.clone(), validity));
+			let source = crate::model::broadcast::SourceGuard::new(
+				this.origin.create_source(requested.clone(), validity),
+				false,
+			);
 			// The handler exists before the requester sees the source, so a track it asks
 			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
 			let dynamic = source.requests();
@@ -3616,10 +3637,15 @@ impl kio::Task for RunSubscribe {
 					match admitted {
 						Some(true) => {}
 						Some(false) => {
-							request.take().expect("admitted once").reject(Error::Unauthorized);
+							request
+								.take()
+								.expect("admitted once")
+								.reject(Error::Stream(crate::StreamError::Unauthorized));
 							return Poll::Ready(());
 						}
-						None if pending.reject_unwanted(Error::Cancel) => return Poll::Ready(()),
+						None if pending.reject_unwanted(Error::Stream(crate::StreamError::Cancel)) => {
+							return Poll::Ready(());
+						}
 						// Demand returned in the gap.
 						None => continue,
 					}
@@ -4115,7 +4141,7 @@ impl SubscribeOnce {
 		// the fetches a lingering copy started.
 		let _ = group_fetches.poll(waiter);
 		let adopt = if self.gate.poll_denied(waiter).is_ready() {
-			Err(Abandon::Failed(Error::Unauthorized))
+			Err(Abandon::Failed(Error::Stream(crate::StreamError::Unauthorized)))
 		} else if let Err(err) = self.validity.check(waiter) {
 			Err(Abandon::Failed(err))
 		} else if let Poll::Ready(adopted) = Subscriber::poll_handoff(&handoff, waiter) {
@@ -4180,7 +4206,7 @@ impl SubscribeOnce {
 					this.unwant(self.key.clone(), &handoff);
 					Flow::Ready(Some(idle))
 				}
-				Target::Request(request) if request.reject_unwanted(Error::Cancel) => {
+				Target::Request(request) if request.reject_unwanted(Error::Stream(crate::StreamError::Cancel)) => {
 					this.unwant(self.key.clone(), &handoff);
 					Flow::Ready(None)
 				}
@@ -4203,7 +4229,7 @@ impl SubscribeOnce {
 	) -> Flow {
 		let _ = group_fetches.poll(waiter);
 		let opened = if self.gate.poll_denied(waiter).is_ready() {
-			Err(Error::Unauthorized)
+			Err(Error::Stream(crate::StreamError::Unauthorized))
 		} else if let Err(err) = self.validity.check(waiter) {
 			Err(err)
 		} else {
@@ -4360,7 +4386,7 @@ impl SubscribeOnce {
 			Target::Request(request) => {
 				let mut state = this.state.lock();
 				let Some(held) = state.subscribes.get_mut(&request_id) else {
-					request.reject(Error::Cancel);
+					request.reject(Error::Stream(crate::StreamError::Cancel));
 					return Flow::Ready(None);
 				};
 				held.pending = Some(request);
@@ -4403,7 +4429,9 @@ impl SubscribeOnce {
 			Poll::Ready(AnswerWait::Response(Err(err)))
 		} else if self.gate.poll_denied(waiter).is_ready() {
 			unanswered = true;
-			Poll::Ready(AnswerWait::Response(Err(Error::Unauthorized)))
+			Poll::Ready(AnswerWait::Response(Err(Error::Stream(
+				crate::StreamError::Unauthorized,
+			))))
 		} else if let Poll::Ready(res) = response {
 			// An answer that has already arrived wins over the local terminals. Both can be
 			// ready in one poll, and taking abandonment there would discard a response the
@@ -4445,7 +4473,7 @@ impl SubscribeOnce {
 					.and_then(|held| held.pending.take())
 				{
 					None => true,
-					Some(pending) if pending.reject_unwanted(Error::Cancel) => true,
+					Some(pending) if pending.reject_unwanted(Error::Stream(crate::StreamError::Cancel)) => true,
 					Some(pending) => {
 						if let Some(held) = state.subscribes.get_mut(&request_id) {
 							held.pending = Some(pending);
@@ -4910,7 +4938,9 @@ impl SubscribeOnce {
 				_ => Poll::Ready(()),
 			}) {
 				Poll::Ready(Ok(fill)) => Some(fill),
-				Poll::Ready(Err(_)) => return Poll::Ready(ServeEnd::Invalid(Error::Cancel)),
+				Poll::Ready(Err(_)) => {
+					return Poll::Ready(ServeEnd::Invalid(Error::Stream(crate::StreamError::Cancel)));
+				}
 				Poll::Pending => {
 					update.filter = None;
 					update.fill = None;
@@ -5001,9 +5031,12 @@ impl SubscribeOnce {
 			}
 			ServeEnd::Revoked => {
 				tracing::info!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "subscription no longer authorized");
-				let _ = live.track.clone().abort(Error::Unauthorized);
+				let _ = live
+					.track
+					.clone()
+					.abort(Error::Stream(crate::StreamError::Unauthorized));
 				Served::Ended(Ending::Cancelled {
-					err: Error::Unauthorized,
+					err: Error::Stream(crate::StreamError::Unauthorized),
 					revoked: true,
 				})
 			}
@@ -5100,7 +5133,7 @@ impl SubscribeOnce {
 		let request_id = req.id;
 		if let Some(mut shared) = live.shared.take() {
 			shared.end(match &ending {
-				Ending::Idle => Err(Error::Cancel),
+				Ending::Idle => Err(Error::Stream(crate::StreamError::Cancel)),
 				Ending::Cancelled { err, .. } => Err(err.clone()),
 				Ending::Closed(end) => end.clone(),
 			});
@@ -5143,7 +5176,7 @@ impl SubscribeOnce {
 					true => {
 						stream.writer.finish().ok();
 					}
-					false => stream.writer.abort(&Error::Cancel),
+					false => stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 				}
 				// A reader may still miss history the publisher holds, such as a group whose
 				// fetch was in flight as the track ended, so a finished copy keeps serving fills.
@@ -5218,7 +5251,8 @@ impl Established {
 /// it through the linger, or the session ended. A finished copy never subscribes again.
 ///
 /// The session holds no upstream subscription for the copy meanwhile, so it marks the
-/// copy unfed: a bounded read's holes are misses at once, which the fills answer. A
+/// copy unfed: a bounded read's holes in the history it reached are misses at once, which the
+/// fills answer, and a read of what it never reached subscribes (see [`wants_feed`]). A
 /// subscription whose ranges all lie below the Largest Object the publisher reported
 /// reads only history, so it is served that way too, as a FETCH would be, rather than
 /// subscribing.
@@ -5226,7 +5260,7 @@ struct Linger {
 	idle: Option<Idle>,
 	/// The copy's entry in the session's registry, so a session abort ends it with its error.
 	id: u64,
-	linger: crate::time::Deadline,
+	linger: crate::clock::Deadline,
 	subscribed: bool,
 	/// The grant stopped covering the copy: its fetches answer before it goes.
 	revoked: bool,
@@ -5251,7 +5285,7 @@ impl Linger {
 			state.lingering.insert(id, idle.track.clone());
 			id
 		};
-		let linger = crate::time::Deadline::new(&this.runtime);
+		let linger = crate::clock::Deadline::new(&this.runtime);
 		idle.track.set_fed(crate::track::Fed::none());
 		let subscribed = idle
 			.track
@@ -5335,7 +5369,7 @@ impl Linger {
 				}
 				LingerStep::Expired => {
 					let mut idle = self.idle.take().expect("lingering");
-					match idle.track.abort_unwanted(Error::Cancel) {
+					match idle.track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)) {
 						Ok(()) => {
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track released (idle)");
 							this.state.lock().lingering.remove(&self.id);
@@ -5350,7 +5384,10 @@ impl Linger {
 				}
 				LingerStep::Revoked => {
 					tracing::info!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "lingering track no longer authorized");
-					let _ = idle.track.clone().abort(Error::Unauthorized);
+					let _ = idle
+						.track
+						.clone()
+						.abort(Error::Stream(crate::StreamError::Unauthorized));
 					self.revoked = true;
 				}
 				LingerStep::Closed => return self.finish(this, false),
@@ -5373,7 +5410,7 @@ impl Subscriber {
 	fn cancelling(mut stream: Stream<Transport, Version>) -> Cancelling {
 		// STOP_SENDING needs no acknowledgement, so it goes first and the wait covers only
 		// what we still have to deliver.
-		stream.reader.abort(&Error::Cancel);
+		stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 
 		// Finishing alone would leave the writer's Drop free to RESET_STREAM, and a stream
 		// that has sent its FIN is still retransmitting: the reset would discard what we
@@ -5556,7 +5593,7 @@ impl JoinFetch {
 
 	/// Abandon the request's reads and close it, ending with `res`.
 	fn close(mut stream: Stream<Transport, Version>, res: Result<(), Error>) -> JoinStep {
-		stream.reader.abort(&Error::Cancel);
+		stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 		JoinStep::Close(StreamClose::new(stream), res)
 	}
 
@@ -5856,7 +5893,7 @@ impl LearnTrackStatus {
 			self.step = match std::mem::replace(&mut self.step, LearnStep::Done) {
 				LearnStep::Open { asked, mut open } => {
 					let opened = if gate.poll_denied(waiter).is_ready() {
-						Err(Error::Unauthorized)
+						Err(Error::Stream(crate::StreamError::Unauthorized))
 					} else if let Err(err) = self.validity.check(waiter) {
 						Err(err)
 					} else {
@@ -5914,7 +5951,9 @@ impl LearnTrackStatus {
 					} else if let Err(err) = self.validity.check(waiter) {
 						Some(SetupResponse::Cancelled(err))
 					} else if gate.poll_denied(waiter).is_ready() {
-						Some(SetupResponse::Cancelled(Error::Unauthorized))
+						Some(SetupResponse::Cancelled(Error::Stream(
+							crate::StreamError::Unauthorized,
+						)))
 					} else if let Poll::Ready(res) = response {
 						Some(SetupResponse::Response(res))
 					} else if let Poll::Ready(err) = this.session.poll_closed(waiter) {
@@ -5949,13 +5988,13 @@ impl LearnTrackStatus {
 						}
 						Some(SetupResponse::Cancelled(err)) => {
 							asked.request.reject(err.clone());
-							stream.reader.abort(&Error::Cancel);
+							stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 							LearnStep::Cancelled(StreamClose::new(stream), err)
 						}
-						None if asked.request.reject_unwanted(Error::Cancel) => {
-							stream.reader.abort(&Error::Cancel);
-							stream.writer.abort(&Error::Cancel);
-							return Poll::Ready(Err(Error::Cancel));
+						None if asked.request.reject_unwanted(Error::Stream(crate::StreamError::Cancel)) => {
+							stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
+							stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)));
 						}
 						// Demand returned in the gap.
 						None => LearnStep::Response { asked, stream, demand },
@@ -6023,7 +6062,7 @@ impl LearnTrackStatus {
 						finished: false,
 					}));
 				}
-				LearnStep::Done => return Poll::Ready(Err(Error::Cancel)),
+				LearnStep::Done => return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			};
 		}
 	}
@@ -6118,11 +6157,8 @@ impl Subscriber {
 			);
 			return Ok(None);
 		};
-		if let Err(err) = producer.insert(crate::datagram::Datagram {
-			sequence: datagram.group_id,
-			timestamp,
-			payload,
-		}) {
+		// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+		if let Err(err) = producer.write_wire(crate::datagram::Datagram::new(timestamp, payload), datagram.group_id) {
 			tracing::debug!(%err, "dropping a datagram the track refused");
 		}
 		Ok(None)
@@ -6259,7 +6295,7 @@ impl RecvGroup {
 		let request_id = match resolved {
 			Ok(request_id) => request_id,
 			// Ours: we cancelled the subscription and the publisher has not stopped yet.
-			Err(err @ Error::Cancel) => {
+			Err(err @ Error::Stream(crate::StreamError::Cancel)) => {
 				tracing::debug!(track_alias = %group.track_alias, "dropping group for a cancelled subscription");
 				return Poll::Ready(Err(err));
 			}
@@ -6276,8 +6312,14 @@ impl RecvGroup {
 		};
 
 		let state = this.state.lock();
-		let held = state.subscribes.get(&request_id).ok_or(Error::NotFound)?;
-		let mut track: track::Producer = held.producer.clone().ok_or(Error::NotFound)?;
+		let held = state
+			.subscribes
+			.get(&request_id)
+			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
+		let mut track: track::Producer = held
+			.producer
+			.clone()
+			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
 		let timing: ObjectTiming = held.timing;
 		let fill: kio::Producer<Fill> = held.fill.clone();
 		let headless: bool = held.headless_through.is_some_and(|through| group.group_id <= through);
@@ -6376,7 +6418,7 @@ impl RecvGroup {
 		});
 
 		let res = match res {
-			Err(err @ (Error::Cancel | Error::Stream(crate::StreamError::Cancel))) => {
+			Err(err @ Error::Stream(crate::StreamError::Cancel)) => {
 				let _ = producer.abort(err);
 				Ok(())
 			}
@@ -6404,7 +6446,10 @@ impl RecvGroup {
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
 				tracing::debug!(%err, group = %producer.key, "group error");
-				let _ = producer.abort(err);
+				let _ = match stream.evicted() {
+					true => producer.abort_local(err),
+					false => producer.abort(err),
+				};
 				Ok(())
 			}
 			Ok(Ended::Group) => {
@@ -6544,7 +6589,7 @@ impl OpenGroup {
 						// fill that already holds the group reports it through its own producer.
 						Err(err) => {
 							if let Ok(group) = create(track) {
-								let _ = group.abort(err.clone());
+								let _ = group.handle().abort_received(err.clone());
 							}
 							return Poll::Ready(Err(err));
 						}
@@ -6573,7 +6618,7 @@ impl OpenGroup {
 						if start != 0 && !header.flags.first_object && (self.headless || fill.read().headless(key)) {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Unsupported));
 						}
 						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
@@ -6626,7 +6671,7 @@ impl OpenGroup {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
 						(Some(start), None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
-							track.give_up(key..key + 1, crate::track::Hole::drop(crate::StreamError::NotFound));
+							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							Err(Error::Unsupported)
 						}
 						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
@@ -6673,7 +6718,7 @@ fn poll_claim_fill(
 				// Fill is never explicitly closed, and this task holds a producer.
 				Err(_) => {
 					debug_assert!(false, "fill closed while a receive task owns it");
-					Err(Error::Cancel)
+					Err(Error::Stream(crate::StreamError::Cancel))
 				}
 			}),
 	});
@@ -6685,7 +6730,7 @@ fn poll_claim_fill(
 		fill.write()
 			.map_err(|_| {
 				debug_assert!(false, "fill closed while claiming its head");
-				Error::Cancel
+				Error::Stream(crate::StreamError::Cancel)
 			})?
 			.claim(key, start, sparse),
 	)
@@ -6845,7 +6890,10 @@ impl RecvFill {
 		// FETCH has its own id, which `fetches` maps back to that subscription.
 		let joined = lookup.fetches.get(&request_id).copied();
 		let subscribe_id: RequestId = joined.map(FillRequest::subscription).unwrap_or(request_id);
-		let entry = lookup.subscribes.get(&subscribe_id).ok_or(Error::NotFound)?;
+		let entry = lookup
+			.subscribes
+			.get(&subscribe_id)
+			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
 		// Once an update owns the fill, a delayed initial fill cannot claim its slot.
 		if joined.is_none() && entry.fetch_id.is_some() {
 			return Poll::Ready(Err(Error::Unsupported));
@@ -6879,7 +6927,7 @@ impl RecvFill {
 				// Fill is never explicitly closed, and this task holds a producer.
 				Poll::Ready(Err(_)) => {
 					debug_assert!(false, "fill closed while a receive task owns it");
-					Poll::Ready(Err(Error::Cancel))
+					Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 				}
 				Poll::Pending => Poll::Pending,
 			}
@@ -6897,7 +6945,7 @@ impl RecvFill {
 			// The guard cancels an unfinished head before the count lets the end go.
 			drop(filling);
 			drop(counted);
-			return Poll::Ready(Err(Error::NotFound));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
 		};
 		let track: track::Producer = producer;
 		let largest: Option<u64> = fill_largest;
@@ -6948,7 +6996,7 @@ impl RecvFill {
 				debug_assert!(false, "fill closed while installing its head");
 				let mut head = head;
 				head.cancel();
-				Err(Error::Cancel)
+				Err(Error::Stream(crate::StreamError::Cancel))
 			}
 		};
 		// Held to the end, the guard dropping first: it cancels an unfinished head before the
@@ -7034,7 +7082,12 @@ impl RunFill {
 			}),
 			Err(err) => {
 				if let Some((_, _, producer)) = self.head.take() {
-					let _ = producer.abort(err.clone());
+					// The transport evicting the stream here is this side's cache policy, not the
+					// peer's reset.
+					let _ = match stream.evicted() {
+						true => producer.abort_local(err.clone()),
+						false => producer.abort(err.clone()),
+					};
 				}
 				Err(err)
 			}
@@ -7120,7 +7173,7 @@ impl RunFill {
 		// A datagram is never a stream track's, so a FETCH stream has no group to rebuild.
 		if object.datagram {
 			tracing::debug!(?group, "a datagram group is not fetchable");
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 
 		let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
@@ -7231,7 +7284,8 @@ impl Subscriber {
 /// answered or nobody waits on it. Each run is one FETCH, except that the source's live
 /// group always goes alone: a run including the group its source is still writing would
 /// hold the earlier groups until it finishes, or be cut short at the Largest Object by a
-/// publisher following draft-22 section 9.11.
+/// publisher following draft-22 section 9.11. So does a group a reader asked for alone,
+/// which a publisher that refuses wider runs still serves.
 ///
 /// `heading` is the subscription's own fill, when it may be bringing a joined group's
 /// head. That group waits for it instead: a FETCH racing it can cache the group first,
@@ -7310,6 +7364,13 @@ impl kio::Task for ServeFill {
 						Some(live) => first_piece(run, live, fill.order()),
 						None => run,
 					};
+					// A group a reader asked for alone goes alone too: a publisher may refuse a run
+					// spanning groups whole, as ours do, which would fail a request it serves.
+					if run.end - run.start > 1
+						&& let Some(key) = fill.first_alone(run.clone())
+					{
+						run = first_piece(run, key, fill.order());
+					}
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)
 					{
@@ -7353,6 +7414,9 @@ impl kio::Task for ServeFill {
 				}
 				ServeStep::Fetch(fetch) => {
 					ready!(fetch.poll(waiter));
+					if fetch.spared {
+						self.last = None;
+					}
 					self.step = ServeStep::Next;
 				}
 			}
@@ -7385,6 +7449,9 @@ struct FetchRun {
 	/// Where FETCH_OK hands the run to its fetch stream.
 	slot: kio::Producer<GroupFetch>,
 	step: FetchRunStep,
+	/// A refusal of the run left a group a reader asked for alone owed, so the run may come
+	/// back once that reader leaves, without being a run left unanswered.
+	spared: bool,
 }
 
 /// The FETCH on its request stream, registered under its ID.
@@ -7447,6 +7514,7 @@ impl FetchRun {
 			timing,
 			slot: kio::Producer::new(GroupFetch::Pending),
 			step: FetchRunStep::Open(Default::default()),
+			spared: false,
 		}
 	}
 
@@ -7457,6 +7525,14 @@ impl FetchRun {
 		drop(registered);
 		Subscriber::cancel_group_fetch(stream);
 		FetchRunStep::Done
+	}
+
+	/// The publisher refused the run as asked. That says nothing of a group a reader asked for
+	/// alone, which a publisher refusing a wider run may still serve: it stays owed, and goes
+	/// out alone next.
+	fn refused(&mut self, req: FetchRequest, err: Error) -> FetchRunStep {
+		self.spared = self.fill.reject_run(self.run.clone(), err);
+		Self::close(req)
 	}
 
 	/// Refuse `groups`, then finish the request stream.
@@ -7488,7 +7564,7 @@ impl FetchRun {
 					Poll::Ready(SetupResponse::Cancelled(err)) => self.cancel(req, err),
 					Poll::Ready(SetupResponse::Response(Err(err))) => {
 						tracing::debug!(%err, groups = ?self.run, "group fetch refused");
-						self.refuse(req, self.run.clone(), err)
+						self.refused(req, err)
 					}
 					Poll::Pending => {
 						self.step = FetchRunStep::Answer(req);
@@ -7541,7 +7617,7 @@ impl FetchRun {
 		} else if let Poll::Ready(err) = self.fill.poll_aborted(waiter) {
 			Err(err)
 		} else if self.fill.poll_unwanted_groups(self.run.clone(), waiter).is_ready() {
-			Err(Error::Cancel)
+			Err(Error::Stream(crate::StreamError::Cancel))
 		} else if let Poll::Ready(Err(err)) = self.timing.poll(waiter) {
 			// A TRACK_STATUS sent alongside that failed fails the fetch.
 			Err(err)
@@ -7641,7 +7717,7 @@ impl FetchRun {
 		} else if let Poll::Ready(res) = response {
 			SetupResponse::Response(res)
 		} else if self.fill.poll_unwanted_groups(self.run.clone(), waiter).is_ready() {
-			SetupResponse::Cancelled(Error::Cancel)
+			SetupResponse::Cancelled(Error::Stream(crate::StreamError::Cancel))
 		} else {
 			return Poll::Pending;
 		})
@@ -7659,7 +7735,7 @@ impl FetchRun {
 		} else if let Poll::Ready(res) = self.timing.poll(waiter) {
 			res
 		} else if self.fill.poll_unwanted_groups(self.run.clone(), waiter).is_ready() {
-			Err(Error::Cancel)
+			Err(Error::Stream(crate::StreamError::Cancel))
 		} else {
 			return Poll::Pending;
 		})
@@ -7709,7 +7785,9 @@ impl FetchRun {
 		let _ = ready!(slot.poll(waiter, |state| match &**state {
 			GroupFetch::Done => Poll::Ready(()),
 			GroupFetch::Receiving(Some(group))
-				if unwanted && group.poll_unwanted(waiter).is_ready() && group.abort_unwanted(Error::Cancel) =>
+				if unwanted
+					&& group.poll_unwanted(waiter).is_ready()
+					&& group.abort_unwanted(Error::Stream(crate::StreamError::Cancel)) =>
 			{
 				abandoned = true;
 				Poll::Ready(())
@@ -7802,7 +7880,7 @@ impl FetchRun {
 
 		// Before draft-22, an empty answer opens no fetch stream at all.
 		if !whole_last && (end.group, end.object) <= (run.start, start) {
-			return self.refuse(req, run, Error::NotFound);
+			return self.refuse(req, run, Error::Stream(crate::StreamError::NotFound));
 		}
 
 		// The groups the answer covers: whole up to the End Location's group, and that one up
@@ -7817,7 +7895,8 @@ impl FetchRun {
 		// A publisher may stop at the Largest Object, so the groups past it are not answered.
 		// They are refused for now rather than named dropped: they may still be written.
 		if covered < last {
-			self.fill.reject_groups(covered + 1..run.end, Error::NotFound);
+			self.fill
+				.reject_groups(covered + 1..run.end, Error::Stream(crate::StreamError::NotFound));
 		}
 
 		if let Ok(mut state) = self.slot.write() {
@@ -7879,8 +7958,8 @@ impl Subscriber {
 	/// Cancel a FETCH using the negotiated draft's existing cancellation signal.
 	fn cancel_group_fetch(stream: Stream<Transport, Version>) {
 		let Stream { mut reader, writer } = stream;
-		reader.abort(&Error::Cancel);
-		writer.abort(&Error::Cancel)
+		reader.abort(&Error::Stream(crate::StreamError::Cancel));
+		writer.abort(&Error::Stream(crate::StreamError::Cancel))
 	}
 
 	/// The answer to a FETCH: FETCH_OK, or the publisher's refusal as an error.
@@ -7948,14 +8027,14 @@ impl RecvGroupFetch {
 				GroupFetch::Ready(fetch) => Ok(fetch),
 				GroupFetch::Cancelled => {
 					*state = GroupFetch::Cancelled;
-					Err(Error::Cancel)
+					Err(Error::Stream(crate::StreamError::Cancel))
 				}
 				other => {
 					*state = other;
 					Err(Error::Unsupported)
 				}
 			}),
-			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Cancel)),
+			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			Poll::Pending => Poll::Pending,
 		});
 		let mut writer: RangeWriter = RangeWriter::new(taken?, self.slot.clone());
@@ -7967,7 +8046,7 @@ impl RecvGroupFetch {
 			// it, as by eviction while the stream stalls: the rest of the run is refused
 			// rather than left waiting on a stream that may never resume.
 			Poll::Pending => {
-				let mut aborted = Error::Cancel;
+				let mut aborted = Error::Stream(crate::StreamError::Cancel);
 				self.slot
 					.poll(waiter, |state| match &**state {
 						GroupFetch::Cancelled => Poll::Ready(()),
@@ -7981,7 +8060,7 @@ impl RecvGroupFetch {
 		// Completion and abandonment share the slot lock, so a complete group is never
 		// aborted between finishing it and publishing Done to the request handler.
 		let mut state = self.slot.write().ok();
-		let res = writer.settle(res);
+		let res = writer.settle(res, stream.evicted());
 		if let Some(state) = state.as_mut() {
 			**state = GroupFetch::Done;
 		}
@@ -8258,7 +8337,11 @@ impl FetchPayloadRecv {
 		let mut frame: crate::frame::Producer = producer.create_object(header)?;
 		let read: Result<(), Error> = wait!(Read => stream.poll_read_frame(waiter, frame));
 		if let Err(err) = read {
-			let _ = frame.abort(err.clone());
+			// The peer's reset unless the transport evicted the stream here.
+			match stream.evicted() {
+				true => frame.abort_with(err.clone()),
+				false => frame.abort_received(err.clone()),
+			}
 			return Poll::Ready(Err(err));
 		}
 		producer.restore(frame.finish()?);
@@ -8674,8 +8757,12 @@ impl GroupIngest {
 						None => group.restore(frame.finish()?),
 						Some(err) => {
 							// Fail the group with the reason, not the Drop fallback's
-							// generic `Dropped`.
-							let _ = frame.abort(err.clone());
+							// generic `Dropped`; the peer's reset unless the transport
+							// evicted the stream here.
+							match reader.evicted() {
+								true => frame.abort_with(err.clone()),
+								false => frame.abort_received(err.clone()),
+							}
 							return Poll::Ready(Err(err));
 						}
 					}
@@ -8731,8 +8818,8 @@ mod tests {
 		let consumer = aliases.consume();
 		drop(aliases);
 		assert!(matches!(
-			resolve_track_alias(&crate::time::sim(), consumer, 7).await,
-			Err(Error::Cancel)
+			resolve_track_alias(&crate::clock::sim(), consumer, 7).await,
+			Err(Error::Stream(crate::StreamError::Cancel))
 		));
 	}
 
@@ -8793,7 +8880,7 @@ mod tests {
 
 	#[kio::test]
 	async fn track_alias_waits_for_control_message() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let aliases = TrackAliases::default();
 		let pending = resolve_track_alias(&runtime, aliases.consume(), 7);
 		let mut pending = std::pin::pin!(pending);
@@ -8847,8 +8934,8 @@ mod tests {
 	async fn unknown_track_alias_times_out() {
 		let aliases = TrackAliases::default();
 		assert!(matches!(
-			resolve_track_alias(&crate::time::sim(), aliases.consume(), 7).await,
-			Err(Error::NotFound)
+			resolve_track_alias(&crate::clock::sim(), aliases.consume(), 7).await,
+			Err(Error::Stream(crate::StreamError::NotFound))
 		));
 	}
 
@@ -8879,7 +8966,7 @@ mod tests {
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 
 		Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -8951,7 +9038,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			scoped,
 			Control::new(false),
@@ -8997,7 +9084,7 @@ mod tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -9092,7 +9179,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			scoped,
 			Control::new(false),
@@ -9192,7 +9279,7 @@ mod tests {
 			..Default::default()
 		});
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -9263,7 +9350,7 @@ mod tests {
 				..Default::default()
 			});
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -9349,7 +9436,7 @@ mod tests {
 			..Default::default()
 		});
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -9455,12 +9542,15 @@ mod tests {
 		insert_track_alias(&aliases, 7, RequestId(11)).unwrap();
 		retire_track_alias(&aliases, 7, RequestId(11), &Path::default(), "track");
 
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let resolve = resolve_track_alias(&runtime, aliases.consume(), 7);
 		let mut resolve = std::pin::pin!(resolve);
 
 		assert!(
-			matches!(poll!(&mut resolve), std::task::Poll::Ready(Err(Error::Cancel))),
+			matches!(
+				poll!(&mut resolve),
+				std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+			),
 			"a retired alias must resolve without waiting on the timeout",
 		);
 	}
@@ -9479,7 +9569,7 @@ mod tests {
 		insert_track_alias(&aliases, 7, RequestId(11)).unwrap();
 		retire_track_alias(&aliases, 7, RequestId(11), &Path::default(), "track");
 
-		let err = resolve_track_alias(&crate::time::sim(), aliases.consume(), 7)
+		let err = resolve_track_alias(&crate::clock::sim(), aliases.consume(), 7)
 			.await
 			.expect_err("a retired alias resolves to a cancellation");
 
@@ -9522,7 +9612,7 @@ mod tests {
 
 		forget_retired_track(&aliases, &catalog, "catalog.json");
 
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let early = resolve_track_alias(&runtime, aliases.consume(), 0);
 		let mut early = std::pin::pin!(early);
 		assert!(poll!(&mut early).is_pending(), "the early group waits for SUBSCRIBE_OK");
@@ -9534,7 +9624,7 @@ mod tests {
 		let mut straggler = std::pin::pin!(straggler);
 		assert!(matches!(
 			poll!(&mut straggler),
-			std::task::Poll::Ready(Err(Error::Cancel))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 		assert_eq!(aliases.read().retired.len(), 1);
 	}
@@ -9561,7 +9651,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -9716,7 +9806,7 @@ mod tests {
 			.unwrap();
 		match consumer.poll_recv(&kio::Waiter::noop()) {
 			Poll::Ready(Ok(Some(datagram))) => {
-				assert_eq!(datagram.sequence, 4);
+				assert_eq!(datagram.timestamp.value(), 4);
 				assert_eq!(datagram.payload.as_ref(), b"d");
 			}
 			other => panic!("object 0 was not delivered: {other:?}"),
@@ -9842,7 +9932,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -9905,7 +9995,7 @@ mod tests {
 		let unanswered = auth.present(bytes::Bytes::from_static(b"new"), false).unwrap();
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10014,7 +10104,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10082,7 +10172,7 @@ mod tests {
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let (auth, _cred) = revocable_auth();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -10117,7 +10207,7 @@ mod tests {
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the revocation waited behind SUBSCRIBE_OK"));
 			assert!(
-				matches!(result, Err(Error::Unauthorized)),
+				matches!(result, Err(Error::Stream(crate::StreamError::Unauthorized))),
 				"{version}: the request outlived its grant: {:?}",
 				result.err()
 			);
@@ -10143,7 +10233,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10226,7 +10316,7 @@ mod tests {
 		let (auth, _cred) = revocable_auth();
 		let control = Control::new(false);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			control.clone(),
@@ -10321,17 +10411,17 @@ mod tests {
 				Error::Unroutable
 			}
 			Invalidated::Revoked => {
-				auth.ended(0, Error::Unauthorized);
-				Error::Unauthorized
+				auth.ended(0, Error::Stream(crate::StreamError::Unauthorized));
+				Error::Stream(crate::StreamError::Unauthorized)
 			}
 			Invalidated::Narrowed => {
 				auth.handle().authorize(&crate::auth::Grant::default());
-				Error::Unauthorized
+				Error::Stream(crate::StreamError::Unauthorized)
 			}
 			// The session's AUTH handler reports expiry by ending the peer's grant.
 			Invalidated::Expired => {
 				auth.ended(0, Error::Timeout);
-				Error::Unauthorized
+				Error::Stream(crate::StreamError::Unauthorized)
 			}
 		};
 		if let Some(track) = accepted.as_ref()
@@ -10350,7 +10440,10 @@ mod tests {
 			matches!(
 				(&result, &expected),
 				(Poll::Ready(Err(Error::Unroutable)), Error::Unroutable)
-					| (Poll::Ready(Err(Error::Unauthorized)), Error::Unauthorized)
+					| (
+						Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized))),
+						Error::Stream(crate::StreamError::Unauthorized)
+					)
 			),
 			"{stage:?}/{version}/{cause:?}: {result:?}"
 		);
@@ -10493,7 +10586,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10600,7 +10693,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10708,7 +10801,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::new(subscribe_ok);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10838,7 +10931,7 @@ mod tests {
 				let mut serving = Box::pin(async move {
 					let (tasks, _task_set) = crate::util::TaskSet::new();
 					let mut subscriber = Subscriber::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce(),
 						Control::new(false),
@@ -10904,7 +10997,7 @@ mod tests {
 					let log = session.log.clone();
 					let (tasks, _task_set) = crate::util::TaskSet::new();
 					let mut subscriber = Subscriber::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 						Control::new(false),
@@ -10991,7 +11084,7 @@ mod tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -11085,7 +11178,7 @@ mod tests {
 		let log = session.log.clone();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -11194,7 +11287,7 @@ mod tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11240,6 +11333,97 @@ mod tests {
 		subscriber.start_announce(b, last, Admit::Session(None)).unwrap();
 	}
 
+	/// A namespace re-advertised while its peer was draining, then heard again, falls back
+	/// to the older advert undrained once the newer one is withdrawn.
+	#[kio::test]
+	async fn a_restored_advert_drops_a_cleared_drain() {
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		subscriber.drain_route(&a, true);
+		// The newer advert attaches once the peer is heard again, ahead of the run's pass.
+		let newer = subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		subscriber.drain_route(&a, false);
+		subscriber.stop_announce(a.clone(), newer, false, false).unwrap();
+
+		let state = subscriber.state.lock();
+		assert!(
+			!state.broadcasts[&a].route.draining,
+			"the older advert kept a cleared drain"
+		);
+	}
+
+	/// A namespace advertised while the peer was stale, which is heard again before the
+	/// route's run next looks, is undrained by that pass though the run saw no change.
+	#[kio::test]
+	async fn an_advert_attached_mid_flip_follows_the_signal() {
+		use crate::transport::Liveness;
+
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			Control::new(false),
+			None,
+			peer::PeerSetup::default(),
+			crate::Hop::new(1).unwrap(),
+			None,
+			Version::Draft18,
+			tasks,
+			Default::default(),
+		);
+		let liveness = kio::Producer::new(Liveness::Live);
+		subscriber.draining = crate::goaway::Draining::new(Default::default(), Some(liveness.consume()));
+		let set = |now: Liveness| *liveness.write().ok().expect("a consumer") = now;
+
+		let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).expect("route");
+		let a = crate::Path::from_static("a");
+		let (older, newer) = (advert(&subscriber), advert(&subscriber));
+		subscriber
+			.start_announce(a.clone(), older, Admit::Session(None))
+			.unwrap();
+		let generation = subscriber.state.lock().broadcasts[&a].generation;
+		let mut run = RunRoute::new(subscriber.clone(), a.clone(), generation);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		set(Liveness::Stale);
+		subscriber
+			.start_announce(a.clone(), newer, Admit::Session(None))
+			.unwrap();
+		assert!(subscriber.state.lock().broadcasts[&a].route.draining);
+		set(Liveness::Live);
+		let _ = run.poll_requested(&kio::Waiter::noop());
+
+		assert!(
+			!subscriber.state.lock().broadcasts[&a].route.draining,
+			"the advert kept the drain it sampled"
+		);
+	}
+
 	/// moq-transport carries no hop ids, so a peer's broadcasts are marked
 	/// anonymous (hop 0). An identity assigned via `Client::with_peer_node` is
 	/// stored as `via` for split-horizon and never written into the chain.
@@ -11252,7 +11436,7 @@ mod tests {
 		let consumer = origin.consume();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11313,7 +11497,7 @@ mod tests {
 		// hop chain of its own.
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11353,7 +11537,7 @@ mod tests {
 			let (tasks, task_set) = crate::util::TaskSet::new();
 			std::mem::forget(task_set);
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 				origin.clone(),
 				Control::new(false),
@@ -11402,7 +11586,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.clone(),
 			Control::new(false),
@@ -11546,7 +11730,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11635,7 +11819,7 @@ mod tests {
 			..Default::default()
 		});
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11707,7 +11891,7 @@ mod tests {
 				};
 				let (tasks, _task_set) = crate::util::TaskSet::new();
 				let mut subscriber = Subscriber::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					origin,
 					Control::new(false),
@@ -11773,7 +11957,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11861,6 +12045,7 @@ mod tests {
 		let run = |route: &kio::Producer<()>| {
 			let source = crate::model::broadcast::SourceGuard::new(
 				origin.create_source(crate::Path::from_static("pool/p"), Default::default()),
+				false,
 			);
 			let (holder, dynamic) = (source.consume(), source.requests());
 			let (this, route) = (subscriber.clone(), route.consume());
@@ -12165,7 +12350,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(true),
@@ -12366,7 +12551,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(true),
@@ -12738,7 +12923,7 @@ mod tests {
 			std::mem::forget(task_set);
 
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -12872,7 +13057,7 @@ mod tests {
 		);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			// The announcing peer is the server here, so its update IDs are odd.
@@ -12892,11 +13077,15 @@ mod tests {
 
 	/// A grant to publish everything, lapsing in `secs` (or never), on the subscriber's clock:
 	/// what an announcing peer's token must carry.
-	fn publish_grant_expiring(runtime: &crate::time::Deadlines, secs: Option<u64>) -> crate::auth::Grant {
+	fn publish_grant_expiring(secs: Option<u64>) -> crate::auth::Grant {
 		crate::auth::Grant {
 			publish: crate::Prefixes::all(),
 			subscribe: crate::Prefixes::new(),
-			expires: secs.map(|s| runtime.now().checked_add(std::time::Duration::from_secs(s)).unwrap()),
+			expires: secs.map(|s| {
+				kio::clock::wall()
+					.checked_add(std::time::Duration::from_secs(s))
+					.unwrap()
+			}),
 		}
 	}
 	/// An out-of-band request token, the only kind a session verifies.
@@ -13376,7 +13565,7 @@ mod tests {
 			settle().await;
 		}
 		assert!(
-			matches!(ended, Some(Some(Error::Unauthorized))),
+			matches!(ended, Some(Some(Error::Stream(crate::StreamError::Unauthorized)))),
 			"the subscription must end with its token: {ended:?}"
 		);
 	}
@@ -13389,7 +13578,6 @@ mod tests {
 		for version in [Version::Draft18] {
 			let (mut subscriber, mut requests, _cred, consumer, session) =
 				auth_announce_harness(version, publish_namespace_update_with_token(version).await);
-			let rt = subscriber.runtime.clone();
 			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
@@ -13401,10 +13589,10 @@ mod tests {
 					let mut held = Vec::new();
 					// The first grant lapses in 60s; the renewal never expires.
 					let first = requests.next().await.expect("a request");
-					held.push(first.accept(publish_grant_expiring(&rt, Some(60))));
+					held.push(first.accept(publish_grant_expiring(Some(60))));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let renewal = requests.next().await.expect("a renewal");
-					held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+					held.push(renewal.accept(publish_grant_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					std::future::pending::<()>().await
 				}
@@ -13466,14 +13654,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let request = requests.next().await.expect("a request");
-			let _held = request.accept(publish_grant_expiring(&rt, Some(60)));
+			let _held = request.accept(publish_grant_expiring(Some(60)));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -13529,7 +13716,6 @@ mod tests {
 			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
 				let (mut subscriber, mut requests, _cred, consumer, session) =
 					auth_announce_harness(version, Vec::new());
-				let rt = subscriber.runtime.clone();
 				let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 					.await
 					.unwrap();
@@ -13544,7 +13730,7 @@ mod tests {
 					futures::future::Either::Left((request, _)) => request,
 					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
 				};
-				let enforced = request.accept(publish_grant_expiring(&rt, Some(60)));
+				let enforced = request.accept(publish_grant_expiring(Some(60)));
 				for _ in 0..50 {
 					assert!(
 						futures::poll!(run.as_mut()).is_pending(),
@@ -13607,14 +13793,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![script]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let request = requests.next().await.expect("a request");
-			let _held = request.accept(publish_grant_expiring(&rt, None));
+			let _held = request.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -13648,7 +13833,6 @@ mod tests {
 		for version in [Version::Draft18] {
 			let (mut subscriber, mut requests, _cred, _consumer, session) =
 				auth_announce_harness(version, publish_namespace_update_with_token(version).await);
-			let rt = subscriber.runtime.clone();
 			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
@@ -13659,7 +13843,7 @@ mod tests {
 				async move {
 					// The first grant lasts 60s; the renewal is refused.
 					let first = requests.next().await.expect("a request");
-					let _issued = first.accept(publish_grant_expiring(&rt, Some(60)));
+					let _issued = first.accept(publish_grant_expiring(Some(60)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					let renewal = requests.next().await.expect("a renewal");
 					renewal.reject(crate::SessionError::Unauthorized, "no");
@@ -13816,7 +14000,10 @@ mod tests {
 
 			auth.handle().authorize(&crate::auth::Grant::default());
 			let res = run_to_end(run).await;
-			assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(crate::StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
 			assert!(
 				routed_now(&consumer, "other/alice").is_none(),
 				"{version}: still routed"
@@ -13844,7 +14031,6 @@ mod tests {
 		const VERSION: Version = Version::Draft18;
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness(VERSION, publish_namespace_update_with_token_and_cluster(VERSION).await);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -13862,13 +14048,12 @@ mod tests {
 		});
 
 		let acceptor = {
-			let rt = rt.clone();
 			async move {
 				let mut held = Vec::new();
 				let first = requests.next().await.expect("a request");
-				held.push(first.accept(publish_grant_expiring(&rt, Some(60))));
+				held.push(first.accept(publish_grant_expiring(Some(60))));
 				let renewal = requests.next().await.expect("a renewal");
-				held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+				held.push(renewal.accept(publish_grant_expiring(None)));
 				std::future::pending::<()>().await
 			}
 		};
@@ -13931,7 +14116,6 @@ mod tests {
 		script.extend(publish_namespace_update_token_rid(VERSION, 0x05, None, Some(1)).await);
 		script.extend(publish_namespace_update_token_rid(VERSION, 0x07, Some(hop_path(&[7, 11])), None).await);
 		let (mut subscriber, mut requests, _cred, consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -13953,20 +14137,19 @@ mod tests {
 		let release = std::sync::Arc::new(Release::default());
 		let answered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 		let acceptor = {
-			let rt = rt.clone();
 			let answered = answered.clone();
 			let release = release.clone();
 			async move {
 				let first = requests.next().await.expect("a request");
-				let mut held = vec![first.accept(publish_grant_expiring(&rt, None))];
+				let mut held = vec![first.accept(publish_grant_expiring(None))];
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				let a = requests.next().await.expect("a renewal");
 				release.notified().await;
-				held.push(a.accept(publish_grant_expiring(&rt, None)));
+				held.push(a.accept(publish_grant_expiring(None)));
 				answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				loop {
 					let renewal = requests.next().await.expect("a renewal");
-					held.push(renewal.accept(publish_grant_expiring(&rt, None)));
+					held.push(renewal.accept(publish_grant_expiring(None)));
 					answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				}
 			}
@@ -14014,7 +14197,6 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
@@ -14022,7 +14204,7 @@ mod tests {
 		// Accept the initial token, then never answer a renewal, so the buffer only grows.
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14074,14 +14256,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14119,14 +14300,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14163,14 +14343,13 @@ mod tests {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
 		}
 		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14214,14 +14393,13 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![script]).with_unacked_fin();
 		let (mut subscriber, mut requests, _cred, consumer, session) =
 			auth_announce_harness_on(VERSION, session.clone());
-		let rt = subscriber.runtime.clone();
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 			.await
 			.unwrap();
 
 		let acceptor = async move {
 			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(&rt, None));
+			let _held = first.accept(publish_grant_expiring(None));
 			std::future::pending::<()>().await
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
@@ -14304,7 +14482,7 @@ mod tests {
 		let requests = auth.handle().requests();
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -15051,6 +15229,7 @@ mod filter_tests {
 mod stitch_tests {
 
 	use super::*;
+	use crate::frame::Frame;
 	use crate::{
 		Timestamp,
 		coding::{Encode as _, Encoder},
@@ -15264,12 +15443,16 @@ mod stitch_tests {
 		/// A subscription whose SUBSCRIBE_OK declared `timescale`, or none for an untimed
 		/// track.
 		fn with_timescale(fill: Fill, scripts: Vec<Vec<u8>>, timescale: Option<Timescale>) -> Self {
-			let session = ScriptedSession::per_stream_eof(scripts);
+			Self::with_session(fill, ScriptedSession::per_stream_eof(scripts), timescale)
+		}
+
+		/// A subscription reading the streams `session` scripts.
+		fn with_session(fill: Fill, session: ScriptedSession, timescale: Option<Timescale>) -> Self {
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 			let tasks = TaskSet::new();
 
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -15567,7 +15750,7 @@ mod stitch_tests {
 
 		let state = h.subscriber.state.lock().subscribes[&REQUEST].tail.consume();
 		let count = state.read().streams();
-		let mut settle = Settle::new(&crate::time::sim(), state);
+		let mut settle = Settle::new(&crate::clock::sim(), state);
 		let mut settled = std::pin::pin!(kio::wait(|waiter| poll_settled(&mut settle, waiter, &h.fill, count)));
 		assert!(
 			futures::poll!(settled.as_mut()).is_pending(),
@@ -15704,7 +15887,7 @@ mod stitch_tests {
 		let peer = peer::PeerSetup::default();
 		peer.set(peer::Peer::default());
 		let publisher = crate::ietf::Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(downstream.clone()),
 			served.consume(),
 			Control::new(false),
@@ -16812,7 +16995,9 @@ mod stitch_tests {
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		// `remove_subscribe` got there first.
@@ -16824,7 +17009,10 @@ mod stitch_tests {
 		});
 		assert!(matches!(fill, Fill::Done), "Done is terminal");
 
-		assert!(matches!(group.read_frame().await, Err(Error::Cancel)));
+		assert!(matches!(
+			group.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Cancel))
+		));
 	}
 
 	/// A joining FETCH whose request fails while its stream is still writing has already
@@ -16838,7 +17026,9 @@ mod stitch_tests {
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		let mut fill = Fill::Failed { key: KEY };
@@ -16849,7 +17039,10 @@ mod stitch_tests {
 		});
 		assert!(matches!(fill, Fill::Failed { key: KEY }), "Failed is terminal");
 
-		assert!(matches!(group.read_frame().await, Err(Error::Cancel)));
+		assert!(matches!(
+			group.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Cancel))
+		));
 	}
 
 	/// A joining FETCH is not in PUBLISH_DONE's Stream Count, so the subscription can end
@@ -16863,7 +17056,9 @@ mod stitch_tests {
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
 		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
-		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
+		producer
+			.write_frame(Frame::new(timestamp(0), b"head-0".as_slice()))
+			.unwrap();
 		let mut group = producer.consume();
 
 		let mut fill = Fill::Failed { key: KEY };
@@ -16875,7 +17070,10 @@ mod stitch_tests {
 			producer,
 		});
 
-		assert!(matches!(group.read_frame().await, Err(Error::Cancel)));
+		assert!(matches!(
+			group.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Cancel))
+		));
 	}
 
 	/// A stream for a headless group that claims FIRST_OBJECT is whole even though its first
@@ -16988,7 +17186,10 @@ mod stitch_tests {
 		assert_eq!(group.start, KEY);
 
 		h.subscriber.remove_subscribe(REQUEST).expect("subscribed");
-		assert!(matches!(group.read_frame().await, Err(Error::Cancel)));
+		assert!(matches!(
+			group.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Cancel))
+		));
 	}
 
 	/// Closing locally cancels a filled head whose live tail never arrived.
@@ -17038,7 +17239,10 @@ mod stitch_tests {
 			Err(Error::Unsupported)
 		));
 
-		assert!(matches!(head.read_frame().await, Err(Error::Cancel)));
+		assert!(matches!(
+			head.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Cancel))
+		));
 	}
 
 	/// A fill head parked waiting for its tail is still a live group producer. Dropping the
@@ -17231,7 +17435,9 @@ mod stitch_tests {
 		h.subscriber.version = Version::Draft18;
 		// Starts past the incoming group's first object, at `timestamp(0)`.
 		let mut before = h.track.create_empty((KEY - 1).into()).unwrap();
-		before.write_frame(timestamp(4000), b"before".as_slice()).unwrap();
+		before
+			.write_frame(Frame::new(timestamp(4000), b"before".as_slice()))
+			.unwrap();
 		before.finish().unwrap();
 
 		let mut consumer = h.track.subscribe(None);
@@ -17239,18 +17445,9 @@ mod stitch_tests {
 
 		let mut stream = read_draft18(&h.session).await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		assert_eq!(group.start, KEY);
-		// The group fails, but the track stays open for the groups after it.
-		assert!(matches!(
-			group.read_frame().now_or_never().unwrap(),
-			Err(Error::TimestampMismatch)
-		));
+		// The group is aborted like an evicted copy, never handed out, and the track stays
+		// open for the groups after it.
+		assert!(consumer.recv_group().now_or_never().is_none());
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17328,14 +17525,7 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		let mut group = consumer
-			.recv_group()
-			.now_or_never()
-			.expect("delivered")
-			.unwrap()
-			.unwrap();
-		let read = group.read_frame().now_or_never();
-		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
+		assert!(consumer.recv_group().now_or_never().is_none(), "{res:?}");
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
@@ -17386,7 +17576,7 @@ mod stitch_tests {
 		h.subscriber.settle_control();
 		assert!(matches!(
 			futures::FutureExt::now_or_never(unknown),
-			Some(Err(Error::Cancel))
+			Some(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 		assert!(matches!(resolve_track_alias(&h.subscriber.runtime, aliases, ALIAS).await, Ok(id) if id == REQUEST));
 	}
@@ -17566,6 +17756,40 @@ mod stitch_tests {
 		assert_eq!(frames[0].1, b"whole-0");
 	}
 
+	/// A joining FETCH stream the transport evicts here is this side's cache policy, so the
+	/// head it was writing frees its frames, while a peer's reset leaves them lent on to a
+	/// reader that could resume the group elsewhere.
+	#[kio::test]
+	async fn only_a_local_eviction_frees_a_joining_fetch_head() {
+		for evicted in [false, true] {
+			// The head's first object, then the peer goes quiet.
+			let session = ScriptedSession::per_stream(vec![fill_stream_for(FETCH, &[(KEY, &[b"head-0"])])]);
+			let h = Harness::with_session(
+				Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+				session,
+				Some(Timescale::MICRO),
+			)
+			.with_joining(FETCH);
+			let mut fill = h.stream().await;
+			let mut serving = h.subscriber.clone();
+			let mut recv = std::pin::pin!(serving.recv_fill(&mut fill));
+			assert!(futures::poll!(&mut recv).is_pending());
+			let head = h
+				.track
+				.consume()
+				.fetch_group(KEY, None)
+				.await
+				.expect("the head is open");
+			let lends = head.lends();
+			h.session.close(match evicted {
+				true => crate::lite::test_transport::Close::Evicted,
+				false => crate::lite::test_transport::Close::ResetStream(0),
+			});
+			assert!(recv.await.is_err());
+			assert_eq!(lends(), !evicted, "evicted={evicted}");
+		}
+	}
+
 	/// A later object's Group ID field is a delta: 7 then 8 is 0, not 8.
 	#[test]
 	fn a_later_fetch_group_field_is_a_delta() {
@@ -17731,7 +17955,7 @@ mod stitch_tests {
 							.await
 							.expect("refused");
 						assert!(
-							matches!(bounded, Err(Error::NotFound)),
+							matches!(bounded, Err(Error::Stream(crate::StreamError::NotFound))),
 							"{version} empty={empty}: {:?}",
 							bounded.err()
 						);
@@ -17770,7 +17994,7 @@ mod stitch_tests {
 
 		let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
 		assert!(res.is_ok(), "{res:?}");
-		assert!(matches!(fetch.await, Err(Error::NotFound)));
+		assert!(matches!(fetch.await, Err(Error::Stream(crate::StreamError::NotFound))));
 		assert!(run.track.consume().peek_group(KEY).is_none(), "nothing is cached");
 	}
 
@@ -17819,7 +18043,7 @@ mod stitch_tests {
 				.poll(now.saturating_add(crate::ledger::GRACE), &waiter);
 			assert_eq!(
 				reader.poll_drop(&waiter),
-				Poll::Ready((0..3, crate::track::Hole::drop(crate::StreamError::NotFound))),
+				Poll::Ready((0..3, crate::track::Hole::Drop)),
 				"{version}"
 			);
 			assert!(reader.poll_drop(&waiter).is_pending(), "each drop is reported once");
@@ -17828,6 +18052,65 @@ mod stitch_tests {
 			// The harness opened its unused data stream, then the one range FETCH.
 			assert_eq!(session.log.bi_opens(), 2, "no per-group fallback");
 		}
+	}
+
+	/// A refused range answers the run as asked, not a group a fetch asked for alone that
+	/// joined it: that group stays owed for a FETCH of its own, which our publisher serves.
+	#[kio::test]
+	async fn a_refused_range_leaves_a_group_fetched_alone_owed() {
+		let version = Version::Draft22;
+		let mut refusal = Vec::new();
+		let mut writer = Encoder::new(&mut refusal, version.into());
+		writer.varint(ietf::RequestError::ID).unwrap();
+		ietf::RequestError {
+			error_code: request::NOT_SUPPORTED,
+			reason_phrase: "FETCH spans more than one group".into(),
+			retry_interval: 0,
+		}
+		.encode(&mut writer, version)
+		.unwrap();
+		let session = ScriptedSession::per_stream_eof(vec![vec![], refusal]);
+		let mut run = GroupFetchRun::with_session(version, session.clone()).await;
+		run.track.broadcast().pool.poll(kio::clock::now(), &kio::Waiter::noop());
+		run.track.received();
+		run.track.start_at(3).unwrap();
+		run.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let requests = run.track.requests();
+		let mut reader = run
+			.track
+			.subscribe(track::Subscription::default().with_range(0..3).with_max(None));
+		let waiter = kio::Waiter::noop();
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+			panic!("missing history was not requested");
+		};
+		let mut fetching = run.track.consume().fetch_group(1, None);
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"joins the range"
+		);
+		assert_eq!(fill.first_alone(0..3), Some(1));
+
+		let fill = std::sync::Arc::new(fill);
+		let timing = Later::Known(ObjectTiming {
+			timescale: None,
+			timestamp_ids: false,
+		});
+		let mut fetch = FetchRun::new(
+			run.subscriber.clone(),
+			Path::from_static("broadcast"),
+			"video".into(),
+			fill.clone(),
+			0..3,
+			timing,
+		);
+		kio::wait(|waiter| fetch.poll(waiter)).await;
+		assert!(fetch.spared, "the run may come back without being left unanswered");
+		assert_eq!(fill.wanted(), Some(1), "only the group fetched alone is still owed");
+		assert!(
+			futures::FutureExt::now_or_never(&mut fetching).is_none(),
+			"the refusal does not answer it"
+		);
 	}
 
 	/// A third-party publisher may answer a range even though ours refuses it. The subscriber
@@ -17896,7 +18179,7 @@ mod stitch_tests {
 					.await
 					.expect("dropped");
 				assert!(
-					matches!(fetched, Err(Error::NotFound)),
+					matches!(fetched, Err(Error::Stream(crate::StreamError::NotFound))),
 					"{version}: {:?}",
 					fetched.err()
 				);
@@ -17927,7 +18210,7 @@ mod stitch_tests {
 
 		assert!(matches!(
 			h.subscriber.clone().recv_fill(&mut fill).await,
-			Err(Error::NotFound)
+			Err(Error::Stream(crate::StreamError::NotFound))
 		));
 		h.subscriber
 			.clone()
@@ -18113,8 +18396,30 @@ mod stitch_tests {
 			GroupFetch::Receiving(Some(group)) => group.clone(),
 			_ => panic!("the group is being written"),
 		};
-		group.abort_open(Error::Evicted);
-		assert!(matches!(receive.await, Err(Error::Evicted)));
+		group.abort_open(Error::Stream(crate::StreamError::Evicted));
+		assert!(matches!(receive.await, Err(Error::Stream(crate::StreamError::Evicted))));
+	}
+
+	/// A FETCH stream the transport evicts here is this side's cache policy, so the copy it was
+	/// writing frees its frames, while a peer's reset leaves them lent on to a reader that could
+	/// resume the group elsewhere.
+	#[kio::test]
+	async fn only_a_local_eviction_frees_a_fetched_copy() {
+		for evicted in [false, true] {
+			let mut run = GroupFetchRun::stalled(VERSION, group_fetch_objects(KEY, 0, &[b"0"])).await;
+			let (slot, fetch) = run.slot(None, None).await;
+			let session = run.session.clone();
+			let mut receiving = run.subscriber.clone();
+			let mut receive = std::pin::pin!(receiving.recv_group_fetch(&mut run.stream, slot.clone()));
+			assert!(futures::poll!(&mut receive).is_pending());
+			let lends = fetch.await.expect("the group is cached").lends();
+			session.close(match evicted {
+				true => crate::lite::test_transport::Close::Evicted,
+				false => crate::lite::test_transport::Close::ResetStream(0),
+			});
+			assert!(receive.await.is_err());
+			assert_eq!(lends(), !evicted, "evicted={evicted}");
+		}
 	}
 
 	#[kio::test]
@@ -18126,7 +18431,7 @@ mod stitch_tests {
 		let mut receive = std::pin::pin!(receiving.recv_group_fetch(&mut run.stream, slot));
 		assert!(futures::poll!(&mut receive).is_pending());
 		drop(entry);
-		assert!(matches!(receive.await, Err(Error::Cancel)));
+		assert!(matches!(receive.await, Err(Error::Stream(crate::StreamError::Cancel))));
 	}
 
 	/// A subscriber reading one scripted group fetch stream, already past its header.
@@ -18134,6 +18439,8 @@ mod stitch_tests {
 		subscriber: Subscriber,
 		stream: Reader<crate::transport::boxed::RecvStream, Version>,
 		track: track::Producer,
+		/// The scripted peer, which can still end the stream once it went quiet.
+		session: ScriptedSession,
 		_tasks: (Tasks, TaskSet),
 	}
 
@@ -18150,7 +18457,7 @@ mod stitch_tests {
 		async fn with_session(version: Version, session: ScriptedSession) -> Self {
 			let tasks = TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -18173,6 +18480,7 @@ mod stitch_tests {
 				subscriber,
 				stream: Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 				track,
+				session,
 				_tasks: tasks,
 			}
 		}
@@ -18346,7 +18654,7 @@ mod joining_fetch_tests {
 		) -> Self {
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				control,
@@ -18414,7 +18722,7 @@ mod joining_fetch_tests {
 	fn pending_join(session: Transport, version: Version) -> (Subscriber, track::Producer, TaskSet) {
 		let (tasks, task_set) = TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			session,
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -18453,7 +18761,7 @@ mod joining_fetch_tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -18494,7 +18802,7 @@ mod joining_fetch_tests {
 			);
 			assert!(matches!(
 				futures::poll!(fetch.as_mut()),
-				Poll::Ready(Err(Error::Unauthorized))
+				Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)))
 			));
 			let stops = log.stops().len();
 			// One stop belongs to SUBSCRIBE, another to the cache-miss FETCH.
@@ -18522,7 +18830,7 @@ mod joining_fetch_tests {
 		let log = session.log.clone();
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -18611,7 +18919,7 @@ mod joining_fetch_tests {
 					drop(route);
 				} else {
 					// Grant loss is enforced by the owning subscription's existing gate.
-					let _ = track.clone().abort(Error::Unauthorized);
+					let _ = track.clone().abort(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				assert!(
 					joining.poll(&kio::Waiter::noop()).is_ready(),
@@ -19364,7 +19672,7 @@ mod joining_fetch_tests {
 		let session = if waiting { session.without_credit() } else { session };
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19416,7 +19724,7 @@ mod joining_fetch_tests {
 			assert!(subscriber.state.lock().group_fetches.is_empty());
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Cancel | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
 			));
 			return;
 		}
@@ -19434,7 +19742,7 @@ mod joining_fetch_tests {
 			);
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Cancel | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
 			));
 		} else {
 			session.push(&message_bytes(
@@ -19511,7 +19819,10 @@ mod joining_fetch_tests {
 						futures::poll!(run.as_mut()).is_ready(),
 						"{version:?}: partial FETCH stays alive"
 					);
-					assert!(matches!(futures::poll!(fill.as_mut()), Poll::Ready(Err(Error::Cancel))));
+					assert!(matches!(
+						futures::poll!(fill.as_mut()),
+						Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+					));
 				}
 				Some(observed)
 			};
@@ -19519,7 +19830,7 @@ mod joining_fetch_tests {
 				assert!(
 					matches!(
 						observed.poll_closed(&kio::Waiter::noop()),
-						Poll::Ready(Err(Error::Cancel))
+						Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 					),
 					"partial group must abort"
 				);
@@ -19614,7 +19925,7 @@ mod joining_fetch_tests {
 		let session = ScriptedSession::per_stream_reset(vec![ok]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19679,7 +19990,7 @@ mod joining_fetch_tests {
 				let session = ScriptedSession::per_stream_reset(vec![ok]);
 				let (tasks, _task_set) = crate::util::TaskSet::new();
 				let subscriber = Subscriber::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 					Control::new(false),
@@ -19806,7 +20117,7 @@ mod joining_fetch_tests {
 		let session = ScriptedSession::per_stream_eof(vec![ok, objects.to_vec()]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19906,6 +20217,7 @@ mod joining_fetch_tests {
 #[cfg(test)]
 mod new_group_tests {
 	use super::*;
+	use crate::frame::Frame;
 	use crate::{model::ProduceTest, transport::memory};
 
 	async fn settle() {
@@ -19932,7 +20244,7 @@ mod new_group_tests {
 		let (session, peer) = memory::pair(memory::Config::default());
 		let (tasks, task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19996,11 +20308,11 @@ mod new_group_tests {
 			drop(state);
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), b"key".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"key".as_slice()))
 				.unwrap();
 			if delta {
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), b"delta".as_slice())
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"delta".as_slice()))
 					.unwrap();
 			}
 			self.landed.push(group);
@@ -20407,7 +20719,7 @@ mod new_group_tests {
 		let mut late = header(old.request_id).await;
 		assert!(matches!(
 			relay.probe.clone().recv_fill(&mut late).await,
-			Err(Error::NotFound)
+			Err(Error::Stream(crate::StreamError::NotFound))
 		));
 		let fill = relay.probe.state.lock().subscribes[&subscription].fill.clone();
 		assert!(matches!(*fill.read(), Fill::Requested));
@@ -20529,7 +20841,7 @@ mod track_property_tests {
 		let (session, peer) = memory::pair(memory::Config::default());
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -20723,7 +21035,7 @@ mod full_track_name_tests {
 			let (session, peer) = memory::pair(memory::Config::default());
 			let (tasks, _task_set) = TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -20840,7 +21152,7 @@ mod compression_negotiation_tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let tasks = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),

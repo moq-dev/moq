@@ -11,8 +11,7 @@ use kio::clock::{Interval, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite;
 
 use super::{READ_BUFFER, Transport};
-use crate::ws::Ping;
-use crate::{Config, Error, MAX_FRAME_SIZE};
+use crate::{Config, Error, MAX_FRAME_SIZE, Version};
 
 type Message = tungstenite::Message;
 
@@ -26,7 +25,36 @@ impl<T> WsStream for T where
 {
 }
 
-/// A WebSocket carrying a session, with its [`Ping`].
+/// WebSocket Pings, and how long the peer may go without sending a frame
+///
+/// Draft-00 negotiates no idle timeout and has no QX_PING, and WebSocket has none of its own:
+/// when the peer's host crashes or its network drops without a TCP FIN, the socket stays open
+/// until OS-level TCP keepalive probes, typically hours later. So a draft-00 session pings on the
+/// session's PING interval and closes once its idle timeout passes without a frame. Later drafts
+/// keep the peer alive and close on its silence in-band.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ping {
+	/// How often to send a Ping frame to the peer
+	pub(crate) interval: Duration,
+	/// Close the session if no frame is received from the peer within this window
+	pub(crate) timeout: Duration,
+}
+
+impl Ping {
+	/// The Ping a session under `config` runs: draft-00 with an idle timeout only
+	pub(super) fn for_session(config: &Config) -> Option<Self> {
+		if config.version != Version::QMux00 {
+			return None;
+		}
+		let timeout = config.idle_timeout?;
+		Some(Self {
+			interval: kuic::transport::ping_interval(config.limits.ping_interval, Some(timeout)),
+			timeout,
+		})
+	}
+}
+
+/// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
 pub struct WsTransport<T> {
 	ws: T,
 	ping_config: Option<Ping>,
@@ -59,17 +87,16 @@ impl<T: WsStream> WsTransport<T> {
 		}
 	}
 
-	/// Refuses a [`Ping`] that would close a healthy idle peer: a zero interval, or a
-	/// timeout no longer than the interval, which expires before the first Pong.
-	pub(crate) fn with_ping(mut self, ping: Ping) -> Result<Self, Error> {
-		if ping.interval.is_zero() {
-			return Err(Error::InvalidConfig("zero ping interval"));
-		}
-		if ping.timeout <= ping.interval {
-			return Err(Error::InvalidConfig("ping timeout not above its interval"));
-		}
+	/// Run the [`Ping`] a session under `config` needs, if any
+	pub(crate) fn for_session(mut self, config: &Config) -> Self {
+		self.ping_config = Ping::for_session(config);
+		self
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_ping(mut self, ping: Ping) -> Self {
 		self.ping_config = Some(ping);
-		Ok(self)
+		self
 	}
 
 	pub(crate) fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {

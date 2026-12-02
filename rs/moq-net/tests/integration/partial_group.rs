@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -85,7 +86,7 @@ async fn round(version: &str) -> Option<Ended> {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	for millis in [1000, 2000] {
 		let next = track
-			.append_group(Timestamp::from_millis(millis).unwrap(), &b"edge"[..])
+			.append_group(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"edge"[..]))
 			.unwrap();
 		next.finish().unwrap();
 	}
@@ -113,7 +114,7 @@ async fn round(version: &str) -> Option<Ended> {
 		.unwrap()
 		.expect("a group");
 	if first.start != 0 {
-		stalled.abort(moq_net::Error::Cancel).unwrap();
+		stalled.abort();
 		return None;
 	}
 	let mut first = first;
@@ -128,7 +129,7 @@ async fn round(version: &str) -> Option<Ended> {
 			Err(err) => break Err(err),
 		}
 	};
-	stalled.abort(moq_net::Error::Cancel).unwrap();
+	stalled.abort();
 	Some((end, first.end()))
 }
 

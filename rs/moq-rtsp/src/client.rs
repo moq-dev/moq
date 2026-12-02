@@ -877,7 +877,7 @@ impl Ingest {
 
 		// A host whose wall clock is unset has no wall to place on: the timebase then anchors on the
 		// first frame's arrival, as any importer's does.
-		if kio::clock::wall() >= moq_net::time::EPOCH {
+		if kio::clock::wall() >= moq_net::clock::EPOCH {
 			let wall = u64::try_from(reference)
 				.ok()
 				.and_then(|micros| kio::clock::Wall::UNIX_EPOCH.checked_add(std::time::Duration::from_micros(micros)))
@@ -1120,8 +1120,8 @@ mod tests {
 	/// Subscribe to `name` from its first group, before it finishes and leaves the broadcast.
 	async fn subscribe(
 		broadcast: &moq_net::broadcast::Producer,
-		(name, container): (String, moq_mux::catalog::hang::Container),
-	) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Container> {
+		(name, container): (String, moq_mux::catalog::hang::Wire),
+	) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Wire> {
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(60)),
@@ -1140,7 +1140,7 @@ mod tests {
 
 	/// Every frame left on a track, failing unless it finishes cleanly.
 	async fn frames(
-		mut reader: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+		mut reader: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	) -> Vec<moq_mux::container::Frame> {
 		let mut frames = Vec::new();
 		within("the track to finish", async {
@@ -1154,12 +1154,12 @@ mod tests {
 		frames
 	}
 
-	fn video_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Container) {
+	fn video_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Wire) {
 		let (name, config) = snapshot.video.renditions.iter().next().unwrap();
 		(name.clone(), config.try_into().unwrap())
 	}
 
-	fn audio_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Container) {
+	fn audio_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Wire) {
 		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
 		(name.clone(), config.try_into().unwrap())
 	}
@@ -1380,7 +1380,7 @@ mod tests {
 	#[tokio::test]
 	async fn two_sessions_restart_together_on_a_jump() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let sd = Server::bind(vec![Media::H264 { sprop: true }]).await;
 		let hd = Server::bind(vec![Media::H265]).await;
 		let sd_client = client(sd.url());
@@ -2103,7 +2103,7 @@ mod tests {
 			&broadcast,
 			(
 				"0.hev1".to_string(),
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			),
 		)
 		.await;

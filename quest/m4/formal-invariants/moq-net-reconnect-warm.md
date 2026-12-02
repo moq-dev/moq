@@ -1,10 +1,10 @@
-# [L] Prove moq-net reconnect and warm-pull invariants with kio::model and retire Handover and WarmSettle TLA+ specs
+# [L] Prove moq-net reconnect and routing invariants with kla and retire Handover TLA+
 
 ## Goal
 
-`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and warm-pull routing selection (`rs/moq-net/src/route/`) are checked directly via `kio::model` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect, route state machines around `route-algebra`, and warm pulls is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/{reconnect,warm}/` (`Handover.tla`, `WarmSettle.tla`) plus `.agents/skills/verify-{reconnect,warm}/` are deleted.
+`moq-net`'s client reconnect/GOAWAY handover policy (`rs/moq-net/src/reconnect.rs`, `rs/moq-tokio/src/connection.rs`) and existing routing state machines (`rs/moq-net/src/route/`) are checked directly via `kla` (including fairness-based settling and eventual-delivery liveness), every unverified implicit invariant across reconnect and route state machines around `route-algebra` is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/reconnect/` (`Handover.tla`) plus `.agents/skills/verify-reconnect/` are deleted.
 
-Boundaries and non-goals: keep the Agda unbounded convergence proof in `rs/moq-net/verify/route-algebra/` intact; Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); coordinate with [connect-policy-state](/quest/m4/connect-policy-state.md) and [cache-routing/select](/quest/m3/cache-routing/select.md).
+Boundaries and non-goals: keep the Agda unbounded convergence proof in `rs/moq-net/verify/route-algebra/` intact; Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); coordinate with [connect-policy-state](/quest/m4/connect-policy-state.md). Warm-pull liveness and retiring `rs/moq-net/verify/warm/` (`WarmSettle.tla`) plus `.agents/skills/verify-warm/` moved to [cache-routing/select](/quest/m3/cache-routing/select.md) so this quest does not wait on the unported ranked-reader warm policy.
 
 ## Plan
 
@@ -13,17 +13,21 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - ✅ Keep `rs/moq-net/verify/route-algebra/` (Agda) for unbounded network convergence proofs.
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
+Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
+- ✅ Proceed with the reconnect and existing routing checks here without gating on the unported ranked-reader warm policy, and move `WarmSettle.tla` replacement and `.agents/skills/verify-warm/` retirement to [cache-routing/select](/quest/m3/cache-routing/select.md) so `WarmSettle.tla` retires only with equivalent `kio::model` proof (or if that quest is dropped) (rejected: gating the combined quest on [cache-routing/select](/quest/m3/cache-routing/select.md)).
+
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) lands, liveness (handover progress only; `PullsQuiet` and `EventuallyFed` belong to [cache-routing/select](/quest/m3/cache-routing/select.md)) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+
 Scope:
-1. **Reconnect and GOAWAY handover (`Handover.tla` replacement):** Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kio::model`, covering per-dial tokens (`Dials`), predecessor drain/retirement, fallback probes, redirect redials, and restart handoffs. Preserve negative witness tests for any open findings until fixed.
-2. **Warm-pull settling (`WarmSettle.tla` replacement):** Check the ranked-reader warm-pull selection rule with `kio::model` liveness (`PullsQuiet` / `EventuallyFed` over bounded topologies including the `Drones`, `Flap`, and `Mesh503` graphs), plus negative witnesses matching the rejected `Pick` and `Orderless` rules so the liveness check has teeth.
-3. **Implicit routing/reconnect invariants outside `route-algebra`:** Extract and prove implicit invariants in `route::node` / `route::relay` state machines around the Agda-proved rank/extend/refuse core (claim lifecycle, loop freedom during transitions, stale-session demotion, two sessions to one neighbour, saturated claim costs).
-4. Delete `rs/moq-net/verify/{reconnect,warm}/` and `.agents/skills/verify-{reconnect,warm}/` once `kio::model` matches or exceeds their coverage.
+1. **Reconnect and GOAWAY handover (`Handover.tla` replacement):** Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kla`, covering per-dial tokens (`Dials`), predecessor drain/retirement, fallback probes, redirect redials, and restart handoffs. Preserve negative witness tests for any open findings until fixed.
+2. **Implicit routing/reconnect invariants outside `route-algebra`:** Extract and prove implicit invariants in `route::node` / `route::relay` state machines around the Agda-proved rank/extend/refuse core (claim lifecycle, loop freedom during transitions, stale-session demotion, two sessions to one neighbour, saturated claim costs).
+3. Delete `rs/moq-net/verify/reconnect/` and `.agents/skills/verify-reconnect/` once `kla` matches or exceeds their coverage.
 
 Public API: none. Wire: none.
 
 ## Required
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks `PullsQuiet`, `EventuallyFed`, and handover progress without TLC
+- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - checks handover progress without TLC
 
 ## Related
 

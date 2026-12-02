@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude moq-quic-fuzz --exclude moq-mux-fuzz --exclude moq-rtmp-fuzz --exclude moq-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
 
 default:
     just check
@@ -26,7 +26,7 @@ tla spec *args:
     python3 sh/tlc.py rs/{{ spec }} {{ args }}
 
 # Default features for the selected packages; `features` covers the feature
-# matrix nightly and on release PRs. No `cargo check` pass: clippy is a
+# matrix nightly. No `cargo check` pass: clippy is a
 # superset of it, and the two use different rustc wrappers, so running both
 # compiles the workspace twice.
 #
@@ -123,8 +123,7 @@ test-changed $LIST:
     sh/rs/select.sh test "$LIST"
 
 # Runs the `#[cfg(windows)]` code past the compiler, which the Linux gate
-# skips; platform.yml runs it on a Windows runner, scoped like `check-changed`
-# so a release PR compiles only the affected crates. Default
+# skips; platform.yml runs it on a Windows runner over every package. Default
 # features, since jemalloc doesn't build on MSVC.
 
 # Compile what the branch changed since BASE on a Windows host, or everything with `--all`.
@@ -137,19 +136,9 @@ windows-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock -p moq-relay
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
     finish
-
-# Run io_uring tests when the branch affects the relay or its dependencies.
-[positional-arguments]
-uring-changed base="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    changed=$(mktemp)
-    trap 'rm -f "$changed"' EXIT
-    bash sh/changed.sh "$1" > "$changed"
-    bash sh/rs/select.sh uring "$changed"
 
 # Test the io_uring relay path on a kernel that supports it.
 # Linux-only; CI_STRICT requires a supported kernel instead of skipping tests.
@@ -161,7 +150,7 @@ uring *args:
     # Needs a second IPv6 address on lo, which the io_uring CI lanes add.
     bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring --test integration --run-ignored only -E 'test(=local_addr::a_v6_wildcard_answers_from_the_address_reached)' "$@"
 
-# The Apple-gated code in moq-video, moq-audio, and moq-sock, which
+# The Apple-gated code in moq-video, moq-audio, and kuic-sock, which
 # platform.yml compiles on a Mac runner alongside `windows`.
 
 # Compile what the branch changed since BASE on a macOS host, or everything with `--all`.
@@ -174,7 +163,7 @@ macos-test:
     set -euo pipefail
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
-    run just rs test -p kio -p hang -p moq-tokio -p moq-sock
+    run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
@@ -218,7 +207,6 @@ capture-test *args:
 # first); without one the tests skip, or fail under CI_STRICT.
 v4l2:
     just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
-    just rs test -p moq-v4l --lib --run-ignored only -E 'test(/::tests::vivid::/)'
 
 # Compare SHM and GetImage through production capture on the current X11 display.
 x11-bench:
@@ -337,7 +325,7 @@ coroutines:
     run bash sh/rs/coroutines.sh rs/moq-auth/Cargo.toml -- --no-default-features
     finish
 
-# Prove moq-quic leaves kio's dev-only clock runtime to its consumers, and lints without its default features; a workspace build unifies both back in.
+# Prove kuic leaves kio's dev-only clock runtime to its consumers, and lints without its default features; a workspace build unifies both back in.
 [positional-arguments]
 quic-features *args:
     #!/usr/bin/env bash
@@ -351,16 +339,16 @@ quic-features *args:
     fi
     source sh/checks.sh
     dependencies() {
-        graph=$(cargo tree --locked -p moq-quic -e normal --prefix none) || return
+        graph=$(cargo tree --locked -p kuic -e normal --prefix none) || return
         if grep -E '^tokio ' <<<"$graph"; then
-            echo "moq-quic must not depend on a native runtime" >&2
+            echo "kuic must not depend on a native runtime" >&2
             return 1
         fi
     }
     run dependencies
-    run bash sh/local.sh cargo clippy --locked -p moq-quic "${targets[@]}" --no-default-features -- -D warnings
+    run bash sh/local.sh cargo clippy --locked -p kuic "${targets[@]}" --no-default-features -- -D warnings
     # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
-    run bash sh/local.sh cargo clippy --locked -p moq-quic --lib --no-default-features -- -D warnings
+    run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
     finish
 
 # Compile media boundaries (--all isolates every mode) and prove expensive
@@ -430,13 +418,14 @@ tsan:
 sweep:
     for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
 
-# Prove rs/kio/src/log.rs's Verus proof. Needs Verus: run it in `nix develop .#verus`
-# (Linux only). The `verify` package builds kio's sources with `vstd`, which kio itself
-# never depends on.
+# Prove the Verus proofs: rs/kio/src/log.rs's, and moq-net's timestamp arithmetic. Needs
+# Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
+# sources with `vstd`, which the crate itself never depends on.
 verify:
     cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+    cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
-# Run the moq-quic simulation's random workloads from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
+# Run the kuic simulation's random workloads from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
 quic-sim:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -445,19 +434,19 @@ quic-sim:
     echo "MOQ_QUIC_SEED=$MOQ_QUIC_SEED MOQ_QUIC_CASES=$MOQ_QUIC_CASES"
     # Release keeps the sweep inside nextest's hang budget; the checks stay on so it still catches what a debug run would.
     export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-quic --lib -E 'test(/^tests::sim::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
     # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-quic --lib --run-ignored only -E 'test(/^tests::probe::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on the cellular presets: on the sim beside BBR3, then over real sockets through moq-shaper, one preset at a time.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-quic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-tokio --test integration --run-ignored only --no-capture --test-threads 1 -E 'test(/^scream::/)'
     # Forward delay against RTT as a queue-growth signal: deterministic in the simulation, then over real sockets through each cellular moq-shaper preset, one at a time so they do not add to each other's noise.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-quic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-tokio --test integration --run-ignored only --no-capture --test-threads 1 -E 'test(/^receive_ts::/)'
     # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs twelve.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features test-support --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
     # Each realtime congestion controller against BBR3 over sim replicas of the cellular presets: queueing delay, throughput, reaction to the drop, and share beside CUBIC.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-quic --lib --run-ignored only --no-capture -E 'test(/^tests::realtime::/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::realtime::/)'
 
 # Prove the FFI simulcast publisher disables and resumes over a shaped BBR3 uplink.
 rung-disable:
@@ -617,11 +606,6 @@ instructions *args:
 [positional-arguments]
 bench-tests *args:
     bash sh/rs/nextest.sh cargo nextest run --locked --release --success-output immediate "$@"
-
-# Sweep retained RTMP chunk-stream IDs independently of message and chunk sizes.
-[positional-arguments]
-bench-rtmp *args:
-    bash sh/local.sh cargo bench --locked -p moq-rtmp --bench chunk_interleaving -- "$@"
 
 # Refresh one credential across unrelated sessions and held token counts.
 [positional-arguments]

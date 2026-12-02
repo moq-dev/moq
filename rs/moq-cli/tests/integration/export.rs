@@ -96,7 +96,7 @@ async fn relay() -> Relay {
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
-		.chain(moq_net::Versions::all().iter().copied())
+		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let relay = moq_relay::Relay::load(config).await.expect("test relay");
@@ -540,7 +540,7 @@ async fn the_same_identity_within_the_follow_continues() {
 		.with_publisher(origin.consume())
 		.with_reconnect(false);
 	let url: url::Url = relay.url.parse().unwrap();
-	let connection = client.connect(url.clone()).established().await.unwrap();
+	let connection = client.connect(url.clone()).await.unwrap();
 	let mut export = export_with(&relay, &lite07, &["--follow", "4s"]);
 	let output = export.output.clone();
 
@@ -566,13 +566,13 @@ async fn the_same_identity_within_the_follow_continues() {
 	let old = relay.origin.request("demo", None).await.unwrap();
 	assert_eq!(old.info().identity.as_ref(), Some(&identity));
 	let clock = catalog.snapshot().sync.clock;
-	connection.abort(moq_net::Error::Cancel);
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	connection.closed().await.unwrap();
 	kio::clock::timeout(TIMEOUT, old.closed())
 		.await
 		.expect("the relay observes the lost publication");
 	let mark = output.lock().unwrap().len().next_multiple_of(188);
-	let connection = client.connect(url).established().await.unwrap();
+	let connection = client.connect(url).await.unwrap();
 	let back = kio::clock::timeout(TIMEOUT, relay.origin.follow("demo", None).unwrap().available())
 		.await
 		.expect("the relay observes the returning publication")

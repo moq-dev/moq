@@ -8,6 +8,7 @@ use crate::consumer::MoqTrackConsumer;
 use crate::media::{MoqFrame, MoqTimestamp};
 use crate::origin::{MoqOriginConfig, MoqOriginProducer};
 use crate::producer::{MoqBroadcastProducer, MoqTrackInfo, MoqTrackProducer};
+use moq_net::frame::Frame;
 
 use std::future::Future;
 use std::hint::black_box;
@@ -222,11 +223,11 @@ async fn net_round(
 	for track in &mut tracks {
 		// The group starts at its first frame's time, in the track's microseconds.
 		let first = moq_net::Timestamp::from_micros(n * case.frames() as u64).unwrap();
-		let mut group = track.append_group(first, payload.to_vec()).unwrap();
+		let mut group = track.append_group(Frame::new(first, payload.to_vec())).unwrap();
 		for f in 1..case.frames() {
 			let timestamp = moq_net::Timestamp::from_micros(n * case.frames() as u64 + f as u64).unwrap();
 			// Copy, as a binding's write does, so the baseline does not get zero-copy for free.
-			group.write_frame(timestamp, payload.to_vec()).unwrap();
+			group.write_frame(Frame::new(timestamp, payload.to_vec())).unwrap();
 		}
 		group.finish().unwrap();
 	}
@@ -306,7 +307,7 @@ async fn rust_net() {
 			.with_expiry(config.pool.expiry());
 		config.pool = moq_net::cache::Pool::new(cache);
 		let (origin, driver) = moq_net::origin::Producer::new(config);
-		let driver = tokio::spawn(moq_net::time::run(driver));
+		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let route = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let broadcast = route.broadcast();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);

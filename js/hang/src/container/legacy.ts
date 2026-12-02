@@ -121,7 +121,7 @@ export function encodeFrame(source: Uint8Array | Source, timestamp: Duration): U
 // or absent refuses it. Mirrors the Rust `moq_mux::start`.
 function keyOf(track: Moq.Track.Producer, timestamp: number): bigint {
 	const scale = track.timescale;
-	if (!scale) throw new Moq.Error.TimestampMismatch();
+	if (!scale) throw new Moq.Errors.TimestampMismatch();
 	return BigInt(Time.floorAt(Time.Timestamp.fromMicros(timestamp), scale));
 }
 
@@ -271,12 +271,9 @@ export class Producer {
 		const payload = encodeFrame(data, Duration.micros(timestamp));
 		if (opens) {
 			this.#close(timestamp);
-			// A track's first group says nothing came before it, so a reader can tell it is the first.
-			if (this.#track.largest() === undefined) {
-				const start = keyOf(this.#track, timestamp);
-				if (start > 0n) this.#track.skipGroups(0n, start);
-			}
-			// It starts past every frame written, so its transport time is its own.
+			// It starts past every frame written, so its transport time is its own. Appended, it skips
+			// every start below it never produced: the first group says nothing came before it, so a
+			// reader can tell it is the first.
 			this.#group = this.#track.appendGroup({ payload, timestamp: Time.Timestamp.fromMicros(timestamp) });
 			this.#floor = this.#start;
 			this.#ceiling = this.#newest;
@@ -431,13 +428,14 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the current group and the track with `err`, which readers see in place of a clean end. A
+	 * Abort the current group, and the track with `err`, which readers see in place of a clean end. A
 	 * no-op after {@link finish}: the track is already complete.
 	 */
 	// fallow-ignore-next-line unused-class-member
 	abort(err: Error) {
-		this.#group?.abort(err);
-		this.#group = undefined;
+		// The track's abort ends the open group with `err` first, so its readers see the cause.
 		this.#track.abort(err);
+		this.#group?.abort();
+		this.#group = undefined;
 	}
 }

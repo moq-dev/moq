@@ -259,7 +259,7 @@ impl PublishDecoder {
 
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
 enum FinishedDecoder {
-	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>),
+	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
 	Ts(Box<ts::republish::Finished>),
 	TsPrograms(Box<ts::programs::Finished>),
@@ -1284,12 +1284,12 @@ impl CaptureArgs {
 		options.capture = self.video_config()?;
 		options.bitrate = self.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		options.codec = self.codec.into();
-		options.kind = if self.software {
-			moq_video::encode::Kind::Software
+		options.backend = if self.software {
+			moq_video::encode::Backend::Software
 		} else if self.hardware {
-			moq_video::encode::Kind::Hardware
+			moq_video::encode::Backend::Hardware
 		} else {
-			moq_video::encode::Kind::Auto
+			moq_video::encode::Backend::Auto
 		};
 		options.bandwidth = bandwidth;
 		options.on_demand = self.video == Mode::Demand;
@@ -1354,7 +1354,7 @@ pub(crate) mod tests {
 
 	use bytes::BytesMut;
 	use moq_mux::catalog::CatalogFormat;
-	use moq_mux::catalog::hang::{Catalog, Container};
+	use moq_mux::catalog::hang::{Catalog, Wire};
 	use moq_mux::container::ts::{self as tscat, Export, Import};
 	use moq_mux::container::{Consumer, Frame, Producer};
 	use moq_net::Timestamp;
@@ -1648,7 +1648,7 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(section.name().to_string(), section_track);
-		let mut section_producer = Producer::new(section, Container::legacy(moq_mux::container::Kind::Data));
+		let mut section_producer = Producer::new(section, Wire::legacy(moq_mux::container::Kind::Data));
 		// The export joins each media track at its newest group, bbb's last at about
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
@@ -1677,7 +1677,7 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(pes.name().to_string(), pes_track);
-		let mut pes_producer = Producer::new(pes, Container::legacy(moq_mux::container::Kind::Data));
+		let mut pes_producer = Producer::new(pes, Wire::legacy(moq_mux::container::Kind::Data));
 		pes_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
@@ -1710,7 +1710,7 @@ pub(crate) mod tests {
 	fn ts_stdin() -> (Publish, moq_net::broadcast::Consumer) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// Nothing polls the driver in a sync test, and dropping it would tear the origin down.
 			std::mem::forget(driver);
@@ -1997,14 +1997,12 @@ pub(crate) mod tests {
 			let _publisher = client()
 				.with_publisher(origin.consume())
 				.connect(fixture.url.clone())
-				.established()
 				.await
 				.unwrap();
 			let remote = moq_tokio::origin::spawn();
 			let _subscriber = client()
 				.with_subscriber(remote.clone())
 				.connect(fixture.url.clone())
-				.established()
 				.await
 				.unwrap();
 
@@ -2125,7 +2123,8 @@ pub(crate) mod tests {
 			// Joining once every group is out, with a budget half the jump, reads every group
 			// after it past the marker, and none of the groups the jump left more than
 			// the budget behind. An IETF subscription starts at the newest group, and a
-			// moq-lite-05/06 copy is live-only, so only moq-lite-07 has the groups behind it to read.
+			// moq-lite-05/06 copy carries no media time to judge the budget by, so only moq-lite-07
+			// has the groups behind it to read.
 			if version == "moq-lite-07-wip" {
 				let late = read(
 					start(
@@ -2192,7 +2191,7 @@ pub(crate) mod tests {
 		// group out as the wall clock passes its span: read the whole clip as history instead.
 		let history = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
 		let track = consumer.track(name).unwrap().subscribe(history).await.unwrap();
-		let container = moq_mux::catalog::hang::Container::try_from(config).unwrap();
+		let container = moq_mux::catalog::hang::Wire::try_from(config).unwrap();
 		let first = next_frame(&mut Consumer::new(track, container)).await.timestamp;
 		assert!(
 			first.as_micros().unwrap() < Duration::from_secs(5).as_micros(),
@@ -2936,7 +2935,7 @@ pub(crate) mod tests {
 	/// Read the first frame of a verbatim track back as raw bytes.
 	async fn read_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<u8> {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
+		let mut reader = Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), next_frame(&mut reader))
 			.await
 			.expect("verbatim read timed out");

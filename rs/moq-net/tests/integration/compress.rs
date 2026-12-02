@@ -6,6 +6,7 @@
 //! signal compression receive the plain frames the relay inflates once for all of them.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -140,7 +141,7 @@ async fn a_start_group_arrives_whole() {
 	let write = |group: &mut moq_net::group::Producer, frames: std::ops::Range<u64>| {
 		for index in frames {
 			group
-				.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+				.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 				.unwrap();
 		}
 	};
@@ -161,7 +162,7 @@ async fn a_start_group_arrives_whole() {
 						let published = publish(info);
 						let mut group = published
 							.track
-							.create_group(Timestamp::from_millis(5).unwrap(), payload(0))
+							.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
 							.unwrap();
 						write(&mut group, 1..head);
 						let mut fixture = relay(
@@ -213,10 +214,10 @@ async fn relay_serves_every_version() {
 
 			let mut group = fixture
 				.track
-				.append_group(Timestamp::from_millis(0).unwrap(), payload(0))
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), payload(0)))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), payload(1))
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), payload(1)))
 				.unwrap();
 			// A chunked frame is compressed whole once its last chunk lands.
 			let chunked = payload(2);
@@ -231,7 +232,7 @@ async fn relay_serves_every_version() {
 			}
 			let mut group = frame.finish().unwrap();
 			group
-				.write_frame(Timestamp::from_millis(3).unwrap(), bytes::Bytes::new())
+				.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 			group.finish().unwrap();
 
@@ -261,11 +262,11 @@ async fn ietf_ingress_stays_compressed_across_protocols() {
 				);
 				let mut group = fixture
 					.track
-					.append_group(Timestamp::from_millis(5).unwrap(), payload(0))
+					.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
 					.unwrap();
 				for index in 1..3 {
 					group
-						.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+						.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 						.unwrap();
 				}
 				group.finish().unwrap();
@@ -295,11 +296,11 @@ async fn ietf_fetch_keeps_the_stored_form() {
 				.unwrap();
 			let track = broadcast.broadcast().create_track("data", compressed()).unwrap();
 			let mut group = track
-				.append_group(Timestamp::from_millis(5).unwrap(), payload(0))
+				.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), payload(0)))
 				.unwrap();
 			for index in 1..3 {
 				group
-					.write_frame(Timestamp::from_millis(5 + index).unwrap(), payload(index))
+					.write_frame(Frame::new(Timestamp::from_millis(5 + index).unwrap(), payload(index)))
 					.unwrap();
 			}
 			group.finish().unwrap();

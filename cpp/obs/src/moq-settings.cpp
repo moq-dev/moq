@@ -221,9 +221,10 @@ const std::vector<Field> &Fields()
 				   "MoQ opens a stream per group, so a busy publisher wants this high."));
 		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)",
 				   Millis(d.quic.idle_timeout, QUIC_IDLE_TIMEOUT), 0, 600000, 1000,
-				   "How long an idle connection survives before it is dropped."));
+				   "How long an idle connection survives before it is dropped. 0 never drops it "
+				   "locally. Left at the default, the WebSocket fallback uses 30000."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
-				   "0 derives the interval from the negotiated idle timeout."));
+				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
 				   "Batches sends into one syscall. Turn it off if large sends vanish; some "
 				   "NICs and middleboxes mangle segmented packets."));
@@ -327,7 +328,11 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 		config.versions = {version};
 	if (const char *bind = OptionalString(settings, BIND))
 		config.bind = bind;
-	config.timeout = Milliseconds(settings, CONNECT_TIMEOUT, error);
+	// These fields spell "off" as 0, which the library refuses: it takes a separate flag.
+	if (const auto timeout = Milliseconds(settings, CONNECT_TIMEOUT, error); timeout.count() != 0)
+		config.timeout = timeout;
+	else
+		config.timeout_unlimited = true;
 	config.race = Milliseconds(settings, FAILOVER_DELAY, error);
 
 	if (obs_data_get_bool(settings, TLS_DISABLE_VERIFY))
@@ -360,8 +365,21 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
-	config.quic.idle_timeout = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
-	config.quic.ping_interval = Milliseconds(settings, QUIC_PING_INTERVAL, error);
+	// At the QUIC default shown here, the library picks per transport: 10 s over QUIC, and 30 s
+	// over the WebSocket fallback, whose probes wait behind TCP's retransmit backoff. Decided by
+	// value, since the advanced dialog saves every field and older releases stored the shown
+	// default too. Any other value applies to both, so an explicit 10 s can't reach the fallback.
+	const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
+	const auto idle_default = moq::client_defaults().quic.idle_timeout;
+	if (!idle_default || std::chrono::duration_cast<std::chrono::milliseconds>(*idle_default) != idle) {
+		if (idle.count() != 0)
+			config.quic.idle_timeout = idle;
+		else
+			config.quic.idle_timeout_unlimited = true;
+	}
+	// 0 derives the interval, which the library spells as unset.
+	if (const auto ping = Milliseconds(settings, QUIC_PING_INTERVAL, error); ping.count() != 0)
+		config.quic.ping_interval = ping;
 	config.quic.gso = TriState(settings, QUIC_GSO, error);
 	config.quic.mtu_discovery = TriState(settings, QUIC_MTU_DISCOVERY, error);
 	if (const char *qlog = OptionalString(settings, QUIC_QLOG))

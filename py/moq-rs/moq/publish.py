@@ -86,9 +86,22 @@ class GroupProducer:
         """
         self._inner.finish_at(end)
 
-    def abort(self, error_code: int) -> None:
-        """Abort this group with an application error code."""
-        self._inner.abort(error_code)
+    def abort(self) -> None:
+        """Give up this copy of the group for now.
+
+        Its readers end with a cancel, and a reader still owed it asks the track's requests for it
+        again. A finished group only releases this handle. Use :meth:`skip` for a group that will
+        never exist.
+        """
+        self._inner.abort()
+
+    def skip(self) -> None:
+        """Give up this group for good: it will never be produced.
+
+        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
+        the group finished, since it was produced after all.
+        """
+        self._inner.skip()
 
 
 class TrackDemand:
@@ -157,17 +170,6 @@ class TrackProducer:
         before a group the track holds is refused.
         """
         return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
-
-    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
-        """Create a group at an explicit start, its first frame's ``timestamp``, for sparse or replayed groups."""
-        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
-
-    def skip_groups(self, start: int, end: int) -> None:
-        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
-
-        Readers move past them, and creating a group there then fails.
-        """
-        self._inner.skip_groups(start, end)
 
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.
@@ -343,6 +345,33 @@ class TrackRequests(_Stream[Fill]):
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)
+
+    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Create a group at its first frame's ``timestamp``, below the newest group or not.
+
+        For out-of-order or replayed tracks. A group below it the track never produced stays
+        owed while this handle (or another) lives, so a reader waits on it; once the last one is
+        cancelled or released, those groups are skipped. A group already skipped is refused.
+        """
+        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
+
+    def skip_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
+
+        Below the newest group or not: readers move past them. A skip is final: creating a group
+        there then fails, while a group already finished keeps what it is and one still being
+        written ends skipped.
+        """
+        self._inner.skip_groups(start, end)
+
+    def drop_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will not be produced.
+
+        Below the newest group or not: each drops as not found, so readers move past it. Unlike a
+        skip it says nothing of whether a group ever existed, and a drop is not final:
+        :meth:`create_group` may create one again. A group already written keeps what it is.
+        """
+        self._inner.drop_groups(start, end)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""

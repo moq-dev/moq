@@ -62,6 +62,11 @@ bool obs_data_get_bool(obs_data_t *data, const char *name)
 	return Lookup(data->bools, data->default_bools, name, false);
 }
 
+bool obs_data_has_user_value(obs_data_t *data, const char *name)
+{
+	return data->strings.count(name) || data->ints.count(name) || data->bools.count(name);
+}
+
 void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
 {
 	data->default_strings[name] = val;
@@ -195,7 +200,7 @@ int main()
 		CHECK(config.quic.congestion_control);
 		CHECK(config.quic.congestion_control->eq(moq::CongestionControl::cubic()));
 		CHECK(config.quic.idle_timeout == std::chrono::milliseconds(9000));
-		CHECK(config.quic.ping_interval == std::chrono::nanoseconds::zero());
+		CHECK(!config.quic.ping_interval);
 		CHECK(config.quic.gso == false);
 		CHECK(config.quic.mtu_discovery == true);
 		CHECK(!config.quic.qlog);
@@ -205,6 +210,44 @@ int main()
 		CHECK(moq::Client::init(config).has_value());
 	}
 	printf("restored keys apply: ok\n");
+
+	// The UI's 0 turns a timeout off, which the library spells as a flag rather than zero.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.ints["connect_timeout_ms"] = 0;
+		settings.ints["quic_idle_timeout_ms"] = 0;
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.timeout && config.timeout_unlimited);
+		CHECK(!config.quic.idle_timeout && config.quic.idle_timeout_unlimited);
+		CHECK(moq::Client::init(config).has_value());
+	}
+
+	// The default idle timeout stays unset, so the WebSocket fallback keeps its own 30 s.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
+	}
+
+	// The advanced dialog saves every field, and older releases stored the shown default too:
+	// a stored QUIC default still leaves the idle timeout to the library, so the WebSocket
+	// fallback keeps its own 30 s.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.ints["quic_idle_timeout_ms"] = Ms(*library.quic.idle_timeout);
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
+	}
+	printf("a stored default idle timeout stays the library's: ok\n");
 
 	// An explicit interval remains available when a NAT needs more frequent pings.
 	{

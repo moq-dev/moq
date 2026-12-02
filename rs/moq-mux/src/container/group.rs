@@ -118,7 +118,7 @@ impl<F: Container> GroupConsumer<F> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::hang::Container as Hang;
+	use crate::catalog::hang::Wire as Hang;
 	use crate::container::test_util::Lazy;
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no max age, so a
@@ -248,7 +248,7 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let format = Hang::legacy(crate::container::Kind::Video);
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		format
 			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();
@@ -274,7 +274,7 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let format = Hang::legacy(crate::container::Kind::Video);
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		format
 			.write(&mut group.writer(), &[frame(1_000_000, b"keyframe", true)])
 			.unwrap();

@@ -55,6 +55,7 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -101,12 +102,12 @@ class SmokeTest {
             val producer = request.accept(null)
             assertEquals(12.toByte(), producer.priority())
             assertFalse(stream.demand().wanted())
-            producer.insert(Datagram(7uL, Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
+            producer.write(Datagram(Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
             val datagram = assertNotNull(consumer.recv())
-            assertEquals(7uL, datagram.sequence)
+            assertEquals(Timestamp.unscaled(7uL), datagram.timestamp)
             assertEquals("seven", datagram.payload.decodeToString())
-            // An unscaled append writes at the sequence it names.
-            assertEquals(9uL, producer.append(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
+            // A scale-less datagram's key is its bare unscaled timestamp.
+            producer.write(Datagram(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
             assertEquals(Timestamp.unscaled(9uL), assertNotNull(consumer.recv()).timestamp)
             consumer.cancel()
             assertNull(producer.priorityChanged(12))
@@ -149,40 +150,36 @@ class SmokeTest {
     }
 
     @Test
-    fun `stream abort preserves protocol details`() = runTest {
+    fun `group abort reaches a reader as a stream cancel`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("errors", null)
             val producer = track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL)))
             val group = broadcast.consume().fetchGroup("errors", 0uL, FetchGroupOptions())
-            producer.abort(404u)
+            producer.abort()
             val error = assertFailsWith<MoqException.Protocol> { group.readFrame() }
             assertEquals(ErrorScope.STREAM, error.details.scope)
-            assertEquals(468u, error.details.code)
-            assertEquals(ProtocolKind.APP, error.details.kind)
+            assertEquals(1u, error.details.code)
+            assertEquals(ProtocolKind.CANCEL, error.details.kind)
         }
     }
 
     /**
-     * Exercises the [Moq.connect] facade end to end without a network: a bogus dial failure reaches
-     * the returned session through [Session.closed]. Also proves the native lib loads through the
-     * transitive `moq-ffi` dependency. One-shot mode, since the default reconnect would retry the
-     * dial with backoff instead of failing.
+     * Exercises the [Moq.connect] facade end to end without a network: a bogus first dial fails the
+     * connect itself, which never retries it. Also proves the native lib loads through the
+     * transitive `moq-ffi` dependency.
      */
     @Test
     fun `connect fails fast and surfaces a MoqException`() = runTest {
         val ex =
             assertFailsWith<MoqException> {
                 Moq.connect(
-                        "https://localhost:0/test",
-                        ClientConfig(tls = ClientTls(insecure = true), once = true),
-                    )
-                    .use { moq ->
-                        moq.session.closed()
-                    }
+                    "https://localhost:0/test",
+                    ClientConfig(tls = ClientTls(insecure = true)),
+                )
             }
         assertTrue(
-            ex.isShutdown || ex is MoqException.Connect || ex is MoqException.Url,
-            "expected shutdown/connect/url error, got: $ex",
+            ex is MoqException.Connect || ex is MoqException.Url,
+            "expected connect/url error, got: $ex",
         )
     }
 
@@ -193,34 +190,43 @@ class SmokeTest {
      */
     @Test
     fun `connect accepts the websocket fallback knobs`() = runTest {
-        assertFailsWith<MoqException> {
+        assertFailsWith<MoqException.Connect> {
             Moq.connect(
-                    "https://localhost:0/test",
-                    ClientConfig(
-                        tls = ClientTls(insecure = true),
-                        once = true,
-                        websocket =
-                            WebSocketConfig(enabled = false, delay = java.time.Duration.ZERO),
-                    ),
-                )
-                .use { moq -> moq.session.closed() }
+                "https://localhost:0/test",
+                ClientConfig(
+                    tls = ClientTls(insecure = true),
+                    websocket = WebSocketConfig(enabled = false, delay = java.time.Duration.ZERO),
+                ),
+            )
         }
         assertFailsWith<MoqException.Config> {
             Moq.connect("https://localhost:0/test", ClientConfig(versions = listOf("moq-lite-99")))
         }
     }
 
-    /** Connecting never waits on the dial, and closing releases the session handle. */
+    /** Closing releases the session handle without blocking, and a second close does nothing. */
     @Test
     fun `close releases the session without blocking`() = runTest {
-        val moq =
-            Moq.connect(
-                "https://localhost:0/test",
-                ClientConfig(tls = ClientTls(insecure = true), once = true),
+        Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
             )
-        moq.close()
-        assertFailsWith<IllegalStateException> { moq.session.state() }
-        moq.close()
+            .use { server ->
+                // Not requests().first(): ending that collection cancels the server.
+                val accepted = async { server.server.accept()!!.accept() }
+                val moq =
+                    Moq.connect(
+                        "https://${server.localAddr}",
+                        ClientConfig(
+                            bind = "127.0.0.1:0",
+                            tls = ClientTls(insecure = true),
+                            once = true,
+                        ),
+                    )
+                moq.close()
+                assertFailsWith<IllegalStateException> { moq.session.state() }
+                moq.close()
+                accepted.await().cancel(0u)
+            }
     }
 
     @Test
@@ -810,7 +816,10 @@ class SmokeTest {
                                 framerate = VideoFrameRate(30u, 1u),
                             ),
                         output =
-                            VideoEncoderOutput(codec = VideoCodec.h264(), kind = softwareEncoder),
+                            VideoEncoderOutput(
+                                codec = VideoCodec.h264(),
+                                backend = softwareEncoder,
+                            ),
                     )
                 val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
                 late = broadcast.consume().subscribeTrack("camera", null)
@@ -1029,49 +1038,57 @@ class SmokeTest {
                 )
             )
             .use { server ->
+                // Connect returns once the server accepts, so read the request alongside it.
+                val accepted = async {
+                    val request = server.server.accept()!!
+                    request.peerImplementation() to request.accept()
+                }
                 Moq.connect(
                         "https://${server.localAddr}",
                         ClientConfig(
                             versions = listOf("moq-lite-07-wip"),
                             tls = ClientTls(insecure = true),
+                            once = true,
                         ),
                     )
                     .use {
-                        server.requests().first().use { request ->
-                            val advertised = request.peerImplementation()
-                            assertTrue(
-                                advertised?.startsWith("moq-kt/") == true,
-                                "advertised: $advertised",
-                            )
-                        }
+                        val (implementation, session) = accepted.await()
+                        assertTrue(
+                            implementation?.startsWith("moq-kt/") == true,
+                            "advertised: $implementation",
+                        )
+                        session.cancel(0u)
                     }
             }
     }
 
     @Test
-    fun `viewers watch, update, and release before the session connects`() = runTest {
+    fun `viewers watch, update, and release`() = runTest {
         Server.listen(
                 ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
             )
             .use { server ->
+                val accepted = async { server.server.accept()!!.accept() }
                 Moq.connect(
                         "https://${server.localAddr}",
-                        ClientConfig(tls = ClientTls(insecure = true)),
+                        ClientConfig(tls = ClientTls(insecure = true), once = true),
                     )
                     .use { moq ->
                         val viewers: Viewers = moq.viewers()
-                        // The server never accepts, so there is no receive estimate to divide.
                         val viewer: Viewer = viewers.watch(4_000_000uL)
                         viewer.use {
-                            assertNull(it.rate())
+                            // Whether QUIC has a receive estimate yet varies, but a slice never
+                            // exceeds its ceiling.
+                            assertTrue((it.rate() ?: 0uL) <= 4_000_000uL)
                             it.update(1_000_000uL)
-                            assertNull(it.rate())
+                            assertTrue((it.rate() ?: 0uL) <= 1_000_000uL)
                         }
                         viewers.setTarget(0uL)
                         viewers.setTarget(null)
                         // Past what a PROBE target carries: refused.
                         assertFailsWith<MoqException.OutOfRange> { viewers.watch(1uL shl 53) }
                     }
+                accepted.await().cancel(0u)
             }
     }
 
@@ -1263,11 +1280,11 @@ class SmokeTest {
     fun `raw track supports sparse groups and a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("sparse", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
             track.finishAt(5uL)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
             }
             track.finish()
         }
@@ -1278,9 +1295,9 @@ class SmokeTest {
     fun `raw group finishes at a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("ends", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
             }
             track.finish()
         }
@@ -1480,26 +1497,21 @@ class SmokeTest {
         origin.close()
     }
 
-    /** The returned Session owns its pending dial even after Client cancellation. */
+    /** Cancelling the client stops a connect still waiting on its first dial. */
     @Test
-    fun `session owns and cancels its first dial`() = runTest {
-        // A bound socket that never answers keeps the first dial pending, so `connects`
-        // cannot advance between the read below and the cancel.
+    fun `cancelling the client stops its first dial`() = runTest {
+        // A bound socket that never answers keeps the first dial pending until the cancel.
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { silent ->
-            val client =
-                Client(
-                    ClientConfig(
-                        bind = "127.0.0.1:0",
-                        tls = ClientTls(insecure = true),
-                        once = true,
-                    )
-                )
-            val session = client.connect("https://127.0.0.1:${silent.localPort}")
-            client.cancel()
-            assertEquals(0uL, session.state().connects)
-            session.cancel(0u)
-            session.closed()
-            assertIs<ConnectionPhaseClosed>(session.state().phase)
+            Client(ClientConfig(bind = "127.0.0.1:0", tls = ClientTls(insecure = true))).use {
+                client ->
+                // Caught inside, so the failure doesn't also cancel the test's scope.
+                val connecting =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { client.connect("https://127.0.0.1:${silent.localPort}") }
+                    }
+                client.cancel()
+                assertIs<MoqException.Cancelled>(connecting.await().exceptionOrNull())
+            }
         }
     }
 
@@ -1600,7 +1612,7 @@ class SmokeTest {
                                 output =
                                     VideoEncoderOutput(
                                         codec = VideoCodec.h264(),
-                                        kind = softwareEncoder,
+                                        backend = softwareEncoder,
                                     ),
                                 track = "camera",
                                 bandwidth = null,

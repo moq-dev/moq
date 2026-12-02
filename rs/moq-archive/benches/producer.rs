@@ -8,8 +8,12 @@
 //! tracks and the groups each one holds. Throughput is per frame, so a per-event cost that grows
 //! with the track table shows up as a slope across the track counts.
 //!
+//! Each group holds only two small frames, so a reader's fixed cost per group dominates: judging
+//! the hole between consecutive frame-0 keys, and re-counting what its cursor admits.
+//!
 //! Run with `cargo bench -p moq-archive --bench producer`.
 
+use moq_net::frame::Frame;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -30,9 +34,9 @@ fn setup(tracks: usize, groups: u64) -> (broadcast::Producer, Vec<track::Produce
 			let track = source.create_track(format!("track{index}"), info.clone()).unwrap();
 			for sequence in 0..groups {
 				let pts = |frame: u64| Timestamp::from_millis(sequence * 1_000 + frame * 500).unwrap();
-				let mut group = track.create_group(pts(0), vec![0u8; 64]).unwrap();
+				let mut group = track.append_group(Frame::new(pts(0), vec![0u8; 64])).unwrap();
 				for frame in 1..FRAMES_PER_GROUP {
-					group.write_frame(pts(frame), vec![0u8; 64]).unwrap();
+					group.write_frame(Frame::new(pts(frame), vec![0u8; 64])).unwrap();
 				}
 				group.finish().unwrap();
 			}

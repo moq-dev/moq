@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { Duration, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { AudioBuffer, Backpressure } from "./buffer";
-import type { Init, Message, State } from "./render";
-import { AudioRingBuffer } from "./ring-buffer";
+import { AudioBuffer, Backpressure } from "./buffer.ts";
+import type { Init, Message, State } from "./render.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 const HOUR = 60 * 60 * 1000;
 

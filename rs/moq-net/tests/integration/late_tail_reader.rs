@@ -7,6 +7,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -93,11 +94,17 @@ async fn each_late_reader_reads_the_finished_group() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..])
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 			for frame in 1..FRAMES {
 				group
-					.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -112,13 +119,9 @@ async fn each_late_reader_reads_the_finished_group() {
 
 			let budget = Duration::from_secs(60);
 			let oldest = Subscription::default().with_max(budget);
-			// A lite-05/06 copy refuses a start by key, so it reads from the oldest group twice.
-			let from_zero = match support::keyed(&second.parse().unwrap()) {
-				true => Subscription::default()
-					.with_ranges([support::keys(0..)])
-					.with_max(budget),
-				false => oldest.clone(),
-			};
+			let from_zero = Subscription::default()
+				.with_ranges([support::keys(0..)])
+				.with_max(budget);
 
 			let (frames, end) = read(&relay, first.parse().unwrap(), oldest.clone()).await;
 			assert_eq!(
@@ -159,11 +162,17 @@ async fn concurrent_late_readers_read_the_finished_group() {
 			)
 			.unwrap();
 		let mut group = track
-			.append_group(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..])
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_micros(START).unwrap(),
+				&b"frame"[..],
+			))
 			.unwrap();
 		for frame in 1..FRAMES {
 			group
-				.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+				.write_frame(Frame::new(
+					moq_net::Timestamp::from_micros(START + frame).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -181,9 +190,8 @@ async fn concurrent_late_readers_read_the_finished_group() {
 			let relay = relay.clone();
 			let version = ["moq-lite-07-wip", "moq-lite-06"][(index % 2) as usize];
 			let budget = Duration::from_secs([5, 60, 1][(index % 3) as usize]);
-			// A lite-05/06 copy refuses a start by key.
 			let subscription = match index % 3 {
-				0 if support::keyed(&version.parse().unwrap()) => Subscription::default()
+				0 => Subscription::default()
 					.with_ranges([support::keys(0..)])
 					.with_max(budget),
 				_ => Subscription::default().with_max(budget),
@@ -232,11 +240,17 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 				)
 				.unwrap();
 			let mut group = track
-				.append_group(moq_net::Timestamp::from_micros(START).unwrap(), &b"frame"[..])
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(START).unwrap(),
+					&b"frame"[..],
+				))
 				.unwrap();
 			for frame in 1..FRAMES {
 				group
-					.write_frame(moq_net::Timestamp::from_micros(START + frame).unwrap(), &b"frame"[..])
+					.write_frame(Frame::new(
+						moq_net::Timestamp::from_micros(START + frame).unwrap(),
+						&b"frame"[..],
+					))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -270,11 +284,7 @@ async fn an_empty_history_read_leaves_the_group_to_readers_joining_meanwhile() {
 				})
 			};
 			kio::clock::sleep(Duration::from_millis(stagger)).await;
-			// A lite-05/06 copy refuses a start by key.
-			let from_zero = match support::keyed(&version.parse().unwrap()) {
-				true => Subscription::default().with_ranges([support::keys(0..)]),
-				false => Subscription::default(),
-			};
+			let from_zero = Subscription::default().with_ranges([support::keys(0..)]);
 			for subscription in [Subscription::default().with_max(budget), from_zero.with_max(budget)] {
 				let (frames, end) = read(&relay, version.parse().unwrap(), subscription).await;
 				assert_eq!(
@@ -305,7 +315,7 @@ async fn a_latest_reader_reads_a_finished_untimed_group() {
 			.create_track("video", moq_net::track::Info::default())
 			.unwrap();
 		let start = moq_net::Timestamp::unscaled(0);
-		let group = track.append_group(start, &b"frame"[..]).unwrap();
+		let group = track.append_group(Frame::new(start, &b"frame"[..])).unwrap();
 		group.finish().unwrap();
 		let finished = track.finish().unwrap();
 		broadcast.announce().unwrap();
@@ -347,10 +357,10 @@ async fn late_readers_read_a_finished_track_in_any_order() {
 					true => moq_net::Timestamp::from_micros(START + frame * 33_000).unwrap(),
 					false => moq_net::Timestamp::unscaled(0),
 				};
-				let mut group = track.append_group(at(0), &b"frame"[..]).unwrap();
+				let mut group = track.append_group(Frame::new(at(0), &b"frame"[..])).unwrap();
 				for frame in 1..frames {
 					group
-						.write_frame(at(if timed { frame } else { 0 }), &b"frame"[..])
+						.write_frame(Frame::new(at(if timed { frame } else { 0 }), &b"frame"[..]))
 						.unwrap();
 				}
 				group.finish().unwrap();

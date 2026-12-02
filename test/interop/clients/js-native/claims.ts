@@ -68,7 +68,7 @@ try {
 	// The claim exists locally but has not reached the relay. Empty discovery is terminal
 	// for a request; only the follower waits for this publisher to connect.
 	const error = await absent.closed;
-	assert(error instanceof Moq.Error.Stream);
+	assert(error instanceof Moq.Errors.Stream);
 	assert.equal(error.code, Moq.StreamCode.Unroutable);
 	publisher = await Moq.Connection.connect({ ...options, url: endpoint(publishUrl), publish: published.consume() });
 	assert.equal(publisher.transport, transport);

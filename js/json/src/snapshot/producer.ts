@@ -137,7 +137,7 @@ export class Producer<T> {
 		// replacement before the frame is written, so discovering the limit inside `writeFrame` would
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the last
 		// good value would vanish even though this update reported an error.
-		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Error.FrameTooLarge();
+		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
 
 		if (encoded.keyframe) {
 			// Opened with its frame before the previous group finishes, so a key at or before the
@@ -221,19 +221,20 @@ export class Producer<T> {
 		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
-		if (abort) this.#group?.abort(abort);
-		else this.#group?.finish();
-		this.#group = undefined;
-
 		// The open group goes with the track, so the encoder must not keep emitting deltas into it.
 		// Any further update fails on the closed track, but it has to fail as a track error rather
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
-		if (abort) this.#track.abort(abort);
-		else {
+		if (abort) {
+			// The track's abort ends the open group with `abort` first, so its readers see the cause.
+			this.#track.abort(abort);
+			this.#group?.abort();
+		} else {
+			this.#group?.finish();
 			this.#track.finish();
 			this.#track.close();
 		}
+		this.#group = undefined;
 		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
 		this.#closed = true;
 	}

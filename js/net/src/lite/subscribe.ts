@@ -1,5 +1,5 @@
 import { Duration as ClockDuration } from "@moq/clock";
-import { fromTransport, ProtocolViolation, StreamCode, StreamError, toStreamCode } from "../error.ts";
+import { fromTransport, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import type * as Identity from "../identity.ts";
 import { type Hole, NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
@@ -17,17 +17,14 @@ import {
 	rangeTime,
 } from "../window.ts";
 import * as Duration from "./duration.ts";
-import { servedError } from "./error.ts";
 import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
 import {
-	hasDropCode,
 	hasEndError,
 	hasFrameBounds,
 	hasGroupOrder,
 	hasGroupSpan,
-	hasJudgedDrop,
 	hasMeta,
 	hasOrder,
 	hasRanges,
@@ -794,10 +791,10 @@ export function varintSize(value: number | bigint): number {
 
 /** The bytes a lite-07 range takes on the wire, whose varints count leading ones. */
 export function rangeSize(range: WireRange): number {
-	const size = varintSize;
 	const anchor = (anchor: WireAnchor | undefined, end: boolean): number => {
-		const [kind, ...values] = wireAnchor(anchor, end);
-		return values.reduce((total, value) => total + size(value), size(kind));
+		let total = 0;
+		for (const value of wireAnchor(anchor, end)) total += varintSize(value);
+		return total;
 	};
 	// Its priority and order, a byte each.
 	return 2 + anchor(range.start, false) + anchor(range.end, true);
@@ -1035,31 +1032,42 @@ export class LiveRanges {
 			adding.push([range, kind]);
 		});
 		// A range wanted again under another policy, or a live join under another max, its placement
-		// kept: one being renewed is placed afresh.
+		// kept: one being renewed is placed afresh. Added ranges are indexed by kind, start, and end,
+		// where a live join's start is its lag, one placed its placement, and any other as is, so
+		// each retire finds its match without scanning them all.
+		const startKey = (anchor: WireAnchor | undefined) =>
+			anchor?.live !== undefined
+				? `l${anchor.live.min}`
+				: anchor?.joined !== undefined
+					? `j${anchor.joined.absolute}.${anchor.joined.frame}`
+					: `o${anchorsKey({ start: anchor })}`;
+		const retuneKey = (range: WireRange, kind: RangeKind) =>
+			`${kind[0]}${startKey(range.start)}${anchorsKey({ end: range.end })}`;
+		const byKey = new Map<string, number[]>();
+		adding.forEach(([range, kind], index) => {
+			const k = retuneKey(range, kind);
+			const queue = byKey.get(k);
+			if (queue) queue.push(index);
+			else byKey.set(k, [index]);
+		});
+		const taken = new Set<number>();
 		const retuned: [bigint, WireRange][] = [];
 		const kept = remove.filter((id) => {
-			const start = this.#live.get(id)?.start;
-			const live = start?.live;
-			const joined = start?.joined;
 			if (renew.has(id)) return true;
-			const end = anchorsKey({ end: this.#live.get(id)?.end });
-			// The same start: a join live by its lag, one placed by where it was placed, any other as is.
-			const same = (wanted: WireAnchor | undefined) =>
-				live !== undefined
-					? wanted?.live?.min === live.min
-					: joined !== undefined
-						? wanted?.joined !== undefined &&
-							wanted.joined.absolute === joined.absolute &&
-							wanted.joined.frame === joined.frame
-						: anchorsKey({ start: wanted }) === anchorsKey({ start });
-			const index = adding.findIndex(
-				([range, kind]) => kind === kindOf(id) && same(range.start) && anchorsKey({ end: range.end }) === end,
-			);
-			if (index < 0) return true;
+			const range = this.#live.get(id);
+			if (!range) return true;
+			const queue = byKey.get(retuneKey(range, kindOf(id)));
+			const index = queue?.shift();
+			if (index === undefined) return true;
 			retuned.push([id, adding[index][0]]);
-			adding.splice(index, 1);
+			taken.add(index);
 			return false;
 		});
+		if (taken.size > 0) {
+			const rest = adding.filter((_, index) => !taken.has(index));
+			adding.length = 0;
+			adding.push(...rest);
+		}
 		const add: WireRange[] = [];
 		const fillIds: bigint[] = [];
 		const probeIds: bigint[] = [];
@@ -1729,8 +1737,10 @@ async function encodeGroups(w: Writer, start: bigint, end: bigint, version: Vers
 }
 
 /**
- * Names groups that will not be delivered: aborted or reset, evicted or expired with no copy
- * left, stale, or (on lite-07+ with {@link StreamCode.Skip}) starts declared never produced.
+ * Names groups this subscription will not deliver, and nothing more: not found here, expired
+ * under the publisher's own max age, or reset where the GROUP header may be lost. On lite-07 it
+ * speaks for this subscription alone, so a reader still owed a group asks for it afresh; before
+ * lite-07 it carries an application code (read and dropped) and reads as stale.
  *
  * Draft-03+; publishers send it on Draft-05 and later.
  */
@@ -1739,98 +1749,121 @@ export class SubscribeDrop {
 	start: bigint;
 	/** One past the last dropped group key. */
 	end: bigint;
-	error: number;
-	/**
-	 * Lite-07 with `OLD`: the `Max Age` in milliseconds the groups were judged stale under, or
-	 * undefined for the publisher's own, which settles every reader. Ignored for any other drop.
-	 */
-	maxAge: number | undefined;
 
-	constructor(props: { start: bigint; end: bigint; error: number; maxAge?: number }) {
+	constructor(props: { start: bigint; end: bigint }) {
 		this.start = props.start;
 		this.end = props.end;
-		this.error = props.error;
-		this.maxAge = props.maxAge;
-	}
-
-	/**
-	 * Name `[start, end)` given up with `err`, as `version` carries it. An `OLD` drop named here
-	 * depends on no reader's `Max Age`, so it settles every reader as the publisher's own does.
-	 * {@link stale} names the one a staleness verdict was judged under.
-	 */
-	static given(start: bigint, end: bigint, err: unknown, version: Version): SubscribeDrop {
-		return new SubscribeDrop({
-			start,
-			end,
-			// Before lite-07 the code is the application's, so it says nothing of why.
-			// The groups are a served track's: its violation is another session's (see servedError).
-			error: hasDropCode(version) ? toStreamCode(servedError(err)) : 0,
-		});
-	}
-
-	/** Name `[start, end)` judged stale under `maxAge` milliseconds, undefined for the publisher's own. */
-	static stale(start: bigint, end: bigint, maxAge: number | undefined, version: Version): SubscribeDrop {
-		const drop = SubscribeDrop.given(start, end, new StreamError(StreamCode.Old), version);
-		drop.maxAge = maxAge;
-		return drop;
-	}
-
-	/**
-	 * Name `[start, end)` given up as `hole`: lite-07 skips what was never produced with `SKIP`, and
-	 * earlier versions drop it as not found. A stale verdict names the budget it was judged under, no
-	 * limit being the publisher's own max age; an `OLD` drop with no verdict of its own, such as one
-	 * whose upstream stream was reset as old, names `unjudged`. Mirrors the Rust `SubscribeDrop::given_up`.
-	 */
-	static hole(start: bigint, end: bigint, hole: Hole, unjudged: number | undefined, version: Version): SubscribeDrop {
-		if (hole.skip && hasSkip(version))
-			return SubscribeDrop.given(start, end, new StreamError(StreamCode.Skip), version);
-		if (hole.stale !== undefined)
-			return SubscribeDrop.stale(start, end, hole.stale >= NO_MAX_DELAY ? undefined : hole.stale, version);
-		// The max age goes out only with an OLD code.
-		const drop = SubscribeDrop.given(start, end, hole.error, version);
-		drop.maxAge = unjudged;
-		return drop;
-	}
-
-	// Whether this drop carries the `Max Age` it was judged under: an `OLD` one on lite-07 and later.
-	#judged(version: Version): boolean {
-		return hasJudgedDrop(version) && this.error === StreamCode.Old;
-	}
-
-	/**
-	 * The error the dropped groups' readers end with, as `version` reads the code.
-	 *
-	 * Before lite-07 the code is the application's, so every drop reads as OLD: the publisher
-	 * gave the groups up, and a reader moves on to a newer one as it would past a superseded group.
-	 */
-	cause(version: Version): Error {
-		if (!hasDropCode(version)) return new StreamError(StreamCode.Old);
-		if (this.error > 0xffff_ffff)
-			return new StreamError(StreamCode.Internal, { message: `invalid drop code: ${this.error}` });
-		return fromTransport({ source: "stream", streamErrorCode: this.error });
-	}
-
-	async #encode(w: Writer, version: Version) {
-		await encodeGroups(w, this.start, this.end, version);
-		await w.u53(this.error);
-		if (this.#judged(version)) await Duration.encodeOptional(w, this.maxAge);
-	}
-
-	static async #decode(r: Reader, version: Version): Promise<SubscribeDrop> {
-		const { start, end } = await decodeGroups(r, version);
-		const error = await r.u53();
-		const drop = new SubscribeDrop({ start, end, error });
-		if (drop.#judged(version)) drop.maxAge = await Duration.decodeOptional(r);
-		return drop;
 	}
 
 	async encode(w: Writer, version: Version): Promise<void> {
-		return Message.encode(w, (w) => this.#encode(w, version));
+		return Message.encode(w, async (w) => {
+			await encodeGroups(w, this.start, this.end, version);
+			if (!hasSkip(version)) await w.u53(0);
+		});
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeDrop> {
-		return Message.decode(r, (r) => SubscribeDrop.#decode(r, version));
+		return Message.decode(r, async (r) => {
+			const { start, end } = await decodeGroups(r, version);
+			if (!hasSkip(version)) await r.u62();
+			return new SubscribeDrop({ start, end });
+		});
 	}
+}
+
+/**
+ * Names group starts the publisher declared never produced: permanent, and it supersedes a copy
+ * that did not finish the group. Lite-07+.
+ */
+export class SubscribeSkip {
+	/** The first skipped group key. */
+	start: bigint;
+	/** One past the last skipped group key. */
+	end: bigint;
+
+	constructor(props: { start: bigint; end: bigint }) {
+		this.start = props.start;
+		this.end = props.end;
+	}
+
+	async encode(w: Writer, version: Version): Promise<void> {
+		if (!hasSkip(version)) throw new Error("SUBSCRIBE_SKIP needs lite-07");
+		return Message.encode(w, (w) => encodeGroups(w, this.start, this.end, version));
+	}
+
+	static async decode(r: Reader, version: Version): Promise<SubscribeSkip> {
+		return Message.decode(r, async (r) => new SubscribeSkip(await decodeGroups(r, version)));
+	}
+}
+
+/**
+ * Names groups judged stale under a finite `Max Age`, so only a reader no wider settles on them;
+ * a wider one asks for them on a request of its own. Lite-07+.
+ */
+export class SubscribeOld {
+	/** The first stale group key. */
+	start: bigint;
+	/** One past the last stale group key. */
+	end: bigint;
+	/** The `Max Age` in milliseconds the groups were judged stale under. */
+	maxAge: number;
+
+	constructor(props: { start: bigint; end: bigint; maxAge: number }) {
+		this.start = props.start;
+		this.end = props.end;
+		this.maxAge = props.maxAge;
+	}
+
+	async encode(w: Writer, version: Version): Promise<void> {
+		if (!hasSkip(version)) throw new Error("SUBSCRIBE_OLD needs lite-07");
+		// Rounded down, so a reader settles on it only when no wider than the verdict's budget.
+		const maxAge = Math.floor(this.maxAge);
+		if (!Number.isSafeInteger(maxAge) || maxAge < 0) throw new RangeError("max age exceeds safe milliseconds");
+		return Message.encode(w, async (w) => {
+			await encodeGroups(w, this.start, this.end, version);
+			await w.u62(BigInt(maxAge));
+		});
+	}
+
+	static async decode(r: Reader, version: Version): Promise<SubscribeOld> {
+		return Message.decode(r, async (r) => {
+			const { start, end } = await decodeGroups(r, version);
+			const maxAge = await r.u62();
+			if (maxAge > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("max age exceeds safe milliseconds");
+			return new SubscribeOld({ start, end, maxAge: Number(maxAge) });
+		});
+	}
+}
+
+/**
+ * The response giving up `[start, end)` as `hole`, as `version` carries it. Before lite-07 every
+ * one is a drop. A skip is a skip; a stale verdict names the finite budget it was judged under,
+ * and an `old` with no verdict of its own names `unjudged`, the narrowest finite live-join max
+ * age; with neither, or for anything else, it is a drop. Mirrors the Rust
+ * `SubscribeResponse::given_up`.
+ */
+export function givenUp(
+	start: bigint,
+	end: bigint,
+	hole: Hole,
+	unjudged: number | undefined,
+	version: Version,
+): SubscribeResponse {
+	if (!hasSkip(version)) return { drop: new SubscribeDrop({ start, end }) };
+	let maxAge: number | undefined;
+	switch (hole.reason) {
+		case "skip":
+			return { skip: new SubscribeSkip({ start, end }) };
+		case "drop":
+			maxAge = undefined;
+			break;
+		case "old":
+			maxAge = hole.maxAge ?? unjudged;
+			break;
+	}
+	// No finite budget, including one at the no-limit bound, names no Max Age: a drop.
+	if (maxAge === undefined || maxAge >= NO_MAX_DELAY) return { drop: new SubscribeDrop({ start, end }) };
+	return { old: new SubscribeOld({ start, end, maxAge }) };
 }
 
 /**
@@ -1841,14 +1874,16 @@ export class SubscribeDrop {
  * - Draft-03/04: `0x0` SUBSCRIBE_OK, `0x1` SUBSCRIBE_DROP.
  * - Draft-05/06: `0x0` SUBSCRIBE_START, `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (SUBSCRIBE_OK
  *   was removed; acceptance is implicit).
- * - Lite-07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (with `SKIP` for declared skips), and
- *   `0x4` SUBSCRIBE_START, one per range; `0x0` and `0x3` are unused.
+ * - Lite-07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
+ *   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD; `0x0` is unused.
  */
 export type SubscribeResponse =
 	| { ok: SubscribeOk }
 	| { start: SubscribeStart }
 	| { end: SubscribeEnd }
-	| { drop: SubscribeDrop };
+	| { drop: SubscribeDrop }
+	| { skip: SubscribeSkip }
+	| { old: SubscribeOld };
 
 export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse, version: Version): Promise<void> {
 	switch (version) {
@@ -1883,6 +1918,12 @@ export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse
 			} else if ("drop" in resp) {
 				await w.u53(0x2);
 				await resp.drop.encode(w, version);
+			} else if ("skip" in resp && hasSkip(version)) {
+				await w.u53(0x3);
+				await resp.skip.encode(w, version);
+			} else if ("old" in resp && hasSkip(version)) {
+				await w.u53(0x5);
+				await resp.old.encode(w, version);
 			} else {
 				throw new Error("subscribe response not supported for this version");
 			}
@@ -1917,9 +1958,15 @@ export async function decodeSubscribeResponse(r: Reader, version: Version): Prom
 					return { end: await SubscribeEnd.decode(r, version) };
 				case 0x2:
 					return { drop: await SubscribeDrop.decode(r, version) };
+				case 0x3:
+					if (!hasSkip(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
+					return { skip: await SubscribeSkip.decode(r, version) };
 				case 0x4:
 					if (!hasRanges(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 					return { start: await SubscribeStart.decode(r, version) };
+				case 0x5:
+					if (!hasSkip(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
+					return { old: await SubscribeOld.decode(r, version) };
 				default:
 					throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 			}
