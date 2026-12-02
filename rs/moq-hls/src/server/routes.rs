@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved};
-use crate::export::{Kind, Rendition, Resource, Route, segments};
+use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -138,8 +138,9 @@ async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: b
 }
 
 async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
-	let rendition = match rendition_for(server, at).await {
-		Ok(rendition) => rendition,
+	// The broadcaster holds the path followed until the response is ready.
+	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
@@ -163,8 +164,9 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 }
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
-	let rendition = match rendition_for(server, at).await {
-		Ok(rendition) => rendition,
+	// The broadcaster holds the path followed until the response is ready.
+	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
@@ -177,8 +179,9 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 }
 
 async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
-	let rendition = match rendition_for(server, at).await {
-		Ok(rendition) => rendition,
+	// The broadcaster holds the path followed until the response is ready.
+	let (_broadcaster, rendition) = match rendition_for(server, at).await {
+		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
@@ -265,8 +268,8 @@ impl Refusal {
 	}
 }
 
-/// Resolve a rendition, waiting for the catalog to populate.
-async fn rendition_for(server: &Server, at: At<'_>) -> Result<Arc<Rendition>, Refusal> {
+/// Resolve a rendition and the broadcaster serving it, waiting for the catalog to populate.
+async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Broadcaster, Arc<Rendition>), Refusal> {
 	let broadcaster = server
 		.identity(at.route.broadcast.as_str(), at.identity, at.live)
 		.await
@@ -284,7 +287,7 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<Arc<Rendition>, Re
 			broadcaster.rendition(at.kind, at.rendition)
 		}
 	};
-	rendition.ok_or(Refusal::Unknown)
+	Ok((broadcaster, rendition.ok_or(Refusal::Unknown)?))
 }
 
 fn m3u8(body: String) -> Response {

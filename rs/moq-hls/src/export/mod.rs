@@ -1296,16 +1296,16 @@ mod tests {
 		}
 		emptied.sync(&upstream, &none);
 		assert!(emptied.is_empty());
+		emptied.close();
+		assert_eq!(listed(&emptied), ["video0", "audio0"]);
+		assert!(emptied.get(Kind::Audio, "audio0").is_some());
+		// A recording polled only now still sees both go, and the tail brings none back.
 		for _ in 0..2 {
 			assert!(matches!(
 				next_event(&mut cursor).await,
 				Some(renditions::Event::Removed { .. })
 			));
 		}
-		emptied.close();
-		assert_eq!(listed(&emptied), ["video0", "audio0"]);
-		assert!(emptied.get(Kind::Audio, "audio0").is_some());
-		// A recording saw them go, and the tail it never records brings none back.
 		assert!(matches!(cursor.next().await, Err(crate::Error::IncompleteRecording)));
 
 		// Only the update that emptied the set counts: the audio went while video was listed.

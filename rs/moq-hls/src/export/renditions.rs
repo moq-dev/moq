@@ -130,9 +130,10 @@ struct State {
 	/// the set: a publisher that drops its tracks before its broadcast ends cleanly, and the set
 	/// takes them back on [`close`](Producer::close), so the ended tail serves what it listed.
 	emptied: Option<Listing>,
-	/// [`close`](Producer::close) took the emptied listing back: it serves the ended tail, while a
-	/// cursor, which already saw those renditions removed, reports nothing more.
-	restored: bool,
+	/// What the ended tail serves in place of the emptied set, once [`close`](Producer::close)
+	/// takes the emptied listing back. Kept apart from `renditions`, which a cursor reconciles
+	/// against, so a recording still sees every removal and never sees them come back.
+	tail: Option<Listing>,
 	/// Each media track a catalog without a join interval yet lists, by the reference it was held
 	/// on, held subscribed so an on-demand publisher produces the media its interval is measured
 	/// from (see [`hold`]).
@@ -141,6 +142,16 @@ struct State {
 
 /// A rendition set and its audio in catalog quality order.
 type Listing = (BTreeMap<Key, Arc<Rendition>>, Vec<Weak<Rendition>>);
+
+impl State {
+	/// The renditions and audio order the serve path lists: the ended tail's, once there is one.
+	fn listed(&self) -> (&BTreeMap<Key, Arc<Rendition>>, &[Weak<Rendition>]) {
+		match &self.tail {
+			Some((renditions, audio)) => (renditions, audio),
+			None => (&self.renditions, &self.audio),
+		}
+	}
+}
 
 /// Where a rendition's media track is: its broadcast and track name.
 type Held = (Option<moq_net::path::Relative>, String);
@@ -300,21 +311,21 @@ impl Producer {
 
 	/// Look up a rendition by kind and name (serve path).
 	pub fn get(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
-		self.state.read().renditions.get(&(kind, name.to_string())).cloned()
+		self.state.read().listed().0.get(&(kind, name.to_string())).cloned()
 	}
 
 	#[cfg(feature = "server")]
 	pub fn poll_get(&self, waiter: &kio::Waiter, kind: Kind, name: &str) -> Poll<Option<Arc<Rendition>>> {
 		match self.state.poll_ref(waiter, |state| {
 			if state.sync.is_some() {
-				Poll::Ready(state.renditions.get(&(kind, name.to_string())).cloned())
+				Poll::Ready(state.listed().0.get(&(kind, name.to_string())).cloned())
 			} else {
 				Poll::Pending
 			}
 		}) {
 			Poll::Ready(Ok(rendition)) => Poll::Ready(rendition),
 			// Read through the closed state's guard: `get` would lock it again.
-			Poll::Ready(Err(state)) => Poll::Ready(state.renditions.get(&(kind, name.to_string())).cloned()),
+			Poll::Ready(Err(state)) => Poll::Ready(state.listed().0.get(&(kind, name.to_string())).cloned()),
 			Poll::Pending => Poll::Pending,
 		}
 	}
@@ -322,15 +333,14 @@ impl Producer {
 	/// Snapshot video by name and audio in catalog quality order (for the master playlist).
 	pub fn snapshot(&self) -> Vec<Arc<Rendition>> {
 		let current = self.state.read();
-		let mut snapshot: Vec<_> = current
-			.renditions
+		let (renditions, audio) = current.listed();
+		let mut snapshot: Vec<_> = renditions
 			.values()
 			.filter(|rendition| rendition.kind == Kind::Video)
 			.cloned()
 			.collect();
 		snapshot.extend(
-			current
-				.audio
+			audio
 				.iter()
 				.map(|rendition| rendition.upgrade().expect("ranked audio is held in the rendition map")),
 		);
@@ -343,7 +353,7 @@ impl Producer {
 		allow(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub fn is_empty(&self) -> bool {
-		self.state.read().renditions.is_empty()
+		self.state.read().listed().0.is_empty()
 	}
 
 	/// Whether any rendition could still be listed: enabled and not failed on its own.
@@ -354,7 +364,8 @@ impl Producer {
 	pub fn listable(&self) -> bool {
 		self.state
 			.read()
-			.renditions
+			.listed()
+			.0
 			.values()
 			.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
 	}
@@ -373,6 +384,7 @@ impl Producer {
 			current.renditions.clear();
 			current.audio.clear();
 			current.emptied = None;
+			current.tail = None;
 			current.waiting.clear();
 		}
 	}
@@ -427,11 +439,7 @@ impl Producer {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		if let Some((renditions, audio)) = state.emptied.take() {
-			state.renditions = renditions;
-			state.audio = audio;
-			state.restored = true;
-		}
+		state.tail = state.emptied.take();
 		state.close();
 	}
 }
@@ -909,10 +917,10 @@ impl Consumer {
 		{
 			return Poll::Ready(Err(err));
 		}
-		match self.state.poll(waiter, |current| match current.restored {
-			true => Poll::Pending,
-			false => next_event(&current.renditions, &self.seen),
-		}) {
+		match self
+			.state
+			.poll(waiter, |current| next_event(&current.renditions, &self.seen))
+		{
 			Poll::Ready(Ok(event)) => Poll::Ready(Ok(Some(event))),
 			Poll::Ready(Err(state)) => Poll::Ready(match &state.finished {
 				Some(result) => result.clone().map(|()| None),

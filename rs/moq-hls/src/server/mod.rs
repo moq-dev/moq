@@ -83,6 +83,7 @@ pub use routes::{READY_TIMEOUT, Request};
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -179,21 +180,45 @@ enum Serving {
 	Minted,
 }
 
-/// Holds a path followed while a [`Broadcaster`] from [`Server::broadcaster`] lives, as a recording
-/// that sends no request needs its follower to end it at a takeover.
+/// Holds a path followed while a request is under way or a [`Broadcaster`] it handed out lives,
+/// as a recording that sends no request needs its follower to end it at a takeover, and a lazy
+/// playlist may wait longer than a linger for its first segment.
+///
+/// Taken under the pool lock, which eviction rechecks it under, so a path is never forgotten with
+/// a lease on it.
 struct Lease {
 	followed: Weak<Followed>,
+	/// Whether it served something: only then does dropping it count as a use of the path, so a
+	/// refused request never keeps a tail lingering.
+	served: AtomicBool,
 }
 
 impl Drop for Lease {
 	fn drop(&mut self) {
 		if let Some(followed) = self.followed.upgrade() {
-			// The path idles from the last use, a request or a lease.
-			followed.touch();
+			if self.served.load(Ordering::Relaxed) {
+				followed.touch();
+			}
 			if let Ok(mut leases) = followed.leases.write() {
 				*leases -= 1;
 			}
 		}
+	}
+}
+
+/// A followed path, held by a [`Lease`] until this drops or hands the lease to a broadcaster.
+struct Leased {
+	followed: Arc<Followed>,
+	lease: Arc<Lease>,
+}
+
+impl Leased {
+	/// `broadcaster`, holding the path followed until it and its clones drop, and counting as a
+	/// use of it.
+	fn serve(&self, broadcaster: Broadcaster) -> Broadcaster {
+		self.followed.touch();
+		self.lease.served.store(true, Ordering::Relaxed);
+		broadcaster.leased(self.lease.clone())
 	}
 }
 
@@ -217,12 +242,19 @@ impl Followed {
 		(identities.current.clone(), identities.serving)
 	}
 
-	fn identity(&self, id: &str) -> Option<(Broadcaster, bool)> {
+	/// The identity `id`, and whether it serves the path now; `Minted` for one no URL of this
+	/// path names while a minted identity serves it, as a fresh resolution answers.
+	fn identity(&self, id: &str) -> Result<Option<(Broadcaster, bool)>, Unserved> {
 		let identities = self.identities.lock().unwrap();
-		let identity = identities.by_id.get(id)?;
+		let Some(identity) = identities.by_id.get(id) else {
+			return match identities.serving {
+				Serving::Minted => Err(Unserved::Minted),
+				Serving::Current | Serving::Nothing => Ok(None),
+			};
+		};
 		// The current identity is live only while it serves the path; a replaced one until it closes.
 		let serves = identities.serving == Serving::Current || !identity.is_clone(&identities.current);
-		Some((identity.clone(), serves && !identity.is_closed()))
+		Ok(Some((identity.clone(), serves && !identity.is_closed())))
 	}
 
 	/// Note a request served from the path, which keeps it followed for another linger.
@@ -234,14 +266,23 @@ impl Followed {
 		self.identities.lock().unwrap().used
 	}
 
-	/// `broadcaster`, holding the path followed until it and its clones drop.
-	fn lease(self: &Arc<Self>, broadcaster: Broadcaster) -> Broadcaster {
+	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
+	fn lease(self: &Arc<Self>) -> Leased {
 		if let Ok(mut leases) = self.leases.write() {
 			*leases += 1;
 		}
-		broadcaster.leased(Arc::new(Lease {
-			followed: Arc::downgrade(self),
-		}))
+		Leased {
+			followed: self.clone(),
+			lease: Arc::new(Lease {
+				followed: Arc::downgrade(self),
+				served: AtomicBool::new(false),
+			}),
+		}
+	}
+
+	/// Whether no lease holds the path and no use came within `linger` of now.
+	fn idle(&self, linger: Duration) -> bool {
+		*self.leases.read() == 0 && self.used().saturating_add(linger) <= kio::clock::now()
 	}
 
 	/// Ready once no lease holds the path.
@@ -358,44 +399,39 @@ impl Server {
 	///
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub async fn broadcaster(&self, name: &str) -> Option<Broadcaster> {
-		let followed = self.followed(name).await.ok()?;
-		let current = Self::serve_current(&followed, false).ok()?;
-		Some(followed.lease(current))
+		self.current(name, false).await.ok()
 	}
 
 	/// The identity serving `name` now, or with `live` unset, the last one while its tail lingers.
+	/// The path stays followed while the returned handle or a clone of it lives.
 	pub(crate) async fn current(&self, name: &str, live: bool) -> Result<Broadcaster, Unserved> {
-		Self::serve_current(&*self.followed(name).await?, live)
-	}
-
-	fn serve_current(followed: &Followed, live: bool) -> Result<Broadcaster, Unserved> {
-		let (current, serving) = followed.current();
+		let leased = self.followed(name).await?;
+		let (current, serving) = leased.followed.current();
 		match serving {
 			Serving::Minted => return Err(Unserved::Minted),
 			Serving::Nothing if live => return Err(Unserved::NotLive),
 			Serving::Current if live && current.is_closed() => return Err(Unserved::NotLive),
 			Serving::Current | Serving::Nothing => {}
 		}
-		followed.touch();
-		Ok(current)
+		Ok(leased.serve(current))
 	}
 
 	/// The [`Broadcaster`] for the publisher identity `id` of `name`, while it serves, or with
-	/// `live` unset, while its ended tail lingers.
+	/// `live` unset, while its ended tail lingers. The path stays followed while the returned
+	/// handle or a clone of it lives.
 	pub(crate) async fn identity(&self, name: &str, id: &str, live: bool) -> Result<Option<Broadcaster>, Unserved> {
-		let followed = self.followed(name).await?;
-		let identity = followed
-			.identity(id)
+		let leased = self.followed(name).await?;
+		let identity = leased
+			.followed
+			.identity(id)?
 			.filter(|(_, serves)| !live || *serves)
-			.map(|(identity, _)| identity);
-		if identity.is_some() {
-			followed.touch();
-		}
+			.map(|(identity, _)| leased.serve(identity));
 		Ok(identity)
 	}
 
-	/// Follow `name` from the identity serving it now, unless it is followed already.
-	async fn followed(&self, name: &str) -> Result<Arc<Followed>, Unserved> {
+	/// Follow `name` from the identity serving it now, unless it is followed already, leased so
+	/// it stays followed while the caller uses it.
+	async fn followed(&self, name: &str) -> Result<Leased, Unserved> {
 		// An identity that closed while still listed as serving may be one its follower has yet to
 		// see replaced, so resolve whatever serves the path now, falling back to the ended tail.
 		// Otherwise the follower tracks the path, tail included.
@@ -403,13 +439,13 @@ impl Server {
 			Some(followed) => {
 				let (current, serving) = followed.current();
 				if serving != Serving::Current || !current.is_closed() {
-					return Ok(followed.clone());
+					return Ok(followed.lease());
 				}
-				Some(followed.clone())
+				Some(followed.lease())
 			}
 			None => None,
 		};
-		let unserved = |unserved| lingering.clone().ok_or(unserved);
+		let unserved = |unserved| lingering.ok_or(unserved);
 
 		let identities = match self.inner.origin.follow(name, None) {
 			Ok(identities) => identities,
@@ -447,7 +483,7 @@ impl Server {
 			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
 			if let Some(existing) = broadcasts.get(name) {
 				if !existing.current().0.is_closed() {
-					return Ok(existing.clone());
+					return Ok(existing.lease());
 				}
 				// A player may still be on a replaced identity of another identity, which the
 				// fresh resolution does not list.
@@ -455,6 +491,7 @@ impl Server {
 			}
 			broadcasts.insert(name.to_string(), followed.clone());
 		}
+		let leased = followed.lease();
 
 		let linger = self.inner.config.export.window + IDLE_GRACE;
 		let mut follow = Follow {
@@ -469,7 +506,7 @@ impl Server {
 		};
 		let task = tokio::spawn(kio::wait(move |waiter| follow.poll(waiter)));
 		*followed.task.lock().unwrap() = Some(task);
-		Ok(followed)
+		Ok(leased)
 	}
 }
 
@@ -490,15 +527,20 @@ impl Inner {
 		broadcaster
 	}
 
-	/// Stop following `name` if `followed` still follows it.
-	fn forget(&self, name: &str, followed: &Arc<Followed>) {
+	/// Stop following `name` if `followed` still follows it and has gone `linger` unused,
+	/// rechecked under the pool lock that every lease is taken under.
+	fn forget_idle(&self, name: &str, followed: &Arc<Followed>, linger: Duration) -> bool {
 		let mut broadcasts = self.broadcasts.lock().unwrap();
+		if !followed.idle(linger) {
+			return false;
+		}
 		if broadcasts
 			.get(name)
 			.is_some_and(|current| Arc::ptr_eq(current, followed))
 		{
 			broadcasts.remove(name);
 		}
+		true
 	}
 }
 
@@ -553,8 +595,10 @@ impl Follow {
 			if self.idle.deadline() != idle {
 				self.idle.as_mut().reset(idle);
 			}
-			if waiter.poll_future(self.idle.as_mut()).is_ready() && followed.poll_unleased(waiter).is_ready() {
-				inner.forget(&self.name, &followed);
+			if waiter.poll_future(self.idle.as_mut()).is_ready()
+				&& followed.poll_unleased(waiter).is_ready()
+				&& inner.forget_idle(&self.name, &followed, self.linger)
+			{
 				return Poll::Ready(());
 			}
 			followed.forget_closed(waiter);
@@ -907,6 +951,11 @@ mod tests {
 		// The named identity's URLs keep serving its ended playlists, though not as live.
 		assert!(server.identity("live", &token, false).await.unwrap().is_some());
 		assert!(server.identity("live", &token, true).await.unwrap().is_none());
+		// Any other identity's URL is refused as a cold path refuses it.
+		assert_eq!(
+			server.identity("live", "unknown", false).await.err(),
+			Some(Unserved::Minted)
+		);
 	}
 
 	/// A route withdrawn while its broadcast stays open no longer serves a live request, and the
@@ -953,6 +1002,12 @@ mod tests {
 
 		// Nothing yields between spawning the follower and returning, so it has not run yet.
 		let broadcaster = server.broadcaster("live").await.expect("broadcast announced");
+		// A request still under way holds the path the same way.
+		let request = server
+			.identity("live", &broadcaster.token().clone(), false)
+			.await
+			.unwrap()
+			.expect("serving");
 		drop(publication);
 		kio::clock::sleep(linger() * 2).await;
 		settle().await;
@@ -963,6 +1018,14 @@ mod tests {
 		);
 
 		drop(broadcaster);
+		kio::clock::sleep(linger()).await;
+		settle().await;
+		assert!(
+			!server.inner.broadcasts.lock().unwrap().is_empty(),
+			"a request under way lost its path"
+		);
+
+		drop(request);
 		kio::clock::sleep(linger()).await;
 		settle().await;
 		assert!(server.inner.broadcasts.lock().unwrap().is_empty());
