@@ -266,9 +266,9 @@ interface SubscribeEntry {
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
-	// The narrowest max in milliseconds each live join range was asked under up to its answer, or
-	// each placed one ever, by Range ID, beside the one it asks now: its publisher starts it past the groups that max
-	// expired, so the answer places only readers within it.
+	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
+	// for a placed range. That max may have bounded the relay's own copy, so its answer
+	// places only readers within it.
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
@@ -4269,9 +4269,9 @@ function probes(asks: readonly bigint[], ranges: readonly WireRange[]): WireRang
 // `ranges`, and the live probes to ask afresh: one answered before a reader began waiting.
 //
 // A live range asking the join answers it when it is still unanswered under a max as wide as the
-// waiting readers', or was answered after every waiting reader began under one: its publisher starts
-// the join past the groups that max expired. So does a demand range asking it that this edit adds,
-// which its answer comes after. A probe answering it stays until its readers stop waiting, so its
+// waiting readers', or was answered after every waiting reader began under one. The max asked
+// may have bounded the answering relay's copy. A demand range added by this edit also qualifies
+// because its answer comes after the edit. A probe stays until its readers stop waiting, so its
 // answer outlives their placing, and asks the widest max they wait with, retuned in place as that
 // moves. Mirrors the Rust `join_probes`.
 /** @internal */

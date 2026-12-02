@@ -15583,9 +15583,9 @@ impl Subscriber {
 		}
 	}
 
-	/// Where a live join this subscriber placed at `placed` starts under `budget`, as a
-	/// publisher reports it: past the groups the budget expired, unless an upstream's answer
-	/// placed it; see [`TrackState::join_start`].
+	/// Where a live join placed at `placed` starts under `budget`. A publisher passes
+	/// [`Duration::MAX`] so only the serving copy's own bound limits the history it
+	/// reports. See [`TrackState::join_start`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		match &self.inner {
@@ -23707,8 +23707,8 @@ mod test {
 	}
 
 	/// Readers waiting on the same join share its answer within the `max` it was asked under,
-	/// since the publisher starts a join past the groups its `max` expired: a wider reader asks
-	/// again. The copy asks it upstream once, under the widest.
+	/// since that `max` may have bounded the answering relay's copy. A wider reader asks
+	/// again. The copy asks upstream once, under the widest.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_received_copy_shares_a_join_answer_within_its_budget() {
