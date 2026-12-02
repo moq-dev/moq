@@ -1697,17 +1697,18 @@ export class Producer {
 		// In one pass: runs given up in the same quarter of the window expire together.
 		if (expired.length > 0) {
 			// Read before the drop set forgets which keys were skipped.
-			const skipped = this.#proven
-				? expired.flatMap((run) =>
-						this.#state.drops
+			const forgotten = expired.map((run) => ({
+				...run,
+				skipped: this.#proven
+					? this.#state.drops
 							.overlapping(run.start, run.end)
 							.filter((held) => held.reason === "skip")
-							.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) })),
-					)
-				: [];
+							.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
+					: [],
+			}));
 			this.#state.drops.clear(expired);
 			this.#dropsBorn.clear(expired);
-			this.#forgot(expired, skipped);
+			this.#forgot(forgotten);
 		}
 		this.#dropsOldest = undefined;
 		for (const run of this.#dropsBorn.all) {
@@ -1737,11 +1738,11 @@ export class Producer {
 	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
 	// declared start the lowest arrival stands in for that floor, which a lower one still moves
 	// down, so a run reaching it extends it down instead: that opens no gap. A proven copy accounts
-	// the keys of `skipped`, the runs' skips, under its floor too, leaving the lowest arrival where
+	// the keys of each run's `skipped`, its skips, under its floor too, leaving the lowest arrival where
 	// the feed began: a start moved below them owes the live feed none of them, since the publisher
 	// reported them already. Only a skip, which is final: a newer upstream subscription
 	// judges a drop there afresh. Mirrors the Rust `TrackState::forget_drops`.
-	#forgot(forgotten: readonly Run[], skipped: readonly Run[]): void {
+	#forgot(forgotten: readonly (Run & { skipped: readonly Run[] })[]): void {
 		const at = now();
 		let accounted = false;
 		for (const run of forgotten) {
@@ -1758,9 +1759,9 @@ export class Producer {
 					start = below === undefined ? floor : max(below, floor);
 			}
 			const cut = min(run.end, floor);
-			const under = skipped
-				.filter((skip) => skip.start < cut && skip.end > run.start)
-				.map((skip) => ({ start: max(skip.start, run.start), end: min(skip.end, cut) }));
+			const under = run.skipped
+				.filter((skip) => skip.start < cut)
+				.map((skip) => ({ start: skip.start, end: min(skip.end, cut) }));
 			// A skip reaching the run joins it in one insertion: inserted alone at the arrivals' bound,
 			// it would be the lowest run, forgotten at once with every key under it.
 			let joined = start;
