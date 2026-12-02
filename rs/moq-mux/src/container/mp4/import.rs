@@ -162,16 +162,22 @@ struct Output {
 }
 
 impl Output {
-	/// Walk the next sample listed through the edit list, queueing what it presents that holds
-	/// bytes, and return whether one was listed. A sample the edit list drops costs `allowance`
-	/// unless its table or fragment paid for it already, as all but a table of one non-zero size
-	/// do.
+	/// Walk the next sample listed through the edit list, queueing what it presents, and return
+	/// whether one was listed. A sample the edit list drops costs `allowance` unless its table or
+	/// fragment paid for it already, as all but a table of one non-zero size do.
+	///
+	/// An empty sample carries nothing to publish, so whatever its offset says, it is dropped
+	/// before the edit list sees it: it opens no presentation or group and anchors no clock. Its
+	/// table or fragment paid for it.
 	fn pull(&mut self, allowance: &mut Allowance) -> Result<bool> {
 		let Some(raw) = self.declared.next(None)? else {
 			return Ok(false);
 		};
+		if raw.size == 0 {
+			return Ok(true);
+		}
 		let queued = self.samples.len();
-		match self.presenter.present(raw, &mut NonEmpty(&mut self.samples))? {
+		match self.presenter.present(raw, &mut self.samples)? {
 			Presented::Ended => {
 				// Nothing listed later presents, so a long fragmented stream holds none of it.
 				self.declared.clear();
@@ -215,18 +221,6 @@ impl Output {
 			.iter()
 			.filter_map(|sample| sample.timestamp(timescale).ok())
 			.reduce(|a, b| if at_or_before(a, b) { a } else { b })
-	}
-}
-
-/// Queues the samples a [`Presenter`] presents that hold bytes.
-///
-/// An empty sample carries nothing to publish, so whatever its offset says, it opens no group and
-/// anchors no clock.
-struct NonEmpty<'a>(&'a mut VecDeque<Sample>);
-
-impl Extend<Sample> for NonEmpty<'_> {
-	fn extend<I: IntoIterator<Item = Sample>>(&mut self, samples: I) {
-		self.0.extend(samples.into_iter().filter(|sample| sample.size > 0));
 	}
 }
 
@@ -1812,6 +1806,26 @@ mod tests {
 		assert_eq!(tracks[0].len(), 9);
 		assert_eq!(groups(&mut tracks[0]), [0]);
 		assert_eq!(groups(&mut tracks[1]), [0]);
+	}
+
+	/// An empty first keyframe doesn't open the presentation, so the picture decoding after it is
+	/// skipped as before any keyframe, and the next keyframe publishes.
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_first_keyframe_waits_for_the_next() {
+		use super::super::index::tests::video;
+
+		let mut tables = stbl(3);
+		tables.stsz.samples = mp4_atom::StszSamples::Different {
+			sizes: vec![0, SIZE, SIZE],
+		};
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 3] });
+		let mut data = mdat(2);
+		video(moov(tables, Vec::new())).encode(&mut data).unwrap();
+
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(tracks[0].len(), 1);
+		let only = tracks[0][0].0;
+		assert_eq!(groups(&mut tracks[0]), [only]);
 	}
 
 	/// An empty sample pointing at the end of a final `free` box, as the reader accepts, doesn't
