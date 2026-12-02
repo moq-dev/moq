@@ -305,9 +305,7 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/ques
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ the two remaining lite-07 proof families ([cache-gap-soundness](/quest/m2/lite07-wire-invariants/cache-gap-soundness.md), [range-accounting](/quest/m2/lite07-wire-invariants/range-accounting.md)) keep gating the freeze, and only a counterexample that needs a lite-07 wire change blocks it (implementation fixes go to m3), since this area changed the wire on 2026-12-02 ([moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307)'s history-floor start) and [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) may need another; #10346 is settled before the freeze. The release reviews that need no frozen wire (api-review, feature-review, feature-flags) start now instead of after m2 (rejected: keeping every release review behind m2; moving the proofs to m4 and freezing without them).
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) (a lite-07 reader that widens its max receives recovered groups outside the new budget) is settled before the freeze: either the issue is closed by a fix that landed, or this Plan records whether its fix needs a lite-07 wire change (if it does, its m2 fix quest is added to this quest's Required before this item clears; if not, the fix is an m3 quest and the Plan says so). Check the issue's closing PR or that record, since a duplicate closure alone does not settle it.
+Decided 2026-12-02 (maintainer, `/quest-import` pre-`0.22.0` triage): ✅ [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) needs no `moq-lite-07` wire change: `Joined(start, 0, max_age)` with `Position(end, 0)` `End` is already valid on the lite-07 wire and combines with a local arrival-order staleness hold in [widened-recovery-max-age](/quest/m3/widened-recovery-max-age.md) (`m3`), clearing this quest's `#10346` wait (rejected: blocking freeze on a wire change).
 
 ## Required
 
