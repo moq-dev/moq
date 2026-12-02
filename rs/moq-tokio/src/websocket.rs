@@ -1731,7 +1731,7 @@ mod idle_timeout_tests {
 		sent.load(std::sync::atomic::Ordering::Relaxed) - before
 	}
 
-	/// With the idle timeout off on both ends, a quiet session sends nothing at all, on every
+	/// With the idle timeout off on both ends and no PING interval, a quiet session sends nothing at all, on every
 	/// QMux version: no QX_PING, RTT probe, or WebSocket Ping. The default keeps probing.
 	#[tokio::test(start_paused = true)]
 	async fn an_idle_timeout_off_leaves_a_quiet_session_silent() {
