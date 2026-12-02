@@ -36,7 +36,8 @@ Decided 2026-12-01 (maintainer, /quest-import of
   m3 for the next breaking release; keeping the old signatures as shims). It
   stays at this m3 path while its branch claims it, so the
   [cut](/quest/m3/release/cut.md) requires it directly; `quest mv` it to m2 if
-  the claim is released first. Record the break in `MIGRATE.md`.
+  the claim is released first. Put the migration note in the PR's Impact
+  section; the release cut writes it into `MIGRATE.md`.
 
 Resume from branch `quest/m3/hls-server-lifecycle` (closed draft
 [moq-dev/moq#10135](https://github.com/moq-dev/moq/pull/10135)), which

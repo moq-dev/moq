@@ -8,7 +8,7 @@ grouped into milestones ordered by priority.
 ## Plan
 
 m0 holds what blocks every release: broken CI and Nightly, the regressions
-and flakes they find, and any fix that cannot wait for its milestone, breaking
+and flakes they find in suites the release checks run, and any fix that cannot wait for its milestone, breaking
 or not. Porting a fix onto `release` is release work, not a blocker: the fix
 lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
 it never holds the backport it describes.

@@ -30,7 +30,9 @@ children for the causes nothing owned.
 
 This README's own work, after the children:
 
-- Confirm a scheduled run on `main` passes; never dispatch Nightly. A
+- Confirm the latest executed result of each release-check member on `main`
+  passes; a batch that skipped a member leaves its earlier result standing, and
+  signal-only suites need not pass. Never dispatch Nightly. A
   triage counts a cancelled job as failed: a workload that overruns fails at
   its step's timeout, so a job cancelled at its own timeout hung outside it. Failures
   already owned elsewhere stay there: the
