@@ -159,6 +159,26 @@ test("<moq-sync> reflects its delay and cap to its attributes, however they are 
 	group.close();
 });
 
+test("<moq-sync> keeps refused markup visible until it is corrected", async () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
+		connectedCallback(): void;
+		getAttribute(name: string): string | null;
+		setAttribute(name: string, value: string): void;
+		delay: unknown;
+		close(): void;
+	};
+	const group = new MoqSync();
+	group.setAttribute("delay", "instant");
+	expect(() => group.attributeChangedCallback("delay", null, "instant")).toThrow('delay="instant"');
+	group.connectedCallback();
+	await yieldNow();
+	expect(group.getAttribute("delay")).toBe("instant");
+	expect(group.delay).toBe("auto");
+	group.close();
+});
+
 test("<moq-sync> lays out as its children by default, which any page CSS overrides", () => {
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {

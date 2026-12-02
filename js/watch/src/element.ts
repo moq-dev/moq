@@ -889,11 +889,18 @@ export class MoqSync extends HTMLElement {
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof SYNC_OBSERVED)[number], oldValue: string | null, newValue: string | null) {
 		if (this.#reflecting || oldValue === newValue) return;
-		if (name === "delay") this.controls.delay.set(parseGroupDelay(newValue));
-		else if (name === "cap") this.controls.cap.set(parseCap(newValue));
-		else {
-			const exhaustive: never = name;
-			throw new Error(`Invalid attribute: ${exhaustive}`);
+		try {
+			if (name === "delay") this.controls.delay.set(parseGroupDelay(newValue));
+			else if (name === "cap") this.controls.cap.set(parseCap(newValue));
+			else {
+				const exhaustive: never = name;
+				throw new Error(`Invalid attribute: ${exhaustive}`);
+			}
+			this.#refused.delete(name);
+		} catch (err) {
+			// Keep the refused markup visible until it is corrected, as `<moq-watch>` does.
+			this.#refused.add(name);
+			throw err;
 		}
 	}
 
@@ -921,7 +928,10 @@ export class MoqSync extends HTMLElement {
 	// Write a property's value back to its attribute, so the markup never shows a stale value that
 	// setting it again would then skip as unchanged.
 	#reflecting = false;
+	// The attributes holding a refused value, which reflection leaves alone.
+	#refused = new Set<(typeof SYNC_OBSERVED)[number]>();
 	#reflect(name: (typeof SYNC_OBSERVED)[number], value: string): void {
+		if (this.#refused.has(name)) return;
 		this.#reflecting = true;
 		try {
 			if (this.getAttribute(name) !== value) this.setAttribute(name, value);
