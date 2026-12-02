@@ -1361,9 +1361,10 @@ pub(super) mod tests {
 			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 		));
 
-		let trimmed = moov(stbl(3), vec![edit(200, Some(0))]);
-		assert_eq!(pts(&index_plain(3, &trimmed).unwrap()), [0, 100]);
-		// The third sample, past the end, lies where the `moov` does.
+		// The second sample ends the edit, so the third is checked walking past its end.
+		let trimmed = moov(stbl(3), vec![edit(100, Some(0))]);
+		assert_eq!(pts(&index_plain(3, &trimmed).unwrap()), [0]);
+		// The third sample lies where the `moov` does.
 		assert!(matches!(
 			index_plain(2, &trimmed),
 			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
