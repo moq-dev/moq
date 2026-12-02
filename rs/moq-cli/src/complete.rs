@@ -368,7 +368,9 @@ mod tests {
 
 	#[test]
 	fn powershell_gets_quoted_values_and_raw_labels() {
-		let mut answer = usage_rs::complete::Completions {
+		use usage_rs::complete::{Candidate, Completions};
+
+		let mut answer = Completions {
 			candidates: vec![
 				Candidate::described(r"C:\Program Files\Mozilla Firefox\firefox.exe", "firefox"),
 				Candidate::new("it's"),
