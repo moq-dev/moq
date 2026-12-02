@@ -576,7 +576,7 @@ New children (outside m0, by the questline's routing):
 
 Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
-- `Features (rs features)`: [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
+- `Features (rs features)`: Features finishes inside its job limit ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
 - `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
 - Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
 
