@@ -398,7 +398,8 @@ async fn a_fetch_fills_the_shed_head_of_an_open_group() {
 		archive.object("video", index, vec![entry]).await;
 	}
 
-	let (broadcast, _run) = serve(&archive.store).await;
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
 	let track = broadcast.consume().track("video").unwrap();
 	let mut fetched = timeout(3 * REFRESH, track.fetch_group(1000, None))
 		.await
@@ -414,6 +415,14 @@ async fn a_fetch_fills_the_shed_head_of_an_open_group() {
 		assert_eq!(frame.payload.len(), payload.len());
 	}
 	assert_eq!(fetched.end(), None);
+
+	// A later fill learns that retention removed the head. It reconciles the index without
+	// disturbing the reader that already has those frames.
+	archive.prune("video", 1000).await;
+	let mut missing = track.fetch_group(1000, None).await.unwrap();
+	let missing = timeout(3 * REFRESH, missing.read_frame()).await.unwrap();
+	assert!(missing.is_err());
+	assert_eq!(indexes["video"].lock().unwrap().len(), 4);
 
 	archive.object("video", 5, vec![timed(1, 5..6)]).await;
 	let frame = timeout(3 * REFRESH, fetched.read_frame())
@@ -778,8 +787,17 @@ async fn an_archive_without_markers_stays_open() {
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	let mut group = reader.next_group().await.unwrap().unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());
-	let pending = timeout(30 * REFRESH, group.read_frame()).await;
-	assert!(pending.is_err(), "the newest group stays open");
+	let track = broadcast.consume().track("video").unwrap();
+	let mut fetched = track.fetch_group(group.start, None).await.unwrap();
+	assert!(fetched.read_frame().await.unwrap().is_some());
+	assert!(
+		timeout(30 * REFRESH, group.read_frame()).await.is_err(),
+		"the newest group stays open"
+	);
+	assert!(
+		timeout(30 * REFRESH, fetched.read_frame()).await.is_err(),
+		"a fetch also follows the open group"
+	);
 }
 
 /// Closing the broadcast ends a followed archive and cancels the tracks it still served live,

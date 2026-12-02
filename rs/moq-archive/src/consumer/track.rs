@@ -27,11 +27,11 @@ pub(super) struct Live {
 }
 
 /// How far a live feed got.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) enum Reach {
 	#[default]
 	Waiting,
-	Open(Position),
+	Open(u64, kio::Consumer<Progress>),
 	Closed(u64),
 	Ended,
 }
@@ -40,8 +40,7 @@ impl Reach {
 	/// One past the newest group fed, once it starts.
 	fn next(&self) -> Option<u64> {
 		match *self {
-			Self::Open(at) => Some(at.group + 1),
-			Self::Closed(sequence) => Some(sequence + 1),
+			Self::Open(sequence, _) | Self::Closed(sequence) => Some(sequence + 1),
 			Self::Waiting | Self::Ended => None,
 		}
 	}
@@ -50,17 +49,32 @@ impl Reach {
 	fn settled(&self, sequence: u64) -> bool {
 		match *self {
 			Self::Waiting => false,
-			Self::Open(at) => sequence < at.group,
+			Self::Open(open, _) => sequence < open,
 			Self::Closed(last) => sequence <= last,
 			Self::Ended => true,
 		}
 	}
 
-	/// Frames written to the open group, if this is that group.
-	fn written(&self, sequence: u64) -> Option<u64> {
-		match *self {
-			Self::Open(at) if at.group == sequence => Some(at.frame),
+	/// A live copy that already wrote the requested frame.
+	fn supplying(&self, sequence: u64, frame: u64) -> Option<&kio::Consumer<Progress>> {
+		match self {
+			Self::Open(open, progress) if *open == sequence && progress.read().frames() > frame => Some(progress),
 			_ => None,
+		}
+	}
+}
+
+/// The live group's cursor survives in fills that started while it was open.
+#[derive(Clone, Copy)]
+pub(super) enum Progress {
+	Open(u64),
+	Closed { frames: u64, end: Option<u64> },
+}
+
+impl Progress {
+	fn frames(self) -> u64 {
+		match self {
+			Self::Open(frames) | Self::Closed { frames, .. } => frames,
 		}
 	}
 }
@@ -76,15 +90,15 @@ struct Open {
 enum Feed {
 	/// Its frame 0, which creates the group, has yet to be read.
 	Unopened,
-	Open(group::Producer),
+	Open(group::Producer, kio::Producer<Progress>),
 	/// Refused, its head pruned or its stored timestamps unusable, so the rest of it is skipped.
 	Refused,
 }
 
 impl Feed {
-	fn take(&mut self) -> Option<group::Producer> {
+	fn take(&mut self) -> Option<(group::Producer, kio::Producer<Progress>)> {
 		match std::mem::replace(self, Self::Refused) {
-			Self::Open(group) => Some(group),
+			Self::Open(group, progress) => Some((group, progress)),
 			Self::Unopened | Self::Refused => None,
 		}
 	}
@@ -139,9 +153,11 @@ impl Live {
 			&& let Ok(mut reach) = self.reach.write()
 		{
 			*reach = match &self.open {
-				Some(open) if matches!(open.feed, Feed::Open(_)) => {
-					Reach::Open(Position::new(open.sequence, open.next))
-				}
+				Some(Open {
+					sequence,
+					feed: Feed::Open(_, progress),
+					..
+				}) => Reach::Open(*sequence, progress.consume()),
 				_ => Reach::Closed(next - 1),
 			};
 		}
@@ -202,28 +218,39 @@ impl Live {
 					open.feed = Feed::Refused;
 				}
 				Feed::Unopened => {
-					open.feed =
-						Feed::Open(requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+					let group = requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+					open.feed = Feed::Open(group, kio::Producer::new(Progress::Open(0)));
 				}
-				Feed::Open(group) if decreases(timestamp, group.latest()) => {
+				Feed::Open(group, _) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					// Given up for now: a reader still owed it asks a fill, which refuses it.
-					if let Some(group) = open.feed.take() {
+					if let Some((group, _)) = open.feed.take() {
 						group.abort();
 					}
 				}
-				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
+				Feed::Open(group, _) => {
+					group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?
+				}
 			}
 		}
 		if let Some(end) = entry.end {
 			self.close(Some(end))?;
+		} else if let Feed::Open(_, progress) = &open.feed
+			&& let Ok(mut progress) = progress.write()
+		{
+			*progress = Progress::Open(open.next);
 		}
 		Ok(())
 	}
 
 	fn close(&mut self, end: Option<u64>) -> Result<()> {
-		if let Some(group) = self.open.take().and_then(|mut open| open.feed.take()) {
+		if let Some(mut open) = self.open.take()
+			&& let Some((group, progress)) = open.feed.take()
+		{
 			finish(group, end)?;
+			if let Ok(mut progress) = progress.write() {
+				*progress = Progress::Closed { frames: open.next, end };
+			}
 		}
 		Ok(())
 	}
@@ -344,7 +371,8 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 	for (start, path) in around {
 		let object = match load(shared, index, start, &path, timed).await {
 			Ok(object) => object,
-			Err(ended) => return ended,
+			Err(Read::Missing) => return Search::Pruned,
+			Err(Read::Failed) => return Search::Failed,
 		};
 		let found = object
 			.entries
@@ -361,25 +389,30 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 	Search::None
 }
 
-/// The object a search reads, or how the search ends without it.
+enum Read {
+	Missing,
+	Failed,
+}
+
+/// Read an indexed object, reconciling the listing if retention deleted it.
 async fn load<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	start: Start,
 	path: &object_store::path::Path,
 	timed: bool,
-) -> std::result::Result<Arc<Object>, Search> {
+) -> std::result::Result<Arc<Object>, Read> {
 	let err = match super::object(shared, path, start, timed).await {
 		Ok(object) => return Ok(object),
 		// Pruned since it was listed.
 		Err(Error::NotFound(_)) => match index::pruned(shared.store.inner(), index, start).await {
-			Ok(()) => return Err(Search::Pruned),
+			Ok(()) => return Err(Read::Missing),
 			Err(err) => err,
 		},
 		Err(err) => err,
 	};
-	tracing::warn!(%path, %err, "archived object is unavailable for a time lookup");
-	Err(Search::Failed)
+	tracing::warn!(%path, %err, "archived object is unavailable");
+	Err(Read::Failed)
 }
 
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of
@@ -399,11 +432,13 @@ async fn serve_group<S: ObjectStore>(
 	loop {
 		// A refresh indexes objects before the live feed sees them. Let the live feed start
 		// the group before accepting an open copy, and take a fresh index after it settles.
-		let state = *reach.read();
-		if state.written(sequence).is_some_and(|written| frame < written) {
-			return serve_open(shared, index, reach, fill, key, sequence, frame).await;
+		let (settled, progress) = {
+			let state = reach.read();
+			(state.settled(sequence), state.supplying(sequence, frame).cloned())
+		};
+		if let Some(progress) = progress {
+			return serve_open(shared, index, &progress, fill, key, sequence, frame).await;
 		}
-		let settled = state.settled(sequence);
 		if serve_stored(shared, index, fill, key, sequence, settled).await {
 			return true;
 		}
@@ -411,7 +446,7 @@ async fn serve_group<S: ObjectStore>(
 			return false;
 		}
 		let waiting = reach.wait(|state| {
-			let available = state.settled(sequence) || state.written(sequence).is_some_and(|written| frame < written);
+			let available = state.settled(sequence) || state.supplying(sequence, frame).is_some();
 			available.then_some(()).map_or(Poll::Pending, Poll::Ready)
 		});
 		match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
@@ -425,24 +460,28 @@ async fn serve_group<S: ObjectStore>(
 async fn serve_open<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
-	reach: &kio::Consumer<Reach>,
+	progress: &kio::Consumer<Progress>,
 	fill: &FillGroups,
 	key: u64,
 	sequence: u64,
 	frame: u64,
 ) -> bool {
 	let first = read_chunk(shared, index, sequence, frame);
-	let Either::Right((chunk, _)) = future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await
-	else {
-		return true;
-	};
-	let (first, chunk) = match chunk.and_then(|mut chunk| Ok((chunk.frames.next().ok_or(Error::Table)?, chunk))) {
-		Ok(first) => first,
-		Err(err) => {
-			tracing::warn!(sequence, %err, "archived frames are unavailable");
+	let mut frames = match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await {
+		Either::Left(_) => return true,
+		Either::Right((Ok(frames), _)) => frames,
+		Either::Right((Err(Read::Missing), _)) => {
+			fill.drop_groups(key..key + 1);
+			return true;
+		}
+		Either::Right((Err(Read::Failed), _)) => {
 			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
 			return true;
 		}
+	};
+	let Some(first) = frames.next() else {
+		fill.drop_groups(key..key + 1);
+		return true;
 	};
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
 		return true;
@@ -460,7 +499,7 @@ async fn serve_open<S: ObjectStore>(
 		fill.unwanted(key).await;
 		while let Ok(true) = demand.wanted_changed().await {}
 	};
-	let replay = replay_open(shared, index, reach, &mut producer, chunk);
+	let replay = replay_open(shared, index, progress, &mut producer, frames);
 	let result = match future::select(std::pin::pin!(unwanted), std::pin::pin!(replay)).await {
 		Either::Left(_) => None,
 		Either::Right((result, _)) => Some(result),
@@ -481,13 +520,13 @@ async fn serve_open<S: ObjectStore>(
 async fn replay_open<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
-	reach: &kio::Consumer<Reach>,
+	progress: &kio::Consumer<Progress>,
 	producer: &mut group::Producer,
-	mut chunk: Chunk,
+	mut frames: std::vec::IntoIter<Frame>,
 ) -> Result<Option<u64>> {
 	let sequence = producer.start;
 	loop {
-		for frame in chunk.frames {
+		for frame in frames {
 			let frame = media(producer, frame)?;
 			let info = moq_net::frame::Info {
 				size: frame.payload.len() as u64,
@@ -496,36 +535,29 @@ async fn replay_open<S: ObjectStore>(
 			producer.ready(&info).await;
 			producer.write_frame(frame)?;
 		}
-		if chunk.end.is_some() {
-			return Ok(chunk.end);
-		}
 		let next = producer.frame_count() as u64;
-		let settled = reach
-			.wait(|state| {
-				if state.settled(sequence) {
-					Poll::Ready(true)
-				} else if state.written(sequence).is_some_and(|written| next < written) {
-					Poll::Ready(false)
-				} else {
-					Poll::Pending
-				}
+		let state = progress
+			.wait(|state| match **state {
+				Progress::Open(frames) if frames <= next => Poll::Pending,
+				state => Poll::Ready(state),
 			})
 			.await
 			.map_err(|_| moq_net::Error::Dropped)?;
-		chunk = read_chunk(shared, index, sequence, next).await?;
-		if chunk.frames.len() == 0 {
-			return if settled || chunk.end.is_some() {
-				Ok(chunk.end)
-			} else {
-				Err(Error::Table)
-			};
+		if let Progress::Closed { frames, end } = state
+			&& next == frames
+		{
+			return Ok(end);
+		}
+		frames = read_chunk(shared, index, sequence, next)
+			.await
+			.map_err(|read| match read {
+				Read::Missing => moq_net::Error::from(moq_net::StreamError::NotFound),
+				Read::Failed => moq_net::Error::from(moq_net::StreamError::Internal),
+			})?;
+		if frames.len() == 0 {
+			return Err(moq_net::Error::from(moq_net::StreamError::NotFound).into());
 		}
 	}
-}
-
-struct Chunk {
-	frames: std::vec::IntoIter<Frame>,
-	end: Option<u64>,
 }
 
 /// Read a single object's remaining frames, so a slow rider holds at most one object ahead.
@@ -534,29 +566,26 @@ async fn read_chunk<S: ObjectStore>(
 	index: &Mutex<Index>,
 	sequence: u64,
 	frame: u64,
-) -> Result<Chunk> {
+) -> std::result::Result<std::vec::IntoIter<Frame>, Read> {
 	let (holding, timed) = {
 		let index = index.lock().unwrap();
 		(index.at((sequence, frame)), index.timed())
 	};
-	let (start, path) = holding.ok_or(Error::Table)?;
-	let object = super::object(shared, &path, start, timed).await?;
+	let (start, path) = holding.ok_or(Read::Missing)?;
+	let object = load(shared, index, start, &path, timed).await?;
 	let (entry_index, entry) = object
 		.entries
 		.iter()
 		.enumerate()
 		.find(|(_, entry)| entry.sequence == sequence)
-		.ok_or(Error::Table)?;
+		.ok_or(Read::Missing)?;
 	let start = if entry_index == 0 { object.frame_start } else { 0 };
 	let skip = frame
 		.checked_sub(start)
 		.and_then(|skip| usize::try_from(skip).ok())
-		.ok_or(Error::Table)?;
-	let frames = entry.frames.get(skip..).ok_or(Error::Table)?;
-	Ok(Chunk {
-		frames: Vec::from(frames).into_iter(),
-		end: entry.end,
-	})
+		.ok_or(Read::Missing)?;
+	let frames = entry.frames.get(skip..).ok_or(Read::Missing)?;
+	Ok(Vec::from(frames).into_iter())
 }
 
 fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Frame> {
@@ -771,5 +800,52 @@ fn timestamp(value: Option<u64>, timescale: Option<Timescale>, sequence: u64) ->
 		// A scale-less frame's timestamp is its group's key.
 		(None, None) => Ok(Timestamp::unscaled(sequence)),
 		_ => Err(Error::Timing),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::mock::Mock;
+
+	#[tokio::test(start_paused = true)]
+	async fn a_caught_up_recovery_finishes_after_its_object_is_pruned() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let live = broadcast.create_track("live", track::Info::default()).unwrap();
+		let mut live = Live::new(live.clone(), live.requests());
+		let entry = Entry {
+			sequence: 0,
+			frames: vec![Frame {
+				timestamp: None,
+				payload: "frame".into(),
+			}],
+			end: None,
+		};
+		live.push(
+			&[Arc::new(Object {
+				frame_start: 0,
+				entries: vec![entry],
+			})],
+			0,
+		)
+		.unwrap();
+		let progress = live.reach.read().supplying(0, 0).unwrap().clone();
+		live.close(None).unwrap();
+
+		let track = broadcast.create_track("recovery", track::Info::default()).unwrap();
+		let mut group = track
+			.append_group(moq_net::frame::Frame::new(Timestamp::unscaled(0), "frame"))
+			.unwrap();
+		let shared = Shared {
+			store: crate::Store::new(Mock::memory(), "rec"),
+			cache: quick_cache::sync::Cache::with_weighter(1, 0, super::super::Weight),
+		};
+		let info = Info::new(0, None).unwrap();
+		let index = Mutex::new(Index::new(object_store::path::Path::from("rec/live"), &info).unwrap());
+		let end = replay_open(&shared, &index, &progress, &mut group, Vec::new().into_iter())
+			.await
+			.unwrap();
+		assert_eq!(end, None);
+		finish(group, end).unwrap();
 	}
 }
