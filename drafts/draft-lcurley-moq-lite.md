@@ -294,7 +294,7 @@ A stream from a later `Frame Start` MAY carry no `FRAME` before `GROUP_END`, as 
 A publisher MUST NOT send `GROUP_END` for an unfinished Group, MUST NOT send two Group Streams for the same Group Start on one subscription, and a subscriber treats bytes after `GROUP_END` as a malformed Track.
 
 A publisher that resets a Group Stream after sending its `GROUP` message, toward a peer that negotiated `RESET_STREAM_AT` {{reliable-reset}} over QUIC or QMux, SHOULD send it with a Reliable Size at the end of the `GROUP` message.
-The `GROUP` message then accounts for the Group and the reset ends its readers with its error, so the publisher names it in no `SUBSCRIBE_DROP`.
+The `GROUP` message then accounts for the Group and the reset ends its readers with its error, so the publisher names it in no `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD`.
 A reset after a `GROUP_END` may cut the `GROUP_END`, so the publisher names the starts it accounted for again in `SUBSCRIBE_SKIP`.
 Any other reset may lose the `GROUP` message, since a `RESET_STREAM` lets the peer's transport discard data it has not delivered, even data it acknowledged.
 So a publisher MUST name each Group whose stream it resets without a Reliable Size covering the `GROUP` message, such as toward a peer without `RESET_STREAM_AT`, as it does a Group whose stream it resets before sending the `GROUP` message: in `SUBSCRIBE_SKIP` for a `SKIP` reset, in `SUBSCRIBE_OLD` for an `OLD` reset judged under a finite `Max Age` ({{subscribe-old}}), and in `SUBSCRIBE_DROP` for any other.

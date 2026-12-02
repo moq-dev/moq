@@ -3134,7 +3134,7 @@ export class Subscriber {
 					hooks.loseTrackGroups(entry.track, start, end);
 					error = new NotFound(`group ${start}`);
 				}
-				entry.fills?.refuse(start, end, error);
+				entry.fills?.refuse(start, end, error, true);
 			}
 		}
 	}
@@ -3185,7 +3185,7 @@ export class Subscriber {
 	#skipped(entry: SubscribeEntry, start: bigint, end: bigint): void {
 		entry.tail.account(start, end);
 		// A fill owing them is answered: the source never had them.
-		entry.fills?.refuse(start, end, new NotFound(`group ${start}`));
+		entry.fills?.refuse(start, end, new NotFound(`group ${start}`), false);
 		// A group that arrived was produced after all, so the skip contradicts it: it keeps the
 		// group, and the session goes on, since the draft requires no more.
 		const [cached] = hooks.skipTrackGroups(entry.track, start, end);

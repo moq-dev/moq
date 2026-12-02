@@ -3,7 +3,7 @@
 
 import { type Instant, now, sleepUntil } from "@moq/clock";
 import { type GetPromise, type Getter, race, Signal } from "@moq/signals";
-import { NotFound, StreamCode, toStreamCode } from "../error.ts";
+import { NotFound } from "../error.ts";
 import { fillChanged, wantedRuns } from "../fill.ts";
 import { hooks, insertRun, type Run, removeRun, runGaps, subtractRuns } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
@@ -181,12 +181,13 @@ export class RangeFills {
 
 	/**
 	 * The subscription will not deliver `[start, end)`: a fill owing one is refused with `error`,
-	 * or recovered once when it was dropped as stale.
+	 * or, when `recover` says another request may still get it (a drop, never a skip), recovered
+	 * once first.
 	 */
-	refuse(start: bigint, end: bigint, error: Error): void {
+	refuse(start: bigint, end: bigint, error: Error, recover: boolean): void {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped before it.
 		for (const run of clip(this.ask.groups, start, end)) {
-			if (toStreamCode(error) === StreamCode.Old) {
+			if (recover) {
 				const done = clip(this.#recovered, run.start, run.end);
 				for (const fresh of runGaps(done, run.start, run.end))
 					insertRun(this.#toRecover, fresh.start, fresh.end);

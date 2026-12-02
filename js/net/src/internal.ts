@@ -1028,8 +1028,8 @@ export const hooks: {
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/**
-	 * The upstream subscription dropped `[start, end)` for itself, as a SUBSCRIBE_DROP other than
-	 * SKIP or a judged OLD says: copies still arriving on it are given up for now, as
+	 * The upstream subscription dropped `[start, end)` for itself, as a lite-07 SUBSCRIBE_DROP
+	 * says: copies still arriving on it are given up for now, as
 	 * `GroupProducer.abort` gives one up, and the keys count as arrived but not cached, so readers
 	 * ask fills, while the track records no drop. Mirrors the Rust `drop_received`; assigned by
 	 * `track.ts`.

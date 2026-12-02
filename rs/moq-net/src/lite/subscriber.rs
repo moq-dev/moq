@@ -16475,8 +16475,7 @@ impl ServeLoop {
 				match serve.subscriber.version.has_skip() {
 					true => {
 						self.serving.drop_received(groups.clone());
-						self.range_fills
-							.refuse(groups, Refusal::passing(crate::StreamError::NotFound));
+						self.range_fills.refuse(groups, Refusal::scoped());
 					}
 					false => {
 						self.serving.give_up(groups.clone(), track::Hole::superseded());
@@ -16496,8 +16495,7 @@ impl ServeLoop {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
 				// A fill owing them is answered: the source never had them.
-				self.range_fills
-					.refuse(groups.clone(), Refusal::passing(crate::StreamError::NotFound));
+				self.range_fills.refuse(groups.clone(), Refusal::skipped());
 				// A group that finished here was produced after all, so the skip contradicts it:
 				// it keeps the group, and the session goes on, since the draft requires no more.
 				let cached = self.serving.skip_received(groups.clone());

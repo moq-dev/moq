@@ -158,7 +158,7 @@ impl RangeFills {
 	}
 
 	/// The subscription will not deliver `groups`: a fill owing one is answered with `refusal`,
-	/// or recovered once when it was dropped as stale.
+	/// or recovered once when the refusal says another request may still get it.
 	pub fn refuse(&mut self, groups: Range<u64>, refusal: Refusal) {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped
 		// before it.
@@ -169,7 +169,7 @@ impl RangeFills {
 			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect();
 		for groups in asked {
-			if refusal.err == StreamError::Old {
+			if refusal.recover {
 				for fresh in self.recovered.gaps(&groups).collect::<Vec<_>>() {
 					self.recover.insert(fresh);
 				}
@@ -584,14 +584,34 @@ pub(super) struct Refusal {
 	/// Whether the source never produced them (a SUBSCRIBE_SKIP), which the fill answers as a
 	/// skip: its readers pass over them rather than losing them.
 	skip: bool,
+	/// Whether a fill that asked for them is recovered once on a request of its own before
+	/// being answered: only a drop scoped to the subscription that refused it.
+	recover: bool,
 }
 
 impl Refusal {
 	/// The publisher gave the groups up with `err` (a SUBSCRIBE_DROP, or an end before them):
-	/// lost only when it never had them.
+	/// lost only when it never had them, and recovered when it judged them stale.
 	pub(super) fn dropped(err: StreamError) -> Self {
 		let lost = err == StreamError::NotFound;
-		Self { err, lost, skip: false }
+		let recover = err == StreamError::Old;
+		Self {
+			err,
+			lost,
+			skip: false,
+			recover,
+		}
+	}
+
+	/// A lite-07 SUBSCRIBE_DROP: this subscription's alone, so a fill that asked for them is
+	/// recovered, and otherwise answered for now.
+	pub(super) fn scoped() -> Self {
+		Self {
+			err: StreamError::NotFound,
+			lost: false,
+			skip: false,
+			recover: true,
+		}
 	}
 
 	/// Not delivered on this subscription, which says nothing of the source.
@@ -600,6 +620,7 @@ impl Refusal {
 			err,
 			lost: false,
 			skip: false,
+			recover: false,
 		}
 	}
 
@@ -609,6 +630,7 @@ impl Refusal {
 			err: StreamError::NotFound,
 			lost: false,
 			skip: true,
+			recover: false,
 		}
 	}
 
@@ -1151,6 +1173,31 @@ mod tests {
 		fills.refuse(5..6, Refusal::dropped(StreamError::NotFound));
 		assert_eq!(fills.refused.get(&5), Some(&Refusal::dropped(StreamError::NotFound)));
 		assert!(fills.refused.get(&5).unwrap().lost, "the publisher never had it");
+	}
+
+	/// A lite-07 drop is this subscription's alone, so groups a fill asked for are recovered
+	/// once, as a stale drop's are, and a second drop answers them without recording a loss.
+	#[test]
+	#[expect(clippy::single_range_in_vec_init, reason = "the recovered runs are a list, here one")]
+	fn a_scoped_drop_is_recovered_once() {
+		let mut fills = RangeFills::default();
+		fills.ask.groups.insert(2..6);
+		fills.refuse(3..5, Refusal::scoped());
+		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [3..5]);
+		assert!(fills.refused.is_empty(), "recovered, not refused");
+
+		fills.recovered.insert(3..5);
+		fills.recover = Default::default();
+		fills.refuse(3..5, Refusal::scoped());
+		assert!(fills.recover.is_empty(), "recovered once already");
+		let refusal = fills.refused.get(&3).expect("answered");
+		assert!(!refusal.lost, "a scoped drop is never a loss");
+
+		// A skip is never recovered: the source never had the groups.
+		fills.refused = Default::default();
+		fills.refuse(5..6, Refusal::skipped());
+		assert!(fills.recover.is_empty());
+		assert_eq!(fills.refused.get(&5), Some(&Refusal::skipped()));
 	}
 
 	/// A refusal stands while a held fill covers its groups, and ends with them, so a later
