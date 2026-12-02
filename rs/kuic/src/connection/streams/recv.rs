@@ -1,10 +1,6 @@
 //! Incoming streams: their handles, leases, and errors.
 
 use std::collections::hash_map;
-#[cfg(test)]
-use std::collections::hash_map::Entry;
-#[cfg(test)]
-use std::mem;
 use std::{io, task::Poll};
 
 use thiserror::Error;
@@ -14,8 +10,6 @@ use super::lease::Leased;
 use super::state::get_or_insert_recv;
 use super::{Retransmits, StreamId, StreamsState};
 use crate::connection::assembler::Assembler;
-#[cfg(test)]
-use crate::connection::assembler::Chunk;
 use crate::connection::waits::Wait;
 use crate::{TransportError, VarInt, frame};
 
@@ -32,12 +26,6 @@ pub struct Stream<'a> {
 }
 
 impl Stream<'_> {
-	/// Read the stream's next contiguous bytes without copying.
-	#[cfg(test)]
-	pub(crate) fn read(&mut self) -> Result<Chunks<'_>, Error> {
-		Chunks::new(self.id, self.state, self.pending)
-	}
-
 	/// Stop accepting data on the given receive stream
 	///
 	/// Discards unread and leased data, returning its credit, and notifies the peer to stop
@@ -482,176 +470,6 @@ impl Recv {
 
 		Ok(new_bytes)
 	}
-}
-
-/// Chunks returned from [`Stream::read()`].
-///
-/// ### Note: Finalization Needed
-/// Bytes read from the stream are not released from the receive window until
-/// either [`Self::finalize()`] is called, or this type is dropped. Returning credit wakes
-/// the connection's transmit waiter when the peer needs an update.
-///
-/// If this type is leaked, the stream will remain blocked on the remote peer until
-/// another read from the stream is done.
-#[cfg(test)]
-pub(crate) struct Chunks<'a> {
-	id: StreamId,
-	streams: &'a mut StreamsState,
-	pending: &'a mut Retransmits,
-	state: ChunksState,
-	read: u64,
-}
-
-#[cfg(test)]
-impl<'a> Chunks<'a> {
-	pub(super) fn new(
-		id: StreamId,
-		streams: &'a mut StreamsState,
-		pending: &'a mut Retransmits,
-	) -> Result<Self, Error> {
-		let mut entry = match streams.recv.entry(id) {
-			Entry::Occupied(entry) => entry,
-			Entry::Vacant(_) => return Err(Error::Closed),
-		};
-
-		let recv = get_or_insert_recv(entry.get_mut(), streams.initial_stream_receive_window);
-		if recv.reader != Reader::Reading {
-			return Err(Error::Closed);
-		}
-		let recv = entry.remove().unwrap(); // initialized above
-		Ok(Self {
-			id,
-			streams,
-			pending,
-			state: ChunksState::Readable(recv),
-			read: 0,
-		})
-	}
-
-	/// The next contiguous chunk of at most `max_length` bytes, or `None` once the stream finished
-	///
-	/// Pending registers `waiter` until data, a FIN, or a reset arrives. A finished stream whose
-	/// leased bytes are not all read stays pending rather than finish without them. Fails with
-	/// [`Error::Reset`] once the bytes a reset still delivers are read. Data that arrived stays
-	/// readable after the connection is lost, and only then does this fail with
-	/// [`Error::ConnectionLost`]. Call [`Self::finalize()`] when done.
-	pub fn poll_next(&mut self, waiter: &kio::Waiter, max_length: usize) -> Poll<Result<Option<Chunk>, Error>> {
-		let rs = match &mut self.state {
-			ChunksState::Readable(rs) => rs,
-			ChunksState::Finished => return Poll::Ready(Ok(None)),
-			ChunksState::Finalized => panic!("must not call poll_next() after finalize()"),
-		};
-
-		if let Some(chunk) = rs.assembler.read(max_length) {
-			self.read += chunk.bytes.len() as u64;
-			return Poll::Ready(Ok(Some(chunk)));
-		}
-
-		match rs.state {
-			// The data below the Reliable Size is still in flight.
-			RecvState::ResetRecvd { reliable_size, .. } if rs.assembler.unread_before(reliable_size) > 0 => {}
-			// The stream stays until `received_reset` reports the code, or a stop.
-			RecvState::ResetRecvd { .. } => return Poll::Ready(Err(Error::Reset)),
-			// Leased bytes left the assembler unread, so the end is not reached until they are
-			// read: freeing the stream now would discard them.
-			RecvState::Recv { size }
-				if size == Some(rs.end) && rs.assembler.bytes_read() == rs.end && !rs.lease.has_unread() =>
-			{
-				let ChunksState::Readable(recv) = mem::replace(&mut self.state, ChunksState::Finished) else {
-					unreachable!("matched Readable above");
-				};
-				self.pending.max_data |= self.streams.stream_recv_freed(self.id, recv);
-				return Poll::Ready(Ok(None));
-			}
-			RecvState::Recv { .. } => {}
-		}
-
-		// Nothing changes while this `Chunks` borrows the stream, so a retry finds the same.
-		if self.streams.waits.lost().is_some() {
-			return Poll::Ready(Err(Error::ConnectionLost));
-		}
-		self.streams.waits.register(self.id, Wait::Read, waiter);
-		Poll::Pending
-	}
-
-	/// [`Self::poll_next`] without waiting, for tests and the fuzz target.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn try_next(&mut self, max_length: usize) -> Poll<Result<Option<Chunk>, Error>> {
-		self.poll_next(&kio::Waiter::noop(), max_length)
-	}
-
-	/// [`Self::try_next`] when something must be ready, for tests.
-	///
-	/// # Panics
-	/// - when nothing has arrived
-	#[cfg(test)]
-	pub(crate) fn next(&mut self, max_length: usize) -> Result<Option<Chunk>, Error> {
-		match self.try_next(max_length) {
-			Poll::Ready(result) => result,
-			Poll::Pending => panic!("nothing to read"),
-		}
-	}
-
-	/// Mark the read data as consumed from the stream.
-	///
-	/// The number of read bytes will be released from the receive window,
-	/// allowing the remote peer to send more data if it was previously blocked.
-	///
-	pub fn finalize(mut self) {
-		self.finalize_inner();
-	}
-
-	fn finalize_inner(&mut self) {
-		let state = mem::replace(&mut self.state, ChunksState::Finalized);
-		if let ChunksState::Finalized = state {
-			// Noop on repeated calls
-			return;
-		}
-
-		// We issue additional stream ID credit after the application is notified that a previously
-		// open stream has finished or been reset and we've therefore disposed of its state, as
-		// recorded by `stream_freed` calls in `next`.
-		let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
-
-		// If the stream hasn't finished, we may need to issue stream-level flow control credit
-		if let ChunksState::Readable(rs) = state {
-			let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
-			should_transmit |= max_stream_data;
-			if max_stream_data {
-				self.pending.max_stream_data.insert(self.id);
-			}
-			// Return the stream to storage for future use
-			self.streams.recv.insert(self.id, Some(rs));
-		}
-
-		// Issue connection-level flow control credit for any data we read regardless of state
-		let max_data = self.streams.add_read_credits(self.read);
-		self.pending.max_data |= max_data;
-		should_transmit |= max_data;
-		// The credit may only have paid a shrunk window's debt, and the leasing readers that
-		// would rerun the stuck pass may all be waiting on this read.
-		if let Some(max_data) = self.streams.evict_if_stuck() {
-			self.pending.max_data |= max_data;
-			should_transmit = true;
-		}
-		if should_transmit {
-			self.streams.waits.wake_transmit();
-		}
-	}
-}
-
-#[cfg(test)]
-impl Drop for Chunks<'_> {
-	fn drop(&mut self) {
-		self.finalize_inner();
-	}
-}
-
-#[cfg(test)]
-enum ChunksState {
-	Readable(Box<Recv>),
-	Finished,
-	Finalized,
 }
 
 /// Why a read or lease failed

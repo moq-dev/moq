@@ -73,12 +73,6 @@ impl Leased {
 		matches!(self.end, Some(End::Fin))
 	}
 
-	/// Whether the lease holds bytes a chunk read cannot access.
-	#[cfg(test)]
-	pub(super) fn has_unread(&self) -> bool {
-		self.len > 0 || self.out
-	}
-
 	/// The number of leased bytes not out in a [`Lease`].
 	#[cfg(test)]
 	pub(super) fn len(&self) -> usize {
@@ -182,7 +176,7 @@ impl Leased {
 		self.filled = true;
 		let mut read = Vec::new();
 		while let Some(chunk) = assembler.read(usize::MAX) {
-			read.push(chunk.bytes);
+			read.push(chunk);
 		}
 		let len = self.len;
 		self.extend(&read);

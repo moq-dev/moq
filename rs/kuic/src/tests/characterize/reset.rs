@@ -84,7 +84,7 @@ fn received_reset_on_closed_streams() {
 
 /// A plain RESET_STREAM discards whatever the reader has not read yet, delivered or not
 #[test]
-fn chunks_end_in_reset() {
+fn partial_read_ends_in_reset() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected();
 	let s = open(&mut pair, client_ch, server_ch, b"hello");
@@ -92,27 +92,25 @@ fn chunks_end_in_reset() {
 	// Part of the stream is read before the reset arrives
 	{
 		let mut recv = pair.server_recv(server_ch, s);
-		let mut chunks = recv.read().unwrap();
-		assert_eq!(chunks.next(2).unwrap().unwrap().bytes, &b"he"[..]);
-		chunks.finalize();
+		let mut chunks = recv.test_reader();
+		assert_eq!(chunks.next(2).unwrap().unwrap(), &b"he"[..]);
 	}
 	pair.client_send(client_ch, s).reset(CODE).unwrap();
 	pair.drive();
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-	// The end repeats, even after the chunks are finalized
+	// The end repeats until the reader asks for the reset code.
 	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-	chunks.finalize();
-	assert_eq!(recv.read().unwrap().next(usize::MAX), Err(recv::Error::Reset));
+	assert_eq!(recv.test_reader().next(usize::MAX), Err(recv::Error::Reset));
 	// Until the code is asked for, which frees the stream
 	assert_eq!(recv.received_reset(), Ok(Some(CODE)));
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 }
 
 #[test]
-fn chunks_end_in_finished() {
+fn read_ends_in_finished() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected();
 	let s = open(&mut pair, client_ch, server_ch, b"hello");

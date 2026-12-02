@@ -2442,11 +2442,12 @@ mod tests {
 			pending: &mut pending,
 		};
 
-		let mut chunks = recv.test_reader();
-		assert_eq!(chunks.next(MESSAGE_SIZE).unwrap().unwrap().len(), MESSAGE_SIZE);
-		assert!(chunks.next(0).unwrap().is_none());
+		let mut lease = recv.lease(1).unwrap();
+		assert!(lease.is_fin());
+		assert_eq!(lease.remaining(), MESSAGE_SIZE);
+		lease.advance(MESSAGE_SIZE);
 		assert_eq!(transmit.wakes(), 0);
-
+		recv.release(lease);
 		assert_eq!(transmit.wakes(), 1);
 		assert!(pending.max_stream_id[Dir::Uni as usize]);
 		assert_eq!(client.local_max_data - initial_max, MESSAGE_SIZE as u64);
