@@ -379,7 +379,7 @@ impl Connection {
 	/// always does, and QMux does on the drafts that carry `QX_PING` (01 and later)
 	///
 	/// A probe goes out once the peer has been unheard for the probe interval, the configured
-	/// [`Limits::ping_interval`] if it is shorter than the negotiated idle timeout, else one
+	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout ([`transport::ping_interval`]). The peer turns stale once unheard
 	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
 	/// closes it.

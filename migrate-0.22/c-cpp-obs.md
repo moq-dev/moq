@@ -279,7 +279,7 @@ The advanced **Congestion control** setting (`quic_congestion_control`) stores `
 
 #### The keep-alive interval is the PING interval, and 0 is automatic ([#7449](https://github.com/moq-dev/moq/pull/7449), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. 0 no longer disables pings: it derives the interval from the negotiated idle timeout, and it is the new default instead of 3000. Pings can no longer be turned off; set a positive value for a fixed cadence.
+The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. 0 no longer disables pings: it derives the interval from the effective idle timeout, and it is the new default instead of 3000. Pings can no longer be turned off; set a positive value for a fixed cadence.
 
 #### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 

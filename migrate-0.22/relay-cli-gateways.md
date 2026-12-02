@@ -97,7 +97,7 @@ In Rust, `cluster::Config::{connect_api, connect_api_tls_root}` are `cluster::Co
 
 #### Timeouts say `none` instead of zero ([#9931](https://github.com/moq-dev/moq/pull/9931), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the negotiated idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the effective idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
 
 #### WebSocket and TCP sessions take `quic.idle_timeout` ([#10130](https://github.com/moq-dev/moq/pull/10130))
 

@@ -385,7 +385,7 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
 - `quic::Transport` is `quic::transport::Config`.
 - `idle_timeout` is an `Option<Duration>`; use `None` for no idle timeout, where zero was.
 - `keep_alive` is `limits.ping_interval`. `None` (the default) now derives it from the
-  negotiated idle timeout instead of sending none; zero is refused.
+  effective idle timeout instead of sending none; zero is refused.
 - `max_streams` is `limits.max_streams` (see "QUIC limits are `kuic::Limits`").
 - `quic::Congestion` is removed: `congestion` is an `Arc<dyn kongest::Factory + Send + Sync>`.
   `Congestion::Delay` is `Arc::new(kongest::bbr3::Config::default())`, now the default, and

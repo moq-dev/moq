@@ -129,7 +129,7 @@ pub struct MoqQuicConfig {
 	/// with `idle_timeout` set.
 	#[uniffi(default = false)]
 	pub idle_timeout_unlimited: bool,
-	/// PING interval; 0 is refused. Null derives it from the idle timeout the peers settle on.
+	/// PING interval; 0 is refused. Null derives it from the effective idle timeout.
 	#[uniffi(default = None)]
 	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.

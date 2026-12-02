@@ -140,7 +140,8 @@ wait behind TCP's retransmit backoff.
 
 `ping_interval` is how long a peer may go unheard before a PING probes it, on
 QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
-it unset to derive it from the idle timeout both ends settle on: 3/10 of it, so
+it unset to derive it from the effective idle timeout (the one both ends settle on,
+floored as below): 3/10 of it, so
 3s against the 10s default, and shorter against a peer that advertises a
 shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
 timeout counts as no less than three) and 300ms on QMux. Changing
@@ -149,7 +150,7 @@ timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends n
 behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
 proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
 sooner than the idle timeout, or to learn sooner that a peer went quiet. A
-value no shorter than the negotiated idle timeout could never keep the
+value no shorter than the effective idle timeout could never keep the
 connection up, so the derived interval runs instead.
 
 Raise the receive windows when a fat, long path idles below the link rate: a

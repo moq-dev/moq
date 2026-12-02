@@ -224,7 +224,7 @@ const std::vector<Field> &Fields()
 				   "How long an idle connection survives before it is dropped. 0 never drops it "
 				   "locally. Left at the default, the WebSocket fallback uses 30000."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
-				   "0 derives the interval from the negotiated idle timeout."));
+				   "0 derives the interval from the effective idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
 				   "Batches sends into one syscall. Turn it off if large sends vanish; some "
 				   "NICs and middleboxes mangle segmented packets."));

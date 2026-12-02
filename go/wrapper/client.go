@@ -108,7 +108,7 @@ type QUICConfig struct {
 	// timeout still applies. Refused with IdleTimeout set.
 	IdleTimeoutUnlimited bool
 	// PingInterval is how long the peer may go unheard before a PING probes it.
-	// Nil derives it from the idle timeout both ends settle on, and zero is refused.
+	// Nil derives it from the effective idle timeout, and zero is refused.
 	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool

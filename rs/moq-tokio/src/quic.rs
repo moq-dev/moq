@@ -237,7 +237,7 @@ pub struct Config {
 	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window
 	/// before the idle timeout closes the session, and one under the path's round trip reports
 	/// the peer stale before each probe's answer can arrive. A value no shorter than the
-	/// negotiated idle timeout could never keep the connection up, so the derived interval runs
+	/// effective idle timeout could never keep the connection up, so the derived interval runs
 	/// instead. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
@@ -659,7 +659,7 @@ impl Config {
 	/// here as the default rather than the value that was written.
 	pub fn resolve(&self) -> Resolved {
 		let idle_timeout = self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into);
-		// Unset stays unset: the backend derives it from the negotiated idle timeout.
+		// Unset stays unset: the backend derives it from the effective idle timeout.
 		let ping_interval = self.ping_interval.map(Into::into);
 
 		Resolved {

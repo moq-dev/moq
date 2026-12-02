@@ -187,7 +187,7 @@ local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
 PING interval, segmentation offload, MTU discovery, and qlog traces), and the
 WebSocket fallback race. A PING interval of 0
-uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
+uses the effective idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable

@@ -43,11 +43,11 @@ pub struct Limits {
 	/// Set at construction, it counts the handshake too. A QMux connection ignores it.
 	pub send_rate: Option<Rate>,
 	/// How long the peer may go unheard before a probe goes out, by default derived from the
-	/// negotiated idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
+	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
 	/// a peer went quiet: the peer counts as stale once unheard for twice it. One no shorter than
-	/// the negotiated idle timeout could never keep the connection up, so the derived interval
+	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
 	pub ping_interval: Option<Duration>,
 }

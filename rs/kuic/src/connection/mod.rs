@@ -2752,6 +2752,10 @@ impl<R: Route> Conn<R> {
 			State::Established => {
 				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
 				// probe timeouts, so a peer advertising a tiny idle timeout can't set the probe rate.
+				// Our PTO counts the peer's max_ack_delay while its idle timer counts ours, so a peer
+				// pairing a tiny idle timeout with a far larger max_ack_delay can time out between our
+				// probes. Left as is: only a peer that sends nothing itself is hit, it closes only its own
+				// connection, and RFC 9000 section 10.1.2 leaves keep-alive to the end that wants it.
 				let idle_timeout = self
 					.idle_timeout
 					.map(|timeout| cmp::max(timeout, 3 * self.pto(SpaceId::Data)));

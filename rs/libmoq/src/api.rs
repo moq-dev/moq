@@ -1696,7 +1696,7 @@ pub struct moq_client_config {
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
 	/// The QUIC PING interval in microseconds; zero or absent derives it from
-	/// the idle timeout both ends negotiate, so the defaults leave it absent.
+	/// the effective idle timeout, so the defaults leave it absent.
 	pub quic_ping_interval_us: u64,
 	/// Whether `quic_ping_interval_us` is present.
 	pub has_quic_ping_interval: bool,

@@ -42,7 +42,7 @@ pub struct Config {
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
 	/// stream, an unlimited connection window, 10 MB of unacknowledged outgoing data, and a PING
-	/// interval derived from the negotiated idle timeout.
+	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
 	/// with an upper bound proportional to `receive_window`.
@@ -256,7 +256,7 @@ impl Config {
 /// is 3/10 of it, so a lost PING and its probe land before either peer times out, and it follows
 /// a peer that advertises a shorter timeout than ours. Without an idle timeout it uses the
 /// default idle timeout instead. A configured interval wins, for a NAT binding that lives
-/// shorter than the idle timeout, except one no shorter than the negotiated idle timeout,
+/// shorter than the idle timeout, except one no shorter than the effective idle timeout,
 /// which could never keep the connection up.
 pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
 	// 3/10 leaves a lost PING room for another and its probe retransmits.
