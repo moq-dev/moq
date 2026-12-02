@@ -5,8 +5,8 @@
 System audio works on Windows. App capture stays macOS-only (decided below),
 which `Source::App` already reports as `Unsupported` here. Display and window capture,
 including the cursor, already run on the Windows.Graphics.Capture backend
-(`rs/moq-video/src/capture/wgc/native.rs`), which
-[its own quest](/quest/m3/capture-wgc.md) verifies on real hardware.
+(`rs/moq-video/src/capture/wgc/native.rs`), verified on real hardware
+by `just rs wgc`.
 
 ## Plan
 
@@ -34,7 +34,6 @@ including the cursor, already run on the Windows.Graphics.Capture backend
 
 ## Related
 
-- [Windows.Graphics.Capture](/quest/m3/capture-wgc.md) - display and window capture with the cursor, which this quest no longer owns
 - [A capture listing a picker can draw](/quest/m3/capture-list.md) - lists apps on Windows and gives them the identity an app capture would name
 - [Linux capture parity](/quest/m3/capture-linux.md) - the same gaps, through
   the portal and PipeWire

@@ -20,8 +20,8 @@ quest as related, so they sit in m4 rather than the lab.
   can hang on affected drivers, so run them one at a time.
 - WGC conversion and encode: `wgc_conversion_crops_odd_edges_and_preserves_color`,
   `wgc_conversion_workload`, and
-  `wgc_nv12_encodes_with_matching_color_on_gpu_and_software`. The `wgc_*`
-  capture tests belong to [Windows.Graphics.Capture](/quest/m3/capture-wgc.md).
+  `wgc_nv12_encodes_with_matching_color_on_gpu_and_software`; `just rs wgc`
+  runs them with the `wgc_*` capture tests.
 - Media Foundation encode: `mediafoundation_cpu_rgba`.
   `mediafoundation_camera_texture` needs a camera the host lacks, so it stays
   in the parent quest.

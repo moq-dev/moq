@@ -219,6 +219,12 @@ capture-test *args:
 v4l2:
     just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
 
+# Run the Windows.Graphics.Capture matrix on an interactive Windows desktop with a
+# GPU and a Media Foundation H.264 encoder. It opens, resizes, minimizes, and
+# closes its own test windows and moves the mouse, so leave the desktop alone.
+wgc:
+    just rs test -p moq-video --features capture,openh264 --lib --run-ignored only --test-threads 1 -E 'test(/wgc_/)'
+
 # Compare SHM and GetImage through production capture on the current X11 display.
 x11-bench:
     just rs test --release -p moq-video --no-default-features --features capture -E 'test(x11_capture_workload)' --run-ignored only --no-capture
