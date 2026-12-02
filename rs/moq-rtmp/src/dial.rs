@@ -29,9 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-};
+use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -41,6 +39,7 @@ use tokio::net::TcpStream;
 use crate::Result;
 use crate::flv;
 use crate::server::{Conn, Stream};
+use crate::session::ClientSession;
 use url::Url;
 
 /// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
@@ -527,7 +526,7 @@ impl<S: Stream> Client<S> {
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
 					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code }
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
 					{
 						tracing::debug!(%code, "rtmp play completed by remote");
@@ -570,7 +569,9 @@ impl<S: Stream> Client<S> {
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
 							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code }) if is_status_failure(&code) => {
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, .. })
+								if is_status_failure(&code) =>
+							{
 								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
 							}
 							_ => {}

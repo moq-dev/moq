@@ -275,6 +275,8 @@ module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
+# No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
+module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.sh$'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
@@ -504,6 +506,7 @@ step() {
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
+        check:cargo_patch) run sh/cargo-patch.sh ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
             run python3 sh/coverage-tables.py js/room/verify/README.md

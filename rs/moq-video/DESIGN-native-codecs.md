@@ -394,12 +394,9 @@ accept it, and upstream cros-codecs is unmaintained (no release since June 2025)
 The unblock is [discord/cros-codecs](https://github.com/discord/cros-codecs), an
 actively-maintained fork (Discord ships it for Go Live) that bumps to cros-libva
 0.0.13 *and* hardens the H.264 VAAPI encoder (packed SPS/PPS + slice headers,
-`frame_num`, rate control). We consume it as a git dependency, no fork of our own:
-
-- `cros-codecs = { git = discord/cros-codecs, branch = "discord-0.0.5", features = ["vaapi_dlopen"] }`.
-- `vaapi_dlopen` pulls the cros-libva `dlopen` feature, which lives on
-  discord/cros-libva's `discord-0.0.13` branch, so the root `[patch.crates-io]`
-  points `cros-libva` there. Both git URLs are in `deny.toml`'s `allow-git`.
+`frame_num`, rate control). `rs/moq-vaapi` carries it in tree: a fork of
+discord's cros-libva and cros-codecs with the libva bindings checked in, so the
+build needs no git dependency or `[patch]`.
 
 **dlopen, like NVENC.** `dlopen` makes cros-libva load libva at runtime (no
 `cargo:rustc-link-lib`, no `DT_NEEDED libva.so.2`), so a `--features vaapi` binary

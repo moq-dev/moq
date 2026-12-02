@@ -60,10 +60,6 @@ Public API: `kio` loses `model` (breaking, migration above). Wire: none.
 - kixel-ai/rust2: `kla` is published on crates.io. Check with
   `cargo info kla`.
 
-## Required
-
-- [No Cargo patches](/quest/m3/no-cargo-patch.md) - until `kodecs-rtmp` stops depending on `kio` 0.7, the 0.8 bump this forces would stop the root `[patch]` matching and split the clock
-
 ## Closes
 
 - [#10155](https://github.com/moq-dev/moq/issues/10155)
