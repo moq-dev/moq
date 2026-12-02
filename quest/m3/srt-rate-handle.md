@@ -64,6 +64,10 @@ field that already exists. The egress cap is a field on `moq_srt::Export`,
 which both `Play::accept` and a dial-out `Client::publish` take, never a
 `with_*` setter. Wire: none.
 
+## Closes
+
+- [#10162](https://github.com/moq-dev/moq/issues/10162)
+
 ## Related
 
 - [moq-webrtc pacing](/quest/m3/rtc-pacing.md) - the same pacing and retransmit charging on WHEP

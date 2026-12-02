@@ -1162,9 +1162,9 @@ rec {
       };
       "anyhow" = rec {
         crateName = "anyhow";
-        version = "1.0.104";
+        version = "1.0.105";
         edition = "2021";
-        sha256 = "0w34jjcm02p5g9kvsjr1dvpw0zs2fi7igi6nr414fkm5gz85w2ik";
+        sha256 = "00nrrzik3z7jyc4x4ga1mkhp31j19lfx9yjwkbb86mmqi70k3f9c";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];
@@ -13244,9 +13244,9 @@ rec {
       };
       "hyper" = rec {
         crateName = "hyper";
-        version = "1.12.0";
+        version = "1.13.0";
         edition = "2021";
-        sha256 = "173wg6msakx4lha6hxm9z0i1h3bw34q8fk0x57b7flf9li6k4gic";
+        sha256 = "1wz8fb81xn3b6slcisrjrp46iixs51qmc07yrfzcdx2db3snz712";
         authors = [
           "Sean McArthur <sean@seanmonstar.com>"
         ];
@@ -14503,9 +14503,9 @@ rec {
       };
       "is" = rec {
         crateName = "is";
-        version = "0.12.0";
+        version = "0.12.1";
         edition = "2024";
-        sha256 = "0wvc5pp52qgz2wklvk21bk3di3r2ic763p3sr1lkfv1shna09pbj";
+        sha256 = "005wpz69cdmaknyldb5a99ariav3pg92znrn1h0m4r0avklqy984";
         authors = [
           "Martin Algesten <martin@algesten.se>"
           "Thomas Eizinger <thomas@eizinger.io>"
@@ -20801,7 +20801,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.7.0";
             target =
               { target, features }:
               (
@@ -20931,7 +20931,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.7.0";
           }
           {
             name = "workspace-hack";
@@ -21693,7 +21693,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.7.0";
           }
           {
             name = "webpki-roots";
@@ -22110,7 +22110,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.7.0";
             target = { target, features }: ("linux" == target."os" or null);
           }
         ];
@@ -22549,6 +22549,10 @@ rec {
             packageId = "pipewire";
             optional = true;
             target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
           }
           {
             name = "thiserror";
@@ -39147,7 +39151,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.6.4";
           }
           {
             name = "web-transport-trait";
@@ -39165,7 +39169,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto";
+            packageId = "web-transport-proto 0.6.4";
           }
           {
             name = "web-transport-trait";
@@ -39917,9 +39921,9 @@ rec {
       };
       "rangemap" = rec {
         crateName = "rangemap";
-        version = "1.8.0";
+        version = "1.9.0";
         edition = "2018";
-        sha256 = "0gdaws5kkg3md7z4w7ln4sf3jkz6n3f3xl5pfr6fngvla1dx24d6";
+        sha256 = "025bxbx3c77hj38lgrrrj3gisk9pvzhgss20294641blij63mm7j";
         authors = [
           "Jeff Parsons <jeff@parsons.io>"
         ];
@@ -44503,9 +44507,9 @@ rec {
       };
       "sctp-proto" = rec {
         crateName = "sctp-proto";
-        version = "0.10.8";
+        version = "0.10.9";
         edition = "2024";
-        sha256 = "14fmj1c2waqicbj7vrsps1g9j9r23w9aay57vp5qi84zcipsbb18";
+        sha256 = "08ln024fazvl510mikmxmnlhgnijqyllixzlx984vbfavj2221bg";
         libName = "sctp_proto";
         authors = [
           "Rain Liu <yliu@webrtc.rs>"
@@ -45497,7 +45501,7 @@ rec {
         features = {
         };
       };
-      "sfv" = rec {
+      "sfv 0.15.0" = rec {
         crateName = "sfv";
         version = "0.15.0";
         edition = "2021";
@@ -45509,6 +45513,44 @@ rec {
           {
             name = "base64";
             packageId = "base64 0.22.1";
+          }
+          {
+            name = "indexmap";
+            packageId = "indexmap 2.14.2";
+            optional = true;
+          }
+          {
+            name = "ref-cast";
+            packageId = "ref-cast";
+          }
+        ];
+        features = {
+          "arbitrary" = [
+            "dep:arbitrary"
+            "indexmap?/arbitrary"
+          ];
+          "default" = [ "parsed-types" ];
+          "parsed-types" = [ "dep:indexmap" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "parsed-types"
+        ];
+      };
+      "sfv 0.16.1" = rec {
+        crateName = "sfv";
+        version = "0.16.1";
+        edition = "2024";
+        sha256 = "1ckhwjr0yq7mm4ksspy2apbhhszxlivxdwi80szy2gn88lngilis";
+        authors = [
+          "Tania Batieva <yalyna.ts@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "base64";
+            packageId = "base64 0.23.1";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "indexmap";
@@ -51112,9 +51154,9 @@ rec {
       };
       "usage-rs" = rec {
         crateName = "usage-rs";
-        version = "7.4.0";
+        version = "7.4.1";
         edition = "2024";
-        sha256 = "1fmkyw4bh1yaglw95c3mr9cpvnvx61d2cgwn1ffad7rr81z6rmj5";
+        sha256 = "1hxqh9125phx2x5clifqc1ygkmhskbq8w776c8a51sa5d4xlq72s";
         libName = "usage_rs";
         authors = [
           "Jeff Dickey @jdx"
@@ -53960,7 +54002,7 @@ rec {
           "serde" = [ "dep:serde" ];
         };
       };
-      "web-transport-proto" = rec {
+      "web-transport-proto 0.6.4" = rec {
         crateName = "web-transport-proto";
         version = "0.6.4";
         edition = "2021";
@@ -53980,7 +54022,57 @@ rec {
           }
           {
             name = "sfv";
-            packageId = "sfv";
+            packageId = "sfv 0.15.0";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "io-util" ];
+          }
+          {
+            name = "url";
+            packageId = "url";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "rt"
+              "io-util"
+            ];
+          }
+        ];
+
+      };
+      "web-transport-proto 0.7.0" = rec {
+        crateName = "web-transport-proto";
+        version = "0.7.0";
+        edition = "2021";
+        sha256 = "1i8plybxlmbpmkgq50mw48kh06hn5mzhnwchqz7g52mpib0i8gsd";
+        libName = "web_transport_proto";
+        authors = [
+          "Luke Curley"
+        ];
+        dependencies = [
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "http";
+            packageId = "http";
+          }
+          {
+            name = "sfv";
+            packageId = "sfv 0.16.1";
           }
           {
             name = "thiserror";
@@ -54012,9 +54104,9 @@ rec {
       };
       "web-transport-trait" = rec {
         crateName = "web-transport-trait";
-        version = "0.5.2";
+        version = "0.5.3";
         edition = "2021";
-        sha256 = "1azd0fyqp8k0gy0n84m7z02lv07jgv43ih6i366qx7ic2w1iy8k0";
+        sha256 = "1kln7gfkgj24rxks7xvhxw4x0gl9za66g6aqhb0syzswrzjy9i8m";
         libName = "web_transport_trait";
         authors = [
           "Luke Curley"
@@ -59283,6 +59375,12 @@ rec {
             ];
           }
           {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
+            usesDefaultFeatures = false;
+            features = [ "futures" ];
+          }
+          {
             name = "time";
             packageId = "time";
             features = [
@@ -60766,6 +60864,12 @@ rec {
             ];
           }
           {
+            name = "sync_wrapper";
+            packageId = "sync_wrapper";
+            usesDefaultFeatures = false;
+            features = [ "futures" ];
+          }
+          {
             name = "time";
             packageId = "time";
             features = [
@@ -61915,9 +62019,9 @@ rec {
       };
       "xxhash-rust" = rec {
         crateName = "xxhash-rust";
-        version = "0.8.19";
+        version = "0.8.21";
         edition = "2018";
-        sha256 = "1xvsfnqr67nkji3dczj3m8l4n9pz9fwc7maj7hwnlj321f9jn2jm";
+        sha256 = "1mgs121s7ji96jgqb39pzj55g4ni1a203v311p0bqgjjpcyi5pj0";
         libName = "xxhash_rust";
         authors = [
           "Douman <douman@gmx.se>"
@@ -62050,9 +62154,9 @@ rec {
       };
       "yuv" = rec {
         crateName = "yuv";
-        version = "0.8.20";
+        version = "0.8.21";
         edition = "2021";
-        sha256 = "01y6c8f95r44xqcinxbxmdjmqdlv0d4dilkkk0r39c67mhg9s41x";
+        sha256 = "04l1a56xri05hx3c827mk8ih8dgf7pfxykggisznjrjkzdc5h562";
         authors = [
           "Radzivon Bartoshyk"
         ];
@@ -62396,9 +62500,9 @@ rec {
       };
       "zerocopy" = rec {
         crateName = "zerocopy";
-        version = "0.8.64";
+        version = "0.8.65";
         edition = "2021";
-        sha256 = "0r88gv6d4ga8j0iy73flfqxrvymxmr80aqrw1w04pil30c3g6hzd";
+        sha256 = "1xdg4mymvj1fkszc4ks2fx6926qfiz1g7vbb7bjnzkbrz1sqmg1j";
         dependencies = [
           {
             name = "zerocopy-derive";
@@ -62437,9 +62541,9 @@ rec {
       };
       "zerocopy-derive" = rec {
         crateName = "zerocopy-derive";
-        version = "0.8.64";
+        version = "0.8.65";
         edition = "2021";
-        sha256 = "1ffqd322vmg8jjp7606i1ipc92v1n7kcfv9vr0wgnd9yzqhdijx5";
+        sha256 = "0sw1kyr3niwfdwl3gzmqyz1irbd8ibqry0lmrxh1ys519rjd5gxq";
         procMacro = true;
         libName = "zerocopy_derive";
         dependencies = [

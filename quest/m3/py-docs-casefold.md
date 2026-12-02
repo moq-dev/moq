@@ -16,6 +16,14 @@ fails under `-W` with `autosummary: stub file not found 'moq.retry'`. Seen on
 `autosummary_filename_map` for one of the two names, rather than renaming the
 public API.
 
+Also one of the macOS-only failures collected in
+[moq-dev/moq#10146](https://github.com/moq-dev/moq/issues/10146) (kept by its
+`/quest-import`, 2026-12-01). `conf.py` already maps `moq.media.catalog` for
+the same clash with `moq.media.Catalog`, so this is the second pair: also make
+the build fail on Linux when two autosummary names fold to the same stub file
+name after `autosummary_filename_map` applies, naming both, and check on Linux
+that removing the new map entry fails the build.
+
 ## Hosts
 
 - macos - only a case-insensitive volume reproduces it

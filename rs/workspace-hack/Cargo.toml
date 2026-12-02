@@ -90,6 +90,7 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 spki = { version = "0.8", default-features = false, features = ["pem"] }
 subtle = { version = "2" }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
@@ -181,6 +182,7 @@ spki = { version = "0.8", default-features = false, features = ["pem"] }
 subtle = { version = "2" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }

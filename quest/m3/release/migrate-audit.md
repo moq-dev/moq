@@ -48,8 +48,8 @@ entries, route keys, #5803, moq-archive's format versions, moq-webrtc,
 moq-cli, moq-relay, moq-gst, the NixOS `cluster.connect` option, libmoq and
 moq-c names), and [moq-dev/moq#6477](https://github.com/moq-dev/moq/pull/6477)'s
 unmatched-name candidates, which the full api-diff pass subsumed. The Sync
-losses it found accidental moved to
-[restore-sync](/quest/m3/release/restore-sync.md).
+losses it found accidental were restored by
+[moq-dev/moq#10183](https://github.com/moq-dev/moq/pull/10183).
 
 The delta pass, once m2 has landed:
 
@@ -74,7 +74,7 @@ The delta pass, once m2 has landed:
   moq-relay's; the wire sections go in
   [the upgrade guide](/doc/setup/upgrade.md), which describes wire and
   format limits. Delete `/migrate-0.22/` in the same PR.
-- Re-run the API-diff report on the cut PR and read the diff of the
+- Re-run the API-diff report (`just api-diff`) on the cut's head and read the diff of the
   hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `dart/moq`,
   `go/wrapper`, `swift`, `cpp/moq`, `cpp/obs`) and of each binary's flags,
   env vars, config keys, NixOS options, and GStreamer properties by hand, for
@@ -103,4 +103,3 @@ The landed-so-far pass's open questions (the ledger's `## Decisions` sections ma
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - all breaking work and the MIGRATE.md convention have landed
-- [Restore accidental auto-trait losses](/quest/m3/release/restore-sync.md) - the cut ships no accidental `Sync` loss

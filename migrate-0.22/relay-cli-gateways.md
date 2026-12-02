@@ -429,8 +429,7 @@ Depend on `axum` directly, at the version moq-hls uses, to name the `Router` tha
 
 ### Auto-trait changes
 
-- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself (dispositioned with moq-mux). Follows that decision; if moq-mux keeps it, add:
-  > `import::Import` is `Send` but no longer `Sync`. It is driven through `&mut self`, so share it behind a `Mutex` if needed.
+- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself. [#10183](https://github.com/moq-dev/moq/pull/10183) restored both; no note ships.
 
 ### Disposition
 
@@ -598,7 +597,7 @@ None.
 Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
 - The moq-relay `Sync` losses (`Cache`, `cluster::Options`, `auth::Lease`) and `Auth`'s unwind-safety loss are documented, not restored, with the note above. Rejected: folding them into restore-sync.
-- moq-hls `import::Import` follows moq-mux: [restore-sync](/quest/m3/release/restore-sync.md) restores its `Sync`.
+- moq-hls `import::Import` follows moq-mux: [#10183](https://github.com/moq-dev/moq/pull/10183) restored its `Sync`.
 
 ## Notes for the cut
 

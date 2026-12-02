@@ -1858,11 +1858,11 @@ export function givenUp(
 			maxAge = undefined;
 			break;
 		case "old":
-			if (hole.maxAge === undefined) maxAge = unjudged;
-			else maxAge = hole.maxAge >= NO_MAX_DELAY ? undefined : hole.maxAge;
+			maxAge = hole.maxAge ?? unjudged;
 			break;
 	}
-	if (maxAge === undefined) return { drop: new SubscribeDrop({ start, end }) };
+	// No finite budget, including one at the no-limit bound, names no Max Age: a drop.
+	if (maxAge === undefined || maxAge >= NO_MAX_DELAY) return { drop: new SubscribeDrop({ start, end }) };
 	return { old: new SubscribeOld({ start, end, maxAge }) };
 }
 

@@ -62,11 +62,31 @@ its unpublished 0.6.0 (decided 2026-11-01). Run candidate
 compatibility, draft, package, and all-language interop checks, and verify
 publication outcomes. Separate artifact install proofs and package-specific
 tags follow this cut. This planning PR cuts and publishes nothing.
+This cut moves `release` onto the merge queue. Open the cut PR from a branch pinned at the candidate
+SHA, since `main` keeps landing and each landing would drop it from the queue. The cut PR brings `queue.yml` and `queue-pr.yml` and
+removes `check.yml` and `release-gate.yml`, so its own PR runs report neither `Check` nor `Release
+gate`. Before queueing it, the maintainer edits the `release` ruleset (24392632) to require
+`Merge queue / CI` (GitHub Actions) in place of `Check` and `Release gate`, and adds a merge queue rule
+with the merge method `merge`, one entry at a time, and a 240-minute check timeout, which leaves a
+release build its 170-minute limit after waiting behind `main` groups for the shared runners. If `queue-pr.yml` didn't report on the cut PR, dispatch it on `main` for the
+PR's head. The queue then runs `just gate` and the cut's reporting API diff on the merge.
+Decided 2026-12-01 (maintainer, /quest-run, [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760#issuecomment-7332772988)):
+✅ the `release` queue runs `just gate` and `just api-diff --deny` (rejected: Nightly on pushes to
+`release`; local checks only). Its Linux-only coverage, without the old Release gate's feature matrix,
+Platform, and release dry-runs, stays until
+[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)'s `release-checks.yml` replaces
+`just gate` there (decided 2026-12-01, maintainer, /quest-run,
+[comment](https://github.com/moq-dev/moq/pull/9760#issuecomment-7334718431): ✅ keep this scope, with
+RELEASE.md asking backport authors to run `just rs features` and dispatch `platform.yml`; rejected:
+adding `just rs features` to the queue now). Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
+(`services.quest-land.repositories`, `base = "release"`), so a dropped backport gets the fixer and
+re-enqueues. Enable it only once the ruleset has the merge queue: on a base without one, the watcher
+runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
 gets the regenerated `nix/Cargo.nix` commit
 ([moq-dev/moq#8684](https://github.com/moq-dev/moq/pull/8684)) and passes
-Check: that step has never run (found by the
+the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](/quest/m3/release/feature-review.md), 2026-11-14). The pipeline re-measures changed planned-break pins
 and requests landing through the main merge queue.
 
@@ -368,11 +388,15 @@ candidate:
   `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
   notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
   0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
-- The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
-  compatibility in its Release gate, which a backport PR still skips (planned by the audit's
-  PR). Read both results on the cut PR rather than repeating them by hand.
+- The cut's candidate runs Released wire compatibility in moq's release checks
+  ([release checks](/quest/m0/release-checks.md)), which backports run too. Read that result
+  on the candidate rather than repeating it by hand. The moq-transport matrix is Interop,
+  signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
+  Interop run covering the candidate's `main` commit for context, not as a gate.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
+
+Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
 
 ## Required
 
@@ -381,7 +405,6 @@ candidate:
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
-- [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
-- [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
-- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - an ordered oldest-first read through a warmed relay can hang (decided 2026-11-30)
+- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the cut is a `main -> release` PR, which lands only after `release-checks.yml` passes on its own candidate (decided 2026-12-01; Interop is never a release gate, so interop green no longer blocks the cut)
+- [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - a breaking `moq_hls::Server` API change, m2 work held at its claimed m3 path (decided 2026-12-01)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

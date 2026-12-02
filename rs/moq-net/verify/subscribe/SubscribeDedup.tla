@@ -21,8 +21,9 @@
 (* Age, or in SUBSCRIBE_DROP when no live join has a finite one (`hole`,   *)
 (* `Subscription::narrowest`, `SubscribeResponse::given_up`). Until the    *)
 (* first SUBSCRIBE_START it holds what it gives up, and an unjudged OLD    *)
-(* then names no wider than the narrowest Max Age asked while it was held  *)
-(* (`hold_hole`, `held_narrowest`).                                        *)
+(* then names no wider than the narrowest Max Age asked as each held group *)
+(* was given up (`hold_hole`, `held_narrowest`): an update applied between *)
+(* two give-ups lowers nothing, since no group was given up under it.      *)
 (*                                                                         *)
 (* The relay's copy records a SUBSCRIBE_OLD under exactly the Max Age the  *)
 (* wire names (`apply_response`). A reader no wider than it settles on it  *)
@@ -167,8 +168,8 @@ VARIABLES
     told,     \* `Record::told`: groups it served or named
     verdict,  \* ghost: what it decided for each group
     started,  \* the first SUBSCRIBE_START went out, so nothing given up is held any more
-    hn,       \* `held_narrowest`: the narrowest live join's Max Age asked while a group
-              \* given up was held, INF with none held
+    hn,       \* `held_narrowest`: the narrowest live join's Max Age as each held group
+              \* was given up, INF with none held
     \* The wire.
     wire,     \* each group's message: "none", "held" (given up before the first
               \* SUBSCRIBE_START), or in flight: "group", "old", or "drop"
@@ -368,8 +369,8 @@ GiveUp(g) ==
     /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, started, sends>>
 
 \* The first SUBSCRIBE_START goes out once the publisher applied the readers' ranges, then
-\* every message it held: a shed group names the narrowest Max Age asked now or while it
-\* was held (`TrackRun::hole`), and the bound resets (`release_held`).
+\* every message it held: a shed group names the narrowest Max Age asked now or as each
+\* held group was given up (`TrackRun::hole`), and the bound resets (`release_held`).
 PubStart ==
     /\ ~started
     /\ pubR # {}
