@@ -28,9 +28,10 @@ Decided 2026-12-02 (maintainer, `/quest-plan` on mattzcarey/everystate#20):
   passing exhaustive config must also reach TLC's distinct-state count.
 - Simulate configs: ✅ `rs/moq-net/verify/failover/Mesh.cfg` and
   `resume/SkipThree.cfg` move to `everystate -simulate` (rejected: keep them
-  on TLC, which keeps Java for two configs). everystate's random choices
-  differ from TLC's, so a pinned `-seed` changes, and the PR records the new
-  seeds.
+  on TLC, which keeps Java for two configs). Neither pins `-seed`, and both
+  stay unseeded, so Nightly samples new behaviours every night (`sh/tla.sh`
+  caches a seeded run). Random choices differ between the two checkers, so
+  agreement here means both pass, or both break the same rule.
 - Memory bar: ✅ start once #20 closes in a release (rejected: also require
   every config to stay within TLC's 4 GB at 4 workers). The PR records each
   config's peak RSS. A config that doesn't fit Nightly's runners fails that
@@ -57,10 +58,15 @@ format, with action names.
   check whether everystate's runs still need it to share the host.
 - `--identity` (the `TLA_CACHE` key in `sh/tla.sh`) becomes the everystate
   store path, so changing the pin invalidates every marker.
-- Update `sh/tla.test.py`, `sh/tlc.test.py`, the `tla` recipes in
-  `rs/justfile` and `js/justfile`, the `tla` job in
-  `.github/workflows/nightly.yml` (its comments name TLC), the
-  `.claude/skills/verify-*` skills.
+- Update everything that names the script or TLC. That covers the toolchain
+  hash in `sh/tla.sh` (`cat sh/tla.sh sh/tlc.py`), `sh/tla.test.py`,
+  `sh/tlc.test.py`, and the `tla` recipes in `rs/justfile` and `js/justfile`.
+  It also covers the `tla` job in `.github/workflows/nightly.yml` (its cache
+  key's `hashFiles` and its comments) and the `.claude/skills/verify-*`
+  skills.
+- Nightly's `tla` legs fetch everystate from the repository's Nix cache
+  rather than compiling it per leg, since several legs already run close to
+  the job's timeout.
 - Run each comparison through `quest gate`, one checker at a time. Set a
   memory cap (`prlimit --as`) so a run can't take the host's memory.
 
