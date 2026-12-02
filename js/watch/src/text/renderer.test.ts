@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
-import { Sync } from "../sync";
+import { Sync } from "../sync.ts";
 import {
 	type CueStore,
 	clearCue,
@@ -14,8 +14,8 @@ import {
 	Renderer,
 	rollUp,
 	sanitizeCue,
-} from "./renderer";
-import type { Source } from "./source";
+} from "./renderer.ts";
+import type { Source } from "./source.ts";
 
 function store(cues: VTTCue[] = []): CueStore {
 	return { cues, clears: [] };

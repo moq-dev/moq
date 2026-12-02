@@ -1,5 +1,5 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
 
 export function offlineIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = document.createElement("div");

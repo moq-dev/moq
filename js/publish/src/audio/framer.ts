@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
+import type { AudioFrame } from "./capture.ts";
 
 type FrameSize = { samples: number } | { duration: Duration };
 
