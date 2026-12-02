@@ -27,11 +27,11 @@ pub(super) struct Live {
 }
 
 /// How far a live feed got.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) enum Reach {
 	#[default]
 	Waiting,
-	Open(u64),
+	Open(Position),
 	Closed(u64),
 	Ended,
 }
@@ -40,7 +40,8 @@ impl Reach {
 	/// One past the newest group fed, once it starts.
 	fn next(&self) -> Option<u64> {
 		match *self {
-			Self::Open(sequence) | Self::Closed(sequence) => Some(sequence + 1),
+			Self::Open(at) => Some(at.group + 1),
+			Self::Closed(sequence) => Some(sequence + 1),
 			Self::Waiting | Self::Ended => None,
 		}
 	}
@@ -49,9 +50,17 @@ impl Reach {
 	fn settled(&self, sequence: u64) -> bool {
 		match *self {
 			Self::Waiting => false,
-			Self::Open(open) => sequence < open,
+			Self::Open(at) => sequence < at.group,
 			Self::Closed(last) => sequence <= last,
 			Self::Ended => true,
+		}
+	}
+
+	/// Frames written to the open group, if this is that group.
+	fn written(&self, sequence: u64) -> Option<u64> {
+		match *self {
+			Self::Open(at) if at.group == sequence => Some(at.frame),
+			_ => None,
 		}
 	}
 }
@@ -130,8 +139,10 @@ impl Live {
 			&& let Ok(mut reach) = self.reach.write()
 		{
 			*reach = match &self.open {
-				Some(open) => Reach::Open(open.sequence),
-				None => Reach::Closed(next - 1),
+				Some(open) if matches!(open.feed, Feed::Open(_)) => {
+					Reach::Open(Position::new(open.sequence, open.next))
+				}
+				_ => Reach::Closed(next - 1),
 			};
 		}
 		Ok(())
@@ -254,8 +265,8 @@ impl Live {
 /// Serve `fill` from the archive, a group at a time in the fill's order as its readers pick
 /// them up, until every group is answered or nobody waits on it.
 ///
-/// Leave groups the recording may still write to the live feed. A reader can take them there
-/// as they arrive, or get them from storage once the feed has settled them.
+/// A reader takes growing groups from the live feed, with stored frames to catch up if it
+/// needs frames the feed shed.
 pub(super) async fn serve<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
 	index: Arc<Mutex<Index>>,
@@ -375,8 +386,7 @@ async fn load<S: ObjectStore>(
 /// sequences around it that the archive does not hold, or refuse it for now when the store
 /// fails. The group is the key's own, or one below it containing a time start.
 ///
-/// A group the feed may still write stays owed until a live reader takes it or the feed settles
-/// it. Returns false when the archive has passed it and has nothing to serve.
+/// Returns false when the archive has passed the group and has nothing to serve.
 async fn serve_group<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
@@ -385,23 +395,173 @@ async fn serve_group<S: ObjectStore>(
 	key: u64,
 	sequence: u64,
 ) -> bool {
-	// Read the settlement before reading the index. A refresh can index the end while the
-	// fill loads its objects. After settlement the fill needs a fresh listing snapshot.
-	let settled = reach.read().settled(sequence);
-	if serve_stored(shared, index, fill, key, sequence, settled).await {
+	let frame = fill.frame_start(sequence);
+	loop {
+		// A refresh indexes objects before the live feed sees them. Let the live feed start
+		// the group before accepting an open copy, and take a fresh index after it settles.
+		let state = *reach.read();
+		if state.written(sequence).is_some_and(|written| frame < written) {
+			return serve_open(shared, index, reach, fill, key, sequence, frame).await;
+		}
+		let settled = state.settled(sequence);
+		if serve_stored(shared, index, fill, key, sequence, settled).await {
+			return true;
+		}
+		if settled {
+			return false;
+		}
+		let waiting = reach.wait(|state| {
+			let available = state.settled(sequence) || state.written(sequence).is_some_and(|written| frame < written);
+			available.then_some(()).map_or(Poll::Pending, Poll::Ready)
+		});
+		match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
+			Either::Right((Ok(()), _)) => {}
+			Either::Left(_) | Either::Right((Err(_), _)) => return true,
+		}
+	}
+}
+
+/// Fill an open copy from storage until its readers leave for the live copy or it ends.
+async fn serve_open<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	fill: &FillGroups,
+	key: u64,
+	sequence: u64,
+	frame: u64,
+) -> bool {
+	let first = read_chunk(shared, index, sequence, frame);
+	let Either::Right((chunk, _)) = future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await
+	else {
+		return true;
+	};
+	let (first, chunk) = match chunk.and_then(|mut chunk| Ok((chunk.frames.next().ok_or(Error::Table)?, chunk))) {
+		Ok(first) => first,
+		Err(err) => {
+			tracing::warn!(sequence, %err, "archived frames are unavailable");
+			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
+			return true;
+		}
+	};
+	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
+		return true;
+	};
+	// The first frame makes a backfill discoverable to its reader.
+	let written = media(&producer, first).and_then(|frame| Ok(producer.write_frame(frame)?));
+	if let Err(err) = written {
+		tracing::warn!(sequence, %err, "archived group is malformed");
+		producer.abort();
 		return true;
 	}
-	if settled {
-		return false;
+	let mut demand = producer.demand();
+	let unwanted = async {
+		// A reader can still be on its way from the fill to the group, so watch both.
+		fill.unwanted(key).await;
+		while let Ok(true) = demand.wanted_changed().await {}
+	};
+	let replay = replay_open(shared, index, reach, &mut producer, chunk);
+	let result = match future::select(std::pin::pin!(unwanted), std::pin::pin!(replay)).await {
+		Either::Left(_) => None,
+		Either::Right((result, _)) => Some(result),
+	};
+	match result {
+		Some(Ok(end)) => {
+			let _ = finish(producer, end);
+		}
+		Some(Err(err)) => {
+			tracing::warn!(sequence, %err, "archived group could not be replayed");
+			producer.abort();
+		}
+		None => producer.abort(),
 	}
-	let waiting = reach.wait(|reach| match reach.settled(sequence) {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
-	});
-	match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
-		Either::Right((Ok(()), _)) => serve_stored(shared, index, fill, key, sequence, true).await,
-		Either::Left(_) | Either::Right((Err(_), _)) => true,
+	true
+}
+
+async fn replay_open<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	reach: &kio::Consumer<Reach>,
+	producer: &mut group::Producer,
+	mut chunk: Chunk,
+) -> Result<Option<u64>> {
+	let sequence = producer.start;
+	loop {
+		for frame in chunk.frames {
+			let frame = media(producer, frame)?;
+			let info = moq_net::frame::Info {
+				size: frame.payload.len() as u64,
+				timestamp: frame.timestamp,
+			};
+			producer.ready(&info).await;
+			producer.write_frame(frame)?;
+		}
+		if chunk.end.is_some() {
+			return Ok(chunk.end);
+		}
+		let next = producer.frame_count() as u64;
+		let settled = reach
+			.wait(|state| {
+				if state.settled(sequence) {
+					Poll::Ready(true)
+				} else if state.written(sequence).is_some_and(|written| next < written) {
+					Poll::Ready(false)
+				} else {
+					Poll::Pending
+				}
+			})
+			.await
+			.map_err(|_| moq_net::Error::Dropped)?;
+		chunk = read_chunk(shared, index, sequence, next).await?;
+		if chunk.frames.len() == 0 {
+			return if settled || chunk.end.is_some() {
+				Ok(chunk.end)
+			} else {
+				Err(Error::Table)
+			};
+		}
 	}
+}
+
+struct Chunk {
+	frames: std::vec::IntoIter<Frame>,
+	end: Option<u64>,
+}
+
+/// Read a single object's remaining frames, so a slow rider holds at most one object ahead.
+async fn read_chunk<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	sequence: u64,
+	frame: u64,
+) -> Result<Chunk> {
+	let (holding, timed) = {
+		let index = index.lock().unwrap();
+		(index.at((sequence, frame)), index.timed())
+	};
+	let (start, path) = holding.ok_or(Error::Table)?;
+	let object = super::object(shared, &path, start, timed).await?;
+	let (entry_index, entry) = object
+		.entries
+		.iter()
+		.enumerate()
+		.find(|(_, entry)| entry.sequence == sequence)
+		.ok_or(Error::Table)?;
+	let start = if entry_index == 0 { object.frame_start } else { 0 };
+	let skip = frame
+		.checked_sub(start)
+		.and_then(|skip| usize::try_from(skip).ok())
+		.ok_or(Error::Table)?;
+	let frames = entry.frames.get(skip..).ok_or(Error::Table)?;
+	Ok(Chunk {
+		frames: Vec::from(frames).into_iter(),
+		end: entry.end,
+	})
+}
+
+fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Frame> {
+	let timestamp = timestamp(frame.timestamp, producer.timescale(), producer.start)?;
+	Ok(moq_net::frame::Frame::new(timestamp, frame.payload))
 }
 
 /// Returns false when no complete stored run can be served from this snapshot.

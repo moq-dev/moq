@@ -386,6 +386,63 @@ async fn a_fetch_during_refresh_waits_for_the_live_groups_end() {
 	assert_eq!(fetched.end(), Some(1250));
 }
 
+/// A late fetch can recover frames the open live group has shed before an end arrives.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_fills_the_shed_head_of_an_open_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	let payload = Bytes::from(vec![42; 9 * 1024 * 1024]);
+	for index in 0..5 {
+		let mut entry = timed(1, index..index + 1);
+		entry.frames[0].payload = payload.clone();
+		archive.object("video", index, vec![entry]).await;
+	}
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let track = broadcast.consume().track("video").unwrap();
+	let mut fetched = timeout(3 * REFRESH, track.fetch_group(1000, None))
+		.await
+		.expect("the stored head is available before the group ends")
+		.unwrap();
+	for index in 0..5 {
+		let frame = timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.timestamp.value(), 1000 + index);
+		assert_eq!(frame.payload.len(), payload.len());
+	}
+	assert_eq!(fetched.end(), None);
+
+	archive.object("video", 5, vec![timed(1, 5..6)]).await;
+	let frame = timeout(3 * REFRESH, fetched.read_frame())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.timestamp.value(), 1005);
+	archive
+		.object(
+			"video",
+			6,
+			vec![Entry {
+				sequence: 1000,
+				frames: Vec::new(),
+				end: Some(1250),
+			}],
+		)
+		.await;
+	assert!(
+		timeout(3 * REFRESH, fetched.read_frame())
+			.await
+			.unwrap()
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(fetched.end(), Some(1250));
+}
+
 /// History older than the source's max age relative to the newest group is still served.
 #[tokio::test(start_paused = true)]
 async fn history_older_than_any_max_age_is_served() {
