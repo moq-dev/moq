@@ -18323,6 +18323,28 @@ rec {
             packageId = "tracing";
             optional = true;
           }
+          {
+            name = "windows";
+            packageId = "windows";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [
+              "Win32_Foundation"
+              "Win32_Media_Audio"
+              "Win32_Security"
+              "Win32_System_Com"
+              "Win32_System_Com_StructuredStorage"
+              "Win32_System_Performance"
+              "Win32_System_Threading"
+              "Win32_System_Variant"
+            ];
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+          }
         ];
         devDependencies = [
           {
@@ -18382,6 +18404,8 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
+            "dep:windows"
+            "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
           "playback" = [

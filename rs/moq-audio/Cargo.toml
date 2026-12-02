@@ -12,6 +12,10 @@ rust-version.workspace = true
 keywords = ["quic", "http3", "webtransport", "media", "audio"]
 categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 
+# `windows-core` is reached only through the `implement` macro's expansion.
+[package.metadata.cargo-shear]
+ignored = ["windows-core"]
+
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at
 # build time, the one system build dependency in this crate. macOS and Windows
