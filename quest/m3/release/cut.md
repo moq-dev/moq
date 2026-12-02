@@ -376,7 +376,7 @@ candidate:
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
-Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
+Decided 2026-12-02 (maintainer, /quest-run): ✅ `relay-lost-range-update` (fixed by [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
 
 ## Required
 

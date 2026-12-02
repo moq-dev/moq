@@ -610,6 +610,49 @@ test("an added time start over folded history below the resume point reads it", 
 	}
 });
 
+// A history range an update adds under the serving copy's resume point, beside an unbounded one,
+// stays asked of the route: that route's feed starts at the resume point, so nothing below it lands
+// live. Mirrors the Rust `a_history_range_added_beside_an_unbounded_one_keeps_its_backfill`.
+test("a history range added beside an unbounded one stays asked of the route", async () => {
+	const K = 1_000_000n;
+	const clock = new Manual();
+	const installed = install(clock);
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(timedCopy);
+	for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
+	front.serve(handles[0]);
+	const sub = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+	try {
+		await clock.advance(Duration.ZERO);
+		ta.write(K);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K]);
+		front.serve(handles[1]);
+		await clock.advance(Duration.ZERO);
+		tb.write(K + 1n);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K + 1n]);
+		expect(askedFor(tb.producer, K - 1n)).toBe(false);
+		hooks.startTrack(tb.producer, { start: K });
+		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+		for (let i = 0; i < 3; i++) {
+			await clock.advance(Duration.ZERO);
+			expect(drain(sub)).toEqual([]);
+			expect(askedFor(tb.producer, 0n)).toBe(true);
+		}
+	} finally {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+		installed.close();
+	}
+});
+
 // An ordered read holding a group for an unplaced time start still runs its cursor, so the serving
 // copy's fatal abort reaches it. Mirrors the Rust `a_fronts_held_group_sees_its_copys_fatal_abort`.
 test("a front's held group sees its serving copy's fatal abort", async () => {
