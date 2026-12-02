@@ -204,9 +204,10 @@ export class Clock {
 	// The furthest playhead a skip has jumped to on this timeline. A frame below it was passed over.
 	floor: number | undefined;
 
-	// In step with a group: the group's playhead, as a reference with no delay behind it. The delay
-	// is then whatever puts the reference there, so a reference that moves leaves the playhead alone.
-	lock: number | undefined;
+	// In step with a group: the group's playhead, as a reference with no delay behind it. Pacing reads
+	// it instead of the reference and delay, so a reference that moves leaves the playhead alone.
+	// Written only by the group's verdict on this member.
+	readonly lock = new Signal<number | undefined>(undefined);
 
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
@@ -270,7 +271,6 @@ export class Clock {
 		if (current === undefined) {
 			this.out.reference.set(ref);
 			this.owner = part;
-			this.hold(ref);
 			return false;
 		}
 
@@ -281,8 +281,7 @@ export class Clock {
 		// Check if `wait()` would not sleep at all.
 		// NOTE: We check here instead of in `wait()` so we can identify when frames are received late.
 		// Otherwise, chained `wait()` calls would cause a false-positive during CPU starvation.
-		const delay = this.out.delay.peek().asMillis();
-		const late = current - ref + delay < 0;
+		const late = this.base(current) - ref < 0;
 
 		const reference = this.fold(current, ref);
 		if (reference === current) {
@@ -294,15 +293,15 @@ export class Clock {
 		this.out.reference.set(reference);
 		this.owner = part;
 
-		// In step with a group, the playhead is the group's: an earlier reference moves the delay with
-		// it, so nothing skips.
-		if (this.hold(reference)) return late;
+		// In step with a group, the playhead is the group's: an earlier reference leaves it alone, so
+		// nothing skips.
+		if (this.lock.peek() !== undefined) return late;
 
 		// The playhead now sits at `timestamp - cap`, plus however long this frame waited between
 		// ingress and here. "instant" has no cap, so every newer frame would pass over whatever is
 		// still decoding; it presents frames as they exist instead.
 		if (this.in.delay.peek() !== "instant") {
-			const floor = wall() - reference - delay;
+			const floor = wall() - reference - this.out.delay.peek().asMillis();
 			if (this.floor === undefined || floor > this.floor) this.floor = floor;
 			if (part.floor === undefined || floor > part.floor) part.floor = floor;
 		}
@@ -325,17 +324,13 @@ export class Clock {
 		const earliest = this.earliest();
 		if (earliest?.anchor === undefined) return;
 		this.owner = earliest;
-		if (earliest.anchor <= current) return;
-		this.out.reference.set(earliest.anchor);
-		this.hold(earliest.anchor);
+		if (earliest.anchor > current) this.out.reference.set(earliest.anchor);
 	}
 
-	// In step with a group, set the delay that puts `reference` at the group's playhead. Reports
-	// whether it did.
-	hold(reference: number): boolean {
-		if (this.lock === undefined) return false;
-		this.out.delay.set(Duration.millis(Math.max(0, this.lock - reference)));
-		return true;
+	// The playhead as a reference with no delay behind it: the group's while in step with one, else
+	// `reference` plus the delay. A frame at `timestamp` is due at `base + timestamp`.
+	base(reference: number): number {
+		return this.lock.peek() ?? reference + this.out.delay.peek().asMillis();
 	}
 
 	// End one track's timeline: its parked frames drop and it releases its part of the reference.
@@ -361,7 +356,7 @@ export class Clock {
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
 		// passed over; moving forward is a skip.
 		this.floor = earliest.floor;
-		if (this.hold(reference)) return;
+		if (this.lock.peek() !== undefined) return;
 		if (current !== undefined && reference < current && this.in.delay.peek() !== "instant") {
 			this.floor = wall() - reference - this.out.delay.peek().asMillis();
 		}
@@ -404,17 +399,18 @@ export class Clock {
 	// What a step of `position()` follows: the group's playhead while in step with one, which a move
 	// of the reference leaves alone, else the reference.
 	anchor(): number | undefined {
-		return this.lock ?? this.out.reference.peek();
+		return this.lock.peek() ?? this.out.reference.peek();
 	}
 
 	// The media time due now in milliseconds, negative before media zero's turn.
 	position(): number | undefined {
 		if (!this.playing.peek()) return undefined;
 		// In step with a group, its playhead places this member's media time, received anything or not.
-		if (this.lock !== undefined) return wall() - this.lock;
+		const lock = this.lock.peek();
+		if (lock !== undefined) return wall() - lock;
 		const reference = this.out.reference.peek();
 		if (reference === undefined) return undefined;
-		return wall() - reference - this.out.delay.peek().asMillis();
+		return wall() - this.base(reference);
 	}
 
 	async wait(part: Part, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
@@ -441,7 +437,7 @@ export class Clock {
 			}
 
 			// NOTE: This function runs in parallel for each frame.
-			const sleep = reference + timestamp.asMillis() - wall() + this.out.delay.peek().asMillis();
+			const sleep = this.base(reference) + timestamp.asMillis() - wall();
 
 			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot.
 			if (sleep < 5) return true;
@@ -466,6 +462,7 @@ export class Clock {
 				this.in.delay.changed(wake),
 				this.out.delay.changed(wake),
 				this.out.reference.changed(wake),
+				this.lock.changed(wake),
 				this.epoch.changed(wake),
 				this.closed.changed(wake),
 				this.phase.changed(wake),
@@ -601,8 +598,6 @@ export class Sync {
 	// The largest registered playout target, at most DELAY_MAX: the "auto" delay alone, and what this
 	// asks of a group.
 	#target = new Signal<Duration>(Duration.ZERO);
-	// As a member: the group's playhead as a reference of this clock, or undefined while playing alone.
-	#lock = new Signal<number | undefined>(undefined);
 	// As a member: why the group refuses it, which `out.error` reports.
 	#reason: string | undefined;
 	// As a group: its members, in the order they joined.
@@ -734,11 +729,10 @@ export class Sync {
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
 	// plays from one clock. A member in step with its group holds the group's playhead instead.
 	#runDelay(effect: Effect): void {
-		const lock = effect.get(this.#lock);
+		const lock = effect.get(this.#clock.lock);
 		const reference = lock === undefined ? undefined : effect.get(this.#clock.out.reference);
 		const mode = effect.get(this.in.delay);
 
-		this.#clock.lock = lock;
 		let delay = Duration.ZERO;
 		if (lock !== undefined && reference !== undefined) {
 			delay = Duration.millis(Math.max(0, lock - reference));
@@ -829,7 +823,7 @@ export class Sync {
 			const verdict = nested.get(member.verdict);
 			const at = nested.get(zero);
 			nested.set(out.outOfSync, verdict.kind === "alone" || verdict.kind === "apart", false);
-			if (verdict.kind === "joined" && at !== undefined) nested.set(this.#lock, verdict.at + at, undefined);
+			if (verdict.kind === "joined" && at !== undefined) nested.set(this.#clock.lock, verdict.at + at, undefined);
 		});
 	}
 

@@ -1632,6 +1632,87 @@ describe("group", () => {
 
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
+
+	// A member following a fixed playhead keeps it whatever order its arrivals, track resets, waits
+	// and effect flushes come in: every frame presents at the playhead's turn, its position reads the
+	// playhead, its reference never falls before anything it received, and its reported delay is
+	// what puts that reference at the playhead.
+	it("keeps a joined member on the playhead under any order of arrivals, resets and flushes", async () => {
+		// mulberry32: a small seeded generator, so a failing seed replays.
+		const random = (seed: number) => () => {
+			seed = (seed + 0x6d2b79f5) | 0;
+			let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+		const wall = () => now().since(Instant.ZERO).asMillis();
+
+		for (let seed = 1; seed <= 40; seed++) {
+			const rand = random(seed);
+			const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+
+			// A places the playhead at 3020 on the group's timeline, which is 5020 in B's own.
+			const group = new Sync();
+			const a = member(group, 1000);
+			const b = new Sync({ sync: group, clock: zero(2000) });
+			// B shows no video, so it follows the playhead without moving it.
+			b.video.set(false);
+			const tracks = [0, 1].map(() => b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) }));
+			await flush();
+			a.video.received(Duration.millis(1000), at(5000));
+			await flush();
+			const lock = 5020;
+
+			let least: number | undefined;
+			const parked: Promise<void>[] = [];
+			for (let step = 0; step < 150; step++) {
+				const track = tracks[int(0, 1)];
+				const op = int(0, 9);
+				if (op < 5) {
+					// An arrival whose reference stays within B's reach of the playhead.
+					const ref = int(4000, 5000);
+					const timestamp = wall() - ref;
+					if (timestamp < 0) continue;
+					track.received(Duration.millis(timestamp));
+					least = least === undefined ? ref : Math.min(least, ref);
+				} else if (op === 5) {
+					track.reset();
+				} else if (op < 8) {
+					const timestamp = wall() - lock + int(-20, 200);
+					if (timestamp < 0) continue;
+					const from = wall();
+					parked.push(
+						track.wait(Duration.millis(timestamp)).then((present) => {
+							if (!present) return;
+							const due = Math.max(from, lock + timestamp);
+							expect(wall()).toBeGreaterThanOrEqual(due - 5);
+							expect(wall()).toBeLessThanOrEqual(due);
+						}),
+					);
+				} else if (op === 8) {
+					await clock.advance(Duration.millis(int(1, 40)));
+				} else {
+					await flush();
+				}
+
+				const reference = b.out.reference.peek();
+				if (reference !== undefined && least !== undefined) expect(reference).toBeGreaterThanOrEqual(least);
+				expect(b.position()).toBe(wall() - lock);
+			}
+
+			await flush();
+			const reference = b.out.reference.peek();
+			if (reference !== undefined) {
+				expect(b.out.delay.peek()).toEqual(Duration.millis(Math.max(0, lock - reference)));
+			}
+			expect(b.out.outOfSync.peek()).toBe(false);
+
+			// Let every parked frame come due, then release the rest.
+			await clock.advance(Duration.secs(2));
+			for (const sync of [a.sync, b, group]) sync.close();
+			await Promise.all(parked);
+		}
+	});
 });
 
 describe("clock corpus", () => {
