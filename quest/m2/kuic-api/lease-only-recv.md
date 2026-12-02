@@ -31,6 +31,12 @@ Implementation notes:
 
 Public API: breaking in unpublished `kuic 0.1.0` (`recv::Stream::read`, `recv::Chunks`, `recv::Chunk` removed; `recv::Stream::release` auto-frees on consumed FIN). Wire: none.
 
+## Waiting
+
+- Maintainer: When a reset follows a partial ordinary read, should the next read deliver the unread tail already buffered by the lease?
+  - Deliver the buffered tail before the reset (Recommended) - preserves existing leases and gives ordinary reads the same behavior.
+  - Discard unread bytes beyond the reliable offset - preserves ordinary reads' current abandonment behavior and requires changing what a later lease can deliver.
+
 ## Related
 
 - [Finalize kuic 0.1 public API for MoQ](/quest/m2/kuic-api/README.md) - parent epic
