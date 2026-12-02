@@ -13,7 +13,7 @@ Decided 2026-11-24 (maintainer, [moq-dev/moq#9574](https://github.com/moq-dev/mo
 What already holds (fixed by swole's randomness and clock preload, 1 MiB launch padding, `$CARGO_HOME` remapping, and building without `mbx`):
 
 - Counted 2026-12-02 at `8d36b4c11a` (swole `6e19e3d8`, fingerprint `x86_64-9d154cd7ab99`), on desktop under host load 6 to 50: every one of 1,173 counts agreed between `--jobs 4` in one checkout and `--jobs 12` in a second clone at a much longer path. The 35 `stats.rs` and `containers.rs` benchmarks that moved on [moq-dev/moq#9574](https://github.com/moq-dev/moq/pull/9574) repeated exactly at `--jobs 1`, 4, and 8 in both. Load and the checkout's root path no longer move any count.
-- Desktop, fedora, and the hosted runner build byte-identical bench executables and agree on every one of those 35 counts once the executables' directory has the same length. CPU count, stack limit, the environment's contents, and PID digits change nothing.
+- Desktop, fedora, and the hosted runner build byte-identical bench executables. A desktop count (`--jobs 12`, load 15) from a checkout whose path is as long as the runner's agreed with that night's hosted count ([run 46804808275](https://github.com/moq-dev/moq/actions/runs/46804808275), `--jobs 1`) on every one of 1,173 benchmarks. CPU count, stack limit, the environment's contents, and PID digits change nothing.
 
 What remains:
 
