@@ -26,8 +26,8 @@ pub type Sending<'a> = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + S
 /// with other stacks. Every destination is in [`canonical`] form: the implementation maps
 /// it to what the real socket accepts.
 pub trait Transmit: Send + Sync + 'static {
-	/// Send `data` to `dst` now, or fail with [`io::ErrorKind::WouldBlock`] while the socket is full.
-	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()>;
+	/// Send `data` to `dst` now, returning whether it went: `false` while the socket is full.
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<bool>;
 
 	/// Send `data` to `dst`, waiting for room. Every session sharing the socket may wait at once.
 	fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> Sending<'a>;
@@ -47,8 +47,13 @@ struct Udp {
 // Tokio's `poll_send_to` keeps one waker per socket, which sessions sharing it would
 // overwrite, so these use `try_send_to` and `send_to`, whose waits each keep their own.
 impl Transmit for Udp {
-	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
-		self.socket.try_send_to(data, to_family(dst, self.v6)).map(drop)
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<bool> {
+		match self.socket.try_send_to(data, to_family(dst, self.v6)) {
+			Ok(_) => Ok(true),
+			// Tokio reports a full socket as this kind and no other way.
+			Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+			Err(err) => Err(err),
+		}
 	}
 
 	fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> Sending<'a> {

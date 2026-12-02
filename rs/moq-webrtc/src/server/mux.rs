@@ -425,10 +425,10 @@ fn transmit(data: &[u8], dst: SocketAddr) -> moq_tokio::quic::demux::Transmit<'_
 
 // The listener's socket wakes every sender blocked on it, so any number may wait.
 impl Transmit for WebRtc {
-	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<bool> {
 		match WebRtc::poll_send(self, &kio::Waiter::noop(), &transmit(data, dst)) {
-			Poll::Ready(result) => result,
-			Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+			Poll::Ready(result) => result.map(|()| true),
+			Poll::Pending => Ok(false),
 		}
 	}
 
@@ -932,13 +932,13 @@ mod tests {
 	}
 
 	impl Transmit for Shared {
-		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<()> {
+		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<bool> {
 			let _ = self.peer.try_send((data.to_vec(), self.local));
-			Ok(())
+			Ok(true)
 		}
 
 		fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> crate::ice::Sending<'a> {
-			Box::pin(std::future::ready(self.try_send(data, dst)))
+			Box::pin(std::future::ready(self.try_send(data, dst).map(drop)))
 		}
 
 		fn pin(&self, remote: SocketAddr) -> Option<Pin> {
@@ -960,13 +960,13 @@ mod tests {
 	}
 
 	impl Transmit for Peer {
-		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<()> {
+		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<bool> {
 			let _ = self.server.send((Bytes::copy_from_slice(data), self.local));
-			Ok(())
+			Ok(true)
 		}
 
 		fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> crate::ice::Sending<'a> {
-			Box::pin(std::future::ready(self.try_send(data, dst)))
+			Box::pin(std::future::ready(self.try_send(data, dst).map(drop)))
 		}
 
 		fn pin(&self, _remote: SocketAddr) -> Option<Pin> {

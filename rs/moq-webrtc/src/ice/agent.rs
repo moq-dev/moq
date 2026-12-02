@@ -318,15 +318,11 @@ impl Agent {
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr) {
 		match self.transmit.try_send(data, dst) {
-			Ok(()) => {}
+			Ok(true) => {}
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
-				self.outbox.push_back((data.to_vec(), dst))
-			}
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
-			}
+			Ok(false) if self.outbox.len() < crate::ice::INBOX => self.outbox.push_back((data.to_vec(), dst)),
+			Ok(false) => tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full"),
 			Err(err) => tracing::warn!(%err, %dst, "send failed"),
 		}
 	}

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Server::feed` serves WHIP and WHEP on a UDP port shared with other stacks, from a QUIC listener's `moq_tokio::quic::demux::WebRtc` (`moq_relay::Relay::webrtc`): replies leave from that port, its address is advertised for a candidate with port 0, and each session pins the remote its ICE selected to WebRTC until it ends or ICE moves. Once the listener is gone, every session closes and new ones are refused.
+- `Server::feed` serves WHIP and WHEP on a UDP port shared with other stacks, from a QUIC listener's `moq_tokio::quic::demux::WebRtc` (`moq_relay::Relay::webrtc`): replies leave from that port, its address is advertised for a candidate with port 0, and each session pins the remote its ICE selected to WebRTC until it ends or ICE moves. Once the feed ends, every session closes and new ones are refused.
 
 ### Changed
 

@@ -179,9 +179,10 @@ impl Server {
 	/// and each session pins the remote its ICE selected to WebRTC, so that tuple
 	/// keeps reaching it whatever its datagrams look like. [`Self::local_addr`] is
 	/// the shared port's address. Fails if no listening socket is attached to the
-	/// feed yet, or an advertised candidate is invalid. Once every listener behind
-	/// the feed is gone, every session closes and new ones are refused. Must run
-	/// inside a tokio runtime, which reads the feed.
+	/// feed yet, or an advertised candidate is invalid. Once the feed ends (see
+	/// [`WebRtc::poll_recv`](moq_tokio::quic::demux::WebRtc::poll_recv)), every
+	/// session closes and new ones are refused. Must run inside a tokio runtime,
+	/// which reads the feed.
 	pub fn feed(webrtc: moq_tokio::quic::demux::WebRtc, config: Config) -> Result<Self> {
 		let mux = Mux::feed(webrtc, &config.ice_candidates)?;
 		Ok(Self::new(mux))
