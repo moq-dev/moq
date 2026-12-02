@@ -2319,7 +2319,9 @@ class Reader implements ResumeSource {
 					hooks.mayLand(copy.sub, { ...open, floor, grace: wait, delivered }),
 				);
 			if (this.#window().runs(start, end).some(lands)) return "wait";
-			if (hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered)) return "keep";
+			const owes = copy.fills ? this.#fillOwes(copy, start, end, delivered) : undefined;
+			if (owes === "wait") return "wait";
+			if (owes === "keep" || hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered)) return "keep";
 		}
 		// Until the serving copy holds a group, a failure of it serves this one again; see #revert.
 		// Only after a group still to land is waited for, so a clean end of the serving copy
@@ -2336,6 +2338,36 @@ class Reader implements ResumeSource {
 		if (copy.lease > 0) return "keep";
 		const lands = !this.#expired(copy, wait?.asMillis() ?? Number.POSITIVE_INFINITY);
 		return this.#backs(copy, lands, wait) ? "keep" : undefined;
+	}
+
+	/**
+	 * How fill `copy` still owes what the reader lacks of `[start, end)` under the serving copy's
+	 * resume point, no copy declared skipped, and its own subscription has not accounted for: those
+	 * come as fills below where the route's feed starts, which `mayLand` never waits for, so letting
+	 * it go would leave them unasked. `"wait"` while some of it no other replaced copy still feeds,
+	 * else `"keep"`: a replaced copy that runs out without a group leaves it to this fill. Mirrors
+	 * the Rust `Retain::owed`.
+	 */
+	#fillOwes(copy: Copy, start: bigint, end: bigint, delivered: Delivered): "wait" | "keep" | undefined {
+		const serving = this.#copies.at(-1);
+		const resumed = serving && !serving.replaced ? resumePoint(serving) : undefined;
+		const until = min(end, resumed ?? 0n);
+		if (start >= until) return undefined;
+		const lacking: Run[] = [];
+		for (const run of this.#window().runs(start, until)) {
+			for (const gap of delivered.gaps(run.start, run.end)) {
+				lacking.push(...runGaps(this.skippedIn(gap.start, gap.end), gap.start, gap.end));
+			}
+		}
+		if (lacking.length === 0 || hooks.accountsFor(copy.sub, delivered, lacking, false)) return undefined;
+		const cursor = this.#shell.cursor.peek();
+		let unfed = lacking;
+		for (const other of this.#copies) {
+			if (other === copy || !other.replaced || other.fills || !this.#feeds(other)) continue;
+			const fed = { start: max(cursor.start, other.floor ?? 0n), end: copyEnd(other) ?? UNBOUNDED };
+			unfed = unfed.flatMap((run) => runGaps([fed], run.start, run.end));
+		}
+		return unfed.length > 0 ? "wait" : "keep";
 	}
 
 	/**

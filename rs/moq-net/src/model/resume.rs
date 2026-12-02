@@ -3648,11 +3648,10 @@ impl Reader {
 			{
 				self.refused = Some((copy.generation, floor..end));
 			}
-			// A bounded window ends on what it was handed out, so a replaced copy that ran out
-			// short of a group the reader lacks under its bound has that group asked again: a
-			// fill let go while that copy still fed it would otherwise leave it unasked.
-			let ran_short =
-				copy.replaced && !copy.fills && matches!(copy.done, Some(Ok(_))) && self.window.end().is_some();
+			// A replaced copy that ran out short of a group the reader lacks has that group
+			// asked again: a fill let go while that copy still fed it would otherwise leave it
+			// unasked.
+			let ran_short = copy.replaced && !copy.fills && matches!(copy.done, Some(Ok(_)));
 			let rearm = (late && serving && copy.floor.is_some()) || failed || ran_short;
 			// A walk of the whole route: one an edit queued for its own ranges starts above what
 			// this copy was left to drain.
@@ -16516,6 +16515,36 @@ mod test {
 			sub.poll_recv_group(&fresh()).is_pending(),
 			"only the fill may deliver 3"
 		);
+		write(&b, 3);
+		assert_eq!(drain(&mut sub, false), [3]);
+	}
+
+	/// An unbounded read asks the serving route again for a group a replaced copy gave up and
+	/// then ran out past, as a bounded one does: its downstream reader may still be owed it.
+	#[test]
+	fn an_unbounded_read_asks_again_for_a_group_a_drained_replaced_copy_lacks() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR);
+		for key in [0, 1, 2, 4] {
+			write(&a, key);
+		}
+		let mut got = drain(&mut sub, false);
+		got.sort_unstable();
+		assert_eq!(got, [0, 1, 2, 4]);
+		let mut b = received_copy();
+		routes.serve(b.consume());
+		// Its live feed starts at the resume point, so 3 comes only as a fill.
+		b.start_at(4).unwrap();
+		write(&b, 5);
+		assert_eq!(drain(&mut sub, false), [5]);
+		// The old route gives 3 up and finishes, so it ran out under its cap without it.
+		a.drop_groups(3..4);
+		let _finished = a.finish().unwrap();
+		assert!(sub.poll_recv_group(&fresh()).is_pending());
+		assert!(asked_for(&b, 3), "{:?}", b.subscription());
 		write(&b, 3);
 		assert_eq!(drain(&mut sub, false), [3]);
 	}
