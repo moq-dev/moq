@@ -18,6 +18,8 @@ export class MoqSync extends HTMLElement {
 	attributeChangedCallback(name: "delay" | "cap", oldValue: string | null, newValue: string | null): void;
 	get cap(): Clock.Duration;
 	set cap(value: Clock.Duration);
+	close(): void;
+	connectedCallback(): void;
 	readonly controls: {
 		cap: Signals.Signal<Clock.Duration>;
 		delay: Signals.Signal<Delay>;

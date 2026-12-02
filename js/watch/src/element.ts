@@ -846,6 +846,9 @@ export class MoqSync extends HTMLElement {
 	/** The shared clock every enclosed `<moq-watch>` joins. */
 	readonly sync: Sync = new Sync({ delay: this.controls.delay, cap: this.controls.cap });
 
+	// Reflects the controls back to their attributes, whoever writes them, from the first connect on.
+	#signals?: Effect;
+
 	constructor() {
 		super();
 		// Its children render through a slot in its own shadow root, whose `:host` default any rule the
@@ -861,6 +864,26 @@ export class MoqSync extends HTMLElement {
 			syncStyles.set(this.ownerDocument, sheet);
 		}
 		shadow.adoptedStyleSheets = [sheet];
+	}
+
+	/** Called by the browser when the element joins a document. */
+	connectedCallback() {
+		if (this.#signals) return;
+		this.#signals = new Effect();
+		this.#signals.run((effect) => {
+			const delay = effect.get(this.controls.delay);
+			this.#reflect("delay", Duration.is(delay) ? formatDuration(delay) : delay);
+		});
+		this.#signals.run((effect) => this.#reflect("cap", formatDuration(effect.get(this.controls.cap))));
+	}
+
+	/**
+	 * Release the group's clock and effects, as when a page discards a camera wall for good: its
+	 * members then play alone. Removing the element alone keeps them, in case it is added back.
+	 */
+	close(): void {
+		this.#signals?.close();
+		this.sync.close();
 	}
 
 	/** Called by the browser when an observed attribute changes. */
@@ -882,9 +905,7 @@ export class MoqSync extends HTMLElement {
 	set delay(value: Delay) {
 		if (!Duration.is(value) && typeof value !== "string")
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
-		const text = Duration.is(value) ? formatDuration(value) : value;
-		this.controls.delay.set(parseGroupDelay(text));
-		this.#reflect("delay", text);
+		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
 	}
 
 	/** The most a member may trail its own earliest arrival to stay in step (default: 10 s). */
@@ -895,7 +916,6 @@ export class MoqSync extends HTMLElement {
 	set cap(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
 		this.controls.cap.set(value);
-		this.#reflect("cap", formatDuration(value));
 	}
 
 	// Write a property's value back to its attribute, so the markup never shows a stale value that
