@@ -77,6 +77,7 @@ try {
 	// The stub answers each base's open-PR listing from its fixture through the step's own filter.
 	writeFileSync(
 		join(dispatchStub, "gh"),
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: a bash script, not a template.
 		'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$GH_ARGS"\nre="/pulls[?]state=open&base=(main|release)&"\n[[ "$*" =~ $re ]] || exit 0\nfile="$GH_PULLS.${BASH_REMATCH[1]}"\nwhile [[ "$1" != --jq ]]; do shift; done\njq -r "$2" "$file"\n',
 		{ mode: 0o755 },
 	);
@@ -140,8 +141,7 @@ const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
 	.flat()
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
-for (const step of gates)
-	assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
+for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
 // A main group checks its diff; a release group, a backport, runs every module
 // and refuses any break of the published API.
 const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
@@ -225,6 +225,10 @@ assert.deepEqual(features.jobs.features.strategy.matrix.recipe, ["rs features"])
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.
 // The exact command: `just gate -rs` would skip a module.
 assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
+// It reads the Rust cache only: a read-write build of every package overflows the runner's disk.
+const gateCache = nightly.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
+assert.equal(gateCache.with.write, false);
+assert.equal(nightly.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
 // Public async work runs on GitHub's runners; only the merge queue is self-hosted.
 for (const [id, job] of Object.entries(nightly.jobs)) {
 	const runner = JSON.stringify((job as { "runs-on"?: unknown })["runs-on"] ?? "");

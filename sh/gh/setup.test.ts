@@ -21,19 +21,23 @@ test("self-hosted queue jobs use local caches without R2 credentials", async () 
 	// GitHub's expression `startsWith`, so the guard evaluates as written.
 	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
 	const guard = new Function("runner", "github", "startsWith", `return (${action.runs.steps[0].if});`);
-	const queue = "refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567";
+	const queues = [
+		"refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567",
+		"refs/heads/gh-readonly-queue/release/pr-1-0123456789abcdef0123456789abcdef01234567",
+	];
 	const refs = [
 		"refs/heads/main",
+		"refs/heads/release",
 		"refs/heads/feature",
 		"refs/pull/1/merge",
-		queue,
-		"refs/heads/gh-readonly-queue/release/pr-1-0",
+		...queues,
+		"refs/heads/gh-readonly-queue/feature/pr-1-0",
 	];
 	for (const name of ["Queue", "Land", "Check", "Untrusted"]) {
 		for (const event of ["merge_group", "pull_request", "push"]) {
 			for (const ref of refs) {
 				const github = { workflow: name, event_name: event, ref };
-				const trusted = name === "Queue" && event === "merge_group" && ref === queue;
+				const trusted = name === "Queue" && event === "merge_group" && queues.includes(ref);
 				expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
 				expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
 			}

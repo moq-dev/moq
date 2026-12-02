@@ -235,7 +235,7 @@ All of this runs once and is done.
      -f name=main -f type=branch
    ```
 
-   The merge queue's `gh-readonly-queue/main/*` builds get no policy: they run
+   The merge queue's `gh-readonly-queue/{main,release}/*` builds get no policy: they run
    on the self-hosted runner and never deploy `cache-write`.
 
 4. **Store the keys under the same two names at both levels.** An Environment
