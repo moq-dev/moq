@@ -150,7 +150,6 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	let mut transport = kuic::transport::Config::default();
 	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
-	transport.ping_interval = config.ping_interval;
 	// Our defaults where the caller set none, rather than kuic's; the rate caps pass through.
 	transport.limits = config.limits;
 	let limits = &mut transport.limits;

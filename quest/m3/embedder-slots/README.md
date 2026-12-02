@@ -7,16 +7,14 @@ external `SO_REUSEPORT` router or supervisor on either the tokio runtime or
 `io_uring` workers without forcing `runtime.workers` or `handoff.supervise`:
 listeners accept externally bound sockets (QUIC, cluster QUIC, web HTTPS/HTTP,
 TCP, Unix, and internal HTTP) through the relay's existing per-`Role` socket
-source, single-socket and multi-worker listeners (including `--cluster-listen`)
-accept a clean, composable `CidGenerator` trait re-exported from `kuic`
-across `moq-tokio`, `moq-uring`, and `moq-relay`, and
-`kuic_sock::admission::Admission` (re-exported as `moq_tokio::server::Admission`) plus `moq_relay::shutdown::Trigger` support
-reversible `pause` / `resume` draining (with a pause-exempt `Observer` view for
-an embedder's own internal peer listener) distinct from terminal shutdown.
+source, and single-socket and multi-worker listeners (including
+`--cluster-listen`) accept a clean, composable `CidGenerator` trait re-exported from `kuic`
+across `moq-tokio`, `moq-uring`, and `moq-relay`.
 
 Non-goals: delaying or breaking the `0.22.0` release cut, shipping an external
-`SO_REUSEPORT` router binary in this repository yet, or replacing standalone
-`moq-relay`'s `handoff.socket` mechanism.
+`SO_REUSEPORT` router binary in this repository yet, replacing standalone
+`moq-relay`'s `handoff.socket` mechanism, or a reversible pause: draining a
+slot stays terminal.
 
 This epic has no work of its own beyond its children.
 
@@ -40,14 +38,21 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   and `io_uring` workers (rejected: a separate wrapper trait in `moq-tokio`; a
   narrow shard-config plus callback hook only; keeping the clunky `&mut self`
   factory closure unchanged).
-- ✅ Make `kuic_sock::admission::Admission` and `moq_relay::shutdown::Trigger`
-  themselves reversible with `pause` / `resume` backed by `Admission`'s single
-  locked lifecycle state (rejected: adding a separate `Relay`-only standby
-  handle beside `shutdown::Trigger`).
 - ✅ Externally bound sockets are mutually exclusive with `handoff.socket`:
   feed them into `crate::handoff::Sockets` as its single per-`Role` source and
   fail loud at `Relay` load if both are configured (rejected: allowing
   mixed-mode handoff and externally bound sockets).
+
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10153](https://github.com/moq-dev/moq/issues/10153)): ✅ drop reversible
+pause and resume on `Admission` and `shutdown::Trigger`, reversing the
+2026-11-29 pick to make them reversible (rejected: keeping it with the closed
+draft's API; keeping it with the planned API). Its only consumer was a
+rollback that "un-drains" a blue/green slot still draining, which saves one
+reconnect for that slot's leftover gateway publishers (RTMP, SRT, WebRTC). A
+rollback restarts the draining slot cold instead. The work stays on branch
+`quest/m3/embedder-slots/reversible-drain` (closed draft
+[moq-dev/moq#10137](https://github.com/moq-dev/moq/pull/10137)).
 
 ## Related
 

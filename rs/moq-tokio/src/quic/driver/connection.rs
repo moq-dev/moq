@@ -614,11 +614,6 @@ impl Connection {
 		self.0.state.lock().inner.set_limits(limits)
 	}
 
-	/// See [`kuic::connection::Connection::set_keep_alive`]
-	pub fn set_keep_alive(&self, keep_alive: kuic::KeepAlive) -> Result<(), kuic::KeepAliveError> {
-		self.0.state.lock().inner.set_keep_alive(Instant::now(), keep_alive)
-	}
-
 	/// See [`kuic::connection::Connection::poll_stale`]
 	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
 		self.0.state.lock().inner.poll_stale(waiter, stale)

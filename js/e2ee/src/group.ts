@@ -104,16 +104,20 @@ export class Producer {
 		});
 	}
 
-	/** Abort at once, rejecting pending writes; a finished or aborted group keeps its outcome. */
-	abort(error: Error): void {
+	/**
+	 * Abort at once, a retryable teardown as the net group's `abort`, rejecting pending writes; a
+	 * finished or aborted group keeps its outcome.
+	 */
+	abort(): void {
 		if (this.#closed) return;
-		this.#abort(error);
+		this.#abort(new Error("group aborted"));
 	}
 
+	// Pending writes reject with `error`; readers see the net group's abort.
 	#abort(error: Error): void {
 		this.#closed = true;
 		this.#aborted ??= error;
-		this.#inner.abort(error);
+		this.#inner.abort();
 	}
 }
 

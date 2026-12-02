@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Fanout } from "./fanout";
-import type * as Encoder from "./video";
+import type { Fanout } from "./fanout.ts";
+import type * as Encoder from "./video/index.ts";
 
 /** Signals the transcoder reads. */
 export type TranscodeInput = {

@@ -996,7 +996,9 @@ fn requests_serve_a_dropped_name_above_its_marks() {
 		track.append_group(ms(3), b"").map(|_| ()).unwrap_err().to_string(),
 		"reuse"
 	);
-	assert_eq!(track.append_group(ms(4), b"").unwrap().start(), 4);
+	// Held, since a group dropped unfinished is given up for now.
+	let group = track.append_group(ms(4), b"").unwrap();
+	assert_eq!(group.start(), 4);
 	let mut reader = resolve(&subscribing).unwrap();
 	assert_eq!(recv_group(&mut reader).start(), 4);
 }
@@ -1522,6 +1524,7 @@ fn failed_group_write_does_not_burn_nonce() {
 fn failed_net_write_after_encryption_aborts_the_group() {
 	let mut pair = pair("video");
 	let mut group = pair.producer.append_group(ms(0), b"start").unwrap();
+	let mut aborted = recv_group(&mut pair.consumer);
 
 	// The net group refuses a frame that rewinds past the one before it, only after the frame
 	// was encrypted, so the group can no longer line its transport index up with the nonce.
@@ -1534,12 +1537,20 @@ fn failed_net_write_after_encryption_aborts_the_group() {
 	assert_eq!(group.invocations(), 3);
 	assert_eq!(group.finish().unwrap_err().to_string(), err.to_string());
 
-	// Subscribers see the group end with the failure instead of waiting on it.
-	let mut aborted = recv_group(&mut pair.consumer);
-	assert!(matches!(
-		aborted.poll_read_frame(&kio::Waiter::noop()),
-		Poll::Ready(Err(Error::Net(moq_net::Error::TimestampMismatch)))
-	));
+	// A subscriber reading the group sees it given up instead of waiting on it.
+	let ended = loop {
+		match aborted.poll_read_frame(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(_))) => continue,
+			other => break other,
+		}
+	};
+	assert!(
+		matches!(
+			ended,
+			Poll::Ready(Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel))))
+		),
+		"{ended:?}"
+	);
 }
 
 #[test]

@@ -36,7 +36,7 @@ that never waits on the host clock compiles no runtime backend:
 
 ```toml
 [dependencies]
-kio = { version = "0.6", features = ["runtime"] }
+kio = { version = "0.7", features = ["runtime"] }
 ```
 
 Instants from different clocks don't compare. On native, `Instant::into_std()`
@@ -70,7 +70,7 @@ for dev-dependencies only:
 
 ```toml
 [dev-dependencies]
-kio = { version = "0.6", features = ["sim"] }
+kio = { version = "0.7", features = ["sim"] }
 ```
 
 ```rust

@@ -2383,7 +2383,7 @@ mod tests {
 		// The group is lost before its end. The rung aborts its copy right away
 		// rather than at a next group that may never come, and never finishes it
 		// short: a group name always means the same content.
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		lost.abort();
 		let partial = async {
 			let mut partial = rung.fetch_group(0, None).await?;
 			while partial.read_frame().await?.is_some() {}
@@ -2464,7 +2464,7 @@ mod tests {
 		reach(0).await;
 		let lost = media_group(&source._track, Open::Append, frames(60, 2));
 		reach(60 * FRAME).await;
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		lost.abort();
 		let last = media_group(&source._track, Open::Append, frames(150, 2));
 		last.finish().unwrap();
 		reach(150 * FRAME).await;

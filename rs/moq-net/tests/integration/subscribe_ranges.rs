@@ -881,7 +881,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			if key == DROPPED {
-				group.abort(moq_net::Error::App(1)).unwrap();
+				group.abort();
 				continue;
 			}
 			group.finish().unwrap();

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A PipeWire camera that another client already runs opens and captures, sharing that client's mode, where it used to time out waiting for a format or a frame.
 - The `pipewire` feature builds next to GUI toolkits that use ashpd's `async-io` backend, such as GPUI. moq-video now uses that backend too, since ashpd refuses to build with both. The portal calls still work under tokio, because zbus runs the D-Bus connection on its own thread.
 - Windows display and window capture (WGC) honors `capture::Config::width` and `height`, as ScreenCaptureKit does: it scales on the GPU while it converts to NV12, where it used to convert every frame at the full screen size and leave the scaling to the caller.
+- The Media Foundation encoder hands out each access unit as it is encoded: after a frame goes in, `encode` waits for that frame's output, unless the MFT already asks for more input. It used to collect only output already queued when the frame went in, so every frame came out a frame interval late (50 ms at 20 fps on an NVIDIA RTX 500). An MFT that asks for the next frame before handing this one out, because it holds a frame for the next one or takes several inputs ahead, hands it out with a later call, without the encode call waiting for it.
 
 ### Added
 

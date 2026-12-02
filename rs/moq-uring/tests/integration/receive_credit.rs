@@ -290,7 +290,7 @@ fn javascript_partial_frame_gives_way() {
 				.await
 				.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(ALPN))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(ALPN))
 				.await
 				.expect("respond");
 			let (session, driver) = moq_net::Server::new()

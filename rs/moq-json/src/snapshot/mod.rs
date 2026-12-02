@@ -245,17 +245,12 @@ mod test {
 		assert_eq!(values, vec![1, 2, 3]);
 	}
 
-	/// A failed snapshot group is that group's gap, whatever it failed with: a superseded group
-	/// the relay reclaimed, or a publisher's own abort. A snapshot reader only wants the newest
-	/// value, so it drops the group and takes the replacement.
+	/// A failed snapshot group is that group's gap, whether its publisher gave it up for now or
+	/// skipped it for good. A snapshot reader only wants the newest value, so it drops the group
+	/// and takes the replacement.
 	#[test]
 	fn a_lost_group_waits_for_its_replacement() {
-		// Lost on this side, reset by the publisher, or aborted by it: the same gap either way.
-		for lost in [
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::App(7),
-		] {
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -271,7 +266,10 @@ mod test {
 			assert!(consumer.poll_latest(&waiter).is_pending());
 
 			// The group is lost out from under the reader.
-			group.abort(lost).unwrap();
+			match skip {
+				true => group.skip(),
+				false => group.abort(),
+			}
 			assert!(
 				consumer.poll_latest(&waiter).is_pending(),
 				"a lost group must not end the reader"
@@ -304,7 +302,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 
-		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		group.abort();
 		let _track = track.finish().unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { insertRun, type Run, removeRun, runGaps } from "../internal.ts";
+import { cutRun, insertRun, type Run, runGaps } from "../internal.ts";
 import { Writer } from "../stream.ts";
 import { type Budget, budget as budgetOf, fit, fitAfter, UPDATE_FIELDS } from "./fit.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
@@ -89,7 +89,7 @@ function random(rng: Rng): { demand: WireRange[]; fills: Run[]; avoid: Run[] } {
 		else demand.push({ start: { absolute: from }, end });
 	}
 	for (const range of demand) if (range.end === undefined) delete range.end;
-	let fills: Run[] = [];
+	const fills: Run[] = [];
 	const avoid: Run[] = [];
 	for (let count = rng.int(0, 300); count > 0; count--) {
 		const from = start();
@@ -97,7 +97,7 @@ function random(rng: Rng): { demand: WireRange[]; fills: Run[]; avoid: Run[] } {
 		if (rng.chance(0.8)) insertRun(fills, from, to);
 		else insertRun(avoid, from, to);
 	}
-	for (const run of avoid) fills = removeRun(fills, run.start, run.end);
+	for (const run of avoid) cutRun(fills, run.start, run.end);
 	return { demand, fills, avoid };
 }
 

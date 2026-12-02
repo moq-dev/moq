@@ -4,13 +4,23 @@
 
 moq-net's send credit (`rs/moq-net/src/transport/open.rs` and its cursor)
 becomes a pure `StateMachine` that the I/O code drives. Its `cargo test` runs
-kio's exhaustive BFS and liveness checker over the machine, checks `SendCredit.tla`'s
+`kla`'s exhaustive BFS and liveness checker over the machine, checks `SendCredit.tla`'s
 invariants and `PROPERTIES`, asserts TLC's distinct-state count on all five configs in
 `rs/moq-net/verify/credit/` (`SendCredit`, `SendCreditPriority`,
 `SendCreditStreams`, `SendCreditLive`, `SendCreditMixed`), and retires `SendCredit.tla`
 so the code is its own model.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ the checker is
+`kla`, published from kixel-ai/rust2, once
+[moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) moves
+every `kio::model` check there and drops `kio`'s `model` feature; `kla::live`
+checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five
+`SendCredit*.cfg` configs (rejected: a liveness checker built into
+`kio::model`; TLC for liveness). This supersedes the 2026-11-27 pick of kio's
+`model` feature below.
 
 Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups). Milestone m4:
 verification tooling nobody waits on.
@@ -48,5 +58,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
-
+- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`

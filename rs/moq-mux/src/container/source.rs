@@ -1716,10 +1716,10 @@ mod tests {
 		// A group ending where the next starts leaves nothing between them. The group after the
 		// first is missing whole; the one at 60 ms is cut short after its first frame.
 		group(0).finish_at(20_000).unwrap();
-		requests.drop_groups(20_000..40_000, moq_net::StreamError::DeliveryTimeout);
+		requests.drop_groups(20_000..40_000);
 		group(40_000).finish_at(60_000).unwrap();
 		let cut = group(60_000);
-		requests.drop_groups(60_001..80_000, moq_net::StreamError::DeliveryTimeout);
+		requests.drop_groups(60_001..80_000);
 		group(80_000).finish().unwrap();
 		let _track = track.finish().unwrap();
 
@@ -1733,7 +1733,7 @@ mod tests {
 		assert_eq!(read(&mut export), (0, 0, 0));
 		assert_eq!(read(&mut export), (40_000, 1, 0), "group 1 is missing whole");
 		assert_eq!(read(&mut export), (60_000, 1, 0));
-		cut.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		cut.abort();
 		assert_eq!(read(&mut export), (80_000, 2, 1), "group 3 was cut short");
 	}
 
@@ -1756,7 +1756,7 @@ mod tests {
 				Poll::Ready(Ok(Some(Event::Frame { .. })))
 			));
 		}
-		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
+		group.abort();
 		while !matches!(export.poll_event(&waiter), Poll::Ready(Ok(Some(Event::Cut { .. })))) {}
 		assert_eq!(export.resume().cursor, Some(Cursor::Within { group: 0, taken: 2 }));
 		drop(track);
@@ -1771,7 +1771,7 @@ mod tests {
 		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		// Held, so the run before the marker can be lost rather than skipped.
 		let requests = track.requests();
-		requests.drop_groups(1..1_000_000, moq_net::StreamError::DeliveryTimeout);
+		requests.drop_groups(1..1_000_000);
 		for (timestamp, payload) in [(0, b"audio".as_slice()), (1_000_000, b"".as_slice())] {
 			let mut group = Lazy::creating(&track, &requests);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, payload, true)])
