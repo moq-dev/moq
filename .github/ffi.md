@@ -7,8 +7,8 @@ secrets. It builds each default-feature target once and uploads
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
 moq-ffi again. Package workflows select only their own targets and keep their
 own binding names, outputs, publisher steps and credentials. Kotlin's tag run
-publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Manual calls and
-Go's and Dart's dry-runs stay standalone. Dart ships every shared library,
+publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Only manual
+dispatches build their own libraries. Dart ships every shared library,
 failing if any of its nine is missing.
 Python keeps its own wheel builds. Sharing produces the same native code as per-language
 builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).

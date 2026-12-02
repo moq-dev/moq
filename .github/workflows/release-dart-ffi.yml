@@ -5,9 +5,9 @@ name: Release Dart FFI
 # release-dart.yml from its own tag.
 
 on:
-  # The tag coordinator (release-shared-ffi.yml) calls this with reuse-native and
-  # supplies the libraries it already built. Manual calls and nightly
-  # dry-runs build every target themselves.
+  # The shared coordinator (release-shared-ffi.yml), on tags and in Nightly's
+  # dry-run, calls this with reuse-native and supplies every library. Only
+  # manual dispatches build the targets themselves.
   workflow_call:
     inputs:
       reuse-native:

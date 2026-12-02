@@ -37,7 +37,7 @@ def compare(current, history):
         if validate(row) > now:
             raise ValueError("history contains a future report")
     # A rename shows up as a missing key, so it is refused along with a removal.
-    if missing := sorted(tracked(history) - current["bytes"].keys()):
+    if missing := sorted(tracked(history) - RETIRED - current["bytes"].keys()):
         raise ValueError(
             f"artifacts missing or renamed: {', '.join(missing)}; review and explicitly start a new history"
         )
@@ -57,7 +57,7 @@ def compare(current, history):
 
 
 # Artifacts deliberately no longer shipped, so a retained report naming them is not a removal.
-# Temporary: delete each entry once retain() has dropped every report measuring it (31 days).
+# Temporary: delete each entry once retain() has dropped every report measuring it (after 2027-01-15).
 RETIRED = {
     # Dart stopped shipping x86_64 macOS and the x86_64 iOS simulator (moq-dev/moq#10302).
     "release/dart-lib-x86_64-apple-darwin/libmoq_ffi.dylib.deflated",
@@ -66,8 +66,8 @@ RETIRED = {
 
 
 def tracked(history):
-    """Every artifact name a retained report measured, except retired ones."""
-    return {name for row in history for name in row["bytes"]} - RETIRED
+    """Every artifact name a retained report measured."""
+    return {name for row in history for name in row["bytes"]}
 
 
 def retain(current, history):
