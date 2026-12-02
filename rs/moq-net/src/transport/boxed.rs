@@ -34,6 +34,7 @@ impl Session {
 		let inner: Arc<Shared<dyn ErasedSession>> = Arc::new(Shared {
 			paused: AtomicU64::new(0),
 			slots: Mutex::default(),
+			liveness: OnceLock::new(),
 			session,
 		});
 		Self {
@@ -119,6 +120,30 @@ impl Session {
 		self.inner.session.probes()
 	}
 
+	/// The peer's liveness, on a transport that probes it, which the subscribers' routes follow.
+	pub(crate) fn liveness(&self) -> Option<kio::Consumer<Liveness>> {
+		self.watch().map(|watch| watch.consumer.clone())
+	}
+
+	/// Where the peer's liveness is published, on a transport that probes it: handed out once,
+	/// to the task that polls the transport for it.
+	pub(crate) fn take_liveness(&self) -> Option<kio::Producer<Liveness>> {
+		self.watch()?.producer.lock().ok()?.take()
+	}
+
+	fn watch(&self) -> Option<&Watch> {
+		let watch = self.inner.liveness.get_or_init(|| {
+			self.probes().then(|| {
+				let producer = kio::Producer::new(Liveness::Live);
+				Watch {
+					consumer: producer.consume(),
+					producer: Mutex::new(Some(producer)),
+				}
+			})
+		});
+		watch.as_ref()
+	}
+
 	/// How this side closed the transport.
 	pub(crate) fn closing(&self) -> &std::sync::Arc<crate::session::Closing> {
 		&self.closing
@@ -154,7 +179,17 @@ pub(super) struct Shared<S: ?Sized> {
 	paused: AtomicU64,
 	/// The slots of the streams this session shapes the credit of; see [`Pacing::allowance`].
 	slots: Mutex<Slots>,
+	/// The peer's liveness, or `None` on a transport that cannot probe; read once the session
+	/// is negotiated, since whether qmux probes depends on its version.
+	liveness: OnceLock<Option<Watch>>,
 	session: S,
+}
+
+/// The peer's liveness: one task takes the producer and publishes what the transport reports,
+/// and every other reads it.
+struct Watch {
+	producer: Mutex<Option<kio::Producer<Liveness>>>,
+	consumer: kio::Consumer<Liveness>,
 }
 
 impl Shared<dyn ErasedSession> {

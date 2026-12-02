@@ -36,7 +36,7 @@ pub use sink::Sink;
 mod tests {
 	/// Callers (libmoq, moq-transcode) hold these across `.await`s in spawned
 	/// tasks and share frames via `Arc` (the transcode fanout), so both must
-	/// stay `Send` and `Frame` also `Sync` even when a platform's frame wraps
+	/// stay `Send`, and `Frame` and `Consumer` also `Sync`, even when a platform's frame wraps
 	/// a GPU handle. Compile-time check; fails per-platform if a variant
 	/// regresses.
 	#[test]
@@ -47,5 +47,6 @@ mod tests {
 		assert_sync::<crate::Frame>();
 		assert_send::<super::Sink>();
 		assert_send::<super::Consumer>();
+		assert_sync::<super::Consumer>();
 	}
 }

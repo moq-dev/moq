@@ -1,10 +1,10 @@
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import type { Broadcast } from "../broadcast";
-import { SupportProbe } from "../support-probe";
-import { decoderConfigKey } from "./config";
-import { supported } from "./supported";
+import type { Broadcast } from "../broadcast.ts";
+import { SupportProbe } from "../support-probe.ts";
+import { decoderConfigKey } from "./config.ts";
+import { supported } from "./supported.ts";
 
 /** What the viewer wants from the video rendition; the source picks the best one within it. */
 export type Target = {

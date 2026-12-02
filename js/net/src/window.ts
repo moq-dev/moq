@@ -41,9 +41,9 @@ function checkStart(value: unknown): Start | undefined {
 		const live = (value as { live: unknown }).live;
 		if (typeof live !== "object" || live === null) throw new TypeError("a live range start must be { min, max }");
 		const { min, max } = live as { min: unknown; max?: unknown };
-		if (min !== null && !(min instanceof Duration))
+		if (min !== null && !Duration.is(min))
 			throw new TypeError("a live range start's min must be a Duration or null");
-		if (max !== undefined && max !== null && !(max instanceof Duration))
+		if (max !== undefined && max !== null && !Duration.is(max))
 			throw new TypeError("a live range start's max must be a Duration or null");
 		return {
 			live: {

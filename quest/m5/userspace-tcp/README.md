@@ -64,4 +64,4 @@ Decided 2026-11-19 by the agent, on the maintainer's "you choose the rest":
   no-win stops this epic before any public config ships.
 - Deferred to m5 in the [November quest audit](https://github.com/moq-dev/moq/pull/9703).
 - Linux only, the only platform with AF_XDP. The privileged tests (XDP on a veth
-  in a netns) run on a self-hosted Linux runner and skip loudly elsewhere.
+  in a netns) run under sudo on a GitHub-hosted Linux runner and skip loudly elsewhere.

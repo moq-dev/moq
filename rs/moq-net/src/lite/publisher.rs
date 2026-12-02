@@ -5740,7 +5740,7 @@ struct Ranges {
 	/// How many of `states` still wait, so a pass with none waiting costs nothing.
 	waiting: usize,
 	delivery: Delivery,
-	/// The narrowest max age the subscription asked while drops given up were held, for
+	/// The narrowest max age the subscription asked as each drop it holds was given up, for
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
 	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
 	held_narrowest: Duration,
@@ -6002,6 +6002,8 @@ struct Unstarted {
 	live: bool,
 	/// It starts at the oldest group, which places it at group 0 on a track with none yet.
 	oldest: bool,
+	/// The time it starts from, for a time start.
+	time: Option<u64>,
 }
 
 impl Unstarted {
@@ -6011,6 +6013,17 @@ impl Unstarted {
 			joins: join_budget(range).filter(|_| !placed),
 			live: (matches!(range.start, Start::Live { .. }) && !placed) || range.end.is_none(),
 			oldest: range.start == Start::Oldest,
+			time: range.time(),
+		}
+	}
+
+	/// Where its misses are told from once resolved to `resolved`: a time start reaching back
+	/// past every group held, whichever group contains it being unknown, from that time, as a
+	/// reader's window there tells them (see `Span::reads`).
+	fn reach(&self, resolved: &track::Resolved) -> u64 {
+		match (self.time, resolved.floored) {
+			(Some(time), false) => time.max(resolved.start),
+			_ => resolved.start,
 		}
 	}
 }
@@ -6659,12 +6672,18 @@ impl TrackRun {
 					// fill reaching back past the live join is served the history the source still
 					// keeps, and one in which no group will start has none.
 					let source = match own && asked.joins.is_none() {
-						true => Some(self.track.source_start(resolved.start, resolved.end, waiter)),
+						true => Some((self.track).source_start(
+							resolved.start,
+							asked.reach(&resolved),
+							resolved.end,
+							waiter,
+						)),
 						false => None,
 					};
 					let start = match (asked.joins, source) {
 						(Some(budget), _) => Some(self.track.join_start(resolved.start, budget)),
 						(None, Some(SourceStart::Empty)) => None,
+						(None, Some(SourceStart::Named(at))) => Some(at),
 						// Never below the floor, as a delivery an earlier range lowered would put it.
 						(None, Some(SourceStart::At { floor, first })) => {
 							let start = floor.max(from);
@@ -7264,7 +7283,7 @@ impl TrackRun {
 
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
-	/// ask, and asked while it was held (see [`Ranges::held_narrowest`]), so only a reader no
+	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
 	/// wider settles on it.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let held = match &self.answer {
@@ -7385,7 +7404,9 @@ impl TrackRun {
 			.zip(self.track.waiting_keys(unresolved.iter().copied()));
 		// A range reaching back to the oldest group, on a copy placing each range as its
 		// upstream answered it, starts where the copy's feed does, which it may not know yet.
-		let reaches = self.per_range(&kio::Waiter::noop()) && self.track.poll_start(&kio::Waiter::noop()).is_pending();
+		let per_range = self.per_range(&kio::Waiter::noop());
+		let reaches = per_range && self.track.poll_start(&kio::Waiter::noop()).is_pending();
+		let own = !per_range && self.track.reads_source(&kio::Waiter::noop());
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
 			let (from, end) = match resolved {
@@ -7395,10 +7416,23 @@ impl TrackRun {
 				Some(resolved) => match asked.joins {
 					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
 					None if reaches && !resolved.floored => continue,
+					// On the track's own publisher, at the keys the source names from where it
+					// starts, as a range an update adds starts (see [`Self::report_started`]).
+					None if own
+						&& let SourceStart::Named(at) = (self.track).source_start(
+							resolved.start,
+							asked.reach(&resolved),
+							resolved.end,
+							&kio::Waiter::noop(),
+						) =>
+					{
+						(at, resolved.end)
+					}
+					// Never below a time start's time, which would name a group as containing it.
 					None if resolved.end.is_some_and(|end| end <= start)
 						&& self.track.reads_source(&kio::Waiter::noop()) =>
 					{
-						(resolved.start, resolved.end)
+						(asked.reach(&resolved), resolved.end)
 					}
 					None => (resolved.start.max(start), resolved.end),
 				},
@@ -11120,6 +11154,69 @@ mod serve_group_test {
 		assert_eq!(starts(&sent), [(0, Some(3000)), (1, Some(1000)), (2, None), (3, None)]);
 	}
 
+	/// A time range ending before the first group held, or a relay's probe of one time, starts
+	/// at its time, never below it: a start at or before the time names the group containing it.
+	/// So it does whether nothing accounts for the keys below that group or the producer
+	/// skipped them, and whether the SUBSCRIBE carried the range or an update added it.
+	#[kio::test]
+	async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
+		use crate::track::Range;
+
+		let time = |end| lite::Range {
+			start: Some(lite::Anchor::Time(5)),
+			end: Some(lite::Anchor::Time(end)),
+			..lite::Range::OPEN
+		};
+		for skipped in [false, true] {
+			let mut track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed(),
+			);
+			for key in [10, 11] {
+				match skipped {
+					true => {
+						let frame = Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+						track.append_group(frame).unwrap().finish().unwrap();
+					}
+					false => write_group(&mut track, key, key),
+				}
+			}
+			let ranges = track::Subscription::default()
+				.with_ranges([
+					Range {
+						start: crate::track::Start::Time(5),
+						end: Some(8),
+						..Default::default()
+					},
+					Range {
+						start: crate::track::Start::Time(5),
+						end: Some(5),
+						..Default::default()
+					},
+				])
+				.with_max(Duration::from_secs(3600))
+				.ranges;
+			let subscriber = track.subscribe(track::Subscription::default().with_ranges(ranges.clone()));
+			let _finished = track.finish().unwrap();
+			let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+			asked(&mut run, &ranges);
+			let _ = futures::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
+			assert_eq!(
+				starts(&responses(&mut writer, &log).await),
+				[(0, Some(5)), (1, Some(5))],
+				"carried, skipped {skipped}"
+			);
+			let live = [(0, time(8)), (1, time(5))];
+			run.update(lite07_add(&run, &live, 2, &[time(8), time(5)]));
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			let added: Vec<_> = (starts(&responses(&mut writer, &log).await).into_iter())
+				.filter(|(id, _)| *id >= 2)
+				.collect();
+			assert_eq!(added, [(2, Some(5)), (3, Some(5))], "added, skipped {skipped}");
+		}
+	}
+
 	/// Every response a run loop's subscribe stream carried, once flushed.
 	async fn responses(
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
@@ -12195,8 +12292,8 @@ mod serve_group_test {
 	}
 
 	/// An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START,
-	/// names no wider a max age than the narrowest the subscription asked while it was held: a
-	/// widening since never judged it.
+	/// names no wider a max age than the narrowest the subscription asked when it was given up:
+	/// a widening since never judged it.
 	#[kio::test]
 	async fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
 		for resolved in [true, false] {

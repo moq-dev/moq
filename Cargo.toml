@@ -251,7 +251,7 @@ uniffi = "0.32"
 url = "2"
 usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
-web-transport-proto = "0.6.4"
+web-transport-proto = "0.7.0"
 web-transport-trait = "0.5"
 wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }

@@ -624,7 +624,9 @@ impl Session {
 			demanded: false,
 		});
 		let work = session.work().clone();
-		let liveness = session.probes().then(|| kio::Producer::new(Liveness::Live));
+		// Shared with the subscribers, whose routes drain while the peer is stale.
+		let liveness = session.take_liveness();
+		let session_liveness = liveness.as_ref().map(kio::Producer::consume);
 
 		let supervisor = Supervisor {
 			goaway: Some(goaway.deadline(&runtime)),
@@ -664,7 +666,7 @@ impl Session {
 			credential,
 			work,
 			datagrams_unrouted,
-			liveness: liveness.map(|liveness| liveness.consume()),
+			liveness: session_liveness,
 		};
 		let driver = crate::Driver::new(
 			runtime.clone(),

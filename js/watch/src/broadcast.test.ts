@@ -8,7 +8,7 @@ import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {

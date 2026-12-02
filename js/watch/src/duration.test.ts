@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Duration } from "@moq/clock";
-import { formatDuration, parseDuration } from "./duration";
+import { formatDuration, parseDuration } from "./duration.ts";
 
 const ms = (value: number) => Duration.millis(value);
 

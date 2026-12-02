@@ -791,10 +791,10 @@ export function varintSize(value: number | bigint): number {
 
 /** The bytes a lite-07 range takes on the wire, whose varints count leading ones. */
 export function rangeSize(range: WireRange): number {
-	const size = varintSize;
 	const anchor = (anchor: WireAnchor | undefined, end: boolean): number => {
-		const [kind, ...values] = wireAnchor(anchor, end);
-		return values.reduce((total, value) => total + size(value), size(kind));
+		let total = 0;
+		for (const value of wireAnchor(anchor, end)) total += varintSize(value);
+		return total;
 	};
 	// Its priority and order, a byte each.
 	return 2 + anchor(range.start, false) + anchor(range.end, true);
@@ -1858,11 +1858,11 @@ export function givenUp(
 			maxAge = undefined;
 			break;
 		case "old":
-			if (hole.maxAge === undefined) maxAge = unjudged;
-			else maxAge = hole.maxAge >= NO_MAX_DELAY ? undefined : hole.maxAge;
+			maxAge = hole.maxAge ?? unjudged;
 			break;
 	}
-	if (maxAge === undefined) return { drop: new SubscribeDrop({ start, end }) };
+	// No finite budget, including one at the no-limit bound, names no Max Age: a drop.
+	if (maxAge === undefined || maxAge >= NO_MAX_DELAY) return { drop: new SubscribeDrop({ start, end }) };
 	return { old: new SubscribeOld({ start, end, maxAge }) };
 }
 
