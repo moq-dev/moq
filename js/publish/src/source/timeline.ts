@@ -1,6 +1,6 @@
 import { Duration, Instant } from "@moq/clock";
-import * as MediaClock from "../media-clock";
-import { follow } from "../media-timeline";
+import * as MediaClock from "../media-clock.ts";
+import { follow } from "../media-timeline.ts";
 
 /**
  * Maps a file's presentation timeline onto our clock, repeating it forever.

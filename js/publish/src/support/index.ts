@@ -7,8 +7,8 @@
 
 import { Connection } from "@moq/net";
 import type { Level } from "@moq/ui";
-import { workerSupported } from "../video/processor";
-import { probe } from "./video";
+import { workerSupported } from "../video/processor.ts";
+import { probe } from "./video.ts";
 
 /** How well a feature works: natively, through a fallback, or not at all. */
 export type { Level };

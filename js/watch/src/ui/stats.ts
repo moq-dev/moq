@@ -2,8 +2,8 @@ import { Duration, Instant, now } from "@moq/clock";
 import type { Effect, Getter } from "@moq/signals";
 import { formatBitrate, formatFps, formatHz, formatMillis, graph, statCard, statLine } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
-import type MoqWatch from "../element";
-import { audio as audioIcon, network as networkIcon, video as videoIcon } from "./icons";
+import type MoqWatch from "../element.ts";
+import { audio as audioIcon, network as networkIcon, video as videoIcon } from "./icons.ts";
 
 const POLL = Duration.millis(250);
 
