@@ -44,7 +44,7 @@ use std::{
 	hint::black_box,
 	sync::{
 		Arc, LazyLock, Mutex,
-		atomic::{AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::Poll,
 	thread,
@@ -732,6 +732,8 @@ struct Control {
 	round: AtomicU64,
 	/// Workers done with the current round.
 	done: AtomicUsize,
+	/// Whether idle workers park instead of spinning, as between calls.
+	resting: AtomicBool,
 	/// Workers parked waiting for a round.
 	parked: AtomicUsize,
 }
@@ -740,7 +742,10 @@ const STOP: u64 = u64::MAX;
 
 impl Crew {
 	fn new(work: Vec<Work>) -> Self {
-		let control = Arc::new(Control::default());
+		let control = Arc::new(Control {
+			resting: AtomicBool::new(true),
+			..Control::default()
+		});
 		let threads = work
 			.into_iter()
 			.map(|mut work| {
@@ -781,6 +786,24 @@ impl Crew {
 	}
 }
 
+impl Crew {
+	/// Wake the crew to spin for the next round, waiting until every worker has left its park.
+	fn wake(&self) {
+		self.control.resting.store(false, Ordering::SeqCst);
+		for thread in &self.threads {
+			thread.thread().unpark();
+		}
+		spin(|| (self.control.parked.load(Ordering::SeqCst) == 0).then_some(()));
+	}
+
+	/// Park the crew until the next [`Crew::wake`], waiting until every worker has.
+	fn rest(&self) {
+		self.control.resting.store(true, Ordering::SeqCst);
+		let threads = self.threads.len();
+		spin(|| (self.control.parked.load(Ordering::SeqCst) == threads).then_some(()));
+	}
+}
+
 impl Drop for Crew {
 	fn drop(&mut self) {
 		self.control.round.store(STOP, Ordering::SeqCst);
@@ -797,32 +820,30 @@ impl Drop for Crew {
 	}
 }
 
-/// Waits a worker spins before yielding, and then yields before parking.
-const SPINS: u32 = 1_000;
-const YIELDS: u32 = 10_000;
-
-/// Waits for the round after `seen`: spinning, then yielding, then parked once the round is
-/// long in coming, as between samples. A paired run keeps the other revision's crew alive beside
-/// the timed one, and a crew still yielding would compete with it for the CPUs.
+/// Waits for the round after `seen`: spinning, then yielding, as within a call, or parked while
+/// the crew rests between calls. A paired run keeps the other revision's crew alive beside the
+/// timed one, and a crew still spinning would compete with it for the CPUs.
 fn next_round(control: &Control, seen: u64) -> u64 {
-	let mut waits = 0u32;
+	let mut spins = 0u32;
 	loop {
 		let round = control.round.load(Ordering::SeqCst);
 		if round != seen {
 			return round;
 		}
-		if waits < SPINS {
-			waits += 1;
-			std::hint::spin_loop();
-		} else if waits < SPINS + YIELDS {
-			waits += 1;
-			thread::yield_now();
-		} else {
+		if control.resting.load(Ordering::SeqCst) {
+			// Sequentially consistent with `wake` and `run`, so either this sees the crew woken
+			// or a new round before parking, or they see it parked and unpark it.
 			control.parked.fetch_add(1, Ordering::SeqCst);
-			if control.round.load(Ordering::SeqCst) == seen {
+			if control.resting.load(Ordering::SeqCst) && control.round.load(Ordering::SeqCst) == seen {
 				thread::park();
 			}
 			control.parked.fetch_sub(1, Ordering::SeqCst);
+			spins = 0;
+		} else if spins < 1_000 {
+			spins += 1;
+			std::hint::spin_loop();
+		} else {
+			thread::yield_now();
 		}
 	}
 }
@@ -896,6 +917,18 @@ struct Contended {
 	written: usize,
 	burst: usize,
 	payload: Bytes,
+}
+
+impl Contended {
+	/// Wake the crew before a call, outside the clock.
+	fn wake(&mut self) {
+		self.crew.wake();
+	}
+
+	/// Park the crew after a call, so it leaves the CPUs to whatever runs between calls.
+	fn rest(&mut self) {
+		self.crew.rest();
+	}
 }
 
 fn contended(case: Contention) -> Contended {
@@ -987,6 +1020,8 @@ fn contended(case: Contention) -> Contended {
 #[bench(
 	args = contention_cases(),
 	setup = contended,
+	before = Contended::wake,
+	after = Contended::rest,
 	items = |case: Contention| case.readers * case.burst,
 )]
 fn group_contended(contended: &mut Contended) {
@@ -1080,6 +1115,18 @@ struct Streaming {
 }
 
 impl Streaming {
+	/// Wake the crew before a call, outside the clock.
+	fn wake(&mut self) {
+		self.crew.wake();
+	}
+
+	/// Park the crew after a call, so it leaves the CPUs to whatever runs between calls.
+	fn rest(&mut self) {
+		self.crew.rest();
+	}
+}
+
+impl Streaming {
 	fn info(&self) -> frame::Info {
 		frame::Info {
 			size: (self.arrivals * self.chunk.len()) as u64,
@@ -1167,7 +1214,13 @@ fn streaming(case: Arrival) -> Streaming {
 /// published length share one owner of its bytes, so contention on that owner shows up
 /// as a slope across cores. A finished frame is followed by the next in the same group,
 /// rolling to a new group every [`ROLL`] frames.
-#[bench(args = arrival_cases(), setup = streaming, items = |case: Arrival| case.readers)]
+#[bench(
+	args = arrival_cases(),
+	setup = streaming,
+	before = Streaming::wake,
+	after = Streaming::rest,
+	items = |case: Arrival| case.readers,
+)]
 fn group_stream_read(streaming: &mut Streaming) {
 	let mut frame = streaming.writing.take().unwrap();
 	frame.write(streaming.chunk.clone()).unwrap();

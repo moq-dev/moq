@@ -39,6 +39,15 @@ if [[ -n ${BENCH_BASE:-} ]]; then
     fi
 fi
 
+# Timed under the host's benchmark lock, as `just bench` is, so another session's benchmark
+# never loads the host during a sample. Taken before the reports reset, so a second run of the
+# same group waits instead of deleting the first one's reports.
+if [[ $report == rust ]]; then
+    # shellcheck source=bench/lock.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/../../bench/lock.sh"
+    bench_lock "$0" "$@"
+fi
+
 if [[ -n $report ]]; then
     root=$(git rev-parse --show-toplevel)
     out=${BENCH_RESULTS:-$root/target/bench/nightly/$1}
@@ -51,14 +60,6 @@ fi
 
 # shellcheck source=sh/checks.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
-
-# Timed under the host's benchmark lock, as `just bench` is, so another session's benchmark
-# never loads the host during a sample.
-if [[ $report == rust ]]; then
-    # shellcheck source=bench/lock.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/../../bench/lock.sh"
-    bench_lock "$0" "$@"
-fi
 
 # Time one label's benchmarks with swole, paired with the base when there is one, keeping
 # every measure in its report (see bench/README.md). When a pair fails, as when the base's
@@ -182,8 +183,9 @@ case "$1" in
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
         # One fixture for every process on both sides, so each verifies the same keys and
         # tokens and none regenerates them.
-        VERIFY_FIXTURE=$(mktemp -d)/verify
-        export VERIFY_FIXTURE
+        fixture=$(mktemp -d)
+        trap 'rm -rf "$fixture"' EXIT
+        export VERIFY_FIXTURE=$fixture/verify
         swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify --bench jwt
         ;;
     rust-uring)

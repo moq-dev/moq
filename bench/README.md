@@ -36,12 +36,12 @@ nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p m
 ```
 
 `just bench` runs the same command under the benchmark lock, passing its
-arguments through. Without Cargo selectors, Cargo picks the default members' bench
-targets whose required features are on, which leaves out `moq-gst` (outside the
-default members), feature-gated targets such as moq-stats' `producer_tick`, and
-cases behind a feature such as moq-net's `fuzz`. The Nightly groups name every
-target and feature: `BENCH_BASE=<commit> just gh nightly <group>` pairs one group
-with a commit. A
+arguments through. Without Cargo arguments, `bench/swole.sh` selects every bench
+target in the workspace by name, with the features each requires, from `cargo
+metadata`: Cargo's own defaults would leave out `moq-gst` (outside the default
+members) and every target behind `required-features`, most of moq-net's among
+them. The Nightly groups split the same targets into jobs:
+`BENCH_BASE=<commit> just gh nightly <group>` pairs one group with a commit. A
 benchmark is named by its file, module, function, and argument, such as
 `rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07-wip]`; `--benchmarks <file>` times
 only those a file names, one a line, and `--report <file>` writes every measure

@@ -45,11 +45,12 @@ default:
 dev:
     just demo
 
-# Time the Cargo bench targets with swole, alone or paired with a commit:
+# Time the Cargo bench targets with swole, alone or paired with a commit: every target
+# without Cargo arguments, or those they select, such as
 # `just bench origin/main -- -p moq-net --features fuzz --bench varint`.
 [positional-arguments]
 bench *args:
-    bench/lock.sh nix run --inputs-from . swole -- bench "$@"
+    bench/swole.sh "$@"
 
 # Run the relay workloads, or compare them with a commit in paired rounds.
 # TRANSPORTS picks what chat and fanout dial. Example: `just bench-relay origin/main ws`.

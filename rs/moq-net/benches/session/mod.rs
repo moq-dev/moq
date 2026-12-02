@@ -32,7 +32,8 @@
 //! Delivery uses expiry-only pools: history expires between rounds outside timing,
 //! so byte pressure cannot shed unread frames during a batch.
 //! `SESSION_EXPIRY_ONLY=1` advances the cache clock by a second instead of the 30s
-//! expiry window, retaining 30 rounds for profiling.
+//! expiry window, retaining 30 rounds for profiling. It reports groups written and
+//! charged cache bytes every 10s during long runs, between rounds.
 //!
 //! `session_join_*` times a new viewer connecting, resolving a broadcast, and
 //! receiving its latest group, swept over what the relays already announce.
@@ -87,7 +88,7 @@ pub(crate) mod mock;
 mod schedule;
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 pub(crate) use harness::MockConnectOptions;
@@ -744,6 +745,8 @@ pub(crate) struct Room<B: Backend> {
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
 	cache_now: moq_net::clock::Instant,
+	/// Under `SESSION_EXPIRY_ONLY`, when the room was built and when it next reports its cache.
+	report: Option<(Instant, Duration)>,
 }
 
 impl<B: Backend> Room<B> {
@@ -815,6 +818,7 @@ impl<B: Backend> Room<B> {
 				.collect(),
 			next: vec![0; shape.total()],
 			cache_now: moq_net::clock::Instant::now(),
+			report: std::env::var_os("SESSION_EXPIRY_ONLY").map(|_| (Instant::now(), Duration::from_secs(10))),
 		};
 		room.writing.resize_with(room.watched.len(), || None);
 		room.reading.resize_with(shape.viewers * shape.watch, || None);
@@ -890,6 +894,18 @@ impl<B: Backend> Room<B> {
 			});
 		for pool in self.pools() {
 			pool.poll(self.cache_now, &kio::Waiter::noop());
+		}
+		// Between rounds, so the report stays out of every measurement.
+		if let Some((began, next)) = self.report
+			&& began.elapsed() >= next
+		{
+			eprintln!(
+				"cache sample: elapsed={:.1}s groups={} charged={}",
+				began.elapsed().as_secs_f64(),
+				self.groups,
+				self.pools().map(cache::Pool::used).sum::<u64>()
+			);
+			self.report = Some((began, next + Duration::from_secs(10)));
 		}
 	}
 

@@ -32,7 +32,7 @@ use std::{
 	hint::black_box,
 	sync::{
 		Arc,
-		atomic::{AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::{Poll, Waker},
 	thread,
@@ -68,6 +68,8 @@ struct Control {
 	passes: AtomicU64,
 	/// Workers done with the current round.
 	done: AtomicUsize,
+	/// Whether idle workers park instead of spinning, as between calls.
+	resting: AtomicBool,
 	/// Workers parked waiting for a round.
 	parked: AtomicUsize,
 }
@@ -76,7 +78,10 @@ const STOP: u64 = u64::MAX;
 
 impl Crew {
 	fn new(work: Vec<Work>) -> Self {
-		let control = Arc::new(Control::default());
+		let control = Arc::new(Control {
+			resting: AtomicBool::new(true),
+			..Control::default()
+		});
 		let threads = work
 			.into_iter()
 			.map(|mut work| {
@@ -120,6 +125,24 @@ impl Crew {
 	}
 }
 
+impl Crew {
+	/// Wake the crew to spin for the next round, waiting until every worker has left its park.
+	fn wake(&self) {
+		self.control.resting.store(false, Ordering::SeqCst);
+		for thread in &self.threads {
+			thread.thread().unpark();
+		}
+		spin(|| (self.control.parked.load(Ordering::SeqCst) == 0).then_some(()));
+	}
+
+	/// Park the crew until the next [`Crew::wake`], waiting until every worker has.
+	fn rest(&self) {
+		self.control.resting.store(true, Ordering::SeqCst);
+		let threads = self.threads.len();
+		spin(|| (self.control.parked.load(Ordering::SeqCst) == threads).then_some(()));
+	}
+}
+
 impl Drop for Crew {
 	fn drop(&mut self) {
 		self.control.round.store(STOP, Ordering::SeqCst);
@@ -136,32 +159,30 @@ impl Drop for Crew {
 	}
 }
 
-/// Waits a worker spins before yielding, and then yields before parking.
-const SPINS: u32 = 1_000;
-const YIELDS: u32 = 10_000;
-
-/// Waits for the round after `seen`: spinning, then yielding, then parked once the round is
-/// long in coming, as between samples. A paired run keeps the other revision's crew alive beside
-/// the timed one, and a crew still yielding would compete with it for the CPUs.
+/// Waits for the round after `seen`: spinning, then yielding, as within a call, or parked while
+/// the crew rests between calls. A paired run keeps the other revision's crew alive beside the
+/// timed one, and a crew still spinning would compete with it for the CPUs.
 fn next_round(control: &Control, seen: u64) -> u64 {
-	let mut waits = 0u32;
+	let mut spins = 0u32;
 	loop {
 		let round = control.round.load(Ordering::SeqCst);
 		if round != seen {
 			return round;
 		}
-		if waits < SPINS {
-			waits += 1;
-			std::hint::spin_loop();
-		} else if waits < SPINS + YIELDS {
-			waits += 1;
-			thread::yield_now();
-		} else {
+		if control.resting.load(Ordering::SeqCst) {
+			// Sequentially consistent with `wake` and `run`, so either this sees the crew woken
+			// or a new round before parking, or they see it parked and unpark it.
 			control.parked.fetch_add(1, Ordering::SeqCst);
-			if control.round.load(Ordering::SeqCst) == seen {
+			if control.resting.load(Ordering::SeqCst) && control.round.load(Ordering::SeqCst) == seen {
 				thread::park();
 			}
 			control.parked.fetch_sub(1, Ordering::SeqCst);
+			spins = 0;
+		} else if spins < 1_000 {
+			spins += 1;
+			std::hint::spin_loop();
+		} else {
+			thread::yield_now();
 		}
 	}
 }
@@ -251,6 +272,16 @@ impl<T> Contended<T> {
 	}
 }
 
+/// Wake the crew before a call, outside the clock.
+fn wake<T>(contended: &mut Contended<T>) {
+	contended.crew.wake();
+}
+
+/// Park the crew after a call, so it leaves the CPUs to whatever runs between calls.
+fn rest<T>(contended: &mut Contended<T>) {
+	contended.crew.rest();
+}
+
 fn notify(case: Case) -> Contended<u64> {
 	Contended::new(case, Producer::new(0u64), |mut set| -> Work {
 		Box::new(move || {
@@ -280,7 +311,13 @@ fn notify(case: Case) -> Contended<u64> {
 	})
 }
 
-#[bench(args = cases(), setup = notify, items = |case: Case| case.consumers)]
+#[bench(
+	args = cases(),
+	setup = notify,
+	before = wake,
+	after = rest,
+	items = |case: Case| case.consumers,
+)]
 fn contended_notify(contended: &mut Contended<u64>) {
 	contended.next += 1;
 	*contended.producer.write().ok().expect("open") = contended.next;
@@ -306,9 +343,12 @@ fn repoll(case: Case) -> Contended<u64> {
 
 #[bench(args = cases(), setup = repoll, items = |case: Case| case.consumers)]
 fn contended_repoll(contended: &Contended<u64>, iterations: Iterations) -> Duration {
+	contended.crew.wake();
 	let start = Instant::now();
 	contended.crew.run(iterations.get());
-	start.elapsed()
+	let elapsed = start.elapsed();
+	contended.crew.rest();
+	elapsed
 }
 
 fn repoll_watch(case: Case) -> Contended<u64> {
@@ -335,9 +375,12 @@ fn repoll_watch(case: Case) -> Contended<u64> {
 
 #[bench(args = cases(), setup = repoll_watch, items = |case: Case| case.consumers)]
 fn contended_repoll_watch(contended: &Contended<u64>, iterations: Iterations) -> Duration {
+	contended.crew.wake();
 	let start = Instant::now();
 	contended.crew.run(iterations.get());
-	start.elapsed()
+	let elapsed = start.elapsed();
+	contended.crew.rest();
+	elapsed
 }
 
 /// A frame payload. Like `Bytes`, cloning it bumps a refcount shared by every reader.
@@ -377,7 +420,13 @@ fn log(case: Case) -> Contended<Log> {
 	})
 }
 
-#[bench(args = cases(), setup = log, items = |case: Case| case.consumers)]
+#[bench(
+	args = cases(),
+	setup = log,
+	before = wake,
+	after = rest,
+	items = |case: Case| case.consumers,
+)]
 fn contended_log(contended: &mut Contended<Log>) {
 	{
 		let mut log = contended.producer.write().ok().expect("open");
@@ -425,7 +474,13 @@ fn log_lockfree(case: Case) -> Contended<kio::log::Writer<Frame>> {
 /// `contended_log` on [`kio::log`]: the frames move out of the channel into the log,
 /// which readers read without its lock. The channel stays for parking, so a reader
 /// takes the lock only to park at the edge, once per round instead of twice.
-#[bench(args = cases(), setup = log_lockfree, items = |case: Case| case.consumers)]
+#[bench(
+	args = cases(),
+	setup = log_lockfree,
+	before = wake,
+	after = rest,
+	items = |case: Case| case.consumers,
+)]
 fn contended_log_lockfree(contended: &mut Contended<kio::log::Writer<Frame>>) {
 	{
 		let mut log = contended.producer.write().ok().expect("open");
