@@ -195,11 +195,12 @@ impl Output {
 		Ok(())
 	}
 
-	/// When the earliest sample still to publish presents, or `None` with none queued.
+	/// When the earliest non-empty sample still to publish presents, or `None` with none queued.
 	fn earliest(&self) -> Option<Timestamp> {
 		let timescale = self.declared.timescale;
 		self.samples
 			.iter()
+			.filter(|sample| sample.size > 0)
 			.filter_map(|sample| sample.timestamp(timescale).ok())
 			.reduce(|a, b| if at_or_before(a, b) { a } else { b })
 	}
@@ -216,6 +217,10 @@ fn at_or_before(a: Timestamp, b: Timestamp) -> bool {
 		_ => false,
 	}
 }
+
+/// The most video keyframes kept while no audio is queued, for audio that resumes behind the
+/// latest of them. Audio resuming behind all of them opens no group until it reaches one.
+const IDLE_KEYFRAMES: usize = 16;
 
 /// How long an audio group spans in a file without video, which has no keyframes for the audio
 /// to follow.
@@ -326,6 +331,9 @@ impl<E: CatalogExt> Import<E> {
 					if header.len() == header_len(header) {
 						let header = std::mem::take(header);
 						file.begin(&header)?;
+						// An empty sample at the box's start needs none of its bytes, as in an
+						// `mdat` with no payload, so it publishes now.
+						self.publish()?;
 					}
 				}
 				Body::Metadata {
@@ -351,10 +359,15 @@ impl<E: CatalogExt> Import<E> {
 					let end = *end;
 					let media = matches!(file.body, Body::Media(_));
 					let start = file.position;
-					let count = match end {
+					let mut count = match end {
 						Some(end) => usize::try_from(end - start).unwrap_or(usize::MAX).min(data.len()),
 						None => data.len(),
 					};
+					// After the moov, take media up to the end of the next sample to publish, so a
+					// large write is held a sample at a time rather than whole.
+					if media && let Some(next) = file.next_end().filter(|&next| next > start) {
+						count = count.min(usize::try_from(next - start).unwrap_or(usize::MAX));
+					}
 					let (bytes, rest) = data.split_at(count);
 					data = rest;
 					file.position += count as u64;
@@ -495,8 +508,8 @@ impl<E: CatalogExt> Import<E> {
 			}
 			// The first sample is ready, so anchor the clock now rather than when the moov arrived,
 			// on the earliest sample queued: a picture decoding after the first keyframe may present
-			// before it.
-			if self.timebase.offset().is_none() {
+			// before it. An empty sample is skipped, so it neither anchors the clock nor counts.
+			if sample.size > 0 && self.timebase.offset().is_none() {
 				for track in tracks.iter_mut() {
 					track.fill(ANCHOR_DEPTH, &mut file.allowance)?;
 				}
@@ -760,6 +773,13 @@ impl File {
 		Ok(())
 	}
 
+	/// Where the next sample to publish ends in the file, once the `moov` arrived.
+	fn next_end(&self) -> Option<u64> {
+		let tracks = self.tracks.as_ref()?;
+		let sample = tracks[next(tracks)?].samples[0];
+		Some(sample.offset.saturating_add(u64::from(sample.size)))
+	}
+
 	/// Drop the held media before the next sample to publish, which no later one takes, and the
 	/// keyframes no audio sample still to publish follows.
 	fn trim(&mut self) {
@@ -780,9 +800,9 @@ impl File {
 		}
 
 		// An audio sample follows the latest keyframe at or before it, so only the latest one at or
-		// before the earliest audio still to publish, and those after it, are still read. An audio
-		// track with nothing queued has nothing to follow them: its next sample arrives with a
-		// later fragment, if any does, so it holds none back.
+		// before the earliest audio still to publish, and those after it, are still read. Audio
+		// with nothing queued resumes with a later fragment, if any, possibly behind the latest
+		// keyframe, so the last few are kept for it, and no more however long it stays away.
 		let Some(video) = self.video else {
 			return;
 		};
@@ -795,11 +815,13 @@ impl File {
 			})
 			.reduce(|a, b| if at_or_before(a, b) { a } else { b });
 		let keyframes = &mut tracks[video].keyframes;
-		let passed = match audio {
-			Some(audio) => keyframes.partition_point(|keyframe| at_or_before(*keyframe, audio)),
-			None => keyframes.len(),
+		let stale = match audio {
+			Some(audio) => keyframes
+				.partition_point(|keyframe| at_or_before(*keyframe, audio))
+				.saturating_sub(1),
+			None => keyframes.len().saturating_sub(IDLE_KEYFRAMES),
 		};
-		keyframes.drain(..passed.saturating_sub(1));
+		keyframes.drain(..stale);
 	}
 }
 
@@ -1271,14 +1293,15 @@ mod tests {
 		data
 	}
 
-	/// A `moof` at file offset `start` with `count` samples of track 1 decoding from `time`, then
-	/// the `mdat` holding them.
-	fn long_fragment(start: u64, count: u32, time: u64) -> Vec<u8> {
+	/// A `moof` at file offset `start` with `count` samples of track 1 of `size` bytes each decoding
+	/// from `time`, then the `mdat` holding them.
+	fn long_fragment(start: u64, count: u32, size: u32, time: u64) -> Vec<u8> {
 		let build = |len: i32| mp4_atom::Moof {
 			traf: vec![mp4_atom::Traf {
 				tfhd: mp4_atom::Tfhd {
 					track_id: 1,
 					base_data_offset: Some(start),
+					default_sample_size: Some(size),
 					..Default::default()
 				},
 				tfdt: Some(mp4_atom::Tfdt {
@@ -1300,7 +1323,10 @@ mod tests {
 		let len = data.len() as i32;
 		data.clear();
 		build(len).encode(&mut data).unwrap();
-		data.extend(mdat(count));
+		data.extend(super::super::index::tests::mp4_box(
+			b"mdat",
+			&vec![0; (count * size) as usize],
+		));
 		data
 	}
 
@@ -1320,7 +1346,12 @@ mod tests {
 		let mut data = empty_moov(vec![trak]);
 		assert!(skipped > data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
 		for index in 0..fragments {
-			data.extend(long_fragment(data.len() as u64, count, u64::from(index * count) * 100));
+			data.extend(long_fragment(
+				data.len() as u64,
+				count,
+				SIZE,
+				u64::from(index * count) * 100,
+			));
 		}
 
 		let mut expected = from_zero(indexed(&data));
@@ -1383,8 +1414,8 @@ mod tests {
 		);
 	}
 
-	/// On a long fragmented stream, the import keeps only the keyframes audio still follows,
-	/// and the audio groups still open at each of them.
+	/// On a long fragmented stream, the import keeps only the keyframes audio may still follow,
+	/// not one per fragment, and the audio groups still open at each of them.
 	#[tokio::test(start_paused = true)]
 	async fn a_long_stream_keeps_only_the_keyframes_audio_follows() {
 		use super::super::index::tests::video;
@@ -1393,7 +1424,7 @@ mod tests {
 		let data = fragmented(vec![video, opus(2)], 50);
 		let (mut import, catalog, consumer) = import();
 		import.decode(&data).unwrap();
-		assert!(keyframes(&import) <= 1, "{} keyframes", keyframes(&import));
+		assert!(keyframes(&import) <= IDLE_KEYFRAMES, "{} keyframes", keyframes(&import));
 		let _finished = import.finish().unwrap();
 		let mut tracks = from_zero(published(&consumer, &catalog).await);
 		let keyframes = groups(&mut tracks[0]);
@@ -1407,10 +1438,10 @@ mod tests {
 		file.tracks.as_ref().unwrap()[file.video.unwrap()].keyframes.len()
 	}
 
-	/// A live fragmented stream whose audio stops keeps no more keyframes than one that has
-	/// none: an audio track with nothing queued holds none back.
+	/// A live fragmented stream whose audio stops keeps a few keyframes for it to resume behind,
+	/// not one per fragment.
 	#[tokio::test(start_paused = true)]
-	async fn audio_that_stops_holds_no_keyframes_back() {
+	async fn audio_that_stops_holds_few_keyframes_back() {
 		use super::super::index::tests::video;
 
 		let video = video(moov(stbl(0), Vec::new())).trak.remove(0);
@@ -1422,7 +1453,65 @@ mod tests {
 		}
 		let (mut import, _catalog, _consumer) = import();
 		import.decode(&data).unwrap();
-		assert!(keyframes(&import) <= 1, "{} keyframes", keyframes(&import));
+		assert!(keyframes(&import) <= IDLE_KEYFRAMES, "{} keyframes", keyframes(&import));
+	}
+
+	/// Audio that resumes in a later fragment behind the latest video keyframe still opens its
+	/// group at the keyframe before it.
+	#[tokio::test(start_paused = true)]
+	async fn resumed_audio_follows_the_keyframe_before_it() {
+		use super::super::index::tests::video;
+
+		let video = video(moov(stbl(0), Vec::new())).trak.remove(0);
+		let mut data = empty_moov(vec![video, opus(2)]);
+		// Every video sample is a keyframe. The audio stops after the first fragment and resumes
+		// at 1.5 s, after the keyframe at 2 s arrived.
+		for (tracks, time) in [(&[1, 2][..], 0), (&[1], 1000), (&[1], 2000), (&[2], 1500)] {
+			data.extend(fragment(data.len() as u64, tracks, time));
+		}
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(groups(&mut tracks[1]), [0, 1_500_000]);
+	}
+
+	/// A fragment's empty sample publishes without waiting for media, even when its `mdat` holds
+	/// none.
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_sample_in_an_empty_mdat_publishes() {
+		let mut data = empty_moov(vec![opus(1)]);
+		data.extend(long_fragment(data.len() as u64, 1, SIZE, 0));
+		data.extend(long_fragment(data.len() as u64, 1, 0, 100));
+		let (mut import, _catalog, _consumer) = import();
+		import.decode(&data).unwrap();
+		let _finished = import.finish().unwrap();
+	}
+
+	/// An empty sample before the first one with bytes doesn't anchor the clock, so a pause in
+	/// the middle of the first sample with bytes doesn't make it late.
+	#[tokio::test(start_paused = true)]
+	async fn an_empty_first_sample_does_not_anchor_the_clock() {
+		let mut tables = stbl(2);
+		tables.stsz.samples = mp4_atom::StszSamples::Different { sizes: vec![0, SIZE] };
+		let mut data = Vec::new();
+		moov(tables.clone(), Vec::new()).encode(&mut data).unwrap();
+		tables.stco = Some(mp4_atom::Stco {
+			entries: vec![data.len() as u32 + 8],
+		});
+		data.clear();
+		moov(tables, Vec::new()).encode(&mut data).unwrap();
+		data.extend(mdat(1));
+
+		let (mut import, catalog, consumer) = import();
+		let (head, tail) = data.split_at(data.len() - 5);
+		import.decode(head).unwrap();
+		tokio::time::advance(std::time::Duration::from_secs(10)).await;
+		import.decode(tail).unwrap();
+		let now = catalog.clock().now().as_micros().unwrap();
+		let _finished = import.finish().unwrap();
+		let first = published(&consumer, &catalog).await[0][0].0;
+		assert!(
+			now < first + 1_000_000,
+			"the first frame at {first} µs is stale at {now} µs"
+		);
 	}
 
 	/// A constant-size table costs the `moov` nothing per sample, so a long constant-bitrate
