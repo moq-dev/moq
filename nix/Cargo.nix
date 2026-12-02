@@ -12912,9 +12912,9 @@ rec {
       };
       "http" = rec {
         crateName = "http";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
-        sha256 = "1q4wpz5hb4cf37g3jrdyffrpa6ngidmd9wrfph92fddzprl3b3ci";
+        sha256 = "01bwhmdilbfw6wznrrsikz44yfig4nncicx5za11fbc0hb8c4zd0";
         authors = [
           "Alex Crichton <alex@alexcrichton.com>"
           "Carl Lerche <me@carllerche.com>"
