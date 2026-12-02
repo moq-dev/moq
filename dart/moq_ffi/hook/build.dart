@@ -282,7 +282,11 @@ String _target(CodeConfig code) {
     OS.iOS => switch ((arch, code.iOS.targetSdk)) {
       (Architecture.arm64, IOSSdk.iPhoneOS) => 'aarch64-apple-ios',
       (Architecture.arm64, IOSSdk.iPhoneSimulator) => 'aarch64-apple-ios-sim',
-      (Architecture.x64, IOSSdk.iPhoneSimulator) => 'x86_64-apple-ios',
+      (Architecture.x64, IOSSdk.iPhoneSimulator) => throw UnsupportedError(
+        'moq_ffi ships no x86_64 iOS simulator library: set '
+        'EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64 in the Xcode project, '
+        'or build only the active arch on an Apple silicon Mac',
+      ),
       _ => throw UnsupportedError('unsupported iOS target: $arch'),
     },
     OS.linux => switch (arch) {
@@ -292,7 +296,10 @@ String _target(CodeConfig code) {
     },
     OS.macOS => switch (arch) {
       Architecture.arm64 => 'aarch64-apple-darwin',
-      Architecture.x64 => 'x86_64-apple-darwin',
+      Architecture.x64 => throw UnsupportedError(
+        'moq_ffi ships no Intel macOS library: set EXCLUDED_ARCHS = x86_64 '
+        'in the macOS Runner target to build an arm64-only app',
+      ),
       _ => throw UnsupportedError('unsupported macOS architecture: $arch'),
     },
     OS.windows => switch (arch) {
