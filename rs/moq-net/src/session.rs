@@ -124,6 +124,14 @@ pub struct Stats {
 	pub estimated_send_rate: Option<bandwidth::Rate>,
 
 	/// Total bytes sent over the connection, including retransmissions and overhead.
+	///
+	/// A transport with no byte count of its own, such as a WebSocket where the platform
+	/// cannot read the socket's, reports `Some(0)` rather than `None`. A reader that diffs two
+	/// samples sees no bytes moved, which grades the same as an absent counter.
+	///
+	/// A reconnect or GOAWAY replaces the session, and the counter starts over. A reader that
+	/// diffs samples detects the reset only when the new count is lower, so one interval can
+	/// mix two sessions' counters. That costs one misgraded interval and is accepted.
 	pub bytes_sent: Option<u64>,
 
 	/// Total bytes received over the connection, including duplicates and overhead.
