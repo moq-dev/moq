@@ -102,7 +102,7 @@ impl State {
 
 	/// The concrete microphone in use, or the last one that failed while live.
 	///
-	/// This is `None` for system-audio capture.
+	/// This is `None` for system and application audio capture.
 	pub fn device(&self) -> Option<&capture::Device> {
 		self.device.as_ref()
 	}

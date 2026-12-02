@@ -34,7 +34,7 @@ unimplemented, because xdg-desktop-portal owns source selection:
   `Unsupported` elsewhere. This is independent of the screencast portal.
 - **Applications** have no portal concept behind them. Decided 2026-11-15
   (maintainer, /quest-complete, with
-  [Windows capture parity](/quest/m3/capture-windows.md)): ✅ (A) Linux offers
+  Windows capture parity): ✅ (A) Linux offers
   window capture only: `Source::App` stays macOS-only and fails with its
   reason here, and a listing uses apps only to group windows
   (rejected: (B) build app capture by composing an app's windows). No
@@ -47,11 +47,10 @@ unimplemented, because xdg-desktop-portal owns source selection:
   a running app can be chosen. An app is every stream node with its
   `application.process.id` (one game may open several), mixed together, and
   capture follows nodes as the app opens and closes them, matching the
-  Windows process tree and the macOS application. The Windows and macOS halves
-  share the same `moq_audio::capture` source.
+  Windows process tree and the macOS application. It is the same
+  `moq_audio::capture::Source::App`, listed by `capture::apps`, that Windows
+  already captures through WASAPI process loopback.
 
 ## Related
 
-- [Windows capture parity](/quest/m3/capture-windows.md) - the same gaps,
-  through Windows.Graphics.Capture and WASAPI
 - [A capture listing a picker can draw](/quest/m3/capture-list.md) - lists apps on X11 with the identity an app capture would name, and tells a caller that the picker stands in for a list on Wayland

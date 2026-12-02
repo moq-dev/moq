@@ -55,7 +55,7 @@ pub enum Mode {
 /// captured by default; use `--video off` / `--audio off` to publish only one.
 ///
 /// The video source is one of `--camera` / `--display` / `--window` / `--app`,
-/// and the audio source one of `--microphone` / `--system-audio`, defaulting to
+/// and the audio source one of `--microphone` / `--system-audio` / `--app-audio`, defaulting to
 /// the default camera and microphone. Run `moq devices` to list the ids each one
 /// takes.
 #[cfg(feature = "capture")]
@@ -137,10 +137,17 @@ pub struct CaptureArgs {
 	pub microphone: Option<Option<String>>,
 
 	/// Capture the system (desktop) audio instead of a microphone: everything the
-	/// machine is playing, minus this process. macOS only, and it needs the Screen
-	/// Recording permission. It is encoded as music.
+	/// machine is playing, minus this process. macOS and Windows; macOS needs the
+	/// Screen Recording permission. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub system_audio: bool,
+
+	/// Capture one application's audio instead of a microphone, by the id
+	/// `moq devices` reports (a process id), including the processes it started.
+	/// Capture ends when the application exits. Windows only. It is encoded as
+	/// music.
+	#[usage(long, group = "audio-source")]
+	pub app_audio: Option<String>,
 
 	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
 	#[usage(long)]
@@ -1217,8 +1224,8 @@ impl CaptureArgs {
 			"--video off conflicts with --camera, --display, --window, and --app"
 		);
 		anyhow::ensure!(
-			self.audio != Mode::Off || (self.microphone.is_none() && !self.system_audio),
-			"--audio off conflicts with --microphone and --system-audio"
+			self.audio != Mode::Off || (self.microphone.is_none() && !self.system_audio && self.app_audio.is_none()),
+			"--audio off conflicts with --microphone, --system-audio, and --app-audio"
 		);
 		Ok(())
 	}
@@ -1305,6 +1312,8 @@ impl CaptureArgs {
 
 		if self.system_audio {
 			Source::System
+		} else if let Some(id) = &self.app_audio {
+			Source::App(id.clone())
 		} else {
 			Source::Microphone(self.microphone.clone().flatten())
 		}
@@ -1321,12 +1330,12 @@ impl CaptureArgs {
 	/// it through the catalog either way. The source sets the kind, as
 	/// `@moq/publish`'s microphone and screen sources do.
 	fn audio_encode(&self, bandwidth: moq_net::bandwidth::Allocator) -> moq_audio::encode::Options {
-		use moq_audio::encode::Kind;
+		use moq_audio::{capture::Source, encode::Kind};
 
 		let mut options = moq_audio::encode::Options::default();
-		options.config.kind = Some(match self.system_audio {
-			true => Kind::Music,
-			false => Kind::Voice,
+		options.config.kind = Some(match self.audio_source() {
+			Source::Microphone(_) => Kind::Voice,
+			_ => Kind::Music,
 		});
 		options.config.bitrate = self
 			.audio_bitrate
@@ -1493,6 +1502,7 @@ pub(crate) mod tests {
 			(&[][..], Kind::Voice),
 			(&["--microphone"][..], Kind::Voice),
 			(&["--system-audio"][..], Kind::Music),
+			(&["--app-audio", "1234"][..], Kind::Music),
 		] {
 			let options = capture_args(flags).audio_capture(Allocator::unlimited()).1;
 			assert_eq!(options.config.kind, Some(kind), "{flags:?}");
@@ -1513,6 +1523,7 @@ pub(crate) mod tests {
 			&["--video", "off", "--app", "app"],
 			&["--audio", "off", "--microphone"],
 			&["--system-audio", "--audio", "off"],
+			&["--app-audio", "1234", "--audio", "off"],
 		] {
 			let argv = [vec!["moq", "import", "capture"], flags.to_vec()].concat();
 			assert!(

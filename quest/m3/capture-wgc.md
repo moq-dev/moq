@@ -7,8 +7,8 @@ The WGC backend for `Source::Display` and `Source::Window` (`capture/wgc.rs`,
 Windows CI has no desktop, so only the notification, pacing, startup, and
 selector logic run there. Fix any bug the matrix turns up.
 
-Out of scope: application capture and system audio, which stay in
-[Windows capture parity](/quest/m3/capture-windows.md).
+Out of scope: application capture, which stays macOS-only, and system audio,
+which WASAPI process loopback captures.
 
 ## Plan
 
@@ -39,5 +39,4 @@ this quest open for them.
 
 ## Related
 
-- [Windows capture parity](/quest/m3/capture-windows.md) - app capture and system audio, which WGC does not answer
 - [Direct3D11 render import](/quest/m4/render-d3d11.md) - the other end of keeping Windows frames on the GPU

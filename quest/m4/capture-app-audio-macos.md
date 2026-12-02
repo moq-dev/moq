@@ -13,10 +13,11 @@ audio here (`Source::System`), and an `SCContentFilter` that includes only one
 application's windows limits the audio to that app. Apps are listed from
 `SCShareableContent`, so only a running app can be chosen. It needs the
 Screen Recording permission, like system audio. Per-app audio is its own
-source variant naming the application; `Source::System` keeps capturing all
-desktop audio through its display filter.
+source variant naming the application: `Source::App`, listed by
+`capture::apps`, which Windows already captures and macOS reports as
+`Unsupported`. `Source::System` keeps capturing all desktop audio through its
+display filter.
 
 ## Related
 
 - [Linux capture parity](/quest/m3/capture-linux.md) - per-app audio through PipeWire nodes
-- [Windows capture parity](/quest/m3/capture-windows.md) - per-app audio through WASAPI process loopback

@@ -65,6 +65,7 @@ static OVERLAYS: &[CompletionOverlay<'static>] = &[
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "WINDOW", windows),
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "APP", apps),
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "MICROPHONE", microphones),
+	CompletionOverlay::asynchronous(CAPTURE_PATH, "APP_AUDIO", audio_apps),
 ];
 
 /// See [`OVERLAYS`].
@@ -308,6 +309,17 @@ fn microphones(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 		sources(moq_audio::capture::devices(), |device| match device.default {
 			true => Candidate::described(device.id.clone(), "the default input"),
 			false => Candidate::new(device.id.clone()),
+		})
+		.await
+	})
+}
+
+/// Complete `--app-audio` from the applications that have opened an audio output.
+#[cfg(feature = "capture")]
+fn audio_apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
+	Box::pin(async move {
+		sources(moq_audio::capture::apps(), |app| {
+			Candidate::described(app.id.clone(), app.name.clone())
 		})
 		.await
 	})
