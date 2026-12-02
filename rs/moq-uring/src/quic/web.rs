@@ -262,7 +262,7 @@ impl Request {
 
 	/// Accept with a `200` and no subprotocol.
 	pub async fn ok(self) -> Result<Session, Error> {
-		self.respond(proto::ConnectResponse::OK).await
+		self.respond(proto::ConnectResponse::new(http::StatusCode::OK)).await
 	}
 
 	/// Refuse with a 4xx or 5xx status code, ending the handshake.
