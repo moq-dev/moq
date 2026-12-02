@@ -16,14 +16,14 @@ Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/ki
 
 Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: 6-hour signal-only batches, and one reusable `release-checks.yml` of about 20 minutes that `release`'s merge queue and the publishers run on every candidate (rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
 
-Agent: m3, in the ci epic, since a slow release check blocks no release. [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) stays in m0, since a Features run cancelled at its limit fails every candidate.
+Agent: m3, in the ci epic, since a slow release check blocks no release. Features finishes inside its job limit stayed in m0, since a Features run cancelled at its limit fails every candidate.
 
 Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) (`64ff4bb1d2`, 2026-11-30): 142 minutes of wall time and 2,545 job-minutes over 210 jobs; the other 11-30 scheduled runs took TS 49 (one job) and Video 1. Release-check members over 20 minutes, and what each does:
 
 | Suite | Runner today | Min | Plan |
 | ----- | ------------ | --- | ---- |
 | `platform / macOS` | `macos-latest` | 79 | stays hosted; shard its build and tests (`just rs macos`, `macos-test`), with `mbx` hits |
-| `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | [features-limit](/quest/m0/nightly/features-limit.md) splits it by phase; move the shards to self-hosted runners |
+| `features / Features (rs features)` | `ubuntu-24.04-arm` | 60+ (cancelled) | split into five shards (`just rs features <shard>`); move the shards to self-hosted runners |
 | TS validation | `ubuntu-latest` | 49 | one job of sequential steps; one shard per step |
 | `platform / Windows` | `windows-2022` | 47 | the Windows PC; shard |
 | `Tests (test route-sweep)`, `(test route-race)` | `ubuntu-24.04-arm` | 30, 25 | shard by seed range |
@@ -36,8 +36,11 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 
 Instructions counts its range from its newest tested run, usually a few landings ([the release count](/quest/m3/landing-counts/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
 
-Caching:
+Caching and dependency decoupling:
 
+- FFI consumer decoupling (folded 2026-12-02 from [moq-dev/moq#10257](https://github.com/moq-dev/moq/issues/10257), maintainer `/quest-import`): trace which artifacts each downstream FFI consumer actually downloads and restructure the workflows so consumers do not block on whole matrices or whole reusable workflows (`needs` cannot wait on one matrix leg or one job inside another workflow):
+  - In `.github/workflows/release-ffi.yml`, split the `x86_64-unknown-linux-gnu` build into its own job so `bindings` waits only on that Linux job (~14 min instead of ~87 min for the Apple targets) when Linux is requested, while retaining the source-build fallback for Apple-only Swift dispatches that do not build Linux.
+  - Decouple `release-c` and `release-cpp` from waiting on the entire `release-shared-ffi` reusable workflow **and** remove the whole-`native` matrix wait before `cpp-native` in `.github/workflows/release-shared-ffi.yml` (carry the per-target dependency end to end through native build, installed-consumer check, and C/C++ packaging so Linux C/C++ does not wait on iOS/macOS builds), keeping validation evidence attached to the artifacts.
 - `mbx`: the self-hosted shards and every dry-run build read and write it. The publish wrappers keep compiling shipped binaries from source without `mbx`, as `release-ffi.yml`'s comment requires; only the release checks' dry-run builds read it, through an input of the shared build workflow that the publish wrapper leaves off.
 - Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a candidate whose tree matches one already checked (a promotion right after a batch, or a rerun) costs little. A tag on a commit the `release` queue already checked does not rerun the checks at all: its publish wrapper reads the queue's evidence ([release checks](/quest/m0/release-checks.md)).
 - Nix: the dev shell comes from `nix.moq.dev` ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)). A release check that misses it builds the shell once per runner and keeps it in the host's store.
@@ -49,13 +52,13 @@ Public API: none. Wire: none.
 ## Required
 
 - [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the workflow this speeds up
-- [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) - the phase split whose shards move here
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - the tiers the left-out suites run in
 - [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - the dev shell the checks substitute
 
 ## Closes
 
 - [#10164](https://github.com/moq-dev/moq/issues/10164)
+- [#10257](https://github.com/moq-dev/moq/issues/10257)
 
 ## Related
 
