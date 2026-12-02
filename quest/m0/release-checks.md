@@ -26,7 +26,7 @@ Decided 2026-12-01 (maintainer, [comment](https://github.com/moq-dev/moq/pull/10
 
 Members, with minutes from Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170) and the other 11-30 scheduled runs:
 
-- Gate (26), Features (60+, cancelled; [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md)), and every `Tests` lane but the weekly ones below: doctest, multicast, quic-sim, quic-stress, render-sw, rung-disable, sweep, tsan, uring, v4l2, audio-devices, cli-export, hls-conformance, drain, drill impaired, json-properties, qmux, resume-model, route-race (25), route-sweep (30), `gh test-integration`, and `js worklet-matrix`.
+- Gate (26), Features (60+, cancelled; split into five parallel shards since), and every `Tests` lane but the weekly ones below: doctest, multicast, quic-sim, quic-stress, render-sw, rung-disable, sweep, tsan, uring, v4l2, audio-devices, cli-export, hls-conformance, drain, drill impaired, json-properties, qmux, resume-model, route-race (25), route-sweep (30), `gh test-integration`, and `js worklet-matrix`.
 - Platform macOS (79) and Windows (47), X11 (10), C (6), C++ (5), Android's build (4), OBS (10), OBS TSan (12), libmoq C fixtures (11), BBB rendition alignment (8), the Firefox player's media lane (11), audio-replay (1), the Agda route proof (5), and the Verus kio log proof (1).
 - api-diff, run with the release kind (below), TS (49), Video (1), and Instructions over its range.
 - Released wire compatibility (`just test wire-compat`), moved out of `interop.yml` into a suite of its own.
