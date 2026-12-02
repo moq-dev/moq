@@ -40,6 +40,11 @@ its load-time libpipewire link).
   and hold the cut). This replaces the earlier plan to add `pipewire` to the
   defaults: `capture` stays off by default until every distribution ships
   it, and a V4L2-only capture build now also compiles ashpd's dependencies.
+- moq-cli's bare `--window` and Wayland `--display` pick through the portal
+  only under its own `pipewire` feature (`#[cfg(all(target_os = "linux",
+  feature = "pipewire"))]` in `rs/moq-cli/src/publish.rs`). Move those video
+  guards and their tests to Linux `capture`, and verify both flags on a
+  `capture`-only build; moq-cli's `pipewire` keeps only its moq-audio half.
 - Update the feature comments in `rs/moq-video/Cargo.toml` and
   `rs/moq-cli/Cargo.toml`, `doc/bin/cli.md`'s "links libpipewire" note, and
   `flake.nix`'s comment on why the dev shell carries pipewire (bindgen and

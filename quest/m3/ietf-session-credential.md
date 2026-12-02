@@ -51,9 +51,13 @@ connection.
   `js/net/src/ietf/`, whose requests carry only route tokens today): put the
   session's current credential on each SUBSCRIBE, FETCH (fills included),
   TRACK_STATUS, and SUBSCRIBE_NAMESPACE. When it renews, the next request
-  carries the new one, and a REQUEST_UPDATE carries it on every live request
-  still holding the old one before it expires, since a previous-release
-  acceptor renews only the request a token arrives on.
+  carries the new one, and a REQUEST_UPDATE carries it on every live
+  SUBSCRIBE and SUBSCRIBE_NAMESPACE still holding the old one before it
+  expires, since a previous-release acceptor renews only the request a token
+  arrives on. A FETCH can't be updated after `FETCH_OK` (its responder only
+  polls for cancellation and token expiry, `ietf/publisher.rs`), so an
+  unfinished FETCH whose old credential would expire first is reissued with
+  the new one from the first object it has not received.
 - **Delete** the request-scoped grant machinery (`RequestGrant`, `Link`'s
   `request_tokens` index, `RequestVerdict`) once nothing uses it. Route
   credentials share it today, so keep only what they need.
@@ -61,7 +65,8 @@ connection.
   their own credential; a version that cannot carry one leaves it untouched;
   a fill FETCH carries the current credential and renews the session; one
   renewal on any request renews every request, a paused one needing none of
-  its own; a PUBLISH_NAMESPACE token still authorizes only its announce.
+  its own; a PUBLISH_NAMESPACE token still authorizes only its announce; a rotation
+  while a FETCH is stalled reissues it and loses no object.
 
 Run `just test interop --all`, since this changes what moq-transport puts on
 the wire. A previous-release acceptor still renews only the request a token

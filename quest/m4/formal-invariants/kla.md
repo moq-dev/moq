@@ -22,8 +22,9 @@ copying `kla::live` into `kio::model`, which leaves two checkers to keep in
 sync; keeping TLC as the liveness checker instead of moving to `kla`, which
 reverses part of the 2026-11-28 decision to retire every Rust TLA+ model). A
 public repository can't depend on an unpublished crate, hence the wait.
-Existing TLA+ checks stay until this quest replaces each with equivalent
-`kla` coverage, so the publication wait drops no coverage.
+Each TLA+ check stays until the quest that owns its model lands equivalent
+`kla` coverage (this one migrates only the existing `kio::model` checks), so
+neither the publication wait nor this quest drops coverage.
 
 Agent: quests that check liveness require this one instead of the deleted
 quest and write their safety checks on `kla` too, so nothing is ported

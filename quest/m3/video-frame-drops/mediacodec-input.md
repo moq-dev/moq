@@ -45,9 +45,11 @@ never handed to an encoder. With nothing in flight it already waits
   requests a sync frame before waiting for an input buffer, and Android
   promises one only "soon", so the codec may key an earlier frame still in
   flight. Request the sync frame once the cut frame's input buffer is in
-  hand, and keep `keyframe_pending` until an output key frame at or after the
-  cut frame's timestamp, so the cut never lands early. Test cuts under
-  input-buffer pressure too.
+  hand, and keep `keyframe_pending` until an output key frame whose sample time
+  (the codec's monotonic `sample_time()`, which it echoes on the matching
+  output) is at or after the cut frame's, so the cut never lands early. Not
+  the source timestamp, which two accepted frames can share. Test cuts under
+  input-buffer pressure, including frames with equal source timestamps.
 - Test on a device or emulator (`just rs android-test`): frames fed faster
   than the codec drains each come out as one access unit, in order.
 
