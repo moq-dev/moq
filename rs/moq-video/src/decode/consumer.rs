@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use hang::catalog::VideoConfig;
 use kio::clock::Instant;
 use moq_mux::container::Read as Encoded;
+use sync_wrapper::SyncWrapper;
 
 use super::decoder::Config;
 use super::sink::Sink;
@@ -140,7 +141,9 @@ fn stated(options: &Options) -> Delay {
 /// [`Config::output`](super::Config::output) asked for. The direct mirror of
 /// `moq_audio::decode::Consumer`.
 pub struct Consumer {
-	slot: Slot,
+	/// Only ever reached through `&mut self`, which is what keeps the consumer `Sync` while the
+	/// reader and its in-flight read are not.
+	slot: SyncWrapper<Slot>,
 	/// The subscription's preferences, reachable while a read holds the reader, until the track
 	/// ends: holding them past that would keep the publisher's demand the container released.
 	control: Option<moq_net::track::Control>,
@@ -154,6 +157,11 @@ pub struct Consumer {
 	/// the read applies it before it next waits on the track.
 	retune: kio::Lock<Option<Delay>>,
 }
+
+const _: () = {
+	const fn assert_sync<T: Sync>() {}
+	assert_sync::<Consumer>();
+};
 
 /// Access units a [`Reader`] remembers the arrival of while its decoder holds them.
 ///
@@ -226,7 +234,7 @@ impl Consumer {
 			name: reader.decoder.name().to_owned(),
 			control: Some(control),
 			max_age,
-			slot: Slot::Idle(Box::new(reader)),
+			slot: SyncWrapper::new(Slot::Idle(Box::new(reader))),
 			arrival: None,
 			options,
 			retune,
@@ -265,7 +273,7 @@ impl Consumer {
 		}
 		self.options.delay = self.options.delay.with_max(max);
 		let delay = stated(&self.options);
-		match &mut self.slot {
+		match self.slot.get_mut() {
 			Slot::Idle(reader) => {
 				*self.retune.lock() = None;
 				reader.track.set_delay(delay);
@@ -318,19 +326,18 @@ impl Consumer {
 	}
 
 	fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Read>, Error>> {
-		if matches!(self.slot, Slot::Idle(_)) {
+		let slot = self.slot.get_mut();
+		if matches!(slot, Slot::Idle(_)) {
 			// A pending placeholder holds the slot only while the reader moves into its step.
-			let Slot::Idle(mut reader) =
-				std::mem::replace(&mut self.slot, Slot::Busy(Box::pin(std::future::pending())))
-			else {
+			let Slot::Idle(mut reader) = std::mem::replace(slot, Slot::Busy(Box::pin(std::future::pending()))) else {
 				unreachable!("matched above");
 			};
-			self.slot = Slot::Busy(Box::pin(async move {
+			*slot = Slot::Busy(Box::pin(async move {
 				let result = reader.read().await;
 				(reader, result)
 			}));
 		}
-		let Slot::Busy(step) = &mut self.slot else {
+		let Slot::Busy(step) = slot else {
 			unreachable!("started above");
 		};
 		let Poll::Ready((reader, result)) = step.as_mut().poll(cx) else {
@@ -345,7 +352,7 @@ impl Consumer {
 			reader.track.set_delay(delay);
 		}
 		// Left idle after an error, so the next read asks it again and gets the same answer.
-		self.slot = Slot::Idle(reader);
+		*self.slot.get_mut() = Slot::Idle(reader);
 		let Some((read, arrival)) = result? else {
 			return Poll::Ready(Ok(None));
 		};
@@ -372,7 +379,7 @@ impl Consumer {
 
 	/// The decoder between reads.
 	fn reader(&mut self) -> &mut Reader {
-		let Slot::Idle(reader) = &mut self.slot else {
+		let Slot::Idle(reader) = self.slot.get_mut() else {
 			panic!("the decoder is not idle");
 		};
 		reader
