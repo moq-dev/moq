@@ -301,11 +301,12 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs
 
 Decided 2026-11-30 (maintainer, `/quest-plan` on group aborts and per-group error storage): ✅ the cut also waits on group-skip-and-drop, replacing `SUBSCRIBE_DROP`'s `Error Code` and optional `Max Age` on `moq-lite-07-wip` with three error-code-free messages (`SUBSCRIBE_DROP` `0x2`, `SUBSCRIBE_SKIP` `0x3`, and `SUBSCRIBE_OLD` `0x5` with plain `Max Age` in ms), removing per-group error codes and tombstones across Rust, JS, FFI, and wrappers, and keeping Track and Session errors intact (rejected: keeping `SUBSCRIBE_DROP` `Error Code`; single `SUBSCRIBE_DROP` with `Reason` varint; dropping `Max Age` staleness dedup; deferring wire cleanup past `0.22.0`).
 
+Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping it blocking until a downstream trace; an agent reproducing it in the downstream load test).
+
 ## Required
 
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants/README.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
 
-- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - its diagnosis may need a lite-07-wip wire change, which must land before the freeze
 
 ## Related
 

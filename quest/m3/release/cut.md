@@ -374,6 +374,8 @@ candidate:
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
+Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping it blocking until a downstream trace; an agent reproducing it in the downstream load test).
+
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
@@ -383,5 +385,4 @@ candidate:
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
 - [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
 - [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
-- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - an ordered oldest-first read through a warmed relay can hang (decided 2026-11-30)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes
