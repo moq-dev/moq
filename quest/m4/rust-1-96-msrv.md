@@ -15,7 +15,7 @@ Steps:
 - Review Rust 1.92 through 1.96 release notes and adopt high-value simplifications where existing workarounds can be deleted cleanly (documenting adopted features in the PR body; skip noisy churn).
 - Run MSRV compile check on Rust `1.96` and full `just ci`.
 
-Public API: MSRV bump to Rust `1.96` (semver-breaking for downstream Rust 1.91-1.95 users; land after `0.22.0` or in the next breaking window). Wire: none.
+Public API: none (MSRV raise; `RELEASE.md` does not class an MSRV raise as an API break). Wire: none.
 
 ## Related
 

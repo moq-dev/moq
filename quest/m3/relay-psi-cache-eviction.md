@@ -13,7 +13,7 @@ Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10371](https://g
 Today `rs/moq-relay/src/cache.rs` samples `MemAvailable` and cgroup limits on a 5 s `GOVERNOR_INTERVAL` timer, and `Pool::resize` (`rs/moq-net/src/model/cache.rs`) only lowers the byte target so idle publishers do not release cached bytes until writes happen.
 
 Steps:
-- Wake the headroom governor when the pool's charged bytes grow by a configurable/bounded step, re-reading cgroup `memory.current` and host `MemAvailable`.
+- Wake the headroom governor when the pool's charged bytes grow by a fixed, bounded step, re-reading cgroup `memory.current` and host `MemAvailable`.
 - On Linux, arm PSI triggers on cgroup `memory.pressure` and `/proc/pressure/memory` for memory growth outside the pool (keeping the existing fallback where PSI is unavailable or unsupported).
 - When `Pool::resize` shrinks the target below charged bytes, promptly evict unpinned cached groups even while publishers are idle, keeping pinned live edges protected.
 - Update stale doc comments in `rs/moq-relay/src/cache.rs` describing the 5 s polling and write-only debt repayment, and add paused-clock tests verifying prompt idle eviction and step-triggered resizes.
