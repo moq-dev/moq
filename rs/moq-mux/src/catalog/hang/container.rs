@@ -21,6 +21,8 @@ enum Format {
 	/// QUIC varint composition time offset (in track timescale) + raw codec bitstream, timed by
 	/// the MoQ transport timestamp as its decode time.
 	Cts(Kind, Option<legacy::Audio>),
+	/// Raw TS packet runs, paced by in-band PCR.
+	Mpeg2ts,
 }
 
 impl Wire {
@@ -50,6 +52,14 @@ impl Wire {
 		Self(Format::Cts(kind, None))
 	}
 
+	pub(crate) fn mpeg2ts() -> Self {
+		Self(Format::Mpeg2ts)
+	}
+
+	pub(crate) fn is_mpeg2ts(&self) -> bool {
+		matches!(self.0, Format::Mpeg2ts)
+	}
+
 	/// Configure a wire format for an explicitly named media role.
 	pub fn new(container: &hang::catalog::Container, kind: Kind) -> crate::Result<Self> {
 		match container {
@@ -69,7 +79,7 @@ impl Wire {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).prefix(timestamp).map(Some),
 			Format::Loc(kind) => loc::Wire(*kind).prefix(timestamp).map(Some),
 			Format::Raw(kind, _) => Ok(Some(raw::Wire(*kind).prefix())),
-			Format::Cmaf(_) | Format::Cts(..) => Ok(None),
+			Format::Cmaf(_) | Format::Cts(..) | Format::Mpeg2ts => Ok(None),
 		}
 	}
 }
@@ -128,6 +138,7 @@ impl Container for Wire {
 			Format::Loc(kind) => loc::Wire(*kind).end(frame),
 			Format::Raw(kind, _) => raw::Wire(*kind).end(frame),
 			Format::Cts(kind, _) => cts::Wire(*kind).end(frame),
+			Format::Mpeg2ts => None,
 		}
 	}
 
@@ -135,6 +146,7 @@ impl Container for Wire {
 		match &self.0 {
 			Format::Legacy(kind, _) | Format::Loc(kind) | Format::Raw(kind, _) | Format::Cts(kind, _) => *kind,
 			Format::Cmaf(wire) => <fmp4::Wire as Container>::kind(wire),
+			Format::Mpeg2ts => Kind::Data,
 		}
 	}
 
@@ -146,7 +158,7 @@ impl Container for Wire {
 	}
 
 	fn decode_order(&self) -> bool {
-		matches!(self.0, Format::Raw(..) | Format::Cts(..))
+		matches!(self.0, Format::Raw(..) | Format::Cts(..) | Format::Mpeg2ts)
 	}
 
 	fn check(&self, frame: &Frame) -> Result<(), Self::Error> {
@@ -168,6 +180,7 @@ impl Container for Wire {
 			Format::Loc(kind) => loc::Wire(*kind).finish_group(group, end),
 			Format::Raw(kind, _) => raw::Wire(*kind).finish_group(group, end),
 			Format::Cts(kind, _) => cts::Wire(*kind).finish_group(group, end),
+			Format::Mpeg2ts => Ok(()),
 		}
 	}
 
@@ -178,6 +191,7 @@ impl Container for Wire {
 			Format::Loc(kind) => loc::Wire(*kind).write(group, frames),
 			Format::Raw(kind, _) => raw::Wire(*kind).write(group, frames),
 			Format::Cts(kind, _) => cts::Wire(*kind).write(group, frames),
+			Format::Mpeg2ts => raw::Wire(Kind::Data).write(group, frames),
 		}
 	}
 
@@ -188,6 +202,25 @@ impl Container for Wire {
 			Format::Loc(kind) => return loc::Wire(*kind).decode(frame),
 			Format::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
 			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
+			Format::Mpeg2ts => {
+				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(mpeg2ts::ts::TsPacket::SIZE) {
+					return Err(crate::Error::InvalidTsObject);
+				}
+				// An untimed track uses the ordered reader without timestamp-based skips.
+				// Release replaces this placeholder before presenting any bytes.
+				let timestamp = if frame.timestamp.scale().is_some() {
+					frame.timestamp
+				} else {
+					moq_net::Timestamp::ZERO
+				};
+				return Ok(vec![Frame {
+					timestamp,
+					payload: frame.payload,
+					keyframe: false,
+					decode: None,
+					duration: None,
+				}]);
+			}
 		};
 		// These wires carry no duration, but the codec states each packet's.
 		if let Some(audio) = audio {

@@ -34,6 +34,12 @@ export const CatalogSchema: ZodMiniObject<{
 		lang: ZodMiniOptional<ZodMiniString<string>>;
 		maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 		maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
+		mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
+		mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 		name: ZodMiniString<string>;
 		namespace: ZodMiniOptional<ZodMiniString<string>>;
 		packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
@@ -43,6 +49,7 @@ export const CatalogSchema: ZodMiniObject<{
 			legacy: "legacy";
 			loc: "loc";
 			mediatimeline: "mediatimeline";
+			mpeg2ts: "mpeg2ts";
 			raw: "raw";
 		}>, ZodMiniString<string>]>;
 		renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;
@@ -68,6 +75,7 @@ export const PackagingSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
 	legacy: "legacy";
 	loc: "loc";
 	mediatimeline: "mediatimeline";
+	mpeg2ts: "mpeg2ts";
 	raw: "raw";
 }>, ZodMiniString<string>]>;
 
@@ -99,6 +107,12 @@ export const TrackSchema: ZodMiniObject<{
 	lang: ZodMiniOptional<ZodMiniString<string>>;
 	maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 	maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
+	mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
+	mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	name: ZodMiniString<string>;
 	namespace: ZodMiniOptional<ZodMiniString<string>>;
 	packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
@@ -108,6 +122,7 @@ export const TrackSchema: ZodMiniObject<{
 		legacy: "legacy";
 		loc: "loc";
 		mediatimeline: "mediatimeline";
+		mpeg2ts: "mpeg2ts";
 		raw: "raw";
 	}>, ZodMiniString<string>]>;
 	renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;

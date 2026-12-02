@@ -20,7 +20,9 @@ async fn respond_serves_a_route_rewritten_into_scope() {
 
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	let body = loop {
-		let response = server.respond(&route, Some("jwt=abc")).await;
+		let response = server
+			.respond(&route, moq_hls::server::Request::new(Some("jwt=abc")))
+			.await;
 		if response.status() == StatusCode::OK {
 			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 			let body = String::from_utf8(body.to_vec()).unwrap();
@@ -94,8 +96,27 @@ async fn a_cursor_records_a_publisher_without_fetch() {
 	}
 }
 
+/// How a publisher ends its broadcast.
+enum End {
+	/// Its route goes with the catalog still listing the rendition, as on a disconnect.
+	Route,
+	/// Its track writers go before its route, emptying the catalog on the way out.
+	TracksFirst,
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_disconnected_publisher_on_the_catalog_broadcast_answers_404() {
+async fn a_disconnected_publisher_serves_its_tail_until_idle() {
+	serves_its_tail_until_idle(End::Route).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publisher_dropping_its_tracks_first_serves_its_tail_until_idle() {
+	serves_its_tail_until_idle(End::TracksFirst).await;
+}
+
+/// A player trailing the live edge plays out what an ended broadcast listed, however its
+/// publisher went, until nothing requests the path for the window and its grace.
+async fn serves_its_tail_until_idle(end: End) {
 	let pair = Pair::connect().await;
 	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
 	publisher.write(0, 5, 1);
@@ -108,12 +129,34 @@ async fn a_disconnected_publisher_on_the_catalog_broadcast_answers_404() {
 		.await
 		.expect("remote resolve timed out")
 		.expect("remote broadcast");
+	if let End::TracksFirst = end {
+		drop(publisher.media.take());
+		// The emptied catalog reaches the export before the route ends.
+		let deadline = kio::clock::now().saturating_add(TIMEOUT);
+		while get(&app, "/live/master.m3u8").await.status() == StatusCode::OK {
+			assert!(
+				kio::clock::now() < deadline,
+				"the emptied catalog never reached the export"
+			);
+			kio::clock::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	}
 	drop(publisher);
 	kio::clock::timeout(TIMEOUT, remote.closed())
 		.await
 		.expect("publisher close timed out");
 
-	assert_missing(&get(&app, &media.replace("media.m3u8", &first)).await);
+	let first = media.replace("media.m3u8", &first);
+	assert_eq!(get(&app, &first).await.status(), StatusCode::OK);
+	let master = listed(&app, "/live/master.m3u8", TRACK).await;
+	assert_eq!(
+		media_uri(&app, "live").await,
+		media,
+		"the tail lists another identity: {master}"
+	);
+
+	kio::clock::sleep(std::time::Duration::from_secs(60)).await;
+	assert_missing(&get(&app, &first).await);
 }
 
 /// The server watches its whole scope, so a lookup rides one request to the peer rather than

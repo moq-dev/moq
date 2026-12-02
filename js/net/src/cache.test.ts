@@ -209,6 +209,151 @@ test("a forgotten run is asked only by a reader that never judged it", async () 
 	});
 });
 
+// A copy whose wire names every start forgets the skip below where its feed starts once the pool's
+// expiry window passes. A reader from the oldest group then asks a fill for the keys under the
+// start, and the upstream's answer settles them: the live feed never delivers there. JS asks the
+// evicted group as its own fill, where Rust asks one fill for both. Mirrors Rust
+// `a_forgotten_skip_below_the_start_settles_on_the_fill_answer`.
+test("a forgotten skip below the start settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 2n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 0n, 2n);
+		hooks.createEmpty(producer, 2n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 3n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		expect(later.tryNextItem()).toBeUndefined();
+		const first = await requests.requestedFill();
+		// It asks the keys under the start, then the evicted group, and upstream holds neither.
+		const fills: string[] = [];
+		const items: string[] = [];
+		for (
+			let fill = first;
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		}
+		expect(fills).toEqual(["0..2", "2..3"]);
+		expect(items).toEqual(["gap 0..2", "gap 2..3", "group 3"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
+// A forgotten skip under the start with unaccounted keys below it still settles a reader starting
+// inside it on the fill's answer: the copy accounts the skip's own keys, so the live feed owes none
+// of them. JS asks the evicted group as its own fill, as above. Mirrors Rust
+// `a_forgotten_skip_above_unaccounted_keys_settles_on_the_fill_answer` and
+// `a_forgotten_skip_under_the_start_accounts_its_keys_alone`.
+test("a forgotten skip above unaccounted keys settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 10n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 8n, 10n);
+		hooks.createEmpty(producer, 10n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 11n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{}], delay: { max: Duration.secs(3600) } }))
+			.ordered()
+			.withRange({ start: { included: 8n } });
+		expect(later.tryNextItem()).toBeUndefined();
+		const first = await Promise.race([requests.requestedFill(), clock.advance(1_000).then(() => undefined)]);
+		// It asks the skip's keys, then the evicted group, never a key below the skip.
+		const fills: string[] = [];
+		const items: string[] = [];
+		for (
+			let fill = first;
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		}
+		expect(fills).toEqual(["8..10", "10..11"]);
+		expect(items).toEqual(["gap 8..10", "gap 10..11", "group 11"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
+// A forgotten skip under the start stays accounted once the feed's start moves below it: the
+// publisher reported it already and does not report it again, so a reader from below the old start
+// asks a fill for its keys rather than wait on the live feed for good. Mirrors Rust
+// `a_forgotten_skip_under_a_start_moved_below_it_settles_on_the_fill_answer`.
+test("a forgotten skip under a start moved below it settles on the fill answer", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(10_000) });
+		const producer = pooled(pool);
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+		hooks.startTrack(producer, { start: 10n, resolved: true });
+		const requests = producer.requests();
+		hooks.skipTrackGroups(producer, 8n, 11n);
+		hooks.createEmpty(producer, 11n).finish();
+		await clock.advance(40_000);
+		hooks.createEmpty(producer, 12n).finish();
+		pool.sweep();
+		expect(dropsHeld(producer)).toEqual([]);
+		hooks.startTrack(producer, { start: 7n, resolved: true });
+
+		const later = producer
+			.subscribe(withMax({ order: "ascending", ranges: [{ start: 7n }], delay: { max: Duration.secs(3600) } }))
+			.ordered();
+		hooks.createEmpty(producer, 7n).finish();
+		const fills: string[] = [];
+		const items: string[] = [];
+		const read = () => {
+			for (let item = later.tryNextItem(); item; item = later.tryNextItem())
+				items.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group.start}`);
+		};
+		read();
+		for (
+			let fill = await Promise.race([requests.requestedFill(), clock.advance(1_000).then(() => undefined)]);
+			fill;
+			fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])
+		) {
+			fills.push(`${fill.start}..${fill.end}`);
+			fill.dropGroups(fill.start, fill.end);
+			await yieldNow();
+			read();
+		}
+		// JS asks the evicted group as its own fill, where Rust asks one fill for both.
+		expect(fills).toEqual(["8..11", "11..12"]);
+		expect(items).toEqual(["group 7", "gap 8..11", "gap 11..12", "group 12"]);
+
+		later.close();
+		requests.close();
+	});
+});
+
 // A failed fill answer's drop accounts nothing the feed owes, even once the pool forgets it: the gap
 // stays owed until the feed delivers it or the tail's grace passes, as Rust records no drop for it.
 test("a forgotten failed fill answer leaves its gap owed", async () => {

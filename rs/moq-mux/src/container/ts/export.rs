@@ -937,6 +937,7 @@ impl Track {
 		let arrival = Arrival {
 			arrived: arrived.saturating_sub(ahead),
 			read: read.saturating_sub(ahead),
+			deadline_floor: None,
 			decode: key.try_into()?,
 			restart,
 			sync,

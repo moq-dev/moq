@@ -126,6 +126,8 @@ impl Throttle {
 /// estimates it was first declared with, and the MSF catalog changes only when the track list or a
 /// track's identity does. The hang catalog keeps updating its estimates in place.
 struct Msf<E: CatalogExt> {
+	/// The whole-multiplex track, whose MSFTS fields do not belong to the Hang catalog.
+	mpeg2ts: Option<moq_msf::Track>,
 	/// The hinted estimates of each listed rendition that measures its own, keyed like
 	/// [`State::owned`]. MSF declares these in place of what the catalog carries.
 	hints: HashMap<(std::any::TypeId, String), Hint<E>>,
@@ -138,6 +140,7 @@ struct Msf<E: CatalogExt> {
 impl<E: CatalogExt> Default for Msf<E> {
 	fn default() -> Self {
 		Self {
+			mpeg2ts: None,
 			hints: HashMap::new(),
 			declared: HashMap::new(),
 			last: None,
@@ -163,6 +166,7 @@ impl<E: CatalogExt> Msf<E> {
 			}
 			to_msf(&hinted, base)
 		};
+		msf.tracks.extend(self.mpeg2ts.iter().cloned());
 		// Rebuilt from the listed tracks, so a removed track's declaration goes with it.
 		let mut declared = HashMap::with_capacity(msf.tracks.len());
 		for track in &mut msf.tracks {
@@ -1300,6 +1304,12 @@ impl<E> Stamp<E> {
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
+	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
+	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
+		self.state.msf.mpeg2ts = track;
+		self.updated = true;
+	}
+
 	/// Publish the edited catalog to every catalog track, returning any error.
 	///
 	/// Consumes the guard, so the subsequent drop publishes nothing. A no-op if the catalog was never

@@ -424,6 +424,8 @@ pub(crate) struct Arrival<T> {
 	/// When it was read: the latest it could have arrived, which its freshness is judged on,
 	/// so frames read together do not look fresher than they are.
 	pub read: Instant,
+	/// A run without a media rate keeps its own arrival budget and cannot steer the clock.
+	pub deadline_floor: Option<Instant>,
 	/// When the frame decodes, nondecreasing within a track.
 	pub decode: Decode,
 	/// How many times the source had restarted its timeline when the frame was read.
@@ -898,10 +900,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(Push::Queued);
 		};
 		if let Some(previous) = self.lagging(&key, &arrival) {
-			let deadline = self.deadline(&previous, arrival.decode);
+			let deadline = self.deadline(&previous, arrival.decode).max(arrival.deadline_floor);
 			return Ok(self.queue(key, arrival, previous.generation, deadline, false));
 		}
-		let deadline = self.deadline(&clock, arrival.decode);
+		let deadline = self.deadline(&clock, arrival.decode).max(arrival.deadline_floor);
 		// A track still on an earlier generation, crossing no restart, that the previous clock
 		// refused and the current one does not land is on the old timeline: it is late, and
 		// says nothing about the current clock.
@@ -917,7 +919,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(self.queue(key, arrival, generation, None, false));
 		}
 		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
-		if self.released.is_some() && !self.delay.is_zero() && !shed {
+		if self.released.is_some() && !self.delay.is_zero() && !shed && arrival.deadline_floor.is_none() {
 			self.steer(&key, deadline, &arrival)?;
 		}
 		Ok(self.queue(key, arrival, clock.generation, deadline, false))
@@ -1075,7 +1077,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// A held frame's deadline on `clock`, and whether it was due before it was read, when
 	/// `acquiring`.
 	fn judge(&self, clock: &Clock, frame: &Arrival<T>, acquiring: bool) -> (Option<Instant>, bool) {
-		let deadline = self.deadline(clock, frame.decode);
+		let deadline = self.deadline(clock, frame.decode).max(frame.deadline_floor);
 		(
 			deadline,
 			acquiring && deadline.is_none_or(|deadline| deadline < frame.read),
@@ -1337,6 +1339,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.flatten()
 			.find(|clock| clock.generation == generation)?;
 		self.deadline(&clock, decode)
+	}
+
+	/// Project a deadline without admitting the frame or steering the clock.
+	pub(crate) fn projected(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let track = self.tracks.get(key)?;
+		if self.acquire.is_some() || track.restart != restart {
+			return None;
+		}
+		self.at(track.generation, decode)
 	}
 
 	/// When a frame decoding at `decode` goes out on `clock`, if any instant holds it.
@@ -1988,6 +1999,7 @@ mod tests {
 			let frame = Arrival {
 				arrived: now,
 				read: now,
+				deadline_floor: None,
 				decode: ms(u64::from(key) * 100_000 + (now - start).as_millis() as u64)
 					.try_into()
 					.unwrap(),
@@ -2126,6 +2138,7 @@ mod tests {
 		Arrival {
 			arrived,
 			read: arrived,
+			deadline_floor: None,
 			decode: ms(decode).try_into().unwrap(),
 			restart: 0,
 			sync: true,
@@ -2930,6 +2943,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3143,6 +3157,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3285,6 +3300,7 @@ mod tests {
 				let frame = Arrival {
 					arrived,
 					read: arrived,
+					deadline_floor: None,
 					decode: Timestamp::from_micros((decode * 1e6).round() as u64)
 						.unwrap()
 						.try_into()

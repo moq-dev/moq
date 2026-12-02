@@ -18,7 +18,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit): ✅ switch
 
 Decided 2026-12-01 (maintainer, /quest-import of
 [#10151](https://github.com/moq-dev/moq/issues/10151)): ✅ split out of the
-[HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) quest so its server
+HLS server lifecycle quest ([moq-dev/moq#10343](https://github.com/moq-dev/moq/pull/10343)) so its server
 work lands without this part (rejected: one PR held until the meta
 prerequisites land), since this part waits on `meta::Group::end()` and a new
 ordered metadata reader.
@@ -85,7 +85,3 @@ Wire: none beyond metadata subscriptions.
 ## Required
 
 - [Meta API ergonomics](/quest/m3/meta-api-ergonomics-and-deflate.md) - `meta::Group::end()`
-
-## Related
-
-- [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - the server half, split from this quest

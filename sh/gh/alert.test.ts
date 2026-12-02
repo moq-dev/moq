@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/alert.yml").text());
-const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.discord.if});`);
+const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.alert.if});`);
 const watched = workflow.on.workflow_run.workflows as string[];
 const condition = (run: { name: string; event: string; conclusion: string }) =>
 	watched.includes(run.name) &&
@@ -69,4 +69,84 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+// A stub `gh` that answers only the exact open-issue listing, logging every
+// call. Any other read fails the run, so a changed query fails the test
+// instead of silently matching.
+const fileIssue = async (
+	run: { name: string; event: string; ref: string },
+	open: { number: number; title: string }[],
+) => {
+	const root = mkdtempSync(join(tmpdir(), "moq-alert-issue-"));
+	try {
+		const log = join(root, "calls");
+		const listed = join(root, "open");
+		writeFileSync(listed, open.map(({ number, title }) => `${number}\t${title}\n`).join(""));
+		const issues =
+			"api --paginate repos/moq-dev/moq/issues?state=open&labels=release-failure&per_page=100 " +
+			'--jq .[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"';
+		writeFileSync(
+			join(root, "gh"),
+			`#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+case "$*" in
+	${JSON.stringify(issues)}) cat ${JSON.stringify(listed)} ;;
+	"issue create "* | "issue comment "*) ;;
+	*) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+`,
+			{ mode: 0o755 },
+		);
+		writeFileSync(log, "");
+		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", "issue"], {
+			env: {
+				...process.env,
+				PATH: `${root}:${process.env.PATH}`,
+				GH_TOKEN: "token",
+				GITHUB_REPOSITORY: "moq-dev/moq",
+				RUN_NAME: run.name,
+				RUN_EVENT: run.event,
+				RUN_REF: run.ref,
+				RUN_URL: "https://example.test/run",
+				RUN_CONCLUSION: "failure",
+			},
+		});
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+		return (await Bun.file(log).text()).split("\n").filter(Boolean);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+};
+
+test("a failed cron run files no issue", async () => {
+	expect(await fileIssue({ name: "Nightly", event: "schedule", ref: "main" }, [])).toEqual([]);
+});
+
+test("a failed publish opens an issue per workflow and ref, matching the exact title", async () => {
+	// A chained publisher reports `main`, not the tag it was publishing.
+	for (const run of [
+		{ name: "Docker", event: "push", ref: "moq-cli-v0.14.19" },
+		{ name: "release-brew", event: "workflow_run", ref: "main" },
+	]) {
+		const calls = await fileIssue(run, [
+			{ number: 7, title: `${run.name} failed on ${run.ref}0` },
+			{ number: 8, title: `Release Nix failed on ${run.ref}` },
+		]);
+		const created = calls.filter((call) => call.startsWith("issue create"));
+		expect(created).toHaveLength(1);
+		expect(created[0]).toContain(`--title ${run.name} failed on ${run.ref} --label release-failure`);
+		expect(calls.some((call) => call.startsWith("issue comment"))).toBe(false);
+	}
+});
+
+test("a further failure on the same workflow and ref comments on its open issue", async () => {
+	const calls = await fileIssue({ name: "apt-repo", event: "workflow_dispatch", ref: "release" }, [
+		{ number: 42, title: "apt-repo failed on release" },
+	]);
+	expect(calls.filter((call) => call.startsWith("issue comment"))).toEqual([
+		"issue comment 42 --repo moq-dev/moq --body - [failure](https://example.test/run)",
+	]);
+	expect(calls.some((call) => call.startsWith("issue create"))).toBe(false);
 });
