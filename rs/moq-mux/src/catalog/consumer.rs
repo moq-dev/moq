@@ -39,6 +39,13 @@ enum State<E: CatalogExt> {
 }
 
 impl<E: CatalogExt> Consumer<E> {
+	pub(crate) fn mpeg2ts(&self) -> &[moq_msf::Track] {
+		match &self.inner {
+			State::Msf(consumer) => consumer.mpeg2ts(),
+			_ => &[],
+		}
+	}
+
 	pub(crate) fn format(&self) -> CatalogFormat {
 		match &self.inner {
 			State::Hang(_) => CatalogFormat::Hang,

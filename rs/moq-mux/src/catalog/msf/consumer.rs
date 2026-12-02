@@ -21,6 +21,7 @@ pub struct Consumer<E: CatalogExt = ()> {
 	track: moq_net::track::Ordered,
 	group: Option<moq_net::group::Consumer>,
 	_ext: PhantomData<E>,
+	mpeg2ts: Vec<moq_msf::Track>,
 }
 
 impl<E: CatalogExt> Consumer<E> {
@@ -32,7 +33,12 @@ impl<E: CatalogExt> Consumer<E> {
 			track: track.ordered(),
 			group: None,
 			_ext: PhantomData,
+			mpeg2ts: Vec::new(),
 		}
+	}
+
+	pub(crate) fn mpeg2ts(&self) -> &[moq_msf::Track] {
+		&self.mpeg2ts
 	}
 
 	/// Get the next catalog update, converted to a [`Catalog<E>`](crate::catalog::hang::Catalog),
@@ -56,13 +62,17 @@ impl<E: CatalogExt> Consumer<E> {
 				Some(frame) => {
 					self.group = None;
 					let json = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
-					let msf = match moq_msf::Catalog::<E>::from_str(json) {
+					let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
 						Ok(msf) => msf,
 						Err(err) => {
 							tracing::warn!(error = %err, "failed to parse MSF catalog frame");
 							return Poll::Ready(Err(Error::ParseFrame.into()));
 						}
 					};
+					(self.mpeg2ts, msf.tracks) = msf
+						.tracks
+						.into_iter()
+						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
 					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
 					catalog.check_renditions()?;
 					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
