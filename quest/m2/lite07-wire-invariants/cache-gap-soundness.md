@@ -15,9 +15,11 @@ Scope: `src/ledger.rs`, `src/model/track/{hole,miss,fill,held}.rs`, `src/model/c
 Checks to state and prove:
 - Answering from cache only what upstream would answer: direct, cold-relay, and warmed-relay readers see identical groups and gaps for any eviction order (extend #9961's differential tests into a `kio::model` exploration over small producer/eviction/reader interleavings).
 - A proven gap is only recorded from an answer that proves it, at the scope it proves (whole group vs frame slice), and never blocks a later valid fill. On `lite-07` the proofs are `GROUP_END` (no other start inside the finished span) and `SUBSCRIBE_DROP`/`SUBSCRIBE_SKIP`/`SUBSCRIBE_OLD` (declared skips and drops outside it); the `GROUP` header no longer carries `Previous Start`.
+- Owed skip retention under pool pressure (folded 2026-12-02 from [moq-dev/moq#10276](https://github.com/moq-dev/moq/issues/10276) item 3, maintainer `/quest-import`): `Skips::learn` must not shed a skip a reader still owes, turning its `SKIP` into `NOT_FOUND` under pool pressure; exempt owed runs from shedding and prove the invariant holds under eviction.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
 
 ## Required
 
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - rewrites the track accounting and cache parity this family proves
+- [Fix largest() after skip, JS refusal errors, and one-shot OLD Max Age](/quest/m2/skip-largest-and-old-max-age.md) - fixes one-shot fill `SUBSCRIBE_OLD` `Max Age` preservation before proving cache soundness
