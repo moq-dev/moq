@@ -29,7 +29,7 @@ Items:
    - Constrain `Request.end.duration` to finite non-negative numbers and `Peer.expires` to `UnixSecondsSchema`; fix `js/auth` CLI `--issued 0` and strict integer parsing in `parseUnixTimestamp`.
    - Constrain `js/stats` `counter` to non-negative integers and validate `epoch` in `bucketTrack`.
    - Add `generatedAt` and `isComplete` to `js/msf` `CatalogSchema` / `WireCatalogSchema`, export `DEFAULT_NAME = "catalog"`, and constrain `jitter` and `delay` to finite non-negative numbers.
-   - Add missing `StreamCode.WrongSize` (`0x37`) to `js/net/src/error.ts` and verify all registered stream error names, scope, and numeric codes while preserving raw unknown codes (JS half of [moq-dev/moq#10209](https://github.com/moq-dev/moq/issues/10209); Rust FFI half is in [api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md); whichever PR lands second closes `#10209`).
+   - Add missing `StreamCode.WrongSize` (`0x37`) to `js/net/src/error.ts` and verify all registered stream error names, scope, and numeric codes while preserving raw unknown codes (JS half of [moq-dev/moq#10209](https://github.com/moq-dev/moq/issues/10209); [api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md) requires this quest and closes `#10209` once the UniFFI half also lands).
 
 Public API: additive only (`AbortSignal`, `Source.token`, `Source.File.out.error`, `js/msf` fields/`DEFAULT_NAME`, `StreamCode.WrongSize`). Wire: none. Add targeted unit tests for each fix.
 
