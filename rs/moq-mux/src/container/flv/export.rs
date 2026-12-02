@@ -1148,10 +1148,10 @@ fn ensure_legacy(container: &Container, kind: &'static str, name: &str) -> crate
 			container: "cmaf".to_string(),
 		}
 		.into()),
-		Container::Unknown(unknown) => Err(Error::UnsupportedContainer {
+		other => Err(Error::UnsupportedContainer {
 			kind,
 			name: name.to_string(),
-			container: unknown.kind().to_string(),
+			container: crate::error::container_kind(other),
 		}
 		.into()),
 	}

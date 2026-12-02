@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { Duration, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { pace, type Sample, SEEK_BEHIND, type Sink } from "./pace";
-import { Timeline } from "./timeline";
+import { pace, type Sample, SEEK_BEHIND, type Sink } from "./pace.ts";
+import { Timeline } from "./timeline.ts";
 
 // A ten-second file with a sample every 100ms.
 const DURATION = 10;

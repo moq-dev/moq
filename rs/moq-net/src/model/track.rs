@@ -4390,9 +4390,27 @@ impl TrackState {
 		let pool = self.cache.pool().clone();
 		// Held heads go first: they are a failed copy's frames that no track can evict.
 		pool.reclaim_held();
+		self.pay_written(&pool, written);
+	}
+
+	/// [`Self::charge_debt`] for the records a peer's drops left in this track's arrivals and
+	/// lost groups: the track pays with its own content and records first, and the pool-wide
+	/// held-head reclaim only runs for what that leaves, so a flood of drops never costs
+	/// another broadcast a held head the track could have paid for itself.
+	fn charge_dropped(&mut self) {
+		let written = self.cache.take_written();
+		let pool = self.cache.pool().clone();
+		self.pay_written(&pool, written);
+		if self.debt > 0 {
+			pool.reclaim_held();
+		}
+	}
+
+	/// Accrue the debt `written` bytes owe and pay what one write may.
+	fn pay_written(&mut self, pool: &cache::Pool, written: u64) {
 		match pool.accrue(written) {
 			Some(mut accrued) => {
-				if self.oldest_is_stale(&pool) {
+				if self.oldest_is_stale(pool) {
 					accrued = accrued.saturating_mul(2);
 				}
 				// What the pool doesn't spare bounds what eviction could ever free, keeping a
@@ -4401,7 +4419,7 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(&pool, cap);
+				self.pay_debt(pool, cap);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
@@ -6243,6 +6261,7 @@ impl Writer<'_> {
 			.map(|(_, slot)| slot.group.clone())
 			.collect();
 		state.account_dropped(groups);
+		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
 		deferred.wake();
@@ -33277,6 +33296,61 @@ mod test {
 		// Steady state hovers within about one group of capacity: a victim smaller
 		// than the outstanding debt is never evicted, so the excess stays bounded.
 		assert!(pool.used() <= 24 * unit, "usage hovers near capacity: {}", pool.used());
+	}
+
+	/// A `lite-07` publisher flooding disjoint `SUBSCRIBE_DROP` runs pays for the records they
+	/// leave out of its own track's arrivals and lost groups: the pool holds its capacity at
+	/// once, with or without an expiry sweep, and no other broadcast loses a cached group or a
+	/// failed copy's held head to it.
+	#[test]
+	fn a_flood_of_drops_pays_its_own_debt() {
+		for expiry in [Some(cache::DEFAULT_EXPIRY), None] {
+			let capacity = 64 * 1024;
+			let mut config = cache::Config::default().with_capacity(capacity);
+			if let Some(expiry) = expiry {
+				config = config.with_expiry(expiry);
+			}
+			let pool = cache::Pool::new(config);
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+
+			// Another broadcast's cached group and a failed copy's held head, both under capacity.
+			let mut other = Producer::new(broadcast.clone(), "other", Info::timed());
+			// Two groups, so the first is an evictable one and not the live edge.
+			finished_group(&mut other, 1_000);
+			finished_group(&mut other, 1_000);
+			let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
+			let mut group = failed.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
+				.unwrap();
+			let handoff = group.consume().handoff();
+			group
+				.handle()
+				.abort(crate::Error::Stream(crate::StreamError::Cancel))
+				.unwrap();
+			drop(failed);
+			assert!(handoff.head().is_some());
+			assert!(pool.used() < capacity);
+
+			let victim = Producer::new(broadcast, "victim", Info::timed());
+			for key in 0..20_000u64 {
+				victim.drop_received(2 * key..2 * key + 1);
+				assert!(
+					pool.used() <= capacity,
+					"{expiry:?}: drop {key} left the pool at {} of {capacity}",
+					pool.used()
+				);
+			}
+
+			assert!(
+				other.consume().peek_group(0).is_some(),
+				"{expiry:?}: a cached group went"
+			);
+			assert!(handoff.head().is_some(), "{expiry:?}: a held head went");
+		}
 	}
 
 	/// A capacity shrink reclaims a failed group's held head before any cached group, even

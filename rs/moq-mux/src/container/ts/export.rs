@@ -5355,9 +5355,9 @@ fn ensure_raw(container: &Container, kind: &str, name: &str) -> Result<()> {
 		// TS carries raw codec payloads, like Legacy, LOC, Raw, and CTS formats.
 		Container::Legacy | Container::Loc | Container::Raw | Container::Cts => Ok(()),
 		Container::Cmaf { .. } => bail_unsupported!("TS export does not support CMAF {kind} track '{name}'"),
-		Container::Unknown(unknown) => bail_unsupported!(
+		other => bail_unsupported!(
 			"TS export does not support container '{}' on {kind} track '{name}'",
-			unknown.kind()
+			crate::error::container_kind(other)
 		),
 	}
 }

@@ -1,5 +1,5 @@
 import { type Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
 
 /** Explains why video isn't downloading when the `visible` gate holds it back. */
 export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
