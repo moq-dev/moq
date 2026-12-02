@@ -307,7 +307,7 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ the two remaining lite-07 proof
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) (a lite-07 reader that widens its max receives recovered groups outside the new budget) is settled before the freeze: either the issue is closed by a fix that landed, or this Plan records whether its fix needs a lite-07 wire change (if it does, an m2 fix quest exists; if not, the fix is an m3 quest). Check the issue's closing PR or that record, since a duplicate closure alone does not settle it.
+- moq-dev/moq: [moq-dev/moq#10346](https://github.com/moq-dev/moq/issues/10346) (a lite-07 reader that widens its max receives recovered groups outside the new budget) is settled before the freeze: either the issue is closed by a fix that landed, or this Plan records whether its fix needs a lite-07 wire change (if it does, its m2 fix quest is added to this quest's Required before this item clears; if not, the fix is an m3 quest and the Plan says so). Check the issue's closing PR or that record, since a duplicate closure alone does not settle it.
 
 ## Required
 
