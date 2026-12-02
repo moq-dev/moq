@@ -68,6 +68,9 @@ struct Track {
 	uint32_t video_height = 0;
 	// A read failed with nothing delivered since, so another failure fails the track.
 	bool refused = false;
+	// A read failed at some point. moq-mux reports a track's own error once and then reads as
+	// ended, so an end after a failure may be that error's.
+	bool erred = false;
 
 	// moq-video and moq-audio decode inside moq-ffi; each read is a decoded picture or PCM.
 	std::shared_ptr<moq::VideoConsumer> video_consumer;
@@ -643,11 +646,12 @@ static void moq_source_fail_audio(struct moq_source *ctx, const std::shared_ptr<
 // A read failed, or its picture would not convert. moq-video and moq-audio read on past an
 // access unit their decoder refuses, so a playing track that delivered since its last failure
 // reads on, losing that one picture or packet. A failure that repeats, such as a lost decoder
-// session or a subscription that ended in error, fails the track on its next read; so does any
-// failure of a candidate.
+// session, fails the track on its next read, and a subscription that ended in error fails it
+// at the end that follows; so does any failure of a candidate.
 static void moq_source_refused_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				     const std::shared_ptr<Track> &track)
 {
+	track->erred = true;
 	if (track == conn->video && !track->refused) {
 		track->refused = true;
 		moq_source_read_video(ctx, conn, track);
@@ -662,6 +666,7 @@ static void moq_source_read_audio(struct moq_source *ctx, const std::shared_ptr<
 static void moq_source_refused_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				     const std::shared_ptr<Track> &track)
 {
+	track->erred = true;
 	if (track == conn->audio && !track->refused) {
 		track->refused = true;
 		moq_source_read_audio(ctx, conn, track);
@@ -736,10 +741,11 @@ static void moq_source_on_video_read(struct moq_source *ctx, const std::shared_p
 	}
 	// The pictures the decoder held back have already been read, so a candidate that ends
 	// here never decoded one and leaves playback alone. A playing track that ends holds its
-	// last picture.
+	// last picture, unless a read failed first: then the end may be that failure's, and the
+	// rendition subscribes again.
 	if (!*result) {
 		LOG_DEBUG("%s track closed cleanly", track->kind);
-		if (track == conn->pending_video)
+		if (track == conn->pending_video || track->erred)
 			moq_source_fail_video(ctx, conn, track);
 		return;
 	}
@@ -782,7 +788,7 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	}
 	if (!*result) {
 		LOG_DEBUG("Audio track closed cleanly");
-		if (track == conn->pending_audio)
+		if (track == conn->pending_audio || track->erred)
 			moq_source_fail_audio(ctx, conn, track);
 		return false;
 	}

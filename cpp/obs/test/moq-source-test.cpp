@@ -518,6 +518,9 @@ public:
 		}
 	}
 
+	// The timestamp of the last frames written.
+	uint64_t Last() const { return timestamp_us; }
+
 	// Keep writing until `done`, since a subscriber only sees what arrives after it subscribes.
 	bool WriteUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = std::chrono::seconds(10))
 	{
@@ -1393,8 +1396,8 @@ int main()
 	report("a metadata-only update keeps the pending fallback");
 
 	// A picture the decoder refuses on the playing track costs only that picture: moq-video
-	// reads on past it, and so does the source. The failure is delivered while the read is in
-	// flight, since backends differ in which bad streams they refuse.
+	// reads on past it, and so does the source. The failure is delivered in place of the read
+	// in flight, since backends differ in which bad streams they refuse.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1409,6 +1412,8 @@ int main()
 			auto active = conn->video;
 			CHECK(active != nullptr);
 			playing = active;
+			// Cancel the read in flight, so only the source's own next read can deliver.
+			active->call.reset();
 			moq_source_on_video_read(
 				ctx, conn, active,
 				moq::unexpected(moq::Error(moq::Error::kVideo{"refused access unit"})));
@@ -1429,9 +1434,10 @@ int main()
 	report("a refused picture keeps the playing track");
 
 	// A playing track that fails again before its next picture, as when the GPU loses the
-	// decoder session, is released, its last picture staying on screen, and its rendition
-	// subscribes afresh, so the fault does not freeze the source.
-	{
+	// decoder session, or that ends after a failure, as moq-mux reports a subscription's own
+	// error once and then reads as ended, is released, its last picture staying on screen, and
+	// its rendition subscribes afresh, so the fault does not freeze the source.
+	for (bool ends : {false, true}) {
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
@@ -1448,12 +1454,15 @@ int main()
 			CHECK(active != nullptr);
 			failed = active;
 			id = active->id;
-			for (int i = 0; i < 2; i++) {
-				CHECK(conn->video == active);
+			moq_source_on_video_read(ctx, conn, active,
+						 moq::unexpected(moq::Error(moq::Error::kVideo{"track failed"})));
+			CHECK(conn->video == active);
+			if (ends)
+				moq_source_on_video_read(ctx, conn, active, std::optional<moq::VideoRead>{});
+			else
 				moq_source_on_video_read(
 					ctx, conn, active,
 					moq::unexpected(moq::Error(moq::Error::kVideo{"decoder session lost"})));
-			}
 			CHECK(!conn->video);
 			CHECK(conn->pending_video && conn->pending_video != active && conn->pending_video->id == id);
 		}
@@ -1465,8 +1474,9 @@ int main()
 		CHECK(failed.expired());
 		CHECK(g_blank_calls == blanks);
 		destroySource(source);
+		report(ends ? "a playing track that ends after a failure resubscribes its rendition"
+			    : "a playing track that keeps failing resubscribes its rendition");
 	}
-	report("a playing track that keeps failing resubscribes its rendition");
 
 	// A failure lasts only while the catalog lists the rendition unchanged, so the list stays
 	// the catalog's size: one the publisher disables and enables again gets another try.
@@ -1629,8 +1639,11 @@ int main()
 			pending = ctx->connection->pending_audio;
 			return pending && pending->audio_consumer;
 		}));
-		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
-		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'020'000)}), "malformed frame");
+		// Right after the last good packet, so moq-audio has no hole to conceal between the two.
+		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(publisher.Last() + 20'000)}),
+		       "malformed frame");
+		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(publisher.Last() + 40'000)}),
+		       "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
