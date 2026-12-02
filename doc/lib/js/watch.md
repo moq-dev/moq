@@ -43,8 +43,9 @@ in sync at the latency you ask for.
 | `echo` | The viewer's name for [feedback](/concept/stats#media-reports), one path segment not starting with `.`. Once the catalog solicits feedback, the player publishes `<echo path>/<name>.echo`. Absent publishes none. |
 | `out-of-sync` | Set by the player, not by you: inside a [`<moq-sync>`](#playing-in-step), whose `delay` replaces the member's own, it marks a member playing alone at its own delay. |
 
-Every attribute is also a reactive property, and property or UI changes reflect
-back into the attributes. An invalid value is refused rather than defaulted: the
+Every attribute but `out-of-sync` is also a reactive property, and property or UI
+changes reflect back into the attributes. `out-of-sync` reflects
+`watch.sync.out.outOfSync`, which scripts read instead. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/watch) lists types and defaults.
