@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Drift, Stamper } from "./drift";
+import { Drift, Stamper } from "./drift.ts";
 
 // One 20 ms audio frame, in milliseconds: how far audio may drift from its video over a session.
 const FRAME = 20;

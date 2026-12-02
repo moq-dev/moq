@@ -1,101 +1,95 @@
-//! Protected datagram tracks: writers, readers, and the events a read yields.
+//! Protected datagram tracks: writers and readers.
 //!
-//! A datagram track is a `moq-net` [datagram track](moq_net::datagram) under the physical name of
-//! its semantic name, independent of any stream track of that name. Each datagram is sealed under
-//! the name's datagram key at its timestamp, with frame 0, as a group is at its start.
+//! A datagram track is a `moq-net` [datagram track](moq_net::datagram) protected under a semantic
+//! name, independent of any stream track of that name. Each datagram is sealed at its timestamp
+//! with frame 0, under the key of the run of timestamps that share its high bits.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 use bytes::Bytes;
 
-use crate::error::{Error, Result};
-use crate::generation::Domain;
-use crate::key::{Claim, TrackKey};
+use crate::error::Result;
+use crate::generation;
+use crate::key::{Claim, Key, Keys};
 use crate::limits::MAX_DATAGRAM_PAYLOAD;
 use crate::window::DatagramWindow;
 
-/// A decrypted datagram.
+/// A plaintext datagram: what a producer writes and a consumer reads back.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Datagram {
 	/// The datagram's key: its presentation timestamp, or a bare
 	/// [`moq_net::Timestamp::unscaled`] key when the track is scale-less.
 	pub timestamp: moq_net::Timestamp,
-	/// Decrypted application bytes.
-	pub plaintext: Bytes,
+	/// Application bytes.
+	pub payload: Bytes,
 }
 
-/// Outcome of reading one protected datagram.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-	/// Authenticated plaintext.
-	Datagram(Datagram),
-	/// The datagram failed to authenticate; dropped, track continues.
-	Authentication {
-		/// Timestamp value of the rejected datagram.
-		timestamp: u64,
-	},
-	/// Timestamp already opened inside the retained window; dropped, track continues.
-	Duplicate {
-		/// Timestamp value of the duplicate datagram.
-		timestamp: u64,
-	},
-	/// The timestamp value is above `2^53-1`; dropped, track continues.
-	Identity {
-		/// Timestamp value of the rejected datagram.
-		timestamp: u64,
-	},
-	/// The payload is shorter than the tag or longer than the datagram cap; dropped, track continues.
-	Oversize {
-		/// Timestamp value of the rejected datagram.
-		timestamp: u64,
-	},
+impl Datagram {
+	/// A datagram of `payload` at `timestamp`.
+	pub fn new(timestamp: moq_net::Timestamp, payload: impl Into<Bytes>) -> Self {
+		Self {
+			timestamp,
+			payload: payload.into(),
+		}
+	}
 }
 
-/// Exclusive producer for one physical datagram track.
+/// Exclusive producer for one protected datagram track.
 ///
-/// Uses the datagram key and the datagram timestamps of its semantic name, shared with every
-/// datagram producer of that name under the generation and independent of its stream track.
-/// Timestamps must rise, so a re-created or re-served name resumes above every timestamp
-/// written before; reuse and exhaustion are refused before encryption.
+/// Its timestamps must rise across every datagram producer of the semantic name under the
+/// generation, independent of its stream track, so a re-created or re-served name resumes above
+/// every timestamp written before; a timestamp already written is refused before encryption.
 pub struct Producer {
 	inner: moq_net::datagram::Producer,
+	keys: Keys,
 	claim: Claim,
+	// The key of the run the last datagram fell in.
+	key: Option<Key>,
 }
 
 impl Producer {
-	pub(crate) fn new(inner: moq_net::datagram::Producer, claim: Claim) -> Self {
-		Self { inner, claim }
+	pub(crate) fn new(inner: moq_net::datagram::Producer, keys: Keys, claim: Claim) -> Self {
+		Self {
+			inner,
+			keys,
+			claim,
+			key: None,
+		}
 	}
 
-	/// The physical track name.
+	/// The semantic track name.
 	pub fn name(&self) -> &str {
+		self.keys.semantic()
+	}
+
+	/// The track's name on the wire.
+	pub fn physical(&self) -> &str {
 		self.inner.name()
 	}
 
-	/// Encrypt `plaintext` at `timestamp`, which must be above every timestamp this name's
+	/// Encrypt `datagram` at its timestamp, which must be above every timestamp this name's
 	/// datagram tracks wrote under the generation, and send it.
 	///
 	/// The timestamp's value is the datagram's key, as a group's start is, and its nonce.
-	/// Plaintext is capped at [`MAX_DATAGRAM_PLAINTEXT`](crate::MAX_DATAGRAM_PLAINTEXT).
-	/// A predictable failure is refused before the key is spent; once encrypted, the
-	/// identity is spent even if the net write fails.
+	/// The payload is capped at [`MAX_DATAGRAM_PLAINTEXT`](crate::MAX_DATAGRAM_PLAINTEXT).
+	/// A predictable failure is refused before encryption; once encrypted, the identity is
+	/// spent even if the net write fails.
 	///
 	/// # Errors
 	///
-	/// [`Error::Reuse`] if the timestamp was not above every earlier one, [`Error::Identity`]
-	/// if its value is above `2^53-1`, [`Error::Exhausted`], [`Error::Oversize`], or a net
-	/// write error.
-	pub fn write(&mut self, timestamp: moq_net::Timestamp, plaintext: &[u8]) -> Result<()> {
-		// Checked before the key is spent.
-		let timestamp = self.inner.info().rescale(timestamp)?;
-		let (_, payload) = self.claim.allocate(Some(timestamp.value()), |key| {
-			self.claim
-				.key
-				.lock()
-				.expect("track key")
-				.protect(key, 0, plaintext, MAX_DATAGRAM_PAYLOAD)
+	/// [`Error::Reuse`](crate::Error::Reuse) if the timestamp was not above every earlier one,
+	/// [`Error::Identity`](crate::Error::Identity) if its value is above `2^53-1`,
+	/// [`Error::Oversize`](crate::Error::Oversize), or a net write error.
+	pub fn write(&mut self, datagram: Datagram) -> Result<()> {
+		// Checked before the identity is spent.
+		let timestamp = self.inner.info().rescale(datagram.timestamp)?;
+		let id = timestamp.value();
+		let (keys, cached) = (&self.keys, &mut self.key);
+		let payload = self.claim.allocate(id, || {
+			keys.key_in(cached, id)?
+				.seal(id, 0, &datagram.payload, MAX_DATAGRAM_PAYLOAD)
 		})?;
 		self.inner.write(moq_net::datagram::Datagram::new(timestamp, payload))?;
 		Ok(())
@@ -118,14 +112,9 @@ impl Producer {
 		self.inner.finish();
 	}
 
-	/// Abort the track, consuming the handle.
-	pub fn abort(self) {
-		self.inner.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	}
-
-	#[cfg(test)]
-	pub(crate) fn invocations(&self) -> u64 {
-		self.claim.key.lock().expect("track key").invocations()
+	/// Abort the track with `err`, consuming the handle.
+	pub fn abort(self, err: moq_net::Error) {
+		self.inner.abort(err);
 	}
 }
 
@@ -133,7 +122,8 @@ impl fmt::Debug for Producer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("datagram::Producer")
 			.field("name", &self.name())
-			.field("next", &*self.claim.next.lock().expect("claim sequence"))
+			.field("physical", &self.physical())
+			.field("next", &self.claim.next())
 			.finish()
 	}
 }
@@ -145,36 +135,28 @@ impl fmt::Debug for Producer {
 /// [`accept`](Self::accept) rejects the waiting subscribers.
 pub struct Request {
 	inner: moq_net::datagram::Request,
-	generation: crate::generation::Producer,
-	// From `generation::Producer::peek`; claimed by `accept`.
-	claim: Claim,
-	semantic: String,
+	generation: generation::Producer,
+	keys: Keys,
 }
 
 impl Request {
-	pub(crate) fn new(
-		inner: moq_net::datagram::Request,
-		generation: crate::generation::Producer,
-		claim: Claim,
-		semantic: String,
-	) -> Self {
+	pub(crate) fn new(inner: moq_net::datagram::Request, generation: generation::Producer, keys: Keys) -> Self {
 		Self {
 			inner,
 			generation,
-			claim,
-			semantic,
+			keys,
 		}
 	}
 
 	/// The semantic track name.
 	pub fn name(&self) -> &str {
-		&self.semantic
+		self.keys.semantic()
 	}
 
 	/// Serve the track, claiming its name and resolving every waiting subscriber.
 	pub fn accept(self, info: moq_net::datagram::Info) -> Producer {
-		let claim = self.generation.adopt(&self.semantic, Domain::Datagram, self.claim);
-		Producer::new(self.inner.accept(info), claim)
+		let claim = self.generation.mark(&self.keys);
+		Producer::new(self.inner.accept(info), self.keys, claim)
 	}
 
 	/// Fail every waiting subscriber with `err`. This claims nothing, and releases no earlier claim.
@@ -189,29 +171,37 @@ impl fmt::Debug for Request {
 	}
 }
 
-/// Subscriber for one physical datagram track, live from when it was created.
+/// A decrypting reader of one protected datagram track, live from when it was created.
 ///
-/// A datagram that fails to open is dropped as an [`Event::Identity`], [`Event::Oversize`],
-/// or [`Event::Authentication`], and one already opened as an [`Event::Duplicate`]; the track
-/// continues until its key is exhausted.
+/// A datagram that fails to open, or repeats a timestamp already opened, is dropped and
+/// counted in [`rejected`](Self::rejected); the track continues.
 pub struct Consumer {
 	inner: moq_net::datagram::Consumer,
-	// Shared with every other subscription to this name's datagrams under the generation.
-	key: Arc<Mutex<TrackKey>>,
+	keys: Keys,
+	// The key of the run the last datagram fell in.
+	key: Option<Key>,
 	window: DatagramWindow,
+	rejected: u64,
 }
 
 impl Consumer {
-	pub(crate) fn new(inner: moq_net::datagram::Consumer, key: Arc<Mutex<TrackKey>>) -> Self {
+	pub(crate) fn new(inner: moq_net::datagram::Consumer, keys: Keys) -> Self {
 		Self {
 			inner,
-			key,
+			keys,
+			key: None,
 			window: DatagramWindow::default(),
+			rejected: 0,
 		}
 	}
 
-	/// The physical track name.
+	/// The semantic track name.
 	pub fn name(&self) -> &str {
+		self.keys.semantic()
+	}
+
+	/// The track's name on the wire.
+	pub fn physical(&self) -> &str {
 		self.inner.name()
 	}
 
@@ -220,39 +210,44 @@ impl Consumer {
 		self.inner.set_priority(priority);
 	}
 
-	/// The next datagram event, or `None` once the track finished.
+	/// How many datagrams this reader dropped: ones that failed to open (identity, oversize, or
+	/// authentication) and duplicates of a timestamp already opened.
+	pub fn rejected(&self) -> u64 {
+		self.rejected
+	}
+
+	/// The next authentic datagram, or `None` once the track finished.
 	///
 	/// # Errors
 	///
-	/// [`Error::Exhausted`] once the datagram key is spent, or a net error.
+	/// A net error.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Event>>> {
-		let Some(datagram) = ready!(self.inner.poll_recv(waiter)?) else {
-			return Poll::Ready(Ok(None));
-		};
-		let timestamp = datagram.timestamp.value();
-		if self.window.is_duplicate(timestamp) {
-			return Poll::Ready(Ok(Some(Event::Duplicate { timestamp })));
-		}
-		let opened = self
-			.key
-			.lock()
-			.expect("track key")
-			.open(timestamp, 0, &datagram.payload, MAX_DATAGRAM_PAYLOAD);
-		let event = match opened {
-			Ok(plaintext) => {
-				self.window.mark(timestamp);
-				Event::Datagram(Datagram {
-					timestamp: datagram.timestamp,
-					plaintext,
-				})
+	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
+		// A peer keeping rejects ready must not hold the task: yield every few passes.
+		let mut budget = kio::coop::Budget::new(32);
+		loop {
+			ready!(budget.poll_yield(waiter));
+			let Some(datagram) = ready!(self.inner.poll_recv(waiter)?) else {
+				return Poll::Ready(Ok(None));
+			};
+			let id = datagram.timestamp.value();
+			if self.window.is_duplicate(id) {
+				self.rejected += 1;
+				continue;
 			}
-			Err(Error::Authentication) => Event::Authentication { timestamp },
-			Err(Error::Identity) => Event::Identity { timestamp },
-			Err(Error::Oversize) => Event::Oversize { timestamp },
-			Err(err) => return Poll::Ready(Err(err)),
-		};
-		Poll::Ready(Ok(Some(event)))
+			let opened = self
+				.keys
+				.open_in(&mut self.key, id, &datagram.payload, MAX_DATAGRAM_PAYLOAD);
+			let Ok(payload) = opened else {
+				self.rejected += 1;
+				continue;
+			};
+			self.window.mark(id);
+			return Poll::Ready(Ok(Some(Datagram {
+				timestamp: datagram.timestamp,
+				payload,
+			})));
+		}
 	}
 }
 
@@ -260,6 +255,8 @@ impl fmt::Debug for Consumer {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("datagram::Consumer")
 			.field("name", &self.name())
+			.field("physical", &self.physical())
+			.field("rejected", &self.rejected)
 			.finish()
 	}
 }

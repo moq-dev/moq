@@ -1904,7 +1904,9 @@ pub(crate) mod tests {
 		let mut output = Vec::new();
 		while let Some(mut group) = track.recv_group().await.unwrap() {
 			while let Some(frame) = group.read_frame().await.unwrap() {
-				output.extend_from_slice(&hang::container::Frame::decode(frame.payload).unwrap().payload);
+				assert!(!frame.payload.is_empty());
+				assert_eq!(frame.payload.len() % 188, 0);
+				output.extend_from_slice(&frame.payload);
 			}
 		}
 		assert!(!output.is_empty());
@@ -1912,12 +1914,12 @@ pub(crate) mod tests {
 	}
 
 	/// The passthrough track crosses a relay byte for byte on the lite and the IETF wire, through
-	/// a flagged PCR jump twenty seconds forward. The jump crosses as one marker group, an object
-	/// with no bytes, and the timestamps carry it, so a budget shorter than the jump drops the
-	/// groups before it.
+	/// a flagged PCR jump twenty seconds forward. The next group starts at the jump and all objects
+	/// carry only TS packets.
 	#[tokio::test]
 	async fn ts_passthrough_crosses_a_relay_through_a_flagged_jump() {
 		const KYRION: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts");
+		kio::clock::host_time();
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_HOP"]).isolate() {
 			return;
 		}
@@ -1979,7 +1981,7 @@ pub(crate) mod tests {
 				&origin,
 				"pt.hang",
 				moq_net::Identity::random(),
-				&PublishFormat::TsPassthrough { pcr_pid: None },
+				&PublishFormat::TsPassthrough { pcr_pid: Some(33) },
 				Default::default(),
 			)
 			.unwrap();
@@ -2033,7 +2035,7 @@ pub(crate) mod tests {
 				(track, first)
 			};
 			// Each group's start and frames, read until the track ends. A group that failed
-			// leaves `None` for its frames, and a marker leaves none.
+			// leaves `None` for its frames.
 			let read = |(mut track, first): (moq_net::track::Subscriber, Option<moq_net::group::Consumer>)| {
 				tokio::spawn(kio::clock::timeout(WAIT, async move {
 					let mut groups = Vec::new();
@@ -2042,11 +2044,11 @@ pub(crate) mod tests {
 						let mut frames = Some(Vec::new());
 						loop {
 							match group.read_frame().await {
-								Ok(Some(frame)) if frame.payload.is_empty() => {}
-								Ok(Some(frame)) => frames
-									.as_mut()
-									.unwrap()
-									.push(hang::container::Frame::decode(frame.payload).unwrap()),
+								Ok(Some(frame)) => {
+									assert!(!frame.payload.is_empty());
+									assert_eq!(frame.payload.len() % 188, 0);
+									frames.as_mut().unwrap().push(frame);
+								}
 								Ok(None) => break,
 								// Cut here, or by the relay: a failed group is a gap the read moves past.
 								Err(_) => {
@@ -2073,6 +2075,35 @@ pub(crate) mod tests {
 				)
 				.await,
 			);
+			// Both exporters join the same live group. Its objects must stay spaced even when
+			// the IETF hop gives every one of them the group's timestamp.
+			let paced = |format| {
+				let source = moq_mux::Source::new(remote.consume(), consumer.clone());
+				async move {
+					let mut release = ts::Release::new(source, format, Duration::from_millis(250))
+						.await
+						.unwrap();
+					let first = release.next().await.unwrap().expect("first passthrough run");
+					let start = kio::clock::now();
+					loop {
+						let run = release.next().await.unwrap().expect("another passthrough run");
+						let step = run.timestamp.checked_sub(first.timestamp).unwrap().as_micros().unwrap();
+						if step >= 80_000 {
+							assert!(
+								start.elapsed() >= Duration::from_millis(60),
+								"{version} {format:?}: runs burst"
+							);
+							break;
+						}
+					}
+				}
+			};
+			kio::clock::timeout(WAIT, async {
+				tokio::join!(paced(CatalogFormat::Hang), paced(CatalogFormat::Msf));
+			})
+			.await
+			.unwrap_or_else(|err| panic!("{version}: waiting for paced release: {err}"));
+
 			// All at once: the track ends while the relay is still pulling the older groups.
 			decoder.decode_chunk(&second).unwrap();
 			let _decoder = decoder.finish().unwrap();
@@ -2094,34 +2125,23 @@ pub(crate) mod tests {
 				input.ends_with(&output),
 				"{version}: byte-identical from the first group"
 			);
-			let media: Vec<_> = recording.iter().filter(|(_, frames)| !frames.is_empty()).collect();
-			let first = |frames: &[hang::container::Frame]| frames[0].timestamp.as_micros().unwrap();
-			let jump = media
-				.windows(2)
-				.find(|pair| first(&pair[1].1) > first(&pair[0].1) + 10_000_000)
-				.map(|pair| pair[1].0)
-				.unwrap_or_else(|| panic!("{version}: no jump crossed"));
-			// Groups are keyed by their starts, so a missing one shows in the bytes above rather than
-			// in the keys, which only have to rise.
 			let starts: Vec<u64> = recording.iter().map(|(start, _)| *start).collect();
 			assert!(
 				starts.windows(2).all(|pair| pair[0] < pair[1]),
-				"{version}: groups in start order: {starts:?}"
+				"{version}: groups in start order"
 			);
-			let at = starts.iter().position(|start| *start == jump).unwrap();
-			let markers: Vec<u64> = recording
+			let at = recording
 				.iter()
-				.filter(|(_, frames)| frames.is_empty())
-				.map(|(start, _)| *start)
-				.collect();
-			assert_eq!(
-				markers,
-				[starts[at - 1]],
-				"{version}: the break marker precedes the jump"
-			);
+				.position(|(_, frames)| {
+					frames.first().is_some_and(|frame| {
+						let packet = &frame.payload[..188];
+						packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x90 == 0x90
+					})
+				})
+				.expect("the PCR break started its own group");
 
 			// Joining once every group is out, with a budget half the jump, reads every group
-			// after it past the marker, and none of the groups the jump left more than
+			// after it, and none of the groups the jump left more than
 			// the budget behind. An IETF subscription starts at the newest group, and a
 			// moq-lite-05/06 copy carries no media time to judge the budget by, so only moq-lite-07
 			// has the groups behind it to read.

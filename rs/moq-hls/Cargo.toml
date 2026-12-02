@@ -22,6 +22,8 @@ server = ["async", "dep:axum", "dep:http-body"]
 # Only needed by the HTTP export server (gated by `server`).
 axum = { workspace = true, optional = true }
 bytes = { workspace = true }
+# Shares one segment fetch among the concurrent requests for it.
+futures = { workspace = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }
@@ -44,7 +46,6 @@ url = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 criterion = { package = "bench-harness", path = "../bench-harness" }
-futures = { workspace = true }
 moq-archive = { path = "../moq-archive" }
 # Compile the gateways for the tests, with or without the `server` feature.
 moq-hls = { path = ".", default-features = false, features = ["async"] }

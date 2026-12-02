@@ -1,5 +1,5 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
+import type MoqWatch from "../../element.ts";
 
 /** Shows when the player needs an update, or cannot decode the video or, lacking video, the audio. */
 export function unsupportedIndicator(parent: Effect, watch: MoqWatch): HTMLElement {

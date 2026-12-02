@@ -1,19 +1,20 @@
 /// Typed failures from [draft-lcurley-moq-e2ee](https://datatracker.ietf.org/doc/draft-lcurley-moq-e2ee/).
 ///
-/// Display is the profile code or the CPU refusal. Secrets, keys, and plaintext never appear here.
+/// Display is the profile code. Secrets, keys, and plaintext never appear here.
 #[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
-	/// An integer is outside the profile bounds, a `bytes` field exceeds 65535, or a physical name does not parse.
+	/// The credential names a profile other than `moq-e2ee-01`.
+	#[error("profile")]
+	Profile,
+
+	/// An integer is outside the profile bounds, a `bytes` field exceeds 65535, an instance was
+	/// minted by a session, or a physical name does not parse.
 	#[error("identity")]
 	Identity,
 
-	/// The next AEAD operation would exceed `2^24` uses of that key or `2^36` plaintext bytes under that key.
-	#[error("exhausted")]
-	Exhausted,
-
 	/// Encrypting at a group start or datagram timestamp this generation already allocated for the
-	/// track's name.
+	/// track's semantic name.
 	#[error("reuse")]
 	Reuse,
 

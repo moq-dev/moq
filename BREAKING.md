@@ -127,7 +127,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-room` (Rust), `moq-wasm` / `@moq/wasm`: Unmaintained / replaced by native SDKs and pure-JS `@moq/net`.
   - `@moq/boy` (`#8446`): Moved to `demo/boy` (application demo, not a library).
   - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
-  - `moq-e2ee`: Now `publish = false` until the finished E2EE format lands in `m3`.
+  - `moq-e2ee`: Unpublished until the finished `moq-e2ee-01` format (`#10184`) lands, then publishes again on its own experimental `0.0.x` line; its `MIGRATE.md` already covers moving from crates.io's `0.0.26`.
 - **Newly published packages** (free shape until `0.22.0` ships):
   - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kodecs-opus` (from moq-dev/kodecs), `moq-rtsp`, `moq-webrtc`.
   - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/stats`, `@moq/video`, `@moq/hang/cmaf`, `@moq/net/prefix`.
@@ -262,13 +262,8 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `kio::waiter::Hold` (`Send` + `Sync`): intentional (holds `!Send` thread-local waiter registration).
   - `moq-nvenc` (now `kodecs-nvenc`, no 0.22 release): `RegisteredResource`, `Buffer`, `Submission`, `Bitstream` (`#9363` CUDA context soundness fix; intentional).
   - `moq-vaapi`: `_VAImage`, `_VAImageFormat` (a cargo-semver-checks false positive: `#8921` hid the underscore names behind aliases).
-- **`Sync` lost** (verified 2026-11-30: [restore-sync](/quest/m3/release/restore-sync.md) restores the accidental moq-json, moq-mux, moq-hls, and moq-video losses; the moq-relay losses and the `UnwindSafe` losses below are documented, not restored (maintainer, 2026-12-01)):
-  - `moq-json`: `window::{Group, Consumer, Decoder}`, `stream::{Consumer, Decoder}`.
-  - `moq-mux`: `container::fmp4::Import`.
-  - `moq-hls`: `Import`.
-  - `moq-video`: `decode::Consumer`.
-  - `moq-relay`: `Cache`, `cluster::Options`, `auth::Lease`.
-- **`UnwindSafe` / `RefUnwindSafe` lost**: `moq-mux` exports and `container::fmp4::Import`, `moq-tokio::{Connection, mdns::Discovery}`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
+- **`Sync` lost**: `moq-relay`'s `Cache`, `cluster::Options`, and `auth::Lease`, documented, not restored (maintainer, 2026-12-01). The accidental losses verified 2026-11-30 (`moq-json` `window::{Group, Consumer, Decoder}` and `stream::{Consumer, Decoder}`, `moq-mux` `container::fmp4::Import`, `moq-hls` `Import`, `moq-video` `decode::Consumer`) were restored by [moq-dev/moq#10183](https://github.com/moq-dev/moq/pull/10183), which asserts each `Sync` at compile time.
+- **`UnwindSafe` / `RefUnwindSafe` lost** (documented, not restored; maintainer, 2026-12-01): `moq-mux` exports and `container::fmp4::Import`, `moq-tokio::{Connection, mdns::Discovery}`, `moq-audio::{Sink, Status}`, `moq-relay::Auth`, `moq-transcode::{Transcoder, Config}`.
 
 ---
 
@@ -283,5 +278,5 @@ When `m2` finishes and `just version 0.22.0` runs on the cut PR, generate the `#
    - Collapse overturned `## Unreleased` entries (`used` -> `wanted` in `rs/moq-json` and `js/net`; drop dead `moq_auth::mesh`/`moq_crypto::sign` in `rs/moq-auth`; drop `route_key`/`export_keying_material` in `rs/moq-net`; update `#5803` moq-transport timestamp check; drop rind 0.3 `UnsupportedCpu` entries across 7 crates).
    - Add unmarked breaks: `#9529` (default `recv_group`/`recvGroup` order flipped to newest-first), `#6522` (`moq-cli`/`moq-gst` renames), `#7343`/`#8924` (NixOS `cluster.rootUrl` -> `cluster.connect`), removed `moq-transport` drafts (`14`-`17`, `19`, `21`), `moq-gst` removed `encoder` pad property, `moq-relay` removed `moq_relay_stale_datagrams_total`, `moq-cli` `--connect-once` removal & `MOQ_LISTEN_TLS_*` -> `MOQ_HLS_TLS_*`, `moq-webrtc` title/dead `wire::Source`, `moq-archive` v2 format (`#8932`), `rs/libmoq` & `c/moq` stale `moq_origin_route_prefix` names.
    - Rewrite `rs/moq-net`'s unreleased "Frames carry their arrival time" entry: `Frame::arrived()` became the public field `Frame::created` (`#9967`, `#10034`), so a struct literal names `created` (`Instant::ZERO` until a group write stamps it); mention `group::Consumer::created()` and `@moq/net`'s `created`.
-   - Document retired packages (`moq-flate`/`@moq/flate`, `moq-pattern`/`@moq/pattern`, `moq-binary`/`@moq/binary`) and `moq-e2ee` staying unpublished.
+   - Document retired packages (`moq-flate`/`@moq/flate`, `moq-pattern`/`@moq/pattern`, `moq-binary`/`@moq/binary`); `moq-e2ee` carries its own guide (`#10184`).
    - Compile-check all code blocks in the cut's `MIGRATE.md` sections.

@@ -192,10 +192,11 @@ live_edges = 0                       # No bound.
 max_streams = 100000                 # Concurrent QUIC streams per direction.
 receive_window = 67108864            # Connection-wide receive window (64 MiB).
 send_window = 67108864               # Unacknowledged outgoing data (64 MiB).
+# ping_interval = "500ms"            # Probe peer links faster than [quic]'s; unset by default.
 ```
 
-`[limits.peer.quic]` takes only `max_streams`, `receive_window`, and `send_window`;
-any other `[quic]` key is refused. They replace the `[quic]` values for a
+`[limits.peer.quic]` takes only `max_streams`, `receive_window`, `send_window`, and
+`ping_interval`; any other `[quic]` key is refused. They replace the `[quic]` values for a
 peer's connection once its grant is known, before the SETUP reply, over QUIC,
 WebSocket, or TCP alike. Links the relay dials get them from the handshake on.
 A link carrying a whole cluster is then not throttled by `[quic]` limits sized
@@ -207,6 +208,15 @@ retained groups are bounded separately by its `live_edges` (no bound by
 default), and data sent to it but not yet acknowledged by `send_window`. Peers take the `[quic]` `stream_receive_window`
 like every other connection, so one group stream carries at most about 4 MiB per
 round trip.
+
+`ping_interval` replaces `[quic]`'s for peer links only, so a cluster can notice a
+quiet link sooner without probing every viewer that often. A peer link unheard for
+twice the effective interval counts as stale: the relay ranks the routes it learned
+there as draining, so subscribers prefer another live path, and restores them once
+the peer is heard again. The session stays open until its idle timeout. Every link
+that can probe demotes this way, at the derived interval when this is unset. A
+qmux-00 link has no PING and never demotes, nor does a QMux link whose idle timeout
+both ends turned off with no `ping_interval`, since it sends no probes.
 
 These are the defaults. Each subscription and FETCH holds a stream, as does each
 PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`

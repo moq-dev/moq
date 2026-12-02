@@ -39,4 +39,4 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [Interop and Video pass on main](/quest/m0/interop-green/README.md) - red runs; this quest covers warnings in green ones
+- [Interop and Video pass on main](/quest/m3/interop-green/README.md) - red runs; this quest covers warnings in green ones

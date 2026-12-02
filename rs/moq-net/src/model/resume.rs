@@ -1676,10 +1676,16 @@ impl Subscriber {
 
 	/// Where the source starts a range on the copy serving the reader; see
 	/// [`track::Subscriber::source_start`].
-	pub(super) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> track::SourceStart {
+	pub(super) fn source_start(
+		&mut self,
+		start: u64,
+		reach: u64,
+		end: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> track::SourceStart {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {
-			Poll::Ready(Some(sub)) => sub.source_start(start, end, waiter),
+			Poll::Ready(Some(sub)) => sub.source_start(start, reach, end, waiter),
 			_ => track::SourceStart::At {
 				floor: start,
 				first: None,

@@ -183,11 +183,7 @@ The `Container` enum (`Legacy`, `Cmaf`, `Loc`) is the opaque `catalog::hang::Wir
 
 ### Auto-trait changes
 
-- `container::fmp4::Import` lost `Sync`, `UnwindSafe`, and `RefUnwindSafe`. Cause: [#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 tracks hold a `container::Producer` (`Fmp4Track::output`, `text::Track::producer`), whose `rendition: Option<Box<dyn Rendition<R>>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). Release fMP4 held raw `track::Producer`s. Accidental: the MKV, FLV, and TS importers were already `!Sync` for the same reason. [restore-sync](/quest/m3/release/restore-sync.md) restores `Sync`; ship this note only if it does not land:
-
-  > `container::fmp4::Import` is no longer `Sync`; wrap it in a `Mutex` to share it across threads.
-
-  Restoring `Sync` leaves the unwind-safety loss, which is documented, not restored (decided 2026-12-01). Note:
+- `container::fmp4::Import` lost `Sync`, `UnwindSafe`, and `RefUnwindSafe`. Cause: [#6250](https://github.com/moq-dev/moq/pull/6250) made fMP4 tracks hold a `container::Producer` (`Fmp4Track::output`, `text::Track::producer`), whose `rendition: Option<Box<dyn Rendition<R>>>` uses the private `trait Rendition<R>: Send` (`rs/moq-mux/src/container/producer.rs:358`). Release fMP4 held raw `track::Producer`s. Accidental: the MKV, FLV, and TS importers were already `!Sync` for the same reason. [#10183](https://github.com/moq-dev/moq/pull/10183) restored `Sync` (the trait now requires `Send + Sync`, and the importers and `container::Producer` are asserted `Sync`), so no `Sync` note ships. The unwind-safety loss is documented, not restored (decided 2026-12-01). Note:
 
   > `container::fmp4::Import` is no longer `UnwindSafe`; wrap it in `std::panic::AssertUnwindSafe` to move it across `catch_unwind`.
 - fMP4, MKV, H.264, and H.265 `Export` lost `UnwindSafe` and `RefUnwindSafe`; FLV `Export` lost `UnwindSafe`. Not from `Source`'s new fields (std `Mutex` and atomics, both unwind-safe); inherited from a moq-net reader or the generic catalog stream the export holds. Not worth restoring. Note:
@@ -412,10 +408,7 @@ Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a 
 
 ### Auto-trait changes
 
-- `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` lost `Sync` and `RefUnwindSafe`: [#5941](https://github.com/moq-dev/moq/pull/5941) added a `check: RefCell<crate::strict::Scratch>` field to `stream::Decoder` and `window::Decoder` (the consumers own a decoder, and `window::Group` borrows one `&mut`). Accidental: every path that uses it (`stream::Decoder::decode`, `window::Group::decode`) already takes `&mut self`, so a plain `Scratch` passed as `&mut` would do. The snapshot types were already `!Sync` in 0.5.22 (their decoder held a `RefCell` then too). [restore-sync](/quest/m3/release/restore-sync.md) restores it. If the loss ships, add under `## Unreleased`:
-  > ### Stream and window readers are not `Sync`
-  >
-  > `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` are `Send` but no longer `Sync` or `RefUnwindSafe`. Their reads already take `&mut self`; to share one across threads, move it into the task that reads it, or wrap it in a `Mutex`.
+- `stream::{Consumer, Decoder}` and `window::{Consumer, Decoder, Group}` lost `Sync` and `RefUnwindSafe`: [#5941](https://github.com/moq-dev/moq/pull/5941) added a `check: RefCell<crate::strict::Scratch>` field to `stream::Decoder` and `window::Decoder` (the consumers own a decoder, and `window::Group` borrows one `&mut`). Accidental: every path that uses it (`stream::Decoder::decode`, `window::Group::decode`) already takes `&mut self`, so a plain `Scratch` passed as `&mut` would do. The snapshot types were already `!Sync` in 0.5.22 (their decoder held a `RefCell` then too). [#10183](https://github.com/moq-dev/moq/pull/10183) restored both traits by holding a plain `Scratch` passed as `&mut`, which also makes `snapshot::{Consumer, Decoder}` `Sync` (a gain, no note); no note ships.
 
 ### Disposition
 
@@ -603,7 +596,7 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 
 #### `Packaging` gains `Raw` and `Cts` ([#9553](https://github.com/moq-dev/moq/pull/9553))
 
-`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so an exhaustive `match` needs arms for them.
+`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so match them where you matched `Unknown`. `Packaging`, `Role`, and `hang::catalog::Container` are `#[non_exhaustive]`: add a wildcard arm (`_ =>`) to each exhaustive `match`.
 Those strings used to parse as `Packaging::Unknown("raw")` and `Unknown("cts")`: match the new variants where you matched those.
 
 ### Disposition
@@ -645,7 +638,8 @@ The exported schemas are built from `zod/mini` instead of `@zod/mini`, and the `
 - "Recording format version 3 replaces version 1": wrong version and stale types since [#8932](https://github.com/moq-dev/moq/pull/8932) and [#9924](https://github.com/moq-dev/moq/pull/9924). Replace heading and body with:
   > ### Recording format version 2 replaces version 1 ([#8932](https://github.com/moq-dev/moq/pull/8932))
   >
-  > Release wrote version 1. `VERSION` is `2`, the only version written or read, and a reader refuses any other with `Error::Version`, naming the supported version. Start a new recording prefix, and keep a release build's reader to serve a retained version 1 archive. Archives written by main builds before this release (versions 2 to 4) are unsupported: discard or re-record them.
+  > Release wrote version 1. Start a new recording prefix and keep a version 1 reader to serve retained version 1 archives. Archives written by development builds of the earlier experimental layouts (versions 2 to 4) also need a fresh prefix.
+  > Version 2 objects preserve declared group ends. Track `.info` remains at version 2 as binary objects evolve. Binary readers accept versions `2..=VERSION`, and `Error::Version` reports the rejected version.
   > `Info::version` is removed, and `Info` no longer implements `Serialize`/`Deserialize`: use `Info::encode`/`Info::decode`. `Info` is `#[non_exhaustive]`, so build it with `Info::new`.
   > `Info::priority` and `Info::new` take a signed `i8` priority, higher first, with 0 unset, rather than the moq-lite byte. Subtract 128 from an old byte to keep its wire priority.
   > `Info::timescale` is `Option<moq_net::Timescale>` instead of `u64`, and `Info::new(priority, timescale)` takes one: `Some(moq_net::Timescale::new(scale)?)` for a timed track, or `None` for an untimed one, whose frames store no timestamps.
@@ -702,7 +696,7 @@ hang-04 is not a drop-in for a hang-03 peer. Upgrade publishers and readers toge
 
 Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
-- `Sync` losses in moq-mux, moq-hls (through moq-mux), and moq-json are accidental and restored by [restore-sync](/quest/m3/release/restore-sync.md); ship their "not `Sync`" notes only if it does not land. Their unwind-safety losses are documented, not restored.
+- `Sync` losses in moq-mux, moq-hls (through moq-mux), and moq-json are accidental and restored by [#10183](https://github.com/moq-dev/moq/pull/10183). Their unwind-safety losses are documented, not restored.
 - `container::Read` is marked `#[non_exhaustive]` before the cut; its note above says to match with a wildcard arm.
 - The MSF catalog size limit is forward-ported by [#10101](https://github.com/moq-dev/moq/pull/10101).
 
@@ -715,7 +709,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
   - \#8977's Impact asks the cut to rewrite the `media.*` notes; done in the join-interval correction.
   - \#8088's Impact asks the cut to change the #6250 entry to `with_cmaf`; done above. #6449's body flags the same entry's `"cmaf"` line.
   - \#8272's Impact asks the cut to say both `timeline` modules are gone; the join-interval correction covers release's.
-  - moq-hls `Import` lost `Sync` from the same `Rendition` bound; [restore-sync](/quest/m3/release/restore-sync.md) covers it.
+  - moq-hls `Import` lost `Sync` from the same `Rendition` bound; [#10183](https://github.com/moq-dev/moq/pull/10183) restored it.
   - api-diff noise: `catalog::Stream` gaining `Send` (release bound `kio::MaybeSend` is `Send` on native), and `Binding` tuple to struct (private field).
   - "Catalog edits are fallible" and "Imports are typed" sit under the published `## 0.9 -> 0.10` and were left alone.
 - hang and @moq/hang:

@@ -729,6 +729,11 @@ pub(crate) enum SourceStart {
 		/// one may still be produced.
 		first: Option<u64>,
 	},
+	/// At this key, wherever delivery starts: below the first group held, the time of a time
+	/// start reaching back past every group, from which a reader is told of its misses, or else
+	/// the first key a direct read reports (a drop, or a key nothing accounts for). Only on a
+	/// track whose feed declared no start, which would owe nothing below it.
+	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
 }
@@ -1821,10 +1826,11 @@ impl TrackState {
 	}
 
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
-	/// own publisher's. The span of a group held whole below it holds no other group's start
-	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
-	/// past it starts no earlier than its end.
-	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+	/// own publisher's, for a reader told of the keys it misses from `reach` (see
+	/// [`Window`](super::subscription::Window)). The span of a group held whole below it holds no
+	/// other group's start (see [`group::Producer::finish_at`]): a range inside it starts nowhere,
+	/// and one reaching past it starts no earlier than its end.
+	fn source_start(&self, start: u64, reach: u64, end: Option<u64>) -> SourceStart {
 		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
 		if let (Some(end), Some(whole)) = (end, spanned)
 			&& whole >= end
@@ -1832,17 +1838,40 @@ impl TrackState {
 			return SourceStart::Empty;
 		}
 		let floor = spanned.map_or(start, |whole| whole.max(start));
-		let first = match self.fills_fetches() {
-			true => Some(floor),
-			false => {
-				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
-				self.lookup
-					.range(keys)
-					.find(|(_, slot)| slot.is_walked())
-					.map(|(key, _)| *key)
-			}
+		if self.fills_fetches() {
+			return SourceStart::At {
+				floor,
+				first: Some(floor),
+			};
+		}
+		let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+		let first = (self.lookup.range(keys))
+			.find(|(_, slot)| slot.is_walked())
+			.map(|(key, _)| *key);
+		// The keys in range below the first group held, or below its end when a group was appended
+		// past it: the ones a reader is told of.
+		let until = match (first, end) {
+			(Some(first), _) => first,
+			(None, Some(end)) if self.max_key.is_some_and(|max| max >= end) => end,
+			(None, _) => return SourceStart::At { floor, first },
 		};
-		SourceStart::At { floor, first }
+		// What a reader from `reach` is told below that group. A time start reaching back past
+		// every group is told of every key from its time, whatever the source recorded there:
+		// answered below its time, it would name a group as containing the time that a reader
+		// then waits on, though none does. Otherwise, the first key that is not skipped: a drop,
+		// or a key nothing accounts for. Skips coalesce, so the run holding the floor ends there.
+		let from = reach.max(floor);
+		if from >= until || self.start != FeedStart::Unknown {
+			return SourceStart::At { floor, first };
+		}
+		let named = match from > floor {
+			true => from,
+			false => self.skip_end(from).unwrap_or(from),
+		};
+		match named < until {
+			true => SourceStart::Named(named),
+			false => SourceStart::At { floor, first },
+		}
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
@@ -4361,9 +4390,27 @@ impl TrackState {
 		let pool = self.cache.pool().clone();
 		// Held heads go first: they are a failed copy's frames that no track can evict.
 		pool.reclaim_held();
+		self.pay_written(&pool, written);
+	}
+
+	/// [`Self::charge_debt`] for the records a peer's drops left in this track's arrivals and
+	/// lost groups: the track pays with its own content and records first, and the pool-wide
+	/// held-head reclaim only runs for what that leaves, so a flood of drops never costs
+	/// another broadcast a held head the track could have paid for itself.
+	fn charge_dropped(&mut self) {
+		let written = self.cache.take_written();
+		let pool = self.cache.pool().clone();
+		self.pay_written(&pool, written);
+		if self.debt > 0 {
+			pool.reclaim_held();
+		}
+	}
+
+	/// Accrue the debt `written` bytes owe and pay what one write may.
+	fn pay_written(&mut self, pool: &cache::Pool, written: u64) {
 		match pool.accrue(written) {
 			Some(mut accrued) => {
-				if self.oldest_is_stale(&pool) {
+				if self.oldest_is_stale(pool) {
 					accrued = accrued.saturating_mul(2);
 				}
 				// What the pool doesn't spare bounds what eviction could ever free, keeping a
@@ -4372,7 +4419,7 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(&pool, cap);
+				self.pay_debt(pool, cap);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
@@ -6214,6 +6261,7 @@ impl Writer<'_> {
 			.map(|(_, slot)| slot.group.clone())
 			.collect();
 		state.account_dropped(groups);
+		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
 		deferred.wake();
@@ -15455,13 +15503,20 @@ impl Subscriber {
 		}
 	}
 
-	/// Where the source starts a range from `start`, below `end` when bounded, read on the
-	/// track's own publisher's copy (see [`Self::reads_source`]).
+	/// Where the source starts a range from `start`, below `end` when bounded, for a reader
+	/// told of its misses from `reach`, read on the track's own publisher's copy (see
+	/// [`Self::reads_source`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
+	pub(crate) fn source_start(
+		&mut self,
+		start: u64,
+		reach: u64,
+		end: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> SourceStart {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
-			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, reach, end),
+			Inner::Resume(resume, _) => resume.source_start(start, reach, end, waiter),
 		}
 	}
 
@@ -31855,6 +31910,61 @@ mod test {
 		a_suffix_fetch_keeps_its_start(true);
 	}
 
+	/// A lite-07 drop answering a fill of a group's later frames refuses that fetch alone: it
+	/// says nothing of the group's earlier frames, nor of the group to another request, so a
+	/// whole-group fetch after it still asks the source, which delivers the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.start_at(3).unwrap();
+		write_group(&producer, 3);
+		let waiter = kio::Waiter::noop();
+
+		let mut suffix = consumer.fetch_group(
+			1,
+			group::Fetch {
+				frame_start: 2,
+				..Default::default()
+			},
+		);
+		assert!(kio::Task::poll(&mut *suffix, &waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the suffix asks its source");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 2 });
+		fill.group(1).drop_groups(1..2);
+		assert!(
+			matches!(
+				kio::Task::poll(&mut *suffix, &waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::NotFound)))
+			),
+			"the drop refuses the suffix"
+		);
+
+		let mut whole = consumer.fetch_group(1, None);
+		assert!(
+			kio::Task::poll(&mut *whole, &waiter).is_pending(),
+			"the drop is not cached for the whole group"
+		);
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the whole group asks its source again");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 0 });
+		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"whole")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *whole, &waiter) else {
+			panic!("the whole-group fetch reads the group");
+		};
+		assert_eq!(group.index(), 0);
+	}
+
 	/// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
 	/// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
 	#[cfg(feature = "async")]
@@ -33193,6 +33303,61 @@ mod test {
 		// Steady state hovers within about one group of capacity: a victim smaller
 		// than the outstanding debt is never evicted, so the excess stays bounded.
 		assert!(pool.used() <= 24 * unit, "usage hovers near capacity: {}", pool.used());
+	}
+
+	/// A `lite-07` publisher flooding disjoint `SUBSCRIBE_DROP` runs pays for the records they
+	/// leave out of its own track's arrivals and lost groups: the pool holds its capacity at
+	/// once, with or without an expiry sweep, and no other broadcast loses a cached group or a
+	/// failed copy's held head to it.
+	#[test]
+	fn a_flood_of_drops_pays_its_own_debt() {
+		for expiry in [Some(cache::DEFAULT_EXPIRY), None] {
+			let capacity = 64 * 1024;
+			let mut config = cache::Config::default().with_capacity(capacity);
+			if let Some(expiry) = expiry {
+				config = config.with_expiry(expiry);
+			}
+			let pool = cache::Pool::new(config);
+			let broadcast = Arc::new(broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+
+			// Another broadcast's cached group and a failed copy's held head, both under capacity.
+			let mut other = Producer::new(broadcast.clone(), "other", Info::timed());
+			// Two groups, so the first is an evictable one and not the live edge.
+			finished_group(&mut other, 1_000);
+			finished_group(&mut other, 1_000);
+			let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
+			let mut group = failed.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
+				.unwrap();
+			let handoff = group.consume().handoff();
+			group
+				.handle()
+				.abort(crate::Error::Stream(crate::StreamError::Cancel))
+				.unwrap();
+			drop(failed);
+			assert!(handoff.head().is_some());
+			assert!(pool.used() < capacity);
+
+			let victim = Producer::new(broadcast, "victim", Info::timed());
+			for key in 0..20_000u64 {
+				victim.drop_received(2 * key..2 * key + 1);
+				assert!(
+					pool.used() <= capacity,
+					"{expiry:?}: drop {key} left the pool at {} of {capacity}",
+					pool.used()
+				);
+			}
+
+			assert!(
+				other.consume().peek_group(0).is_some(),
+				"{expiry:?}: a cached group went"
+			);
+			assert!(handoff.head().is_some(), "{expiry:?}: a held head went");
+		}
 	}
 
 	/// A capacity shrink reclaims a failed group's held head before any cached group, even
