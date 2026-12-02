@@ -689,7 +689,10 @@ async fn a_capture_without_a_pmt_or_declared_pcr_pid_fails_naming_the_override()
 		panic!("expected the release to fail without a clock PID");
 	};
 	let message = err.to_string();
-	assert!(message.contains("`pcrPid`") && message.contains("--pcr-pid"), "{message}");
+	assert!(
+		message.contains("`pcrPid`") && message.contains("--pcr-pid"),
+		"{message}"
+	);
 	assert!(!super::follower::left(&err), "{err:?}");
 }
 
