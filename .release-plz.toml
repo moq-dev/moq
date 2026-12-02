@@ -1,3 +1,24 @@
 [workspace]
 dependencies_update = true
 git_release_enable = false
+
+# Each version group shares one version: a bump to any member bumps them all.
+[[package]]
+name = "kio"
+version_group = "kio"
+
+[[package]]
+name = "kio-macros"
+version_group = "kio"
+
+[[package]]
+name = "kongest"
+version_group = "kuic"
+
+[[package]]
+name = "kuic"
+version_group = "kuic"
+
+[[package]]
+name = "kuic-sock"
+version_group = "kuic"
