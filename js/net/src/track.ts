@@ -1724,25 +1724,30 @@ export class Producer {
 	// them again, and a reader that wants one asks a fill or judges it by its budget. On a copy
 	// whose wire names every start the run alone is accounted, since a gap below it is still owed.
 	// Otherwise a reclaim never adds a run to the arrivals: a run touching no accounted one takes
-	// the gap below it too, given up early as a fold would. A declared start fixes the tail's
-	// floor, so a run below it is accounted too: the tail waits on nothing there, while a reader
-	// reaching below the start is owed the source's answer for it rather than a wait on a live
-	// feed that never delivers there. Without a declared start the lowest arrival stands in for
-	// that floor, which accounting below it would lower onto gaps nobody waited for, so only a
-	// run reaching it extends it down: that opens no gap. Mirrors the Rust
-	// `TrackState::forget_drops`.
+	// the gap below it too, given up early as a fold would. Nothing below the tail's floor is
+	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
+	// declared start the lowest arrival stands in for that floor, which a lower one still moves
+	// down, so a run reaching it extends it down instead: that opens no gap. A declared start on a
+	// copy whose wire names every start is the exception: it fixes the floor for good and such a
+	// copy never folds a gap by grace, so a reader reaching below the start is owed the source's
+	// answer for the run there. Mirrors the Rust `TrackState::forget_drops`.
 	#forgot(forgotten: readonly Run[]): void {
 		for (const run of forgotten) {
 			const floor = this.#tailFloor();
-			const lowest = this.#arrivals.lowest();
-			const reaches = lowest !== undefined && run.start < lowest && lowest <= run.end;
-			let start = this.#feedStart() === undefined && !reaches ? max(run.start, floor) : run.start;
+			let start: bigint;
+			if (this.#feedStart() === undefined) {
+				const lowest = this.#arrivals.lowest();
+				const reaches = lowest !== undefined && run.start < lowest && lowest <= run.end;
+				start = reaches ? run.start : max(run.start, floor);
+			} else {
+				start = this.#proven ? run.start : max(run.start, floor);
+			}
 			if (start >= run.end) continue;
 			// The highest run starting at or below the run's end touches it when it ends at or past
 			// its start; otherwise it is the run below.
 			const below = this.#arrivals.endBelow(run.end);
 			if (!this.#proven && (below === undefined || below < start))
-				start = min(start, below === undefined ? floor : max(below, floor));
+				start = below === undefined ? floor : max(below, floor);
 			this.#arrive(start, run.end);
 		}
 	}

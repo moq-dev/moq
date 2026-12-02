@@ -2633,12 +2633,14 @@ impl TrackState {
 	/// is still owed, and the arrivals' own bound covers what that adds. Otherwise a reclaim
 	/// never adds a run to the arrivals, so forgetting a flood of fragments costs nothing there:
 	/// a run touching no accounted one takes the gap below it too, given up early as a fold
-	/// would. A declared start fixes the tail's floor, so a run below it is accounted too: the
-	/// tail waits on nothing there, while a reader reaching below the start, such as an oldest
-	/// read whose fill asks the history under it, is owed the source's answer for it rather
-	/// than a wait on a live feed that never delivers there. Without a declared start the lowest
-	/// arrival stands in for that floor, which accounting below it would lower onto gaps nobody
-	/// waited for, so only a run reaching it extends it down: that opens no gap.
+	/// would. Nothing below the tail's floor is accounted, since nothing waits on it and
+	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
+	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
+	/// reaching it extends it down instead: that opens no gap. A declared start on a copy whose
+	/// wire names every start is the exception: it fixes the floor for good, and such a copy
+	/// never folds a gap by grace, so a reader reaching below the start, such as an oldest read
+	/// whose fill asks the history under it, is owed the source's answer for the run there
+	/// rather than a wait on a live feed that never delivers it.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
@@ -2649,13 +2651,13 @@ impl TrackState {
 	/// [`Self::forget_drops`] says, returning the key the accounting starts from, if any.
 	fn account_given(&mut self, run: ops::Range<u64>) -> Option<u64> {
 		let floor = self.tail_floor();
-		let reaches = self
-			.arrivals
-			.lowest()
-			.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
 		let start = match self.start {
-			FeedStart::Unknown if !reaches => run.start.max(floor),
-			_ => run.start,
+			FeedStart::Unknown => {
+				let reaches = (self.arrivals.lowest()).is_some_and(|lowest| run.start < lowest && lowest <= run.end);
+				if reaches { run.start } else { run.start.max(floor) }
+			}
+			_ if self.proven => run.start,
+			_ => run.start.max(floor),
 		};
 		if start >= run.end {
 			return None;
@@ -2665,7 +2667,7 @@ impl TrackState {
 		let start = match self.arrivals.end_below(run.end) {
 			Some(end) if end >= start => start,
 			_ if self.proven => start,
-			below => below.map_or(floor, |end| end.max(floor)).min(start),
+			below => below.map_or(floor, |end| end.max(floor)),
 		};
 		let now = self.cache.pool().now_wall();
 		// Only a first run takes this as the age of the gap below it, which nothing opened yet:
@@ -2684,7 +2686,7 @@ impl TrackState {
 	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
 	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
 	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// Nothing below the tail's floor is accounted, since nothing waits on it.
+	/// What lies below the tail's floor is accounted only as [`Self::forget_drops`] says.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
 		self.account_given(run.clone());
 		let now = self.cache.pool().now_wall();
