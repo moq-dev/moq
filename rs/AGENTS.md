@@ -5,7 +5,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception); binaries never carry a `-cli` suffix.
 - `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
-- The `kodecs-*` crates live in moq-dev/kodecs, and a change spanning both repositories lands there first. Develop it here with a `[patch.crates-io]` override of the kodecs crate that never lands, then bump the published version.
+- The `kodecs-*` crates live in moq-dev/kodecs, and a change spanning both repositories lands there first. Develop it here with a `[patch.crates-io]` override of the kodecs crate in the root `Cargo.toml` (a local path or git branch) that never lands, then bump the published version.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 
 # Producer / Consumer & Async (`kio`)
