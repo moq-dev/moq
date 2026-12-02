@@ -1149,6 +1149,7 @@ pub mod poll {
 			}
 			let mut lease = ready!(self.poll_lease(waiter, 1))?;
 			if !lease.has_remaining() {
+				lease.release();
 				return Poll::Ready(Ok(None));
 			}
 			let chunk = lease.copy_to_bytes(lease.chunk().len().min(max));

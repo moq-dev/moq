@@ -35,6 +35,8 @@ use kuic::stream::Dir;
 	dead_code,
 	reason = "a harness shared by several benches, each using only part of it"
 )]
+use bytes::Buf;
+
 mod common;
 
 use common::{Pair, Setup, Sink, ThreadCpu, WriteNow, payload};
@@ -162,17 +164,15 @@ fn burst(pair: &mut Pair, mode: Mode, streams: usize, packets: usize) -> isize {
 						stream.stop(0u32.into()).unwrap();
 						continue;
 					}
-					let mut chunks = stream.read().unwrap();
-					loop {
-						match chunks.poll_next(&kio::Waiter::noop(), usize::MAX) {
-							Poll::Ready(Ok(Some(chunk))) => pair.server.received.bytes += chunk.bytes.len() as u64,
-							Poll::Ready(Ok(None)) => break,
-							Poll::Ready(Err(err)) => panic!("read failed: {err}"),
-							Poll::Pending => panic!("read blocked"),
-						}
-					}
+					let Poll::Ready(Ok(mut lease)) = stream.poll_lease(&kio::Waiter::noop(), 1) else {
+						panic!("expected finished stream");
+					};
+					assert!(lease.is_fin());
+					let len = lease.remaining();
+					pair.server.received.bytes += len as u64;
+					lease.advance(len);
+					stream.release(lease);
 					pair.server.received.finished += 1;
-					chunks.finalize();
 				}
 			}
 			pair.server.busy += start.elapsed();

@@ -7,7 +7,6 @@
 use std::task::{Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes};
-use kuic::recv::Chunks;
 
 use super::Shared;
 use crate::quic::{Error as ConnectionError, VarInt, stream};
@@ -63,7 +62,11 @@ impl Stream {
 		if !buf.has_remaining_mut() {
 			return Poll::Ready(Ok(Some(0)));
 		}
-		self.poll_read_generic(waiter, |chunks, waiter| fill(chunks, waiter, buf))
+		let mut lease = ready!(self.poll_lease(waiter, 1))?;
+		let n = lease.remaining().min(buf.remaining_mut());
+		buf.put((&mut lease).take(n));
+		lease.release();
+		Poll::Ready(Ok((n > 0).then_some(n)))
 	}
 
 	/// Fill `buf` with data from the stream.
@@ -88,11 +91,12 @@ impl Stream {
 	/// Cancel-safe.
 	#[kio::wrapper]
 	pub fn poll_read_chunk(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Error>> {
-		self.poll_read_generic(waiter, |chunks, waiter| {
-			chunks
-				.poll_next(waiter, max)
-				.map_ok(|chunk| chunk.map(|chunk| chunk.bytes))
-		})
+		let mut lease = ready!(self.poll_lease(waiter, 1))?;
+		let chunk = lease
+			.has_remaining()
+			.then(|| lease.copy_to_bytes(max.min(lease.chunk().len())));
+		lease.release();
+		Poll::Ready(Ok(chunk))
 	}
 
 	/// Read all remaining data.
@@ -116,10 +120,7 @@ impl Stream {
 	/// stream ended. See [`Self::poll_lease()`].
 	pub async fn lease(&mut self, want: usize) -> Result<Lease<'_>, Error> {
 		let inner = kio::wait(|waiter| self.poll_take(waiter, want)).await?;
-		Ok(Lease {
-			stream: self,
-			inner: Some(inner),
-		})
+		Ok(Lease { stream: self, inner })
 	}
 
 	/// Lease the stream's unreleased bytes once at least `want` have arrived in order, or the
@@ -136,19 +137,17 @@ impl Stream {
 	/// keep their credit until the stream is stopped. Nothing is evicted while the leased and
 	/// unread bytes of every stream stay below the connection receive window, nor while a lease
 	/// is out.
-	///
-	/// Do not mix with the plain reads on one stream, which skip the leased bytes.
 	pub fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Lease<'_>, Error>> {
 		let inner = ready!(self.poll_take(waiter, want))?;
-		Poll::Ready(Ok(Lease {
-			stream: self,
-			inner: Some(inner),
-		}))
+		Poll::Ready(Ok(Lease { stream: self, inner }))
 	}
 
 	/// Take the connection's lease, which [`Lease`] wraps once this returns: the borrow of `self`
 	/// it holds cannot start inside a poll that may return `Pending`.
-	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<kuic::recv::Lease, Error>> {
+	fn poll_take(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Option<kuic::recv::Lease>, Error>> {
+		if self.end == End::Finished {
+			return Poll::Ready(Ok(None));
+		}
 		// kuic freed the stream once it gave the reset's code to a read.
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Err(Error::Reset(code)));
@@ -160,14 +159,26 @@ impl Stream {
 			.recv_stream(self.id)
 			.poll_lease(waiter, want);
 		let err = match ready!(result) {
-			Ok(lease) => return Poll::Ready(Ok(lease)),
+			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(kuic::recv::Error::Evicted) => Error::Evicted,
 			Err(kuic::recv::Error::TooLarge) => Error::TooLarge,
-			// The stream stays: a smaller lease may still take its reliable bytes.
+			// A one-byte lease exhausted the reliable prefix. Larger requests may retry smaller.
 			Err(err) => {
-				let reset = self.shared.conn.borrow_mut().recv_stream(self.id).reset_code();
+				let mut conn = self.shared.conn.borrow_mut();
+				let mut stream = conn.recv_stream(self.id);
+				let reset = if want == 1 {
+					stream.received_reset()
+				} else {
+					stream.reset_code()
+				};
+				drop(conn);
 				match reset {
-					Ok(Some(code)) => Error::Reset(code),
+					Ok(Some(code)) => {
+						if want == 1 {
+							self.end = End::Reset(code);
+						}
+						Error::Reset(code)
+					}
 					_ => self.lost(err),
 				}
 			}
@@ -219,6 +230,9 @@ impl Stream {
 	/// Cancel-safe.
 	#[kio::wrapper]
 	pub fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
+		if self.end == End::Finished {
+			return Poll::Ready(Ok(None));
+		}
 		if let End::Reset(code) = self.end {
 			return Poll::Ready(Ok(Some(code)));
 		}
@@ -248,69 +262,15 @@ impl Stream {
 	/// whose end was not read yet. An empty read reaches the end without taking the bytes
 	/// before it, so it keeps waiting while any are unread.
 	pub(crate) fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
-		let read = self.poll_read_generic(waiter, |chunks, waiter| {
-			chunks.poll_next(waiter, 0).map_ok(|chunk| chunk.map(|_| ()))
-		});
-		match ready!(read) {
-			// Bytes are still unread, so the end is not reached: wait for a reset, or for
-			// more to arrive, as a reader would.
-			Ok(Some(())) => self.poll_received_reset(waiter),
-			Ok(None) => Poll::Ready(Ok(None)),
-			Err(err) => match self.end {
-				End::Reset(code) => Poll::Ready(Ok(Some(code))),
-				_ => Poll::Ready(Err(err)),
-			},
-		}
-	}
-
-	/// Handle the logic common to every read out of a receive stream.
-	///
-	/// `read_fn` reads from the passed `Chunks`, waiting on the waiter only when it read
-	/// nothing. It yields what it read, or `None` once the stream finished with nothing read.
-	fn poll_read_generic<U>(
-		&mut self,
-		waiter: &kio::Waiter,
-		read_fn: impl FnOnce(&mut Chunks<'_>, &kio::Waiter) -> Poll<Result<Option<U>, kuic::recv::Error>>,
-	) -> Poll<Result<Option<U>, Error>> {
-		match self.end {
-			End::Reading => {}
-			End::Finished => return Poll::Ready(Ok(None)),
-			End::Reset(code) => return Poll::Ready(Err(Error::Reset(code))),
-		}
-
-		let read = {
-			let mut conn = self.shared.conn.borrow_mut();
-			match conn.recv_stream(self.id).read() {
-				Ok(mut chunks) => {
-					let read = read_fn(&mut chunks, waiter);
-					// What was read may have reached the finish, after which kuic forgets
-					// the stream.
-					if chunks.is_finished() {
-						self.end = End::Finished;
-					}
-					// Reading is what returns the peer's flow control credit.
-					chunks.finalize();
-					read
-				}
-				Err(err) => Poll::Ready(Err(err)),
+		match ready!(self.poll_lease(waiter, 1)) {
+			Ok(lease) if !lease.has_remaining() => {
+				lease.release();
+				return Poll::Ready(Ok(None));
 			}
-		};
-		match ready!(read) {
-			Ok(read) => Poll::Ready(Ok(read)),
-			Err(err) => Poll::Ready(Err(self.read_error(err))),
+			Ok(_) | Err(Error::Reset(_)) => {}
+			Err(err) => return Poll::Ready(Err(err)),
 		}
-	}
-
-	/// The error for a read or lease kuic refused: the peer's reset, or the connection's
-	/// loss, which is all that ends a stream the handle still holds.
-	fn read_error(&mut self, err: kuic::recv::Error) -> Error {
-		// Asking for the reset's code frees the stream.
-		let reset = self.shared.conn.borrow_mut().recv_stream(self.id).received_reset();
-		if let Ok(Some(code)) = reset {
-			self.end = End::Reset(code);
-			return Error::Reset(code);
-		}
-		self.lost(err)
+		self.poll_received_reset(waiter)
 	}
 
 	/// The connection's loss, which is the only other way a held receive stream fails.
@@ -320,34 +280,6 @@ impl Stream {
 			None => panic!("a held receive stream failed to read: {err:?}"),
 		}
 	}
-}
-
-/// Copy from `chunks` until `buf` is full or nothing more is readable, returning how much.
-///
-/// It waits on `waiter` only when it read nothing. What it read is returned first: a reset or
-/// the connection's loss after it is reported by the next read.
-fn fill(
-	chunks: &mut Chunks<'_>,
-	waiter: &kio::Waiter,
-	buf: &mut impl BufMut,
-) -> Poll<Result<Option<usize>, kuic::recv::Error>> {
-	let noop = kio::Waiter::noop();
-	let mut read = 0;
-	while buf.has_remaining_mut() {
-		let waiter = if read == 0 { waiter } else { &noop };
-		match chunks.poll_next(waiter, buf.remaining_mut()) {
-			Poll::Ready(Ok(Some(chunk))) => {
-				buf.put_slice(&chunk.bytes);
-				read += chunk.bytes.len();
-			}
-			_ if read > 0 => break,
-			Poll::Ready(Ok(None)) => return Poll::Ready(Ok(None)),
-			Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-			Poll::Pending => return Poll::Pending,
-		}
-	}
-	// `buf` had room, so something was read.
-	Poll::Ready(Ok(Some(read)))
 }
 
 impl Drop for Stream {
@@ -379,55 +311,62 @@ pub struct Lease<'a> {
 }
 
 impl Lease<'_> {
-	fn inner(&self) -> &kuic::recv::Lease {
-		self.inner.as_ref().expect("only taken to hand it back")
-	}
-
-	fn inner_mut(&mut self) -> &mut kuic::recv::Lease {
-		self.inner.as_mut().expect("only taken to hand it back")
-	}
-
 	/// Whether the peer finished the stream right after the leased bytes.
 	pub fn is_fin(&self) -> bool {
-		self.inner().is_fin()
+		self.inner.as_ref().is_none_or(kuic::recv::Lease::is_fin)
 	}
 
 	/// The bytes not yet read, in order, one contiguous chunk at a time.
 	pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.inner().chunks()
+		self.inner.iter().flat_map(kuic::recv::Lease::chunks)
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, applied as the lease
 	/// is handed back, in the same step as its credit returns. See `kuic`'s
 	/// `recv::Lease::set_window`.
 	pub fn set_window(&mut self, window: u64) {
-		self.inner_mut().set_window(window);
+		if let Some(lease) = &mut self.inner {
+			lease.set_window(window)
+		}
 	}
 
 	/// Return the credit of every byte read so far, by this lease or an earlier one.
 	pub fn release(mut self) {
-		let lease = self.inner.take().expect("only taken to hand it back");
+		let Some(lease) = self.inner.take() else { return };
+		let finished = lease.is_fin() && !lease.has_remaining();
 		let stream = &*self.stream;
 		stream.shared.conn.borrow_mut().recv_stream(stream.id).release(lease);
+		if finished {
+			self.stream.end = End::Finished;
+		}
 	}
 }
 
 /// Reading moves past bytes for good, but they keep their credit until [`Lease::release`].
 impl Buf for Lease<'_> {
 	fn remaining(&self) -> usize {
-		self.inner().remaining()
+		self.inner.as_ref().map_or(0, Buf::remaining)
 	}
 
 	fn chunk(&self) -> &[u8] {
-		self.inner().chunk()
+		self.inner.as_ref().map_or(&[], Buf::chunk)
 	}
 
 	fn advance(&mut self, n: usize) {
-		self.inner_mut().advance(n);
+		if let Some(lease) = &mut self.inner {
+			lease.advance(n)
+		} else {
+			assert_eq!(n, 0);
+		}
 	}
 
 	fn copy_to_bytes(&mut self, n: usize) -> Bytes {
-		self.inner_mut().copy_to_bytes(n)
+		if let Some(lease) = &mut self.inner {
+			lease.copy_to_bytes(n)
+		} else {
+			assert_eq!(n, 0);
+			Bytes::new()
+		}
 	}
 }
 

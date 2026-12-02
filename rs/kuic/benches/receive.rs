@@ -337,12 +337,10 @@ fn bench_reset_debt(c: &mut Criterion<ThreadCpu>) {
 							let conn = pair.server.conn();
 							while let Some(id) = conn.streams().accept(Dir::Uni) {
 								let mut stream = conn.recv_stream(id);
-								let mut chunks = stream.read().unwrap();
 								assert!(matches!(
-									chunks.poll_next(&kio::Waiter::noop(), usize::MAX),
+									stream.poll_lease(&kio::Waiter::noop(), 1),
 									Poll::Ready(Err(recv::Error::Reset))
 								));
-								chunks.finalize();
 								assert!(stream.received_reset().unwrap().is_some());
 							}
 							let mut limits = kuic::Limits::default();

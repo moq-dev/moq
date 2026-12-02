@@ -107,8 +107,7 @@ enum Op {
 		stream: u8,
 		priority: i8,
 	},
-	/// Read up to `max` bytes in order, or on a leased stream lease until `max` bytes arrived and
-	/// consume them, waiting otherwise.
+	/// Read up to `max` bytes, waiting on odd streams for the full request.
 	Read {
 		who: Who,
 		stream: u8,
@@ -629,18 +628,14 @@ impl Pair {
 			Op::Read { who, stream, max } => {
 				let (peer, sent) = self.writer(who);
 				if let Some(id) = pick(&peer.recv, stream) {
-					match leased(id) {
-						true => lease(peer, sent, id, max.into(), max.into()),
-						false => read(peer, sent, id, max.into()),
-					}
+					let want = if id.index() % 2 == 1 { max.into() } else { 1 };
+					lease(peer, sent, id, want, max.into());
 				}
 			}
 			Op::Release { who } => {
 				let (peer, sent) = self.writer(who);
 				for id in peer.recv.clone() {
-					if leased(id) {
-						lease(peer, sent, id, 0, usize::MAX);
-					}
+					lease(peer, sent, id, 1, usize::MAX);
 				}
 			}
 			Op::Stop { who, stream, code } => {
@@ -792,10 +787,7 @@ impl Pair {
 					}
 				}
 				for id in peer.recv.clone() {
-					match leased(id) {
-						true => lease(peer, &self.sent, id, 0, usize::MAX),
-						false => read(peer, &self.sent, id, usize::MAX),
-					}
+					lease(peer, &self.sent, id, 1, usize::MAX);
 				}
 			}
 			self.tick();
@@ -817,74 +809,6 @@ fn send_stream(peer: &mut Peer, index: u8) -> Option<(StreamId, &mut Connection)
 	Some((id, peer.conn()?))
 }
 
-/// Read up to `max` bytes from a stream in order, checking each against what was sent,
-/// unless a tampered packet carried data for it.
-fn read(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, max: usize) {
-	let writer = !peer.side;
-	let forged = peer.forged_streams.contains(&id);
-	let Some((_, conn)) = &mut peer.conn else {
-		return;
-	};
-	let mut stream = conn.recv_stream(id);
-	let Ok(mut chunks) = stream.read() else {
-		return;
-	};
-
-	let offset = peer.read.entry(id).or_default();
-	let mut budget = max;
-	let mut reset = false;
-	while budget > 0 {
-		match chunks.try_next(budget) {
-			Poll::Ready(Ok(Some(chunk))) => {
-				let end = *offset + chunk.bytes.len() as u64;
-				if !forged {
-					let written = sent.get(&(writer, id)).map_or(0, |sent| sent.len);
-					assert!(end <= written, "read past what was written");
-					for (i, &byte) in chunk.bytes.iter().enumerate() {
-						let offset = *offset + i as u64;
-						assert_eq!(byte, stream_byte(writer, id, offset), "corrupt stream data");
-					}
-				}
-				*offset = end;
-				budget -= chunk.bytes.len();
-			}
-			Poll::Ready(Ok(None)) => {
-				let sent = sent.get(&(writer, id));
-				if !forged {
-					assert!(sent.is_some_and(|sent| sent.fin), "finished a stream never finished");
-					assert_eq!(
-						sent.map(|sent| sent.len),
-						Some(*offset),
-						"finished before all data arrived"
-					);
-				}
-				break;
-			}
-			// Nothing more yet, or ever once the connection is lost.
-			Poll::Pending | Poll::Ready(Err(recv::Error::ConnectionLost)) => break,
-			Poll::Ready(Err(recv::Error::Reset)) => {
-				reset = true;
-				break;
-			}
-			Poll::Ready(Err(err)) => unreachable!("{err}"),
-		}
-	}
-
-	chunks.finalize();
-	// Asking for the code frees the stream, as an application learning of the reset would.
-	if reset {
-		assert!(
-			stream.received_reset().expect("reset").is_some(),
-			"a reset read has a code"
-		);
-	}
-}
-
-/// Odd streams are read through leases, since a plain read would skip what a lease holds.
-fn leased(id: StreamId) -> bool {
-	id.index() % 2 == 1
-}
-
 /// Lease a stream once `want` bytes arrived, then consume up to `max` bytes of it, checking each
 /// against what was sent unless a tampered packet carried data for it. An evicted stream is
 /// stopped, as moq-net does.
@@ -902,7 +826,11 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 				.expect("an evicted stream stops once");
 			return;
 		}
-		// Waiting, reset, or stopped: nothing to check yet.
+		Poll::Ready(Err(recv::Error::Reset)) if want == 1 => {
+			assert!(conn.recv_stream(id).received_reset().expect("reset").is_some());
+			return;
+		}
+		// A smaller lease can still read the reliable prefix after a reset.
 		_ => return,
 	};
 	let offset = peer.read.entry(id).or_default();
@@ -919,6 +847,11 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 	}
 	*offset += n as u64;
 	lease.advance(n);
+	if lease.is_fin() && !lease.has_remaining() && !forged {
+		let sent = sent.get(&(writer, id)).expect("finished a stream never sent");
+		assert!(sent.fin, "finished a stream never finished");
+		assert_eq!(sent.len, *offset, "finished before all data arrived");
+	}
 	conn.recv_stream(id).release(lease);
 }
 

@@ -73,8 +73,8 @@ impl Leased {
 		matches!(self.end, Some(End::Fin))
 	}
 
-	/// Whether the reader leased bytes it has not read: they sit here, or are out in a
-	/// [`Lease`] that may hand some back.
+	/// Whether the lease holds bytes a chunk read cannot access.
+	#[cfg(test)]
 	pub(super) fn has_unread(&self) -> bool {
 		self.len > 0 || self.out
 	}
@@ -170,7 +170,7 @@ impl Leased {
 	/// Mark a leased stream ranked, returning its rank if it was not already.
 	///
 	/// A stream never leased is never a candidate: data its reader has not looked at holds
-	/// eviction off, and without any it holds no credit. So plain reads pay nothing here.
+	/// eviction off, and without any it holds no credit.
 	fn rank_once(&mut self, id: StreamId) -> Option<Rank> {
 		(self.filled && !std::mem::replace(&mut self.ranked, true)).then(|| self.rank(id))
 	}
@@ -323,10 +323,9 @@ impl Stream<'_> {
 	/// retransmission fills without new credit, and for every lease not handed back yet. A
 	/// reader that gives up on a stream must stop it rather than leave it unpolled.
 	///
-	/// A leased stream keeps its state, and its stream ID, until it is stopped, even once it
-	/// ended, so stop it when done.
-	///
-	/// Do not mix with [`Self::read()`] on one stream: a read skips the leased bytes.
+	/// Releasing a fully consumed FIN lease frees the stream. Use `&kio::Waiter::noop()` to
+	/// poll without waiting. A pending poll still records the want, queues stream credit
+	/// and runs stuck-window eviction.
 	///
 	/// # Panics
 	/// - when the last lease of the stream was not handed back
@@ -438,12 +437,20 @@ impl Stream<'_> {
 	}
 
 	/// Hand a lease back, returning the connection credit of every byte read from it or from an
-	/// earlier one, once the units they belong to are complete
+	/// earlier one. Releasing a consumed FIN frees the receive half and its stream slot.
 	///
 	/// # Panics
 	/// - when `lease` came from another stream or connection
 	pub fn release(&mut self, lease: Lease) {
+		let finished = lease.is_fin() && !lease.has_remaining();
 		let credit = self.put_back(lease);
+		if finished && let Some(recv) = self.state.recv.remove(&self.id).flatten() {
+			self.pending.max_data |= self.state.stream_recv_freed(self.id, recv);
+			self.state.queue_max_stream_id(self.pending);
+			self.unstick();
+			self.state.waits.wake_transmit();
+			return;
+		}
 		let transmit = self.release_credit();
 		self.transmit(credit || transmit);
 	}
@@ -713,8 +720,7 @@ impl StreamsState {
 	///
 	/// Waiting for a stream to be read cannot free the window then, and neither can the peer. A
 	/// reader that leased and then parked, without waiting, cannot free it either, so it is a
-	/// candidate too. A stream never leased is not: its reader may not have run yet, and a
-	/// stream read without leases returns its credit as it reads.
+	/// candidate too. A stream never leased is not: its reader may not have run yet.
 	///
 	/// Credit freed while a shrunk window is in debt pays that first and may advertise nothing,
 	/// so eviction continues until the peer has credit again or no candidate is left. It pauses

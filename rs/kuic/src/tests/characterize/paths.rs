@@ -151,10 +151,9 @@ fn duplicate_packet_is_discarded() {
 	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_rx.stream, before + 1);
 	assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, MSG);
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), MSG);
 	assert_eq!(chunks.try_next(usize::MAX), Poll::Pending);
-	chunks.finalize();
 }
 
 /// Rebuilds a Retry datagram with `src_cid`, under a valid integrity tag

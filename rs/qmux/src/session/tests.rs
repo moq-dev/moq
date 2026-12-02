@@ -1176,3 +1176,34 @@ async fn an_application_close_drains_the_peer() {
 		);
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn consumed_fin_returns_the_stream_slot() {
+	for together in [true, false] {
+		let mut cfg = config(Version::QMux02);
+		cfg.limits.max_streams = std::num::NonZeroU64::new(1);
+		let (client, server) = pair(config(Version::QMux02), cfg).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		write_all(&mut send, Bytes::from_static(b"abc")).await;
+		let mut recv = server.accept_uni().await.unwrap();
+		if together {
+			send.finish().unwrap();
+			kio::wait(|waiter| {
+				recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+					assert!(poll::Lease::is_fin(&lease));
+					assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+					poll::Lease::release(lease);
+				})
+			})
+			.await
+			.unwrap();
+		} else {
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+			send.finish().unwrap();
+		}
+		assert!(recv.read_chunk(1).await.unwrap().is_none());
+		assert_eq!(lease(&mut recv, 1).await.unwrap(), 0);
+		let next = client.open_uni(Default::default()).await.unwrap();
+		drop((recv, next));
+	}
+}

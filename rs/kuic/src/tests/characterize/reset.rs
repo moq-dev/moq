@@ -7,11 +7,11 @@ const CODE: VarInt = VarInt(7);
 /// Every chunk a server stream yields up to its reset, and the reset's code
 fn read_all(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, VarInt) {
 	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
 	loop {
 		match chunks.next(usize::MAX) {
-			Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
+			Ok(Some(chunk)) => data.extend_from_slice(&chunk),
 			Ok(None) => panic!("stream finished"),
 			Err(e) => {
 				assert_eq!(e, recv::Error::Reset);
@@ -19,7 +19,7 @@ fn read_all(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, Var
 			}
 		}
 	}
-	chunks.finalize();
+
 	(data, recv.received_reset().unwrap().expect("reset"))
 }
 
@@ -48,7 +48,7 @@ fn received_reset_reports_the_code_once() {
 	// Observing the reset frees the stream, so every later access finds it closed
 	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(Some(CODE)));
 	assert!(pair.server_recv(server_ch, s).received_reset().is_err());
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 	assert!(pair.server_recv(server_ch, s).stop(CODE).is_err());
 }
 
@@ -75,10 +75,9 @@ fn received_reset_on_closed_streams() {
 	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(None));
 	{
 		let mut recv = pair.server_recv(server_ch, s);
-		let mut chunks = recv.read().unwrap();
+		let mut chunks = recv.test_reader();
 		assert!(chunks.next(usize::MAX).unwrap().is_some());
 		assert_eq!(chunks.next(usize::MAX), Ok(None));
-		chunks.finalize();
 	}
 	assert!(pair.server_recv(server_ch, s).received_reset().is_err());
 }
@@ -121,12 +120,12 @@ fn chunks_end_in_finished() {
 	pair.drive();
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, &b"hello"[..]);
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), &b"hello"[..]);
 	assert_eq!(chunks.next(usize::MAX), Ok(None));
 	assert_eq!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 }
 
 /// The reader sees exactly the code the writer reset with, across the varint range
@@ -163,7 +162,7 @@ fn reset_returns_stream_credit_once_observed() {
 
 	// Reading up to the reset is not enough: asking for its code frees the stream
 	let mut recv = pair.server_recv(server_ch, s);
-	assert_eq!(recv.read().unwrap().next(usize::MAX), Err(recv::Error::Reset));
+	assert_eq!(recv.test_reader().next(usize::MAX), Err(recv::Error::Reset));
 	pair.drive();
 	assert_eq!(pair.client_streams(client_ch).open(Dir::Uni, Default::default()), None);
 	assert_eq!(read_all(&mut pair, server_ch, s).1, CODE);

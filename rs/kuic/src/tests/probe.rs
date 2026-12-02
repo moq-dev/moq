@@ -383,11 +383,10 @@ fn run(scenario: &Scenario) -> Outcome {
 			}
 			if let Some(id) = *recv {
 				let mut stream = pair.server_recv(*server, id);
-				let mut chunks = stream.read().unwrap();
+				let mut chunks = stream.test_reader();
 				while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-					outcome.competitor += chunk.bytes.len() as u64;
+					outcome.competitor += chunk.len() as u64;
 				}
-				chunks.finalize();
 			}
 		}
 
@@ -541,13 +540,10 @@ fn receive(
 			continue;
 		}
 		let mut stream = conn.recv_stream(id);
-		let Ok(mut chunks) = stream.read() else {
-			reading.done = true;
-			continue;
-		};
+		let mut chunks = stream.test_reader();
 		let reset = loop {
 			match chunks.try_next(usize::MAX) {
-				Poll::Ready(Ok(Some(chunk))) => reading.read += chunk.bytes.len() as u64,
+				Poll::Ready(Ok(Some(chunk))) => reading.read += chunk.len() as u64,
 				Poll::Ready(Ok(None)) => {
 					reading.done = true;
 					break false;
@@ -559,7 +555,7 @@ fn receive(
 				}
 			}
 		};
-		chunks.finalize();
+
 		// A read that reaches an expired group's reset keeps its stream, and the stream ID credit
 		// the sender opens later groups with, until the reset's code is asked for.
 		if reset {

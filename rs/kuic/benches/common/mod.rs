@@ -358,37 +358,27 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 		}
 		return true;
 	}
-	// A stream already stopped, finished, or reset is gone.
-	let Ok(mut chunks) = stream.read() else {
-		return true;
-	};
-	let mut reset = false;
-	let done = loop {
-		match chunks.poll_next(waiter, usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => received.bytes += chunk.bytes.len() as u64,
-			Poll::Ready(Ok(None)) => {
+	match stream.poll_lease(waiter, 1) {
+		Poll::Ready(Ok(mut lease)) => {
+			let len = lease.remaining();
+			let finished = lease.is_fin();
+			received.bytes += len as u64;
+			lease.advance(len);
+			stream.release(lease);
+			if finished {
 				received.finished += 1;
-				break true;
 			}
-			Poll::Pending => break false,
-			Poll::Ready(Err(recv::Error::Reset)) => {
-				received.reset += 1;
-				reset = true;
-				break true;
-			}
-			#[allow(
-				unreachable_patterns,
-				reason = "unreachable today, but keeps the suite compiling against a rewrite's new variants"
-			)]
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
+			finished
 		}
-	};
-	chunks.finalize();
-	// Asking for the reset's code frees the stream.
-	if reset {
-		let _ = stream.received_reset();
+		Poll::Pending => false,
+		Poll::Ready(Err(recv::Error::Closed)) => true,
+		Poll::Ready(Err(recv::Error::Reset)) => {
+			stream.received_reset().expect("reset code");
+			received.reset += 1;
+			true
+		}
+		Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 	}
-	done
 }
 
 /// Leases one stream until it waits, releasing whatever it leased, and returns whether it is done

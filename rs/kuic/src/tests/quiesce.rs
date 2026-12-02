@@ -50,12 +50,12 @@ fn open_ours(pair: &mut Pair, server_ch: ConnectionHandle) -> StreamId {
 /// it was
 fn reset_seen(pair: &mut Pair, client_ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, Option<VarInt>) {
 	let mut recv = pair.client_recv(client_ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
 	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-		data.extend_from_slice(&chunk.bytes);
+		data.extend_from_slice(&chunk);
 	}
-	chunks.finalize();
+
 	(data, recv.received_reset().unwrap())
 }
 
@@ -121,9 +121,9 @@ fn waits_for_every_reset() {
 	assert_eq!(pair.client_send(client_ch, kept).end(), Ok(None));
 	// The reader still holds its stream, and learns of the reset by reading.
 	let mut recv = pair.server_recv(server_ch, uni);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-	chunks.finalize();
+
 	assert_eq!(recv.received_reset(), Ok(Some(CODE)));
 }
 
@@ -266,10 +266,9 @@ fn released_streams_finish() {
 	pair.drive();
 	assert_eq!(quiesce(&mut pair, server_ch, &waiter, &[]), Poll::Ready(Ok(())));
 	let mut recv = pair.client_recv(client_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"done"[..]);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == b"done"[..]);
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
 }
 
 /// A stream the peer already finished, or one the reader stopped and the peer ended, holds

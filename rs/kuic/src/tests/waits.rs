@@ -130,7 +130,10 @@ fn open_waits_for_stream_credit() {
 	pair.client_send(client_ch, s).finish().unwrap();
 	pair.drive();
 	assert_matches!(poll_read(&mut pair, server_ch, s, &waiter), Poll::Ready(Ok(Some(_))));
-	assert_matches!(poll_read(&mut pair, server_ch, s, &waiter), Poll::Ready(Ok(None)));
+	assert_eq!(
+		pair.server_recv(server_ch, s).lease(1).unwrap_err(),
+		recv::Error::Closed
+	);
 	pair.drive();
 	assert_eq!(waiter.wakes(), 1);
 	let poll = pair
@@ -541,7 +544,7 @@ fn stop_wakes_a_parked_reader() {
 	pair.server_recv(server_ch, s).stop(VarInt(1)).unwrap();
 	assert_eq!(waiter.wakes(), 1);
 	assert!(matches!(
-		pair.server_recv(server_ch, s).read(),
+		pair.server_recv(server_ch, s).lease(1),
 		Err(recv::Error::Closed)
 	));
 }

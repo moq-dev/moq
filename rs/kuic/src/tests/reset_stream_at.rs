@@ -31,20 +31,17 @@ enum Ended {
 /// Read a server stream until it ends, returning the bytes and how it ended
 fn read(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, Ended) {
 	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = match recv.read() {
-		Ok(chunks) => chunks,
-		Err(err) => return (Vec::new(), Ended::Failed(err)),
-	};
+	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
 	let end = loop {
 		match chunks.try_next(usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk.bytes),
+			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk),
 			Poll::Ready(Ok(None)) => break Poll::Ready(Ok(())),
 			Poll::Ready(Err(e)) => break Poll::Ready(Err(e)),
 			Poll::Pending => break Poll::Pending,
 		}
 	};
-	chunks.finalize();
+
 	let end = match end {
 		Poll::Ready(Ok(())) => Ended::Finished,
 		Poll::Ready(Err(recv::Error::Reset)) => Ended::Reset(recv.received_reset().unwrap().expect("reset")),
@@ -170,7 +167,7 @@ fn delivers_prefix_before_error() {
 	// Both halves let go of the stream once the prefix and the reset are through
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
 	assert!(matches!(
-		pair.server_recv(server_ch, s).read(),
+		pair.server_recv(server_ch, s).lease(1),
 		Err(recv::Error::Closed)
 	));
 }
@@ -276,9 +273,9 @@ fn received_reset_after_prefix() {
 		Ok(None)
 	);
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(RELIABLE), Ok(Some(chunk)) if chunk.bytes == MSG[..RELIABLE]);
-	chunks.finalize();
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(RELIABLE), Ok(Some(chunk)) if chunk == MSG[..RELIABLE]);
+
 	assert_matches!(
 		pair.server_conn_mut(server_ch).recv_stream(s).received_reset(),
 		Ok(Some(ERROR))

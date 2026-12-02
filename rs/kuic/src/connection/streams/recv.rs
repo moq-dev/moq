@@ -1,7 +1,11 @@
 //! Incoming streams: their handles, leases, and errors.
 
-use std::collections::hash_map::{self, Entry};
-use std::{io, mem, task::Poll};
+use std::collections::hash_map;
+#[cfg(test)]
+use std::collections::hash_map::Entry;
+#[cfg(test)]
+use std::mem;
+use std::{io, task::Poll};
 
 use thiserror::Error;
 use tracing::debug;
@@ -10,7 +14,8 @@ use super::lease::Leased;
 use super::state::get_or_insert_recv;
 use super::{Retransmits, StreamId, StreamsState};
 use crate::connection::assembler::Assembler;
-pub use crate::connection::assembler::Chunk;
+#[cfg(test)]
+use crate::connection::assembler::Chunk;
 use crate::connection::waits::Wait;
 use crate::{TransportError, VarInt, frame};
 
@@ -28,7 +33,8 @@ pub struct Stream<'a> {
 
 impl Stream<'_> {
 	/// Read the stream's next contiguous bytes without copying.
-	pub fn read(&mut self) -> Result<Chunks<'_>, Error> {
+	#[cfg(test)]
+	pub(crate) fn read(&mut self) -> Result<Chunks<'_>, Error> {
 		Chunks::new(self.id, self.state, self.pending)
 	}
 
@@ -487,7 +493,8 @@ impl Recv {
 ///
 /// If this type is leaked, the stream will remain blocked on the remote peer until
 /// another read from the stream is done.
-pub struct Chunks<'a> {
+#[cfg(test)]
+pub(crate) struct Chunks<'a> {
 	id: StreamId,
 	streams: &'a mut StreamsState,
 	pending: &'a mut Retransmits,
@@ -495,6 +502,7 @@ pub struct Chunks<'a> {
 	read: u64,
 }
 
+#[cfg(test)]
 impl<'a> Chunks<'a> {
 	pub(super) fn new(
 		id: StreamId,
@@ -566,13 +574,6 @@ impl<'a> Chunks<'a> {
 		Poll::Pending
 	}
 
-	/// Whether a read reached the stream's end, which frees the stream once this is finalized
-	///
-	/// Every later [`Stream::read()`] of it fails with [`Error::Closed`].
-	pub fn is_finished(&self) -> bool {
-		matches!(self.state, ChunksState::Finished)
-	}
-
 	/// [`Self::poll_next`] without waiting, for tests and the fuzz target.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn try_next(&mut self, max_length: usize) -> Poll<Result<Option<Chunk>, Error>> {
@@ -639,12 +640,14 @@ impl<'a> Chunks<'a> {
 	}
 }
 
+#[cfg(test)]
 impl Drop for Chunks<'_> {
 	fn drop(&mut self) {
 		self.finalize_inner();
 	}
 }
 
+#[cfg(test)]
 enum ChunksState {
 	Readable(Box<Recv>),
 	Finished,

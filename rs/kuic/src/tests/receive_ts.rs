@@ -165,9 +165,8 @@ fn send(
 		}
 		if let Some(recv) = recv {
 			let mut stream = pair.server_recv(server_ch, recv);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-			chunks.finalize();
 		}
 
 		if now >= start.saturating_add(end) {

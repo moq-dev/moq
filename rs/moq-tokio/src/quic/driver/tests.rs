@@ -3122,3 +3122,33 @@ async fn closed_waits_for_the_close_to_be_sent() {
 		crate::quic::driver::connection::Error::ApplicationClosed(_)
 	));
 }
+
+#[tokio::test]
+async fn consumed_fin_returns_the_stream_slot() {
+	for together in [true, false] {
+		let _guard = subscribe();
+		let mut config = transport::Config::default();
+		config.limits.max_streams = NonZeroU64::new(1);
+		let endpoint = endpoint_with_config(config);
+		let (client, server) = connect_self(&endpoint).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		if together {
+			send.finish();
+			let mut lease = recv.lease(4).await.unwrap();
+			assert!(lease.is_fin());
+			assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+			lease.release();
+		} else {
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+			send.finish();
+		}
+		assert!(recv.read_chunk(1).await.unwrap().is_none());
+		let eof = recv.lease(1).await.unwrap();
+		assert!(eof.is_fin() && !eof.has_remaining());
+		eof.release();
+		let next = client.open_uni(Default::default()).await.unwrap();
+		drop((recv, next));
+	}
+}
