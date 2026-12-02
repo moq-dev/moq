@@ -1448,6 +1448,55 @@ mod tests {
 		let _ = child.wait();
 	}
 
+	/// This process's CPU time, user plus kernel.
+	fn cpu() -> Duration {
+		use windows::Win32::Foundation::FILETIME;
+		use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+		let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+		// SAFETY: the pseudo handle needs no closing, and every out pointer is writable.
+		unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) }.unwrap();
+		let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+		Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+	}
+
+	#[tokio::test]
+	#[ignore = "requires an interactive Windows desktop; measures for ten seconds"]
+	async fn windows_picture_cost() {
+		kio::clock::host_time();
+		let desktop = capture::desktop().await.unwrap();
+		let display = &desktop.displays[0];
+		let config = capture::Config {
+			source: display.source(),
+			width: Some(320),
+			height: Some(320 * display.height / display.width),
+			framerate: Some(crate::FrameRate::integer(1)),
+			output: crate::Output::Cpu,
+			..Default::default()
+		};
+		let mut stream = capture::open(&config).await.expect("open a picture");
+		// The first frame comes at open; time the steady ones after it.
+		let first = stream.read().await.unwrap().expect("a picture");
+		let start = (kio::clock::Instant::now(), cpu());
+		let mut frames = 0;
+		while kio::clock::Instant::now().saturating_duration_since(start.0) < Duration::from_secs(10) {
+			let frame = stream.read().await.unwrap().expect("a picture");
+			assert!(
+				matches!(frame.surface, crate::Surface::I420(_)),
+				"pictures are CPU pixels"
+			);
+			frames += 1;
+		}
+		let elapsed = kio::clock::Instant::now().saturating_duration_since(start.0);
+		let share = (cpu() - start.1).as_secs_f64() / elapsed.as_secs_f64();
+		eprintln!(
+			"display {}x{} pictured at {:?}, 1 fps: {frames} frames, {:.2}% of a core",
+			display.width,
+			display.height,
+			first.size(),
+			share * 100.0
+		);
+	}
+
 	#[tokio::test]
 	#[ignore = "requires a Windows camera"]
 	async fn windows_cameras_report_their_kind_and_the_watch_starts_with_them() {

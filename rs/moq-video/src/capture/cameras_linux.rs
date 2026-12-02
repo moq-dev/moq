@@ -192,8 +192,8 @@ mod tests {
 	#[test]
 	fn inotify_names_come_out_of_their_padded_slots() {
 		let buffer = [event(b"video0", 16), event(b"tty1", 8), event(b"", 0)].concat();
-		let names: Vec<_> = names(&buffer).collect();
-		assert_eq!(names, [&b"video0"[..], b"tty1", b""]);
+		let listed: Vec<_> = names(&buffer).collect();
+		assert_eq!(listed, [&b"video0"[..], b"tty1", b""]);
 		// A slot that runs past the buffer ends at it, rather than reading on.
 		let mut cut = event(b"video1", 32);
 		cut.truncate(20);

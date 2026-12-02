@@ -1395,6 +1395,7 @@ mod tests {
 		assert!(!target.matches(&resized));
 
 		let mut primary_changed = initial;
+		primary_changed[1].name = "HDMI-1".to_string();
 		primary_changed[0].primary = false;
 		primary_changed[1].primary = true;
 		assert!(!target.matches(&primary_changed));
@@ -1709,8 +1710,10 @@ mod tests {
 
 	/// Against a private X server with no window manager, as `just rs x11-list`
 	/// runs under Xvfb: windows are the root's children, placed where asked.
+	/// The tests share the server, so each keeps its windows apart from the
+	/// others', or a window on top would show in another's picture.
 	mod xvfb {
-		use x11rb::protocol::xproto::{ConfigureWindowAux, CreateWindowAux, PropMode, WindowClass};
+		use x11rb::protocol::xproto::{ConfigureWindowAux, CreateWindowAux, PropMode, Rectangle, WindowClass};
 		use x11rb::wrapper::ConnectionExt as _;
 
 		use super::*;
@@ -1734,7 +1737,7 @@ mod tests {
 			}
 
 			/// Open a window of `class` filled with `pixel`.
-			fn open(&self, class: &str, title: &str, x: i16, y: i16, width: u16, height: u16, pixel: u32) -> XWindow {
+			fn open(&self, class: &str, title: &str, at: Rectangle, pixel: u32) -> XWindow {
 				let screen = &self.connection.setup().roots[self.screen];
 				let window = self.connection.generate_id().unwrap();
 				self.connection
@@ -1742,10 +1745,10 @@ mod tests {
 						screen.root_depth,
 						window,
 						screen.root,
-						x,
-						y,
-						width,
-						height,
+						at.x,
+						at.y,
+						at.width,
+						at.height,
 						0,
 						WindowClass::INPUT_OUTPUT,
 						screen.root_visual,
@@ -1831,8 +1834,28 @@ mod tests {
 		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
 		fn xvfb_lists_two_windows_of_one_class_as_one_app_with_its_icon() {
 			let client = Client::new();
-			let first = client.open("MoqList", "first", 10, 20, 320, 240, 0);
-			let second = client.open("MoqList", "second", 400, 300, 200, 100, 0);
+			let first = client.open(
+				"MoqList",
+				"first",
+				Rectangle {
+					x: 700,
+					y: 20,
+					width: 320,
+					height: 240,
+				},
+				0,
+			);
+			let second = client.open(
+				"MoqList",
+				"second",
+				Rectangle {
+					x: 1100,
+					y: 300,
+					width: 200,
+					height: 100,
+				},
+				0,
+			);
 			for window in [first, second] {
 				client.icon(window, 16, 0xffff_0000);
 			}
@@ -1849,7 +1872,7 @@ mod tests {
 				one.placements,
 				[Placement {
 					display: display.id.clone(),
-					x: 10,
+					x: 700,
 					y: 20,
 					width: 320,
 					height: 240,
@@ -1882,8 +1905,18 @@ mod tests {
 		async fn xvfb_a_window_of_one_color_pictures_in_that_color_at_the_asked_size() {
 			kio::clock::host_time();
 			let client = Client::new();
-			let green = 0x00c8_00;
-			let window = client.open("MoqPicture", "picture", 0, 0, 640, 480, green);
+			let green = 0x0000_c800;
+			let window = client.open(
+				"MoqPicture",
+				"picture",
+				Rectangle {
+					x: 0,
+					y: 0,
+					width: 640,
+					height: 480,
+				},
+				green,
+			);
 			let config = Config {
 				source: Source::Window(format!("x11:{window}")),
 				width: Some(160),
@@ -1911,6 +1944,46 @@ mod tests {
 			client.close(window);
 		}
 
+		/// This process's CPU time, user plus system.
+		fn cpu() -> Duration {
+			let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+			// SAFETY: `usage` is writable and RUSAGE_SELF is valid.
+			assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+			// SAFETY: getrusage filled it.
+			let usage = unsafe { usage.assume_init() };
+			let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+			time(usage.ru_utime) + time(usage.ru_stime)
+		}
+
+		#[tokio::test]
+		#[ignore = "measures for five seconds; run with just rs x11-picture-cost"]
+		async fn xvfb_picture_cost() {
+			kio::clock::host_time();
+			let config = Config {
+				width: Some(320),
+				height: Some(180),
+				framerate: Some(crate::FrameRate::integer(1)),
+				cursor: crate::capture::Cursor::Hidden,
+				..Default::default()
+			};
+			let mut stream = open_display(&config, None).await.unwrap();
+			// The first frame comes at open; time the steady ones after it.
+			stream.read().await.unwrap().expect("a picture");
+			let start = (Instant::now(), cpu());
+			let mut frames = 0;
+			while Instant::now().saturating_duration_since(start.0) < Duration::from_secs(5) {
+				let frame = stream.read().await.unwrap().expect("a picture");
+				assert_eq!(frame.size(), Size::new(320, 180));
+				frames += 1;
+			}
+			let elapsed = Instant::now().saturating_duration_since(start.0);
+			let share = (cpu() - start.1).as_secs_f64() / elapsed.as_secs_f64();
+			eprintln!(
+				"X11 1920x1080 display picture at 320x180, 1 fps: {frames} frames, {:.2}% of a core",
+				share * 100.0
+			);
+		}
+
 		#[tokio::test]
 		#[ignore = "needs an X server without a window manager; run with just rs x11-list (also run in the X11 lane)"]
 		async fn xvfb_watch_sees_a_window_open_retitle_move_and_close() {
@@ -1918,7 +1991,17 @@ mod tests {
 			let client = Client::new();
 			let mut watch = watch().await.unwrap();
 			let start = watch.next().await.unwrap();
-			let window = client.open("MoqWatch", "opened", 50, 50, 300, 200, 0);
+			let window = client.open(
+				"MoqWatch",
+				"opened",
+				Rectangle {
+					x: 1300,
+					y: 50,
+					width: 300,
+					height: 200,
+				},
+				0,
+			);
 			assert!(listed(&start, window).is_none());
 			until(&mut watch, "the window open", |desktop| {
 				listed(desktop, window).is_some()
@@ -1929,11 +2012,11 @@ mod tests {
 				listed(desktop, window).is_some_and(|listed| listed.title == "retitled")
 			})
 			.await;
-			client.move_to(window, 600, 400);
+			client.move_to(window, 1500, 700);
 			until(&mut watch, "the move", |desktop| {
 				listed(desktop, window)
 					.and_then(|listed| listed.placements.first())
-					.is_some_and(|placement| (placement.x, placement.y) == (600, 400))
+					.is_some_and(|placement| (placement.x, placement.y) == (1500, 700))
 			})
 			.await;
 			client.close(window);
