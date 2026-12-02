@@ -281,9 +281,9 @@ pub enum Error {
 }
 
 impl Error {
-	/// The error for a rendition whose container this build does not recognize.
-	pub(crate) fn unsupported_container(container: &hang::catalog::UnknownContainer) -> Self {
-		Self::UnsupportedContainer(container.kind().to_string())
+	/// The error for a rendition whose container this build does not support.
+	pub(crate) fn unsupported_container(container: &hang::catalog::Container) -> Self {
+		Self::UnsupportedContainer(container_kind(container))
 	}
 
 	/// The reason a track this error aborts gives its subscribers. Only a transport error has a
@@ -337,3 +337,21 @@ impl From<std::io::Error> for Error {
 
 /// A Result type alias for moq-mux operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The wire `kind` of a catalog container, for messages and for passing an unrecognized one through.
+///
+/// `Container` is `#[non_exhaustive]`, so a hang newer than this crate can hand it a variant it has
+/// no name for; that is reported as `unknown` rather than guessed at.
+pub(crate) fn container_kind(container: &hang::catalog::Container) -> String {
+	use hang::catalog::Container;
+
+	match container {
+		Container::Legacy => "legacy".to_string(),
+		Container::Cmaf { .. } => "cmaf".to_string(),
+		Container::Loc => "loc".to_string(),
+		Container::Raw => "raw".to_string(),
+		Container::Cts => "cts".to_string(),
+		Container::Unknown(unknown) => unknown.kind().to_string(),
+		_ => "unknown".to_string(),
+	}
+}

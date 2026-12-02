@@ -554,6 +554,7 @@ impl Track {
 
 /// Packaging mode for an MSF track.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Packaging {
 	/// Low Overhead Container (MSF).
 	Loc,
@@ -621,6 +622,7 @@ impl<'de> Deserialize<'de> for Packaging {
 
 /// Content role for an MSF track.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
 	/// Visual content.
 	Video,

@@ -58,7 +58,7 @@ impl Wire {
 			hang::catalog::Container::Loc => Ok(Self::loc(kind)),
 			hang::catalog::Container::Raw => Ok(Self::raw(kind)),
 			hang::catalog::Container::Cts => Ok(Self::cts(kind)),
-			hang::catalog::Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
+			other => Err(crate::Error::unsupported_container(other)),
 		}
 	}
 
@@ -104,12 +104,17 @@ impl TryFrom<&crate::catalog::VideoHint> for Wire {
 /// The hang spec requires a consumer to ignore a rendition whose container `kind` it does not
 /// recognize, so filter on this instead of failing the entire broadcast.
 pub(crate) fn supported(rendition: &str, container: &hang::catalog::Container) -> bool {
+	use hang::catalog::Container;
 	match container {
-		hang::catalog::Container::Unknown(unknown) => {
-			tracing::warn!(rendition, kind = unknown.kind(), "ignoring unknown container");
+		Container::Legacy | Container::Cmaf { .. } | Container::Loc | Container::Raw | Container::Cts => true,
+		other => {
+			tracing::warn!(
+				rendition,
+				kind = crate::error::container_kind(other),
+				"ignoring unknown container"
+			);
 			false
 		}
-		_ => true,
 	}
 }
 

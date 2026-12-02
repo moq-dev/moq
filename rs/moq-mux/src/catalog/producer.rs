@@ -1593,9 +1593,9 @@ fn video_sap_type(codec: &hang::catalog::VideoCodec) -> Option<u8> {
 
 /// The MSF packaging that announces `container`.
 ///
-/// Exhaustive on purpose: a catch-all is what announced LOC as legacy, and it would do the same to the
-/// next container added. hang says an unrecognized one must be ignored, so it keeps its wire kind (no
-/// MSF consumer claims one it does not know).
+/// Name every known container: a catch-all to a known packaging is what announced LOC as legacy. A
+/// container this build has no packaging for keeps its wire kind, as hang says an unrecognized one
+/// must be ignored (no MSF consumer claims one it does not know).
 fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 	match container {
 		hang::catalog::Container::Cmaf { .. } => moq_msf::Packaging::Cmaf,
@@ -1603,7 +1603,7 @@ fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 		hang::catalog::Container::Legacy => moq_msf::Packaging::Legacy,
 		hang::catalog::Container::Raw => moq_msf::Packaging::Raw,
 		hang::catalog::Container::Cts => moq_msf::Packaging::Cts,
-		hang::catalog::Container::Unknown(unknown) => moq_msf::Packaging::Unknown(unknown.kind().to_string()),
+		other => moq_msf::Packaging::Unknown(crate::error::container_kind(other)),
 	}
 }
 
