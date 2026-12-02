@@ -381,7 +381,10 @@ pub(crate) mod test {
 	#[test]
 	fn malformed_json_is_not_a_duplicate() {
 		let mut scratch = Scratch::default();
-		assert!(matches!(check(br#"{"a":1,"a":2}"#, &mut scratch), Err(Error::DuplicateKey)));
+		assert!(matches!(
+			check(br#"{"a":1,"a":2}"#, &mut scratch),
+			Err(Error::DuplicateKey)
+		));
 		assert!(matches!(check(br#"{"a":1,"b""#, &mut scratch), Err(Error::Json(_))));
 		assert!(matches!(check(br#"{"a":1} {}"#, &mut scratch), Err(Error::Json(_))));
 	}
