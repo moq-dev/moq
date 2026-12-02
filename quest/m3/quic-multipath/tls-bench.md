@@ -18,9 +18,16 @@ Split out of [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
 `server_paths`/`client_paths` lines and the `MOQ_QUIC_BENCH_PATHS` comment,
 which belong to the protocol.
 
-Register both rows with the instruction counter so
-`sh/rs/instructions.sh compare` counts them; the next two pieces are gated
-on them.
+The rows build their configs on `moq_crypto::provider::provider()`, the
+handle every transport reads, not on `provider::rind()`, so a change to what
+that provider installs shows up in them. Register both rows with the
+instruction counter so `sh/rs/instructions.sh compare` counts them;
+[path-nonce](/quest/m3/quic-multipath/path-nonce.md) and
+[packet-keys](/quest/m3/quic-multipath/packet-keys.md) are gated on them.
+
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
 ## Related
 

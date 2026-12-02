@@ -38,19 +38,27 @@ abandoned-path ACK loops:
 - `connection/mod.rs`: the per-path fields replaced and the path threaded
   through, with `received_path_response`, `received_new_cid`, and
   `received_retire_cid` as methods.
-- The two drill mutations in `test/drill/mutations/` retargeted, so both
-  still trip.
+- Every drill mutation in `test/drill/mutations/` that patches a file this
+  rewrites (on `main`: the amplification, unpadded client Initial,
+  congestion-window, and coalesced-CID ones) retargeted, so each still
+  applies and still trips.
 
-Defer anything the one-path route never calls (`PendingAcks::follow`,
-`heard_since_sent`, `NumberSpace::resend_in_flight`) to the protocol rather
-than land dead code.
+Defer PR 9897's helpers the one-path route never calls
+(`PendingAcks::follow`, the `PendingAcks::heard_since_sent()` method,
+`NumberSpace::resend_in_flight`) to the protocol rather than land dead code.
+The connection's own `heard_since_sent` field on `main` drives keep-alive
+and stays.
 
 It changes no behavior, so verify that three ways: the whole kuic suite
-and both drill mutations pass unchanged, `one_path_layout` holds, and no
+passes unchanged and every drill mutation still trips, `one_path_layout` holds, and no
 counted row is more than 1% over the merge-base, with the hardware counters
 read against A/A copies of each side. The outside review is a
 behavior-equivalence review: anti-amplification, ECN, migration and
 fallback, and the order timers fire in.
+
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
 ## Required
 
@@ -62,3 +70,5 @@ fallback, and the order timers fire in.
 ## Related
 
 - [Demote stale sessions' routes](https://github.com/moq-dev/moq/pull/9838) - edits kuic's keep-alive in `connection/mod.rs`; whichever lands second rebases over it
+- [Fix dual-stack NAT rebinding, prev_path rollback, and probe gating](https://github.com/moq-dev/moq/pull/9712) - edits the same path code; whichever lands second rebases over it
+- [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type in `spaces.rs`, the file this splits into `PacketSpace` and `NumberSpace`; the second to land builds on the first's types

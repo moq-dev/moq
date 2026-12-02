@@ -225,7 +225,7 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   kuic's benches run on `fuzz::Plaintext`.
 
 Decided 2026-12-01 (maintainer, on
-[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897), after an
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
 outside review proposed the split): the protocol lands as a stack of smaller
 PRs, so multipath arrives stable and secure even if it takes longer.
 
@@ -252,7 +252,8 @@ API that PR 9897 does not already settle, and sends the same bytes as
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
-The remaining children run in order:
+The remaining children, in merge order (their `Required` links say what
+waits for what, so tls-bench, frames, and hot-path can start at once):
 [real-TLS bench rows](/quest/m3/quic-multipath/tls-bench.md),
 [per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
 [the frame codecs](/quest/m3/quic-multipath/frames.md),

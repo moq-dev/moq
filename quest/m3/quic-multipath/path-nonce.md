@@ -25,7 +25,9 @@ provider, kuic or not, so it is not a refactor:
 
 - Show path 0 is byte-identical to rind-rustls's own keys across all three
   suites, and run `just test interop --all`.
-- Count `endpoint_tls/*` against the merge-base: at most 1% over.
+- Count `endpoint_tls/*` against the merge-base: at most 1% over. Confirm
+  the rows run the wrapped keys (a profile of the head shows
+  `moq_crypto::multipath::PacketKey`), so the gate measures this change.
 - Decide what `per_path` does with a provider that isn't rind-based. Today
   it swaps that provider's packet keys for rind's while keeping its header
   protection; refusing such a provider loudly is the likely answer.
@@ -33,6 +35,10 @@ provider, kuic or not, so it is not a refactor:
 The outside review should look hardest at the nonce construction, the
 limits, the fixed 16-byte tag, and the process-wide cache (its lock and
 what it is keyed on).
+
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
 ## Required
 

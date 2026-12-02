@@ -5,7 +5,7 @@
 kuic's send and receive paths keep their common case inline and move rare
 cases into cold out-of-line functions, `ResetToken::new` signs on the stack
 instead of allocating, and a client discards its Initial keys on
-HANDSHAKE_DONE if they are still held. The counted rows get faster against
+HANDSHAKE_DONE if they are still held. No counted row is more than 1% over
 the merge-base, and no row of a bench that runs no connection code moves.
 
 ## Plan
@@ -39,7 +39,16 @@ Lift from its head `540565525`:
 Each attribute says in a comment which counted row needs it. Report every
 counted row against the merge-base, and the hardware counters with A/A
 copies of each side, as the epic's measurement section says. PR 9897
-measured 2% to 3% on `receive_lease_counted` and `send_write_counted`.
+measured 2% to 3% saved on `receive_lease_counted` and `send_write_counted`,
+with its many-path code beside them; on `main` alone the saving may be
+smaller. Report what it is, and drop any split no row needs.
+
+[quic-hot-path-allocs](/quest/m4/perf/quic-hot-path-allocs.md) also lists
+the stack `ResetToken`; this quest takes it, and that one drops it.
+
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
 ## Related
 

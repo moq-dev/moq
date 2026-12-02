@@ -44,6 +44,10 @@ The outside review should look hardest at the `multipath == false` gate
 the allocation per PATH_ACK under a flood of tiny frames, and
 PATH_NEW_CONNECTION_ID's `retire_prior_to` and length bounds.
 
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+
 ## Related
 
 - [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - uses `path::Id`
