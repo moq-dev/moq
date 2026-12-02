@@ -6,7 +6,7 @@
 //! copied into storage of its own. The pool bills each frame's length, so a small frame could
 //! keep a much larger receive allocation alive, including the other frames' bytes that were
 //! copied out of it. The session's frame reader therefore copies a whole frame of at most
-//! 2 KiB out of its chunk, and this bench guards that every backing stays near the control.
+//! 2 KiB out of its chunk, and this bench measures every backing beside the control.
 //!
 //! Each case receives [`SECONDS`] of media on `tracks` video and audio track pairs sharing one
 //! pool, through the session's frame reader ([`moq_net::fuzz::GroupRecv`]). Frames are
@@ -24,8 +24,8 @@
 //! that leaves a small audio frame holding a receive allocation whose video bytes the cache
 //! already dropped. Each returns its cache, so swole's `retained_bytes` is the heap the cache
 //! keeps, and declares the payload still cached as its bytes, so retained bytes per byte is the
-//! heap the cache keeps per byte its pool bills. The control's is the baseline: a backing whose
-//! ratio climbs above it keeps receive allocations alive. The reader's unit test pins the copy.
+//! heap the cache keeps per payload byte. The control's is the baseline: a backing whose ratio
+//! climbs above it keeps receive allocations alive. The reader's unit test pins the copy.
 //!
 //! Run with `cargo bench -p moq-net --features fuzz --bench backing`.
 
@@ -411,15 +411,27 @@ fn backing(mut input: Receiving) -> Receiving {
 	input
 }
 
-/// Receives a case and evicts its oldest video groups, then runs the cache's deferred frees, so
-/// `retained_bytes` is what the cache still keeps once the evicted groups are gone.
-#[bench(args = cases(&KEEP), setup = receiving, bytes = Case::cached)]
-fn evicted(mut input: Receiving) -> Receiving {
-	input.cache.run(&input.media, input.case.backing, input.case.keep);
-	// The group log frees evicted entries through epoch-based reclamation.
+/// Runs the deferred frees the group log has queued, which it frees through epoch-based
+/// reclamation.
+fn reclaim() {
 	for _ in 0..64 {
 		crossbeam_epoch::pin().flush();
 	}
+}
+
+/// A case to evict, once the frees the previous call's cache deferred have run: run during the
+/// call, they would count against what it retains.
+fn evicting(case: Case) -> Receiving {
+	reclaim();
+	receiving(case)
+}
+
+/// Receives a case and evicts its oldest video groups, then runs the cache's deferred frees, so
+/// `retained_bytes` is what the cache still keeps once the evicted groups are gone.
+#[bench(args = cases(&KEEP), setup = evicting, bytes = Case::cached)]
+fn evicted(mut input: Receiving) -> Receiving {
+	input.cache.run(&input.media, input.case.backing, input.case.keep);
+	reclaim();
 	input
 }
 
