@@ -62,6 +62,11 @@ bool obs_data_get_bool(obs_data_t *data, const char *name)
 	return Lookup(data->bools, data->default_bools, name, false);
 }
 
+bool obs_data_has_user_value(obs_data_t *data, const char *name)
+{
+	return data->strings.count(name) || data->ints.count(name) || data->bools.count(name);
+}
+
 void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
 {
 	data->default_strings[name] = val;
@@ -218,6 +223,16 @@ int main()
 		CHECK(!config.timeout && config.timeout_unlimited);
 		CHECK(!config.quic.idle_timeout && config.quic.idle_timeout_unlimited);
 		CHECK(moq::Client::init(config).has_value());
+	}
+
+	// The default idle timeout stays unset, so the WebSocket fallback keeps its own 30 s.
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(!config.quic.idle_timeout && !config.quic.idle_timeout_unlimited);
 	}
 
 	// An explicit interval remains available when a NAT needs more frequent pings.

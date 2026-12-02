@@ -112,7 +112,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 [quic]
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it; "none" never does. Default.
+# idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
@@ -133,18 +133,25 @@ its permissions. `SSLKEYLOGFILE` does not configure native relay logging.
 
 `idle_timeout` is how long a peer that vanished without a close keeps its
 sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
-QUIC uses the smaller of the two endpoints' values, so this also bounds the
-other end.
+Both ends use the smaller of their values, so this also bounds the other end.
+A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
+`unix://`); unset, those keep 30s rather than QUIC's 10s, since their probes
+wait behind TCP's retransmit backoff.
 
-Leave `ping_interval` unset to derive it from the effective idle timeout: the
-one both ends settle on, but never less than three probe timeouts. It is 3/10
-of that, so 3s against the 10s default, and shorter against a peer that
-advertises a shorter `max_idle_timeout`, down to about one probe timeout.
-Changing `idle_timeout` then needs no matching change here. If neither end sets
-an idle timeout, pings still run every 9s. Set it only for a NAT binding that
-expires sooner than the idle timeout. A value no shorter than the effective idle
-timeout could never keep the connection up, so it is capped at the derived
-interval.
+`ping_interval` is how long a peer may go unheard before a PING probes it, on
+QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
+it unset to derive it from the effective idle timeout (the one both ends settle on,
+floored as below): 3/10 of it, so
+3s against the 10s default, and shorter against a peer that advertises a
+shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
+timeout counts as no less than three) and 300ms on QMux. Changing
+`idle_timeout` then needs no matching change here. If both ends turn the idle
+timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing, so
+behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
+proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
+sooner than the idle timeout, or to learn sooner that a peer went quiet. A
+value no shorter than the effective idle timeout could never keep the
+connection up, so the derived interval runs instead.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB

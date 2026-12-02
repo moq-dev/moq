@@ -493,7 +493,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
+	transport.limits.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
 	// the same ones rather than each backend's own.

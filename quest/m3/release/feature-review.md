@@ -104,4 +104,3 @@ What the first pass learned:
 ## Required
 
 - [m2](/quest/m2/README.md) - the delta pass reviews what m2 lands, so the cut's code is final first
-- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - the liveness rework lands before the delta pass judges it

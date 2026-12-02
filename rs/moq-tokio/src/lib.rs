@@ -56,7 +56,8 @@ pub mod watch;
 pub mod websocket;
 
 /// Session settings for every qmux transport moq-tokio establishes (WebSocket, `tcp://`, `tls://`, `unix://`),
-/// with `quic`'s windows and stream count.
+/// with `quic`'s windows, stream count, PING interval, and idle timeout (30s when unset; see
+/// [`quic::Config::idle_timeout`]).
 ///
 /// A qmux session leases receive credit as QUIC does, so it takes the same per-session
 /// numbers rather than qmux's own defaults. moq-lite holds a stream open per subscription,
@@ -64,6 +65,12 @@ pub mod websocket;
 fn qmux_config(quic: &quic::Resolved) -> qmux::Config {
 	let mut config = qmux::Config::default();
 	config.limits = quic.limits();
+	config.idle_timeout = quic.qmux_idle_timeout;
+	// With the idle timeout off a quiet session sends nothing, so a server that sleeps between
+	// messages stays asleep: no RTT probe either.
+	if config.idle_timeout.is_none() {
+		config.rtt_interval = None;
+	}
 	config
 }
 

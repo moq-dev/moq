@@ -40,4 +40,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - run on the final m2 candidate so the baseline does not go stale again before the cut
-- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - every session's PING moves to the cwnd-bypassing probe before the baseline

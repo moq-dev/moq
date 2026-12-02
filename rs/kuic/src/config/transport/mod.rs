@@ -38,10 +38,11 @@ const MAX_STREAMS: u64 = 100;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
-	/// Flow-control windows and stream counts
+	/// Flow-control windows, stream counts, and the PING interval
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
-	/// stream, an unlimited connection window, and 10 MB of unacknowledged outgoing data.
+	/// stream, an unlimited connection window, 10 MB of unacknowledged outgoing data, and a PING
+	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
 	/// with an upper bound proportional to `receive_window`.
@@ -67,24 +68,6 @@ pub struct Config {
 	/// timeout: under heavy loss a client backs its probes off past 10 seconds, and a half-open
 	/// handshake costs no more than an idle connection.
 	pub handshake_timeout: Duration,
-
-	/// Period of inactivity before sending a PING, or `None` (the default) to derive it from the
-	/// negotiated idle timeout. Zero is refused.
-	///
-	/// PINGs keep an inactive but otherwise healthy connection from timing out. Only one side of
-	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
-	/// on, so a lost PING and its probe land before either times out, and it follows a peer
-	/// that advertises a shorter timeout than ours. Without an idle timeout it uses the
-	/// default idle timeout instead. A negotiated timeout counts as no less than three probe
-	/// timeouts, the least the idle timer waits (RFC 9000 section 10.1), so a peer advertising
-	/// a tiny one draws no more PINGs than the path's round trip allows.
-	///
-	/// An explicit interval wins, for a NAT binding that lives shorter than the idle timeout,
-	/// except one no shorter than that timeout, which could never keep the connection up and is
-	/// capped at the derived interval. See [`ping_interval`].
-	///
-	/// A [`KeepAlive`](crate::KeepAlive) a connection starts replaces it.
-	pub ping_interval: Option<Duration>,
 
 	/// Whether to implement fair queuing for send streams having the same priority, on by default
 	///
@@ -214,9 +197,6 @@ impl Config {
 		{
 			return Err(ConfigError::IdleTimeout);
 		}
-		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
-			return Err(ConfigError::PingInterval);
-		}
 		let mtu = INITIAL_MTU..=MAX_UDP_PAYLOAD;
 		if !mtu.contains(&self.initial_mtu)
 			|| !mtu.contains(&self.min_mtu)
@@ -268,11 +248,16 @@ impl Config {
 	}
 }
 
-/// The PING interval a connection runs with
+/// The interval a connection probes an unheard peer at
 ///
-/// `configured` is [`Config::ping_interval`] and `idle_timeout` the effective idle timeout
-/// (RFC 9000 section 10.1): the smaller of both peers' `max_idle_timeout`, and no less than
-/// three probe timeouts.
+/// `configured` is [`Limits::ping_interval`] and `idle_timeout` the effective idle timeout
+/// (RFC 9000 section 10.1): the smaller of both peers' `max_idle_timeout`, no less than three
+/// probe timeouts on QUIC and a second on QMux. The derived interval
+/// is 3/10 of it, so a lost PING and its probe land before either peer times out, and it follows
+/// a peer that advertises a shorter timeout than ours. Without an idle timeout it uses the
+/// default idle timeout instead. A configured interval wins, for a NAT binding that lives
+/// shorter than the idle timeout, except one no shorter than the effective idle timeout,
+/// which could never keep the connection up.
 pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
 	// 3/10 leaves a lost PING room for another and its probe retransmits.
 	let derived = (idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT) * 3 / 10).max(Duration::from_nanos(1));
@@ -295,7 +280,6 @@ impl Default for Config {
 			limits: Limits::default(),
 			idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
 			handshake_timeout: DEFAULT_IDLE_TIMEOUT,
-			ping_interval: None,
 			send_fairness: true,
 
 			packet_threshold: 3,
@@ -333,7 +317,6 @@ impl fmt::Debug for Config {
 			limits,
 			idle_timeout,
 			handshake_timeout,
-			ping_interval,
 			send_fairness,
 			packet_threshold,
 			time_threshold,
@@ -359,7 +342,6 @@ impl fmt::Debug for Config {
 			.field("limits", limits)
 			.field("idle_timeout", idle_timeout)
 			.field("handshake_timeout", handshake_timeout)
-			.field("ping_interval", ping_interval)
 			.field("send_fairness", send_fairness)
 			.field("packet_threshold", packet_threshold)
 			.field("time_threshold", time_threshold)
@@ -385,6 +367,7 @@ impl fmt::Debug for Config {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::LimitsError;
 
 	#[test]
 	fn validate_refuses_a_zero_mtu_step() {
@@ -402,10 +385,8 @@ mod tests {
 			..Config::default()
 		};
 		assert_eq!(config.validate(), Err(ConfigError::IdleTimeout));
-		let config = Config {
-			ping_interval: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert_eq!(config.validate(), Err(ConfigError::PingInterval));
+		let mut config = Config::default();
+		config.limits.ping_interval = Some(Duration::ZERO);
+		assert_eq!(config.validate(), Err(ConfigError::Limits(LimitsError::PingInterval)));
 	}
 }

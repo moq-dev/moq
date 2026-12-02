@@ -498,15 +498,9 @@ pub enum Error {
 	/// Session and stream unknowns are [`Self::Session`] / [`Self::Stream`], not this.
 	#[error("remote error: code={0}")]
 	Remote(u32),
-	/// The underlying connection reached its transport idle deadline, or a
-	/// [`KeepAlive`](crate::transport::KeepAlive)'s hard limit.
+	/// The underlying connection reached its transport idle deadline.
 	#[error("transport idle timeout")]
 	IdleTimeout,
-
-	/// The transport refused the session's [`KeepAlive`](crate::transport::KeepAlive), so the
-	/// session never opened.
-	#[error("keep-alive: {0}")]
-	KeepAlive(crate::transport::KeepAliveError),
 }
 
 impl Error {
@@ -669,7 +663,7 @@ impl From<&Error> for SessionError {
 			// Any other stream-scoped code has no meaning in this registry; don't forward the number.
 			Error::Stream(_) => Self::Internal,
 			Error::Expired => Self::Expired,
-			Error::Unsupported | Error::KeepAlive(_) => Self::Unsupported,
+			Error::Unsupported => Self::Unsupported,
 			Error::Version | Error::UnknownAlpn(_) => Self::Version,
 			Error::TooManyRequests => Self::TooManyRequests,
 			Error::GoawayTimeout => Self::GoawayTimeout,
@@ -764,11 +758,9 @@ impl From<&Error> for StreamError {
 			// request of a live-only track.
 			Error::Unsupported => Self::NotSupported,
 			// No stream code says so: a fault on our own side.
-			Error::KeepAlive(_)
-			| Error::UnsupportedExtension
-			| Error::InvalidRange
-			| Error::InvalidJoiningRequestId
-			| Error::Encode(_) => Self::Internal,
+			Error::UnsupportedExtension | Error::InvalidRange | Error::InvalidJoiningRequestId | Error::Encode(_) => {
+				Self::Internal
+			}
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}

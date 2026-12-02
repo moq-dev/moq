@@ -10,12 +10,12 @@ through quests its `Required` names.
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest,
-[liveness knobs](/quest/m1/liveness-knobs.md), gates the `0.22.0` cut, so
-the cut never publishes the unreleased soft/hard keep-alive surface, and the
-claimed [stale-route demotion](/quest/m1/stale-route-demotion.md) builds on
-it (rejected: rescoping
-[moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) to do it). It is
+Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest, liveness
+knobs, gated the `0.22.0` cut, so the cut never publishes the unreleased
+soft/hard keep-alive surface, and the claimed
+[stale-route demotion](/quest/m1/stale-route-demotion.md) builds on it
+([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished it; (rejected: rescoping
+[moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) to do it). It was
 the one exception to the 2026-11-28 rule below that m1 holds only claimed,
 in-flight work.
 

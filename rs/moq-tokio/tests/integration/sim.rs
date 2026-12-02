@@ -305,9 +305,11 @@ fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	})));
 }
 
-/// A session's keep-alive: stale after this long unheard, closed after [`HARD`]
-const SOFT: Duration = Duration::from_secs(2);
-const HARD: Duration = Duration::from_secs(10);
+/// How often each side probes a quiet peer, which turns stale after two of these unheard
+const PROBE: Duration = Duration::from_secs(1);
+const STALE: Duration = Duration::from_secs(2);
+/// The idle timeout, the only thing that closes a quiet peer
+const IDLE: Duration = Duration::from_secs(10);
 
 /// Collapse a path's rate to nothing: its queue holds one packet and drops the rest, as a
 /// bufferbloated link does once its queue fills
@@ -325,12 +327,12 @@ fn heal(network: &Network) {
 	}
 }
 
-/// Both sides of a session under a keep-alive stay live while idle, turn stale within `soft`
-/// once the path collapses into a full queue, live again once it heals before `hard`, and close
-/// as an idle timeout once it stays dead past `hard`.
+/// Both sides of an idle session stay live, turn stale within [`STALE`] once the path
+/// collapses into a full queue, live again within a probe once it heals before [`IDLE`], and
+/// close as an idle timeout once it stays dead past [`IDLE`].
 #[test]
-fn keep_alive() {
-	use moq_net::transport::{KeepAlive, Liveness};
+fn liveness() {
+	use moq_net::transport::Liveness;
 	for version in VERSIONS {
 		let version: Version = version.parse().unwrap();
 		kio::clock::sim::run(async move {
@@ -338,12 +340,15 @@ fn keep_alive() {
 			for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
 				network.path(from, to, |path| path.latency = Duration::from_millis(20));
 			}
-			let (server_config, client_config) = tls(version);
+			let (mut server_config, mut client_config) = tls(version);
+			for transport in [&mut server_config.transport, &mut client_config.transport] {
+				transport.idle_timeout = Some(IDLE);
+				transport.limits.ping_interval = Some(PROBE);
+			}
 			let server =
 				driver::endpoint::Endpoint::new(endpoint(3, 1).with_server(server_config), network.bind(SERVER))
 					.unwrap();
 			let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
-			let keep_alive = KeepAlive::new(SOFT, HARD).unwrap();
 			let publisher = origin_producer();
 			let viewer = origin_producer();
 
@@ -352,7 +357,6 @@ fn keep_alive() {
 				let (session, driver) = moq_net::Server::new()
 					.with_versions(version.into())
 					.with_publisher(publisher.consume())
-					.with_keep_alive(keep_alive)
 					.accept(kio::clock::now(), web::Session::raw(conn))
 					.await
 					.unwrap();
@@ -368,7 +372,6 @@ fn keep_alive() {
 				let (session, driver) = moq_net::Client::new()
 					.with_versions(version.into())
 					.with_subscriber(viewer.clone())
-					.with_keep_alive(keep_alive)
 					.connect(kio::clock::now(), web::Session::raw(conn))
 					.await
 					.unwrap();
@@ -377,42 +380,44 @@ fn keep_alive() {
 			};
 			let (server, client) = futures::join!(accept, connect);
 
-			// Idle well past `soft`: the probes keep both sides live.
-			kio::clock::sleep(5 * SOFT).await;
+			// Idle well past `STALE`: the probes keep both sides live.
+			kio::clock::sleep(5 * STALE).await;
 			assert_eq!(client.liveness(), Some(Liveness::Live), "{version}");
 			assert_eq!(server.liveness(), Some(Liveness::Live), "{version}");
 
 			collapse(&network);
 			let collapsed = kio::clock::now();
-			let stale = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Live)).await;
+			let stale = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Live)).await;
 			assert_eq!(stale, Ok(Some(Liveness::Stale)), "{version}");
 			let after = kio::clock::now() - collapsed;
 			// Packets already past the queue still arrive, a round trip at most.
 			assert!(
-				after <= SOFT + Duration::from_millis(40),
+				after <= STALE + Duration::from_millis(40),
 				"{version}: stale {after:?} after the collapse"
 			);
 
 			heal(&network);
 			let healed = kio::clock::now();
-			let live = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Stale)).await;
+			let live = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Stale)).await;
 			assert_eq!(live, Ok(Some(Liveness::Live)), "{version}");
 			let after = kio::clock::now() - healed;
 			assert!(
-				after <= SOFT / 2 + Duration::from_millis(100),
+				after <= PROBE + Duration::from_millis(100),
 				"{version}: live {after:?} after healing"
 			);
 
 			collapse(&network);
 			let collapsed = kio::clock::now();
-			let err = kio::clock::timeout(2 * HARD, client.closed()).await.unwrap();
+			let err = kio::clock::timeout(2 * IDLE, client.closed()).await.unwrap();
 			assert!(matches!(err, moq_net::Error::IdleTimeout), "{version}: {err:?}");
 			let after = kio::clock::now() - collapsed;
+			// The first probe after the last packet heard restarts the idle timer (RFC 9000
+			// §10.1), so it closes up to a probe past `IDLE`.
 			assert!(
-				after > HARD - SOFT && after <= HARD + Duration::from_millis(40),
+				after > IDLE - PROBE && after <= IDLE + PROBE + Duration::from_millis(40),
 				"{version}: closed {after:?} after the collapse"
 			);
-			let ended = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Stale)).await;
+			let ended = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Stale)).await;
 			assert_eq!(ended, Ok(None), "{version}");
 		});
 	}

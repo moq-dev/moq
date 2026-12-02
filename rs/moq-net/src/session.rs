@@ -229,7 +229,7 @@ pub struct Session {
 	work: Work,
 	/// What [`Stats::datagrams_unrouted`] reads.
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
-	/// The peer's liveness, under a keep-alive.
+	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<Liveness>>,
 }
 
@@ -487,14 +487,14 @@ impl Session {
 		self.work.poll_idle(waiter)
 	}
 
-	/// Whether the peer was heard within the [`KeepAlive`](crate::transport::KeepAlive)'s `soft` limit, or `None` when the
-	/// session runs without one.
+	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
+	/// browser WebTransport or qmux draft-00; see [`Liveness`].
 	pub fn liveness(&self) -> Option<Liveness> {
 		self.liveness.as_ref().map(|liveness| *liveness.read())
 	}
 
 	/// Ready with the peer's liveness once it differs from `last`, or `None` once the session
-	/// ends or when it runs without a [`KeepAlive`](crate::transport::KeepAlive).
+	/// ends or on a transport that can't probe the peer.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_liveness_changed(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Option<Liveness>> {
 		let Some(liveness) = &self.liveness else {
@@ -624,7 +624,7 @@ impl Session {
 			demanded: false,
 		});
 		let work = session.work().clone();
-		let liveness = session.keeps_alive().then(|| kio::Producer::new(Liveness::Live));
+		let liveness = session.probes().then(|| kio::Producer::new(Liveness::Live));
 
 		let supervisor = Supervisor {
 			goaway: Some(goaway.deadline(&runtime)),
@@ -722,7 +722,7 @@ pub(crate) struct Supervisor {
 	/// This session's side of its auth handle, closed before the end is published so a
 	/// replacement session built on the same handle never finds this one still active.
 	auth: auth::Link,
-	/// Where the transport's report of the peer's liveness is published, under a keep-alive.
+	/// Where the transport's report of the peer's liveness is published, on a transport that probes it.
 	/// Dropped with the supervisor, which ends every wait on it.
 	liveness: Option<kio::Producer<Liveness>>,
 }
