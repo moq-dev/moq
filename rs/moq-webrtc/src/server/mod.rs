@@ -125,7 +125,16 @@ pub(crate) fn session_location(uri: &Uri, resource_id: &str) -> Option<HeaderVal
 	} else {
 		format!("{base}/{resource_id}")
 	};
-	HeaderValue::from_str(&path).ok()
+	// A request path may carry raw UTF-8, which a header value can't hold, so
+	// percent-encode every non-ASCII byte; the router decodes it back.
+	let mut encoded = String::with_capacity(path.len());
+	for byte in path.bytes() {
+		match byte.is_ascii() {
+			true => encoded.push(char::from(byte)),
+			false => encoded.push_str(&format!("%{byte:02X}")),
+		}
+	}
+	HeaderValue::from_str(&encoded).ok()
 }
 
 /// Configuration shared by both `server publish` and `server subscribe`.
@@ -345,5 +354,13 @@ mod tests {
 		let uri: Uri = "/whip/live/cam0?token=secret".parse().unwrap();
 		let location = session_location(&uri, "session-id").expect("header value");
 		assert_eq!(location, "/whip/live/cam0/session-id");
+	}
+
+	#[cfg(feature = "server")]
+	#[test]
+	fn session_location_percent_encodes_utf8_paths() {
+		let uri: Uri = "/whip/caf\u{e9}".parse().unwrap();
+		let location = session_location(&uri, "session-id").expect("header value");
+		assert_eq!(location, "/whip/caf%C3%A9/session-id");
 	}
 }
