@@ -2,22 +2,22 @@
 
 ## Goal
 
-Define the `cea608` hang text format and have the H.264 and H.265 importers
-extract A/53 `GA94` CEA-608 `cc_data` from video SEI into per-channel
-`role: "caption"` catalog text tracks (`CC1` to `CC4`) in presentation order,
-while leaving the video bitstream's SEI untouched so passthrough HLS, DASH, and
-MPEG-TS packagers keep in-band captions without re-stitching.
+Define the `cea608` hang text format and have the container importers (`fmp4`,
+`ts`, `flv`, `mkv`) extract A/53 `GA94` CEA-608 `cc_data` from H.264 and H.265
+video SEI into per-channel `role: "caption"` catalog text tracks (`CC1` to
+`CC4`) in presentation order, while leaving the video bitstream's SEI untouched
+so passthrough HLS, DASH, and MPEG-TS packagers keep in-band captions without
+re-stitching.
 
 ## Plan
 
 Decided 2026-11-23 (maintainer, on
 [moq-dev/moq#9443](https://github.com/moq-dev/moq/pull/9443#issuecomment-7091545924)):
 ✅ extract in-band captions at import into catalog text tracks (rejected:
-players parse SEI on decode).
-[moq-dev/moq#9442](https://github.com/moq-dev/moq/issues/9442) asks for the
-rejected player-side option, an opt-in `DecoderInput.emitSei`; this quest
-answers its need, so it closes the issue (decided 2026-11-23, maintainer,
-`/quest-import`).
+players parse SEI on decode). [moq-dev/moq#9442](https://github.com/moq-dev/moq/issues/9442)
+asks for the rejected player-side option and closes once
+[watch rendering](/quest/m3/transcribe/caption-watch.md) can draw the extracted
+tracks.
 
 Decided 2026-12-02 (maintainer, `/quest-plan`, revising 2026-11-23's
 SEI-stripping and WebVTT-decoding plan after
@@ -57,22 +57,33 @@ and schema comments in `js/hang/src/catalog/text.ts`, and specify it in
 - Each frame payload holds one or more raw 2-byte CEA-608 pairs (`2 * N` bytes,
   `N >= 1`) belonging to that track's single channel, with odd parity bits
   preserved as transmitted, stamped at the access unit's presentation time.
-- Padding pairs (`cc_valid == 0`, or `0x80 0x80` / `0x00 0x00` after masking
-  parity) are omitted so silent spans emit no frames.
-- Groups align with the video track's keyframes (new group on keyframe once
-  non-padding pairs arrive). Because 608 is stateful across frames, a consumer
-  replays from group start and resets decoder state on track switch or
-  discontinuity.
+- Padding pairs (`cc_valid == 0`, raw `0x80 0x80` null with parity, or masked
+  `0x00 0x00`) are omitted so silent spans emit no frames.
+- Groups align with the video track's keyframes: the group cut happens at the
+  keyframe's PTS during the PTS-ordered flush (so open-GOP leading B-frames and
+  HEVC CRA/RASL pictures with PTS earlier than the keyframe stay in the
+  preceding group), and a new group opens only when non-padding pairs arrive.
+- Cold-join semantics: because 608 is stateful across frames and groups do not
+  carry synthetic state snapshots, a cold decoder starts at its subscribed
+  group's first frame and displays captions once the next complete caption
+  sequence establishes fresh state (for example, a pop-on caption whose load
+  began before the keyframe cut may be missed until the next full pop-on
+  sequence, matching in-band SEI on HLS/DASH). A consumer resets decoder state
+  on track switch, group sequence gap, or discontinuity.
 
 ### Importer extraction (`moq-mux`)
 
-Extract in the codec importers (`rs/moq-mux/src/codec/h264/import.rs`,
-`rs/moq-mux/src/codec/h265/import.rs`), which see every container's frames in
-both Annex-B and length-prefixed framings and already scan SEI for HDR metadata
-(`rs/moq-mux/src/codec/color.rs`).
+Put the A/53 SEI extractor and 608 channel demuxer in a shared codec helper
+(e.g. `rs/moq-mux/src/codec/cea608.rs`) and call it from every container
+importer that owns a broadcast and catalog (`fmp4/import.rs` across both sample
+and whole-fragment paths, `ts/import.rs`, `flv/import.rs`, and `mkv/import.rs`).
+Single-track codec importers (`import/track.rs`, used by `moq-ffi` and raw
+codec streams) hold no broadcast handle and stay out of scope so no `moq-mux`
+or FFI public API changes.
 
-- Perform a read-only walk over SEI NALs using `rbsp_bytes` and `sei_messages`
-  (`rs/moq-mux/src/codec/annexb.rs`), leaving the video payload unmodified.
+- Perform a read-only walk over Annex-B or length-prefixed SEI NALs using
+  `rbsp_bytes` and `sei_messages` (`rs/moq-mux/src/codec/annexb.rs`), mirroring
+  `rs/moq-mux/src/codec/color.rs` and leaving the video payload unmodified.
 - Match ITU-T T.35 registered messages (payload type 4) whose ATSC A/53 `GA94`
   user data carries `user_data_type_code == 0x03`, check `process_cc_data_flag`
   (`0x40`), skip the reserved `em_data` byte (pairs start at offset 10, per the
@@ -80,32 +91,39 @@ both Annex-B and length-prefixed framings and already scan SEI for HDR metadata
   and read `cc_count` triples.
 - Frames arrive in decode order, so buffer extracted `cc_data` by each access
   unit's PTS (holding back at most the stream's reorder depth) and flush in PTS
-  order, including on cut, discontinuity, and finish.
+  order, cutting groups at keyframe PTS boundaries and flushing cleanly on cut,
+  discontinuity, and finish.
 - Demux Field 1 (`cc_type == 0`: `CC1`/`CC2`) and Field 2 (`cc_type == 1`:
-  `CC3`/`CC4`) by tracking the sticky channel bit (`b1 & 0x08`) on control
-  codes, dropping padding pairs and ignoring `cc_type` 2/3 (CEA-708 DTVCC,
-  covered by [caption-708](/quest/m4/caption-708.md)). Triples with `cc_valid`
-  0 are padding and bad parity bytes pass through untouched so real feeds'
-  noise is not an error; structurally malformed `cc_data` fails the import like
-  any malformed input.
-- Wire extracted captions to the container importers (`fmp4`, `ts`, `flv`,
-  `import/track.rs`), which own the broadcast and catalog, lazily opening a
-  `catalog.text` track (`format: "cea608"`, `role: "caption"`, `label: "CC1"`
-  to `"CC4"`) when a channel first carries non-padding data. Populate `lang`
-  from the MPEG-TS PMT ATSC Caption Service Descriptor (`0x86`) when present.
+  `CC3`/`CC4`) accurately before opening or writing any caption track:
+  - On Field 2, track and drop XDS metadata packets (from any XDS start or
+    continue code `0x01` to `0x0E` through the `0x0F` end code, handling
+    interleaved caption control codes per CEA-608) so program metadata never
+    opens or leaks into `CC3`/`CC4`.
+  - Drop Text-mode (`T1` to `T4`, entered by `RTD`/`TR`) pairs until a
+    caption-mode command (`RCL`, `RU2`/`RU3`/`RU4`, `RDC`, `EOC`, `EDM`, `ENM`,
+    or PAC) re-enters caption mode.
+  - Drop pairs that arrive before the first caption-mode channel-select control
+    code on that field, and track the sticky channel bit (`b1 & 0x08`) on
+    caption-mode control codes to route pairs to `CC1`/`CC2` or `CC3`/`CC4`.
+  - Ignore `cc_type` 2 and 3 (CEA-708 DTVCC, covered by
+    [caption-708](/quest/m4/caption-708.md)). Triples with `cc_valid == 0` are
+    padding, and bad parity bytes pass through untouched so real feeds' noise
+    is not an error; structurally malformed `cc_data` fails the import like any
+    malformed input.
+- Lazily open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
+  `label: "CC1"` to `"CC4"`) when a channel first carries non-padding
+  caption-mode data. Populate `lang` from the MPEG-TS PMT ATSC Caption Service
+  Descriptor (`0x86`) when present (using the BCP-47 mapping shared with
+  [import-lang-iso639](/quest/m3/import-lang-iso639.md)).
 
 Public API: additive `TextFormat::Cea608` variant (`#[non_exhaustive]` in
-`rs/hang`) and the new `cea608` text renditions in an import's catalog. Wire:
-new `"cea608"` value for `TextConfig.format` in
-`drafts/draft-lcurley-moq-hang.md`.
-
-## Closes
-
-- [#9442](https://github.com/moq-dev/moq/issues/9442) - a player wants to draw a feed's in-band A/53 captions
+`rs/hang`) and the new `cea608` text renditions in an import's catalog. No
+`moq-mux`, CLI, or FFI API changes. Wire: new `"cea608"` value for
+`TextConfig.format` in `drafts/draft-lcurley-moq-hang.md`.
 
 ## Related
 
-- [Render cea608 text tracks in @moq/watch](/quest/m3/transcribe/caption-watch.md) - decodes and displays the `cea608` tracks this produces
-- [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - injects captions into exported video that lacks in-band SEI
+- [Render cea608 text tracks in @moq/watch](/quest/m3/transcribe/caption-watch.md) - decodes and displays the `cea608` tracks this produces (and closes #9442)
+- [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - injects captions into exported video that lacks in-band SEI and emits manifest declarations
 - [Extract and render CEA-708 captions](/quest/m4/caption-708.md) - extends this extractor and format to CEA-708 services
 - [fMP4 and TS imports publish BCP-47 languages](/quest/m3/import-lang-iso639.md) - shared ISO 639-2 to BCP-47 language mapping for TS descriptors

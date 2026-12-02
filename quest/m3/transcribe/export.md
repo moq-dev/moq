@@ -15,8 +15,9 @@ interim revisions never reach an export.
 
 Decided 2026-11-23 (maintainer, `/quest-run`): ✅ every text format: WebVTT,
 SRT, and CEA-608/708 where the container carries it (rejected: WebVTT for
-transcripts only). This quest covers the text tracks; CEA-608/708 goes back
-into the video, which is [its own quest](/quest/m3/transcribe/caption-export.md).
+transcripts only; narrowed 2026-12-02 below so this quest stays text-native and
+CEA-608/708 lives in video SEI via
+[caption export](/quest/m3/transcribe/caption-export.md)).
 
 Decided 2026-12-02 (maintainer, `/quest-plan`): ✅ keep this quest limited to
 text-native formats (`vtt`, `ttml`, `utf8`, `transcript`) and skip `cea608` and

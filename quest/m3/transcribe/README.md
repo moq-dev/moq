@@ -58,7 +58,9 @@ Decided 2026-11-23 (maintainer, on
 ✅ captions reach players only as catalog text tracks (rejected: players parse
 SEI on decode). The importer strips CEA-608/708 caption SEI from H.264 and
 H.265 and publishes the captions as a text track with `role: "caption"`
-([caption import](/quest/m3/transcribe/caption-import.md)). A transcript is
+([caption import](/quest/m3/transcribe/caption-import.md)) (SEI stripping and
+WebVTT conversion replaced 2026-12-02 below: SEI now stays in video and
+imported captions publish as raw `cea608`/`cea708` tracks). A transcript is
 one more source on that path: watch's `captions` attribute lists it beside
 imported captions, and an exporter treats it like any other text rendition.
 
@@ -74,9 +76,10 @@ Decided 2026-11-23 (maintainer, `/quest-run`):
 - ✅ `role: "caption"` for the source-language transcript (rejected: a new
   `transcript` role).
 - ✅ Exporters write every text format: WebVTT, SRT, and CEA-608/708 where the
-  container carries it (rejected: WebVTT only), split between
-  [text tracks](/quest/m3/transcribe/export.md) and
-  [captions in the video](/quest/m3/transcribe/caption-export.md).
+  container carries it (rejected: WebVTT only; narrowed 2026-12-02 below so
+  [text tracks](/quest/m3/transcribe/export.md) stay text-native and
+  [captions in the video](/quest/m3/transcribe/caption-export.md) inject only
+  captions missing from the exported video's SEI).
 - ✅ Caption import is planned here (rejected: leaving it to
   [moq-dev/moq#9443](https://github.com/moq-dev/moq/pull/9443)'s author).
 - ✅ The translator starts on a hosted OpenAI model: `gpt-realtime-2` in a

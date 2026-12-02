@@ -28,10 +28,15 @@ Implementation guidance:
   roll-up, paint-on, parity/noise tolerance, positioning, and colors) and a DOM
   grid renderer (using `textContent` only, never `innerHTML`) wired into
   `js/watch/src/text/renderer.ts` when `config.format === "cea608"`.
-- Feed ordered `(timestamp, bytes)` frames from the subscribed `cea608` track
-  and present caption state against the shared playhead. Reset decoder state on
-  track switch or discontinuity; video ABR rendition switches leave captions
-  untouched.
+- **Sequential group ingestion:** unlike `vtt`/`utf8` (where `Text.Renderer`
+  spawns one concurrent reader task per group for self-contained cues), the
+  `cea608` path reads groups one at a time in sequence order so stateful byte
+  pairs never interleave across groups. Reset the 608 decoder whenever a group
+  sequence gap (e.g. a skipped group under max delay), track switch, or
+  discontinuity occurs. Cold joins start at the subscribed group's first frame
+  and render once the next complete caption sequence establishes fresh state;
+  video ABR rendition switches leave captions untouched.
+- Present decoded caption states against the shared media playhead.
 - [moq-dev/moq#10361](https://github.com/moq-dev/moq/pull/10361)'s pure 608
   decoder (`js/watch/src/text/cea608/{decoder,model}.ts`), grid renderer
   (`js/watch/src/text/grid.ts`), and ffmpeg-oracled test harness
@@ -46,6 +51,10 @@ Implementation guidance:
 Public API: none (`captions` attribute and `controls.text.target` stay
 unchanged). Wire: none (uses `format: "cea608"` defined by
 [caption import](/quest/m3/transcribe/caption-import.md)).
+
+## Closes
+
+- [#9442](https://github.com/moq-dev/moq/issues/9442) - a player wants to draw a feed's in-band A/53 captions
 
 ## Required
 
