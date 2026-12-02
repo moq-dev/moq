@@ -23,10 +23,13 @@ changes the reported size as data arrives, so equality fails there.
 
 - Reproduce on a macOS host first and record what the size does across the
   reads.
-- If autotuning only grows it, assert it never falls below the initial value:
-  the regression shrank it toward a burst of a few bytes, which that still
-  catches. If macOS also shrinks it, delete the three assertions rather than
-  branch on the OS: the rest of the test still covers the pacing.
+- Either way, replace the three size assertions with a guard that doesn't
+  read the reported size, rather than branching on the OS: a lower bound
+  passes a regression to a larger fixed buffer, which the decision also
+  rejects, and deleting them drops the guard. For example, check that the
+  receive path never sets `SO_RCVBUF` (no `set_recv_buffer_size` call in
+  `rs/moq-rtmp`'s receive code); the rest of the test still covers the
+  pacing.
 
 ## Hosts
 

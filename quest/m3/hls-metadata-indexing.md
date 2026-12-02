@@ -6,7 +6,9 @@
 metadata-only subscriptions, so zero media payload bytes cross the relay mesh
 for them until an HTTP client requests a segment. Payload probing stays only
 for scale-less or legacy tracks, containers whose wire time is not one
-sample's presentation time, and video renditions that can resize in band.
+sample's presentation time, video renditions that can resize in band, and an
+ambiguous stop-marker candidate, whose probe fetches its whole group and so
+may pull media; probe reads are counted apart from segment reads.
 
 ## Plan
 
@@ -37,7 +39,13 @@ ordered metadata reader.
   reset the playlist window, and the watcher could not tell a declared skip
   from missing media (found re-reviewing
   [moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690) and
-  [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)).
+  [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)). The
+  ordered reader reports a declared skip as its own item, distinct from a
+  dropped group or other gap: today `track::Ordered`'s `Item::Gap` ends both
+  with `StreamError::NotFound`, so it does not qualify. That is the
+  declared-skip item [HLS archive VOD](/quest/m3/hls-archive-vod.md) also
+  plans for `track::Ordered`; whichever quest lands first adds it, and the
+  other uses it.
 - Account explicitly for every payload-derived fact `WatchMedia` currently
   decodes so nothing regresses:
   - **Sample PTS & `Reach` (`rendition.rs`, `Reach::add`/`finish`):** use
@@ -71,7 +79,7 @@ ordered metadata reader.
     parameter sets, VP8, VP9, and AV1, and skip only avc1/hvc1 renditions
     whose size the description fixes.
 
-Public API: an additive ordered metadata reader in `moq-net` and `js/net`.
+Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless HLS archive VOD added it first.
 Wire: none beyond metadata subscriptions.
 
 ## Required

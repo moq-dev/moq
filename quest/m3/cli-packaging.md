@@ -63,8 +63,9 @@ Decided 2026-12-01 (maintainer, /quest-import of
 follow-up): ✅ that happens through kodecs: moq-video's PipeWire capture
 moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md))
 and moq-audio's Linux hosts load at runtime
-([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), so `full` includes
-`pipewire` (rejected: keeping the wait on a cpal release).
+([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), so `full` carries
+PipeWire (rejected: keeping the wait on a cpal release); moq-video's comes
+with its `capture`, which it folds into.
 
 Decided in the 2026-09-30 audit: the v4l2 encode quest folded in here, since
 its remaining work was one release feature flag and a doc note.
@@ -89,4 +90,4 @@ crates, so neither the cpal release nor the fork is needed.
 ## Required
 
 - [Audio capture without runtime system libraries](/quest/m3/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
-- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - `full` includes `pipewire` once it loads libpipewire at runtime
+- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - `full` carries PipeWire once moq-video's `capture` loads libpipewire at runtime

@@ -37,7 +37,9 @@ Guidance:
   server keeps its routing and device names and a headless one still reaches
   ALSA. Both kodecs crates expose `load() -> Result<(), LoadError>` with an
   injectable loader, as `kodecs-nvenc` does: call it at setup, fall through
-  on a `LoadError`, and fail loudly only when no host loads.
+  on a `LoadError` or when a sound server refuses the connection (PulseAudio
+  has no `load()`, and a loaded libpipewire on a headless host has no server),
+  and fail loudly only when no host connects.
 - PulseAudio periods: ask for about 20 ms in both directions, since the
   server's default is 2 s
   ([PulseAudio capture periods](/quest/m3/pulseaudio-capture-period.md));

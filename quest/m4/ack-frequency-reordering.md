@@ -18,8 +18,11 @@ and documents that the requested `reordering_threshold`
 value.
 
 - The frame sends `config.reordering_threshold`; send the larger of it and
-  `path.reordering` instead, and queue a fresh `ACK_FREQUENCY` when the
-  threshold rises. A configured `0` (never elicit an immediate ACK) stays `0`.
+  `path.reordering` instead, and queue a fresh `ACK_FREQUENCY` whenever that
+  effective threshold changes: when it rises, and when migration or a
+  fallback moves the connection to a path whose threshold is lower, so the
+  peer never keeps a stale high one. A configured `0` (never elicit an
+  immediate ACK) stays `0`.
 - Update the field's doc, and cover it beside
   `rs/kuic/src/tests/characterize/ack_frequency.rs`: a spurious loss on a
   reordering path raises the requested threshold, and the peer's immediate

@@ -51,8 +51,9 @@ connection.
   `js/net/src/ietf/`, whose requests carry only route tokens today): put the
   session's current credential on each SUBSCRIBE, FETCH (fills included),
   TRACK_STATUS, and SUBSCRIBE_NAMESPACE. When it renews, the next request
-  carries the new one, or a REQUEST_UPDATE on one live request when none is
-  due before expiry.
+  carries the new one, and a REQUEST_UPDATE carries it on every live request
+  still holding the old one before it expires, since a previous-release
+  acceptor renews only the request a token arrives on.
 - **Delete** the request-scoped grant machinery (`RequestGrant`, `Link`'s
   `request_tokens` index, `RequestVerdict`) once nothing uses it. Route
   credentials share it today, so keep only what they need.

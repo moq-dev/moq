@@ -19,9 +19,11 @@ liveness checker it planned (rejected: building a second one inside
 `kio::model`). ✅ Publish `kla` to crates.io, then this one quest moves every
 `kio::model` check to `kla` and drops `kio`'s `model` feature (rejected:
 copying `kla::live` into `kio::model`, which leaves two checkers to keep in
-sync; keeping TLC for liveness until `kla` ships, which reverses part of the
-2026-11-28 decision to retire every Rust TLA+ model). A public repository
-can't depend on an unpublished crate, hence the wait.
+sync; keeping TLC as the liveness checker instead of moving to `kla`, which
+reverses part of the 2026-11-28 decision to retire every Rust TLA+ model). A
+public repository can't depend on an unpublished crate, hence the wait.
+Existing TLA+ checks stay until this quest replaces each with equivalent
+`kla` coverage, so the publication wait drops no coverage.
 
 Agent: quests that check liveness require this one instead of the deleted
 quest and write their safety checks on `kla` too, so nothing is ported

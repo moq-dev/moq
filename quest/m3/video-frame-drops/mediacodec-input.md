@@ -29,15 +29,25 @@ never handed to an encoder. With nothing in flight it already waits
   passed since the first try, then return `Error::codec` with the wait and
   the frames in flight. Delete the drop branch and the busy/idle split,
   which exists only to pick drop or error; keep one constant for the bound.
-- Blocking costs a live track nothing: each capture rendition takes the
-  newest frame it hasn't seen once its last encode returns, and counts the
-  ones it missed in `stats().skipped` (`encode/capture.rs`), so a waiting
-  `submit` builds no queue and its skips are visible. Rewrite
-  `INPUT_TIMEOUT`'s comment ("a live encoder that blocks instead builds
-  latency it can never give back"), which no longer holds.
-- With no drop, a cut always lands on the frame it came with; delete what of
-  `keyframe_pending` only the drop needed, keeping the carry across an error
-  if the contract still needs it.
+  Output drained during a wait that then times out still reaches
+  subscribers: it sits in the backend's `ready` queue, which the sink moves
+  only after a successful `encode` or `flush` today, so move it on this error
+  too, before the caller ends the track.
+- Blocking builds no queue: each capture rendition takes the newest frame
+  it hasn't seen once its last encode returns, and counts the ones it missed
+  in `stats().skipped` (`encode/capture.rs`), so its skips are visible. It
+  does cost latency: a frame taken before a wait enters the codec up to the
+  bound late with its capture timestamp, and output drained during the wait
+  reaches the caller only after `encode` returns. Rewrite `INPUT_TIMEOUT`'s
+  comment ("a live encoder that blocks instead builds latency it can never
+  give back") to that bounded cost.
+- Removing the drop does not by itself put a cut on its frame: `submit`
+  requests a sync frame before waiting for an input buffer, and Android
+  promises one only "soon", so the codec may key an earlier frame still in
+  flight. Request the sync frame once the cut frame's input buffer is in
+  hand, and keep `keyframe_pending` until an output key frame at or after the
+  cut frame's timestamp, so the cut never lands early. Test cuts under
+  input-buffer pressure too.
 - Test on a device or emulator (`just rs android-test`): frames fed faster
   than the codec drains each come out as one access unit, in order.
 

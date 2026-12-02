@@ -8,9 +8,11 @@
 becomes the quantizer's target, which the stream may overshoot; the catalog
 keeps advertising the cap, documented as a target under `Never`.
 `Applied::frame_drops` reports what the backend confirmed. `Never` is a
-guarantee: a backend that can't confirm it refuses to open, so `Auto` and
-`Hardware` fall past it to one that can (OpenH264 when its feature is on)
-and an explicitly named one fails with the reason.
+guarantee: a backend that can't confirm it refuses to open, so `Auto` falls past it to
+one that can (OpenH264 when its feature is on), `Hardware` falls past it only
+to other hardware and fails when none confirms (on Android, where MediaCodec
+refuses, `Hardware` with `Never` fails), and an explicitly named one fails
+with the reason.
 
 ## Plan
 
@@ -36,8 +38,9 @@ Per backend (`rs/moq-video/src/encode/backend/`), checked against `main`:
 
 - OpenH264: `EncoderConfig::skip_frames(false)` under `Never` (it leaves
   `bEnableFrameSkip` on today). Confirms.
-- VideoToolbox: drop `DataRateLimits` from `set_rate` and keep
-  `AverageBitRate`. Confirms. Its tests show the cost: an average alone ran to
+- VideoToolbox: under `Never`, drop `DataRateLimits` from `set_rate` and
+  keep `AverageBitRate`; `Allowed` keeps both, at open and on bitrate
+  updates. Confirms. Its tests show the cost: an average alone ran to
   720 kbit/s under a 250 kbit/s cap.
 - V4L2: set `V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE` to disabled (kodecs-v4l
   has the constant). A driver without the control, or that refuses it,
@@ -63,7 +66,8 @@ Per backend (`rs/moq-video/src/encode/backend/`), checked against `main`:
   bursts) yields exactly one access unit per frame under `Never`. `select`
   tests with the probe backends: an unconfirmed candidate is passed over
   under `Auto` and fails under `Named`. On Android (`just rs android-test`),
-  `Auto` with `Never` opens OpenH264 rather than MediaCodec.
+  `Auto` with `Never` opens OpenH264 rather than MediaCodec, and `Hardware`
+  with `Never` fails naming MediaCodec's refusal.
 
 Public API: additive. New `encode::FrameDrops` (`#[non_exhaustive]`),
 `Config::frame_drops`, and `Applied::frame_drops`; both structs are already
