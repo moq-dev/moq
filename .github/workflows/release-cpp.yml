@@ -214,10 +214,8 @@ jobs:
     if: ${{ always() && !cancelled() && needs.build.result == 'success' && (github.ref_type != 'tag' || needs.release.result == 'success') }}
     runs-on: ${{ matrix.os }}
 
-    # macOS + Windows only. These link the ffmpeg the obs-deps bundle ships
-    # (the same one OBS uses), so the binaries are portable. A Linux build
-    # would link nix/distro ffmpeg and not be portable, so Linux is
-    # build-from-source (see doc/bin/obs.md) and ships no prebuilt binary.
+    # macOS + Windows only: Linux is build-from-source (see doc/bin/obs.md)
+    # and ships no prebuilt binary yet.
     strategy:
       fail-fast: false
       matrix:
@@ -249,7 +247,7 @@ jobs:
           name: moq-cpp-${{ matrix.target }}
           path: cpp-archive
 
-      # Native Xcode / Visual Studio; libobs/Qt6/ffmpeg come from the obs-deps
+      # Native Xcode / Visual Studio; libobs/Qt6 come from the obs-deps
       # bundle and C++ comes from the checked local archive, or the published tag.
       # build.sh versions the plugin from cpp/obs/VERSION.
       - name: Build and package
