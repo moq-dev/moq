@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { yieldNow } from "@moq/clock";
-import { Fanout } from "./fanout";
-import { Renderer } from "./preview";
+import { Fanout } from "./fanout.ts";
+import { Renderer } from "./preview.ts";
 
 async function settle(): Promise<void> {
 	for (let i = 0; i < 5; i++) await yieldNow();

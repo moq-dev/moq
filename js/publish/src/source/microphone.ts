@@ -1,8 +1,8 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type * as Audio from "../audio";
-import { captureDevice, Device, type DeviceProps } from "./device";
-import { Retry } from "./retry";
-import type { Media } from "./types";
+import type * as Audio from "../audio/index.ts";
+import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { Retry } from "./retry.ts";
+import type { Media } from "./types.ts";
 
 /** Signals the microphone reads. */
 export type MicrophoneInput = {

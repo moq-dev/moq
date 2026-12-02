@@ -5,7 +5,7 @@ import { expect, mock, test } from "bun:test";
 mock.module("./video/capture-worker.ts?worklet", () => ({ default: async () => "blob:fake-worker" }));
 mock.module("./audio/capture-worklet.ts?worklet", () => ({ default: async () => "blob:fake-capture" }));
 
-const Publish = await import("./index");
+const Publish = await import("./index.ts");
 
 type Mode = "omitted" | boolean | undefined;
 

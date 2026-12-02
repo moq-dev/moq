@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Signal } from "@moq/signals";
-import { Device } from "./device";
-import { Microphone } from "./microphone";
+import { Device } from "./device.ts";
+import { Microphone } from "./microphone.ts";
 
 // Android's Chromium enumerates communication devices (output routes) as audioinput, and lists the
 // earpiece first. The "default" alias carries a groupId of its own, matching nothing.

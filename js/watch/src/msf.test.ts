@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { u53 } from "@moq/hang/catalog";
 import * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
-import { toHang } from "./msf";
+import { toHang } from "./msf.ts";
 
 test("copies delay onto the hang rendition", () => {
 	const catalog: Msf.Catalog = {

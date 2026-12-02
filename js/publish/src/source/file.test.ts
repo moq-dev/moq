@@ -1,7 +1,7 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { File as FileSource } from "./file";
+import { File as FileSource } from "./file.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 

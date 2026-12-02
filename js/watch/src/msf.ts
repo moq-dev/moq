@@ -3,7 +3,7 @@ import { u53 } from "@moq/hang/catalog";
 import * as Util from "@moq/hang/util";
 import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
-import { base64ToBytes } from "./base64";
+import { base64ToBytes } from "./base64.ts";
 
 const DEFAULT_SAMPLE_RATE = 48000;
 const DEFAULT_NUMBER_OF_CHANNELS = 2;
