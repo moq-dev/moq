@@ -50,13 +50,15 @@ Implementation guidance:
 - **Exporter (`moq-mux` and `moq-hls`):** extend
   [caption export](/quest/m3/transcribe/caption-export.md)'s container-level
   SEI insertion (`fmp4/export.rs`, `moq-hls` via `fmp4/muxer.rs`,
-  `ts/export.rs`, `flv/export.rs`, and `mkv/export.rs`) to repacketize raw
+  `ts/export.rs`, `flv/export.rs`, and `mkv/export.rs`) to reserve every raw
+  `format: "cea708"` track's original service number (`1..=63`) before
+  allocating 708 services to text-native captions, repacketize raw
   `format: "cea708"` service blocks into DTVCC `cc_data` (`cc_type` 3/2) per
-  missing service when the exported video lacks those services in band (such as
-  after transcoding), and emit per-rendition HLS `CLOSED-CAPTIONS`
-  (`SERVICE1`..`SERVICE63`) and DASH `urn:scte:dash:cc:cea-708:2015`
-  `Accessibility` declarations scoped to the H.264/H.265 renditions carrying
-  them.
+  missing service (using original-PTS deduplication) when the exported video
+  lacks those services in band, and emit per-rendition HLS `CLOSED-CAPTIONS`
+  (`SERVICE1`..`SERVICE63`, omitting the attribute on uncaptioned variants in
+  mixed playlists per RFC 8216 §4.3.4.2) and DASH `urn:scte:dash:cc:cea-708:2015`
+  `Accessibility` elements on `AdaptationSet`s carrying those services.
 
 Public API: additive `TextFormat::Cea708` (`#[non_exhaustive]` in `rs/hang`).
 Wire: new `"cea708"` value for `TextConfig.format` in

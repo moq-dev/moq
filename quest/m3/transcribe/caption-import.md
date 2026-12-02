@@ -110,11 +110,16 @@ or FFI public API changes.
     padding, and bad parity bytes pass through untouched so real feeds' noise
     is not an error; structurally malformed `cc_data` fails the import like any
     malformed input.
-- Lazily open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
-  `label: "CC1"` to `"CC4"`) when a channel first carries non-padding
-  caption-mode data. Populate `lang` from the MPEG-TS PMT ATSC Caption Service
-  Descriptor (`0x86`) when present (using the BCP-47 mapping shared with
-  [import-lang-iso639](/quest/m3/import-lang-iso639.md)).
+- Open a `catalog.text` track (`format: "cea608"`, `role: "caption"`,
+  `label: "CC1"` to `"CC4"`) upfront when the container carries an explicit
+  caption declaration (such as the MPEG-TS PMT ATSC Caption Service Descriptor
+  `0x86`, populating `lang` with the BCP-47 mapping shared with
+  [import-lang-iso639](/quest/m3/import-lang-iso639.md)), leaving its group
+  unopened until non-padding caption data arrives so downstream exporters know
+  channel ownership before the first spoken line. When no container declaration
+  is present (such as fMP4, FLV, MKV, or a TS stream without descriptor `0x86`),
+  lazily open the channel's track when it first carries non-padding
+  caption-mode data.
 
 Public API: additive `TextFormat::Cea608` variant (`#[non_exhaustive]` in
 `rs/hang`) and the new `cea608` text renditions in an import's catalog. No
