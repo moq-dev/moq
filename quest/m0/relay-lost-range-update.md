@@ -65,25 +65,58 @@ one poll, and the mock never drops bytes. The one setup that has shown it is the
 app's load test (`chains::chains`), 16 copies at once beside 40 busy loops, with each relay its own
 process.
 
-Next step: reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
-`1518f576f7` with the app's workaround reverted (it now starts a timed output's whole read
-30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
-beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
-find where the downstream relay's `0..K` update goes missing on the subscribe stream: whether
-its write completes, and whether the upstream relay decodes and applies it. The `encoding`
-trace fires at buffer time, before the flush, and nothing at `1518f576f7` traces a flush that
-succeeds, so add temporary tracing of each nonempty flush, with its stream and byte offset,
-to tell a pending flush from a completed write. Then turn that order into a deterministic
-seam in the moq tests above, which must hang without the fix.
+Reproduced 2026-12-01 in the downstream app's load test, and the cause is narrowed to the
+middle relay's route switch (moq-dev/moq#10176):
+- The test chains three relays, not two: the readers' relay (A), a stand-in CDN relay run
+  inside the test process, and the publisher's relay (B). The trace above covered A and B
+  only, so "the upstream relay never decoded the update" was B, one hop past the untraced CDN.
+- Recipe: the app's `chains::chains` at moq `fcff8f5c96` (the newest pin the app builds
+  against; later moq renamed `moq-sock`), with the app's workaround reverted (`whole` reads
+  `Range::ALL` again), `RUST_LOG` passed to the daemons, and a `tracing_subscriber` installed
+  in the test so the CDN logs. Runs go one at a time under macOS `taskpolicy -c background`,
+  with no busy loops, at about 50 s each. `it never said "playing"` failed 2 of 269 runs.
+- The traced failure: A flushed both updates (`remove [0], add [ALL]`, then
+  `add [Absolute(0)..Absolute(K)]`) at once. The CDN decoded and applied both, and answered A
+  with range 1 starting at `K` and range 2 (`0..K`) starting at 0. It then forwarded only
+  `remove [1], add [Time(K)..]` and `remove [0]` upstream. It never asked B for anything
+  below `K`, and never sent A a drop for `0..K`. A's reader got the start at 0 and group `K`,
+  and waited at key 0.
+- Why only sometimes: as the chain starts, the publishing process's front moves the
+  broadcast from a remote route to its local one, and each relay below it (B, the CDN, A)
+  switches sources in turn (`Detach { source: 0, drain: false }`). In the CDN-traced failure,
+  the holder's subscription reached the CDN while the new source's copy still waited on its
+  TRACK_INFO. The CDN opened copies on both sources, then resumed onto the new one at group
+  `K` (`group read recovering ... closed short after the route moved`) and cancelled the old
+  one. In the traced passing run, the CDN never resumed this track: it asked B for
+  `[ALL, 0..K]` directly and relayed B's `SKIP` for `0..K`.
+- So the lost demand is history a reader adds below a resume point after the switch.
+  `rs/moq-net/src/model/resume.rs` promises a backfill from the newest route for it
+  ("Lowering that floor asks the newest route for them through a backfill"), yet none went
+  out. Suspects: `Reader::backfill` returning on `delivered.covers(lowered)` (the reader began
+  as a live join placed at `K` and reads ascending, so its delivered record may already cover
+  everything below `K`), and the early returns in `Reader::backfill_gaps`.
+- Ruled out by the traces: the subscriber's writer (every update flushed at once), the
+  publisher's decode and fold of updates, and Range ID bookkeeping.
+- Still not reproduced inside moq, at `fcff8f5c96` or at `334e78e31b`. Unit tests in
+  `resume.rs` covering this did ask the new route below `K`: a switch at `K` followed by an
+  edit adding `0..K`, a new copy pending its info while the reader joins, lite-07 copies whose
+  upstream answers the join, and the edit split as the publisher pins it. So did an
+  integration test with the publisher's relay gaining a cheaper route of the same identity
+  around the holder's subscribe, over 20 ms links. Some condition of the real run is still
+  missing.
 
-Guidance, once it reproduces: fix the root cause, never by retry, timer, or
-timeout. Suspects (none confirmed): `SubStream::edit` advancing `live` before the update is on
-the wire, the `deferred` re-read in the serve loop, and a `poll_flush` error dropping the
-buffered update (`rs/moq-net/src/lite/subscriber.rs`); `RequestServe` folding updates before
-the reply serves (`rs/moq-net/src/lite/publisher.rs`); and Range ID bookkeeping
-(`lite::LiveRanges`). Follow `REVIEW.md` -> State, keep the AGENTS.md cache rule, run
-`/verify-subscribe` if the cause is in update folding or range accounting, and fix `js/net`
-in the same PR if it shares the pattern. Name the culprit under the PR's `## Caused by`.
+Next step: rerun the recipe with tracing at each early return of `Reader::backfill` and
+`Reader::backfill_gaps` (the reader's resume point, its delivered runs, and `lowered`) until a
+failure says which return drops the backfill. That build ran 131 runs without a failure: the
+switch has to land while the holder's copy opens, so look for ways to widen that window, such
+as delaying the publishing process's local route. Then turn that path into a `resume.rs` test that fails without
+the fix.
+
+Guidance: fix the root cause, never by retry, timer, or timeout. Follow `REVIEW.md` -> State,
+keep the AGENTS.md cache rule (the CDN may answer from its copies only what it can prove B
+would), run `/verify-resume` (and `/verify-failover` if the switch itself changes), and fix
+`js/net` in the same PR if it shares the pattern. Name the culprit under the PR's
+`## Caused by`.
 
 Public API: none expected. Wire: none expected. If the fix needs a wire change, it goes in
 `moq-lite-07-wip` only, with its draft updated in the same PR, and the PR runs
