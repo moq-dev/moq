@@ -13,13 +13,24 @@ m1 holds this cycle's additive work: improvements and fixes that need no
 semver-breaking release, so each ships with the next cut or as a `release`
 patch when backported. m2 is the next breaking release: every change that
 would need one if it landed right after the cut. The
-[release cut](/quest/m3/release/cut.md) waits on m2, its m0 cut blockers, and
+[release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
 the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, and bug fixes in shipped code; m4 holds tests, tooling,
 benchmarks, optimizations, and features nobody waits on yet. m5 holds work
 gated on the outside world, or speculative work with no named consumer.
+
+Decided 2026-12-01 (maintainer, `/quest-plan` of
+[landing counts](/quest/m3/landing-counts/README.md)): ✅ anything in m0 blocks
+every release: the cut, a release-plz patch, and a backport (rejected: only the
+cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
+regression or flake that a Nightly batch or a release check finds is filed in
+m0, and a maintainer accepts it by deleting its quest with the decision
+recorded. Work that can only run after a release, such as archiving a mirror
+once a package publishes, joins m3 or waits under `## Parked`, so it never holds
+the release it waits on. `kixel.quest release` is to fail a candidate while
+`main`'s `quest/m0/` holds any quest (a kixel-ai/quest follow-up).
 
 Until the `0.22.0` cut (decided 2026-11-28, maintainer, /quest-run), m0 to m2
 focus on the lite-07 freeze and the cut. A quest joins or stays in m0 to m2
@@ -82,15 +93,16 @@ The next cut performs a re-split, and each cut that ends a cycle shifts the
 milestones (decided 2026-10-19, rule replaced 2026-11-05 and 2026-11-09). The
 [release cut](/quest/m3/release/cut.md) does both:
 
-- The next cut moves remaining release-execution quests to a release epic in
-  m0, where the on-demand additive and API cuts recur, and sorts m3's
-  other quests by kind: additive into m1, API breaks into m2, wire changes
+- The next cut moves remaining release-execution quests to m1's release
+  epic, where the on-demand additive and API cuts recur (decided 2026-12-01:
+  not m0, since anything in m0 blocks every release, and not m3, which the
+  wire cut requires whole), and sorts m3's other quests by kind: additive into m1, API breaks into m2, wire changes
   stay in m3. m4 keeps its quests as later work of higher priority, m5 starts
   empty as later work of lower priority, and today's m5 moves to m6, the
   deferred bucket. m1 is then additive work, m2 API breaks, and m3 wire
   changes.
 - Each later cut that ends a cycle moves remaining release-execution quests
-  to m0, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
+  to m1's release epic, sorts m4's quests by kind into m1, m2, and m3, moves m5's to m4, and
   leaves m5 empty and m6 the deferred bucket.
 
 Ordering holds the phases: m1 work ranks first, and while `phase` in

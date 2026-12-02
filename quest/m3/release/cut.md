@@ -97,7 +97,7 @@ release-plz has published every package it bumps (the API diff's baselines), a
 PR on `main` sets `phase` in `version.json` to `additive` (the cut PR keeps
 the old phase, so its API diff only reports its breaks) and performs the re-split the root
 [questline](/quest/README.md) describes. This epic's remaining publication and
-adoption quests move to a release epic in m0, m3's other quests sort by kind
+adoption quests move to m1's release epic, m3's other quests sort by kind
 into m1 (additive), m2 (API breaks) and m3 (wire changes), m4 stays, m5 moves
 to m6 with its `Required` and a new empty m5 requires the wire cut too, each
 milestone README's Goal and current Plan rule are rewritten for its new
@@ -109,8 +109,7 @@ quests waiting on it, and rewrites every link to a moved path. Each cut
 recurs as one of two quests, which keep their Goal, these recurrence
 paragraphs, and the cut gate template with its decision:
 
-- **The on-demand cut**, `/quest/m0/release/cut.md` in m0's release epic
-  (created if the cut moved nothing there): the next additive or API cut. It
+- **The on-demand cut**, `/quest/m1/release/cut.md` in m1's release epic: the next additive or API cut. It
   has no `Required` and a `## Waiting` item for the maintainer's instruction
   naming the cut and its kind. Any quest that waits only for the next
   publication requires it. Every cut's PR, the wire cut's included, removes
@@ -129,8 +128,13 @@ The wire cut lives in m4 because no quest requires one in a later milestone,
 so it sits in or after m3, the last milestone it waits on; m3 can't hold it,
 since a quest can't require the milestone that holds it. A milestone can't
 require the cut it holds either, so m4 stays open and the gate covers the
-milestones after it. The on-demand cut waits on no milestone, so it stays in
-m0, where its publication follow-ups live and anything can require it.
+milestones after it. The on-demand cut waits on no milestone. It lives in m1, with its
+publication follow-ups (decided 2026-12-01, [questline](/quest/README.md);
+rejected: m0, m3, m4). Not m0: anything in m0 blocks every release, so a cut
+there would block itself, and so would follow-ups that run after it. Not m3:
+the wire cut requires m3 whole, and a cut re-created there would never let it
+start. Not m4: nothing in m1 to m3 could require it. A quest that waits only
+for the next publication joins m1 or later so it can require it.
 
 Each run follows its kind:
 
@@ -141,7 +145,7 @@ Each run follows its kind:
   review](/quest/m3/release/api-review.md), the [feature
   review](/quest/m3/release/feature-review.md), the [Cargo feature
   review](/quest/m3/release/feature-flags.md), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m0's release
+  audit](/quest/m3/release/migrate-audit.md) in m1's release
   epic, each keeping
   its Goal and recurrence paragraph, scoped to what changed since the last
   breaking cut and requiring nothing, and add them to the cut's
@@ -149,7 +153,7 @@ Each run follows its kind:
 - **Wire**, which ends the cycle: finalize the cycle's wire version, then,
   once it merges into `release` and its packages are published, set `phase`
   back to `additive` on `main`, and shift the milestones: remaining
-  publication and adoption quests to m0, m4's quests other than the wire cut
+  publication and adoption quests to m1's release epic, m4's quests other than the wire cut
   by kind into m1, m2 and m3, m5's to m4, and m6 stays the deferred bucket.
   Rewrite the Goal and the current Plan rule of each milestone it moves (m4,
   m5, m6) to match, so no README keeps a rule from an older split.
