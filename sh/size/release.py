@@ -26,10 +26,9 @@ ARTIFACTS = [
 # Bare binaries, .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
 SHIPPING = (".tar.gz", ".zip", ".whl", ".aar", ".jar", ".a", ".lib")
 # moq-ffi's shared library for every target, deflated as the jar, AAR and wheel store it, so
-# one target's growth shows apart from the package that bundles several. Dart builds the two
-# Apple x86_64 targets the shared build lacks.
+# one target's growth shows apart from the package that bundles several.
 NATIVE = (".so", ".dylib", ".dll")
-NATIVE_ARTIFACTS = ["default-lib-*", "dart-lib-*"]
+NATIVE_ARTIFACTS = ["default-lib-*"]
 VERSION = re.compile(r"[-_]v?\d+\.\d+\.\d+")
 
 

@@ -937,8 +937,6 @@ impl<'de> serde::Deserialize<'de> for FetchGroup {
 /// Admit a one-shot HTTP read: the auth server sees the path, the raw query, the
 /// SNI on HTTPS, the dialed host, the peer, and any certificate. Only a grant that may
 /// subscribe counts as a request; the returned origin meters reads under its token.
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one fact per axum extractor the handlers pass through"
@@ -1010,8 +1008,6 @@ fn dialed_host(uri: &http::Uri, headers: &http::HeaderMap) -> Option<String> {
 }
 
 /// Serve the announced broadcasts for a given prefix.
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the admission needs"
@@ -1056,8 +1052,6 @@ async fn serve_announced(
 }
 
 /// Serve the given group for a given track
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the admission needs"

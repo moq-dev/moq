@@ -9,6 +9,12 @@ Native libraries are supplied through Dart Native Assets. Published releases
 download a checksum-verified library for the target platform. A checkout of the
 MoQ monorepo builds `rs/moq-ffi` locally instead.
 
+Apple platforms are arm64 only, and the hook fails any build that includes
+`x86_64`. Set `EXCLUDED_ARCHS = x86_64` on a Flutter macOS Runner target (its
+release build is universal by default), and build iOS simulator targets for the
+active arch only or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`. This
+holds for a pinned library and a monorepo checkout too.
+
 To supply your own build, point the hook at it from your application's
 `pubspec.yaml`:
 
