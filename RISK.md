@@ -56,10 +56,8 @@ a revert fully undoes it.
 
 ## Releases
 
-Kixel Quest's `kixel.quest release` check treats a pull request from one of
-these branches as a release. Kixel Quest's release-candidate checks, once
-moq adopts them ([moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), run moq's
-release checks on such a candidate before it lands.
+Kixel Quest's `kixel.quest release` check treats a pull request whose head
+is one of these branches as a release. The list names head branches, not
+paths, and does not change a pull request's tier.
 
 - `main` - a cut is this repository's pull request from `main` into `release` ([RELEASE.md](RELEASE.md))
-- `release-plz-*` - release-plz opens each crate release as a pull request into `release` from one of these branches
