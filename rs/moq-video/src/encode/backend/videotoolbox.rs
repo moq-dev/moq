@@ -59,7 +59,7 @@ use objc2_video_toolbox::{
 	kVTProfileLevel_HEVC_Main_AutoLevel,
 };
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
 use super::{Backend, Encoded, keyframe_nal};
 use crate::color::{Matrix, Primaries, Transfer};
 use crate::frame::Surface;
@@ -417,17 +417,23 @@ fn set_rate(session: &VTCompressionSession, bitrate: u64, burst: Duration) -> Re
 /// Set the quantizer floor, and the ceiling [`Config::qp`] asks for, where the
 /// session offers them, returning what took effect for [`Applied`].
 fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<String>, Error> {
-	let (min, max) = config.qp.resolve(default_min_qp(config.codec));
-	let floor_key = CFString::from_static_str(MIN_QP);
-	let floor = supports(session, &floor_key)?;
-	if floor {
-		set_number(session, &floor_key, min.into())?;
-	}
+	let default = default_min_qp(config.codec);
 	let ceiling_key = CFString::from_static_str(MAX_QP);
 	let ceiling = match config.qp.max {
 		Some(_) => Some(supports(session, &ceiling_key)?),
 		None => None,
 	};
+	// A ceiling the session cannot hold does not pull the floor down either: a
+	// lower floor alone spends more on calm scenes without sharpening anything.
+	let (min, max) = match ceiling {
+		Some(false) => (config.qp.min.unwrap_or(default), Qp::LIMIT),
+		None | Some(true) => config.qp.resolve(default),
+	};
+	let floor_key = CFString::from_static_str(MIN_QP);
+	let floor = supports(session, &floor_key)?;
+	if floor {
+		set_number(session, &floor_key, min.into())?;
+	}
 	if ceiling == Some(true) {
 		set_number(session, &ceiling_key, max.into())?;
 	}
@@ -704,7 +710,7 @@ mod tests {
 
 	/// The configured bounds reach the session, read back off it: unset keeps
 	/// the codec's tuned floor and sets no ceiling, and a ceiling below that
-	/// floor pulls it down.
+	/// floor pulls it down, unless the session cannot hold the ceiling.
 	#[test]
 	fn the_qp_bounds_reach_the_session() {
 		for (codec, default) in [(Codec::H264, 25), (Codec::H265, 23)] {
@@ -723,6 +729,13 @@ mod tests {
 				};
 				let encoder = VideoToolbox::new(&config).unwrap();
 				let controls = &encoder.applied.controls;
+				let ceiling_key = CFString::from_static_str(MAX_QP);
+				let held = supports(&encoder.session, &ceiling_key).unwrap();
+				// A ceiling the session cannot hold leaves the floor where it was.
+				let floor = match ceiling.is_some() && !held {
+					true => qp.min.unwrap_or(default),
+					false => floor,
+				};
 				let floor_key = CFString::from_static_str(MIN_QP);
 				match supports(&encoder.session, &floor_key).unwrap() {
 					true => assert_eq!(read_number(&encoder.session, &floor_key), floor, "{codec:?} {qp:?}"),
@@ -735,8 +748,7 @@ mod tests {
 				let Some(ceiling) = ceiling else {
 					continue;
 				};
-				let ceiling_key = CFString::from_static_str(MAX_QP);
-				match supports(&encoder.session, &ceiling_key).unwrap() {
+				match held {
 					true => {
 						assert_eq!(read_number(&encoder.session, &ceiling_key), ceiling, "{codec:?} {qp:?}");
 						assert!(

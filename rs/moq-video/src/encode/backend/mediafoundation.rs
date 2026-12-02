@@ -172,7 +172,7 @@ impl MediaFoundation {
 		let codec_api = transform
 			.cast::<ICodecAPI>()
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
-		let rate = Rate::probe(&codec_api, config.qp);
+		let rate = Rate::probe(&codec_api, config.qp)?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -919,19 +919,77 @@ enum Mode {
 impl Rate {
 	/// Read what the MFT advertises, and settle the quantizer bounds `qp` asks
 	/// for against it; nothing is set until the stream starts.
-	fn probe(codec_api: &ICodecAPI, qp: Qp) -> Self {
+	///
+	/// Fails with [`Error::UnsupportedConfig`] when a bound falls outside the
+	/// range the MFT advertises for it, so [`Backend::Auto`](crate::encode::Backend::Auto)
+	/// can try another backend rather than end the stream on its first frame.
+	fn probe(codec_api: &ICodecAPI, qp: Qp) -> Result<Self, Error> {
 		let capped = rate_modes(codec_api).contains(&(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
-		let (min, max) = qp.resolve(MIN_QP);
-		Self {
-			mode: if capped { Mode::Capped } else { Mode::Constant },
-			floor: supports(codec_api, &CODECAPI_AVEncVideoMinQP).then_some(min),
-			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
-			ceiling: match qp.max {
-				None => Ceiling::Unset,
-				Some(_) if supports(codec_api, &CODECAPI_AVEncVideoMaxQP) => Ceiling::Set(max),
-				Some(_) => Ceiling::Unsupported,
-			},
+		let ceiling = match qp.max {
+			None => Ceiling::Unset,
+			Some(_) if supports(codec_api, &CODECAPI_AVEncVideoMaxQP) => Ceiling::Set(qp.resolve(MIN_QP).1),
+			Some(_) => Ceiling::Unsupported,
+		};
+		// A ceiling the MFT cannot hold does not pull the floor down either: a
+		// lower floor alone spends more on calm scenes without sharpening anything.
+		let min = match ceiling {
+			Ceiling::Unsupported => qp.min.unwrap_or(MIN_QP),
+			Ceiling::Set(_) | Ceiling::Unset => qp.resolve(MIN_QP).0,
+		};
+		let floor = supports(codec_api, &CODECAPI_AVEncVideoMinQP).then_some(min);
+		if let Some(floor) = floor {
+			check_range(codec_api, &CODECAPI_AVEncVideoMinQP, floor, "floor")?;
 		}
+		if let Ceiling::Set(ceiling) = ceiling {
+			check_range(codec_api, &CODECAPI_AVEncVideoMaxQP, ceiling, "ceiling")?;
+		}
+		Ok(Self {
+			mode: if capped { Mode::Capped } else { Mode::Constant },
+			floor,
+			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+			ceiling,
+		})
+	}
+}
+
+/// Refuses a quantizer `bound` outside the range the MFT advertises for `api`.
+/// An MFT that advertises no range (the method is optional) takes any.
+fn check_range(codec_api: &ICodecAPI, api: &GUID, bound: u8, what: &str) -> Result<(), Error> {
+	match parameter_range(codec_api, api) {
+		Some(range) if !range.contains(&u32::from(bound)) => Err(Error::UnsupportedConfig(format!(
+			"a QP {what} of {bound}, outside the {}-{} the Media Foundation encoder accepts",
+			range.start(),
+			range.end()
+		))),
+		_ => Ok(()),
+	}
+}
+
+/// The range the MFT advertises for `api`, or `None` when it advertises none
+/// or not as integers.
+fn parameter_range(codec_api: &ICodecAPI, api: &GUID) -> Option<std::ops::RangeInclusive<u32>> {
+	let mut min = VARIANT::default();
+	let mut max = VARIANT::default();
+	let mut step = VARIANT::default();
+	let listed = unsafe { codec_api.GetParameterRange(api, &mut min, &mut max, &mut step) }.is_ok();
+	let range = match (listed, variant_value(&min), variant_value(&max)) {
+		(true, Some(min), Some(max)) => Some(min..=max),
+		_ => None,
+	};
+	// Clearing an integer frees nothing, so a failure leaks nothing either.
+	for value in [&mut min, &mut max, &mut step] {
+		let _ = unsafe { VariantClear(value) };
+	}
+	range
+}
+
+/// An integer VARIANT's value, or `None` for another type or a negative one.
+fn variant_value(value: &VARIANT) -> Option<u32> {
+	let inner = unsafe { &value.Anonymous.Anonymous };
+	match inner.vt {
+		VT_UI4 => Some(unsafe { inner.Anonymous.ulVal }),
+		VT_I4 => u32::try_from(unsafe { inner.Anonymous.lVal }).ok(),
+		_ => None,
 	}
 }
 
@@ -978,12 +1036,7 @@ fn rate_modes(codec_api: &ICodecAPI) -> Vec<u32> {
 	let modes = entries
 		.iter_mut()
 		.filter_map(|value| {
-			let inner = unsafe { &value.Anonymous.Anonymous };
-			let mode = match inner.vt {
-				VT_UI4 => Some(unsafe { inner.Anonymous.ulVal }),
-				VT_I4 => u32::try_from(unsafe { inner.Anonymous.lVal }).ok(),
-				_ => None,
-			};
+			let mode = variant_value(value);
 			// Clearing an integer frees nothing, so a failure leaks nothing either.
 			let _ = unsafe { VariantClear(value) };
 			mode
@@ -1135,7 +1188,7 @@ mod tests {
 	fn advertised(codec: Codec) -> Option<Rate> {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?, Qp::default()))
+		Rate::probe(&transform.cast::<ICodecAPI>().ok()?, Qp::default()).ok()
 	}
 
 	/// A still, detailed picture's periodic keyframe is held to a few frames of

@@ -173,9 +173,10 @@ impl Applied {
 /// frames clears.
 ///
 /// [`Encoder::new`] refuses a bound above 51 or a floor above the ceiling. A
-/// ceiling below the backend's own floor lowers that floor to it. [`Applied`]'s
-/// controls name the bounds that took effect, and a backend that can only ask
-/// for them says so there.
+/// ceiling below the backend's own floor lowers that floor to it, unless the
+/// backend cannot hold the ceiling, in which case the floor stays where it
+/// was. [`Applied`]'s controls name the bounds that took effect, and a backend
+/// that can only ask for them says so there.
 ///
 /// Each backend applies them through its own control:
 ///
@@ -187,7 +188,8 @@ impl Applied {
 ///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
 ///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
 /// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
-///   where the encoder supports them.
+///   where the encoder supports them. A bound outside the range the encoder
+///   advertises fails at open.
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
 /// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
