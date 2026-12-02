@@ -1085,18 +1085,52 @@ mod tests {
 			}
 		};
 		let controls = encoder.applied().controls;
-		// Only a read-back value or a missing control counts; a refused or
-		// unconfirmed bound did not reach the driver.
 		for name in ["floor", "ceiling"] {
-			let prefix = format!("QP {name} ");
-			let absent = format!("no QP {name}");
-			let reached = controls.split(", ").any(|part| {
-				part == absent
-					|| part
-						.strip_prefix(&prefix)
-						.is_some_and(|took| took.parse::<i32>().is_ok())
-			});
-			assert!(reached, "{name}: {controls}");
+			assert!(reached(&controls, name), "{name}: {controls}");
+		}
+	}
+
+	/// Whether the report `controls` says the QP bound `name` reached the
+	/// driver: only a read-back value or a missing control counts, and a
+	/// refused or unconfirmed bound did not reach it.
+	fn reached(controls: &str, name: &str) -> bool {
+		let prefix = format!("QP {name} ");
+		let absent = format!("no QP {name}");
+		controls.split([',', ';']).map(str::trim).any(|part| {
+			part == absent
+				|| part
+					.strip_prefix(&prefix)
+					.is_some_and(|took| took.parse::<i32>().is_ok())
+		})
+	}
+
+	/// The report check accepts the strings [`set_qp`] and
+	/// [`Backend::applied`] write for a bound that reached the driver, with or
+	/// without the trailing note, and turns down the rest.
+	#[test]
+	fn the_qp_report_names_what_reached_the_driver() {
+		const NOTE: &str = "; frame reordering and queue depth left to the driver";
+		for tail in ["", NOTE] {
+			let report = |qp: &str| format!("CBR{qp}{tail}");
+			let read_back = report(", QP floor 26, QP ceiling 34");
+			assert!(reached(&read_back, "floor"), "{read_back}");
+			assert!(reached(&read_back, "ceiling"), "{read_back}");
+
+			let missing = report(", QP floor 26, no QP ceiling");
+			assert!(reached(&missing, "floor"), "{missing}");
+			assert!(reached(&missing, "ceiling"), "{missing}");
+
+			let refused = report(", QP floor 26, QP ceiling 34 refused");
+			assert!(reached(&refused, "floor"), "{refused}");
+			assert!(!reached(&refused, "ceiling"), "{refused}");
+
+			let unconfirmed = report(", QP floor 26 unconfirmed, QP ceiling 34");
+			assert!(!reached(&unconfirmed, "floor"), "{unconfirmed}");
+			assert!(reached(&unconfirmed, "ceiling"), "{unconfirmed}");
+
+			let unset = report("");
+			assert!(!reached(&unset, "floor"), "{unset}");
+			assert!(!reached(&unset, "ceiling"), "{unset}");
 		}
 	}
 
