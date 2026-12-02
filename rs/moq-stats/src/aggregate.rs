@@ -19,7 +19,7 @@ use moq_net::track::Resolving;
 use moq_net::{Identity, Path, broadcast, origin};
 
 use crate::{
-	Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
 	parse_bucket_track, parse_node_path, prefix_track, presence_track, totals_track,
 };
 
@@ -376,7 +376,6 @@ impl Mergeable for Presence {
 			|| self.received_bytes < prev.received_bytes
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
-			|| self.routes_refused < prev.routes_refused
 			|| self.routes.regressed(&prev.routes)
 	}
 }
@@ -448,10 +447,12 @@ impl Mergeable for Usage {
 		acc.add(other);
 	}
 
+	/// A departed node holds nothing announced.
 	fn retire(self) -> Self {
 		Self {
 			publisher: self.publisher.retire(),
 			subscriber: self.subscriber.retire(),
+			announced: Announced::default(),
 		}
 	}
 
@@ -459,6 +460,7 @@ impl Mergeable for Usage {
 		Self {
 			publisher: self.publisher.reopen(&next.publisher),
 			subscriber: self.subscriber.reopen(&next.subscriber),
+			announced: Announced::default(),
 		}
 	}
 
@@ -1232,6 +1234,7 @@ fn subscribing<F: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -1241,7 +1244,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -1400,7 +1403,9 @@ mod tests {
 		let consumer = egress.request(path, None).await.expect("resolve");
 		let mut sub = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 
-		let group = track.append_group(Timestamp::ZERO, vec![0u8; bytes]).unwrap();
+		let group = track
+			.append_group(Frame::new(Timestamp::ZERO, vec![0u8; bytes]))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = sub.recv_group().await.unwrap().unwrap();
 		while group.read_frame().await.unwrap().is_some() {}
@@ -1525,7 +1530,10 @@ mod tests {
 		/// parse, so the subscription errors while the broadcast stays announced.
 		fn fail_traffic(&mut self) {
 			let at = next_stamp(&self.track);
-			let group = self.track.append_group(at, b"not json".to_vec()).expect("append group");
+			let group = self
+				.track
+				.append_group(Frame::new(at, b"not json".to_vec()))
+				.expect("append group");
 			group.finish().expect("close group");
 		}
 	}
@@ -2712,6 +2720,35 @@ mod tests {
 			frame[""].children["other"].publisher.bytes, 3,
 			"the new identity's child"
 		);
+	}
+
+	#[test]
+	fn a_path_announced_on_two_nodes_reads_its_earliest_start() {
+		let (mut merged, key) = hand_merged::<Usage>();
+		let usage = |since| {
+			let mut usage = Usage::default();
+			usage.subscriber.announces_started = 1;
+			usage.announced.subscriber = Some(since);
+			usage
+		};
+		let path = Path::from_static(".stats/node/b");
+		merged.apply_announce(&moq_net::fuzz::announce(path.as_str(), 0), "b".parse().unwrap(), true);
+		let second = (path, "b".parse().unwrap());
+		merged
+			.nodes
+			.get_mut(&key)
+			.unwrap()
+			.observe(BTreeMap::from([("live".to_string(), usage(2_000))]));
+		merged
+			.nodes
+			.get_mut(&second)
+			.unwrap()
+			.observe(BTreeMap::from([("live".to_string(), usage(1_000))]));
+		assert_eq!(merged.merged()["live"].announced.subscriber, Some(1_000));
+
+		// The earlier node leaves: its start goes with it.
+		merged.nodes.get_mut(&second).unwrap().depart();
+		assert_eq!(merged.merged()["live"].announced.subscriber, Some(2_000));
 	}
 
 	#[test]

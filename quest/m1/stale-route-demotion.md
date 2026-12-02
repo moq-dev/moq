@@ -2,7 +2,7 @@
 
 ## Goal
 
-A session whose keep-alive liveness turns `Stale` automatically demotes its
+A session whose liveness turns `Stale` automatically demotes its
 routes using the existing reversible `draining` rank, and restores them when
 the session returns to `Live`, without closing the session or changing the
 wire protocol or `moq-auth`.
@@ -16,12 +16,35 @@ wire protocol or `moq-auth`.
   (mirrored on `@moq/net`'s `RouteInfo`), so downstream callers can ignore a
   stalled-only peer or surface draining routes in status without per-session
   liveness plumbing.
-- `moq_tokio::quic::Config` (`[quic]`) and `moq-relay`'s `[limits.peer.quic]`
-  expose `keep_alive` (`soft`, `hard`) configuration so relays and embedders
-  can enable probing on peer and dialed links without forcing it onto local
-  client sessions.
+- Every session that can probe demotes its routes when stale, publishers and
+  local clients included; a demoted route still serves when it is the only
+  one. `moq-relay`'s `[limits.peer.quic] ping_interval` tightens the probe,
+  and so the stale threshold, on peer and dialed links only.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, `/quest-run` after `/quest-advice`; reverses
+the 2026-11-26 choice not to force probing on local clients):
+
+- ✅ Route demotion applies to every session that can probe, publishers and
+  local clients included, and a demoted route still serves when it is the
+  only one (rejected: probing only peer and dialed links, opted in through
+  `keep_alive` config). Liveness comes from liveness knobs
+  ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), which derives `Stale` from `idle_timeout` and
+  `ping_interval` for every session that can probe (QUIC, and QMux drafts 01
+  and later with an idle timeout or PING interval; never `qmux-00`) and deletes the soft/hard keep-alive
+  surface.
+- ✅ This quest builds on that one:
+  [moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) rebases on it,
+  reverts its keep-alive half (`[quic] keep_alive_soft`/`keep_alive_hard`,
+  `[limits.peer.quic] keep_alive_soft`/`keep_alive_hard`,
+  `quic::keep_alive()`, `Resolved::keep_alive`,
+  `Resolved::qmux_idle_timeout()`, `server::Request::with_keep_alive`, the
+  relay's startup cross-checks, the raised QMux idle timeout and WebSocket
+  heartbeat, and the unprobed qmux-00 path), and adds `moq-relay`'s
+  `[limits.peer.quic] ping_interval`, feeding `kuic::Limits.ping_interval`
+  on accepted peer sessions (`limits::Quic::limits`) and dialed links
+  (`limits::Quic::dial`). The drill sets `ping_interval = "500ms"`.
 
 Decided 2026-11-26 (maintainer, /quest-plan via kixel-ai/kixel.ai):
 
@@ -50,10 +73,8 @@ Decided 2026-11-26 (maintainer, /quest-plan via kixel-ai/kixel.ai):
 - ✅ Expose `pub fn draining(&self) -> bool` on `moq_net::origin::RouteInfo`
   and its `@moq/net` `RouteInfo` counterpart per Cross-Package Sync (rejected:
   keeping `RouteInfo.draining` crate-private).
-- ✅ Expose `keep_alive` (`soft`, `hard`) config on `moq_tokio::quic::Config`
-  (`[quic]`) and `moq-relay`'s `[limits.peer.quic]` (rejected: LAN-only
-  config; forcing probing on all `[quic]` sessions including local clients;
-  smuggling `keep_alive` into `moq-auth::Grant`).
+- Superseded 2026-12-01 (above): exposing `keep_alive` (`soft`, `hard`)
+  config on `moq_tokio::quic::Config` and `moq-relay`'s `[limits.peer.quic]`.
 - ✅ m1, since all changes are additive.
 
 Guidance:
@@ -82,18 +103,14 @@ Guidance:
   `draining_is_invisible_to_readers`), while keeping wire forwarding unchanged
   for older protocols (`lite-05/06` and `moq-transport` still advertise real
   cost without a draining flag; only `lite-07` carries `DRAINING`).
-- `moq-tokio` and `moq-relay` config: `moq_tokio::quic::Config`
-  (`rs/moq-tokio/src/quic.rs`) already has `ping_interval: Option<cli::Duration>`
-  for the single-duration NAT-binding ping interval (`--quic-ping-interval`).
-  Name the new `soft`/`hard` probing config `keep_alive` so it coexists cleanly
-  with `quic.ping_interval`, align its option shape with
-  [Session keep-alive](https://github.com/moq-dev/moq/pull/9698), and mirror it on `moq-relay`'s
-  `[limits.peer.quic]` (`rs/moq-relay/src/limits.rs` and `settings.rs`) so
-  peer and dialed links can enable probing without touching local clients.
+- `moq-relay` config: add `ping_interval` to `[limits.peer.quic]`
+  (`rs/moq-relay/src/limits.rs` `Quic`, its `limits()` and `dial()`), unset by
+  default so peer links probe at the `[quic]` cadence, and document it in
+  `doc/bin/relay/config.md`.
 - Test multi-hop `lite-07` demotion, recovery to `Live`, and coexistence with
   GOAWAY; `lite-05/06` and `moq-transport` route re-ranking and recovery;
   `origin.routes()` observing `RouteInfo::draining()` transitions in Rust and
-  JS; and `moq-relay` config merging and drill coverage for peer-link probing.
+  JS; and `moq-relay` config merging and drill coverage for peer-link probing with `ping_interval = "500ms"`.
 
 ## Related
 

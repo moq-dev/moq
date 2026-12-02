@@ -18,8 +18,8 @@ use std::{ops::Range, task::Poll, time::Duration};
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
 	cache,
+	clock::{Deadline, Instant},
 	ledger::{Ledger, RUN_OVERHEAD},
-	time::{Deadline, Instant},
 	track,
 };
 
@@ -267,14 +267,14 @@ impl Drop for Reading {
 
 /// Waits out a subscription's tail: until the owed streams are accounted for, or the grace.
 pub(crate) struct Settle {
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	tail: kio::Consumer<Tail>,
 	grace: Deadline,
 }
 
 impl Settle {
 	/// Start waiting on `tail`, giving up on missing streams after its grace.
-	pub fn new(runtime: &crate::time::Deadlines, tail: kio::Consumer<Tail>) -> Self {
+	pub fn new(runtime: &crate::clock::Deadlines, tail: kio::Consumer<Tail>) -> Self {
 		let grace = tail.read().ledger.grace();
 		Self {
 			runtime: runtime.clone(),
@@ -318,7 +318,7 @@ mod tests {
 	/// its group, or the END_OF_TRACK it carries, still belongs to the track.
 	#[kio::test]
 	async fn the_grace_waits_for_a_stream_being_read() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -337,7 +337,7 @@ mod tests {
 	/// A proven tail waits for what it owes however long that takes, and settles once it has it.
 	#[kio::test]
 	async fn a_proven_tail_waits_out_no_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::proven());
 		if let Ok(mut tail) = tail.write() {
 			tail.set_grace(GRACE);
@@ -391,7 +391,7 @@ mod tests {
 	/// A stream that outlives the grace still reaches `complete` once it finishes.
 	#[kio::test]
 	async fn completion_is_judged_after_the_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -412,7 +412,7 @@ mod tests {
 	/// A stream parked on another one does not hold the end open.
 	#[kio::test]
 	async fn a_parked_stream_does_not_hold_the_end() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let mut reading = Reading::open(&tail, None, runtime.now());
 		reading.park();
@@ -425,13 +425,12 @@ mod tests {
 		assert_eq!(tail.read().active, 0);
 	}
 
-	/// A copy with no max age and a subscription with no max delay never ages a gap out, so a
-	/// publisher's alternating single-group drops bill the pool instead, and the oldest gaps
-	/// fold once it is short of room.
+	/// A publisher's alternating single-group drops, all within the grace, bill the pool, and
+	/// the oldest gaps fold once it is short of room.
 	#[kio::test]
 	async fn drops_are_billed_and_fold_under_pressure() {
 		const DROPS: u64 = 1000;
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let capacity = 64 * RUN_OVERHEAD;
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
 		let broadcast = crate::broadcast::Info {
@@ -443,7 +442,11 @@ mod tests {
 
 		let mut tail = Tail::default();
 		tail.follow(&track, Duration::MAX);
-		assert_eq!(tail.ledger.grace(), Duration::MAX, "nothing ever ages a gap out");
+		assert_eq!(
+			tail.ledger.grace(),
+			crate::ledger::GRACE,
+			"an unbounded budget still ages a gap out"
+		);
 		let now = runtime.now();
 		for drop in 0..DROPS {
 			tail.account(2 * drop..2 * drop + 1, now);
@@ -467,7 +470,7 @@ mod tests {
 	/// Without pressure nothing folds early: the pool bills the gaps and keeps them.
 	#[kio::test]
 	async fn drops_are_kept_while_the_pool_has_room() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let pool = cache::Pool::unbounded();
 		let broadcast = crate::broadcast::Info {
 			pool: pool.clone(),

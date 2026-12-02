@@ -4,7 +4,7 @@ import type { RouteOptions, Routes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type * as Path from "../path.ts";
 import type { Goaway } from "./goaway.ts";
-import type { Liveness } from "./keep_alive.ts";
+import type { Liveness } from "./liveness.ts";
 import type { Probe, Stats } from "./stats.ts";
 import type { Transport } from "./transport.ts";
 
@@ -32,9 +32,10 @@ export interface Session {
 	readonly probe: Getter<Probe>;
 
 	/**
-	 * Whether the peer was heard within the `keepAlive` connect option's `soft` limit, or
-	 * undefined when the session runs without one. Turns `stale` once `soft` passes unheard,
-	 * `live` again on the peer's next frame, and the session closes if `hard` passes too.
+	 * Whether the peer was heard within twice the transport's probe interval, or undefined on a
+	 * transport that can't probe its peer: WebTransport, which has no ping, and qmux-00. The
+	 * WebSocket transport probes a peer unheard for 3/10 of its idle timeout, turns `stale` after
+	 * two of those, and `live` again on the peer's next frame; only the idle timeout closes it.
 	 */
 	readonly liveness: Getter<Liveness> | undefined;
 
@@ -98,7 +99,7 @@ export interface Session {
 	readonly draining: GetPromise<Goaway>;
 
 	/**
-	 * Settles when the session closes: `null` for a clean close, an `Error.Session` when the
+	 * Settles when the session closes: `null` for a clean close, an `Errors.Session` when the
 	 * peer closed with a code (e.g. `SessionCode.Unauthorized` for an auth rejection), or the
 	 * transport's own failure. Never rejects.
 	 */

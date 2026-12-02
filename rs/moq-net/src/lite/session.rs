@@ -95,7 +95,7 @@ impl SetupAccept {
 				}
 				Poll::Ready(Ok(kind)) => kind,
 				Poll::Ready(Err(
-					Error::Cancel
+					Error::Stream(crate::StreamError::Cancel)
 					| Error::Stream(_)
 					| Error::Remote(_)
 					| Error::Transport(_)
@@ -166,7 +166,7 @@ pub struct AcceptedSetup {
 /// Everything one moq-lite session needs to start.
 pub struct Config {
 	/// The runtime that arms the session's timers.
-	pub runtime: crate::time::Deadlines,
+	pub runtime: crate::clock::Deadlines,
 
 	/// Where the session's control traffic is counted, even with neither origin set.
 	pub stats: crate::stats::Session,
@@ -478,7 +478,7 @@ impl Driver {
 	/// Close the transport over the protocol's result `res`, which ends the session.
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
 		self.auth.handle.close(match &res {
-			Ok(()) => Error::Cancel,
+			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
 		});
 		match &res {
@@ -496,7 +496,11 @@ impl Driver {
 			}
 			_ => {
 				tracing::info!("session closed");
-				self.session.abort(&Error::Cancel, SessionError::Cancel.to_code(), "");
+				self.session.abort(
+					&Error::Stream(crate::StreamError::Cancel),
+					SessionError::Cancel.to_code(),
+					"",
+				);
 			}
 		}
 		self.ended = Some(res.clone());
@@ -549,14 +553,14 @@ impl Driver {
 impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped without finishing: release anything still waiting on a token.
-		self.auth.handle.close(Error::Cancel);
+		self.auth.handle.close(Error::Stream(crate::StreamError::Cancel));
 	}
 }
 
 /// Opens one AUTH stream per token this side presents.
 struct Present {
 	stats: crate::stats::Session,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
@@ -604,7 +608,7 @@ impl Present {
 /// side ends it.
 struct PresentToken {
 	stats: crate::stats::Session,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
@@ -629,7 +633,7 @@ enum PresentState {
 	/// Refused for a reason that may pass, or its stream lost: present it again once the
 	/// deadline fires.
 	Retry {
-		deadline: crate::time::Deadline,
+		deadline: crate::clock::Deadline,
 		answered: bool,
 	},
 	Done,
@@ -647,14 +651,16 @@ impl kio::Task for PresentToken {
 					| PresentState::Run { answered: true, .. }
 					| PresentState::Retry { answered: true, .. }
 			);
+			// The transport evicting the stream here under receive pressure is no reply at all.
+			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
-				stream.writer.abort(&Error::Cancel);
+				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
 			let err = match err {
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered => Error::Unsupported,
+				Error::Stream(_) if !answered && !evicted => Error::Unsupported,
 				// A malformed reply, truncated ones included, is the peer breaking the session
 				// protocol, not refusing a token.
 				err => crate::auth::protocol_error(err),
@@ -662,13 +668,17 @@ impl kio::Task for PresentToken {
 			if let Some(delay) = self.handle.retry(self.id, &err) {
 				tracing::debug!(%err, ?delay, "auth token presenting again");
 				self.state = PresentState::Retry {
-					deadline: crate::time::Deadline::after(&self.runtime, delay),
+					deadline: crate::clock::Deadline::after(&self.runtime, delay),
 					answered,
 				};
 				continue;
 			}
 			match &err {
-				Error::Cancel | Error::Unsupported | Error::Transport(_) | Error::IdleTimeout | Error::Session(_) => {
+				Error::Stream(crate::StreamError::Cancel)
+				| Error::Unsupported
+				| Error::Transport(_)
+				| Error::IdleTimeout
+				| Error::Session(_) => {
 					tracing::debug!(%err, "auth token ended")
 				}
 				err => tracing::warn!(%err, "auth token ended"),
@@ -716,19 +726,22 @@ impl PresentToken {
 					}
 					// Withdrawn: closing the stream is what tells the peer.
 					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Cancel);
+						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
 					let reply = match ready!(stream.reader.poll_decode_maybe::<super::AuthReply>(waiter)) {
 						Ok(Some(reply)) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => return Poll::Ready(Error::Cancel),
+						Ok(None) if *answered => {
+							self.handle.finished(self.id);
+							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
+						}
 						Ok(None) => return Poll::Ready(Error::Unsupported),
 						Err(err) => return Poll::Ready(err),
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = self.runtime.now();
+							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
 							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
@@ -768,7 +781,7 @@ impl PresentToken {
 				}
 				PresentState::Retry { deadline, answered } => {
 					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Cancel);
+						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
 					ready!(deadline.poll(waiter));
 					let answered = *answered;
@@ -778,7 +791,7 @@ impl PresentToken {
 					};
 					self.state = PresentState::Open { token, answered };
 				}
-				PresentState::Done => return Poll::Ready(Error::Cancel),
+				PresentState::Done => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			}
 		}
 	}
@@ -794,7 +807,7 @@ fn poll_session_stream(stream: &mut Stream<Transport, Version>, waiter: &kio::Wa
 		ready!(budget.poll_yield(waiter));
 		match ready!(stream.reader.poll_decode_maybe::<SessionInfo>(waiter)) {
 			Ok(Some(_info)) => {}
-			Ok(None) => return Poll::Ready(Error::Cancel),
+			Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			Err(err) => return Poll::Ready(err),
 		}
 	}
@@ -991,7 +1004,7 @@ mod tests {
 		let log = transport.log.clone();
 
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1037,7 +1050,7 @@ mod tests {
 	async fn present_on_shared_handle(transport: ScriptedSession) -> crate::auth::Credential {
 		let handle = crate::auth::Handle::new();
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1085,6 +1098,23 @@ mod tests {
 		);
 	}
 
+	/// A token whose stream the transport evicts here before any reply was not refused: the
+	/// peer never answered, so it is presented again rather than ended as unsupported.
+	#[kio::test]
+	async fn a_locally_evicted_stream_is_presented_again() {
+		let transport = ScriptedSession::per_stream(Vec::new());
+		transport.close(crate::lite::test_transport::Close::Evicted);
+		let log = transport.log.clone();
+		let token = present_on_shared_handle(transport).await;
+
+		let writes = log.writes.lock().unwrap().clone();
+		assert!(writes.windows(5).filter(|window| *window == b"token").count() > 1);
+		assert!(
+			futures::FutureExt::now_or_never(token.closed()).is_none(),
+			"an eviction ended the token"
+		);
+	}
+
 	/// A retry's stream that ends before its reply is lost, not a peer without AUTH: the
 	/// peer already answered the token, so it is presented again, backing off from the
 	/// refusal's delay: at 0s, 1s, and 3s.
@@ -1118,7 +1148,7 @@ mod tests {
 			let transport = ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![script]);
 			let log = transport.log.clone();
 			let start = start(Config {
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				client: false,
 				limits: Default::default(),
@@ -1206,7 +1236,7 @@ mod tests {
 	async fn assert_session_closes(transport: ScriptedSession, our_setup: Setup) {
 		let log = transport.log.clone();
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1279,7 +1309,7 @@ mod tests {
 					.with_incoming_unis(vec![first.clone(), first]);
 				let log = session.log.clone();
 				let mut started = start(Config {
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
 					setup_stream: None,
@@ -1335,7 +1365,7 @@ mod tests {
 					crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![setup]);
 				let log = session.log.clone();
 				let mut started = start(Config {
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
 					setup_stream: None,
@@ -1369,7 +1399,7 @@ mod tests {
 		peer_setup: Option<AcceptedSetup>,
 	) -> SessionStart {
 		start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client,
 			session: crate::driver::Transport::new(transport.clone()),

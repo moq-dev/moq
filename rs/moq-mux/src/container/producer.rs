@@ -239,10 +239,10 @@ impl Streamed {
 		}
 	}
 
-	/// Abort the frame and its group with `err`.
-	pub fn abort(self, err: moq_net::Error) {
+	/// Give up the frame and its group; see [`moq_net::group::Producer::abort`].
+	pub fn abort(self) {
 		if let Payload::Written(writer) = self.payload {
-			let _ = writer.abort(err);
+			writer.abort();
 		}
 	}
 }
@@ -1154,7 +1154,9 @@ where
 				// A group that fails to close fails with the cause, rather than staying open for the
 				// next write to continue. The one before it was whole.
 				self.buffer.clear();
-				self.drop_group(err.reason());
+				if let Some(group) = self.take_group() {
+					group.abort();
+				}
 				return Err(err);
 			}
 		};
@@ -1168,18 +1170,14 @@ where
 		Ok(closing)
 	}
 
-	/// Take the open group, aborting it with `err`, and finish the whole one waiting on it at its
-	/// own End.
-	fn drop_group(&mut self, err: moq_net::Error) {
-		let Some(Open { created, previous, .. }) = self.group.take() else {
-			return;
-		};
+	/// Take the open group, for the caller to give up, and finish the whole one waiting on it
+	/// at its own End.
+	fn take_group(&mut self) -> Option<moq_net::group::Producer> {
+		let Open { created, previous, .. } = self.group.take()?;
 		if let Some(previous) = previous {
 			let _ = self.finish_closing(previous, None);
 		}
-		if let Some(group) = created {
-			let _ = group.abort(err);
-		}
+		created
 	}
 
 	/// Flush the buffer into the open group and finish it, raising the live edge to `reached`. With
@@ -1538,8 +1536,10 @@ where
 	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		self.drop_group(err.clone());
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.take_group();
 		let _ = self.inner.abort(err);
+		drop(group);
 	}
 
 	/// Create a consumer for this track.
@@ -1768,7 +1768,7 @@ mod tests {
 			producer.write(frame(ms * 1000, keyframe)).unwrap();
 		}
 		let mut group = reader.recv_group().await.unwrap().expect("the first group");
-		producer.abort(moq_net::Error::Cancel);
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 		while group.read_frame().await.unwrap().is_some() {}
 		let end = moq_net::Timestamp::from_millis(100)
@@ -3160,18 +3160,21 @@ mod tests {
 	/// the copy then refuses, as the relay's subscription does.
 	fn copy(groups: &[Published], order: impl IntoIterator<Item = usize>) -> moq_net::Result<()> {
 		let copy = track_producer("copy", hang::container::track_info(hang::catalog::PRIORITY.video));
+		// Out of order, so through a fill handler, as a relay's copy takes what arrives.
+		let requests = copy.requests();
 		for index in order {
 			let (start, frames, end) = &groups[index];
 			let (first, rest) = frames.split_first().expect("a group holds its first frame");
-			let mut group = copy.create_group(first.timestamp, first.payload.clone())?;
+			let mut group =
+				requests.create_group(moq_net::frame::Frame::new(first.timestamp, first.payload.clone()))?;
 			assert_eq!(group.start, *start, "a group is keyed by its first frame");
 			for frame in rest {
-				group.write_frame(frame.timestamp, frame.payload.clone())?;
+				group.write_frame(moq_net::frame::Frame::new(frame.timestamp, frame.payload.clone()))?;
 			}
 			match end {
 				Some(end) => {
 					group.finish_at(*end)?;
-					copy.skip_groups(start + 1..*end);
+					requests.skip_groups(start + 1..*end);
 				}
 				None => drop(group.finish()?),
 			}

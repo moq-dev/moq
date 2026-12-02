@@ -48,7 +48,7 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::Error::NotFound) unless the bucket is
+	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
 	/// listed.
 	#[cfg(test)]
 	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
@@ -140,6 +140,7 @@ impl BucketConsumer {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -149,7 +150,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -214,10 +215,10 @@ mod tests {
 		async fn write(&mut self, bytes: usize) {
 			let group = self
 				.track
-				.append_group(
+				.append_group(Frame::new(
 					Timestamp::from_millis(self.track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 					vec![0u8; bytes],
-				)
+				))
 				.unwrap();
 			group.finish().unwrap();
 			let mut group = self.sub.recv_group().await.unwrap().unwrap();

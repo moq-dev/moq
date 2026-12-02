@@ -7,7 +7,7 @@
 
 use std::any::Any;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Poll, ready};
 
@@ -15,8 +15,7 @@ use bytes::{Buf, Bytes};
 
 use super::open::{self, Dir, Open};
 use super::poll::{self, SendOptions};
-use super::{Address, CloseKind, KeepAliveError, Limits, LimitsError, Probe, ReceiveWindow, Wire};
-use super::{KeepAlive, Liveness};
+use super::{Address, CloseKind, Limits, LimitsError, Liveness, Probe, ReceiveWindow, Wire};
 
 /// A boxed [`poll::Boxable`] session, shared by every task that uses it.
 #[derive(Clone)]
@@ -35,7 +34,6 @@ impl Session {
 		let inner: Arc<Shared<dyn ErasedSession>> = Arc::new(Shared {
 			paused: AtomicU64::new(0),
 			slots: Mutex::default(),
-			keep_alive: AtomicBool::new(false),
 			session,
 		});
 		Self {
@@ -116,9 +114,9 @@ impl Session {
 		Arc::downgrade(&self.inner)
 	}
 
-	/// Whether a keep-alive started on this transport.
-	pub(crate) fn keeps_alive(&self) -> bool {
-		self.inner.keep_alive.load(Ordering::Relaxed)
+	/// Whether the transport probes a quiet peer and reports its liveness.
+	pub(crate) fn probes(&self) -> bool {
+		self.inner.session.probes()
 	}
 
 	/// How this side closed the transport.
@@ -156,8 +154,6 @@ pub(super) struct Shared<S: ?Sized> {
 	paused: AtomicU64,
 	/// The slots of the streams this session shapes the credit of; see [`Pacing::allowance`].
 	slots: Mutex<Slots>,
-	/// Whether a keep-alive started, so the session reports its peer's liveness.
-	keep_alive: AtomicBool,
 	session: S,
 }
 
@@ -767,7 +763,7 @@ pub(crate) struct Metrics {
 	packets_received: Option<u64>,
 	packets_lost: Option<u64>,
 	rtt: Option<std::time::Duration>,
-	estimated_send_rate: Option<u64>,
+	estimated_send_rate: Option<crate::bandwidth::Rate>,
 	streams_evicted: Option<u64>,
 }
 
@@ -801,7 +797,7 @@ impl super::Metrics for Metrics {
 	fn rtt(&self) -> Option<std::time::Duration> {
 		self.rtt
 	}
-	fn estimated_send_rate(&self) -> Option<u64> {
+	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
 		self.estimated_send_rate
 	}
 	fn streams_evicted(&self) -> Option<u64> {
@@ -833,7 +829,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn receive_window(&self) -> Option<ReceiveWindow>;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError>;
+	fn probes(&self) -> bool;
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness>;
 }
 
@@ -986,8 +982,8 @@ impl<S: poll::Boxable> ErasedSession for S {
 		poll::Session::set_limits(self, limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		poll::Session::set_keep_alive(self, keep_alive)
+	fn probes(&self) -> bool {
+		poll::Session::probes(self)
 	}
 
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness> {
@@ -1288,10 +1284,8 @@ impl poll::Session for Session {
 		self.inner.session.set_limits(limits)
 	}
 
-	fn set_keep_alive(&self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		self.inner.session.set_keep_alive(keep_alive)?;
-		self.inner.keep_alive.store(true, Ordering::Relaxed);
-		Ok(())
+	fn probes(&self) -> bool {
+		self.inner.session.probes()
 	}
 
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness> {

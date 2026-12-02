@@ -165,7 +165,9 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		.client(moq.client.clone())?
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
-		.connect(url);
+		.connect(url)
+		.await
+		.context("failed to connect")?;
 
 	// Point the derivative catalog at the source renditions so players fetch them from the
 	// source directly. An empty reference would name the derivative broadcast itself, which
@@ -301,7 +303,7 @@ mod tests {
 		loop {
 			match old_catalog.recv_group().await {
 				Ok(Some(_)) => continue,
-				Err(moq_net::Error::Cancel) => break,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => break,
 				_ => panic!("the retired catalog must report deliberate cancellation"),
 			}
 		}

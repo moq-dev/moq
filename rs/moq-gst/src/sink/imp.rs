@@ -1339,6 +1339,7 @@ fn observe_caps(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use std::sync::Arc;
 
 	use super::super::MediaContainer;
@@ -1521,7 +1522,7 @@ mod tests {
 		assert_eq!(
 			first.sync.clock.unwrap().wall().as_micros().unwrap(),
 			(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600))
-				.saturating_duration_since(moq_net::time::EPOCH)
+				.saturating_duration_since(moq_net::clock::EPOCH)
 				.as_micros(),
 		);
 	}
@@ -1564,7 +1565,7 @@ mod tests {
 			assert_eq!(
 				clock.wall().as_micros().unwrap(),
 				(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(zero))
-					.saturating_duration_since(moq_net::time::EPOCH)
+					.saturating_duration_since(moq_net::clock::EPOCH)
 					.as_micros()
 			);
 			for (name, kind, expected) in [
@@ -2493,7 +2494,7 @@ mod tests {
 		let consumer = broadcast.consume();
 		let track = broadcast.create_track("video", None).unwrap();
 		track
-			.append_group(moq_net::Timestamp::unscaled(0), bytes::Bytes::new())
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), bytes::Bytes::new()))
 			.unwrap()
 			.finish()
 			.unwrap();

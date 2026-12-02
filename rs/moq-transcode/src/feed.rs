@@ -38,7 +38,7 @@ const SUPERSEDED: std::time::Duration = std::time::Duration::from_secs(1);
 /// so anything shorter than the burst loses the first group to lag. A frame is
 /// dropped from the queue once every listener has read it, so only a rung that
 /// is actually behind holds this many.
-const CAPACITY: usize = 128;
+pub(crate) const CAPACITY: usize = 128;
 
 /// One item of the shared live feed, in stream order.
 #[derive(Clone)]
@@ -52,7 +52,10 @@ pub(crate) enum Item {
 	Group(u64),
 	/// A decoded frame of the current group. Cloning is cheap (`Arc`), and a GPU
 	/// frame stays on the GPU for every receiving rung.
-	Frame(Arc<moq_video::Frame>),
+	Frame {
+		frame: Arc<moq_video::Frame>,
+		ready: kio::clock::Instant,
+	},
 	/// The current group ended cleanly, with its exclusive end if known.
 	End(Option<u64>),
 	/// The source track ended cleanly; no more items follow.
@@ -346,7 +349,10 @@ async fn decode_group(
 
 			decoder.decode(frame.payload, timestamp, keyframe).await?;
 			while let Some(decoded) = decoder.receive()? {
-				let _ = sender.send(Item::Frame(Arc::new(decoded)));
+				let _ = sender.send(Item::Frame {
+					frame: Arc::new(decoded),
+					ready: kio::clock::now(),
+				});
 			}
 		}
 	};
@@ -356,7 +362,10 @@ async fn decode_group(
 	decoder.flush().await?;
 	if complete {
 		while let Some(decoded) = decoder.receive()? {
-			let _ = sender.send(Item::Frame(Arc::new(decoded)));
+			let _ = sender.send(Item::Frame {
+				frame: Arc::new(decoded),
+				ready: kio::clock::now(),
+			});
 		}
 	} else {
 		while decoder.receive()?.is_some() {}
@@ -368,6 +377,7 @@ async fn decode_group(
 mod tests {
 	use super::*;
 	use crate::testing::*;
+	use moq_net::frame::Frame;
 
 	/// A feed of a 320x240 avc3 source track named `video`, decoded in software.
 	fn feed(source: &moq_net::broadcast::Producer) -> Feed {
@@ -399,7 +409,7 @@ mod tests {
 		let mut frames = 0;
 		loop {
 			match listener.recv().await.expect("the feed died") {
-				Item::Frame(_) => frames += 1,
+				Item::Frame { .. } => frames += 1,
 				Item::End(_) => return (key, frames, true),
 				Item::Lost => return (key, frames, false),
 				Item::Skip(_) | Item::Group(_) | Item::Finished => panic!("group {key} never ended"),
@@ -423,7 +433,7 @@ mod tests {
 		let mut eager = feed.listen();
 
 		// Two seconds at 30 fps, cached whole by the time the feed reads it.
-		let group = media_group(&track, Open::Create, frames(0, 60));
+		let group = media_group(&track, Open::Append, frames(0, 60));
 		group.finish().unwrap();
 
 		assert_eq!(read_group(&mut eager).await, (0, 60, true));
@@ -443,7 +453,7 @@ mod tests {
 	async fn next_seen(listener: &mut Listener) -> Seen {
 		loop {
 			match listener.recv().await.expect("the feed died") {
-				Item::Frame(_) => {}
+				Item::Frame { .. } => {}
 				Item::Skip(groups) => return Seen::Skip(groups),
 				Item::Group(key) => return Seen::Group(key),
 				Item::End(end) => return Seen::End(end),
@@ -465,6 +475,8 @@ mod tests {
 		let mut listener = feed.listen();
 		let mut demand = track.demand();
 		while !demand.wanted_changed().await.unwrap() {}
+		// Held, so a group can be created without skipping below it, and a skip can land late.
+		let requests = track.requests();
 
 		// Two frames, then a pause: the group ends whole well before the next one starts.
 		let first = media_group(&track, Open::Append, frames(0, 2));
@@ -476,7 +488,7 @@ mod tests {
 		let lost = media_group(&track, Open::Append, frames(60, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(1..60 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(60 * FRAME));
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort();
 		assert_eq!(next_seen(&mut listener).await, Seen::Lost);
 
 		let last = media_group(&track, Open::Append, frames(150, 2));
@@ -486,13 +498,13 @@ mod tests {
 		assert_eq!(next_seen(&mut listener).await, Seen::End(None));
 
 		// A group the source created without skipping below it may still have neighbors there.
-		let unproven = media_group(&track, Open::Create, frames(200, 2));
+		let unproven = media_group(&track, Open::Create(&requests), frames(200, 2));
 		unproven.finish().unwrap();
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(200 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::End(None));
 
 		// A skip landing after the group above it, while the source pauses, is named at once.
-		track.skip_groups(150 * FRAME + 1..200 * FRAME);
+		requests.skip_groups(150 * FRAME + 1..200 * FRAME);
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(150 * FRAME + 1..200 * FRAME));
 		let next = media_group(&track, Open::Append, frames(250, 2));
 		next.finish().unwrap();
@@ -502,9 +514,9 @@ mod tests {
 
 		// One landing while the group above it is still arriving is named with its next frame,
 		// not held until a group that may never come.
-		let mut open = media_group(&track, Open::Create, frames(300, 2));
+		let mut open = media_group(&track, Open::Create(&requests), frames(300, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(300 * FRAME));
-		track.skip_groups(250 * FRAME + 1..300 * FRAME);
+		requests.skip_groups(250 * FRAME + 1..300 * FRAME);
 		extend(&mut open, frames(302, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(250 * FRAME + 1..300 * FRAME));
 		open.finish().unwrap();
@@ -522,18 +534,23 @@ mod tests {
 		let feed = feed(&source);
 		let mut listener = feed.listen();
 
-		let mut corrupt = media_group(&track, Open::Create, frames(0, 2));
+		let mut corrupt = media_group(&track, Open::Append, frames(0, 2));
 		// A truncated container timestamp: no hang frame at all.
 		corrupt
-			.write_frame(moq_net::Timestamp::from_micros(66_666).unwrap(), &[0xffu8][..])
+			.write_frame(Frame::new(
+				moq_net::Timestamp::from_micros(66_666).unwrap(),
+				&[0xffu8][..],
+			))
 			.unwrap();
 		extend(&mut corrupt, frames(3, 2));
 		corrupt.finish().unwrap();
 		let (key, _, whole) = read_group(&mut listener).await;
 		assert_eq!((key, whole), (0, false), "the corrupt group ended whole");
 
-		let clean = media_group(&track, Open::Create, frames(5, 2));
+		let clean = media_group(&track, Open::Append, frames(5, 2));
 		clean.finish().unwrap();
+		// The append skips the starts between, which the feed names ahead of the group.
+		assert!(matches!(listener.recv().await, Some(Item::Skip(range)) if range.end == 5 * FRAME));
 		assert_eq!(read_group(&mut listener).await, (5 * FRAME, 2, true));
 	}
 }

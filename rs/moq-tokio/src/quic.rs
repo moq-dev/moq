@@ -122,12 +122,12 @@ impl std::str::FromStr for CongestionControl {
 }
 
 /// The controller factory a QUIC transport config holds, so every runtime builds the same one.
-impl From<CongestionControl> for std::sync::Arc<dyn moq_congestion::Factory + Send + Sync> {
+impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
-			CongestionControl::Bbr => std::sync::Arc::new(moq_congestion::bbr3::Config::default()),
-			CongestionControl::Cubic => std::sync::Arc::new(moq_congestion::cubic::Config::default()),
-			CongestionControl::Unlimited => std::sync::Arc::new(moq_congestion::Unlimited),
+			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
+			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
+			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
 		}
 	}
 }
@@ -168,6 +168,15 @@ pub const DEFAULT_SEND_WINDOW: u64 = 4 << 20;
 /// the PING interval, derived from it, keeps a live but quiet peer from reaching it.
 pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default idle timeout of a QMux session (WebSocket, TCP, TLS, Unix) when `quic.idle_timeout`
+/// is unset.
+///
+/// Longer than QUIC's: QUIC probes an unheard peer every PING interval past its congestion
+/// window, but a QMux probe waits behind TCP, whose retransmits back off exponentially, so after
+/// an outage the peer may not hear the next one until about twice the outage has passed. 30s
+/// keeps a session through the outages QUIC's 10s survives.
+pub(crate) const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -202,10 +211,13 @@ pub struct Config {
 	)]
 	pub gso: Option<bool>,
 
-	/// Idle timeout before an inactive connection is dropped. Defaults to 10s; `none`
-	/// turns it off, and zero is refused.
+	/// Idle timeout before an inactive connection is dropped. Defaults to 10s for QUIC and
+	/// 30s for QMux (WebSocket, TCP, TLS, Unix), whose probes wait behind TCP's retransmit
+	/// backoff; set, it applies to both. `none` turns it off, and zero is refused. With it off on
+	/// both ends and no `ping_interval`, a quiet QMux session sends nothing, so a proxy with its own idle limit
+	/// (Cloudflare's is about 100s) may close it; QUIC keeps probing.
 	///
-	/// QUIC uses the smaller of both ends' timeouts, so either side can shorten it.
+	/// Both ends use the smaller of their timeouts, so either side can shorten it.
 	#[usage(
 		name = "quic-idle-timeout",
 		long = "quic-idle-timeout",
@@ -215,13 +227,18 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub idle_timeout: Option<crate::cli::Bound>,
 
-	/// PING interval. Defaults to under a third of
-	/// the idle timeout both ends settle on (3s against the 10s default), so changing
-	/// the idle timeout needs no matching change here.
+	/// How long the peer may go unheard before a PING probes it. Defaults to 3/10 of the
+	/// effective idle timeout: the one both ends settle on, but never less than three probe
+	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
+	/// timeout needs no matching change here. The peer counts as stale once unheard for
+	/// twice the interval.
 	///
-	/// Set it for a NAT binding that lives shorter than the idle timeout. A value no
-	/// shorter than the negotiated idle timeout could never keep the connection up,
-	/// so it is capped at the derived interval. Zero is refused.
+	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner
+	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window
+	/// before the idle timeout closes the session, and one under the path's round trip reports
+	/// the peer stale before each probe's answer can arrive. A value no shorter than the
+	/// effective idle timeout could never keep the connection up, so the derived interval runs
+	/// instead. Zero is refused.
 	#[usage(
 		name = "quic-ping-interval",
 		long = "quic-ping-interval",
@@ -589,9 +606,9 @@ impl Config {
 		self.validate_limits()
 	}
 
-	/// Reject limits QUIC cannot advertise, through moq-quic's own checks.
+	/// Reject limits QUIC cannot advertise, through kuic's own checks.
 	fn validate_limits(&self) -> crate::Result<()> {
-		use moq_quic::{ConfigError, LimitsError};
+		use kuic::{ConfigError, LimitsError};
 
 		// Zero credits nothing, so it would wedge the connection rather than tighten it, and
 		// `Limits` would read it as unset. Refuse it here, where the message can name the knob.
@@ -609,10 +626,9 @@ impl Config {
 		}
 
 		let resolved = self.resolve();
-		let mut transport = moq_quic::transport::Config::default();
+		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
-		transport.ping_interval = resolved.ping_interval;
 		match transport.validate() {
 			Ok(()) => {}
 			Err(ConfigError::Limits(LimitsError::MaxStreams)) => return Err(crate::Error::StreamsRange),
@@ -622,8 +638,8 @@ impl Config {
 			Err(ConfigError::Limits(LimitsError::StreamReceiveWindow)) => {
 				return Err(crate::Error::WindowRange("stream_receive_window"));
 			}
+			Err(ConfigError::Limits(LimitsError::PingInterval)) => return Err(crate::Error::PingIntervalZero),
 			Err(ConfigError::IdleTimeout) => return Err(crate::Error::IdleTimeoutRange),
-			Err(ConfigError::PingInterval) => return Err(crate::Error::PingIntervalZero),
 			Err(err) => unreachable!("only the limits, idle timeout, and PING interval are set: {err}"),
 		}
 
@@ -643,13 +659,14 @@ impl Config {
 	/// here as the default rather than the value that was written.
 	pub fn resolve(&self) -> Resolved {
 		let idle_timeout = self.idle_timeout.map_or(Some(DEFAULT_IDLE_TIMEOUT), Into::into);
-		// Unset stays unset: the backend derives it from the negotiated idle timeout.
+		// Unset stays unset: the backend derives it from the effective idle timeout.
 		let ping_interval = self.ping_interval.map(Into::into);
 
 		Resolved {
 			max_streams: self.max_streams.unwrap_or(DEFAULT_MAX_STREAMS),
 			gso: self.gso,
 			idle_timeout,
+			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
 			mtu_discovery: self.mtu_discovery.unwrap_or(false),
 			congestion_control: self.congestion_control.unwrap_or_default(),
@@ -687,8 +704,11 @@ pub struct Resolved {
 	pub gso: Option<bool>,
 	/// Idle timeout, or `None` to keep a silent peer forever.
 	pub idle_timeout: Option<Duration>,
-	/// PING interval, or `None` to derive it from the negotiated idle timeout with
-	/// [`moq_quic::transport::ping_interval`].
+	/// A QMux session's idle timeout: [`Self::idle_timeout`] when it was set, else
+	/// [`DEFAULT_QMUX_IDLE_TIMEOUT`].
+	pub(crate) qmux_idle_timeout: Option<Duration>,
+	/// PING interval, or `None` to derive it from the effective idle timeout with
+	/// [`kuic::transport::ping_interval`]. [`Self::limits`] carries it.
 	///
 	/// Unset by default, since the interval depends on the peer's idle timeout.
 	pub ping_interval: Option<Duration>,
@@ -699,7 +719,7 @@ pub struct Resolved {
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (moq-quic's connection window is unlimited), so every runtime
+	/// differ (kuic's connection window is unlimited), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
@@ -718,15 +738,16 @@ impl Resolved {
 		self.qlog.as_deref()
 	}
 
-	/// The flow-control limits as moq-quic and qmux spell them.
-	pub fn limits(&self) -> moq_quic::Limits {
+	/// The flow-control limits and PING interval as kuic and qmux spell them.
+	pub fn limits(&self) -> kuic::Limits {
 		use std::num::NonZeroU64;
 
-		let mut limits = moq_quic::Limits::default();
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
 		limits.send_window = NonZeroU64::new(self.send_window);
+		limits.ping_interval = self.ping_interval;
 		limits
 	}
 }
@@ -787,7 +808,7 @@ mod tests {
 	/// Against a peer whose idle timeout is no shorter than ours.
 	#[test]
 	fn ping_interval_derives_from_the_idle_timeout() {
-		let derived = |quic: Resolved| moq_quic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
+		let derived = |quic: Resolved| kuic::transport::ping_interval(quic.ping_interval, quic.idle_timeout);
 		// Zero idle seconds stands for `none`.
 		let interval = |idle: u64, ping_interval: Option<Duration>| {
 			derived(

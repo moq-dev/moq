@@ -28,7 +28,7 @@ import { GRACE } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
-import { Timescale } from "../time.ts";
+import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
 import { SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
@@ -1987,8 +1987,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
-// no longer, before or after its header: the end waits out no timer. A final drop ends the group
-// through the track at once; a stale one leaves it arriving, as the track's contract says, until
+// no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
+// up for now through the track at once; a stale one leaves it arriving, as the track's contract says, until
 // the stream's own end or the track's release.
 test.each([
 	["stale", "before"],
@@ -2024,7 +2024,7 @@ test.each([
 			expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			await respond(request, version, [drop]);
 			await drainReactions();
-			if (kind === "final") expect(await group?.closed).toMatchObject({ code: error });
+			if (kind === "final") expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
 			else expect(group?.closed.peek()).toBeUndefined();
 		}
 
@@ -2131,7 +2131,7 @@ test("a stream a drop overtook holds no end after it takes a failed copy's group
 		await drainReactions();
 
 		// That copy fails, so this stream takes the group, and still holds no end.
-		other.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
 		await drainReactions();
 		expect(entry.tail.reading).toBe(false);
 		let fin = false;
@@ -2183,7 +2183,7 @@ test("a duplicate wait does not hold the end", async () => {
 		await drainReactions();
 		expect(entry.tail.reading).toBe(false);
 
-		other.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
 		await drainReactions();
 		expect(entry.tail.reading).toBe(true);
 		duplicate.finish();
@@ -3310,9 +3310,9 @@ async function groupStream(timestamp: number, version: Version = Version.DRAFT_0
 }
 
 // A released lite-05/06 publisher stamps an untimed track's frames with their send time, which a receiver cannot tell
-// from media time, so it keeps every timestamp there unchecked: a group that rewinds or lands out
-// of order is accepted with its timestamp.
-test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received timestamps through", async (version) => {
+// from media time, so it drops every timestamp: groups keep their wire sequence, in the order they land,
+// and each frame carries its group's key.
+test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p drops received timestamps", async (version) => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -3323,9 +3323,9 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received time
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 4n }), await groupStream(1000, version));
-		// Starts before the group below it.
+		// Stamped before the group below it.
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), await groupStream(500, version));
-		// Lands below group 5 but starts after it.
+		// Lands below group 5 but stamped after it.
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 3n }), await groupStream(2000, version));
 		const got = [];
 		for (let i = 0; i < 3; i++) {
@@ -3334,11 +3334,11 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received time
 			got.push([group?.start, frame?.payload.length, frame?.timestamp?.value]);
 		}
 		expect(got).toEqual([
-			[5n, 1, 500],
-			[4n, 1, 1000],
-			[3n, 1, 2000],
+			[5n, 1, 5],
+			[4n, 1, 4],
+			[3n, 1, 3],
 		]);
-		expect((await track.info()).timescale).toBe(Timescale.MILLI);
+		expect((await track.info()).timescale).toBeNull();
 		expect(track.closed.peek()).toBeUndefined();
 	} finally {
 		track.close();
@@ -3824,7 +3824,7 @@ test("a stale drop is recorded under the max age it names on lite-07", async () 
 	const recorded: [bigint, bigint, number | undefined][] = [];
 	const dropTrackGroups = hooks.dropTrackGroups;
 	const spy = spyOn(hooks, "dropTrackGroups").mockImplementation((track, start, end, hole) => {
-		recorded.push([start, end, hole.stale]);
+		recorded.push([start, end, hole.maxAge]);
 		return dropTrackGroups(track, start, end, hole);
 	});
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4009,13 +4009,250 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 			else break;
 		}
 		expect(got).toEqual([[1n, 3n, true], [4n, 5n, true], [6n, 7n, true], 5n]);
 		reader.close();
 	} finally {
 		warn.mockRestore();
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// A publisher skipping a group after its frame 0 reached the relay supersedes the relay's copy:
+// the reader holding it reads the skip, the key is skipped for good, and nothing is warned. Only a
+// skip naming a copy that finished the group contradicts it, which keeps the group and warns.
+test("a skip supersedes an unfinished copy on lite-07, and warns only for a finished one", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = { track: Producer };
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe(withMax({ delay: { max: Duration.millis(500) } }));
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const stream = await opened(1);
+		await stream.reading;
+		const send = async (resps: SubscribeResponse[]) => {
+			const chunks: Uint8Array[] = [];
+			const writer = new Writer(
+				new WritableStream<Uint8Array>({ write: (chunk) => void chunks.push(new Uint8Array(chunk)) }),
+				version,
+			);
+			for (const resp of resps) await encodeSubscribeResponse(writer, resp, version);
+			for (const chunk of chunks) stream.inbound.enqueue(chunk);
+			await drainReactions();
+		};
+		await send([{ start: answer(version, 0n) }]);
+		if (!entry) throw new Error("no subscription");
+		const copy = entry.track;
+
+		// Frame 0 of group 0 reached the relay, and a reader took it.
+		const open = hooks.createEmpty(copy, 0n);
+		open.writeFrame({ payload: new Uint8Array([0]), timestamp: Timestamp.unscaled(0n) });
+		const reader = copy.subscribe(withMax({ delay: { max: null } }));
+		const held = await reader.recvGroup();
+		expect(held?.start).toBe(0n);
+		expect(await held?.readFrame()).toBeDefined();
+		const pending = held?.readFrame().then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		await send([{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.Skip }) }]);
+		expect(await pending).toMatchObject({ code: StreamCode.Skip });
+		expect(() => hooks.createEmpty(copy, 0n)).toThrow(Skipped);
+		expect(warn).not.toHaveBeenCalled();
+
+		// Group 1 finished on the relay, so a skip naming it keeps it and warns.
+		const finished = hooks.createEmpty(copy, 1n);
+		finished.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(1n) });
+		finished.finish();
+		await send([{ drop: new SubscribeDrop({ start: 1n, end: 2n, error: StreamCode.Skip }) }]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		const kept = await reader.recvGroup();
+		expect(kept?.start).toBe(1n);
+		expect(await kept?.readFrame()).toBeDefined();
+		reader.close();
+	} finally {
+		warn.mockRestore();
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// A group stream reset before its header arrived reaches a relay only as a SUBSCRIBE_DROP with the
+// reset's code. Such a drop is the subscription's alone: the copy records no not-found group, so a
+// reader asks for the group again.
+test.each([
+	["TOO_FAR_BEHIND", StreamCode.TooFarBehind],
+	["EVICTED", StreamCode.Evicted],
+	["CANCEL", StreamCode.Cancel],
+] as const)("a lost-header %s drop on lite-07 records nothing, so a fill asks again", async (_, code) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = { track: Producer };
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe(withMax({ delay: { max: null } }));
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const stream = await opened(1);
+		await stream.reading;
+		const send = async (resps: SubscribeResponse[]) => {
+			const chunks: Uint8Array[] = [];
+			const writer = new Writer(
+				new WritableStream<Uint8Array>({ write: (chunk) => void chunks.push(new Uint8Array(chunk)) }),
+				version,
+			);
+			for (const resp of resps) await encodeSubscribeResponse(writer, resp, version);
+			for (const chunk of chunks) stream.inbound.enqueue(chunk);
+			await drainReactions();
+		};
+		await send([{ start: answer(version, 0n) }]);
+		if (!entry) throw new Error("no subscription");
+		const copy = entry.track;
+		const requests = copy.requests();
+		const group = hooks.createEmpty(copy, 1n);
+		group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(1n) });
+		group.finish();
+
+		await send([{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: code }) }]);
+		// No drop is held for the key, and a reader of it asks the fill handler.
+		const reader = copy.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+		const first = hooks.tryRecvGroup(reader, true);
+		expect(first.kind === "group" && first.group.start).toBe(1n);
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		expect(fill && [fill.start, fill.end]).toEqual([0n, 1n]);
+		const again = fill?.accept(0n);
+		again?.writeFrame({ payload: new Uint8Array([0]), timestamp: Timestamp.unscaled(0n) });
+		again?.finish();
+		fill?.close();
+		expect((await reader.recvGroup())?.start).toBe(0n);
+		reader.close();
+		requests.close();
+	} finally {
+		responses.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+test.each(["separate", "buffered"] as const)(
+	"an unanswered time range keeps its floor across %s STARTs",
+	async (mode) => {
+		const version = Version.DRAFT_07;
+		const { quic, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const starts = spyOn(hooks, "startTrack");
+		const broadcast = subscriber.consume(Path.from("room"));
+		const track = broadcast.track("video").subscribe({
+			ranges: [{ start: 3000n, end: 4000n }, { start: 5000n, end: 6000n }, { start: 100_000n }],
+		});
+		try {
+			await answerTrackInfo(await opened(0), version, 1000);
+			const stream = await opened(1);
+			const sent = new Reader(stream.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const asked = await Subscribe.decode(sent, version);
+			expect(asked.ranges?.[2]?.start).toEqual({ time: 100_000n });
+			const replies = [
+				{ start: answer(version, 3000n, 0n, { position: { group: 3000n, frame: 0 }, ended: false }) },
+				{ start: answer(version, 5000n, 1n, { position: { group: 200_000n, frame: 0 }, ended: false }) },
+			];
+			if (mode === "buffered") {
+				const chunks: Uint8Array[] = [];
+				const writer = new Writer(
+					new WritableStream<Uint8Array>({ write: (chunk) => void chunks.push(new Uint8Array(chunk)) }),
+					version,
+				);
+				for (const reply of replies) await encodeSubscribeResponse(writer, reply, version);
+				starts.mockClear();
+				stream.inbound.enqueue(concat(chunks));
+				await drainReactions();
+				expect(starts.mock.calls.filter(([, state]) => state.start !== undefined)).toHaveLength(1);
+			} else {
+				await respond(stream, version, replies.slice(0, 1));
+				await drainReactions();
+				expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+				await respond(stream, version, replies.slice(1));
+			}
+			await drainReactions();
+			expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+		} finally {
+			starts.mockRestore();
+			track.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
+
+test("an empty fill START leaves the same keys owed to the demand range", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	type Entry = {
+		live: LiveRanges;
+		fillIds: Set<bigint>;
+		tail: { covers(start: bigint, end: bigint): boolean };
+	};
+	let entry: Entry | undefined;
+	const internal = subscriber as unknown as {
+		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+	};
+	const runResponses = internal.runResponses.bind(internal);
+	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+		entry = captured;
+		return runResponses(stream, captured);
+	});
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe({ ranges: [{}] });
+	try {
+		await answerTrackInfo(await opened(0), version, 1000);
+		const stream = await opened(1);
+		await stream.reading;
+		if (!entry) throw new Error("no subscription");
+		const { added } = entry.live.apply(
+			new SubscribeUpdate({ priority: 0, ranges: [{ start: { absolute: 0n }, end: { absolute: 1n } }] }),
+		);
+		const [[fill]] = added;
+		entry.fillIds.add(fill);
+		await respond(stream, version, [{ start: answer(version, 0n) }, { start: answer(version, undefined, fill) }]);
+		await drainReactions();
+		expect(entry.tail.covers(0n, 1n)).toBe(false);
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), await groupStream(0, version));
+		expect(entry.tail.covers(0n, 1n)).toBe(true);
+	} finally {
 		responses.mockRestore();
 		track.close();
 		broadcast.close();

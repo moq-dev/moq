@@ -10,8 +10,8 @@ import { Stream } from "../stream.ts";
 import { untilAborted } from "../util/abort.ts";
 import { after } from "../util/timer.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, DEFAULT_TIMEOUT, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
-import * as KeepAlive from "./keep_alive.ts";
+import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
+import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
 
 /** Options for {@link Connection.accept}. */
@@ -21,8 +21,8 @@ export interface AcceptProps {
 	/** The request URL associated with the transport. */
 	url: URL;
 
-	/** Bound SETUP in milliseconds (default: 30000; zero waits until aborted). Throws ConnectTimeout. */
-	timeout?: Duration;
+	/** Bound SETUP (default: 30 s; `null` waits until aborted). Throws ConnectTimeout. */
+	timeout?: Duration | null;
 	/** Abort the handshake and release the transport; ignored after acceptance completes. */
 	signal?: AbortSignal;
 
@@ -49,9 +49,6 @@ export interface AcceptProps {
 
 	/** The implementation this side advertises in SETUP; see the `implementation` connect option. */
 	implementation?: string;
-
-	/** Probe a quiet client and report it through the session's `liveness`; see the `keepAlive` connect option. */
-	keepAlive?: KeepAlive.KeepAlive;
 }
 
 /** The per-session wiring shared by every negotiated protocol path. */
@@ -61,8 +58,8 @@ type SessionProps = {
 	client: boolean;
 	/** The implementation this side advertises in SETUP; empty sends nothing. */
 	implementation: string;
-	/** The peer's liveness, under a keep-alive. */
-	liveness?: Getter<KeepAlive.Liveness>;
+	/** The peer's liveness, on a transport that probes it. */
+	liveness?: Getter<Liveness.Liveness>;
 } & Link;
 
 /**
@@ -74,10 +71,10 @@ export async function accept({ transport, url, ...props }: AcceptProps): Promise
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	props.signal?.throwIfAborted();
 	checkCost(props.cost);
-	const limit = props.timeout ?? DEFAULT_TIMEOUT;
+	const limit = connectTimeout(props.timeout);
 	const deadline = new AbortController();
 	const signal = props.signal ? AbortSignal.any([props.signal, deadline.signal]) : deadline.signal;
-	const disarm = limit.isZero() ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
+	const disarm = limit === null ? () => {} : after(limit, () => deadline.abort(new ConnectTimeout(limit)));
 	const pending = acceptInner(transport, url, props);
 	// As on connect, a dead transport must end a SETUP whose peer sends nothing more.
 	const terminal = transport.closed.then(fromClose, error).then((cause) => {
@@ -115,7 +112,7 @@ async function acceptInner(
 	props: Omit<AcceptProps, "transport" | "url">,
 ): Promise<Session> {
 	// Before reading the protocol, which a qmux session settles by the time its parameters arrive.
-	const liveness = props.keepAlive && (await KeepAlive.start(transport, props.keepAlive));
+	const liveness = await Liveness.watch(transport);
 	// The DOM lib has no `protocol` property yet. It is "" when none was negotiated, and
 	// undefined in a browser that predates subprotocols (Firefox before 155).
 	const protocol = (transport as { protocol?: string }).protocol;

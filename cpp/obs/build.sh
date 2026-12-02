@@ -163,8 +163,8 @@ else
 fi
 
 cp "$SCRIPT_DIR/LICENSE" "$STAGE/"
-# The plugin statically links moq-ffi, whose vendored Opus (rs/moq-opus) requires its BSD notice.
-cp "$SCRIPT_DIR/../../rs/moq-opus/LICENSE" "$STAGE/LICENSE-OPUS"
+# The plugin statically links moq-ffi, whose Opus (kodecs-opus) requires its BSD notice.
+cp "$SCRIPT_DIR/../../LICENSE-OPUS" "$STAGE/LICENSE-OPUS"
 cp "$SCRIPT_DIR/README.md" "$STAGE/"
 
 # Archive with CMake's tar so we don't depend on zip/gtar being present

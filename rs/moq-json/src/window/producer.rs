@@ -1,5 +1,6 @@
 //! Publishing a window over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -299,12 +300,12 @@ impl<T> Inner<T> {
 			_ => moq_net::StreamError::Internal.into(),
 		};
 		self.encoder.reset();
-		// The group first: aborting the track leaves an already-pulled group consumer independent.
-		if let Some(group) = self.track.group.take() {
-			let _ = group.abort(reason.clone());
-		}
+		// The group is held through the track's abort, which ends it with the same reason: dropping
+		// it first would hand a reader sitting in it a retryable cancel instead.
+		let group = self.track.group.take();
 		// Idempotent: a track that is already closed keeps its first reason.
 		let _ = self.track.inner.clone().abort(reason);
+		drop(group);
 		self.state.abort(err);
 		self.refresh.ended();
 	}
@@ -385,7 +386,7 @@ impl Track {
 	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_header(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self.inner.append_group(timestamp, payload)?;
+		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -394,7 +395,7 @@ impl Track {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = previous.finish()
 		{
-			let _ = group.abort(err.clone());
+			group.abort();
 			return Err(err.into());
 		}
 
@@ -408,7 +409,7 @@ impl Track {
 			.group
 			.as_mut()
 			.expect("the encoder only emits an op after a header opened a group");
-		group.write_frame(crate::frame_time(group, timestamp), payload)?;
+		group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload))?;
 		Ok(())
 	}
 
@@ -570,7 +571,7 @@ mod tests {
 			.create_track("other", moq_net::track::Info::default())
 			.unwrap();
 		let aborted = other
-			.append_group(moq_net::Timestamp::unscaled(1), b"{}".as_slice())
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
 		other.abort(moq_net::Error::GroupTooLarge).unwrap();
 		let open = inner.track.group.replace(aborted).expect("an open group");
@@ -593,15 +594,10 @@ mod tests {
 				}
 			};
 			read += 1;
-			// The first group finished; the one the failed write published carries the abort.
-			match read {
-				1 => assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}"),
-				_ => assert!(
-					matches!(ended, Poll::Ready(Err(moq_net::Error::GroupTooLarge))),
-					"{ended:?}"
-				),
-			}
+			assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}");
 		}
-		assert_eq!(read, 2);
+		// The first group finished; the one the failed write published was given up before the
+		// reader took it, so it is never handed out.
+		assert_eq!(read, 1);
 	}
 }

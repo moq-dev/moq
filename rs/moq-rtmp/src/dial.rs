@@ -2,7 +2,7 @@
 //!
 //! The mirror of [`crate::server`]: where that runs a listener and accepts
 //! publishers/players, this *dials* a remote `rtmp://host[:1935]/<app>/<key>` and
-//! drives an [`rml_rtmp`] `ClientSession` in one of two directions:
+//! drives a [`kodecs_rtmp`] `ClientSession` in one of two directions:
 //!
 //! - **[`Client::publish`] (push / restream)**: read a MoQ broadcast from an
 //!   origin, mux it to FLV with [`moq_mux`], split it back into tags, and publish
@@ -27,12 +27,12 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::rml::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use crate::rml::sessions::{
+use bytes::Bytes;
+use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::sessions::{
 	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
 };
-use crate::rml::time::RtmpTimestamp;
-use bytes::Bytes;
+use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1022,14 +1022,14 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Cancel);
+			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(crate::rml::sessions::ClientSessionConfig::new()).unwrap();
+		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
@@ -1038,7 +1038,7 @@ mod tests {
 		));
 		work.push_back(ClientSessionResult::RaisedEvent(
 			ClientSessionEvent::StreamMetadataReceived {
-				metadata: crate::rml::sessions::StreamMetadata::new(),
+				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
 			},
 		));
 		let mut client = Client {

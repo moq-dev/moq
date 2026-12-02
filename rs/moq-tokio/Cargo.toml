@@ -22,12 +22,12 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # MoQ transports, and `quic::web`, WebTransport over it, which tests, benches, and the
 # QUIC interop example drive directly. It also runs tests on kio's deterministic
 # simulator: inside `kio::clock::sim::run`, detached tasks spawn on it,
-# `quic::driver::sim` carries datagrams over seeded, impaired `moq_quic::sim::Link`s with
+# `quic::driver::sim` carries datagrams over seeded, impaired `kuic::sim::Link`s with
 # no sockets, `client::Config::sim` and `server::Config::sim` bind a `Client` or `Server`
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
 # It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["kio/sim", "moq-quic/sim", "moq-net/test-support"]
+test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension: moq-relay's door for its own links, not a setting. Hidden from the docs.
 relay = ["moq-net/relay"]
@@ -54,14 +54,15 @@ httparse = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
+kongest = { workspace = true }
+# The QUIC state machine `quic::driver` drives, on the shared rustls provider.
+kuic = { workspace = true, features = ["_quiesce"] }
+kuic-sock = { workspace = true }
 mdns-sd = { workspace = true }
-moq-congestion = { workspace = true }
-# rind's rustls provider, re-exported as `crypto`. Needs no moq-net.
+# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
+# Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
-# The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
-moq-quic = { workspace = true, features = ["_quiesce"] }
-moq-sock = { workspace = true }
 notify = { version = "9", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"
@@ -77,7 +78,8 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["std"
 serde = { version = "1", features = ["derive"] }
 serde_with = { version = "3", features = ["hex"] }
 thiserror = "2"
-tikv-jemalloc-ctl = { version = "0.7", optional = true }
+# `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -117,7 +119,7 @@ flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
 # The integration tests build congestion controllers directly, including the candidates the
 # real-socket comparisons run.
-moq-congestion = { path = "../moq-congestion", features = ["lab"] }
+kongest = { path = "../kongest", features = ["lab"] }
 # A bufferbloated path for the receive-credit tests and benchmark.
 moq-shaper = { path = "../moq-shaper" }
 # The tests drive the QUIC driver directly and run sessions on the simulator. Only
@@ -150,6 +152,5 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
-
 [lints]
 workspace = true

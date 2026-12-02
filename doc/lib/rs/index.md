@@ -14,10 +14,25 @@ then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
 see [Applications](/bin/). [Examples](/setup/examples) links runnable consumers;
 [Repository map](/setup/repository) locates internal crates and their tests.
 
-Transport cryptography comes from [rind](https://github.com/kixel-ai/rind).
+Transport cryptography defaults to [rind](https://github.com/kixel-ai/rind).
 It supports every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4,
 CM4, and Zero 2 W without crypto extensions), and armv7. Setup reports a
 missing required CPU feature before starting transport cryptography.
+
+### Another crypto provider
+
+<!-- TODO(maintainer): write this section. Notes on what to cover:
+- Install any rustls `CryptoProvider` (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt) with
+  `CryptoProvider::install_default` before building a moq-tokio, moq-uring, kuic, or qmux config.
+- MoQ installs rind as the default the first time it reads one, so a later install fails.
+- QUIC needs TLS13_AES_128_GCM_SHA256 with QUIC support, and QUIC servers also need
+  TLS13_AES_256_GCM_SHA384. Without them a client still dials tls:// and wss://.
+- Fingerprints and mDNS secrets need a TLS 1.3 SHA-256 suite.
+- What still runs on rind: the QUIC Retry tag (RFC 9001's public key), constant-time compares,
+  self-signed certificate generation, the DIT guard.
+- moq-net, hang, and moq-mux use no crypto at all; moq-auth and the binaries stay on rind.
+- A dial must use its endpoint's provider handle (`Endpoint::provider()`).
+-->
 
 ## Crates
 
@@ -25,14 +40,14 @@ missing required CPU feature before starting transport cryptography.
 | --- | --- |
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
 | [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
-| [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on moq-quic's state machine. |
-| [moq-sock](https://docs.rs/moq-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
+| [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on kuic's state machine. |
+| [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
 | [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
 | [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B. |
 | [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
-| [moq-v4l](https://docs.rs/moq-v4l) | Safe Video4Linux 2 bindings. |
+| [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [moq-vaapi](https://docs.rs/moq-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime. |
 | [moq-audio](/lib/rs/moq-audio) | Microphone and speaker, Opus/PCM/AAC codecs, echo cancellation. |
 | [moq-transcode](https://docs.rs/moq-transcode) | Just-in-time rendition ladders, GPU-resident on NVIDIA. |
@@ -57,8 +72,9 @@ let origin = moq_tokio::origin::spawn();
 
 let client = moq_tokio::connect::Config::default().init(Default::default())?;
 let url = url::Url::parse("https://cdn.moq.dev/anon")?;
-// Reconnects on its own; `closed()` resolves when it gives up.
-let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url);
+// Resolves once the first session is established, or with its error. Reconnects on its own
+// after that; `closed()` resolves when it gives up.
+let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url).await?;
 
 // Subscribe: wait for a route, resolve the broadcast at its path, read the catalog.
 let consumer = origin.consume();

@@ -4,13 +4,13 @@
 
 Audit `rs/moq-net/src/model` (61.4k prod lines) and its `js/net` mirror after `0.22.0` to identify niche or over-engineered internal abstractions and features, land non-breaking internal simplifications directly (keeping behavior, wire, and public API intact), and surface any breaking model/wire simplification candidates for `/quest-plan` in the next breaking cycle.
 
-Non-goals: dropping `moq-uring`, `moq-sock`, or `qmux` (which stay and shrink via [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)); making unapproved breaking API or wire changes inside this quest.
+Non-goals: dropping `moq-uring`, `kuic-sock`, or `qmux` (which stay and shrink via [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)); making unapproved breaking API or wire changes inside this quest.
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
-- Transport and model complexity: ✅ keep `moq-uring` and `qmux` (letting `qmux-consolidation` shrink them) and audit `rs/moq-net/src/model` (and JS mirror) for niche features to simplify after `0.22.0` (rejected: dropping `moq-uring`/`moq-sock`; dropping `qmux`; leaving `model` unaudited).
+- Transport and model complexity: ✅ keep `moq-uring` and `qmux` (letting `qmux-consolidation` shrink them) and audit `rs/moq-net/src/model` (and JS mirror) for niche features to simplify after `0.22.0` (rejected: dropping `moq-uring`/`kuic-sock`; dropping `qmux`; leaving `model` unaudited).
 
 Baseline (2026-11-28): `rs/moq-net/src/model` holds 61,427 production lines (plus 63,999 test lines = 125.4k total), concentrated in:
 
@@ -30,7 +30,8 @@ Public API: none in this quest (breaking candidates become follow-up quests). Wi
 
 ## Related
 
-- [Consolidate QMux and moq-quic state machines and verify them](/quest/m4/qmux-consolidation/README.md) - complementary transport simplification
+- [Replace per-group error codes with permanent skip and retryable abort](/quest/m2/group-skip-and-drop/README.md) - pre-0.22 removal of per-group error tombstones and drop-reason error codes
+- [Consolidate QMux and kuic state machines and verify them](/quest/m4/qmux-consolidation/README.md) - complementary transport simplification
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - complementary `lite`/`ietf` wire-layer deduplication
 - [Prune and consolidate rs/moq-net unit and integration tests](/quest/m4/prune-tests/moq-net.md) - complementary test-side reduction
 - [Consolidate resume and track state](/quest/m3/resume-track-consolidation.md) - owns the `TrackState` and `resume` architecture changes this audit may encounter

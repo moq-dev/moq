@@ -36,7 +36,7 @@ export interface Info {
 export class Chunked implements Frame {
 	readonly size: number;
 	readonly timestamp: Timestamp;
-	arrived?: Instant;
+	created?: Instant;
 	// Bytes written so far, which a streaming reader waits on.
 	readonly written = new Signal(0);
 	// Settled once every byte is written (`null`), or with the failure that cut the frame short.
@@ -182,6 +182,7 @@ export class Producer {
 
 	static {
 		makeProducer = (info, ops) => new Producer(info, ops);
+		hooks.abortFrame = (frame, error) => frame.#fail(error);
 	}
 
 	/** Bytes still needed to complete the frame. */
@@ -204,9 +205,16 @@ export class Producer {
 		return this.#ops.finish();
 	}
 
-	/** Fail the frame and its group with `error`. A no-op once the frame finished or aborted. */
+	/**
+	 * Give the frame and its group up for now, as {@link GroupProducer.abort} does. A no-op once the
+	 * frame finished or aborted. Mirrors the Rust `frame::Producer::abort`.
+	 */
 	// fallow-ignore-next-line unused-class-member
-	abort(error: Error): void {
+	abort(): void {
+		this.#fail(new StreamError(StreamCode.Cancel, { message: "frame aborted" }));
+	}
+
+	#fail(error: Error): void {
 		if (this.#done) return;
 		this.#done = true;
 		this.#ops.abort(error);
@@ -275,8 +283,8 @@ export class Consumer {
 	}
 
 	/** When the frame's last byte landed in this node's group; `undefined` until then. */
-	get arrived(): Instant | undefined {
-		return this.#frame.arrived;
+	get created(): Instant | undefined {
+		return this.#frame.created;
 	}
 
 	#poll(): Uint8Array | undefined | typeof WAIT {

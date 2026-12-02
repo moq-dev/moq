@@ -20,7 +20,6 @@ mod follow;
 // tested without a runtime.
 mod front;
 
-mod aborts;
 mod bytes;
 mod clock;
 mod delivered;
@@ -29,6 +28,8 @@ mod expiry;
 mod idle;
 pub(crate) mod record;
 mod skipped;
+// The skips a front's route copies declared, kept for its logical track.
+mod skips;
 // How far a group's writer reads ahead of its fastest reader.
 pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.
@@ -39,6 +40,9 @@ mod resume;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// Group spans and frame timestamps checked exhaustively.
+#[cfg(all(test, feature = "async"))]
+mod spans_model;
 mod subscription;
 mod time;
 mod weak_cache;

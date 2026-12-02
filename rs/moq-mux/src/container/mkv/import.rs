@@ -739,12 +739,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return Ok(());
 		};
 		let result = self.feed(&mut block, chunk);
-		if let Err(err) = &result {
+		if result.is_err() {
 			// The rest of a failed block is discarded, and the frame it cut short fails its group.
 			if let BlockState::Frames(frames) = std::mem::replace(&mut block.state, BlockState::Skip)
 				&& let Some(frame) = frames.open
 			{
-				frame.abort(err.reason());
+				frame.abort();
 			}
 		}
 		self.block = Some(block);
@@ -1039,16 +1039,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut result = match &self.input {
 			crate::container::Input::Finished => return Ok(()),
 			crate::container::Input::Failed(err) => return Err(err.clone()),
-			crate::container::Input::Refused(err) => {
-				// A frame the refusal cut short fails its group with the reason.
-				self.abort_block(err.reason());
+			crate::container::Input::Refused(_) => {
+				// A frame the refusal cut short gives up its group.
+				self.abort_block();
 				Ok(())
 			}
 			crate::container::Input::Open => self.drain_eof(),
 		};
-		if let Err(err) = &result {
-			// A frame cut short fails its group with the reason, rather than waiting for the rest.
-			self.abort_block(err.reason());
+		if result.is_err() {
+			// A frame cut short gives up its group, rather than waiting for the rest.
+			self.abort_block();
 		}
 		// No frame follows to anchor the clock, so publish the declared track set now, with a track
 		// whose record no keyframe followed as the record stands.
@@ -1078,21 +1078,24 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
 	/// rather than ending them as a complete recording.
 	pub fn abort(mut self, err: moq_net::Error) {
-		self.abort_block(err.clone());
+		// The frame a block was streaming into is held through its track's abort, which ends its
+		// group with `err` too.
+		let block = self.block.take();
 		for track in std::mem::take(&mut self.tracks).into_values() {
 			track.track.abort(err.clone());
 		}
+		drop(block);
 	}
 
-	/// Fail the frame a block was streaming into, which holds its track's group.
-	fn abort_block(&mut self, err: moq_net::Error) {
+	/// Give up the frame a block was streaming into, which holds its track's group.
+	fn abort_block(&mut self) {
 		if let Some(Block {
 			state: BlockState::Frames(frames),
 			..
 		}) = self.block.take()
 			&& let Some(frame) = frames.open
 		{
-			frame.abort(err);
+			frame.abort();
 		}
 	}
 }
@@ -1125,7 +1128,7 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// publishes it again.
 	fn drop(&mut self) {
 		// A frame cut short fails its group before the track ends.
-		self.abort_block(moq_net::Error::Dropped);
+		self.abort_block();
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
 			let ended = track.track.end();
 			drop(track);
@@ -2276,9 +2279,10 @@ mod tests {
 		let err = import.finish_in_place().unwrap_err();
 		assert!(matches!(err, crate::Error::Mkv(Error::Truncated)));
 		let read = frame.read_all().now_or_never().expect("the cut-short frame must fail");
+		// Given up, as any group a publisher leaves unfinished.
 		assert!(matches!(
 			read,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Internal))
+			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
 		));
 		drop(import);
 	}
@@ -2370,7 +2374,7 @@ mod tests {
 			let mut frame = first_frame(&catalog, &consumer).await;
 			match drop {
 				true => std::mem::drop(import),
-				false => import.abort(moq_net::Error::Cancel),
+				false => import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 			}
 			let read = kio::clock::timeout(WAIT, frame.read_all()).await.unwrap();
 			assert!(read.is_err(), "a frame cut short must not read as complete: {read:?}");

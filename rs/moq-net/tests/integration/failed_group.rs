@@ -5,6 +5,7 @@
 //! that group end with an error and reads on to the next group, on every wire.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -90,7 +91,7 @@ async fn hold(reader: &mut track::Subscriber) -> moq_net::group::Consumer {
 
 /// Write one finished group at 100 ms to `track`, then read it from `reader`.
 async fn reads_on(track: &track::Producer, reader: &mut track::Subscriber, version: &str) {
-	let group = track.append_group(at(100), b"next".as_slice()).unwrap();
+	let group = track.append_group(Frame::new(at(100), b"next".as_slice())).unwrap();
 	group.finish().unwrap();
 	let after = kio::clock::timeout(TIMEOUT, reader.recv_group())
 		.await
@@ -116,7 +117,7 @@ async fn reads_past_a_group_a_drop_left_open() {
 			.expect("subscribe timeout")
 			.expect("subscribe");
 
-		let open = first.append_group(at(0), b"held".as_slice()).unwrap();
+		let open = first.append_group(Frame::new(at(0), b"held".as_slice())).unwrap();
 		let mut held = hold(&mut reader).await;
 		drop((first, open));
 
@@ -144,9 +145,9 @@ async fn reads_past_a_group_its_publisher_aborted() {
 			.expect("subscribe");
 		support::harness::subscribed(&track).await;
 
-		let open = track.append_group(at(0), b"cut".as_slice()).unwrap();
+		let open = track.append_group(Frame::new(at(0), b"cut".as_slice())).unwrap();
 		let mut held = hold(&mut reader).await;
-		open.abort(moq_net::Error::App(7)).unwrap();
+		open.abort();
 
 		read_failure(&mut held).await;
 		reads_on(&track, &mut reader, version).await;

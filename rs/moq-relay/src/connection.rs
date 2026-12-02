@@ -544,7 +544,7 @@ pub(crate) fn session_bytes(session: &moq_net::Session) -> moq_auth::Bytes {
 
 #[cfg(test)]
 #[path = "../tests/integration/logs.rs"]
-mod logs;
+pub(crate) mod logs;
 
 #[cfg(test)]
 mod tests {

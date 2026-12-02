@@ -3,6 +3,7 @@
 //! Group key boundaries, directly and through a forwarding origin.
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -63,7 +64,7 @@ async fn largest_quic_key_reaches_the_subscriber() {
 					true => Timestamp::unscaled(key),
 					false => Timestamp::from_micros(key).unwrap(),
 				};
-				let group = track.create_group(timestamp, b"ladder".as_ref()).unwrap();
+				let group = track.append_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
 				group.finish().unwrap();
 				let mut got = kio::clock::timeout(Duration::from_secs(5), sub.recv_group())
 					.await
@@ -73,9 +74,9 @@ async fn largest_quic_key_reaches_the_subscriber() {
 				assert_eq!(got.start, key, "{alpn} relayed={relayed}");
 				let frame = got.read_frame().await.unwrap().unwrap();
 				assert_eq!(frame.payload, b"ladder".as_ref());
-				// Lite-02 carries no timestamps, so its frames carry their key.
+				// Lite-02 and lite-06 carry no timestamps, so their frames carry their key.
 				let expected = match alpn {
-					"moq-lite-02" => Timestamp::unscaled(key),
+					"moq-lite-02" | "moq-lite-06" => Timestamp::unscaled(key),
 					_ => timestamp,
 				};
 				assert_eq!(frame.timestamp, expected, "{alpn} relayed={relayed}");
@@ -118,8 +119,12 @@ async fn wide_key_fails_only_its_subscription() {
 		.unwrap();
 	let narrow = broadcast.broadcast().create_track("narrow", timed()).unwrap();
 	broadcast.announce().unwrap();
-	let _group = wide.create_group(Timestamp::unscaled(WIDE), b"wide".as_ref()).unwrap();
-	let _group = narrow.append_group(Timestamp::ZERO, b"narrow".as_ref()).unwrap();
+	let _group = wide
+		.append_group(Frame::new(Timestamp::unscaled(WIDE), b"wide".as_ref()))
+		.unwrap();
+	let _group = narrow
+		.append_group(Frame::new(Timestamp::ZERO, b"narrow".as_ref()))
+		.unwrap();
 
 	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
@@ -189,8 +194,12 @@ async fn a_later_wide_group_fails_only_that_subscription() {
 		.unwrap();
 	let narrow = broadcast.broadcast().create_track("narrow", timed()).unwrap();
 	broadcast.announce().unwrap();
-	let _group = wide.append_group(Timestamp::unscaled(0), b"first".as_ref()).unwrap();
-	let _group = narrow.append_group(Timestamp::ZERO, b"narrow".as_ref()).unwrap();
+	let _group = wide
+		.append_group(Frame::new(Timestamp::unscaled(0), b"first".as_ref()))
+		.unwrap();
+	let _group = narrow
+		.append_group(Frame::new(Timestamp::ZERO, b"narrow".as_ref()))
+		.unwrap();
 
 	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
@@ -215,7 +224,9 @@ async fn a_later_wide_group_fails_only_that_subscription() {
 	assert_eq!(group.start, 0);
 	assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"first".as_ref());
 
-	let _group = wide.create_group(Timestamp::unscaled(WIDE), b"wide".as_ref()).unwrap();
+	let _group = wide
+		.append_group(Frame::new(Timestamp::unscaled(WIDE), b"wide".as_ref()))
+		.unwrap();
 
 	let result = kio::clock::timeout(Duration::from_secs(5), sub.recv_group())
 		.await

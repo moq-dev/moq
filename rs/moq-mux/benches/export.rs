@@ -32,7 +32,7 @@ impl Drop for Fixture {
 /// A broadcast of `tracks` audio tracks with `frames` queued frames each, finished unless `live`.
 async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, moq_mux::catalog::Consumer, Fixture) {
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
@@ -249,7 +249,7 @@ async fn prepare_video(
 	pattern: &str,
 ) -> (moq_mux::Source, moq_mux::catalog::Consumer, Fixture) {
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());

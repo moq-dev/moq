@@ -1,5 +1,6 @@
 //! A snapshot reader on a received track never waits on a hole the subscription still owes.
 use moq_json::snapshot;
+use moq_net::frame::Frame;
 use moq_net::{fuzz, track};
 use serde_json::{Value, json};
 use std::{task::Poll, time::Duration};
@@ -27,12 +28,14 @@ fn reads_skip_an_owed_hole() {
 		let mut latest = snapshot::Consumer::<Value>::new(track.consume(), Default::default());
 		let mut next = snapshot::Consumer::<Value>::new(track.consume(), Default::default());
 		let waiter = kio::Waiter::noop();
+		// A copy lands groups out of order, as its feed delivers them.
+		let writer = track.requests();
 		let put = |start: u64| {
-			let group = track
-				.create_group(
+			let group = writer
+				.create_group(Frame::new(
 					moq_net::Timestamp::unscaled(start),
 					serde_json::to_vec(&json!({ "n": start })).unwrap(),
-				)
+				))
 				.unwrap();
 			group.finish().unwrap();
 		};

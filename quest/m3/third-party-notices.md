@@ -10,10 +10,10 @@ redistribution meets MIT's and BSD's notice terms without a hand-kept list.
 
 ## Plan
 
-Found 2026-11-29 while shipping `rs/moq-opus/LICENSE` as `LICENSE-OPUS`
+Found 2026-11-29 while shipping `rs/kopus/LICENSE` as `LICENSE-OPUS`
 ([moq-opus-release-config](https://github.com/moq-dev/moq/pull/9974)): moq-ffi also links
-vendored code with its own notices that no artifact ships, namely `rs/moq-congestion/src/gcc/LICENSE`
-(WebRTC, BSD), `rs/moq-nvenc/LICENSE`, and `rs/moq-vaapi/LICENSE{,.cros-codecs,.libva}`
+vendored code with its own notices that no artifact ships, namely `rs/kongest/src/gcc/LICENSE`
+(WebRTC, BSD), kodecs-nvenc's `LICENSE` (NVENC, MIT, now a crates.io dependency from moq-dev/kodecs), and `rs/moq-vaapi/LICENSE{,.cros-codecs,.libva}`
 (ChromiumOS BSD, libva MIT), plus every crates.io dependency under MIT or BSD, whose notices
 binary redistributions must carry too.
 

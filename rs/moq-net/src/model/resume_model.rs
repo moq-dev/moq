@@ -9,6 +9,7 @@
 //!
 //! `MOQ_RESUME_SEED` and `MOQ_RESUME_CASES` pick the cases; nightly sweeps a fresh seed.
 
+use crate::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -450,7 +451,7 @@ impl Model {
 			..Default::default()
 		};
 		let (origin, driver) = Producer::new(origin);
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		Self {
 			consumer: origin.consume(),
 			origin,
@@ -490,11 +491,11 @@ impl Model {
 				}
 				let parts = copy.groups.get_mut(&group).map(Vec::as_mut_slice).unwrap_or_default();
 				for writer in parts.iter_mut().filter_map(|part| part.writer.take()) {
-					let _ = writer.abort(Error::Stream(GIVE_UP));
+					let _ = writer.handle().abort(Error::Stream(GIVE_UP));
 				}
 				// A fetched tail is not the live feed's: the feed reports the group dropped.
 				if !parts.iter().any(|part| part.from == 0) {
-					copy.track.drop_groups(group..group + 1, GIVE_UP);
+					copy.track.drop_groups(group..group + 1);
 				}
 				publisher.given_up.insert(group);
 			}
@@ -596,7 +597,7 @@ impl Model {
 		copy.serving.abort();
 		for part in copy.groups.into_values().flatten() {
 			if let Some(writer) = part.writer {
-				let _ = writer.abort(route_failure());
+				let _ = writer.handle().abort(route_failure());
 			}
 		}
 		let _ = copy.track.abort(route_failure());
@@ -678,7 +679,9 @@ impl Model {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
 				let at = Timestamp::from_millis(group).unwrap();
-				writer.write_frame(at, payload(identity, group, part.written)).unwrap();
+				writer
+					.write_frame(Frame::new(at, payload(identity, group, part.written)))
+					.unwrap();
 				part.written += 1;
 			}
 			if part.written == frames(group) {
@@ -711,7 +714,7 @@ impl Model {
 						if copy.given_up.contains(&group) {
 							fill.refuse_groups(group..group + 1, Error::Stream(GIVE_UP));
 						} else if written == 0 || written < from || held.into_iter().any(|part| part.from <= from) {
-							fill.refuse_groups(group..group + 1, Error::NotFound);
+							fill.refuse_groups(group..group + 1, Error::Stream(StreamError::NotFound));
 						} else if let Ok(Some(writer)) = fill.accept(group, None) {
 							// The fill starts at the frame its readers want, which may not exist yet.
 							copy.groups.entry(group).or_default().push(Part {
@@ -723,7 +726,7 @@ impl Model {
 						}
 					}
 					if end > GROUPS {
-						fill.refuse_groups(GROUPS.max(start)..end, Error::NotFound);
+						fill.refuse_groups(GROUPS.max(start)..end, Error::Stream(StreamError::NotFound));
 					}
 				}
 			}

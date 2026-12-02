@@ -2,16 +2,21 @@
 
 ## Goal
 
-The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
-and Video runs, which the cut's release gate runs, and the test flakes that turn
-them red. CI cost and `release`-line backports
-that need not block the cut live in m3, including the ci epic.
+Everything that blocks a release, of any kind: the cut, a release-plz patch,
+or a backport waits while m0 holds a quest (decided 2026-12-01, see the
+[questline](/quest/README.md)). Until the `0.22.0` cut that is the cut's
+operational work: passing Nightly, Interop, and Video runs, the test flakes that
+turn them red, and regressions a Nightly batch or release check finds. CI cost
+and `release`-line work that need not block a release live in m3, including the
+ci epic.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure. If `finish * -> gst` turns Interop red again before the cut, the gst quest moves back to m0's open `test-flakes-N` epic, since green Interop is a cut blocker.
+
 Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ Kotlin moves off Maven Central to a self-hosted repository at `maven.moq.dev` on Backblaze B2, published per tag (`kt-maven-b2`, replacing `kt-ffi-maven-0428` and its Sonatype request) (rejected: asking Sonatype for higher limits; Cloudflare R2; keeping a monthly Central mirror).
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, `quic-ecn-prior-path`, and `queue-report-isolation`, overriding `#9659`/`#9660` to switch ruleset 2420853 to the build job's own context, since named `Merge queue / CI`), pulled `owed-group-pass-over` and `kt-ffi-maven-0428` back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m0/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, `quic-ecn-prior-path`, and `queue-report-isolation`, overriding `#9659`/`#9660` to switch ruleset 2420853 to the build job's own context, since named `Merge queue / CI`), pulled `owed-group-pass-over` and `kt-ffi-maven-0428` back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m3/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus

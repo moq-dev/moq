@@ -173,13 +173,17 @@ test("producers publish only records their consumers read", async () => {
 		for (let event = await windows.next(); event; event = await windows.next()) events.push(event.value);
 		expect(events, name).toEqual([{ push: { index: 0, value: 0 } }, { push: { index: 1, value: 1 } }]);
 
-		// A log missing a record ends with the refusal rather than a frame its reader rejects.
+		// A log missing a record ends with the refusal rather than a frame its reader rejects. The
+		// reader holds the log's group first: the aborted group leaves the cache, so a later one
+		// gets the refusal without record 0.
 		const streamTrack = new Track.Producer("stream");
 		const stream = new Stream.Producer<unknown>({ track: streamTrack });
-		stream.append(0, key());
-		expect(() => stream.append(value, key()), name).toThrow(TypeError);
 		const records = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
+		stream.append(0, key());
 		expect((await records.next())?.value, name).toBe(0);
+		expect(() => stream.append(value, key()), name).toThrow(TypeError);
 		await expect(records.next(), name).rejects.toThrow(TypeError);
+		const late = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
+		await expect(late.next(), name).rejects.toThrow(TypeError);
 	}
 });

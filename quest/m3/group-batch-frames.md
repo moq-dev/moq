@@ -2,7 +2,7 @@
 
 ## Goal
 
-Expose `group::Consumer::poll_read_batch(&mut self, waiter: &kio::Waiter, out: &mut Vec<Frame>, max: usize) -> Poll<Result<()>>`, `group::Consumer::read_batch(&mut self, out: &mut Vec<Frame>, max: usize) -> Result<()>` (under `feature = "async"`), and `group::Producer::write_batch(&mut self, frames: &[Frame]) -> Result<()>` on `moq-net`, preserving and stamping `Frame::created()` (after [frame-writes](/quest/m2/api-audit/frame-writes.md)). Native Rust callers and `kixel-ai/rust2`'s [frame-delivery](https://github.com/kixel-ai/rust2/blob/main/quest/m2/frame-delivery.md) bindings amortize per-frame lock, wake, and FFI overhead. Boundaries: Rust `moq-net` only (no `js/net` or UniFFI `moq-ffi` changes), no wire changes, no changes to streaming `create_frame`, and `lite`/`ietf` publishers keep `poll_read_objects`.
+Expose `group::Consumer::poll_read_batch(&mut self, waiter: &kio::Waiter, out: &mut Vec<Frame>, max: usize) -> Poll<Result<()>>`, `group::Consumer::read_batch(&mut self, out: &mut Vec<Frame>, max: usize) -> Result<()>` (under `feature = "async"`), and `group::Producer::write_batch(&mut self, frames: &[Frame]) -> Result<()>` on `moq-net`, preserving and stamping the public `Frame::created` field (from [moq-dev/moq#9967](https://github.com/moq-dev/moq/pull/9967) and [moq-dev/moq#10034](https://github.com/moq-dev/moq/pull/10034)). Native Rust callers and `kixel-ai/rust2`'s [frame-delivery](https://github.com/kixel-ai/rust2/blob/main/quest/m2/frame-delivery.md) bindings amortize per-frame lock, wake, and FFI overhead. Boundaries: Rust `moq-net` only (no `js/net` or UniFFI `moq-ffi` changes), no wire changes, no changes to streaming `create_frame`, and `lite`/`ietf` publishers keep `poll_read_objects`.
 
 ## Plan
 
@@ -13,7 +13,7 @@ Settled 2026-11-29 in [kixel-ai/rust2#1112](https://github.com/kixel-ai/rust2/pu
 
 Settled 2026-11-29 in `moq-dev/moq` (maintainer, `/quest-plan`):
 
-- ✅ Expose `read_batch` and `write_batch` on `moq-net` using `Frame::created()` after [frame-writes](/quest/m2/api-audit/frame-writes.md), rather than `arrived` (rejected: Drop).
+- ✅ Expose `read_batch` and `write_batch` on `moq-net` using `Frame::created()` from [moq-dev/moq#9967](https://github.com/moq-dev/moq/pull/9967), rather than `arrived` (rejected: Drop).
 - ✅ Rust `moq-net` only: skip mirroring `readBatch`/`writeBatch` into `js/net` and skip UniFFI `moq-ffi` (rejected: mirror in `js/net`). Hand-written `js/net` has no FFI boundary or per-frame mutex and moves to `rust2-wasm` ([rs2ts-js](/quest/m5/rs2ts-js.md)); UniFFI `moq-ffi` is replaced by [ffi-exporter](/quest/m3/ffi-exporter.md).
 - ✅ Expose `pub fn poll_read_batch(&mut self, waiter: &kio::Waiter, out: &mut Vec<Frame>, max: usize) -> Poll<Result<()>>` beside `#[cfg(feature = "async")] pub async fn read_batch` (rejected: expose async `read_batch` only). Matches `poll_read_frame`/`read_frame` and works with `default-features = false`.
 - ✅ Sized `M` (decided 2026-11-29 on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992); rejected: keeping `S`) to budget for atomic batch validation, deferred error retention across route switches, and both async and sans-IO coverage.
@@ -35,14 +35,10 @@ Semantics to implement in `rs/moq-net/src/model/group.rs`:
    - An empty slice (`&[]`) still checks metadata-copy and closed state without setting `state.wrote = true` or marking the group started.
    - Reuse the validation and commit path of the existing `#[cfg(any(test, feature = "fuzz"))]` `write_frames` (keeping `frame::Buffer<N>`'s zero-alloc path intact for [ingest-batch](/quest/m4/perf/ingest-batch.md)).
 3. **Validation:**
-   - Unit tests in `rs/moq-net/src/model/group.rs` covering: `max == 0`; `max > 0` clean EOF clearing a non-empty `out`; `read_batch` future dropped before first poll leaving `out` intact; pending-then-cancelled clearing `out`; error on empty clearing `out`; error after first frame (including a deferred error after route resumption onto a sparse replacement) returning the frames first and then the retained error on the next call; `created()` preserved on read and freshly stamped on `write_batch`; batch rejected past frame 32 leaving the group unchanged; compressed group (including an incompressible 32 MiB frame whose DEFLATE slice exceeds `MAX_CACHE_BYTES`) and metadata-copy error paths; empty `write_batch(&[])`; and `cargo check -p moq-net --no-default-features` verifying `poll_read_batch` without `async`.
+   - Unit tests in `rs/moq-net/src/model/group.rs` covering: `max == 0`; `max > 0` clean EOF clearing a non-empty `out`; `read_batch` future dropped before first poll leaving `out` intact; pending-then-cancelled clearing `out`; error on empty clearing `out`; error after first frame (including a deferred error after route resumption onto a sparse replacement) returning the frames first and then the retained error on the next call; `Frame::created` preserved on read and freshly stamped on `write_batch`; batch rejected past frame 32 leaving the group unchanged; compressed group (including an incompressible 32 MiB frame whose DEFLATE slice exceeds `MAX_CACHE_BYTES`) and metadata-copy error paths; empty `write_batch(&[])`; and `cargo check -p moq-net --no-default-features` verifying `poll_read_batch` without `async`.
    - Run `just ci`.
 
 Public API: additive in `moq-net` (`group::Consumer::poll_read_batch`, `group::Consumer::read_batch`, `group::Producer::write_batch`). Wire: none.
-
-## Required
-
-- [Take Frame in moq-net writes and rename arrived() to created()](/quest/m2/api-audit/frame-writes.md) - settles `Frame::created()` and single-argument `write_frame(Frame)` that `read_batch` and `write_batch` match
 
 ## Related
 

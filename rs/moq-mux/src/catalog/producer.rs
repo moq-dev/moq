@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
@@ -405,7 +406,7 @@ impl<E: CatalogExt> Outputs<E> {
 		let Some(msf) = msf.render(catalog, &self.msf_track.broadcast().path)? else {
 			return Ok(());
 		};
-		let group = self.msf_track.append_group(at, msf)?;
+		let group = self.msf_track.append_group(Frame::new(at, msf))?;
 		#[cfg(test)]
 		self.published[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		group.finish()?;
@@ -1763,7 +1764,7 @@ mod test {
 	async fn msf_publishes_the_referenced_namespace() {
 		for (path, expected) in [(Some("room/catalog"), "room/left"), (Some(""), "left"), (None, "left")] {
 			let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-			let driver = tokio::spawn(moq_net::time::run(driver));
+			let driver = tokio::spawn(moq_net::clock::run(driver));
 			let mut broadcast = match path {
 				Some(path) => origin
 					.route(path, moq_net::origin::RouteOptions::hidden())
@@ -1818,16 +1819,21 @@ mod test {
 		for name in [hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME] {
 			readers.push(broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap());
 		}
-		catalog.abort(moq_net::Error::Unauthorized);
+		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		for reader in &mut readers {
-			assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Unauthorized)));
+			assert!(matches!(
+				reader.recv_group().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+			));
 		}
 		assert!(copy.finish().is_err());
 		assert!(matches!(
 			copy.modify(copy.next_timestamp()).err(),
-			Some(crate::Error::Moq(moq_net::Error::Unauthorized))
+			Some(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Unauthorized
+			)))
 		));
-		copy.abort(moq_net::Error::Cancel);
+		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1843,7 +1849,7 @@ mod test {
 			.await
 			.unwrap();
 		catalog.finish().unwrap();
-		copy.abort(moq_net::Error::Unauthorized);
+		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		while reader.recv_group().await.unwrap().is_some() {}
 		assert!(matches!(
 			catalog.modify(catalog.next_timestamp()).err(),
@@ -1866,14 +1872,14 @@ mod test {
 			.outputs
 			.hang
 			.clone()
-			.abort(moq_net::Error::Unauthorized)
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
 			.unwrap();
 		let err = catalog.finish().unwrap_err();
 		loop {
 			match msf.recv_group().await {
 				Ok(Some(_)) => continue,
 				Ok(None) => panic!("the MSF track ended cleanly after a failed finish"),
-				Err(moq_net::Error::Unauthorized) => break,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => break,
 				Err(other) => panic!("the MSF track ended with {other} instead of the finish cause"),
 			}
 		}
@@ -2680,7 +2686,7 @@ mod test {
 		use std::time::Duration;
 
 		let captured = kio::clock::now();
-		let wall = moq_net::time::EPOCH + Duration::from_millis(60_000);
+		let wall = moq_net::clock::EPOCH + Duration::from_millis(60_000);
 		let clock = crate::Clock::at(captured, wall).unwrap();
 		let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
 		let front = origin
@@ -2854,7 +2860,7 @@ mod test {
 
 		kio::clock::sleep(Duration::from_secs(5)).await;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let wall = moq_net::time::EPOCH + Duration::from_millis(60_000);
+		let wall = moq_net::clock::EPOCH + Duration::from_millis(60_000);
 		let start = kio::clock::now().saturating_sub(Duration::from_secs(5));
 		let config = Config::default().with_clock(crate::Clock::at(start, wall).expect("a representable wall"));
 		let catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3029,7 +3035,7 @@ mod test {
 		use std::time::Duration;
 
 		let now = Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::time::EPOCH + now);
+		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 3600).unwrap();
 		hang::catalog::Clock::new(zero.convert(scale).unwrap()).unwrap()
 	}
@@ -3059,7 +3065,7 @@ mod test {
 
 		// The faked host wall clock moves with time, as a real one does.
 		tokio::time::advance(std::time::Duration::from_secs(3)).await;
-		crate::clock::fake_host_wall(moq_net::time::EPOCH + std::time::Duration::from_secs(86_403));
+		crate::clock::fake_host_wall(moq_net::clock::EPOCH + std::time::Duration::from_secs(86_403));
 		assert_eq!(
 			catalog.timestamp(None).unwrap(),
 			moq_net::Timestamp::from_micros(3_603_000_000).unwrap()
@@ -3081,7 +3087,7 @@ mod test {
 		hang::catalog::Clock,
 	) {
 		let now = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::time::EPOCH + now);
+		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 5).unwrap();
 		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
 
@@ -3168,7 +3174,7 @@ mod test {
 	#[tokio::test(start_paused = true)]
 	async fn an_adopting_edit_at_zero_passes_a_stamp_staged_before_zero() {
 		let day = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::time::EPOCH + day);
+		crate::clock::fake_host_wall(moq_net::clock::EPOCH + day);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -3178,7 +3184,7 @@ mod test {
 		// The input starts two seconds later, its PTS zero now.
 		tokio::time::advance(std::time::Duration::from_secs(2)).await;
 		let now = day + std::time::Duration::from_secs(2);
-		crate::clock::fake_host_wall(moq_net::time::EPOCH + now);
+		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs()).unwrap();
 		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
 
@@ -3203,7 +3209,7 @@ mod test {
 
 		// The same mapping from `with_clock` agrees in any units, without reading the host's wall
 		// clock, which may be unset.
-		let zero = moq_net::time::EPOCH + Duration::from_micros(input.wall().as_micros().unwrap() as u64);
+		let zero = moq_net::clock::EPOCH + Duration::from_micros(input.wall().as_micros().unwrap() as u64);
 		let fixed = crate::Clock::at(kio::clock::now(), zero).unwrap();
 		seed.sync.clock = Some(an_hour_ago(moq_net::Timescale::MILLI));
 		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
@@ -3326,7 +3332,7 @@ mod test {
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		assert_eq!(catalog.snapshot().sync.clock, None);
 
-		let wall = moq_net::time::EPOCH;
+		let wall = moq_net::clock::EPOCH;
 		let pts = moq_net::Timestamp::from_micros(1_000_000).unwrap();
 		assert!(matches!(
 			catalog.timebase().place(pts, wall),

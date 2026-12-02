@@ -8,8 +8,8 @@ import type { Manual } from "@moq/clock/test";
 import * as cache from "../cache.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { StreamCode, StreamError, toStreamCode } from "../error.ts";
-import { hooks, type Recv, staleHole } from "../internal.ts";
+import { StreamCode, toStreamCode } from "../error.ts";
+import { holeError, hooks, type Recv, staleHole } from "../internal.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -92,6 +92,12 @@ function tap() {
 				.filter((entry) => entry.hop === hop)
 				.map((entry) => [entry.kind, entry.start, entry.end, entry.error]);
 		},
+		/** {@link on}, but only the chain's own subscriptions, no recovery's. */
+		main(hop: Hop): unknown[][] {
+			return heard
+				.filter((entry) => entry.hop === hop && !entry.recovery)
+				.map((entry) => [entry.kind, entry.start, entry.end, entry.error]);
+		},
 		hold(fn: ((heard: Heard) => boolean) | undefined) {
 			hold = fn;
 		},
@@ -140,9 +146,15 @@ async function chain(up: Version, down: Version, timescale = Timescale.MILLI) {
 	return {
 		track,
 		remote,
-		/** Write a group presenting at `millis`, its key, with `size` bytes of payload. */
+		/**
+		 * Write a group presenting at `millis`, its key, with `size` bytes of payload, below the newest
+		 * group or not, skipping nothing: the track's keys are milliseconds, so an append would skip
+		 * every one between groups.
+		 */
 		write(millis: number, size = 1) {
-			track.createGroup({ payload: new Uint8Array(size), timestamp: Timestamp.fromMillis(millis) }).finish();
+			const group = hooks.createEmpty(track, BigInt(Math.floor(Timestamp.fromMillis(millis).as(timescale))));
+			group.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.fromMillis(millis) });
+			group.finish();
 		},
 		/** How many FETCHes the relay sent upstream, and the viewer sent the relay. */
 		fetches() {
@@ -216,7 +228,7 @@ function settled(recv: Recv | undefined): unknown[] {
 		case "group":
 			return ["group", recv.group.start];
 		case "drop":
-			return [recv.skip ? "skip" : "drop", recv.start, recv.end, toStreamCode(recv.error)];
+			return [recv.reason === "skip" ? "skip" : "drop", recv.start, recv.end, toStreamCode(holeError(recv))];
 		case "error":
 			return ["error", recv.error];
 		default:
@@ -321,34 +333,29 @@ test("a group the relay evicted while the publisher holds it is filled for a wid
 
 // Mirrors Rust `an_origin_eviction_drop_is_forwarded_final` in
 // rs/moq-net/tests/integration/drop_record.rs.
-test("an origin's evicted drops cross the relay unchanged, and no update re-offers them", async () => {
+test("an origin's dropped groups reach a relay reader not found, and no update re-offers them", async () => {
 	using clock = manual();
 	const wire = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
 	const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(2000) } }));
 	await chained.reached();
-	const evicted = () => ({ error: new StreamError(StreamCode.Evicted, { message: "group evicted from the cache" }) });
 	chained.write(0);
 	expect(settled(await next(reader))).toEqual(["group", 0n]);
-	// The groups before 200 the origin's cache evicted, and those before 400 its retention expired:
-	// both EVICTED, never OLD.
-	hooks.dropTrackGroups(chained.track, 1n, 200n, evicted());
+	// The groups before 200 and between 200 and 400 the origin no longer has.
+	hooks.dropTrackGroups(chained.track, 1n, 200n, { reason: "drop" });
 	chained.write(200);
-	hooks.dropTrackGroups(chained.track, 201n, 400n, evicted());
+	hooks.dropTrackGroups(chained.track, 201n, 400n, { reason: "drop" });
 	chained.write(400);
-	const got: unknown[][] = [];
-	for (let i = 0; i < 4; i++) got.push(settled(await next(reader)));
+	const got = await drain(clock, reader);
 	expect(groupsOf(got)).toEqual([200n, 400n]);
-	expect(got.filter((row) => row[0] !== "group")).toEqual([
-		["drop", 1n, 200n, StreamCode.Evicted],
-		["drop", 201n, 400n, StreamCode.Evicted],
-	]);
-	for (const hop of ["up", "down"] as const) {
-		expect(wire.on(hop)).toEqual([
-			["drop", 1n, 200n, StreamCode.Evicted],
-			["drop", 201n, 400n, StreamCode.Evicted],
-		]);
-	}
+	// A not-found drop is its subscription's alone, so the relay records none: its reader asks a
+	// recovery for the groups, which the origin names not found.
+	const notFound = [
+		["drop", 1n, 200n, StreamCode.NotFound],
+		["drop", 201n, 400n, StreamCode.NotFound],
+	];
+	expect(got.filter((row) => row[0] !== "group")).toEqual(notFound);
+	for (const hop of ["up", "down"] as const) expect(wire.main(hop)).toEqual(notFound);
 
 	// A widening and a narrowing each reach the publisher, and neither drops nor offers them again.
 	const heard = wire.heard.length;
@@ -364,8 +371,6 @@ test("an origin's evicted drops cross the relay unchanged, and no update re-offe
 	reader.close();
 	await chained.close();
 });
-// Mirrors Rust `a_lite06_hop_keeps_a_reported_group_dropped` in
-// rs/moq-net/tests/integration/drop_record.rs.
 for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 	const name = down === Version.DRAFT_07 ? "lite-07" : "lite-06";
 	test(`through a lite-06 hop, a reported group stays dropped for every ${name} reader, and a shrink sends no drops`, async () => {
@@ -392,12 +397,19 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		]);
 
 		// A widened reader and a new one each find groups 1 and 2 still dropped, though the
-		// publisher holds them. The new one starts at the oldest group, not a time: a copy received
-		// over lite-06 answers live subscriptions alone, so a range naming a key is refused.
-		reader.update(withMax({ delay: { max: null } }));
-		const fresh = chained.remote.track("video").subscribe({ ...WIDE, ranges: [{}] });
+		// publisher holds them. The new one starts at the oldest group, not a time. Wide but
+		// bounded: an unbounded budget still gives a gap up a grace after it is late on a wire that
+		// never names a start.
+		reader.update(withMax({ delay: { max: Duration.millis(60_000) } }));
+		const fresh = chained.remote
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, order: "ascending", ranges: [{}] }));
 		expect(groupsOf(await drain(clock, fresh))).toEqual([0n, 3n, 6n]);
-		expect(groupsOf(await drain(clock, reader))).toEqual([]);
+		// Over lite-07 the viewer's recoveries for groups 1 and 2 ask with no max delay, which a lite-06
+		// copy gives up a grace after it is late, so the relay asks upstream for the keys between groups
+		// 3 and 6 and is told they are not there, which it names to the viewer then.
+		const notFound = down === Version.DRAFT_07 ? [["drop", 4n, 6n, StreamCode.NotFound]] : [];
+		expect(await drain(clock, reader)).toEqual(notFound);
 
 		// A shrink sends no drops upstream, nor any new one downstream.
 		fresh.close();
@@ -409,8 +421,10 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		expect(wire.on("up", heard)).toEqual([]);
 		for (const row of wire.on("down", heard)) expect([row[1], row[2]]).toEqual([1n, 3n]);
 		chained.track.finish();
-		// The keys between groups 3 and 6 were never produced, which lite-06 can only say as a drop.
-		expect(await drain(clock, reader)).toEqual([["drop", 4n, 6n, StreamCode.Old], ["done"]]);
+		// The keys between groups 3 and 6 were never produced, which lite-06 can only say as a drop. A
+		// lite-07 reader already has them as not found, and every report is final.
+		const final = down === Version.DRAFT_07 ? [] : [["drop", 4n, 6n, StreamCode.Old]];
+		expect(await drain(clock, reader)).toEqual([...final, ["done"]]);
 		expect(chained.ended()).toBe(false);
 
 		reader.close();
@@ -418,15 +432,15 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 	});
 }
 
-// A copy received over lite-06 can't be asked by key, so nothing fetches the group back: the Rust
-// `a_reported_drop_is_fetched_for_a_widened_reader` runs over lite-07 alone.
-test("through a lite-06 upstream, a group reported dropped as it lands stays dropped for a widened lite-07 viewer", async () => {
+// Mirrors the Rust `a_reported_drop_is_fetched_for_a_widened_reader`, through a lite-06 upstream: the
+// relay's copy brings the group back once a viewer asks for it with a wider budget.
+test("through a lite-06 upstream, a group reported dropped as it lands reaches a widened lite-07 viewer", async () => {
 	using clock = manual();
 	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
 	for (let key = 0n; key < 10n; key++) {
 		if (key !== 7n) chained.write(Number(key) * 1000);
 	}
-	// Reaches groups 5 and up by media time.
+	// Reaches groups 5 and up, which the publisher resolved from the budget.
 	const first = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(3500) }, ranges: [{}] }));
@@ -441,14 +455,28 @@ test("through a lite-06 upstream, a group reported dropped as it lands stays dro
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 
 	// The relay forwards the drop to the lite-07 viewer as a stale one, which holds only for a
-	// budget no wider than its own, but its copy answers no request naming the group, so a widened
-	// reader and a later one both find it dropped.
+	// budget no wider than its own. The viewer's recoveries ask with no max delay, under which the
+	// relay's lite-06 copy gives up the keys between its groups a grace after they are late, and its
+	// recovery of the keys below group 7 brings that group from the publisher. So a newcomer reads
+	// every group, as through a cold relay, and the widened reader gets group 7 too.
 	first.update(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, second))).toEqual([0n, 1000n, 2000n, 3000n, 4000n, 5000n, 6000n, 8000n, 9000n]);
+	expect(groupsOf(await drain(clock, second))).toEqual([
+		0n,
+		1000n,
+		2000n,
+		3000n,
+		4000n,
+		5000n,
+		6000n,
+		7000n,
+		8000n,
+		9000n,
+	]);
+	expect(groupsOf(await drain(clock, first))).toEqual([7000n]);
 
 	chained.track.finish();
 	for (const reader of [first, second]) expect(groupsOf(await drain(clock, reader))).toEqual([]);
@@ -576,25 +604,35 @@ test("a run of billions of sequences is settled by each reader in one step, drop
 	for (const reader of [narrow, wide]) expect(settled(await next(reader))).toEqual(["group", 0n]);
 	const before = chained.fetches();
 
-	hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, { error: new StreamError(StreamCode.Cancel) });
-	chained.track.skipGroups(1n + BILLIONS, 1n + 2n * BILLIONS);
+	hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, { reason: "drop" });
+	hooks.skipTrackGroups(chained.track, 1n + BILLIONS, 1n + 2n * BILLIONS);
 	chained.write(Number(1n + 2n * BILLIONS));
+	// The skip is final for the relay, and the drop is its subscription's alone, so each reader asks
+	// for the dropped run again, in one recovery the publisher names not found.
 	for (const reader of [narrow, wide]) {
-		const got: unknown[][] = [];
-		for (let i = 0; i < 3; i++) got.push(settled(await within(clock, reader)));
-		expect(got).toEqual([
-			["drop", 1n, 1n + BILLIONS, StreamCode.Cancel],
-			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.NotFound],
-			["group", 1n + 2n * BILLIONS],
-		]);
+		const got = await drain(clock, reader);
+		expect(got).toHaveLength(3);
+		expect(got).toEqual(
+			expect.arrayContaining([
+				["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
+				["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.NotFound],
+				["group", 1n + 2n * BILLIONS],
+			]),
+		);
 	}
 	// Each run goes out as it was learned, as one message.
-	for (const hop of ["up", "down"] as const)
-		expect(wire.on(hop)).toEqual([
-			["drop", 1n, 1n + BILLIONS, StreamCode.Cancel],
+	expect(wire.main("up")).toEqual([
+		["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
+		["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
+	]);
+	expect(wire.main("down")).toEqual(
+		expect.arrayContaining([
+			["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
 			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
-		]);
-	expect(chained.fetches()).toEqual(before);
+		]),
+	);
+	// One recovery each for the readers and the relay's own reader, however many sequences the run holds.
+	expect(chained.fetches().up - before.up).toBeLessThanOrEqual(3);
 
 	for (const reader of [narrow, wide]) reader.close();
 	await chained.close();
@@ -617,7 +655,7 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		expect(settled(await next(reader))).toEqual(["group", 0n]);
 		if (judged === "unsettled by a widening")
 			hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, staleHole(1500));
-		else chained.track.skipGroups(1n, 1n + BILLIONS);
+		else hooks.skipTrackGroups(chained.track, 1n, 1n + BILLIONS);
 		chained.write(Number(1n + BILLIONS));
 		const expected = judged === "unsettled by a widening" ? StreamCode.Old : StreamCode.NotFound;
 		expect(settled(await next(reader))[3]).toBe(expected);
@@ -629,10 +667,32 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		else await clock.advance(cache.DEFAULT_EXPIRY.mul(2));
 		const after = await drain(clock, reader);
 		expect(after.length).toBeLessThanOrEqual(1);
-		expect(chained.fetches().up - before.up).toBeLessThanOrEqual(1);
+		// The relay's recovery and its reader's each ask once: a not-found answer is the asking
+		// subscription's alone, so neither settles the other.
+		expect(chained.fetches().up - before.up).toBeLessThanOrEqual(2);
 
 		reader.close();
 		wide?.close();
 		await chained.close();
 	});
 }
+
+// A relay warmed by a narrow reader serves a widened newcomer what a cold one would, and a later one
+// too, over a lite-06 upstream. Mirrors the Rust `a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would`.
+test("through a lite-06 upstream, a warm relay serves every widened newcomer what a cold one would", async () => {
+	using clock = manual();
+	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
+	for (let key = 0n; key < 10n; key++) chained.write(Number(key) * 1000);
+	const narrow = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(3500) }, ranges: [{}] }));
+	await chained.reached();
+	expect(groupsOf(await drain(clock, narrow))).toEqual([5000n, 6000n, 7000n, 8000n, 9000n]);
+	const all = [0n, 1000n, 2000n, 3000n, 4000n, 5000n, 6000n, 7000n, 8000n, 9000n];
+	const newcomers = [0, 1].map(() =>
+		chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] })),
+	);
+	for (const reader of newcomers) expect(groupsOf(await drain(clock, reader))).toEqual(all);
+	for (const reader of [narrow, ...newcomers]) reader.close();
+	await chained.close();
+});

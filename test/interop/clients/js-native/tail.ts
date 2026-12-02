@@ -89,7 +89,7 @@ function write(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	for (let sequence = 0; sequence < GROUPS; sequence++) {
 		if (drop && sequence === 1) {
-			appendNext(track, frames(sequence).slice(0, 1)).abort(new Error("cut"));
+			appendNext(track, frames(sequence).slice(0, 1)).abort();
 			continue;
 		}
 		appendNext(track, frames(sequence)).finish();
@@ -105,10 +105,11 @@ function serveHistory(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	const timestamp = Moq.Time.Timestamp.unscaled(BigInt(GROUPS - 1));
 	const [first, ...rest] = frames(GROUPS - 1);
-	const live = track.createGroup({ payload: first, timestamp });
+	// Opened first, so the groups below the live one stay owed to it rather than skipped.
+	const requests = track.requests();
+	const live = requests.createGroup({ payload: first, timestamp });
 	for (const payload of rest) live.writeFrame({ payload, timestamp });
 	live.finish();
-	const requests = track.requests();
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			for (let sequence = fill.wanted(); sequence !== undefined; sequence = fill.wanted()) {
@@ -147,7 +148,7 @@ try {
 		const broadcastPublication = origin.route(Moq.Path.from(path), { hidden: true });
 		const broadcast = broadcastPublication.broadcast;
 		if (datagram) {
-			// Untimed: each datagram's timestamp is unscaled at its sequence, which the OBJECT_DATAGRAM carries as its group ID.
+			// Untimed: each datagram's timestamp is unscaled at its bare key, which the OBJECT_DATAGRAM carries as its group ID.
 			const track = broadcast.createDatagrams("tail");
 			if (!track) throw new Error("the track already exists");
 			broadcastPublication.announce();
@@ -157,7 +158,10 @@ try {
 				while (track.priority.peek() === undefined) await track.priority.changed();
 				for (let sequence = 0; sequence < GROUPS; sequence++) {
 					assert.equal((await commands.next()).value, `datagram ${sequence}`, "missing datagram command");
-					track.append(Moq.Time.Timestamp.unscaled(BigInt(sequence)), new Uint8Array(900).fill(sequence));
+					track.write({
+						timestamp: Moq.Time.Timestamp.unscaled(BigInt(sequence)),
+						payload: new Uint8Array(900).fill(sequence),
+					});
 				}
 				const ack = await commands.next();
 				assert.equal(ack.value, "clean end", "reader did not acknowledge a clean end");
@@ -223,14 +227,13 @@ try {
 				for (let sequence = 0; sequence < GROUPS; sequence++) {
 					const frame = await track.recv();
 					assert(frame, "missing datagram");
-					assert.equal(frame.sequence, BigInt(sequence), "wrong datagram sequence");
 					assert.equal(frame.payload.byteLength, 900, "truncated datagram");
 					assert(
 						frame.payload.every((byte) => byte === sequence),
 						"corrupt datagram",
 					);
-					// An untimed datagram's timestamp is unscaled at its sequence.
-					assert.equal(frame.timestamp.key, BigInt(sequence), "datagram timestamp is not its sequence");
+					// An untimed datagram's timestamp is its bare key.
+					assert.equal(frame.timestamp.value, sequence, "datagram timestamp is not its key");
 					process.stdout.write(`datagram ${sequence}\n`);
 				}
 				console.error("datagram clean groups=0,1,2,3 bytes=3600");

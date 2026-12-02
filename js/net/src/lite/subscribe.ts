@@ -1741,7 +1741,7 @@ async function encodeGroups(w: Writer, start: bigint, end: bigint, version: Vers
 
 /**
  * Names groups that will not be delivered: aborted or reset, evicted or expired with no copy
- * left, stale, or (on lite-07+ with {@link StreamCode.Skip}) starts declared never produced.
+ * left, stale, or (on lite-07+ with `StreamCode.Skip`) starts declared never produced.
  *
  * Draft-03+; publishers send it on Draft-05 and later.
  */
@@ -1790,15 +1790,28 @@ export class SubscribeDrop {
 	 * Name `[start, end)` given up as `hole`: lite-07 skips what was never produced with `SKIP`, and
 	 * earlier versions drop it as not found. A stale verdict names the budget it was judged under, no
 	 * limit being the publisher's own max age; an `OLD` drop with no verdict of its own, such as one
-	 * whose upstream stream was reset as old, names `unjudged`. Mirrors the Rust `SubscribeDrop::given_up`.
+	 * whose upstream stream was reset as old, names `unjudged`. A drop of a group whose stream `failed`
+	 * names its delivery code, and any other drop is not found. Mirrors the Rust `SubscribeDrop::given_up`.
 	 */
-	static hole(start: bigint, end: bigint, hole: Hole, unjudged: number | undefined, version: Version): SubscribeDrop {
-		if (hole.skip && hasSkip(version))
+	static hole(
+		start: bigint,
+		end: bigint,
+		hole: Hole,
+		unjudged: number | undefined,
+		version: Version,
+		failed?: Error,
+	): SubscribeDrop {
+		if (hole.reason === "skip" && hasSkip(version))
 			return SubscribeDrop.given(start, end, new StreamError(StreamCode.Skip), version);
-		if (hole.stale !== undefined)
-			return SubscribeDrop.stale(start, end, hole.stale >= NO_MAX_DELAY ? undefined : hole.stale, version);
-		// The max age goes out only with an OLD code.
-		const drop = SubscribeDrop.given(start, end, hole.error, version);
+		if (hole.maxAge !== undefined)
+			return SubscribeDrop.stale(start, end, hole.maxAge >= NO_MAX_DELAY ? undefined : hole.maxAge, version);
+		// A group whose stream failed names its delivery code.
+		if (failed && hole.reason === "drop") return SubscribeDrop.given(start, end, failed, version);
+		// An OLD with no verdict of its own names `unjudged`; the max age goes out only with that
+		// code. Anything else is not found: a drop says nothing of whether the group exists, and a
+		// version without SKIP has no other word for a skip.
+		const code = hole.reason === "old" ? StreamCode.Old : StreamCode.NotFound;
+		const drop = SubscribeDrop.given(start, end, new StreamError(code), version);
 		drop.maxAge = unjudged;
 		return drop;
 	}

@@ -378,3 +378,30 @@ test("encode and decode enforce the max byte length in UTF-8", () => {
 	expect(() => Path.encode(`${wide}é` as Path.Valid)).toThrow();
 	expect(() => Path.decode(`${wide}é`)).toThrow();
 });
+
+test("every resolved path keeps the segment and byte limits", () => {
+	const segments = (n: number) => Array(n).fill("a").join("/");
+	const deepest = Path.from(segments(Path.MAX_PARTS));
+	expect(() => Path.from(segments(Path.MAX_PARTS + 1))).toThrow();
+	expect(() => Path.from(segments(Path.MAX_PARTS), "a")).toThrow();
+	expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow();
+
+	// Joins and resolution can outgrow both sides.
+	const half = Path.from(segments(Path.MAX_PARTS / 2));
+	expect(Path.join(half, half)).toBe(Path.from(segments(Path.MAX_PARTS)));
+	expect(() => Path.join(half, deepest)).toThrow();
+	expect(Path.tryJoin(half, deepest)).toBeUndefined();
+	expect(Path.tryJoin(half, half)).toBe(Path.join(half, half));
+	expect(() => Path.resolve(deepest, Path.normalizeRelative("b/c"))).toThrow();
+	expect(Path.tryResolve(deepest, Path.normalizeRelative("b/c"))).toBeUndefined();
+
+	// A reference between two 18-part paths walks up and down past the limit; only the path it
+	// resolves to is bounded.
+	const from = Path.from(`${segments(17)}/x`);
+	const to = Path.from(Array(18).fill("b").join("/"));
+	const rel = Path.relative(to, from);
+	if (rel === undefined) throw new Error("a reference between valid paths");
+	expect(rel.split("/").length).toBeGreaterThan(Path.MAX_PARTS);
+	expect(Path.normalizeRelative(rel)).toBe(rel);
+	expect(Path.resolve(from, rel)).toBe(to);
+});

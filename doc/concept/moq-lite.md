@@ -266,11 +266,8 @@ it can still use, which at the default budget is the latest one, so every group
 must begin at a point a fresh subscriber can decode from (a keyframe, a full
 JSON snapshot). A moq-lite 05 or moq-transport publisher starts at the latest
 group whatever the budget, so a subscription there reads older groups only from a
-starting group it names. Over moq-lite 05 or 06, only such keyed history is
-refused: the relay that received the copy over them answers a named starting group,
-a time, or a fetch with `NOT_SUPPORTED`, and a relay downstream of it serves those
-only from what it already caches. A live join over moq-lite 06 still gets the
-backlog its budget reaches. Groups can also be fetched by start, which is how the
+starting group it names. A live join over moq-lite 06 still gets the backlog its
+budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history.
 
@@ -417,8 +414,8 @@ doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
 moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
-out as milliseconds, each frame stamped with its group's start; the
-work-in-progress 07 carries it without a timescale, with the same stamps.
+out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
+without a timescale, each frame at its group's start.
 
 A group starts at its first frame's timestamp and is created with that frame,
 so no group is empty, and moq-lite 07 sends frame 0 with no timestamp of its own.
@@ -426,15 +423,10 @@ A group's timestamps never decrease either: writing a frame
 below its predecessor fails, so a stream with B-frames stamps decode time and
 carries presentation time in its payload, as hang's `cts` container does.
 moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
-groups by sequence, so a copy received over them keys each group by its frame 0's
-timestamp and serves live joins only: it refuses a request that names a group or
-a time, and a fetch, which need moq-lite 07 end to end. A receiver passes on the
-timestamps within a group it
-gets over moq-lite 05 and 06 without checking them, since an older publisher
-stamps an untimed track there with send times, which look like media time, and an
-older group fetched later would look like a rewind. A relay serves them on to
-moq-lite 05 and 06, while a moq-lite 07 or moq-transport draft-23 subscriber gets
-an error for a group whose timestamps decrease. On moq-transport draft-23 and later, a timed frame's
+groups by sequence and carry no trusted media time, since an older publisher
+stamps an untimed track there with send times. A copy received over them keys
+each group by its sequence and drops the frame timestamps, so the track arrives
+untimed and its groups age by when they arrived. On moq-transport draft-23 and later, a timed frame's
 timestamp is `Group ID + Object ID - TIMESTAMP_TIE` in the track's `ID_TIMESCALE`,
 and a group whose first object misses its Group ID is refused;
 earlier drafts use `TIMESCALE`, with every frame at its Group ID.
@@ -545,7 +537,7 @@ keyframes do not use this mechanism.
 A track is either a stream track, made of groups, or a datagram track, decided
 when the publisher creates it. A datagram track is a series of QUIC datagrams:
 unreliable, unordered, under about 1200 bytes, and never retransmitted. Each
-has the datagram track's own sequence number and a timestamp, and no group. It
+is keyed by its timestamp, as a group is by its start, and has no group. It
 suits real-time audio and sensor data. There is no stream fallback, so a
 datagram that doesn't fit isn't delivered.
 

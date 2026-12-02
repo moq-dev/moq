@@ -40,7 +40,7 @@ Decided with the maintainer on 2026-10-17 (see the
   ordinary stream data that any controller counts and paces, and it
   implements the sender hook in `js/net`, mirroring Rust's
   `transport::Probe`. Decided 2026-10-20: browser-only. A native session without
-  native probing (moq-quic under CUBIC) has no sender, so
+  native probing (kuic under CUBIC) has no sender, so
   the native rung disable (`moq_mux::rate::Policy::lower`) never stops a
   rung there.
 - **The browser's send target.** The `js/net` mirror of the Rust send

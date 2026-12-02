@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { StreamCode, StreamError } from "./error.ts";
+import { Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
 import { manual, settlesWithin, textFrame } from "./mock.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -33,7 +33,7 @@ function put(producer: TrackProducer, key: bigint, timed = true) {
 }
 
 function drop(producer: TrackProducer, start: bigint, end: bigint) {
-	hooks.dropTrackGroups(producer, start, end, { error: new StreamError(StreamCode.DeliveryTimeout) });
+	hooks.dropTrackGroups(producer, start, end, { reason: "drop" });
 }
 
 const NAMES: Record<number, string> = {
@@ -75,16 +75,16 @@ test("an ordered read reports what it gives up, in key order, but no skip", () =
 	put(producer, 0n);
 	put(producer, 3n);
 	drop(producer, 1n, 3n);
-	producer.skipGroups(4n, 6n);
+	hooks.skipTrackGroups(producer, 4n, 6n);
 	put(producer, 6n);
-	expect(items(ordered)).toEqual(["group 0", "gap 1..3 (delivery timeout)", "group 3", "group 6"]);
+	expect(items(ordered)).toEqual(["group 0", "gap 1..3 (not found)", "group 3", "group 6"]);
 
 	// A group handed out and then dropped is never reported again.
 	const cut = hooks.createEmpty(producer, 7n);
 	const read = ordered.tryNextItem();
 	expect(read?.group?.start).toBe(7n);
 	drop(producer, 7n, 8n);
-	cut.abort(new StreamError(StreamCode.Cancel));
+	hooks.abortGroup(cut, new StreamError(StreamCode.Cancel));
 	expect(items(ordered)).toEqual([]);
 });
 
@@ -170,7 +170,7 @@ test("a gap waits behind what is owed below it, and goes out before the end", ()
 		put(producer, 1n, false);
 		expect(items(ordered)).toEqual(["group 1", "group 2"]);
 		put(producer, 3n, false);
-		expect(items(ordered)).toEqual(["group 3", "gap 4..5 (delivery timeout)"]);
+		expect(items(ordered)).toEqual(["group 3", "gap 4..5 (not found)"]);
 	}));
 
 test("the last gap goes out before the end, and the read then ends", async () => {
@@ -179,7 +179,7 @@ test("the last gap goes out before the end, and the read then ends", async () =>
 	put(local, 0n);
 	drop(local, 1n, 2n);
 	local.finish();
-	expect(items(read)).toEqual(["group 0", "gap 1..2 (delivery timeout)"]);
+	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)"]);
 	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
 	expect(end).toBeUndefined();
 });
@@ -207,11 +207,11 @@ test("a skip leaves a gap still waiting, and the drop stays one", () =>
 		put(producer, 2n, false);
 		drop(producer, 4n, 8n);
 		expect(items(ordered)).toEqual(["group 0"]);
-		producer.skipGroups(5n, 7n);
+		hooks.skipTrackGroups(producer, 5n, 7n);
 		drop(producer, 1n, 2n);
-		expect(items(ordered)).toEqual(["gap 1..2 (delivery timeout)", "group 2"]);
+		expect(items(ordered)).toEqual(["gap 1..2 (not found)", "group 2"]);
 		put(producer, 3n, false);
-		expect(items(ordered)).toEqual(["group 3", "gap 4..8 (delivery timeout)"]);
+		expect(items(ordered)).toEqual(["group 3", "gap 4..8 (not found)"]);
 	}));
 
 test("a cached group the seek passes as stale is a gap", () =>
@@ -276,7 +276,7 @@ test("a gap is clipped to the reader's range", () => {
 		.withRange({ start: { included: 2n }, end: { excluded: 4n } });
 	drop(producer, 0n, 6n);
 	put(producer, 5n);
-	expect(items(ordered)).toEqual(["gap 2..4 (delivery timeout)"]);
+	expect(items(ordered)).toEqual(["gap 2..4 (not found)"]);
 });
 
 test("the frame helpers read past a gap", async () => {
@@ -313,7 +313,7 @@ test("a gap moves the read past it, so a group landing there after is no group",
 	put(producer, 0n);
 	expect(items(ordered)).toEqual(["group 0"]);
 	drop(producer, 1n, 2n);
-	expect(items(ordered)).toEqual(["gap 1..2 (delivery timeout)"]);
+	expect(items(ordered)).toEqual(["gap 1..2 (not found)"]);
 	put(producer, 1n);
 	expect(items(ordered)).toEqual([]);
 	put(producer, 2n);
@@ -420,7 +420,7 @@ test("a gap the bounds left out below the read never pins its record", () => {
 	for (let i = 0n; i < 1000n; i++) {
 		const key = 3n + i * 20n;
 		put(producer, key, false);
-		producer.skipGroups(key + 1n, key + 20n);
+		hooks.skipTrackGroups(producer, key + 1n, key + 20n);
 		expect(items(ordered)).toEqual([`group ${key}`]);
 	}
 	expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(1);
@@ -435,7 +435,7 @@ test("a key-order read draining its drops folds its record", () => {
 	// Keyed apart with the keys between skipped, so each skip is a run of its own.
 	for (let i = 0n; i < 3000n; i++) {
 		put(producer, i * 20n);
-		producer.skipGroups(i * 20n + 1n, i * 20n + 20n);
+		hooks.skipTrackGroups(producer, i * 20n + 1n, i * 20n + 20n);
 		const read = hooks.tryNextGroup(sub);
 		if (read.kind === "group") read.group.close();
 		while (hooks.tryDrop(sub));
@@ -451,9 +451,9 @@ test("a read returning only gaps keeps its handed-out record compact", () => {
 	put(producer, 0n);
 	expect(items(ordered)).toEqual(["group 0"]);
 	for (let i = 1n; i <= 100n; i++) {
-		producer.skipGroups(i * 20n - 19n, i * 20n);
+		hooks.skipTrackGroups(producer, i * 20n - 19n, i * 20n);
 		drop(producer, i * 20n, i * 20n + 1n);
-		expect(items(ordered)).toEqual([`gap ${i * 20n}..${i * 20n + 1n} (delivery timeout)`]);
+		expect(items(ordered)).toEqual([`gap ${i * 20n}..${i * 20n + 1n} (not found)`]);
 	}
 	expect(hooks.deliveredRuns(sub)).toBe(1);
 });
@@ -467,7 +467,7 @@ test("an ordered read hands out nothing past a time start still waiting to be pl
 	// nothing lies between it and 2000.
 	hooks.timeStarts(producer, [[1500n, 1000n]]);
 	put(producer, 1000n, false);
-	producer.skipGroups(1001n, 2000n);
+	hooks.skipTrackGroups(producer, 1001n, 2000n);
 	expect(items(ordered)).toEqual(["group 1000", "group 2000"]);
 });
 
@@ -488,15 +488,15 @@ test("a stale drop places no time start past a held group", () => {
 	const producer = receivedTrack();
 	put(producer, 1000n, false);
 	put(producer, 2000n, false);
-	producer.skipGroups(1001n, 1400n);
+	hooks.skipTrackGroups(producer, 1001n, 1400n);
 	hooks.dropTrackGroups(producer, 1400n, 1401n, staleHole(100));
-	producer.skipGroups(1401n, 2000n);
+	hooks.skipTrackGroups(producer, 1401n, 2000n);
 	const from = { ranges: [{ start: 1500n }] };
 	const waiting = producer.subscribe(from);
 	// A time start never goes stale, so it may still get 1400.
 	expect(hooks.servingResolved(waiting)).toEqual([undefined]);
 	waiting.close();
-	producer.skipGroups(1400n, 1401n);
+	hooks.skipTrackGroups(producer, 1400n, 1401n);
 	const placed = producer.subscribe(from);
 	expect(hooks.servingResolved(placed)[0]?.start).toBe(1000n);
 	placed.close();
@@ -541,7 +541,7 @@ for (const placed of [2n, 4n]) {
 			expect((await next)?.group?.start).toBe(2n);
 			return;
 		}
-		producer.skipGroups(3n, 4n);
+		hooks.skipTrackGroups(producer, 3n, 4n);
 		put(producer, 4n, false);
 		expect((await next)?.group?.start).toBe(4n);
 	});
@@ -573,7 +573,7 @@ test("a closed track releases the groups past a held group its live join never p
 	put(producer, 0n, false);
 	drop(producer, 1n, 2n);
 	put(producer, 2n, false);
-	producer.skipGroups(3n, 4n);
+	hooks.skipTrackGroups(producer, 3n, 4n);
 	put(producer, 4n, false);
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
@@ -608,7 +608,7 @@ test("a held group's successor rules out a time start past it", () => {
 	put(producer, 0n);
 	drop(producer, 1n, 2n);
 	put(producer, 2n);
-	producer.skipGroups(3n, 4n);
+	hooks.skipTrackGroups(producer, 3n, 4n);
 	put(producer, 4n);
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
@@ -650,7 +650,7 @@ test("a group held behind a gap is passed once an update's waiting time start li
 	// Group 2 ends at time 3, so time 5 lies in a later group.
 	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 5n }] }));
 	expect(items(ordered)).toEqual([]);
-	producer.skipGroups(3n, 10n);
+	hooks.skipTrackGroups(producer, 3n, 10n);
 	put(producer, 10n, false);
 	expect(items(ordered)).toEqual(["group 10"]);
 });
@@ -668,7 +668,7 @@ test("a group held behind a gap is passed once upstream answers an update's time
 	// The publisher started the range at 10, so group 2 holds no time it asks for.
 	hooks.timeStarts(producer, [[5n, 10n]]);
 	expect(items(ordered)).toEqual([]);
-	producer.skipGroups(3n, 10n);
+	hooks.skipTrackGroups(producer, 3n, 10n);
 	put(producer, 10n, false);
 	expect(items(ordered)).toEqual(["group 10"]);
 });
@@ -681,9 +681,9 @@ test("a waiting time start holds back a gap above its group", () => {
 	expect(items(ordered)).toEqual([]);
 	hooks.timeStarts(producer, [[1500n, 1000n]]);
 	put(producer, 1000n, false);
-	producer.skipGroups(1001n, 1500n);
-	producer.skipGroups(1600n, 2000n);
-	expect(items(ordered)).toEqual(["group 1000", "gap 1500..1600 (delivery timeout)", "group 2000"]);
+	hooks.skipTrackGroups(producer, 1001n, 1500n);
+	hooks.skipTrackGroups(producer, 1600n, 2000n);
+	expect(items(ordered)).toEqual(["group 1000", "gap 1500..1600 (not found)", "group 2000"]);
 });
 
 test("a waiting time start below an ordered read's own floor holds nothing", () => {
@@ -728,8 +728,8 @@ test("a stale verdict narrower than an ordered read's budget leaves its time sta
 	// A group between 1200 and 1500 may still land, so the time waits for its upstream's answer.
 	expect(items(ordered)).toEqual([]);
 	hooks.timeStarts(producer, [[1500n, 1200n]]);
-	producer.skipGroups(1201n, 1500n);
-	expect(items(ordered)).toEqual(["group 1200", "gap 1500..1600 (delivery timeout)"]);
+	hooks.skipTrackGroups(producer, 1201n, 1500n);
+	expect(items(ordered)).toEqual(["group 1200", "gap 1500..1600 (not found)"]);
 });
 
 test("a stale verdict a capped ordered read rejects leaves its time start waiting", () => {
@@ -744,7 +744,7 @@ test("a stale verdict a capped ordered read rejects leaves its time start waitin
 	// Within the verdict's budget, but the cap keeps the read from the groups it rests on.
 	expect(items(ordered)).toEqual([]);
 	hooks.timeStarts(producer, [[1500n, 1500n]]);
-	expect(items(ordered)).toEqual(["gap 1500..1600 (delivery timeout)"]);
+	expect(items(ordered)).toEqual(["gap 1500..1600 (not found)"]);
 });
 
 // A session-fed timed copy whose wire reports where its ranges start, as the Rust `received` and
@@ -763,9 +763,9 @@ test("a capped read asks a stale run again before passing a time start", async (
 	const requests = producer.requests();
 	put(producer, 900n);
 	put(producer, 2000n);
-	producer.skipGroups(901n, 1000n);
+	hooks.skipTrackGroups(producer, 901n, 1000n);
 	hooks.dropTrackGroups(producer, 1000n, 1500n, staleHole(10_000));
-	hooks.dropTrackGroups(producer, 1500n, 1600n, { error: new StreamError(StreamCode.NotFound) });
+	hooks.dropTrackGroups(producer, 1500n, 1600n, { reason: "drop" });
 	// Half a second behind the live edge at 2000 is time 1500.
 	const ordered = producer
 		.subscribe({ ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.secs(1) } } }] })
@@ -818,7 +818,7 @@ test("a widened read keeps its fill's stale refusal", async () => {
 	expect(items(ordered)).toEqual([]);
 
 	subscriber.update(withMax({ delay: { max: null } }));
-	producer.skipGroups(901n, 1000n);
+	hooks.skipTrackGroups(producer, 901n, 1000n);
 	expect(items(ordered)).toEqual(["gap 1000..1500 (old)"]);
 	expect(await askedAgain(requests)).toBe(false);
 	requests.close();
@@ -830,7 +830,7 @@ test("a widened read keeps a stale gap it returned", async () => {
 	const requests = producer.requests();
 	put(producer, 900n);
 	put(producer, 2000n);
-	producer.skipGroups(901n, 1000n);
+	hooks.skipTrackGroups(producer, 901n, 1000n);
 	hooks.dropTrackGroups(producer, 1000n, 1500n, staleHole(10_000));
 	const subscriber = producer
 		.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
@@ -850,7 +850,7 @@ test("a widened read keeps a stale gap it returned", async () => {
 test("a skip is no group to place a waiting time start from", () => {
 	const producer = receivedTrack();
 	// GROUP 2000 says the group before it is 1000, which is still on its way.
-	producer.skipGroups(1001n, 2000n);
+	hooks.skipTrackGroups(producer, 1001n, 2000n);
 	put(producer, 2000n, false);
 	const ordered = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 1500n }] })).ordered();
 	expect(items(ordered)).toEqual([]);
@@ -868,7 +868,7 @@ test("a range answered empty places its time before every group, though a time i
 	// A time inside the range is no time it was asked from, so it waits for an answer of its own.
 	expect(at(1500n)).toEqual([undefined]);
 	// GROUP 2000 says nothing lies between the time and it.
-	producer.skipGroups(1000n, 2000n);
+	hooks.skipTrackGroups(producer, 1000n, 2000n);
 	const read = (time: bigint) => items(producer.subscribe({ ranges: [{ start: time }] }).ordered());
 	expect(read(1000n)).toEqual(["group 2000"]);
 	expect(read(1500n)).toEqual([]);
@@ -930,7 +930,7 @@ test("a time end between received groups ends an ordered read only once the skip
 	// The feed may still land the group containing 1500.
 	const first = ordered.nextGroup();
 	expect(await settlesWithin(first, clock)).toBe(false);
-	producer.skipGroups(1001n, 2000n);
+	hooks.skipTrackGroups(producer, 1001n, 2000n);
 	expect((await first)?.start).toBe(1000n);
 	expect(await ordered.nextGroup()).toBeUndefined();
 });
@@ -997,4 +997,34 @@ test("a stale group waits behind a looked-up time start", async () => {
 	group?.finish();
 	expect(items(ordered)[0]).toBe("group 10");
 	requests.close();
+});
+
+// A handler answering an ordered local reader's miss of the keys below a created group ends the
+// wait: a refusal is a gap for this reader alone, and a fill closed unanswered is a recorded miss. A
+// handler closing before its fill leaves no one to create those keys, so the fill closing skips
+// them, and a late create of one is refused. Mirrors the Rust
+// `a_local_ordered_reader_ends_its_wait_however_a_handler_answers`.
+test("a local ordered reader ends its wait however a handler answers", async () => {
+	for (const answer of ["refuse", "close fill", "close handler"] as const) {
+		const producer = new TrackProducer("test").accept({ maxAge: null });
+		const requests = producer.requests();
+		put(producer, 3n, false);
+		const ordered = producer
+			.subscribe(withMax({ ranges: [{ start: 0n, end: 4n }], delay: { max: null }, order: "ascending" }))
+			.ordered();
+		expect(items(ordered), answer).toEqual([]);
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end], answer).toEqual([0n, 3n]);
+		if (answer === "refuse") fill?.refuseGroups(0n, 3n, new StreamError(StreamCode.NotFound));
+		else if (answer === "close fill") fill?.close();
+		else {
+			requests.close();
+			fill?.close();
+			expect(() => hooks.createEmpty(producer, 1n), answer).toThrow(Skipped);
+		}
+		const want = answer === "close handler" ? ["group 3"] : ["gap 0..3 (not found)", "group 3"];
+		expect(items(ordered), answer).toEqual(want);
+		requests.close();
+		producer.close();
+	}
 });

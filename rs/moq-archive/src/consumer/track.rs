@@ -16,6 +16,9 @@ use crate::{Error, Info, Result};
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
 pub(super) struct Live {
 	producer: track::Producer,
+	/// The track's fill handler, through which the feed writes: it starts past history the
+	/// fills still serve, so it creates its groups rather than append them.
+	requests: track::Requests,
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
@@ -66,10 +69,11 @@ impl Feed {
 }
 
 impl Live {
-	pub fn new(producer: track::Producer) -> Self {
+	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
 		Self {
 			producer,
+			requests,
 			timescale,
 			open: None,
 			reach: kio::Producer::new(Reach::default()),
@@ -93,9 +97,13 @@ impl Live {
 				if entry.sequence < from {
 					continue;
 				}
-				if next.is_none() {
-					// Readers ask fills for everything older.
-					self.producer.start_at(entry.sequence)?;
+				// Readers ask fills for everything older, which the held `requests` keeps owed.
+				// The archive holds nothing between consecutive entries, so the replay never
+				// produces it, as the end says of the tail.
+				if let Some(next) = next
+					&& next < entry.sequence
+				{
+					self.requests.skip_groups(next..entry.sequence);
 				}
 				let first = match index {
 					0 => object.frame_start,
@@ -116,10 +124,11 @@ impl Live {
 		if self.open.as_ref().is_some_and(|open| open.sequence != sequence) {
 			self.close()?;
 		}
-		let producer = &self.producer;
-		let drop = |err: moq_net::Error| -> Result<()> {
+		let requests = &self.requests;
+		// The archive can't serve the group, though it may have had it.
+		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			producer.drop_groups(sequence..end, moq_net::StreamError::from(&err));
+			requests.drop_groups(sequence..end);
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -137,7 +146,7 @@ impl Live {
 				let feed = match first {
 					0 => Feed::Unopened,
 					_ => {
-						drop(moq_net::Error::NotFound)?;
+						drop()?;
 						Feed::Refused
 					}
 				};
@@ -160,17 +169,21 @@ impl Live {
 				// under the key the archive indexes it by.
 				Feed::Unopened if timestamp.value() != sequence => {
 					tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-					drop(moq_net::Error::TimestampMismatch)?;
+					drop()?;
 					open.feed = Feed::Refused;
 				}
-				Feed::Unopened => open.feed = Feed::Open(producer.create_group(timestamp, frame.payload.clone())?),
+				Feed::Unopened => {
+					open.feed =
+						Feed::Open(requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?)
+				}
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
+					// Given up for now: a reader still owed it asks a fill, which refuses it.
 					if let Some(group) = open.feed.take() {
-						let _ = group.abort(moq_net::Error::TimestampMismatch);
+						group.abort();
 					}
 				}
-				Feed::Open(group) => group.write_frame(timestamp, frame.payload.clone())?,
+				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
 			}
 		}
 		Ok(())
@@ -186,10 +199,10 @@ impl Live {
 	/// End the feed with `err` when serving the archive failed, the open group included, so
 	/// readers see why rather than a dropped producer.
 	pub fn abort(self, err: moq_net::Error) {
-		if let Some(group) = self.open.and_then(|mut open| open.feed.take()) {
-			let _ = group.abort(err.clone());
-		}
+		// Held through the track's abort, which ends the open group with `err` too.
+		let group = self.open.and_then(|mut open| open.feed.take());
 		let _ = self.producer.abort(err);
+		drop(group);
 	}
 
 	/// End the feed as the archive recorded.
@@ -202,7 +215,7 @@ impl Live {
 				// the archive holds nothing for up to the end, and the end settles over it.
 				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
 				let from = self.reach.read().next.unwrap_or(0);
-				self.producer.skip_groups(from..fin);
+				self.requests.skip_groups(from..fin);
 			}
 			End::Error(code) => {
 				// After the newest stored sequence, keeping the history an abort would refuse.
@@ -473,8 +486,11 @@ async fn serve_group<S: ObjectStore>(
 	// at its frame 0, and its timestamps never decrease.
 	let mut latest = None;
 	for (index, stored) in &stored {
+		// Refused before it is accepted: a group given up after would be asked again.
 		let Ok(timestamp) = timestamp(stored.timestamp, timescale, sequence) else {
-			break;
+			tracing::warn!(sequence, "archived group's timestamp is out of range, refusing it");
+			fill.refuse_groups(key..key + 1, moq_net::Error::ProtocolViolation);
+			return true;
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
@@ -497,10 +513,10 @@ async fn serve_group<S: ObjectStore>(
 		}
 		let written = timestamp(stored.timestamp, timescale, sequence)
 			.map_err(|_| moq_net::Error::ProtocolViolation)
-			.and_then(|timestamp| producer.write_frame(timestamp, stored.payload.clone()));
+			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
-			let _ = producer.abort(err);
+			producer.abort();
 			return true;
 		}
 	}
@@ -518,7 +534,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive
-/// recorded before groups refused that, or from an unchecked lite-05/06 copy, may hold one;
+/// recorded before groups refused that, or from an older lite-05/06 copy, may hold one;
 /// its group is refused rather than replayed with times the transport cannot carry.
 fn decreases(timestamp: Timestamp, latest: Option<Timestamp>) -> bool {
 	latest.is_some_and(|latest| timestamp < latest)

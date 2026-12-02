@@ -31,7 +31,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	// Establish a connection with automatic reconnection.
 	// with_subscriber() registers an OriginProducer for incoming data.
 	// Use with_publisher() if you also want to publish from the session.
-	let reconnect = client.with_subscriber(origin).connect(url);
+	let reconnect = client.with_subscriber(origin).connect(url).await?;
 
 	// Wait until the reconnect loop stops (e.g. timeout exceeded).
 	Ok(reconnect.closed().await?)
@@ -142,10 +142,13 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 				bytes = frame.payload.len(),
 				"received frame"
 			),
-			moq_mux::container::Read::Gap { timestamp, duration } => {
+			moq_mux::container::Read::Gap {
+				timestamp, duration, ..
+			} => {
 				tracing::info!(?timestamp, ?duration, "media skipped")
 			}
 			moq_mux::container::Read::End { end, .. } => tracing::info!(?end, "media stopped"),
+			other => tracing::info!(?other, "other read"),
 		}
 	}
 

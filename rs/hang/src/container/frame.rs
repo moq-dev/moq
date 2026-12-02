@@ -109,7 +109,7 @@ impl Frame {
 			Some(latest) if self.timestamp < latest => latest,
 			_ => self.timestamp,
 		};
-		group.write_frame(transport, buf.freeze())?;
+		group.write_frame(moq_net::frame::Frame::new(transport, buf.freeze()))?;
 		Ok(())
 	}
 

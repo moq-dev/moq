@@ -11,6 +11,7 @@
 use crate::WithMax as _;
 use crate::route_change::{link, priced_link, produce_origin, settle, timed};
 use crate::support::harness::{MockConnectOptions, connect_mock};
+use moq_net::frame::Frame;
 
 use moq_net::{Error, Timestamp, Version, frame, origin, stats, track};
 
@@ -80,7 +81,7 @@ async fn a_half_read_frame_refetches_whole_and_skips_what_was_read() {
 	assert_eq!(got, payload[..HALF]);
 
 	let group1 = track
-		.append_group(Timestamp::from_millis(1).unwrap(), b"next".to_vec())
+		.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), b"next".to_vec()))
 		.unwrap();
 	group1.finish().unwrap();
 	let mut read1 = sub.recv_group().await.unwrap().unwrap();
@@ -97,8 +98,8 @@ async fn a_half_read_frame_refetches_whole_and_skips_what_was_read() {
 		.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
 	let _b_to_e = connect_mock(options).await;
 	settle().await;
-	a_to_e.server.abort(Error::Cancel);
-	a_to_e.client.abort(Error::Cancel);
+	a_to_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	a_to_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 
 	writing.write(payload[HALF..].to_vec()).unwrap();

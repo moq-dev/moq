@@ -291,7 +291,7 @@ impl TlsAcceptor {
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
-		active: moq_net::server::Admitted,
+		active: kuic_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
@@ -491,6 +491,29 @@ mod tests {
 		tls_round_trip(listen).await;
 	}
 
+	/// A provider that can't run QUIC still dials and serves `tls://`, and a QUIC dial names
+	/// the suite it lacks.
+	#[tokio::test]
+	async fn tls_runs_on_a_provider_without_quic() {
+		let mut provider = (*moq_crypto::provider::rind()).clone();
+		provider
+			.cipher_suites
+			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+		provider.install_default().unwrap();
+
+		let client = crate::connect::Config::default().init(Default::default()).unwrap();
+		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
+		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
+		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
+
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tcp.tls = Some(true);
+		listen.tls.generate = vec!["localhost".into()];
+		tls_round_trip(listen).await;
+	}
+
 	/// A `tls://` listener with no QUIC beside it verifies client certificates
 	/// as QUIC does: CA roots accept a chained certificate or a token-only client.
 	/// The request reports the chain
@@ -587,6 +610,9 @@ mod tests {
 		cert: Option<&(std::path::PathBuf, std::path::PathBuf)>,
 		remove: bool,
 	) -> Option<(crate::Listener, Option<crate::tls::PeerIdentity>, Option<String>)> {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
 		let mut config = crate::connect::Config::default();
@@ -609,7 +635,7 @@ mod tests {
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)
 		});
-		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url).established())
+		let dialed = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
 			.await
 			.expect("dial timed out");
 		if dialed.is_err() {
@@ -624,6 +650,9 @@ mod tests {
 	}
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
+		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
+		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
+		kio::clock::host_time();
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
@@ -645,12 +674,12 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone())
 		};
-		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false).established()).await;
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
 		assert!(
 			matches!(untrusted, Ok(Err(_))),
 			"an untrusted certificate must be refused"
 		);
-		let session = kio::clock::timeout(Duration::from_secs(5), dial(true).established())
+		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
 			.await
 			.expect("trusted dial timed out")
 			.expect("trusted dial failed");

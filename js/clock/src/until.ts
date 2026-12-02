@@ -27,14 +27,15 @@ export class Unsettled<T> extends Error {
 }
 
 /**
- * Read until `ready` accepts the state and return it, or an `Unsettled` once the watchdog passes.
+ * Read until `ready` accepts the state and return it, or reject with an {@link Unsettled} once the
+ * watchdog passes.
  *
  * The watchdog races each read, so it holds even for a read that ignores `left`.
  * A read that throws before the deadline ends the wait with that error; one that
  * throws once the deadline has passed, such as on its own `left` budget, is the watchdog,
  * its error kept as the `Unsettled`'s `cause`.
  */
-export async function until<T>(wait: Wait<T>): Promise<T | Unsettled<T>> {
+export async function until<T>(wait: Wait<T>): Promise<T> {
 	const every = wait.every ?? Duration.secs(1);
 	// A zero pause would read in a loop that never yields, starving what it waits on.
 	if (every.isZero()) throw new RangeError("until period must be positive");
@@ -42,7 +43,7 @@ export async function until<T>(wait: Wait<T>): Promise<T | Unsettled<T>> {
 	let last: T | undefined;
 	for (;;) {
 		const left = deadline.since(now());
-		if (left.isZero()) return new Unsettled(wait.watchdog, last);
+		if (left.isZero()) throw new Unsettled(wait.watchdog, last);
 		try {
 			const pending = wait.read(left);
 			// Bounded by what is left after the read's synchronous work, so the deadline stays put.
@@ -50,7 +51,7 @@ export async function until<T>(wait: Wait<T>): Promise<T | Unsettled<T>> {
 		} catch (e) {
 			// Decided by the clock, not the error's type, so any timeout the read uses counts;
 			// kept as the cause, since a real failure can land just after the deadline.
-			if (now().ge(deadline)) return new Unsettled(wait.watchdog, last, e);
+			if (now().ge(deadline)) throw new Unsettled(wait.watchdog, last, e);
 			throw e;
 		}
 		if (wait.ready(last)) return last;

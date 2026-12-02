@@ -146,11 +146,16 @@ async fn datagram_roundtrip(version: &str, plaintext: &[u8]) {
 			priority = kio::wait(|waiter| producer.poll_priority_changed(waiter)).await;
 		}
 
-		let sequence = producer.append(Timestamp::from_millis(9).unwrap(), plaintext).unwrap();
+		producer.write(Timestamp::from_millis(9).unwrap(), plaintext).unwrap();
 		match consumer.recv().await.unwrap() {
 			Some(moq_e2ee::datagram::Event::Datagram(d)) => {
 				assert_eq!(&d.plaintext[..], plaintext);
-				assert_eq!(d.sequence, sequence);
+				// Lite-05 drops the wire timestamp, so the sequence, the sender's key, stands in.
+				let sent = Timestamp::from_millis(9).unwrap();
+				match version {
+					"moq-lite-05" => assert_eq!(d.timestamp, Timestamp::unscaled(sent.value())),
+					_ => assert_eq!(d.timestamp, sent),
+				}
 			}
 			other => panic!("{other:?}"),
 		}

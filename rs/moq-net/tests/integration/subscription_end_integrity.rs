@@ -20,6 +20,7 @@
 //! send" step is an idle-advance rather than a race.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -123,7 +124,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 
 	let mut head = track.append_next(HEAD[0]).unwrap();
 	for payload in &HEAD[1..] {
-		head.write_frame(head.at_start(), *payload).unwrap();
+		head.write_frame(Frame::new(head.at_start(), *payload)).unwrap();
 	}
 	head.finish().unwrap();
 	kio::clock::timeout(TIMEOUT, drained_rx)
@@ -140,7 +141,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 
 	// The rest of the group, its clean end, and the disconnect happen with no await in
 	// between, so the session has sent none of it when it closes.
-	tail.write_frame(tail.at_start(), TAIL[1]).unwrap();
+	tail.write_frame(Frame::new(tail.at_start(), TAIL[1])).unwrap();
 	tail.finish().unwrap();
 	drop(track);
 	let server = if drop_session {
@@ -271,7 +272,7 @@ async fn killed(version: &str, kill: Kill) -> (Option<moq_net::Error>, Option<mo
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),
-		Kill::RemoteClose => server.abort(moq_net::Error::Cancel),
+		Kill::RemoteClose => server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 		Kill::LocalClose => client.clone().close().await.expect("local close"),
 	}
 	let err = reader.await.expect("reader panicked");
@@ -349,7 +350,7 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),
-		Kill::RemoteClose => server.abort(moq_net::Error::Cancel),
+		Kill::RemoteClose => server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 		Kill::LocalClose => client.clone().close().await.expect("local close"),
 	}
 	let err = (&mut fetching)

@@ -1,11 +1,9 @@
-use std::time::Duration;
-
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
+use kuic::Side;
 use moq_net::transport::Address;
-use moq_quic::Side;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -35,45 +33,6 @@ pub(crate) fn capped(session: &Config) -> tungstenite::protocol::WebSocketConfig
 		.read_buffer_size(crate::transport::READ_BUFFER)
 }
 
-/// WebSocket Pings, and how long the peer may go without sending a frame.
-///
-/// WebSocket has no built-in idle timeout: when the peer's host crashes
-/// or its network drops without sending a TCP FIN, the local socket
-/// stays "open" until OS-level TCP keepalive eventually probes - typically
-/// hours. Set this to send periodic Pings and close the session if no
-/// frame arrives within `timeout`.
-///
-/// Unlike a [`KeepAlive`](moq_net::transport::KeepAlive), which probes only a quiet
-/// peer and reports it stale first, this pings on a fixed cadence and only closes.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct Ping {
-	/// How often to send a Ping frame to the peer.
-	pub interval: Duration,
-
-	/// Close the session if no frame is received from the peer within this window.
-	/// Should be a small multiple of `interval` to tolerate transient drops; a session
-	/// refuses one no longer than `interval` with [`Error::InvalidConfig`].
-	pub timeout: Duration,
-}
-
-impl Ping {
-	/// Ping every `interval`, closing once `timeout` passes without a frame.
-	pub fn new(interval: Duration, timeout: Duration) -> Self {
-		Self { interval, timeout }
-	}
-}
-
-impl Default for Ping {
-	fn default() -> Self {
-		// Match the QUIC defaults used by moq-tokio: 5s ping, 30s deadline.
-		Self {
-			interval: Duration::from_secs(5),
-			timeout: Duration::from_secs(30),
-		}
-	}
-}
-
 /// Run a QMux session over a connection whose HTTP upgrade to WebSocket already
 /// finished.
 ///
@@ -87,7 +46,6 @@ impl Default for Ping {
 pub struct Upgraded<T> {
 	io: T,
 	alpn: String,
-	ping: Option<Ping>,
 	socket_stats: Option<crate::SharedSocketStats>,
 	session: Config,
 }
@@ -98,16 +56,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		Self {
 			io,
 			alpn: alpn.to_string(),
-			ping: None,
 			socket_stats: None,
 			session: Config::default(),
 		}
-	}
-
-	/// Ping the peer and close on its silence, as [`Ping`] describes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
-		self
 	}
 
 	/// Use `config` for every session setting except the wire-format version
@@ -160,11 +111,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
-		Session::start(transport, side, config).await
+		Session::start(transport.for_session(&config), side, config).await
 	}
 }
 
@@ -182,7 +129,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 pub struct Client {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	ping: Option<Ping>,
 	session: Config,
 	tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -214,15 +160,6 @@ impl Client {
 	/// protocols you've configured.
 	pub fn require_protocol(mut self) -> Self {
 		self.require_protocol = true;
-		self
-	}
-
-	/// Send periodic Pings and close the session if the peer goes silent.
-	///
-	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keepalive eventually probes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
 		self
 	}
 
@@ -329,11 +266,7 @@ impl Client {
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
-		Session::start(transport, Side::Client, config).await
+		Session::start(transport.for_session(&config), Side::Client, config).await
 	}
 }
 
@@ -369,7 +302,6 @@ fn platform_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, Error> {
 pub struct Server {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	ping: Option<Ping>,
 	session: Config,
 }
 
@@ -401,15 +333,6 @@ impl Server {
 	/// implied by the ALPN.
 	pub fn require_protocol(mut self) -> Self {
 		self.require_protocol = true;
-		self
-	}
-
-	/// Send periodic Pings and close the session if the peer goes silent.
-	///
-	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keepalive eventually probes.
-	pub fn with_ping(mut self, ping: Ping) -> Self {
-		self.ping = Some(ping);
 		self
 	}
 
@@ -528,17 +451,15 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let transport = WsTransport::new(ws, Address::Uri);
-		let transport = match self.ping {
-			Some(ping) => transport.with_ping(ping)?,
-			None => transport,
-		};
+		let transport = WsTransport::new(ws, Address::Uri).for_session(&config);
 		Session::start(transport, Side::Server, config).await
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use super::*;
 	use tokio::io::AsyncWriteExt;
 

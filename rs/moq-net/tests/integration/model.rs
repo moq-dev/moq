@@ -1,5 +1,6 @@
 //! The explicit-time model works without async helpers or a runtime.
 
+use moq_net::frame::Frame;
 use moq_net::{Error, Timestamp, broadcast, frame, origin, track};
 use std::task::Poll;
 
@@ -12,7 +13,7 @@ fn ready<T>(value: Poll<T>) -> T {
 
 #[test]
 fn origin_front_serves_media_with_only_explicit_polls() {
-	let now = moq_net::time::Instant::now();
+	let now = moq_net::clock::Instant::now();
 	let waiter = kio::Waiter::noop();
 	let (origin, mut driver) = origin::Producer::new(origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
 	driver.poll(now, &waiter).unwrap();
@@ -27,7 +28,7 @@ fn origin_front_serves_media_with_only_explicit_polls() {
 		)
 		.unwrap();
 	let group = track
-		.create_group(Timestamp::from_millis(7).unwrap(), b"media")
+		.append_group(Frame::new(Timestamp::from_millis(7).unwrap(), b"media"))
 		.unwrap();
 	group.finish().unwrap();
 	broadcast.announce().unwrap();
@@ -56,7 +57,7 @@ fn origin_front_serves_media_with_only_explicit_polls() {
 
 #[test]
 fn follow_resolves_with_only_explicit_polls() {
-	let now = moq_net::time::Instant::now();
+	let now = moq_net::clock::Instant::now();
 	let waiter = kio::Waiter::noop();
 	let (origin, mut driver) = origin::Producer::new(origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
 	driver.poll(now, &waiter).unwrap();

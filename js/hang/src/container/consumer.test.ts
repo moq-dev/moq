@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Loc from "@moq/loc";
-import { type Group, Error as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
+import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
@@ -936,7 +936,7 @@ test("Consumer keeps frames decoded before a group reset (truncated GoP)", async
 		});
 	}
 	await decoded;
-	g0.abort(new NetError.Stream(StreamCode.Cancel));
+	hooks.abortGroup(g0, new NetError.Stream(StreamCode.Cancel));
 
 	writeGroupWithLegacyFrames(track, 1n, [4]);
 	track.finish();
@@ -1548,7 +1548,7 @@ test("Consumer reads a gap when retiring a truncated group", async () => {
 	await flush();
 	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(0);
 
-	group.abort(new NetError.Stream(StreamCode.Cancel));
+	hooks.abortGroup(group, new NetError.Stream(StreamCode.Cancel));
 	writeGroupWithLegacyFrames(track, 1n, [100_000]);
 	writeGroupWithLegacyFrames(track, 2n, [200_000]);
 	await flush();
@@ -1899,8 +1899,8 @@ test("Consumer waits on a PTS gap instead of skipping to a later buffered group 
 	// Group C (seq 1_090_000) starts at 90_000 ticks (1_000_000µs) -- far past A.end (33_333µs), a real
 	// gap. An intermediate group may still be in transit, so C must NOT be delivered yet. Appending
 	// B and C declared the starts between the groups skipped, so B's alone is owed.
-	track.skipGroups(1_000_001n, 1_045_000n);
-	track.skipGroups(1_045_001n, 1_090_000n);
+	hooks.skipTrackGroups(track, 1_000_001n, 1_045_000n);
+	hooks.skipTrackGroups(track, 1_045_001n, 1_090_000n);
 	const c = hooks.createEmpty(track, 1_090_000n);
 	c.writeFrame({
 		payload: encodeLegacyFrame(Math.round((90_000 / TIMESCALE) * 1_000_000) as number, new Uint8Array([0x03])),
@@ -2258,7 +2258,7 @@ test("audio discontinuity writes no duration marker", async () => {
 	producer.finish();
 });
 
-for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, StreamCode.Evicted, StreamCode(1234)]) {
+for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, StreamCode.Evicted, StreamCode.app(1170)]) {
 	test(`Consumer preserves frames and continues after group reset ${code}`, async () => {
 		const track = micro("test");
 		const consumer = new Consumer(replay(track), {
@@ -2273,7 +2273,7 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 				timestamp: Time.Timestamp.fromMicros(0),
 			});
 			await flush();
-			group.abort(new NetError.Stream(code));
+			hooks.abortGroup(group, new NetError.Stream(code));
 			await flush();
 			expect(frameOf(await nextFrame(consumer)).payload).toEqual(new Uint8Array([1]));
 			const next = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
@@ -2331,7 +2331,7 @@ test("a group reset does not hide a later container decode failure", async () =>
 	try {
 		const reset = hooks.appendEmpty(track, Time.Timestamp.fromMicros(0));
 		await flush();
-		reset.abort(new NetError.Stream(StreamCode.Cancel));
+		hooks.abortGroup(reset, new NetError.Stream(StreamCode.Cancel));
 		await flush();
 		const malformed = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
 		// A truncated timestamp varint.

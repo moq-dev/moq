@@ -143,7 +143,7 @@ fn a_dual_stack_wildcard_answers_a_v4_peer_from_the_address_reached() {
 }
 
 /// End to end: a tokio peer completes a handshake with a wildcard-bound
-/// endpoint it reached on a secondary address. moq-quic's client drops packets
+/// endpoint it reached on a secondary address. kuic's client drops packets
 /// from any other address, so a reply from the primary one stalls it.
 #[cfg(feature = "quic")]
 #[test]

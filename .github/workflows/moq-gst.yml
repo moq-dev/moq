@@ -178,7 +178,7 @@ jobs:
           ARCH: ${{ matrix.deb-arch }}
           PKG_NAME: gstreamer1.0-moq
           PLUGIN_PATH: target/${{ matrix.target }}/release/libgstmoq.so
-          LICENSE_OPUS: rs/moq-opus/LICENSE
+          LICENSE_OPUS: LICENSE-OPUS
           PLUGIN_DIR: /usr/lib/${{ matrix.deb-multiarch }}/gstreamer-1.0
         run: |
           mkdir -p dist
@@ -191,7 +191,7 @@ jobs:
           ARCH: ${{ matrix.rpm-arch }}
           PKG_NAME: gstreamer1-moq
           PLUGIN_PATH: target/${{ matrix.target }}/release/libgstmoq.so
-          LICENSE_OPUS: rs/moq-opus/LICENSE
+          LICENSE_OPUS: LICENSE-OPUS
           PLUGIN_DIR: /usr/lib64/gstreamer-1.0
         run: |
           mkdir -p dist

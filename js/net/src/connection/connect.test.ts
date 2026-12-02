@@ -549,51 +549,31 @@ test("urlAuth cannot reach a supplied transport, which never dials the URL", asy
 	);
 });
 
-test("a keep-alive refuses a connect that would dial WebTransport, before dialing", async () => {
-	let dialed = false;
-	function StubWebTransport() {
-		dialed = true;
-	}
-	const original = globalThis.WebTransport;
-	globalThis.WebTransport = StubWebTransport as unknown as typeof WebTransport;
-	try {
-		const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-		await expect(connect(url, { keepAlive })).rejects.toThrow("would dial WebTransport");
-		expect(dialed).toBe(false);
-	} finally {
-		globalThis.WebTransport = original;
-	}
+test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
+	const pair = createMockTransportPair(ALPN_06);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client }),
+	]);
+	expect(client.liveness).toBeUndefined();
+	expect(server.liveness).toBeUndefined();
+	client.abort();
+	server.abort();
 });
 
-test("a supplied transport that refuses the keep-alive is closed", async () => {
+test("accept reads a qmux session's protocol once its liveness waits for its parameters", async () => {
 	const pair = createMockTransportPair(ALPN_06);
-	let closed = false;
-	void pair.client.closed.then(() => {
-		closed = true;
-	});
-	const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-	await expect(connect(url, { transport: pair.client, keepAlive })).rejects.toThrow("WebTransport cannot");
-	await settle();
-	expect(closed).toBe(true);
-});
-
-test("accept reads a qmux session's protocol once the keep-alive waits for its parameters", async () => {
-	const pair = createMockTransportPair(ALPN_06);
-	// The server side as a qmux session whose parameters have not arrived: no protocol yet, and
-	// a keep-alive refused until they do.
+	// The server side as a probing qmux session whose parameters have not arrived: no protocol yet.
 	let ready = false;
 	const params = Promise.withResolvers<void>();
 	Object.defineProperty(pair.server, "protocol", { get: () => (ready ? ALPN_06 : "") });
 	Object.defineProperty(pair.server, "ready", { value: params.promise });
 	Object.assign(pair.server, {
+		probes: true,
 		stale: false,
-		keepAlive() {
-			if (!ready) throw new Error("keep-alive needs the peer's transport parameters; await ready");
-		},
 		staleChanged: () => new Promise(() => {}),
 	});
-	const keepAlive = { soft: Duration.secs(2), hard: Duration.secs(10) };
-	const accepting = accept({ url, transport: pair.server, keepAlive });
+	const accepting = accept({ url, transport: pair.server });
 	const connecting = connect(url, { transport: pair.client });
 	await settle();
 	ready = true;
@@ -973,14 +953,14 @@ test("a dial nothing answers fails with ConnectTimeout after the default timeout
 	}
 });
 
-test("a timeout of 0 waits for the caller", async () => {
+test("a null timeout waits for the caller, and a zero one is refused", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const silent = silentWebTransport();
 	try {
 		const controller = new AbortController();
 		const attempt = track(
-			connect(url, { websocket: { enabled: false }, timeout: Duration.millis(0), signal: controller.signal }),
+			connect(url, { websocket: { enabled: false }, timeout: null, signal: controller.signal }),
 		);
 		await clock.advance(Duration.millis(600_000));
 		expect(attempt.outcome()).toBeUndefined();
@@ -989,6 +969,7 @@ test("a timeout of 0 waits for the caller", async () => {
 		controller.abort(reason);
 		await settle();
 		expect(attempt.outcome()).toBe(reason);
+		await expect(connect(url, { timeout: Duration.ZERO })).rejects.toThrow(RangeError);
 	} finally {
 		silent.restore();
 		installed.close();
@@ -1441,7 +1422,7 @@ test("each WebSocket redial within an attempt waits twice as long", async () => 
 	const plan = webSocketPlan(clock, () => "hang");
 	const controller = new AbortController();
 	try {
-		const pending = connect(websocketUrl, { timeout: Duration.millis(0), signal: controller.signal });
+		const pending = connect(websocketUrl, { timeout: null, signal: controller.signal });
 		await clock.advance(Duration.millis(75_000));
 		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000, 30_000, 70_000]);
 		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 0]);

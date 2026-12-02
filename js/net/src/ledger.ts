@@ -14,10 +14,17 @@ const compare = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
  */
 export const GRACE = Duration.millis(1000);
 
-/** The grace for a staleness budget of `maxDelay`: how long it was willing to wait for a late group anyway, or {@link GRACE} for zero. */
+/**
+ * The grace for a staleness budget of `maxDelay`: how long it was willing to wait for a late group
+ * anyway, or {@link GRACE} for zero or no limit, so a wire that never names a start still gives
+ * every gap up in finite time. Mirrors the Rust `ledger::grace`.
+ */
 export function grace(maxDelay: Duration): Duration {
-	return maxDelay.isZero() ? GRACE : maxDelay;
+	return maxDelay.isZero() || maxDelay.ge(UNLIMITED) ? GRACE : maxDelay;
 }
+
+// A budget of `NO_MAX_DELAY` milliseconds, which is no limit.
+const UNLIMITED = Duration.millis(Number.MAX_SAFE_INTEGER);
 
 /**
  * Maximum number of disjoint runs retained in a single {@link Ledger}, bounding memory even
@@ -59,6 +66,9 @@ export class Ledger {
 	#proven: boolean;
 	// Below this, a proven ledger forgot runs to stay within its cap.
 	#forgotten: bigint | undefined;
+	// The lowest key ever accounted for, which a forgotten run never raises: where a feed that
+	// declared no start began.
+	#lowest: bigint | undefined;
 
 	constructor(options: { maxRuns?: number; proven?: boolean } = {}) {
 		this.#maxRuns = options.maxRuns ?? MAX_RUNS;
@@ -72,6 +82,16 @@ export class Ledger {
 	 */
 	get forgotten(): bigint | undefined {
 		return this.#forgotten;
+	}
+
+	/** Make this a proven ledger from now on, keeping what it accounted for. Mirrors the Rust `Ledger::prove`. */
+	prove(): void {
+		this.#proven = true;
+	}
+
+	/** The lowest key ever accounted for, even one since forgotten. Mirrors the Rust `Ledger::lowest`. */
+	lowest(): bigint | undefined {
+		return this.#lowest;
 	}
 
 	/** How many disjoint runs the ledger holds. */
@@ -97,6 +117,7 @@ export class Ledger {
 	/** Record keys `[start, end)` as accounted for. Gaps fold only on {@link expire}. */
 	account(start: bigint, end: bigint, at: Instant): void {
 		if (start >= end) return;
+		this.#lowest = this.#lowest === undefined ? start : min(this.#lowest, start);
 
 		// An in-order feed extends the last run in place, the usual case for every arrival.
 		const last = this.#last;

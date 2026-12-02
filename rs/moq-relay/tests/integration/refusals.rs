@@ -124,7 +124,7 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 		true => client().with_publisher(origin.consume()),
 		false => client().with_subscriber(origin),
 	};
-	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	let connected = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout");
 	if let Ok(session) = connected {
@@ -317,14 +317,17 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		.unwrap();
 	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [moq_net::Error::Cancel, moq_net::Error::App(42)]
-		.into_iter()
-		.enumerate()
+	for (index, error) in [
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
+		moq_net::Error::App(42),
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let connection = client()
 			.with_reconnect(false)
 			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
-		let session = connection.established().await.unwrap();
+		let session = connection.await.unwrap();
 		session.abort(error);
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
@@ -411,7 +414,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		assert_eq!(relay.refused("expired").await, 1);
 		assert_eq!(relay.refused("refused").await, 0);
 		let mut report = moq_net::stats::Report::default();
-		relay.stats.report(&mut report, moq_net::time::Instant::now());
+		relay.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.sessions.len(), 1);
 		let entry = &report.sessions[0];
 		assert_eq!(entry.tier.as_str(), tier.unwrap_or(""));

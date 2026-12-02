@@ -39,7 +39,7 @@ fn track_largest_and_group_ready() {
 	);
 	assert!(!present, "an empty track has no largest position");
 
-	let first = id(unsafe { moq_publish_track_create_group(track, b"a".as_ptr(), 1, &micros(3)) });
+	let first = id(unsafe { moq_publish_track_group(track, b"a".as_ptr(), 1, &micros(3)) });
 	assert_eq!(
 		unsafe { moq_publish_group_frame(first, b"b".as_ptr(), 1, &micros(3)) },
 		0
@@ -127,7 +127,7 @@ fn group_ready_across_a_broadcast_close() {
 
 	let (open_group, declared_group) = (
 		id(unsafe { moq_publish_track_group(open, std::ptr::null(), 0, &micros(0)) }),
-		id(unsafe { moq_publish_track_create_group(declared, std::ptr::null(), 0, &micros(0)) }),
+		id(unsafe { moq_publish_track_group(declared, std::ptr::null(), 0, &micros(0)) }),
 	);
 	// Unread, so both waits park.
 	let (mut open_wait, mut declared_wait) = (ReadyWait::park(open_group), ReadyWait::park(declared_group));
@@ -147,8 +147,9 @@ fn group_ready_across_a_broadcast_close() {
 	assert_eq!(moq_publish_group_finish(declared_group), 0);
 	assert!(declared_wait.woken() && declared_wait.poll());
 
-	assert!(
-		moq_publish_group_abort(open_group, 0) < 0,
+	assert_eq!(
+		moq_publish_group_abort(open_group),
+		0,
 		"the close already ended the group; this only releases its handle"
 	);
 	assert_eq!(moq_origin_close(origin), 0);

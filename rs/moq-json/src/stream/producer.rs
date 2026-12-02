@@ -1,5 +1,6 @@
 //! Publishing an ordered log over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -184,7 +185,7 @@ impl<T: Serialize> Inner<T> {
 				// A record that can't be encoded is as lost as one the group rejects: the log is
 				// missing it either way, and carrying on would present that gap as a complete log.
 				// Nothing was published, so this only has to end the track.
-				track.abort(moq_net::Error::Cancel);
+				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				return Err(err);
 			}
 		};
@@ -236,9 +237,9 @@ impl Track {
 		payload: &bytes::Bytes,
 	) -> std::result::Result<(), moq_net::Error> {
 		match self.group.as_mut() {
-			Some(group) => group.write_frame(crate::frame_time(group, timestamp), payload.clone()),
+			Some(group) => group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload.clone())),
 			None => {
-				self.group = Some(self.inner.append_group(timestamp, payload.clone())?);
+				self.group = Some(self.inner.append_group(Frame::new(timestamp, payload.clone()))?);
 				Ok(())
 			}
 		}
@@ -250,17 +251,16 @@ impl Track {
 	/// cache and the consumer still reads a clean end, which is exactly what a completed log looks
 	/// like, so a truncated log would be indistinguishable from a whole one.
 	fn abort(&mut self, err: moq_net::Error) {
-		// Abort the group with the same error first. `track::Producer::abort` deliberately leaves an
-		// already-pulled `group::Consumer` independent, so dropping our handle would hand a reader
-		// sitting in the group a generic `Dropped` instead of the failure that ended the log.
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(err.clone());
-		}
+		// The group is held through the track's abort, which ends it with the same error: dropping
+		// our handle first would hand a reader sitting in the group a retryable cancel instead of
+		// the failure that ended the log.
+		let group = self.group.take();
 
 		// Abort through a clone, since aborting consumes a handle and the state is shared. Keeping
 		// ours means `consume` still hands back a subscriber, which is how a reader learns the log
 		// ended badly rather than cleanly.
 		let _ = self.inner.clone().abort(err);
+		drop(group);
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {

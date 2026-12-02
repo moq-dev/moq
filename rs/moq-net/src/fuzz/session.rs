@@ -16,6 +16,7 @@
 //!
 //! Unbounded work shows as libFuzzer's per-input timeout instead.
 
+use crate::frame::Frame;
 use std::{
 	cell::RefCell,
 	rc::Rc,
@@ -377,7 +378,7 @@ impl Peer {
 }
 
 /// Run a protocol driver until it ends.
-fn spawn<D: crate::time::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
+fn spawn<D: crate::clock::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
 	sim::spawn(async move {
 		kio::clock::drive(move |now, waiter| driver.poll(now, waiter)).await;
 	})
@@ -486,7 +487,9 @@ impl Bystander {
 			payload.push(frame);
 			let payload = Bytes::from(payload);
 			let key = crate::Timestamp::unscaled(group.start);
-			group.write_frame(key, payload.clone()).expect("the bystander's frame");
+			group
+				.write_frame(Frame::new(key, payload.clone()))
+				.expect("the bystander's frame");
 			frames.push(payload);
 		}
 		group.finish().expect("the bystander's group finish");
@@ -628,7 +631,7 @@ impl Relay {
 					async move {
 						session.closed().await;
 					},
-					kio::clock::drive(move |now, waiter| crate::time::Driver::poll(&mut driver, now, waiter)),
+					kio::clock::drive(move |now, waiter| crate::clock::Driver::poll(&mut driver, now, waiter)),
 				);
 			})
 		};
@@ -786,7 +789,9 @@ fn record(version: Version, scenario: Scenario) -> Vec<Action> {
 					let _ = kio::clock::timeout(timeout, subscribed).await;
 					let mut group = track.append_next().expect("the client's group");
 					let key = crate::Timestamp::unscaled(group.start);
-					group.write_frame(key, Bytes::from_static(b"frame")).expect("a frame");
+					group
+						.write_frame(Frame::new(key, Bytes::from_static(b"frame")))
+						.expect("a frame");
 					group.finish().expect("the client's group finish");
 					kio::clock::sleep(timeout).await;
 				}

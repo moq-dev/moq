@@ -220,8 +220,8 @@ fn dropping_the_last_connection_handle_closes_it() {
 fn a_close_reaches_both_ends_with_its_code() {
 	let Some(mut worker) = worker() else { return };
 	let handle = worker.handle();
-	let admission = moq_net::server::Admission::default();
-	let outgoing = moq_net::server::Admission::default();
+	let admission = kuic_sock::admission::Admission::default();
+	let outgoing = kuic_sock::admission::Admission::default();
 	let certs = support::certs().expect("certificates");
 
 	let socket = |handle: &moq_uring::Handle| {
@@ -242,7 +242,7 @@ fn a_close_reaches_both_ends_with_its_code() {
 				.connect(&dial_config(), server.local_addr(), "localhost")
 				.await
 				.expect("dial");
-			let closes = |admission: &moq_net::server::Admission| {
+			let closes = |admission: &kuic_sock::admission::Admission| {
 				let mut future = std::pin::pin!(admission.close());
 				std::future::Future::poll(
 					future.as_mut(),
@@ -319,7 +319,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 
 			// Junk first: it must not be fatal, and whatever answer it draws
 			// must be smaller than it was, so the socket is never an
-			// amplifier. moq-quic answers a packet naming no connection with a
+			// amplifier. kuic answers a packet naming no connection with a
 			// stateless reset, which is what tells a
 			// peer holding stale state to give up.
 			let junk = [0u8; 64];
@@ -334,7 +334,7 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 			sock.set_read_timeout(Some(Duration::from_secs(5)))?;
 
 			// The long-header type bits are version-specific. These bits mean
-			// 0-RTT in v1, which moq-quic drops unanswered, so a reply proves we
+			// 0-RTT in v1, which kuic drops unanswered, so a reply proves we
 			// negotiate the version before interpreting them.
 			let mut packet = Vec::new();
 			packet.push(0xD0); // long header, fixed bit, unknown-version type

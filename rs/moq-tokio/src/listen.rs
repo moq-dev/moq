@@ -187,7 +187,7 @@ pub struct Config {
 	/// IPv4 address advertised as the QUIC preferred_address.
 	///
 	/// Supporting clients (Chrome M131+) migrate to this address shortly after
-	/// the handshake completes; moq-quic's own client stays on the first. Typical use: handshake on an
+	/// the handshake completes; kuic's own client stays on the first. Typical use: handshake on an
 	/// anycast IP, steady-state on this host's unicast IP.
 	///
 	/// Honored by the QUIC backend. Accept-only, which is why it lives
@@ -305,7 +305,7 @@ pub struct Resolved {
 ///
 /// Crate-private on purpose: [`crate::worker::Workers`] is the only thing that
 /// forms a group here, and callers do not need its raw serving handles.
-pub(crate) use moq_sock::shard::Socket;
+pub(crate) use kuic_sock::shard::Socket;
 
 /// The released `--server-*` flags from before the accept side was named `listen`, and
 /// the `--listen-quic-lb-*` ones from before they joined their `[listen.lb]` table.

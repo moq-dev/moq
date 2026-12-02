@@ -7,6 +7,7 @@
 //! the publisher as subscription demand until its info is answered, then as a fill.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -144,7 +145,9 @@ async fn the_first_fetch_goes_out_with_the_info_request() {
 			let _track = request.accept(timed());
 			let fill = ask.fill(version).await;
 			let mut group = fill.accept(0, timed()).unwrap().expect("a fresh group");
-			group.write_frame(group.at_start(), b"early".as_ref()).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), b"early".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(TIMEOUT, fetching)
 				.await
@@ -167,7 +170,7 @@ async fn a_refused_info_fails_the_fetch_sent_with_it() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
 			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
-			request.reject(Error::NotFound);
+			request.reject(Error::Stream(moq_net::StreamError::NotFound));
 			let res = kio::clock::timeout(TIMEOUT, fetching)
 				.await
 				.unwrap_or_else(|_| panic!("{version}, {relays} relays: the fetch never ended"))

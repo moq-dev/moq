@@ -68,7 +68,7 @@ Sites, with recommendations (re-grep each on the head):
 Not here: moq-lite's control streams
 ([control-stream-recv](/quest/m3/control-stream-recv.md)), the moq-json
 stream producer and moqsink ([error-outcomes-rest](/quest/m3/error-outcomes-rest.md)),
-moq-quic's stream errors (reshaped in
+kuic's stream errors (reshaped in
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152)), `create_group`'s `Duplicate` (gone since
 [moq-dev/moq#9223](https://github.com/moq-dev/moq/pull/9223), which added
 `claim_group` for racing writers), and

@@ -934,12 +934,12 @@ mod supervision_tests {
 			dropped: Option<tokio::sync::oneshot::Sender<()>>,
 			ack: std::sync::mpsc::Receiver<()>,
 		}
-		impl moq_net::time::Driver for Driver {
+		impl moq_net::clock::Driver for Driver {
 			fn poll(
 				&mut self,
-				_: moq_net::time::Instant,
+				_: moq_net::clock::Instant,
 				_: &kio::Waiter,
-			) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+			) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 				panic!("injected driver panic");
 			}
 		}

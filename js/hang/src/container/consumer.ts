@@ -508,7 +508,7 @@ export class Consumer {
 				} catch {
 					return;
 				}
-				const arrived = (wire.arrived ?? now()).since(Instant.ZERO).asMillis();
+				const arrived = (wire.created ?? now()).since(Instant.ZERO).asMillis();
 				if (this.#format.kind === "data" && decoded.length === 0) this.#declare(group.start);
 				for (const sample of decoded) {
 					const marker = this.#format.end?.(sample) !== undefined;
@@ -625,7 +625,7 @@ export class Consumer {
 		group.empty = false;
 		// When the frame landed, not when it was decoded: a frame the max buffer left in the transport
 		// would otherwise count the consumer's own wait as network jitter.
-		const arrival = wire.arrived ?? now();
+		const arrival = wire.created ?? now();
 		const arrived = arrival.since(Instant.ZERO).asMillis();
 
 		// A malformed payload is not loss: it ends the reader where it sits, rather than truncating the group.

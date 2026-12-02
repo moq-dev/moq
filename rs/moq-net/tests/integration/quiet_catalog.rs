@@ -41,8 +41,8 @@ async fn link(version: Version, from: &origin::Producer, to: &origin::Producer) 
 }
 
 fn abort(pair: MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 async fn settle() {

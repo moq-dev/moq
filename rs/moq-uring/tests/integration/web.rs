@@ -8,6 +8,7 @@
 #![cfg(feature = "quic")]
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 use std::task::Poll;
@@ -559,7 +560,7 @@ fn lite_session_over_webtransport() {
 			.enable_time()
 			.build()
 			.expect("tokio runtime");
-		rt.block_on(moq_net::time::run(pub_driver));
+		rt.block_on(moq_net::clock::run(pub_driver));
 	});
 
 	let broadcast = pub_origin
@@ -570,10 +571,10 @@ fn lite_session_over_webtransport() {
 		.create_track("data", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			PAYLOAD,
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -584,14 +585,14 @@ fn lite_session_over_webtransport() {
 		Box::pin(async move {
 			assert_eq!(session.protocol(), Some(PROTO), "negotiated subprotocol");
 			let (sub_origin, sub_driver) = origin::Producer::new(origin::Config::default());
-			let driver = tokio::spawn(moq_net::time::run(sub_driver));
+			let driver = tokio::spawn(moq_net::clock::run(sub_driver));
 
 			let (moq, session_driver) = moq_net::Client::new()
 				.with_subscriber(sub_origin.clone())
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("connect");
-			tokio::spawn(moq_net::time::run(session_driver));
+			tokio::spawn(moq_net::clock::run(session_driver));
 
 			let bc = {
 				let consumer = sub_origin.consume();
@@ -617,7 +618,7 @@ fn lite_session_over_webtransport() {
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 			assert_eq!(&frame.payload[..], PAYLOAD);
 
-			moq.abort(moq_net::Error::Cancel);
+			moq.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			drop(sub_origin);
 			driver.await.expect("subscriber origin driver");
 		})
@@ -638,7 +639,10 @@ fn lite_session_over_webtransport() {
 
 			let (session, driver) = moq_net::Server::new()
 				.with_publisher(&serve_origin)
-				.accept(moq_net::time::Instant::now(), moq_uring::transport::Local::new(session))
+				.accept(
+					moq_net::clock::Instant::now(),
+					moq_uring::transport::Local::new(session),
+				)
 				.await
 				.expect("accept");
 			let task_handle = handle.clone();
@@ -1236,7 +1240,6 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 				.await
 				.expect("dial");
 			let conn = server.accept().await.expect("accept");
-			let watch = conn.clone();
 
 			let mut control = peer.open_uni(Default::default()).await.expect("control stream");
 			let mut settings = web_transport_proto::Settings::default();
@@ -1309,10 +1312,6 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 				"{read:?}"
 			);
 			let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-			match std::pin::pin!(control.closed()).poll(&mut cx) {
-				std::task::Poll::Pending => {}
-				other => panic!("the control stream was stopped: {other:?}"),
-			}
 			let mut response = Vec::new();
 			let consumed = loop {
 				read_more(&mut connect_recv, &mut response).await;
@@ -1349,12 +1348,21 @@ fn a_close_waits_for_the_peer_to_reset_its_streams() {
 					reason: CLOSE_REASON.to_string(),
 				}
 			);
-			assert_eq!(
-				watch.stats().frame_tx.stop_sending,
-				2,
-				"a QPACK or unclassified stream was stopped"
-			);
-			drop((qpack, stalled));
+			// Any stop of these would have been sent with the two above, long
+			// before the capsule. Checked on the peer rather than by counting
+			// the server's STOP_SENDING frames, which includes loss probes'
+			// resends whenever an ACK runs late.
+			for (what, stream) in [
+				("control", &control),
+				("CONNECT", &connect_send),
+				("QPACK", &qpack),
+				("mid-header", &stalled),
+			] {
+				match std::pin::pin!(stream.closed()).poll(&mut cx) {
+					std::task::Poll::Pending => {}
+					other => panic!("the {what} stream was stopped: {other:?}"),
+				}
+			}
 		})
 		.expect("worker");
 }

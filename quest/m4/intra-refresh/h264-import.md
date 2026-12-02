@@ -19,8 +19,7 @@ follows the hang draft, which rounds up
 ([#5212](https://github.com/moq-dev/moq/pull/5212)).
 
 - `rs/moq-mux/src/codec/h264/split.rs`: `sei_has_recovery_point` returns the
-  `recovery_frame_cnt` that `h264-reader`'s
-  `nal::sei::recovery_point::RecoveryPoint::read` parses from the message, and
+  `recovery_frame_cnt` it reads from the message with `kodecs_h264::BitReader`, and
   the split frame carries it. A count of zero
   stays a plain keyframe. Recovery points with `broken_link_flag` set remain
   out of scope, as before.

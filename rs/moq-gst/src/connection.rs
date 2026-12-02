@@ -133,6 +133,18 @@ impl Settings {
 	}
 }
 
+/// Wait until the reconnect loop `monitor` follows has closed.
+pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
+	use moq_tokio::connection::Phase;
+	let mut state = monitor.state();
+	while !matches!(state.phase, Phase::Closed { .. }) {
+		match monitor.state_changed(state.revision).await {
+			Ok(next) => state = next,
+			Err(_) => break,
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

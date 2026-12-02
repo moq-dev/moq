@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use moq_net::frame::Frame;
 
 use moq_mux::import;
 
@@ -932,7 +933,7 @@ impl Pad {
 								gst::warning!(CAT, "dropping frame: timestamp out of range");
 								return Ok(PushOutcome::Dropped);
 							};
-							producer.write_frame(ts, &data).map_err(Into::into)
+							producer.write_frame(Frame::new(ts, &data)).map_err(Into::into)
 						}
 					},
 				};

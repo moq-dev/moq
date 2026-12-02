@@ -537,9 +537,9 @@ function placedAt(joining: Joining | undefined): bigint | undefined {
  * `ranges` as a copy asked from `floor` through the exclusive `end` asks for them, and the group each
  * live join among them is {@link Subscription.placed | placed} at, by index: as {@link clamped} places
  * them, except a live join, which stays itself, placed at the group {@link clamped} starts it at. As
- * a time start it would read as history, whose groups never go stale, and a Live Only copy refuses
- * it. A join `placed` already starts no earlier than where it was placed, and stays placed whatever
- * the bounds. Mirrors the Rust `Range::asked` and the resume `asked`.
+ * a time start it would read as history, whose groups never go stale. A join `placed` already starts
+ * no earlier than where it was placed, and stays placed whatever the bounds. Mirrors the Rust
+ * `Range::asked` and the resume `asked`.
  */
 export function asked(
 	ranges: readonly Range[],

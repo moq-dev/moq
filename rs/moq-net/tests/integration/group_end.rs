@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_n
 	broadcast.announce().unwrap();
 	for (start, end) in [(0, Some(500)), (1000, None)] {
 		let group = track
-			.append_group(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+			.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 			.unwrap();
 		match end {
 			Some(end) => group.finish_at(end).unwrap(),

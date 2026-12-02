@@ -5,8 +5,7 @@
  * the reader has, or the window has gone back to trying every range or rebuilding them all.
  */
 
-import { StreamCode, StreamError } from "../src/error.ts";
-import { hooks } from "../src/internal.ts";
+import { type Hole, hooks } from "../src/internal.ts";
 import { Timescale } from "../src/time.ts";
 import { Producer, type Range } from "../src/track.ts";
 
@@ -28,12 +27,12 @@ function measure(ranges: number, drops: number): number {
 	spans.push({ start: BigInt(2 * ranges) });
 	const subscriber = producer.subscribe({ ranges: spans });
 	subscriber.tryRecvGroup();
-	// Alternating errors keep adjacent drops separate runs.
-	const errors = [new StreamError(StreamCode.NotFound), new StreamError(StreamCode.Cancel)];
+	// Alternating reasons keep adjacent drops separate runs.
+	const holes: Hole[] = [{ reason: "drop" }, { reason: "old" }];
 	const start = performance.now();
 	for (let range = 0; range < drops; range++) {
 		const from = range === 0 ? 0n : BigInt(2 * range - 1);
-		hooks.dropTrackGroups(producer, from, BigInt(2 * range + 1), { error: errors[range % 2] });
+		hooks.dropTrackGroups(producer, from, BigInt(2 * range + 1), holes[range % 2]);
 		subscriber.tryRecvGroup();
 	}
 	const elapsed = performance.now() - start;

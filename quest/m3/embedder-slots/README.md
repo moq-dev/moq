@@ -8,9 +8,9 @@ external `SO_REUSEPORT` router or supervisor on either the tokio runtime or
 listeners accept externally bound sockets (QUIC, cluster QUIC, web HTTPS/HTTP,
 TCP, Unix, and internal HTTP) through the relay's existing per-`Role` socket
 source, single-socket and multi-worker listeners (including `--cluster-listen`)
-accept a clean, composable `CidGenerator` trait re-exported from `moq-quic`
+accept a clean, composable `CidGenerator` trait re-exported from `kuic`
 across `moq-tokio`, `moq-uring`, and `moq-relay`, and
-`moq_net::server::Admission` plus `moq_relay::shutdown::Trigger` support
+`kuic_sock::admission::Admission` (re-exported as `moq_tokio::server::Admission`) plus `moq_relay::shutdown::Trigger` support
 reversible `pause` / `resume` draining (with a pause-exempt `Observer` view for
 an embedder's own internal peer listener) distinct from terminal shutdown.
 
@@ -32,7 +32,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   staying out of `m1`/`m2` so it does not block the `0.22.0` cut and sorts by
   kind (additive vs API break) after the cut per
   [the questline rules](/quest/README.md).
-- ✅ Improve `moq_quic::ConnectionIdGenerator` directly (`CidGenerator` trait
+- ✅ Improve `kuic::ConnectionIdGenerator` directly (`CidGenerator` trait
   with `generate_cid(&self)`, `validate -> bool`, deleting the factory-closure
   alias and empty `InvalidCid`, while keeping
   `RandomConnectionIdGenerator::set_shard` as the single shard encoder) and
@@ -40,7 +40,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   and `io_uring` workers (rejected: a separate wrapper trait in `moq-tokio`; a
   narrow shard-config plus callback hook only; keeping the clunky `&mut self`
   factory closure unchanged).
-- ✅ Make `moq_net::server::Admission` and `moq_relay::shutdown::Trigger`
+- ✅ Make `kuic_sock::admission::Admission` and `moq_relay::shutdown::Trigger`
   themselves reversible with `pause` / `resume` backed by `Admission`'s single
   locked lifecycle state (rejected: adding a separate `Relay`-only standby
   handle beside `shutdown::Trigger`).
@@ -53,5 +53,4 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
 
 - [Keep cluster routes for sessions that stay on a draining relay](/quest/m4/relay-handoff-routes.md) - cross-generation internal peer link during overlap
 - [Keep WebRTC flows across a relay handoff](/quest/m5/relay-handoff-webrtc.md) - shared-port non-QUIC UDP forwarding across generations
-- [A relay exits promptly once its drain deadline force-closes sessions](/quest/m3/drain-exit.md) - terminal drain teardown
 - [A relay dials from its listening socket](/quest/m3/relay-one-socket.md) - socket sharing on the tokio runtime
