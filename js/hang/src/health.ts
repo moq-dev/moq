@@ -47,9 +47,9 @@ export interface Sample<S> {
 
 /**
  * Diff `sample.current` against `previous`, over the time between the two reports' `transport.uptime`s.
- * A report without one, or an uptime that did not advance, leaves the sample with nothing to diff
- * against, dropping any `previous` it held: arrival times say nothing about the time between the samples, since a congested report arrives
- * late and in a burst.
+ * A report without one, or an uptime that did not advance, leaves no interval, so the pair grades no
+ * deltas but still reports a reset: arrival times say nothing about the time between the samples,
+ * since a congested report arrives late and in a burst.
  */
 export function withUptime<S extends { transport?: Stats.Transport }>(
 	sample: Sample<S>,
@@ -58,7 +58,7 @@ export function withUptime<S extends { transport?: Stats.Transport }>(
 	const before = previous.snapshot.transport?.uptime;
 	const after = sample.current.snapshot.transport?.uptime;
 	if (before === undefined || after === undefined || after.le(before)) {
-		return { ...sample, previous: undefined, interval: Duration.ZERO };
+		return { ...sample, previous, interval: Duration.ZERO };
 	}
 	return { ...sample, previous, interval: after.saturatingSub(before) };
 }

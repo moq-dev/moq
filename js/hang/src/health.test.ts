@@ -101,11 +101,17 @@ test("withUptime diffs over the time between the reports' uptimes", () => {
 	expect(spanned.previous).toEqual(report(10_000));
 	expect(spanned.interval.asMillis()).toBe(4000);
 
-	// A report without an uptime, or one that did not advance, leaves nothing to diff against.
+	// A report without an uptime, or one that did not advance, leaves no interval to diff over.
 	for (const previous of [report(), report(14_000), report(20_000)]) {
 		const sample = Health.withUptime(spanned, previous);
-		expect(sample.previous).toBeUndefined();
+		expect(sample.previous).toBe(previous);
 		expect(sample.interval.isZero()).toBe(true);
+		expect(Health.publisher(sample).interval).toBeUndefined();
 	}
-	expect(Health.withUptime({ ...start, current: report() }, report(10_000)).previous).toBeUndefined();
+	const unstated = Health.withUptime({ ...start, current: report() }, report(10_000));
+	expect(unstated.interval.isZero()).toBe(true);
+
+	// With no interval the pair still reports a reset, here a publisher that restarted.
+	const restarted = { observer: { path: "room/other" as never }, snapshot: report(20_000).snapshot };
+	expect(Health.publisher(Health.withUptime(start, restarted)).reset).toBe("replaced");
 });
