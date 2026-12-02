@@ -1621,6 +1621,8 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	let relay_quic = || {
 		let mut quic = quic();
 		quic.idle_timeout = Some(IDLE.into());
+		// `[quic]` derives 3s from `IDLE`, so only the peer key drains the route in time.
+		quic.ping_interval = None;
 		quic
 	};
 	let mut config = relay_config();
