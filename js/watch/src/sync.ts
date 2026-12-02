@@ -71,7 +71,8 @@ export type SyncInput = {
 	 * each member's own measured target, a fixed group delay replaces it. A member with no clock, or
 	 * that can't stay in step within the cap, plays alone on this sync and reads
 	 * {@link SyncOutput.outOfSync}. A member set to `"instant"` or a nonzero lookahead is refused with
-	 * {@link SyncOutput.error}, since a shared timeline can honor neither.
+	 * {@link SyncOutput.error}, since a shared timeline can honor neither, and so is every member of a
+	 * shared sync that plays tracks of its own or is a member itself, as another player's `sync`.
 	 */
 	sync: Getter<Sync | undefined>;
 
@@ -769,6 +770,8 @@ export class Sync {
 							delay: effect.get(group.in.delay),
 							lookahead: effect.get(group.in.lookahead),
 							cap: effect.get(group.in.cap),
+							member: effect.get(group.in.sync) !== undefined,
+							tracks: effect.get(group.#clock.parts).length > 0,
 						},
 					)
 				: undefined;
@@ -842,9 +845,13 @@ export class Sync {
 	#refusal(
 		group: Sync,
 		own: { delay: Delay; lookahead: Duration },
-		shared: { delay: Delay; lookahead: Duration; cap: Duration },
+		shared: { delay: Delay; lookahead: Duration; cap: Duration; member: boolean; tracks: boolean },
 	): string | undefined {
 		if (group === this) return "Watch.Sync: a sync can't be its own group";
+		// A group only places a playhead: one playing its own tracks, as another player's own sync,
+		// would leave them off it, and one linked to a group of its own would follow that instead.
+		if (shared.tracks) return "Watch.Sync: a group can't be a sync that plays its own tracks";
+		if (shared.member) return "Watch.Sync: a group can't be a member of another group";
 		if (own.delay === "instant") return 'Watch.Sync: a grouped member can\'t use delay "instant"';
 		if (!own.lookahead.isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
 		if (shared.delay === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';

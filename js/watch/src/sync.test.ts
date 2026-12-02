@@ -1523,6 +1523,28 @@ describe("group", () => {
 		for (const sync of [a, b.sync, group]) sync.close();
 	});
 
+	it("refuses as a group a sync that plays its own tracks or is itself a member", async () => {
+		// `new Player({ sync: playerA.sync })`: A's own clock, which A's tracks play on.
+		const a = new Sync();
+		const track = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = new Sync({ sync: a, clock: zero(1000) });
+		await flush();
+		expect(b.out.error.peek()?.message).toContain("plays its own tracks");
+		expect(b.out.outOfSync.peek()).toBe(true);
+		track.close();
+		await flush();
+		expect(b.out.error.peek()).toBeUndefined();
+
+		// A member's own sync, linked to a group, can't be a group in turn.
+		const group = new Sync();
+		const member = new Sync({ sync: group, clock: zero(1000) });
+		const nested = new Sync({ sync: member, clock: zero(1000) });
+		await flush();
+		expect(nested.out.error.peek()?.message).toContain("member");
+
+		for (const sync of [a, b, group, member, nested]) sync.close();
+	});
+
 	it("settles an even tie on the earlier playhead, whatever order the others joined in", async () => {
 		for (const order of [
 			["y", "z"],
