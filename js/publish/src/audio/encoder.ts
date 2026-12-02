@@ -541,7 +541,7 @@ export class Encoder {
 	// waiting on a probe.
 	#runConfig(effect: Effect): void {
 		const join = effect.get(this.join);
-		if (!(join instanceof Duration) || join.isZero()) {
+		if (!Duration.is(join) || join.isZero()) {
 			// The broadcast reads every registered rendition's spacing, listed or not.
 			this.#spacing.set(undefined);
 			throw new Error(`audio join must be a Duration greater than 0: ${join}`);

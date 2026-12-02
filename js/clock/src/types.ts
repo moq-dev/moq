@@ -9,10 +9,18 @@ function refuse(what: string): never {
 
 // Values live under a symbol rather than a `#private` field so test matchers such as `toEqual`
 // compare them by value; a private field is invisible to them, so every pair would match.
+// The keys come from the global registry so two loaded copies of this package read each other's
+// values; no instance member is `#private` or `private`, which would make each copy's type nominal.
 /** @internal */
-const VALUE: unique symbol = Symbol("clock value");
+const VALUE: unique symbol = Symbol.for("@moq/clock/value");
 /** @internal */
-const NANOS: unique symbol = Symbol("clock nanos");
+const NANOS: unique symbol = Symbol.for("@moq/clock/nanos");
+/** @internal Which class a value is, read by the `is` guards. */
+const KIND: unique symbol = Symbol.for("@moq/clock/kind");
+
+function kindOf(value: unknown): unknown {
+	return typeof value === "object" && value !== null ? (value as { [KIND]?: unknown })[KIND] : undefined;
+}
 
 // Package-private bridges for backends that count in plain numbers.
 /** @internal */
@@ -25,6 +33,8 @@ export let wallOf: (unixMillis: number) => Wall;
 export let wallMillis: (at: Wall) => number;
 
 const NANOS_PER_SEC = 1_000_000_000;
+
+let durationOf: (secs: number, nanos: number) => Duration;
 
 /**
  * A nonnegative span of time, mirroring Rust's `std::time::Duration`.
@@ -39,85 +49,54 @@ const NANOS_PER_SEC = 1_000_000_000;
 export class Duration {
 	/** No time at all. */
 	static readonly ZERO: Duration = new Duration(0, 0);
-	// The longest representable duration, which a saturating sum stops at.
-	static readonly #MAX: Duration = new Duration(Number.MAX_VALUE, NANOS_PER_SEC - 1);
 
 	/** @internal Whole seconds. */
 	readonly [VALUE]: number;
 	/** @internal Whole nanoseconds past the whole seconds, in `[0, 1e9)`. */
 	readonly [NANOS]: number;
-	declare private readonly kind: "duration";
 
 	private constructor(secs: number, nanos: number) {
 		this[VALUE] = secs;
 		this[NANOS] = nanos;
 	}
 
-	// `value` units of which `perSec` make a second, split without rounding a whole count.
-	static #unit(value: number, perSec: number): Duration {
-		checked(value, "duration");
-		let secs = Math.floor(value / perSec);
-		let rest = value - secs * perSec;
-		if (rest < 0) {
-			secs -= 1;
-			rest += perSec;
-		} else if (rest >= perSec) {
-			secs += 1;
-			rest -= perSec;
-		}
-		let nanos = Math.round(rest * (NANOS_PER_SEC / perSec));
-		if (nanos >= NANOS_PER_SEC) {
-			secs += 1;
-			nanos -= NANOS_PER_SEC;
-		}
-		if (!Number.isFinite(secs)) throw new RangeError(`invalid duration: ${value}`);
-		return new Duration(secs, nanos);
+	static {
+		durationOf = (secs, nanos) => new Duration(secs, nanos);
 	}
 
-	// Whole seconds plus any nanoseconds, possibly out of range or fractional seconds, rounded to
-	// whole nanoseconds as Rust's are, so a value's conversions agree with its ordering.
-	static #carry(secs: number, nanos: number): Duration {
-		const out = Duration.#tryCarry(secs, nanos);
-		if (out === undefined) throw new RangeError(`invalid duration: ${secs}s + ${nanos}ns`);
-		return out;
+	/** Whether `value` is a `Duration`, from this or any other loaded copy of `@moq/clock`. */
+	static is(value: unknown): value is Duration {
+		return kindOf(value) === "Duration";
 	}
 
-	// `#carry`, or `undefined` when the result is negative or past the longest duration.
-	static #tryCarry(secs: number, nanos: number): Duration | undefined {
-		let whole = Math.floor(secs);
-		let rest = Math.round((secs - whole) * NANOS_PER_SEC + nanos);
-		const carry = Math.floor(rest / NANOS_PER_SEC);
-		whole += carry;
-		rest -= carry * NANOS_PER_SEC;
-		if (rest >= NANOS_PER_SEC) {
-			whole += 1;
-			rest -= NANOS_PER_SEC;
-		} else if (rest < 0) {
-			whole -= 1;
-			rest += NANOS_PER_SEC;
-		}
-		if (!Number.isFinite(whole) || !Number.isFinite(rest) || whole < 0) return undefined;
-		return new Duration(whole, rest);
+	/** @internal */
+	get [KIND](): "Duration" {
+		return "Duration";
+	}
+
+	/** Names the class for `Object.prototype.toString`, and lets every copy's type accept another's. */
+	get [Symbol.toStringTag](): "Duration" {
+		return "Duration";
 	}
 
 	/** A duration of `value` nanoseconds, rounded to a whole one; throws a `RangeError` unless finite and nonnegative. */
 	static nanos(value: number): Duration {
-		return Duration.#unit(value, NANOS_PER_SEC);
+		return unit(value, NANOS_PER_SEC);
 	}
 
 	/** A duration of `value` microseconds; throws a `RangeError` unless finite and nonnegative. */
 	static micros(value: number): Duration {
-		return Duration.#unit(value, 1_000_000);
+		return unit(value, 1_000_000);
 	}
 
 	/** A duration of `value` milliseconds; throws a `RangeError` unless finite and nonnegative. */
 	static millis(value: number): Duration {
-		return Duration.#unit(value, 1_000);
+		return unit(value, 1_000);
 	}
 
 	/** A duration of `value` seconds; throws a `RangeError` unless finite and nonnegative. */
 	static secs(value: number): Duration {
-		return Duration.#unit(value, 1);
+		return unit(value, 1);
 	}
 
 	/** The duration in nanoseconds; past 2^53 ns (about 104 days) it rounds. */
@@ -154,7 +133,7 @@ export class Duration {
 
 	/** The sum of both durations, or `undefined` past the longest representable duration. */
 	checkedAdd(other: Duration): Duration | undefined {
-		const sum = Duration.#tryCarry(this[VALUE] + other[VALUE], this[NANOS] + other[NANOS]);
+		const sum = tryCarry(this[VALUE] + other[VALUE], this[NANOS] + other[NANOS]);
 		// Near the ceiling a carried second rounds away, which would shrink the sum below an operand.
 		if (sum === undefined || sum.lt(this) || sum.lt(other)) return undefined;
 		return sum;
@@ -162,13 +141,13 @@ export class Duration {
 
 	/** The sum of both durations, stopping at the longest representable duration. */
 	saturatingAdd(other: Duration): Duration {
-		return this.checkedAdd(other) ?? Duration.#MAX;
+		return this.checkedAdd(other) ?? DURATION_MAX;
 	}
 
 	/** This duration minus `other`; throws a `RangeError` if `other` is longer. */
 	sub(other: Duration): Duration {
 		if (this.lt(other)) throw new RangeError(`invalid duration: ${this} - ${other}`);
-		return Duration.#carry(this[VALUE] - other[VALUE], this[NANOS] - other[NANOS]);
+		return carry(this[VALUE] - other[VALUE], this[NANOS] - other[NANOS]);
 	}
 
 	/** This duration minus `other`, or zero if `other` is longer. */
@@ -179,13 +158,13 @@ export class Duration {
 	/** This duration scaled by a finite, nonnegative factor. */
 	mul(factor: number): Duration {
 		checked(factor, "factor");
-		return Duration.#carry(this[VALUE] * factor, this[NANOS] * factor);
+		return carry(this[VALUE] * factor, this[NANOS] * factor);
 	}
 
 	/** This duration divided by a finite, positive divisor. */
 	div(divisor: number): Duration {
 		if (!(divisor > 0) || !Number.isFinite(divisor)) throw new RangeError(`invalid divisor: ${divisor}`);
-		return Duration.#carry(this[VALUE] / divisor, this[NANOS] / divisor);
+		return carry(this[VALUE] / divisor, this[NANOS] / divisor);
 	}
 
 	/** How many times `other` fits in this duration, possibly fractional; throws a `RangeError` if `other` is zero. */
@@ -195,7 +174,6 @@ export class Duration {
 	}
 
 	/** The distance between both durations, whichever is longer. */
-	// fallow-ignore-next-line unused-class-member
 	absDiff(other: Duration): Duration {
 		return this.ge(other) ? this.sub(other) : other.sub(this);
 	}
@@ -242,7 +220,6 @@ export class Duration {
 	}
 
 	/** This duration limited to `[lo, hi]`. */
-	// fallow-ignore-next-line unused-class-member
 	clamp(lo: Duration, hi: Duration): Duration {
 		return this.max(lo).min(hi);
 	}
@@ -268,6 +245,56 @@ export class Duration {
 	}
 }
 
+// `value` units of which `perSec` make a second, split without rounding a whole count.
+function unit(value: number, perSec: number): Duration {
+	checked(value, "duration");
+	let secs = Math.floor(value / perSec);
+	let rest = value - secs * perSec;
+	if (rest < 0) {
+		secs -= 1;
+		rest += perSec;
+	} else if (rest >= perSec) {
+		secs += 1;
+		rest -= perSec;
+	}
+	let nanos = Math.round(rest * (NANOS_PER_SEC / perSec));
+	if (nanos >= NANOS_PER_SEC) {
+		secs += 1;
+		nanos -= NANOS_PER_SEC;
+	}
+	if (!Number.isFinite(secs)) throw new RangeError(`invalid duration: ${value}`);
+	return durationOf(secs, nanos);
+}
+
+// Whole seconds plus any nanoseconds, possibly out of range or fractional seconds, rounded to
+// whole nanoseconds as Rust's are, so a value's conversions agree with its ordering.
+function carry(secs: number, nanos: number): Duration {
+	const out = tryCarry(secs, nanos);
+	if (out === undefined) throw new RangeError(`invalid duration: ${secs}s + ${nanos}ns`);
+	return out;
+}
+
+// `carry`, or `undefined` when the result is negative or past the longest duration.
+function tryCarry(secs: number, nanos: number): Duration | undefined {
+	let whole = Math.floor(secs);
+	let rest = Math.round((secs - whole) * NANOS_PER_SEC + nanos);
+	const carry = Math.floor(rest / NANOS_PER_SEC);
+	whole += carry;
+	rest -= carry * NANOS_PER_SEC;
+	if (rest >= NANOS_PER_SEC) {
+		whole += 1;
+		rest -= NANOS_PER_SEC;
+	} else if (rest < 0) {
+		whole -= 1;
+		rest += NANOS_PER_SEC;
+	}
+	if (!Number.isFinite(whole) || !Number.isFinite(rest) || whole < 0) return undefined;
+	return durationOf(whole, rest);
+}
+
+// The longest representable duration, which a saturating sum stops at.
+const DURATION_MAX: Duration = durationOf(Number.MAX_VALUE, NANOS_PER_SEC - 1);
+
 /**
  * A point on the installed clock's monotonic timeline, mirroring `kio::clock::Instant`.
  *
@@ -280,12 +307,9 @@ export class Duration {
 export class Instant {
 	/** The clock's origin. */
 	static readonly ZERO: Instant = new Instant(0);
-	// The last instant the clock can represent, which a deadline past its range saturates to.
-	static readonly #MAX: Instant = new Instant(Number.MAX_VALUE);
 
 	/** @internal Nanoseconds since the origin. */
 	readonly [VALUE]: number;
-	declare private readonly kind: "instant";
 
 	private constructor(nanos: number) {
 		this[VALUE] = nanos;
@@ -294,6 +318,21 @@ export class Instant {
 	static {
 		instantOf = (nanos) => new Instant(checked(nanos, "instant"));
 		instantNanos = (at) => at[VALUE];
+	}
+
+	/** Whether `value` is an `Instant`, from this or any other loaded copy of `@moq/clock`. */
+	static is(value: unknown): value is Instant {
+		return kindOf(value) === "Instant";
+	}
+
+	/** @internal */
+	get [KIND](): "Instant" {
+		return "Instant";
+	}
+
+	/** Names the class for `Object.prototype.toString`, and lets every copy's type accept another's. */
+	get [Symbol.toStringTag](): "Instant" {
+		return "Instant";
 	}
 
 	/** This instant moved forward by `duration`, or `undefined` past the clock's range. */
@@ -310,7 +349,7 @@ export class Instant {
 
 	/** This instant moved forward by `duration`, stopping at the clock's last instant. */
 	saturatingAdd(duration: Duration): Instant {
-		return this.checkedAdd(duration) ?? Instant.#MAX;
+		return this.checkedAdd(duration) ?? INSTANT_MAX;
 	}
 
 	/** This instant moved back by `duration`, stopping at the clock's origin. */
@@ -354,7 +393,6 @@ export class Instant {
 	}
 
 	/** The earlier of both instants. */
-	// fallow-ignore-next-line unused-class-member
 	min(other: Instant): Instant {
 		return other[VALUE] < this[VALUE] ? other : this;
 	}
@@ -385,6 +423,9 @@ export class Instant {
 	}
 }
 
+// The last instant the clock can represent, which a deadline past its range saturates to.
+const INSTANT_MAX: Instant = instantOf(Number.MAX_VALUE);
+
 /**
  * A point in wall-clock time, separate from monotonic time, mirroring `kio::clock::Wall`.
  *
@@ -396,7 +437,6 @@ export class Wall {
 
 	/** @internal Unix milliseconds, since Unix nanoseconds pass 2^53. */
 	readonly [VALUE]: number;
-	declare private readonly kind: "wall";
 
 	private constructor(millis: number) {
 		this[VALUE] = millis;
@@ -405,6 +445,21 @@ export class Wall {
 	static {
 		wallOf = (millis) => new Wall(checked(millis, "wall time"));
 		wallMillis = (at) => at[VALUE];
+	}
+
+	/** Whether `value` is a `Wall`, from this or any other loaded copy of `@moq/clock`. */
+	static is(value: unknown): value is Wall {
+		return kindOf(value) === "Wall";
+	}
+
+	/** @internal */
+	get [KIND](): "Wall" {
+		return "Wall";
+	}
+
+	/** Names the class for `Object.prototype.toString`, and lets every copy's type accept another's. */
+	get [Symbol.toStringTag](): "Wall" {
+		return "Wall";
 	}
 
 	/** The time `millis` Unix milliseconds after the epoch; throws a `RangeError` unless finite and nonnegative. */
@@ -448,7 +503,6 @@ export class Wall {
 	}
 
 	/** Whether this time is at or before `other`. */
-	// fallow-ignore-next-line unused-class-member
 	le(other: Wall): boolean {
 		return this[VALUE] <= other[VALUE];
 	}
