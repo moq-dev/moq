@@ -11,18 +11,26 @@ inputs:
   write:
     description: Whether a run on `main` publishes its compilations. Nightly's Gate passes false, reading with the repository's key, since a read-write build of every package overflows a hosted runner's disk.
     default: "true"
+  release-gate:
+    description: Set by the pinned release Gate, which verifies candidate ancestry before assigning a self-hosted runner.
+    default: "false"
 
 runs:
   using: composite
   steps:
-    # Only the merge queue, on `main` or `release`, builds on the self-hosted
-    # runner: a maintainer picked each group's PR, so nothing unreviewed writes
-    # its persistent caches.
-    - name: Require the merge queue on self-hosted runners
+    # The queue runner group admits the pinned workflows. Keep persistent
+    # cache setup limited to queue commits and the Gate on reviewed commits.
+    - name: Require an authorized build on self-hosted runners
       if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/')))
       shell: bash
+      env:
+        RELEASE_GATE: ${{ inputs.release-gate }}
       run: |
-        echo "::error::Persistent self-hosted caches require Queue on the merge queue." >&2
+        if [[ "$RELEASE_GATE" == true && "$GITHUB_REPOSITORY" == moq-dev/moq && "$GITHUB_EVENT_NAME" != merge_group ]] &&
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+          exit 0
+        fi
+        echo "::error::Persistent self-hosted caches require a merge queue build or a release Gate on main." >&2
         exit 1
 
     # Hosted runs on `main` write, unless the job passes `write: false`;

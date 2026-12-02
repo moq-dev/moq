@@ -16,9 +16,8 @@ on:
       - 'moq-gst-v*'
 
 jobs:
-  # Build and push only the package the tag names. The tag prefix
-  # (e.g. moq-relay) is the flake attribute, except moq-cli ships as moq.
   release:
+    needs: [gate]
     name: Release (${{ matrix.runs-on }})
     runs-on: ${{ matrix.runs-on }}
     environment: cache-write
@@ -68,3 +67,15 @@ jobs:
         run: |
           nix build ".#$PACKAGE" --print-build-logs
           just infra nix push nix-moq-dev ./result
+
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

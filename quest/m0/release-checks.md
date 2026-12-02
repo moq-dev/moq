@@ -69,6 +69,8 @@ Public API: none. Wire: none.
 
 - kixel-ai/quest: `quest/m0/ci/release-check-target.md` lands (`stable`'s `release-gate` merge queue, `quest check --release` on every candidate, and the bump-only classifier); check it is deleted on kixel-ai/quest's main
 
+- moq-dev/moq: verify the release-queue and direct-cut paths once the Quest pin supports `quest check --release`; the `release` ruleset must require `Release checks` and `Release blockers / Quest` at the cut
+
 ## Related
 
 - [moq's release checks take about 20 minutes](/quest/m3/ci/release-checks-fast.md) - shards and caches what this runs

@@ -16,18 +16,58 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  packages: read
+  pull-requests: read
 
 # No concurrency group: each merge group has its own ref, so its run never has
 # another to replace, and cancelling one would report `Merge queue / CI`
 # cancelled.
 
 jobs:
-  # The build, whose `Merge queue / CI` context both rulesets require, runs in
-  # queue-build.yml so its runner group can admit that workflow alone; see that
-  # file. No job here needs a GitHub-hosted runner, so landing never waits on
-  # one. It calls main's copy, not the merge group's, since the group admits
-  # that workflow only at refs/heads/main: a PR's edit to queue-build.yml runs
-  # only after it lands.
   build:
     name: Merge queue
+    permissions:
+      contents: read
     uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the one ref its runner group admits
+
+  kind:
+    if: github.event.merge_group.base_ref == 'refs/heads/release'
+    uses: moq-dev/moq/.github/workflows/release-kind.yml@main # zizmor: ignore[unpinned-uses] trusted queue policy on this repository's protected main
+    permissions:
+      contents: read
+      pull-requests: read
+
+  release:
+    needs: kind
+    uses: moq-dev/moq/.github/workflows/release-checks.yml@main # zizmor: ignore[unpinned-uses] trusted release suites on this repository's protected main
+    with:
+      kind: ${{ needs.kind.outputs.kind }}
+      sha: ${{ github.event.merge_group.head_sha }}
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  release-checks:
+    name: Release checks
+    if: ${{ always() && github.event.merge_group.base_ref == 'refs/heads/release' }}
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the release suites to pass
+        env:
+          RESULT: ${{ needs.release.result }}
+        run: test "$RESULT" = success
+
+  release-blockers:
+    name: Release blockers
+    if: github.event.merge_group.base_ref == 'refs/heads/release'
+    needs: [build, release-checks]
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted release policy on this repository's protected main
+    with:
+      sha: ${{ github.event.merge_group.head_sha }}

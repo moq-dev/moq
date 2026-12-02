@@ -1,0 +1,141 @@
+name: Tests
+
+on:
+  workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
+      signal:
+        description: Run the slower signal-only lanes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.recipe }})
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `rs uring` runs the io_uring tests under CI_STRICT, which fails them below
+        # the 6.12 kernel floor.
+        # `test drain` stands up two relays and drains one under a live JS
+        # viewer: diff-independent, since a break can arrive through the relay,
+        # js/net, or the wire between them.
+        # `rs quic-sim` sweeps kuic's simulated workloads from a fresh seed; PRs run a fixed 64.
+        # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
+        # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
+        # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
+        # `test route-sweep` checks random lite-07 meshes against the route rules from a fresh seed; PRs run a fixed 8.
+        # It also runs the multicast prototype's and router's ignored sweeps.
+        # `test route-bench` prints the route benchmarks' tables (multicast bake-off and router, warmth, node layers);
+        # the bake-off's growth alone took 15 to 25 minutes on this runner, too long to share route-sweep's hour.
+        # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
+        # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
+        # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
+        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
+        # `rs audio-devices` plays moq-audio's device tests into a private null sink.
+        # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
+        # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
+        # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
+        # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
+        # virtual camera, a module load no pull request job should make.
+        # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
+        # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
+        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on
+        # a heap slope after warm-up, too long for a pull request (see test/steady).
+        recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix"]
+        include:
+          # TSan's shadow layout works on a native x86 runner.
+          - recipe: rs tsan
+            runner: ubuntu-24.04
+            nightly: true
+            components: rust-src
+    steps: &test-steps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
+      - name: Install nightly Rust
+        if: matrix.nightly
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+          components: ${{ matrix.components }}
+      - name: Add a second IPv6 loopback address
+        if: matrix.recipe == 'rs uring'
+        # moq-uring's local address test reaches a wildcard socket on it.
+        run: sudo ip -6 addr add fd6d:6f71::2/128 dev lo nodad
+      - name: Load the vivid virtual camera
+        if: matrix.recipe == 'rs v4l2'
+        # Azure kernels from 7.0 ship vivid in the base modules package and have
+        # no linux-modules-extra; older ones split it out there.
+        run: |
+          if ! modinfo vivid > /dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          fi
+          sudo modprobe vivid
+          sudo udevadm settle
+          # The runner user is not in the video group.
+          sudo chmod a+rw /dev/video*
+      # Inside the job's timeout, so a recipe that overruns fails the job, where the
+      # failure-based triage sees it, instead of cancelling it.
+      - name: Test
+        id: test
+        timeout-minutes: 55
+        run: nix develop --command just ${{ matrix.recipe }}
+        env:
+          NEXTEST_PROFILE: ci
+          CI_STRICT: 1
+      - name: Upload the steady run
+        # Its samples, heap dumps, and binaries name the stacks that grew (`jeprof --base`).
+        if: ${{ always() && steps.test.outcome != 'success' && matrix.recipe == 'test steady' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: steady
+          path: .tmp/harness/steady-*
+          include-hidden-files: true
+          retention-days: 14
+
+  signal:
+    if: inputs.signal
+    name: Tests (${{ matrix.recipe }})
+    runs-on: ubuntu-24.04-arm
+    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe: ["test drill-sensitivity", "test route-bench", "test steady"]
+        include:
+          - recipe: rs miri
+            nightly: true
+            components: miri, rust-src
+          - recipe: rs miri-seeds
+            nightly: true
+            components: miri, rust-src
+    steps: *test-steps

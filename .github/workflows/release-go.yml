@@ -217,7 +217,7 @@ jobs:
   publish:
     name: Publish to Go module mirror
     # Directly on ffi-release: its gate is what makes the head_sha checkout trusted.
-    needs: [ffi-release, build]
+    needs: [ffi-release, build, gate]
     if: needs.build.outputs.skip != 'true'
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
@@ -256,3 +256,16 @@ jobs:
           GIT_AUTHOR_NAME: moq-bot
           GIT_AUTHOR_EMAIL: moq-bot[bot]@users.noreply.github.com
         run: just go publish-wrapper
+
+  gate:
+    needs: [ffi-release, build]
+    if: ${{ needs.build.result == 'success' && needs.build.outputs.skip != 'true' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

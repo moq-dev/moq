@@ -186,9 +186,10 @@ jobs:
 
   # Uploads the bundle the package job staged, so rerunning this job after a
   # failure resumes the same signed files rather than restaging different ones.
+
   publish:
     name: Publish to maven.moq.dev
-    needs: [package]
+    needs: [package, gate]
     runs-on: ubuntu-latest
     # The maven-moq-dev write key lives beside the signing key.
     environment: publish
@@ -220,3 +221,16 @@ jobs:
           MAVEN_B2_ACCESS_KEY_ID: ${{ secrets.MAVEN_B2_ACCESS_KEY_ID }}
           MAVEN_B2_SECRET_ACCESS_KEY: ${{ secrets.MAVEN_B2_SECRET_ACCESS_KEY }}
         run: just kt publish release-out/maven-local --reuse dev.moq:moq
+
+  gate:
+    needs: [package]
+    if: ${{ needs.package.result == 'success' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

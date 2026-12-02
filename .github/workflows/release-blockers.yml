@@ -1,0 +1,30 @@
+name: Release blockers
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Quest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+
+      # Run the current main tool against the candidate tree. It fetches main
+      # again for the list of open m0 quests and scans this tree for test skips.
+      - name: Check current release blockers
+        run: nix run github:moq-dev/moq/main#quest -- check --release

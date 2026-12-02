@@ -21,8 +21,7 @@ on:
       reuse-native:
         type: boolean
         default: false
-      # A call inherits its caller's event and ref, such as a Nightly dispatched
-      # on a tag, so only this input, never the event, lets a call publish.
+      # The Release FFI coordinator checks its candidate before calling.
       publish:
         type: boolean
         default: false
@@ -41,7 +40,6 @@ permissions:
   contents: read
 
 jobs:
-  # What to stage: this ref's own build, or a dispatched tag's Release FFI run.
   source:
     name: Source
     runs-on: ubuntu-latest
@@ -55,6 +53,8 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       reuse-native: ${{ steps.source.outputs.reuse-native }}
       publish: ${{ steps.source.outputs.publish }}
+      sha: ${{ steps.source.outputs.sha }}
+      prefix: ${{ steps.source.outputs.prefix }}
     steps:
       - name: Resolve
         id: source
@@ -81,7 +81,10 @@ jobs:
               exit 1
             fi
             {
+              echo "sha=$sha"
               echo "tag=$TAG"
+              artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?name=publish-kotlin-bindings" --jq '.artifacts[].name')
+              if [[ -n "$artifacts" ]]; then echo prefix=publish-; fi
               echo "run=$id"
               echo "version=$version"
               echo "reuse-native=true"
@@ -90,10 +93,28 @@ jobs:
           else
             {
               echo "run=$GITHUB_RUN_ID"
+              if [[ "$REUSE_NATIVE" == true ]]; then echo prefix=publish-; fi
               echo "reuse-native=${REUSE_NATIVE:-false}"
               echo "publish=$([[ "$PUBLISH" == true && "$GITHUB_REF_TYPE" == tag ]] && echo true || echo false)"
+              echo "sha=$GITHUB_SHA"
             } >>"$GITHUB_OUTPUT"
           fi
+
+  gate:
+    needs: source
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.source.outputs.publish == 'true' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    with:
+      sha: ${{ needs.source.outputs.sha }}
+      check-blockers: false
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
   ffi:
     name: moq-ffi
@@ -116,7 +137,8 @@ jobs:
 
   package:
     name: Package
-    needs: [source, ffi]
+    needs: [source, ffi, gate]
+    if: ${{ !cancelled() && needs.ffi.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -138,7 +160,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.source.outputs.tag != ''
         with:
-          ref: refs/tags/${{ needs.source.outputs.tag }}
+          ref: ${{ needs.source.outputs.sha }}
           path: .source
           sparse-checkout: kt
           persist-credentials: false
@@ -173,6 +195,7 @@ jobs:
         id: native
         env:
           LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
+          ARTIFACT_PREFIX: ${{ needs.source.outputs.prefix }}
           BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi pattern
 
@@ -189,13 +212,14 @@ jobs:
       - name: Flatten lib layout
         env:
           LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
+          ARTIFACT_PREFIX: ${{ needs.source.outputs.prefix }}
           BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi stage
 
       - name: Download bindings
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: kotlin-bindings
+          name: ${{ needs.source.outputs.prefix }}kotlin-bindings
           path: bindings
           run-id: ${{ needs.source.outputs.run }}
           github-token: ${{ needs.source.outputs.tag != '' && github.token || '' }}
@@ -219,16 +243,22 @@ jobs:
       - name: Upload staged repository
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: kotlin-package
+          name: publish-kotlin-package
           path: release-out/*
           if-no-files-found: error
+
+  blockers:
+    needs: [source, package]
+    if: needs.source.outputs.publish == 'true'
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.source.outputs.sha }}
 
   # Uploads the bundle the package job staged, so rerunning this job after a
   # failure resumes the same signed files rather than restaging different ones.
   publish:
     name: Publish to maven.moq.dev
-    needs: [source, package]
-    if: needs.source.outputs.publish == 'true'
+    needs: [package, blockers]
     runs-on: ubuntu-latest
     # The maven-moq-dev write key lives beside the signing key.
     environment: publish
@@ -250,7 +280,7 @@ jobs:
       - name: Download staged repository
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: kotlin-package
+          name: publish-kotlin-package
           path: release-out
 
       - name: Upload

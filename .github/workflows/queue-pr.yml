@@ -43,7 +43,7 @@ jobs:
       checks: write
       pull-requests: read
     steps:
-      - name: Report the skipped context
+      - name: Report skipped queue contexts
         env:
           CONTEXT: Merge queue / CI
           GH_TOKEN: ${{ github.token }}
@@ -53,9 +53,28 @@ jobs:
         # omits PRs from forks.
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA" >&2; exit 1; }
-          prs=$(for base in main release; do
-            gh api --paginate "repos/$REPO/pulls?state=open&base=$base&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number'
-          done)
-          [[ -n "$prs" ]] || { echo "::error::$SHA is not the head of an open pull request into main or release" >&2; exit 1; }
-          gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
-            -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          main=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number')
+          release=$(gh api --paginate "repos/$REPO/pulls?state=open&base=release&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number')
+          [[ -n "$main$release" ]] || { echo "::error::$SHA is not the head of an open pull request into main or release" >&2; exit 1; }
+          contexts=("$CONTEXT")
+          if [[ -n "$release" ]]; then
+            contexts+=("Release checks" "Release blockers / Quest")
+          fi
+          for context in "${contexts[@]}"; do
+            gh api "repos/$REPO/check-runs" -f name="$context" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
+              -f "output[title]=$context" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          done
+
+  release-checks:
+    name: Release checks
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
+
+  release-blockers:
+    name: Release blockers / Quest
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'

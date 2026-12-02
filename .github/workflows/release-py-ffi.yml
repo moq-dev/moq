@@ -10,9 +10,6 @@ on:
   push:
     tags:
       - "moq-ffi-v*"
-  # Dry-run: build everything, publish nothing. Nightly calls every release
-  # workflow this way so a broken build surfaces before the tag is cut.
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -23,128 +20,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  parse-version:
-    name: Parse version
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.parse.outputs.version }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/just
-
-      - name: Parse version
-        id: parse
-        run: just gh release parse-version moq-ffi
-
-      # Maturin reads the wheel version from rs/moq-ffi/Cargo.toml (via
-      # `dynamic = ["version"]` in pyproject.toml). If a tag is pushed by
-      # hand without bumping Cargo.toml first, the wheel would ship with
-      # the previous version and PyPI would reject the duplicate upload.
-      - name: Verify Cargo.toml matches tag
-        if: github.ref_type == 'tag'
-        env:
-          TAG_VERSION: ${{ steps.parse.outputs.version }}
-        run: |
-          CARGO_VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          if [[ "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match rs/moq-ffi/Cargo.toml version ($CARGO_VERSION). Bump Cargo.toml before tagging."
-            exit 1
-          fi
-          echo "Cargo.toml version matches tag: $TAG_VERSION"
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+    with:
+      check-blockers: false
 
   build:
-    name: Build wheels (${{ matrix.target }})
-    needs: [parse-version]
-    runs-on: ${{ matrix.os }}
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    uses: ./.github/workflows/build-release-py-ffi.yml
+    with:
+      artifact-prefix: publish-
+      for-publish: ${{ github.ref_type == 'tag' }}
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # manylinux_2_28 (AlmaLinux 8) on both Linux targets: its newer toolchain
-          # builds the vendored OpenH264 C++, and it is the glibc floor the wheels
-          # advertise. Dropping to manylinux2014 is untested.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            manylinux: 2_28
-          - target: aarch64-unknown-linux-gnu
-            # A native runner, so no cross toolchain is needed.
-            os: ubuntu-24.04-arm
-            manylinux: 2_28
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Build wheels
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          # The root project includes all sources needed by the native package.
-          args: --locked --release --out dist
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || 'auto' }}
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: python-${{ matrix.target }}
-          path: dist/*.whl
-
-  sdist:
-    name: Build sdist
-    needs: [parse-version]
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Build sdist
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          command: sdist
-          args: --out dist
-
-      # Exercise an ordinary source install, including the generator. Cargo prunes
-      # the workspace lock graph when Maturin packages only the needed members.
-      - name: Build wheel from sdist
-        shell: bash
-        run: python -m pip wheel --no-deps --wheel-dir .tmp/sdist-wheels dist/*.tar.gz
-
-      - name: Install wheel from sdist
-        shell: bash
-        run: |
-          python -m pip install --no-deps .tmp/sdist-wheels/*.whl
-          cd .tmp
-          python -c 'import moq_ffi'
-
-      - name: Upload sdist
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: python-sdist
-          path: dist/*.tar.gz
+  blockers:
+    needs: [gate, build]
+    if: ${{ needs.gate.result == 'success' && needs.build.result == 'success' }}
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
+    permissions:
+      contents: read
 
   publish:
     name: Publish to PyPI
-    needs: [build, sdist]
+    needs: [build, blockers]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     environment:
@@ -157,7 +66,7 @@ jobs:
       - name: Download wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: python-*
+          pattern: publish-python-*
           path: dist
           merge-multiple: true
 

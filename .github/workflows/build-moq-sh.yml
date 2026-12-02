@@ -1,0 +1,38 @@
+name: Test moq.sh
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs in platform.yml, sharing its runner.
+        os: [ubuntu-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Test against fake releases
+        run: just infra moq-sh test
+
+      - name: Install the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: just infra moq-sh smoke

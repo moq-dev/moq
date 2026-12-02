@@ -24,7 +24,15 @@ on:
       - "**/justfile"
       - ".github/**"
   workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
     inputs:
+      sha:
+        type: string
+        default: ""
       benchmarks:
         description: Smoke-run the Swift binding benchmark runner
         type: boolean
@@ -37,7 +45,7 @@ on:
         default: false
 
 concurrency:
-  group: platform-${{ github.event_name }}-${{ github.ref }}
+  group: platform-${{ github.event_name }}-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -49,7 +57,7 @@ jobs:
   scope:
     name: Platform scope
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.sha && 250 || 10 }}
     outputs:
       needed: ${{ steps.scope.outputs.needed }}
       rs: ${{ steps.scope.outputs.rs }}
@@ -61,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/just
@@ -75,12 +84,13 @@ jobs:
     # OBS uses the Visual Studio 17 2022 CMake generator.
     runs-on: windows-2022
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     # The suites run serially; the full macOS suite measured 43 min without a Rust cache.
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.sha && 250 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Install Rust
@@ -96,6 +106,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
       - uses: ./.github/actions/uniffi-bindgen
         if: needs.scope.outputs.c == 'true' || needs.scope.outputs.cpp == 'true' || needs.scope.outputs.obs == 'true'
         with:
@@ -140,11 +151,12 @@ jobs:
     if: needs.scope.outputs.rs == 'true' || needs.scope.outputs.swift == 'true' || needs.scope.outputs.obs == 'true' || needs.scope.outputs.moq_sh == 'true'
     runs-on: macos-latest
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: 90
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Install Rust
@@ -158,6 +170,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
       - uses: ./.github/actions/uniffi-bindgen
         if: needs.scope.outputs.obs == 'true'
         with:

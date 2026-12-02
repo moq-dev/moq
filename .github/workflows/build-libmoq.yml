@@ -1,0 +1,84 @@
+name: Build libmoq
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_nix: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            use_nix: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            use_nix: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_nix: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Install Nix
+        if: matrix.use_nix
+        uses: ./.github/actions/nix
+
+      - name: Install Rust (Windows)
+        if: '!matrix.use_nix'
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Parse version
+        id: parse
+        shell: bash
+        run: just gh release parse-version libmoq
+        env:
+          RELEASE_DRY_RUN: ${{ !inputs.for-publish }}
+
+      - name: Build and package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.parse.outputs.version }}
+        run: |
+          just rs package-libmoq \
+            --target "$TARGET" \
+            --version "$VERSION" \
+            --output dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}libmoq-${{ matrix.target }}
+          path: dist/*

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 const release = join(import.meta.dir, "release.ts");
 const clock = join(import.meta.dir, "release-clock.ts");
@@ -20,6 +20,7 @@ function run(options: {
 	nested?: boolean;
 	replies?: Record<string, Reply>;
 	dryRun?: boolean;
+	artifacts?: boolean;
 	published?: boolean;
 	sibling?: { name: string; version: string; private?: boolean; scripts?: { release: string } };
 }) {
@@ -82,14 +83,23 @@ if ("${tool}" === "bun") {
 				{ mode: 0o755 },
 			);
 		}
+		const artifacts = join(cwd, "artifacts");
+		if (options.artifacts && !options.dryRun) {
+			mkdirSync(artifacts);
+			mkdirSync(join(cwd, "package"));
+			writeFileSync(join(cwd, "package", "package.json"), JSON.stringify(options.manifest));
+			const tar = Bun.spawnSync(["tar", "-zcf", join(artifacts, "moq-fixture-1.0.0.tgz"), "-C", cwd, "package"]);
+			expect(tar.exitCode).toBe(0);
+		}
 		const result = Bun.spawnSync(
 			[process.execPath, "--preload", clock, release, ...(options.dryRun ? ["--dry-run"] : [])],
 			{
 				cwd: packageDir,
 				env: {
-					PATH: bin,
+					PATH: [bin, process.env.PATH].join(delimiter),
 					HOME: cwd,
 					DRY_RUN: String(options.dryRun ?? false),
+					RELEASE_ARTIFACTS: options.artifacts ? artifacts : "",
 				},
 				stdout: "pipe",
 				stderr: "pipe",
@@ -191,6 +201,26 @@ test("packages without internal dependencies still pack", () => {
 	const result = run({ dryRun: true, manifest: {} });
 	expect(result.code).toBe(0);
 	expect(result.calls.at(-1)).toEqual(["npm", "pack", "--dry-run"]);
+});
+
+test("a dry run stages an archive when the workflow requests artifacts", () => {
+	const result = run({ dryRun: true, artifacts: true, manifest: {} });
+	expect(result.code).toBe(0);
+	expect(result.calls.at(-1)).toEqual(["npm", "pack", "--pack-destination", expect.stringContaining("artifacts")]);
+});
+
+test("publishing uses the staged archive and checks its dependencies without rebuilding", () => {
+	const result = run({
+		artifacts: true,
+		manifest: { dependencies: { "@moq/net": "^1" } },
+		replies: { "@moq/net@^1": { output: "1.2.0" } },
+	});
+	expect(result.code).toBe(0);
+	expect(result.calls).toEqual([
+		["npm", "view", "@moq/fixture", "version"],
+		["npm", "view", "@moq/net@^1", "version", "--json"],
+		["npm", "publish", "--access", "public", expect.stringContaining("moq-fixture-1.0.0.tgz")],
+	]);
 });
 
 test("an already-published version skips publishing", () => {

@@ -1,8 +1,7 @@
 name: Release RS
 
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
 
 # Only one release job can run at a time.
 concurrency:
@@ -32,6 +31,9 @@ on:
 
 jobs:
   release:
+    needs: gate
+    permissions:
+      contents: read
     name: Plz
 
     runs-on: ubuntu-latest
@@ -118,3 +120,15 @@ jobs:
           fi
           git commit --message "chore: regenerate nix/Cargo.nix" -- nix
           git push origin "HEAD:refs/heads/$branch"
+
+  gate:
+    if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}

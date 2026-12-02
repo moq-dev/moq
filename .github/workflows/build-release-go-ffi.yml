@@ -1,0 +1,151 @@
+name: Build Go FFI
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+      reuse-native:
+        type: boolean
+        default: false
+    outputs:
+      version:
+        value: ${{ jobs.ffi.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  ffi:
+    name: moq-ffi
+    uses: ./.github/workflows/release-ffi.yml
+    with:
+      sha: ${{ inputs.sha }}
+      artifact-prefix: ${{ inputs.artifact-prefix }}
+      for-publish: ${{ inputs.for-publish }}
+      language: go
+      reuse-native: ${{ inputs.reuse-native || false }}
+      targets: >-
+        [
+          "x86_64-unknown-linux-gnu",
+          "aarch64-unknown-linux-gnu",
+          "aarch64-apple-darwin",
+          "x86_64-pc-windows-msvc"
+        ]
+
+  package:
+    name: Package
+    needs: [ffi]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Select native artifacts
+        id: native
+        env:
+          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'go' }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
+        run: just gh ffi pattern
+
+      - name: Download per-target libs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: libs-raw
+          pattern: ${{ steps.native.outputs.pattern }}
+
+      - name: Flatten lib layout
+        env:
+          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'go' }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
+        run: just gh ffi stage
+
+      - name: Download bindings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.artifact-prefix }}go-bindings
+          path: bindings-raw
+
+      - name: Flatten bindings layout
+        # uniffi-bindgen-go emits moq/{moq.go,moq.h} (some versions nest it
+        # under uniffi/). package-ffi.sh expects bindings/moq/. Copy the whole
+        # dir so the generated C header (moq.h, #include'd by moq.go's cgo
+        # preamble) travels with it.
+        run: |
+          if [[ -d bindings-raw/uniffi/moq ]]; then
+            cp -R bindings-raw/uniffi/moq bindings-moq
+          elif [[ -d bindings-raw/moq ]]; then
+            cp -R bindings-raw/moq bindings-moq
+          else
+            echo "Error: could not locate moq bindings dir under bindings-raw/" >&2
+            find bindings-raw -type f
+            exit 1
+          fi
+          mkdir -p bindings
+          mv bindings-moq bindings/moq
+
+      - name: Package
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        # package-ffi.sh strips LLVM bitcode, which Go's cgo now rejects, with
+        # rustc's llvm-tools.
+        run: |
+          rustup component add llvm-tools
+          just go package-ffi \
+            --version "$BUILD_VERSION" \
+            --source-dir go/ffi \
+            --lib-dir libs \
+            --bindings-dir bindings \
+            --output release-out
+
+      - name: Upload Go module
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}go-package
+          path: release-out/*
+
+  publish-dry-run:
+    name: Publish dry-run
+    needs: [ffi, package]
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.for-publish }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sh/go/modzip/go.mod
+          cache: false
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.artifact-prefix }}go-package
+          path: go-out
+
+      - name: Dry-run publish to go.moq.dev
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: just go publish-ffi --dry-run

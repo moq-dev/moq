@@ -1,0 +1,157 @@
+name: Build Dart FFI
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+      reuse-native:
+        type: boolean
+        default: false
+    outputs:
+      version:
+        value: ${{ jobs.ffi.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan targets
+    runs-on: ubuntu-latest
+    outputs:
+      all: ${{ steps.plan.outputs.all }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          REUSE_NATIVE: ${{ inputs.reuse-native }}
+          # Kept equal to release-shared-ffi.yml's native targets by sh/gh/ffi.test.ts.
+          SHARED: >-
+            ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc", "aarch64-linux-android", "armv7-linux-androideabi",
+            "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim"]
+          ALL: >-
+            ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android",
+            "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
+            "x86_64-apple-darwin", "aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios",
+            "x86_64-pc-windows-msvc"]
+        run: |
+          echo "all=$(jq -c . <<<"$ALL")" >> "$GITHUB_OUTPUT"
+          if [[ "$REUSE_NATIVE" == true ]]; then
+            echo "build=$(jq -c --argjson shared "$SHARED" '. - $shared' <<<"$ALL")" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=$(jq -c . <<<"$ALL")" >> "$GITHUB_OUTPUT"
+          fi
+
+  ffi:
+    name: moq-ffi
+    needs: [plan]
+    uses: ./.github/workflows/release-ffi.yml
+    with:
+      sha: ${{ inputs.sha }}
+      artifact-prefix: ${{ inputs.artifact-prefix }}
+      for-publish: ${{ inputs.for-publish }}
+      language: dart
+      # The package job generates the raw bindings itself: they are not checked in.
+      bindings: false
+      targets: ${{ needs.plan.outputs.build }}
+
+  # hook/build.dart downloads moq-ffi-<version>-<target>-<library> and its
+  # .sha256 from the release, so each target's shared library is renamed flat.
+
+  assets:
+    name: Stage Native Assets
+    needs: [plan, ffi]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download per-target libs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: libs-raw
+          pattern: '{${{ inputs.artifact-prefix }}default,${{ inputs.artifact-prefix }}dart}-lib-*'
+
+      - name: Stage
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+          TARGETS: ${{ needs.plan.outputs.all }}
+        run: |
+          mkdir -p assets
+          # A missing library fails the release rather than shipping without a platform.
+          for target in $(jq -r '.[]' <<<"$TARGETS"); do
+            dirs=(libs-raw/*-lib-"$target")
+            [[ -d "${dirs[0]}" ]] || { echo "missing native library artifact for $target" >&2; exit 1; }
+            dir=${dirs[0]}
+            case "$target" in
+              *-apple-ios* | *-apple-darwin*) library=libmoq_ffi.dylib ;;
+              *-windows-*) library=moq_ffi.dll ;;
+              *) library=libmoq_ffi.so ;;
+            esac
+            name="moq-ffi-$BUILD_VERSION-$target-$library"
+            cp "$dir/$library" "assets/$name"
+            (cd assets && sha256sum "$name" > "$name.sha256")
+          done
+          ls -la assets
+
+      - name: Upload Native Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}dart-assets
+          path: assets/*
+
+  package:
+    name: Check pub package
+    needs: [ffi]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: ./.github/actions/nix
+
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+
+      # dart/moq_ffi/lib/src is not in git. The package must carry the generated
+      # bindings, since a consumer installing from pub.dev has no generator.
+      - name: Generate bindings
+        run: nix develop --command just dart generate
+
+      - name: Stage and check package
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: |
+          just dart package \
+            --package moq_ffi \
+            --version "$BUILD_VERSION" \
+            --output release-out
+          cd "release-out/moq_ffi-$BUILD_VERSION"
+          dart pub get --enforce-lockfile
+          dart analyze
+          # pipefail keeps a failed dry run failing the step, and the log stays
+          # outside the package directory, which is uploaded and published.
+          set -o pipefail
+          dart pub publish --dry-run 2>&1 | tee "$RUNNER_TEMP/publish.log"
+          grep -q -- '── moq.dart (' "$RUNNER_TEMP/publish.log"
+          grep -q -- '── uniffi_runtime.dart (' "$RUNNER_TEMP/publish.log"
+
+      - name: Upload pub package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}dart-ffi-package
+          path: release-out/*

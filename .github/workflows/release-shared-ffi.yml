@@ -6,7 +6,6 @@ on:
   push:
     tags:
       - "moq-ffi-v*"
-  workflow_call:
 
 permissions:
   contents: read
@@ -16,132 +15,87 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  native:
-    name: Shared moq-ffi
-    uses: ./.github/workflows/release-ffi.yml
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
     with:
-      language: default
-      binding-languages: '["go", "kotlin", "swift"]'
-      targets: >-
-        [
-          "x86_64-unknown-linux-gnu",
-          "aarch64-unknown-linux-gnu",
-          "aarch64-apple-darwin",
-          "x86_64-pc-windows-msvc",
-          "aarch64-linux-android",
-          "armv7-linux-androideabi",
-          "x86_64-linux-android",
-          "aarch64-apple-ios",
-          "aarch64-apple-ios-sim"
-        ]
+      check-blockers: false
 
-  # A failed target must affect only packages that consume it. Each packager
-  # selects its own targets and fails if one of its libraries is missing.
-  go:
-    name: Release Go FFI
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    uses: ./.github/workflows/release-go-ffi.yml
+  build:
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    uses: ./.github/workflows/build-release-shared-ffi.yml
     with:
-      reuse-native: true
-    secrets: inherit
-
-  # Publishes to maven.moq.dev from the tag's push run only, never from a
-  # Nightly that calls this coordinator, whatever ref that Nightly runs on.
-  kotlin:
-    name: Release Kotlin FFI
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    uses: ./.github/workflows/release-kt-ffi.yml
-    with:
-      reuse-native: true
-      publish: ${{ github.event_name == 'push' }}
-    # Its jobs declare actions: read to read a dispatched tag's artifacts; a
-    # caller grants every permission a nested job declares, used or not.
+      artifact-prefix: publish-
+      for-publish: ${{ github.ref_type == 'tag' }}
     permissions:
       contents: read
       actions: read
 
-  # Dart ships these targets plus two Apple ones it builds itself, and publishes
-  # to pub.dev from this tag run.
+  blockers:
+    needs: [gate, build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
+    permissions:
+      contents: read
+
+  go:
+    name: Release Go FFI
+    needs: [build, blockers]
+    if: ${{ !cancelled() && needs.blockers.result == 'success' && needs.build.outputs.go-ok == 'true' }}
+    uses: ./.github/workflows/publish-go-ffi.yml
+    with:
+      version: ${{ needs.build.outputs.go-version }}
+
+  swift:
+    name: Release Swift FFI
+    needs: [build, blockers]
+    if: ${{ !cancelled() && needs.blockers.result == 'success' && needs.build.outputs.swift-ok == 'true' }}
+    uses: ./.github/workflows/publish-swift-ffi.yml
+    with:
+      version: ${{ needs.build.outputs.swift-version }}
+    permissions:
+      contents: write
+
   dart:
     name: Release Dart FFI
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    uses: ./.github/workflows/release-dart-ffi.yml
+    needs: [build, blockers]
+    if: ${{ !cancelled() && needs.blockers.result == 'success' && needs.build.outputs.dart-ok == 'true' }}
+    uses: ./.github/workflows/publish-dart-ffi.yml
     with:
-      reuse-native: true
+      version: ${{ needs.build.outputs.dart-version }}
     permissions:
       contents: write
       id-token: write
 
-  swift:
-    name: Release Swift FFI
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    uses: ./.github/workflows/release-swift-ffi.yml
+  kotlin:
+    name: Release Kotlin FFI
+    needs: [build, blockers]
+    if: ${{ !cancelled() && needs.blockers.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    uses: ./.github/workflows/release-kt-ffi.yml
     with:
       reuse-native: true
+      publish: true
     permissions:
-      contents: write
-    secrets: inherit
-
-  cpp-native:
-    name: C++ native input (${{ matrix.target }})
-    needs: [native]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/just
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      - uses: ./.github/actions/uniffi-bindgen
-        with:
-          generator: cpp
-      - name: Download default-feature input
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: default-lib-${{ matrix.target }}
-          path: native-library
-      - name: Parse FFI version
-        id: parse
-        run: just gh release parse-version moq-ffi
-      - name: Stage native input
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          VERSION: ${{ steps.parse.outputs.version }}
-        run: just cpp ffi stage --version "$VERSION" --target "$TARGET" --library native-library --output native-input
-      - name: Check installed consumers
-        shell: bash
-        run: just cpp check --ffi-dir "$GITHUB_WORKSPACE/native-input"
-      - name: Archive validated input
-        run: just cpp ffi archive --directory native-input --output native-dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cpp-native-${{ matrix.target }}
-          path: native-dist/*
-          if-no-files-found: error
+      contents: read
+      actions: read
+      checks: read
+      packages: read
 
   cpp-native-release:
     name: Publish C++ native inputs
-    needs: [cpp-native]
-    if: ${{ always() && !cancelled() && github.ref_type == 'tag' && startsWith(github.ref_name, 'moq-ffi-v') && needs.cpp-native.result == 'success' }}
+    needs: [build, blockers]
+    if: ${{ always() && !cancelled() && needs.blockers.result == 'success' && github.ref_type == 'tag' && startsWith(github.ref_name, 'moq-ffi-v') && needs.build.outputs.native-ok == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -156,7 +110,7 @@ jobs:
         run: just gh release prev-tag moq-ffi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: cpp-native-*
+          pattern: publish-cpp-native-*
           path: native-dist
           merge-multiple: true
       - name: Parse FFI version

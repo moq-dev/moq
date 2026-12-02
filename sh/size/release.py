@@ -34,21 +34,36 @@ VERSION = re.compile(r"[-_]v?\d+\.\d+\.\d+")
 
 
 def download(run, root):
-    patterns = [arg for pattern in [*ARTIFACTS, *NATIVE_ARTIFACTS] for arg in ("--pattern", pattern)]
+    patterns = [
+        arg
+        for pattern in [*ARTIFACTS, *NATIVE_ARTIFACTS]
+        for name in (pattern, f"check-{pattern}", f"publish-{pattern}")
+        for arg in ("--pattern", name)
+    ]
     subprocess.run(["gh", "run", "download", str(run), "--dir", str(root), *patterns], check=True)
 
 
 def sizes(root):
     """Bytes per shipping file, keyed by artifact (which names the target) and versionless filename."""
     result = {}
+    root = Path(root)
+
+    def artifact_name(path):
+        name = path.relative_to(root).parts[0]
+        return name.removeprefix("check-").removeprefix("publish-")
+
+    def files(pattern):
+        for prefix in ("", "check-", "publish-"):
+            yield from root.glob(f"{prefix}{pattern}/**/*")
+
     for pattern in ARTIFACTS:
         found = False
-        paths = list(Path(root).glob(f"{pattern}/**/*"))
+        paths = list(files(pattern))
         if pattern == "go-lib-*":
             paths.extend(
                 path
-                for path in Path(root).glob("default-lib-*/**/*")
-                if path.relative_to(root).parts[0].removeprefix("default-lib-") in GO_TARGETS
+                for path in files("default-lib-*")
+                if artifact_name(path).removeprefix("default-lib-") in GO_TARGETS
             )
         for path in sorted(paths):
             if (
@@ -57,7 +72,7 @@ def sizes(root):
                 or path.name.endswith(("-sources.jar", "-javadoc.jar"))
             ):
                 continue
-            artifact = path.relative_to(root).parts[0]
+            artifact = artifact_name(path)
             if artifact.startswith("default-lib-"):
                 artifact = artifact.replace("default-lib-", "go-lib-", 1)
             key = f"release/{artifact}/{VERSION.sub('', path.name)}"
@@ -68,11 +83,11 @@ def sizes(root):
         if not found:
             raise ValueError(f"no shipping files for {pattern} under {root}")
     for pattern in NATIVE_ARTIFACTS:
-        natives = sorted(path for path in Path(root).glob(f"{pattern}/**/*") if path.name.endswith(NATIVE))
+        natives = sorted(path for path in files(pattern) if path.name.endswith(NATIVE))
         if not natives:
             raise ValueError(f"no moq-ffi shared libraries for {pattern} under {root}")
         for path in natives:
-            key = f"release/{path.relative_to(root).parts[0]}/{path.name}.deflated"
+            key = f"release/{artifact_name(path)}/{path.name}.deflated"
             if key in result:
                 raise ValueError(f"duplicate release artifact: {key}")
             result[key] = deflated(path)

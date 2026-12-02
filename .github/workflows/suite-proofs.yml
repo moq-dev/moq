@@ -1,0 +1,42 @@
+name: Proofs
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  route-proof:
+    name: Route proof (Agda)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ inputs.sha && 250 || 30 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # No dev shell: the proof brings its own Agda pin (nix/route-proof.nix).
+      - name: Type-check
+        run: nix shell --inputs-from . nixpkgs#just --command just test route-proof
+
+  kio-verify:
+    name: Verus proofs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ inputs.sha && 250 || 30 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # Not the dev shell: Verus brings its own toolchain pin (nix/verus.nix).
+      - name: Prove
+        run: nix develop .#verus --command just rs verify

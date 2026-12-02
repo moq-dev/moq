@@ -3,12 +3,22 @@ name: TS
 # Decoder, transport structure, buffer-model and release-timing gates are
 # independent of browser interop. Decoder and transport gates have real-tool controls.
 on:
+  workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
   workflow_dispatch:
   schedule:
     - cron: "0 8 * * *"
 
 concurrency:
-  group: ts-${{ github.ref }}
+  group: ts-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,12 +29,13 @@ jobs:
     name: TS validation
     runs-on: ubuntu-latest
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: 60
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 60 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
           # predictions from history (see .github/actions/rust-cache).
@@ -38,6 +49,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
 
       - name: FFmpeg and TSDuck controls
         if: ${{ !cancelled() }}

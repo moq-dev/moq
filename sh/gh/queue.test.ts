@@ -1,13 +1,13 @@
 // Main and release PRs land through GitHub's merge queue (queue.yml); no workflow checks a pull request.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const workflow = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text());
 const platform = await workflow("platform");
-const dart = await workflow("release-dart-ffi");
+const dart = await workflow("build-release-dart-ffi");
 const nightly = await workflow("nightly");
 
 function condition(expression: string, event: string, selected: boolean): unknown {
@@ -34,17 +34,17 @@ assert.equal(queue.name, "Queue");
 assert.deepEqual(Object.keys(queue.on), ["merge_group"], "a skipped job here would report on PRs and groups alike");
 assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
 assert.equal(queue.concurrency, undefined, "a cancelled group would report Merge queue / CI cancelled");
-assert.deepEqual(queue.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(queue.jobs), ["build"]);
+assert.deepEqual(queue.permissions, { contents: "read", actions: "read", packages: "read", "pull-requests": "read" });
+assert.deepEqual(Object.keys(queue.jobs), ["build", "kind", "release", "release-checks", "release-blockers"]);
 assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
 	"the runner group admits only main's queue-build.yml",
 );
-assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
+assert.deepEqual(queue.jobs.build.permissions, { contents: "read" });
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
-assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
+assert.ok(!JSON.stringify(queue.jobs.build).includes("secrets."), "ordinary CI gets no secrets");
 
 // queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
 // open main PR head, with nothing but `checks: write` and `pull-requests: read`.
@@ -59,7 +59,7 @@ assert.deepEqual(queuePr.permissions, { contents: "read" });
 // A job's context is its name; queue.yml's call reports the build as `<caller> / <job>`.
 const build = await workflow("queue-build");
 const context = `${queue.jobs.build.name} / ${build.jobs.build.name}`;
-assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue"]);
+assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue", "release-checks", "release-blockers"]);
 const reportJob = queuePr.jobs["merge-queue"];
 assert.equal(reportJob.name, context);
 assert.equal(reportJob.if, "github.event_name == 'workflow_dispatch'", "it must skip on a pull request");
@@ -81,10 +81,10 @@ try {
 		'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$GH_ARGS"\nre="/pulls[?]state=open&base=(main|release)&"\n[[ "$*" =~ $re ]] || exit 0\nfile="$GH_PULLS.${BASH_REMATCH[1]}"\nwhile [[ "$1" != --jq ]]; do shift; done\njq -r "$2" "$file"\n',
 		{ mode: 0o755 },
 	);
-	for (const [sha, posts] of [
-		[mainHead, true],
-		[releaseHead, true],
-		["b".repeat(40), false],
+	for (const [sha, contexts] of [
+		[mainHead, [context]],
+		[releaseHead, [context, "Release checks", "Release blockers / Quest"]],
+		["b".repeat(40), []],
 	] as const) {
 		const args = join(dispatchStub, "args");
 		rmSync(args, { force: true });
@@ -98,20 +98,20 @@ try {
 				CONTEXT: context,
 			},
 		});
-		assert.equal(run.exitCode === 0, posts, `at ${sha} exit`);
+		assert.equal(run.exitCode === 0, contexts.length > 0, `at ${sha} exit`);
 		const posted = readFileSync(args, "utf8").split("\n");
-		assert.equal(posted.includes("repos/o/r/check-runs"), posts, `at ${sha} posts`);
-		if (posts) {
-			for (const arg of [`name=${context}`, `head_sha=${sha}`, "conclusion=skipped"])
-				assert.ok(posted.includes(arg), `posts ${arg}`);
-		}
+		assert.deepEqual(
+			posted.filter((arg) => arg.startsWith("name=")),
+			contexts.map((name) => `name=${name}`),
+		);
+		assert.equal(posted.filter((arg) => arg === `head_sha=${sha}`).length, contexts.length);
+		assert.equal(posted.filter((arg) => arg === "conclusion=skipped").length, contexts.length);
 	}
 } finally {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the one workflow the
-// moq-queue runner group admits. Only that call runs it, and it builds
+// queue-build.yml is the build queue.yml calls at main. It builds
 // only in the merge queue, on the host's runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
@@ -120,105 +120,74 @@ assert.equal(build.jobs.build.name, "CI");
 assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
 assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
-// A hung build must report before the queue's timeout: 90 minutes on main, 240 on
-// release, whose group runs every module and the API diff.
-assert.equal(
-	build.jobs.build["timeout-minutes"],
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-	"${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}",
-);
-assert.ok(
-	!JSON.stringify(build).includes("secrets."),
-	"the merge queue build gets no secrets, only the read-only job token",
-);
+assert.equal(build.jobs.build["timeout-minutes"], 80);
+assert.ok(!JSON.stringify(build).includes("secrets."), "the host receives only the read-only job token");
 const buildCheckout = build.jobs.build.steps.find((step: { uses?: string }) =>
 	step.uses?.startsWith("actions/checkout@"),
 );
 assert.equal(buildCheckout.with["persist-credentials"], false);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(build.jobs.build.env.BASE, "${{ github.event.merge_group.base_sha }}");
-// A failed or cancelled build fails `Merge queue / CI` itself, so the group drops at once.
-// A cancel or timeout signals only the step's process; exec makes that just, so
-// the dispatcher hears it and prints what a hung lane waits on.
-const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
-	.flat()
-	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
-assert.equal(gates.length, 4);
-for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
-// A main group checks its diff; a release group runs every module and refuses
-// any break of the published API, unless it is a cut outside the additive phase.
+const ci = build.jobs.build.steps.find((step: { name?: string }) => step.name === "Check");
+assert.equal(ci.if, undefined, "release runs ordinary CI too");
+assert.match(ci.run, /^exec nix develop --command just ci "\$BASE"$/m);
+const gate = await workflow("suite-gate");
+assert.match(gate.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
+assert.equal(gate.on.workflow_call.inputs.release.default, false);
+assert.equal(gate.jobs.authorize.if, "inputs.release");
+assert.equal(gate.jobs.authorize["runs-on"], "ubuntu-latest");
+assert.equal(gate.jobs.gate.needs, "authorize");
+assert.ok(gate.jobs.gate.if.includes("needs.authorize.result == 'success'"));
+assert.ok(gate.jobs.gate["runs-on"].includes('["self-hosted","moq-queue"]'));
+assert.ok(gate.jobs.gate["runs-on"].includes('["ubuntu-24.04-arm"]'));
+assert.equal(
+	gate.jobs.gate.steps.find((step: { uses?: string }) => step.uses === "./.github/actions/nix").if,
+	"runner.environment == 'github-hosted'",
+);
+
 const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
-const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
-assert.equal(step("Check").if, release.replace("==", "!="));
-assert.match(step("Check").run, /just ci "\$BASE"$/m);
-assert.equal(step("Gate").if, release);
-assert.match(step("Gate").run, /just gate$/m);
-assert.equal(step("API diff").if, release);
-assert.match(step("API diff").run, /^args=\(--deny\)$/m);
-assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
+assert.equal(queue.jobs.kind.if, release);
+assert.equal(queue.jobs.release.needs, "kind");
+assert.equal(queue.jobs.release.uses, "moq-dev/moq/.github/workflows/release-checks.yml@main");
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(step("API diff").env.API_DIFF_BASE, "${{ github.event.merge_group.base_sha }}");
-// Run the step in a scratch repository: only a merge whose second parent is on
-// main, outside the additive phase, drops --deny.
-const apiRepo = mkdtempSync(join(tmpdir(), "moq-queue-api-diff-"));
+assert.equal(queue.jobs.release.with.sha, "${{ github.event.merge_group.head_sha }}");
+assert.equal(queue.jobs["release-checks"].name, queuePr.jobs["release-checks"].name);
+assert.equal(queue.jobs["release-checks"].needs, "release");
+assert.ok(queue.jobs["release-checks"].if.includes(release));
+assert.ok(queue.jobs["release-checks"].if.includes("always()"));
+assert.equal(queue.jobs["release-checks"].steps[0].run, 'test "$RESULT" = success');
+assert.deepEqual(queue.jobs["release-blockers"].needs, ["build", "release-checks"]);
+assert.equal(queue.jobs["release-blockers"].if, release);
+const blockers = await workflow("release-blockers");
+assert.equal(
+	`${queue.jobs["release-blockers"].name} / ${blockers.jobs.check.name}`,
+	queuePr.jobs["release-blockers"].name,
+);
+assert.match(blockers.jobs.check.steps.at(-1).run, /quest -- check --release$/);
+
+const api = await workflow("api-diff");
+const mode = api.jobs.diff.steps.find((step: { id?: string }) => step.id === "mode");
+const apiRepo = mkdtempSync(join(tmpdir(), "moq-release-api-diff-"));
 try {
-	const git = (...args: string[]) => {
-		const run = Bun.spawnSync(
-			["git", "-C", apiRepo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
-			{
-				env: {
-					...process.env,
-					GIT_AUTHOR_NAME: "t",
-					GIT_AUTHOR_EMAIL: "t@t",
-					GIT_COMMITTER_NAME: "t",
-					GIT_COMMITTER_EMAIL: "t@t",
-				},
-			},
-		);
-		assert.equal(run.exitCode, 0, `git ${args.join(" ")}: ${run.stderr}`);
-		return run.stdout.toString().trim();
-	};
-	const commit = (message: string, phase: string) => {
-		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase, message }));
-		git("add", "version.json");
-		git("commit", "-q", "-m", message);
-		return git("rev-parse", "HEAD");
-	};
-	git("init", "-q", "-b", "release");
-	const base = commit("release", "api");
-	git("checkout", "-q", "-b", "main");
-	const mainApi = commit("main api", "api");
-	git("checkout", "-q", "-b", "additive", base);
-	const mainAdditive = commit("main additive", "additive");
-	git("checkout", "-q", "-b", "backport", base);
-	const backport = commit("backport", "api");
-	git("update-ref", "refs/remotes/origin/main", mainApi);
-	git("branch", "-f", "main", mainAdditive);
-	const bin = join(apiRepo, ".bin");
-	Bun.spawnSync(["mkdir", bin]);
-	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
-	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
-	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
-	const diff = (merge: () => void) => {
-		git("checkout", "-q", "--detach", base);
-		merge();
-		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("API diff").run], {
+	for (const [kind, phase, options] of [
+		["nightly", "api", ["skip=1", "deny=--deny"]],
+		["nightly", "additive", ["deny=--deny"]],
+		["promotion", "api", []],
+		["promotion", "additive", ["deny=--deny"]],
+		["backport", "api", ["deny=--deny"]],
+		["release-plz", "wire", ["deny=--deny"]],
+		["unexpected", "api", null],
+	] as const) {
+		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase }));
+		const output = join(apiRepo, "output");
+		writeFileSync(output, "");
+		const run = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", mode.run], {
 			cwd: apiRepo,
-			env: { PATH: `${bin}:${process.env.PATH}` },
+			env: { ...process.env, KIND: kind, GITHUB_OUTPUT: output },
 		});
-		assert.equal(run.exitCode, 0, run.stderr.toString());
-		return run.stdout.toString().trim();
-	};
-	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainApi)), "api-diff", "a cut in the API phase only reports");
-	git("update-ref", "refs/remotes/origin/main", mainAdditive);
-	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
-	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
-	assert.equal(
-		diff(() => git("cherry-pick", mainApi)),
-		"api-diff --deny",
-		"a single-parent group, even of main's change, denies",
-	);
+		assert.equal(run.exitCode === 0, options !== null, `${kind}/${phase}`);
+		if (options) assert.deepEqual(readFileSync(output, "utf8").trim().split("\n").filter(Boolean), [...options]);
+	}
 } finally {
 	rmSync(apiRepo, { recursive: true, force: true });
 }
@@ -292,14 +261,246 @@ const features = await workflow("features");
 assert.deepEqual(features.jobs.features.strategy.matrix.recipe, ["rs features"]);
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.
 // The exact command: `just gate -rs` would skip a module.
-assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
+assert.equal(nightly.jobs.gate.uses, "./.github/workflows/suite-gate.yml");
 // It reads the Rust cache only: a read-write build of every package overflows the runner's disk.
-const gateCache = nightly.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
+const gateCache = gate.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
 assert.equal(gateCache.with.write, false);
-assert.equal(nightly.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
+assert.equal(gate.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
 // Public async work runs on GitHub's runners; only the merge queue is self-hosted.
 for (const [id, job] of Object.entries(nightly.jobs)) {
 	const runner = JSON.stringify((job as { "runs-on"?: unknown })["runs-on"] ?? "");
 	assert.ok(!runner.includes("self-hosted"), `nightly ${id} must run on a GitHub-hosted runner`);
 }
+
+// The candidate call graph carries the authorized SHA to every checkout, contains
+// only read permissions, and never names an interop or publishing workflow.
+const suites = await workflow("release-checks");
+assert.equal(suites.on.workflow_call.inputs.sha.required, true);
+assert.equal(suites.jobs.gate.uses, "moq-dev/moq/.github/workflows/suite-gate.yml@main");
+assert.equal(suites.jobs.gate.with.release, true);
+assert.equal(suites.jobs.gate.secrets, undefined);
+assert.equal(suites.jobs.android.with.emulator, false);
+assert.equal(suites.jobs.tests.with.signal, undefined);
+assert.equal(suites.jobs["wire-compat"].uses, "./.github/workflows/suite-wire-compat.yml");
+for (const name of ["tests", "media-firefox", "native", "proofs", "features", "platform", "wire-compat"]) {
+	assert.equal(suites.jobs[name].uses, nightly.jobs[name].uses, name);
+}
+const checked = new Set<string>();
+async function checkCallGraph(name: string, ancestors: string[]) {
+	assert.ok(!ancestors.includes(name), `reusable workflow cycle at ${name}`);
+	if (checked.has(name)) return;
+	checked.add(name);
+	assert.ok(!/(interop|^publish-)/.test(name), name);
+	const config = await workflow(name);
+	assert.ok(!Object.values(config.permissions ?? {}).includes("write"), name);
+	for (const job of Object.values(config.jobs) as {
+		uses?: string;
+		with?: { sha?: string };
+		permissions?: Record<string, string>;
+		steps?: { uses?: string; with?: { ref?: string } }[];
+	}[]) {
+		assert.ok(!Object.values(job.permissions ?? {}).includes("write"), name);
+		if (job.uses) {
+			const child =
+				/^(?:\.\/\.github\/workflows\/(.+)\.yml|moq-dev\/moq\/\.github\/workflows\/(.+)\.yml@main)$/.exec(
+					job.uses,
+				);
+			assert.ok(child, job.uses);
+			assert.ok(job.with?.sha?.includes("inputs.sha"), name);
+			await checkCallGraph(child[1] ?? child[2], [...ancestors, name]);
+		}
+		for (const step of job.steps ?? []) {
+			if (step.uses?.startsWith("actions/checkout@")) assert.ok(step.with?.ref?.includes("inputs.sha"), name);
+		}
+	}
+}
+await checkCallGraph("release-checks", []);
+assert.ok(checked.size < 50, "GitHub limits the number of reusable workflows per run");
+const publishGate = await workflow("release-publish-gate");
+assert.equal(publishGate.jobs.fresh.if, "needs.evidence.outputs.checked == 'false'");
+assert.equal(publishGate.jobs.fresh.uses, "moq-dev/moq/.github/workflows/release-checks.yml@main");
+assert.deepEqual(publishGate.jobs.blockers.needs, ["evidence", "fresh"]);
+assert.ok(publishGate.jobs.blockers.if.includes("needs.fresh.result == 'success'"));
+assert.ok(publishGate.jobs.blockers.if.includes("needs.evidence.outputs.checked == 'true'"));
+
+// Run the publisher's authorization step against protected refs with real
+// ancestry and fixture check results from the GitHub API.
+mkdirSync(".tmp", { recursive: true });
+const evidenceRepo = mkdtempSync(".tmp/release-evidence-");
+try {
+	const root = join(process.cwd(), evidenceRepo);
+	const remote = join(root, "moq-dev", "moq");
+	mkdirSync(remote, { recursive: true });
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync([
+			"git",
+			"-C",
+			remote,
+			"-c",
+			"core.hooksPath=/dev/null",
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.com",
+			...args,
+		]);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	const commit = (name: string) => {
+		git("commit", "--allow-empty", "-qm", name);
+		return git("rev-parse", "HEAD");
+	};
+	git("init", "-qb", "main");
+	const shared = commit("old release and main");
+	git("branch", "release");
+	const main = commit("main-only direct cut");
+	git("checkout", "-q", "release");
+	const releaseOnly = commit("landed queue candidate");
+	git("checkout", "-qb", "candidate");
+	const dropped = commit("discarded queue candidate");
+
+	const cache = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
+	const cacheGuard = cache.runs.steps[0].run;
+	git("update-ref", "refs/remotes/origin/main", main);
+	for (const [sha, releaseGate, event, expected] of [
+		[main, "true", "workflow_dispatch", true],
+		[main, "false", "workflow_dispatch", false],
+		[releaseOnly, "true", "workflow_dispatch", false],
+		[main, "true", "merge_group", false],
+	] as const) {
+		git("checkout", "-q", "--detach", sha);
+		const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", cacheGuard], {
+			cwd: remote,
+			env: {
+				...process.env,
+				BASH_ENV: "",
+				GITHUB_REPOSITORY: "moq-dev/moq",
+				GITHUB_EVENT_NAME: event,
+				RELEASE_GATE: releaseGate,
+			},
+		});
+		assert.equal(result.exitCode === 0, expected, result.stderr.toString());
+	}
+
+	const gateScript = gate.jobs.authorize.steps[0].run;
+	for (const [event, repository, base, ref, sha, head, expected] of [
+		["workflow_dispatch", "moq-dev/moq", "", "refs/tags/v1", main, dropped, true],
+		["workflow_dispatch", "moq-dev/moq", "", "refs/tags/v1", releaseOnly, releaseOnly, false],
+		["workflow_dispatch", "moq-dev/moq", "", "refs/tags/v1", dropped, dropped, false],
+		["workflow_dispatch", "fork/moq", "", "refs/tags/v1", main, main, false],
+		[
+			"merge_group",
+			"moq-dev/moq",
+			"refs/heads/release",
+			"refs/heads/gh-readonly-queue/release/pr-1",
+			dropped,
+			dropped,
+			true,
+		],
+		[
+			"merge_group",
+			"moq-dev/moq",
+			"refs/heads/release",
+			"refs/heads/gh-readonly-queue/release/pr-1",
+			main,
+			dropped,
+			false,
+		],
+		["merge_group", "moq-dev/moq", "refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-1", main, main, false],
+	] as const) {
+		const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", gateScript], {
+			env: {
+				...process.env,
+				BASH_ENV: "",
+				GITHUB_SERVER_URL: root,
+				GITHUB_REPOSITORY: repository,
+				GITHUB_EVENT_NAME: event,
+				GITHUB_REF: ref,
+				GITHUB_SHA: head,
+				RUNNER_TEMP: mkdtempSync(join(root, "gate-")),
+				QUEUE_BASE: base,
+				QUEUE_HEAD: head,
+				SHA: sha,
+			},
+		});
+		assert.equal(result.exitCode === 0, expected, result.stderr.toString());
+	}
+
+	const bin = join(root, "bin");
+	mkdirSync(bin);
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/usr/bin/env bash
+set -euo pipefail
+test "$1" = api
+metric=checks
+if [[ "$2" == *'/actions/runs/'* ]]; then metric=run; fi
+while [[ "$1" != --jq ]]; do shift; done
+jq -r "$2" "$FIXTURE/$metric.json"
+`,
+		{ mode: 0o755 },
+	);
+
+	for (const [sha, conclusion, branch, app, expected] of [
+		[releaseOnly, "success", "release", "github-actions", "true"],
+		[releaseOnly, "failure", "release", "github-actions", null],
+		[releaseOnly, "cancelled", "release", "github-actions", null],
+		[releaseOnly, "success", "main", "github-actions", null],
+		[releaseOnly, "success", "release", "another-app", null],
+		[dropped, "success", "release", "github-actions", null],
+		[main, "success", "release", "github-actions", "false"],
+		[shared, "skipped", "release", "github-actions", "false"],
+	] as const) {
+		writeFileSync(
+			join(root, "checks.json"),
+			JSON.stringify({
+				check_runs: [
+					{
+						name: "Release checks",
+						conclusion,
+						head_sha: sha,
+						app: { slug: app },
+						details_url: "https://github.com/o/r/actions/runs/12/job/34",
+					},
+				],
+			}),
+		);
+		writeFileSync(
+			join(root, "run.json"),
+			JSON.stringify({
+				event: "merge_group",
+				path: ".github/workflows/queue.yml",
+				head_sha: sha,
+				head_branch: `gh-readonly-queue/${branch}/pr-1`,
+				repository: { full_name: "moq-dev/moq" },
+			}),
+		);
+		const temp = mkdtempSync(join(root, "runner-"));
+		const output = join(temp, "output");
+		writeFileSync(output, "");
+		const result = Bun.spawnSync(["bash", "-euo", "pipefail", "-c", publishGate.jobs.evidence.steps[0].run], {
+			env: {
+				...process.env,
+				PATH: `${bin}:${process.env.PATH}`,
+				BASH_ENV: "",
+				GITHUB_SERVER_URL: root,
+				GITHUB_REPOSITORY: "moq-dev/moq",
+				GITHUB_OUTPUT: output,
+				RUNNER_TEMP: temp,
+				FIXTURE: root,
+				SHA: sha,
+			},
+		});
+		assert.equal(result.exitCode === 0, expected !== null, result.stderr.toString());
+		const values = readFileSync(output, "utf8");
+		if (expected !== null) assert.equal(values, `sha=${sha}\nchecked=${expected}\n`);
+		else assert.ok(!values.includes("checked="), values);
+	}
+} finally {
+	rmSync(evidenceRepo, { recursive: true, force: true });
+}
+
 console.log("queue event policy passed");

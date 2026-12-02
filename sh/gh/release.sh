@@ -15,6 +15,7 @@
 #   GITHUB_REF        - set by GitHub Actions (e.g. refs/tags/moq-relay-v1.2.3)
 #   GITHUB_OUTPUT     - set by GitHub Actions (for writing step outputs)
 #   GH_TOKEN          - required for `create` subcommand
+#   RELEASE_TARGET    - commit to tag when the release creates a new tag
 #   RELEASE_CHECKSUMS - manifest filename for `create` (default SHA256SUMS). Set
 #                       it when more than one workflow publishes into the same
 #                       release, so each writes its own manifest.
@@ -31,7 +32,7 @@ parse_version() {
     local ref="${GITHUB_REF#refs/tags/}"
     local version
 
-    if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+    if [[ "${RELEASE_DRY_RUN:-false}" == true || "$GITHUB_REF" != refs/tags/* ]]; then
         local manifest="rs/${prefix}/Cargo.toml"
         version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -n1)
         if [[ -z "$version" ]]; then
@@ -113,6 +114,9 @@ create_release() {
     if ! gh release view "$tag" >/dev/null 2>&1; then
         echo "Creating new release..."
         local -a notes=(--generate-notes)
+        if [[ -n "${RELEASE_TARGET:-}" ]]; then
+            notes+=(--target "$RELEASE_TARGET")
+        fi
         if [ -n "$prev_tag" ]; then
             notes+=(--notes-start-tag "$prev_tag")
         fi

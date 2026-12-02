@@ -5,17 +5,26 @@ permissions:
 
 on:
   workflow_call:
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+    inputs:
+      sha:
+        type: string
+        default: ""
 
 concurrency:
-  group: features-${{ github.ref }}
+  group: features-${{ inputs.sha && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   features:
     name: Features (${{ matrix.recipe }})
     runs-on: ubuntu-24.04-arm
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: 60
+    environment: ${{ !inputs.sha && github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    timeout-minutes: ${{ inputs.sha && 250 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
           # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
           # predictions from history (see .github/actions/rust-cache).
@@ -36,6 +46,7 @@ jobs:
         with:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+          write: ${{ !inputs.sha }}
       # The workspace-hack unifies third-party features so the gate's builds
       # share a cache, which would hide a crate using a feature it does not
       # declare. Every build here checks declarations, so it runs without it.

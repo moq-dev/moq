@@ -6,7 +6,6 @@ on:
       - "moq-cli-v*"
   # Dry-run: build everything, publish nothing. Nightly calls every release
   # workflow this way so a broken build surfaces before the tag is cut.
-  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -17,14 +16,48 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  gate:
+    if: ${{ github.ref_type == 'tag' }}
+    uses: moq-dev/moq/.github/workflows/release-publish-gate.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      packages: read
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+    with:
+      check-blockers: false
+
+  build:
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     uses: ./.github/workflows/release-binary.yml
     with:
+      artifact-prefix: publish-
+      for-publish: ${{ github.ref_type == 'tag' }}
       crate: moq-cli
       bin: moq
       # armv7 serves boards running a 32-bit OS, whose SoC codecs v4l2 reaches.
       linux-targets: '["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf"]'
       linux-features: v4l2
+
+  blockers:
+    needs: [gate, build]
+    if: ${{ needs.gate.result == 'success' && needs.build.result == 'success' }}
+    uses: moq-dev/moq/.github/workflows/release-blockers.yml@main # zizmor: ignore[unpinned-uses] trusted publisher policy on this repository's protected main
+    with:
+      sha: ${{ needs.gate.outputs.sha }}
+    permissions:
+      contents: read
+
+  release:
+    needs: [build, blockers]
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/publish-binary.yml
+    with:
+      crate: moq-cli
     permissions:
       contents: write
       actions: write

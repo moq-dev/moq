@@ -1,0 +1,104 @@
+name: Build Docker
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+      package:
+        type: string
+        default: ""
+    outputs:
+      package:
+        value: ${{ jobs.parse.outputs.package }}
+      version:
+        value: ${{ jobs.parse.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  parse:
+    name: Parse tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+      version: ${{ steps.parse.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - id: parse
+        env:
+          CRATE: ${{ inputs.package }}
+          RELEASE_DRY_RUN: ${{ !inputs.for-publish }}
+        run: |
+          ref=${GITHUB_REF#refs/tags/}
+          if [[ -n "$CRATE" ]]; then
+            crate="$CRATE"
+          elif [[ "$ref" =~ ^([a-z-]+)-v[0-9.]+$ ]]; then
+            crate="${BASH_REMATCH[1]}"
+          else
+            echo "Tag format not recognized." >&2
+            exit 1
+          fi
+          # The flake package and image are named after the executable.
+          case "$crate" in
+            moq-cli) package=moq ;;
+            *) package="$crate" ;;
+          esac
+          echo "package=${package}" >> "$GITHUB_OUTPUT"
+          just gh release parse-version "$crate"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: parse
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      # Stage a native OCI image on each runner for the registry job to copy.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            package=${{ needs.parse.outputs.package }}
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}docker-image-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 1

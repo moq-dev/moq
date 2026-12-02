@@ -6,7 +6,7 @@ type Job = {
 	name?: string;
 	if?: string;
 	uses?: string;
-	needs?: string[];
+	needs?: string | string[];
 	permissions?: Record<string, string>;
 	with?: Record<string, string | boolean>;
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
@@ -21,7 +21,7 @@ async function read(name: string): Promise<Workflow> {
 }
 
 test("shared default builds cover each consumer exactly once", async () => {
-	const shared = await read("release-shared-ffi");
+	const shared = await read("build-release-shared-ffi");
 	const targets = JSON.parse(shared.jobs.native.with?.targets as string) as string[];
 	expect(new Set(targets).size).toBe(targets.length);
 	const all: string[] = [];
@@ -30,32 +30,34 @@ test("shared default builds cover each consumer exactly once", async () => {
 		["kotlin", "kt"],
 		["swift", "swift"],
 	]) {
-		const consumer = await read(`release-${file}-ffi`);
+		const consumer = await read(`build-release-${file}-ffi`);
 		all.push(...JSON.parse(consumer.jobs.ffi.with?.targets as string));
 		expect(consumer.on.push).toBeUndefined();
 		expect(consumer.on.workflow_call).toBeDefined();
 		expect(shared.jobs[job].with?.["reuse-native"]).toBe(true);
-		expect(shared.jobs[job].if).toContain("always()");
 		expect(shared.jobs[job].if).toContain("!cancelled()");
 		const select = consumer.jobs.package.steps?.find((step) => step.name === "Select native artifacts");
 		expect(select?.env?.BUILD_TARGETS).toBe("${{ needs.ffi.outputs.targets }}");
 		expect(select?.env?.LIB_PREFIX).toContain("'default'");
 	}
 	expect([...new Set(all)].sort()).toEqual(targets.toSorted());
-	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
+	expect((await read("release-shared-ffi")).on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
 test("Dart reuses the shared libraries and builds only what they lack", async () => {
-	const shared = await read("release-shared-ffi");
-	const dart = await read("release-dart-ffi");
+	const shared = await read("build-release-shared-ffi");
+	const dart = await read("build-release-dart-ffi");
 	expect(dart.on.push).toBeUndefined();
 	expect(dart.on.workflow_call).toBeDefined();
-	expect(shared.jobs.dart.uses).toBe("./.github/workflows/release-dart-ffi.yml");
+	expect(shared.jobs.dart.uses).toBe("./.github/workflows/build-release-dart-ffi.yml");
 	expect(shared.jobs.dart.with?.["reuse-native"]).toBe(true);
 	expect(shared.jobs.dart.if).toContain("always()");
 	expect(shared.jobs.dart.if).toContain("!cancelled()");
 	// The shared run checks out as the tag, which pub.dev's trusted publishing admits.
-	expect(shared.jobs.dart.permissions).toEqual({ contents: "write", "id-token": "write" });
+	expect((await read("release-shared-ffi")).jobs.dart.permissions).toEqual({
+		contents: "write",
+		"id-token": "write",
+	});
 	const env = dart.jobs.plan.steps?.find((step) => step.name === "Plan")?.env ?? {};
 	const reused = JSON.parse(env.SHARED) as string[];
 	const all = JSON.parse(env.ALL) as string[];
@@ -71,8 +73,7 @@ test("Dart reuses the shared libraries and builds only what they lack", async ()
 	expect(nightly.jobs["release-dart-ffi"]).toBeUndefined();
 	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({
 		actions: "read",
-		contents: "write",
-		"id-token": "write",
+		contents: "read",
 	});
 });
 
@@ -84,18 +85,19 @@ test("wrapper gates preserve trusted tag inputs and inspect only their publisher
 		const wrapper = await read(`release-${file}`);
 		expect(wrapper.on.workflow_run?.workflows).toEqual(["Release FFI"]);
 		expect(wrapper.permissions).toEqual({ contents: "read" });
-		const gate = wrapper.jobs["ffi-release"];
+		const builder = file === "swift-lib" ? await read("build-release-swift-lib") : wrapper;
+		const gate = builder.jobs["ffi-release"];
 		expect(gate.permissions).toEqual({ contents: "read", actions: "read" });
 		expect(gate.if).toContain("github.repository_owner == 'moq-dev'");
 		expect(gate.if).toContain("github.event.workflow_run.event == 'push'");
 		expect(gate.if).toContain("startsWith(github.event.workflow_run.head_branch, 'moq-ffi-v')");
-		expect(gate.steps?.[0]?.with?.ref).toBe("${{ github.sha }}");
-		expect(gate.steps?.at(-1)?.run).toBe(`just gh ffi completed ${language}`);
+		expect(gate.steps?.[0]?.with?.ref).toContain("github.sha");
+		expect(gate.steps?.at(-1)?.run).toContain(`just gh ffi completed ${language}`);
 		expect(gate.steps?.at(-1)?.env?.UPSTREAM_RUN_STARTED_AT).toBe(
 			"${{ github.event.workflow_run.run_started_at }}",
 		);
-		expect(wrapper.jobs[first].needs).toEqual(["ffi-release"]);
-		expect(wrapper.jobs[first].if).toBe("needs.ffi-release.outputs.ready == 'true'");
+		expect(builder.jobs[first].needs).toEqual(["ffi-release"]);
+		expect(builder.jobs[first].if).toBe("needs.ffi-release.outputs.ready == 'true'");
 	}
 });
 
@@ -105,7 +107,7 @@ const PROTECTED = /^(moq-(relay|cli|gst|ffi|dart)|libmoq|c|cpp)-v$/;
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
 	for (const [file, job] of [
 		["release-go", "ffi-release"],
-		["release-swift-lib", "ffi-release"],
+		["build-release-swift-lib", "ffi-release"],
 		["release-py", "build"],
 		["release-brew", "publish"],
 	]) {
@@ -132,7 +134,7 @@ test("privileged workflow_run jobs require a protected release tag before runnin
 
 test("Nightly and alert chains retain packaged outputs with one shared producer", async () => {
 	const nightly = await read("nightly");
-	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/release-shared-ffi.yml");
+	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/build-release-shared-ffi.yml");
 	expect(nightly.jobs.sizes.needs).toContain("release-shared-ffi");
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
 	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run
@@ -151,10 +153,10 @@ test("C and C++ stop when the build they consume failed", async () => {
 	const nightly = await read("nightly");
 	// Without `always()`, a failed shared build skips them instead of failing every target again.
 	for (const job of ["release-cpp", "release-c"]) {
-		expect(nightly.jobs[job].needs).toEqual(["release-shared-ffi"]);
+		expect(nightly.jobs[job].needs).toBe("release-shared-ffi");
 		expect(nightly.jobs[job].if).toBeUndefined();
 	}
 	// `native` is skipped outside the prebuilt-test dispatch, which must still build.
-	const build = (await read("release-cpp")).jobs.build;
+	const build = (await read("build-release-cpp")).jobs.build;
 	expect(build.if).toContain("needs.native.result != 'failure'");
 });

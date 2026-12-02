@@ -1,0 +1,90 @@
+name: Release publish gate
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit to publish when the publisher resolves a tag itself
+        type: string
+        default: ""
+      check-blockers:
+        description: Check blockers here when the publisher has no separate build
+        type: boolean
+        default: true
+    outputs:
+      sha:
+        value: ${{ jobs.evidence.outputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID:
+        required: false
+      MBX_B2_SECRET_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  packages: read
+
+jobs:
+  evidence:
+    name: Check candidate evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      checked: ${{ steps.evidence.outputs.checked }}
+      sha: ${{ steps.evidence.outputs.sha }}
+    steps:
+      # Fetch protected refs without checking out or executing the caller's code.
+      - name: Authorize the candidate
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha) || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --bare "$RUNNER_TEMP/release-evidence"
+          cd "$RUNNER_TEMP/release-evidence"
+          git fetch --no-tags --filter=blob:none "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            refs/heads/main:refs/heads/main refs/heads/release:refs/heads/release
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$SHA" refs/heads/release; then
+            # A called workflow has no run of its own. Accept only a successful
+            # check created by Actions for a release merge group in Queue.
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=Release%20checks&filter=all&per_page=100" \
+              --jq '.check_runs[] | select(.name == "Release checks" and .conclusion == "success" and .head_sha == env.SHA and .app.slug == "github-actions") | .details_url | capture("/actions/runs/(?<id>[0-9]+)/job/[0-9]+$").id')
+            for run in $runs; do
+              valid=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+                --jq '.event == "merge_group" and .path == ".github/workflows/queue.yml" and .head_sha == env.SHA and .repository.full_name == env.GITHUB_REPOSITORY and (.head_branch | startswith("gh-readonly-queue/release/"))')
+              if [[ "$valid" == true ]]; then
+                echo checked=true >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          fi
+
+          if ! git merge-base --is-ancestor "$SHA" refs/heads/main; then
+            echo "::error::$SHA needs passing release queue evidence before it can publish."
+            exit 1
+          fi
+          echo checked=false >> "$GITHUB_OUTPUT"
+
+  fresh:
+    needs: evidence
+    if: needs.evidence.outputs.checked == 'false'
+    uses: moq-dev/moq/.github/workflows/release-checks.yml@main # zizmor: ignore[unpinned-uses] trusted release suites on this repository's protected main
+    with:
+      kind: promotion
+      sha: ${{ needs.evidence.outputs.sha }}
+    secrets:
+      MBX_B2_ACCESS_KEY_ID: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+      MBX_B2_SECRET_ACCESS_KEY: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
+
+  blockers:
+    needs: [evidence, fresh]
+    if: ${{ !cancelled() && inputs.check-blockers && needs.evidence.result == 'success' && (needs.fresh.result == 'success' || (needs.fresh.result == 'skipped' && needs.evidence.outputs.checked == 'true')) }}
+    uses: ./.github/workflows/release-blockers.yml
+    with:
+      sha: ${{ needs.evidence.outputs.sha }}

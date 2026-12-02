@@ -1,0 +1,124 @@
+name: Build Release Kotlin FFI
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Prefix for the artifacts produced in this run
+        type: string
+        default: check-
+      for-publish:
+        description: Stage the release selected by the caller
+        type: boolean
+        default: false
+      reuse-native:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ffi:
+    name: moq-ffi
+    uses: ./.github/workflows/release-ffi.yml
+    with:
+      sha: ${{ inputs.sha }}
+      language: kotlin
+      artifact-prefix: ${{ inputs.artifact-prefix }}
+      for-publish: false
+      reuse-native: ${{ inputs.reuse-native }}
+      # Android, then the desktop JVM.
+      targets: >-
+        [
+          "aarch64-linux-android",
+          "armv7-linux-androideabi",
+          "x86_64-linux-android",
+          "x86_64-unknown-linux-gnu",
+          "aarch64-unknown-linux-gnu",
+          "aarch64-apple-darwin",
+          "x86_64-pc-windows-msvc"
+        ]
+
+  package:
+    name: Package
+    needs: ffi
+    runs-on: ubuntu-latest
+    env:
+      BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          # The action's default adds the legacy `tools` package, which Google
+          # dropped from the SDK repository. Gradle fetches the rest itself.
+          packages: platform-tools
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Like the Rust build, the published artifacts build without a cache.
+          cache-disabled: true
+
+      - name: Select native artifacts
+        id: native
+        env:
+          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'kotlin' }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
+        run: just gh ffi pattern
+
+      - name: Download per-target libs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: libs-raw
+          pattern: ${{ steps.native.outputs.pattern }}
+
+      - name: Flatten lib layout
+        env:
+          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'kotlin' }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
+        run: just gh ffi stage
+
+      - name: Download bindings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.artifact-prefix }}kotlin-bindings
+          path: bindings
+
+      - name: Stage moq-ffi and the wrapper
+        run: |
+          just kt package \
+            --version "$BUILD_VERSION" \
+            --lib-dir libs \
+            --bindings-dir bindings \
+            --output release-out
+
+      - name: Check published POM dependencies
+        run: just kt check-poms release-out/maven-local
+
+      - name: Upload staged repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-prefix }}kotlin-package
+          path: release-out/*
+          if-no-files-found: error
+
+  # Uploads the bundle the package job staged, so rerunning this job after a
+  # failure resumes the same signed files rather than restaging different ones.
