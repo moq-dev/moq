@@ -464,7 +464,8 @@ fn children(mut body: &[u8], descend: bool) -> Result<Vec<u8>> {
 /// A [`Reader`] allows one sample per byte of the file, which bounds its index. A streamed
 /// [`Import`](super::Import) allows one per byte of the `moov` past a small base. It charges the
 /// samples a size table lists, which cost the `moov` four bytes each, but of a table giving every
-/// sample one size only the empty ones, and then each sample the edit list drops. It walks the
+/// sample one size only the empty ones, and then each sample of such a table the edit list drops,
+/// which no media byte bounds. A fragment's samples are charged to the `moof` instead. It walks the
 /// tables as it publishes, holding no index, and publishes any other sample only once its bytes
 /// arrived, so the input bounds those.
 #[derive(Default)]
@@ -486,6 +487,8 @@ pub(super) struct Raw {
 	pub pts: i64,
 	pub duration: u32,
 	pub keyframe: bool,
+	/// Whether the [`Allowance`] was charged for it when its table or fragment was read.
+	pub charged: bool,
 }
 
 /// One audio or video track a `moov` declares, with the samples its tables and fragments list.
@@ -749,6 +752,8 @@ pub(super) struct Table {
 	sync: Option<Vec<u32>>,
 	/// Whether every sample is a keyframe, as every audio sample is.
 	audio: bool,
+	/// Whether the samples were charged to the [`Allowance`] up front.
+	charged: bool,
 	/// How many samples the tables list, and the index of the next one.
 	count: u32,
 	index: u32,
@@ -777,11 +782,10 @@ impl Table {
 				u32::try_from(sizes.len()).map_err(|_| Error::TooManyFileSamples(sizes.len() as u64))?
 			}
 		};
-		let charged = match &stbl.stsz.samples {
-			mp4_atom::StszSamples::Identical { size, .. } if streamed && *size > 0 => 0,
-			_ => count,
-		};
-		allowance.take(u64::from(charged))?;
+		let charged = !matches!(&stbl.stsz.samples, mp4_atom::StszSamples::Identical { size, .. } if streamed && *size > 0);
+		if charged {
+			allowance.take(u64::from(count))?;
+		}
 		let chunks: Vec<u64> = match (&stbl.stco, &stbl.co64) {
 			_ if count == 0 => Vec::new(),
 			(Some(stco), _) => stco.entries.iter().copied().map(u64::from).collect(),
@@ -829,6 +833,7 @@ impl Table {
 			ctts: stbl.ctts.iter().flat_map(|ctts| ctts.entries.iter().cloned()).collect(),
 			sync: stbl.stss.as_ref().map(|stss| stss.entries.clone()),
 			audio,
+			charged,
 			count,
 			index: 0,
 			chunk: 0,
@@ -890,6 +895,7 @@ impl Table {
 					.sync
 					.as_ref()
 					.is_none_or(|sync| sync.binary_search(&(index + 1)).is_ok()),
+			charged: self.charged,
 		};
 		self.offset = sample_end(self.offset, size, layout)?;
 		self.dts = self.dts.checked_add(i64::from(duration)).ok_or(Error::PtsOverflow)?;
@@ -933,6 +939,7 @@ impl Declared {
 				pts: dts.checked_add(cts).ok_or(Error::PtsOverflow)?,
 				duration,
 				keyframe: self.audio || sample.is_sync(),
+				charged: true,
 			});
 			sample_end(offset, sample.size, layout)?;
 			dts = dts.checked_add(i64::from(duration)).ok_or(Error::PtsOverflow)?;

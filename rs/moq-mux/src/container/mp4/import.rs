@@ -151,8 +151,8 @@ struct Output {
 
 impl Output {
 	/// Walk the next sample listed through the edit list, queueing what it presents, and return
-	/// whether one was listed. A sample the edit list drops costs `allowance` unless it is empty,
-	/// which its table paid for already.
+	/// whether one was listed. A sample the edit list drops costs `allowance` unless its table or
+	/// fragment paid for it already, as all but a table of one non-zero size do.
 	fn pull(&mut self, allowance: &mut Allowance) -> Result<bool> {
 		let Some(raw) = self.declared.next(None)? else {
 			return Ok(false);
@@ -164,7 +164,7 @@ impl Output {
 				self.declared.clear();
 				return Ok(false);
 			}
-			Presented::Skipped if raw.size > 0 => allowance.take(1)?,
+			Presented::Skipped if !raw.charged => allowance.take(1)?,
 			Presented::Kept | Presented::Held | Presented::Skipped => {}
 		}
 		if self.followed {
@@ -1269,6 +1269,66 @@ mod tests {
 		build(len).encode(&mut data).unwrap();
 		data.extend(mdat(tracks.len() as u32));
 		data
+	}
+
+	/// A `moof` at file offset `start` with `count` samples of track 1 decoding from `time`, then
+	/// the `mdat` holding them.
+	fn long_fragment(start: u64, count: u32, time: u64) -> Vec<u8> {
+		let build = |len: i32| mp4_atom::Moof {
+			traf: vec![mp4_atom::Traf {
+				tfhd: mp4_atom::Tfhd {
+					track_id: 1,
+					base_data_offset: Some(start),
+					..Default::default()
+				},
+				tfdt: Some(mp4_atom::Tfdt {
+					base_media_decode_time: time,
+				}),
+				trun: vec![mp4_atom::Trun {
+					data_offset: Some(len + 8),
+					samples: mp4_atom::TrunSamples::Inherited {
+						count,
+						first_flags: None,
+					},
+				}],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let mut data = Vec::new();
+		build(0).encode(&mut data).unwrap();
+		let len = data.len() as i32;
+		data.clear();
+		build(len).encode(&mut data).unwrap();
+		data.extend(mdat(count));
+		data
+	}
+
+	/// An edit list that skips more of a fragmented stream's samples than its `moov` has bytes
+	/// still imports, as the reader indexes it: each `moof` paid for its samples, so skipping one
+	/// costs nothing more.
+	#[tokio::test(start_paused = true)]
+	async fn an_edit_skipping_many_fragment_samples_imports() {
+		let (fragments, count) = (6, 1000);
+		let skipped = u64::from(fragments * count - 10);
+		let mut trak = opus(1);
+		trak.edts = Some(mp4_atom::Edts {
+			elst: Some(mp4_atom::Elst {
+				entries: vec![super::super::index::tests::edit(0, Some(skipped * 100))],
+			}),
+		});
+		let mut data = empty_moov(vec![trak]);
+		assert!(skipped > data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
+		for index in 0..fragments {
+			data.extend(long_fragment(data.len() as u64, count, u64::from(index * count) * 100));
+		}
+
+		let mut expected = from_zero(indexed(&data));
+		assert_eq!(expected[0].len(), 10);
+		let mut tracks = streamed(&data, data.len()).await;
+		groups(&mut expected[0]);
+		groups(&mut tracks[0]);
+		assert_eq!(tracks, expected);
 	}
 
 	/// A fragmented file of `traks` with `count` fragments, each one sample of every track.
