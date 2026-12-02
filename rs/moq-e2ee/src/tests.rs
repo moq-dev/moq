@@ -1007,6 +1007,58 @@ fn a_stable_instance_derives_the_same_names_and_keys() {
 	assert_ne!(a.name("video").unwrap(), b.name("video").unwrap());
 }
 
+/// A writer that outlives its generation keeps the scope's claims, so a generation produced again
+/// for the same broadcast and instance resumes above it.
+#[test]
+fn a_writer_keeps_its_scope_claimed() {
+	let credential = test_credential();
+	let instance: moq_net::Identity = "device-8".parse().unwrap();
+	let produce = || credential.produce("meeting.hang", instance.clone()).unwrap();
+	let video = |generation: &Producer| {
+		generation
+			.produce(net_track(generation.name("video").unwrap().as_str()), "video")
+			.unwrap()
+	};
+	let reuse = |track: &track::Producer, start| {
+		assert_eq!(
+			track
+				.append_group(frame(start, b""))
+				.map(|_| ())
+				.unwrap_err()
+				.to_string(),
+			"reuse"
+		);
+	};
+
+	let generation = produce();
+	let first = video(&generation);
+	let group = first.append_group(frame(5, b"first")).unwrap();
+	let mut voice = generation
+		.produce_datagrams(datagram_track(generation.name("voice").unwrap().as_str()), "voice")
+		.unwrap();
+	voice.write(Datagram::new(ms(7), &b"opus"[..])).unwrap();
+	drop(generation);
+
+	// The track and datagram writers outlive their generation.
+	let again = produce();
+	reuse(&video(&again), 5);
+	let mut datagrams = again
+		.produce_datagrams(datagram_track(again.name("voice").unwrap().as_str()), "voice")
+		.unwrap();
+	assert_eq!(
+		datagrams
+			.write(Datagram::new(ms(7), &b"x"[..]))
+			.unwrap_err()
+			.to_string(),
+		"reuse"
+	);
+	drop((again, datagrams, first, voice));
+
+	// The open group alone still holds them.
+	reuse(&video(&produce()), 5);
+	drop(group);
+}
+
 #[test]
 fn reserved_track_serves_on_demand() {
 	let protected = protected();

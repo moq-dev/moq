@@ -7,7 +7,7 @@ use std::task::{Poll, ready};
 use bytes::Bytes;
 
 use crate::error::{Error, Result};
-use crate::key::{Key, Keys};
+use crate::key::{Claim, Key, Keys};
 use crate::limits::MAX_GROUPED_PAYLOAD;
 use crate::terminal::Terminal;
 
@@ -44,16 +44,19 @@ pub struct Producer {
 	start: u64,
 	key: Key,
 	next_frame: u32,
+	// Keeps its scope's claims while the group can still encrypt under its start.
+	_claim: Claim,
 }
 
 impl Producer {
-	pub(crate) fn new(inner: moq_net::group::Producer, track: moq_net::track::Info, key: Key) -> Self {
+	pub(crate) fn new(inner: moq_net::group::Producer, track: moq_net::track::Info, key: Key, claim: Claim) -> Self {
 		Self {
 			start: inner.start,
 			inner: Ok(inner),
 			track,
 			key,
 			next_frame: 1,
+			_claim: claim,
 		}
 	}
 

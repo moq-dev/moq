@@ -29,16 +29,14 @@ export class Producer {
 	#inner: NetTrack.Producer;
 	#writer: Writer;
 	#keys: Keys;
-	#claim: Claim;
 	#finished = false;
 
 	private constructor(inner: NetTrack.Producer, info: NetTrack.Info, keys: Keys, claim: Claim) {
 		this.#inner = inner;
 		this.name = keys.semantic;
 		this.physical = inner.name;
-		this.#writer = { pump: new Pump(), track: info, closed: false };
+		this.#writer = { pump: new Pump(), track: info, closed: false, claim };
 		this.#keys = keys;
-		this.#claim = claim;
 	}
 
 	/** @internal */
@@ -66,7 +64,7 @@ export class Producer {
 		// starts at its first frame: a scale-less track's frame names the key it starts.
 		const timestamp = NetTrack.rescale(this.#writer.track, frame.timestamp);
 		const start = BigInt(timestamp.value);
-		const iv = this.#claim.allocate(start, () =>
+		const iv = this.#writer.claim.allocate(start, () =>
 			sealNonce(start, 0, frame.payload.byteLength, MAX_GROUPED_PAYLOAD),
 		);
 		const key = this.#keys.key(start);

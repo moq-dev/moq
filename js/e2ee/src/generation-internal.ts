@@ -167,14 +167,14 @@ export class Producer {
 	async produce(track: NetTrack.Producer, semantic: string): Promise<Track.Producer> {
 		const keys = this.#keys(track, semantic, GROUP);
 		const info = await track.info();
-		return Track.Producer.make(track, info, keys, claim(this.#claims.groups, semantic));
+		return Track.Producer.make(track, info, keys, claim(this.#claims, this.#claims.groups, semantic));
 	}
 
 	/** Protect a net datagram track under the datagram keys of `semantic`, as {@link produce} does. */
 	async produceDatagrams(track: NetDatagram.Producer, semantic: string): Promise<Datagram.Producer> {
 		const keys = this.#keys(track, semantic, DATAGRAM);
 		const info = await track.info();
-		return Datagram.Producer.make(track, info, keys, claim(this.#claims.datagrams, semantic));
+		return Datagram.Producer.make(track, info, keys, claim(this.#claims, this.#claims.datagrams, semantic));
 	}
 
 	/** How many names this generation claimed, across both domains. @internal */
@@ -227,11 +227,16 @@ function shared(credential: Credential, broadcast: string, instance: Identity.Na
 	return claims;
 }
 
-function claim(claims: Map<string, Claim>, semantic: string): Claim {
+// A claim keeps its scope's claims alive while any handle holds it, so a generation produced
+// again for the scope while a writer can still encrypt resumes above it.
+const SCOPE = new WeakMap<Claim, Claims>();
+
+function claim(scope: Claims, claims: Map<string, Claim>, semantic: string): Claim {
 	let claim = claims.get(semantic);
 	if (!claim) {
 		claim = new Claim();
 		claims.set(semantic, claim);
+		SCOPE.set(claim, scope);
 	}
 	return claim;
 }

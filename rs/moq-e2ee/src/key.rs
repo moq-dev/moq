@@ -6,6 +6,7 @@ use rind::aead;
 
 use crate::credential::{Credential, append_bytes};
 use crate::error::{Error, Result};
+use crate::generation::Claims;
 use crate::limits::{DATAGRAM_KEY_SHIFT, KEY_LABEL, check_u53};
 use crate::protect::{open, seal};
 
@@ -163,17 +164,26 @@ impl fmt::Debug for Key {
 
 /// The next unallocated group start or datagram timestamp of one semantic name in one domain.
 ///
-/// Every producer of the name under a generation shares it and it is never released, so no
-/// identity repeats a nonce under its key.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Claim(Arc<Mutex<u64>>);
+/// Every producer of the name under a generation's scope shares it and it is never released, so
+/// no identity repeats a nonce under its key. A handle holding one keeps every claim of its
+/// scope alive, so a generation produced again for the scope while it can still encrypt resumes
+/// above it.
+#[derive(Clone)]
+pub(crate) struct Claim {
+	next: Arc<Mutex<u64>>,
+	_scope: Arc<Claims>,
+}
 
 impl Claim {
+	pub(crate) fn new(next: Arc<Mutex<u64>>, scope: Arc<Claims>) -> Self {
+		Self { next, _scope: scope }
+	}
+
 	/// Allocate `id`, refusing one already allocated or one that cannot be represented. Locked
 	/// across `body`, so a concurrent producer of this name cannot take the id, and committed only
 	/// if `body` succeeds.
 	pub(crate) fn allocate<T>(&self, id: u64, body: impl FnOnce() -> Result<T>) -> Result<T> {
-		let mut next = self.0.lock().expect("claim");
+		let mut next = self.next.lock().expect("claim");
 		if id < *next {
 			return Err(Error::Reuse);
 		}
@@ -185,6 +195,12 @@ impl Claim {
 
 	/// The next unallocated id.
 	pub(crate) fn next(&self) -> u64 {
-		*self.0.lock().expect("claim")
+		*self.next.lock().expect("claim")
+	}
+}
+
+impl fmt::Debug for Claim {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Claim").field("next", &self.next()).finish()
 	}
 }

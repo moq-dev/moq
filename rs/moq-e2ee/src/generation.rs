@@ -148,12 +148,12 @@ fn scope(credential: &Credential, broadcast: &str, instance: &moq_net::Identity)
 /// Each semantic name's next unallocated id per domain, never released.
 #[derive(Default)]
 pub(crate) struct Claims {
-	groups: Mutex<HashMap<String, Claim>>,
-	datagrams: Mutex<HashMap<String, Claim>>,
+	groups: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
+	datagrams: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
 }
 
 impl Claims {
-	fn domain(&self, domain: Domain) -> &Mutex<HashMap<String, Claim>> {
+	fn domain(&self, domain: Domain) -> &Mutex<HashMap<String, Arc<Mutex<u64>>>> {
 		match domain {
 			Domain::Group => &self.groups,
 			Domain::Datagram => &self.datagrams,
@@ -273,13 +273,15 @@ impl Producer {
 
 	/// The claim of the name `keys` derive from, made now if it has none.
 	pub(crate) fn mark(&self, keys: &Keys) -> Claim {
-		self.claims
+		let next = self
+			.claims
 			.domain(keys.domain())
 			.lock()
 			.expect("generation claims")
 			.entry(keys.semantic().to_string())
 			.or_default()
-			.clone()
+			.clone();
+		Claim::new(next, self.claims.clone())
 	}
 
 	/// The `domain` keys for `semantic` without claiming it.

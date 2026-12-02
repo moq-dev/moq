@@ -38,6 +38,8 @@ let options = RouteOptions::hidden().with_identity(generation.instance().clone()
 let route = origin.route(&credential.path("meeting.hang")?, options)?;
 let protected = broadcast::Producer::new(route.broadcast().clone(), generation);
 let video = protected.create_track("video", info)?.context("video already exists")?;
+// Announce once the tracks a subscriber needs first exist.
+route.announce()?;
 let mut group = video.append_group(group::Frame::new(timestamp, payload))?;
 ```
 

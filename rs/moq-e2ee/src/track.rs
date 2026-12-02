@@ -62,7 +62,12 @@ impl Producer {
 				self.inner.append_group(moq_net::frame::Frame::new(timestamp, payload)),
 			))
 		})?;
-		Ok(group::Producer::new(created?, self.inner.info().clone(), key))
+		Ok(group::Producer::new(
+			created?,
+			self.inner.info().clone(),
+			key,
+			self.claim.clone(),
+		))
 	}
 
 	/// Finish the track after the last allocated start.
