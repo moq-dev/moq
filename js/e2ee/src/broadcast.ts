@@ -9,16 +9,15 @@
  */
 import type { Broadcast as NetBroadcast, Datagram as NetDatagram, Track as NetTrack } from "@moq/net";
 import type * as Datagram from "./datagram.ts";
-import type * as Epoch from "./epoch.ts";
 import type * as Generation from "./generation.ts";
-import type * as Track from "./track.ts";
+import * as Track from "./track.ts";
 
 /**
  * The publishing side of a protected broadcast.
  *
- * Wraps the `@moq/net` broadcast at `Credential.path`. Announce that broadcast with
- * `generation.epoch` as its route's identity ({@link Epoch.identity}) once the tracks a
- * subscriber needs first exist.
+ * Wraps the `@moq/net` broadcast at `Credential.path`. Announce that broadcast's route under
+ * `generation.instance` once the tracks a subscriber needs first exist; a subscriber reading it
+ * under any other identity derives other names and keys.
  */
 export class Producer {
 	/** The generation this broadcast's tracks are protected under. */
@@ -40,8 +39,7 @@ export class Producer {
 	 * Create the track for `semantic` under its physical name.
 	 *
 	 * Resolves `undefined` while the broadcast already holds it. Rejects with {@link Failure}
-	 * `identity` past 65535 bytes, or `reuse` if this generation already produced the name (even
-	 * on another broadcast).
+	 * `identity` past 65535 bytes.
 	 */
 	async createTrack(semantic: string, info: NetTrack.InfoInit = {}): Promise<Track.Producer | undefined> {
 		const name = await this.generation.name(semantic);
@@ -71,7 +69,8 @@ export class Producer {
 /**
  * The subscribing side of a protected broadcast.
  *
- * Wraps the `@moq/net` broadcast found at `Credential.path`, bound to the epoch on its route.
+ * Wraps the `@moq/net` broadcast found at `Credential.path`, bound to the publisher instance on
+ * its route.
  */
 export class Consumer {
 	/** The generation this broadcast's tracks are read under. */
@@ -89,10 +88,10 @@ export class Consumer {
 		return this.#inner.closed;
 	}
 
-	/** Subscribe to the track for `semantic` under its physical name; rejects with {@link Failure} `identity` past 65535 bytes. */
-	async subscribe(semantic: string, subscription?: NetTrack.Subscription): Promise<Track.Consumer> {
+	/** The track for `semantic` under its physical name; rejects with {@link Failure} `identity` past 65535 bytes. */
+	async track(semantic: string): Promise<Track.Consumer> {
 		const name = await this.generation.name(semantic);
-		return this.generation.consume(this.#inner.track(name).subscribe(subscription), semantic);
+		return Track.Consumer.make(this.#inner.track(name), this.generation, semantic);
 	}
 
 	/** Read the protected datagram track under its semantic name, live from when that name resolves to its physical one. */

@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ fix all passthrough and follower defects found in the audit in `m3` after [ts-passthrough-msfts](/quest/m2/ts-passthrough-msfts.md) settles raw passthrough framing (rejected: bug-only plan without passthrough/SRT work; deferring).
+Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ fix all passthrough and follower defects found in the audit in `m3` after the raw passthrough framing change (rejected: bug-only plan without passthrough/SRT work; deferring).
 
 Concrete defects to fix (each with a regression test):
 1. **8x RSS amplification & unbounded object queue** (`rs/moq-mux/src/container/ts/passthrough.rs`, `Passthrough` flush/queue path): replace per-object `BytesMut::with_capacity(1504)` with a reusable split buffer so small objects do not pin 1,504 bytes invisible to `moq-net`'s cache governor, and bound queued object count (not only payload bytes) before `Error::PcrGap`.
@@ -21,7 +21,3 @@ Concrete defects to fix (each with a regression test):
 5. **`Follower::new` priming race** (`rs/moq-mux/src/container/ts/follower.rs`): check `broadcast.is_clone(&self.export.source().broadcast())` in the `Some(identity)` arm so a publisher that reconnected while `catalog().await` ran is treated as `Serving::Return(broadcast)` rather than discarded as `Serving::Ours`.
 
 Public API: additive `ts::Release::discontinuity(&self) -> u64`. Wire: none.
-
-## Required
-
-- [MPEG-TS passthrough carries raw 188-byte packets and converges with MSFTS](/quest/m2/ts-passthrough-msfts.md) - settles passthrough object framing before editing `passthrough.rs` and `release.rs`

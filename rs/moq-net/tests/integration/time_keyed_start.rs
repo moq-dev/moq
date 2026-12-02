@@ -254,3 +254,85 @@ fn a_reader_behind_a_warmed_relay_starts_at_the_first_group_under_any_schedule()
 
 /// How many seeded schedules each case runs under.
 const SEEDS: u64 = 8;
+
+/// An origin whose pool reclaims idle groups after [`cache::DEFAULT_EXPIRY`], as a relay's does.
+fn expiring_origin(hop: u64) -> origin::Producer {
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+	config.proxy = true;
+	let (origin, driver) = origin::Producer::new(config);
+	spawn(driver);
+	origin
+}
+
+/// Behind a relay whose copy a holder warmed from the oldest group, a reader joining long after
+/// both the publisher and the relay reclaimed the oldest groups, and the relay forgot the skip
+/// below the first, still moves past key 0: its relay answers the keys under the feed's start
+/// with what its fill learns of them, rather than waiting on a live feed that never delivers
+/// there.
+#[kio::test]
+async fn a_late_oldest_reader_moves_past_history_both_hops_reclaimed() {
+	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let publisher = expiring_origin(1);
+	let relay = expiring_origin(2);
+	let link = peer(version, &publisher, &relay).await;
+
+	let route = publisher.route("agent", origin::RouteOptions::hidden()).unwrap();
+	let info = track::Info::default()
+		.with_timescale(Timescale::MILLI)
+		.with_max_age(None);
+	let mut source = route.broadcast().create_track("text", info).unwrap();
+	route.announce().unwrap();
+	let writer = schedule::spawn(async move {
+		let mut key = KEY;
+		loop {
+			write(&mut source, key);
+			key += 1000;
+			kio::clock::sleep(Duration::from_secs(1)).await;
+		}
+	});
+
+	let oldest = || Subscription::default().with_ranges([Range::from(Start::Oldest).with_order(Order::Ascending)]);
+	let (holder_at, holder_pair) = client(version, &relay).await;
+	let remote = holder_at.consume().follow("agent", None).unwrap().available().await;
+	let remote = remote.unwrap().expect("the broadcast resolves");
+	let mut held = remote
+		.track("text")
+		.unwrap()
+		.subscribe(oldest())
+		.await
+		.unwrap()
+		.ordered();
+	let holder = schedule::spawn(async move { while let Ok(Some(_)) = held.next_item().await {} });
+	// Long past both pools' idle window, and the relay's for the drops it holds.
+	kio::clock::sleep(cache::DEFAULT_EXPIRY * 4).await;
+
+	let (reader_at, reader_pair) = client(version, &relay).await;
+	let items = kio::clock::timeout(TIMEOUT, async {
+		let remote = reader_at.consume().follow("agent", None).unwrap().available().await;
+		let remote = remote.unwrap().expect("the broadcast resolves");
+		let mut ordered = remote
+			.track("text")
+			.unwrap()
+			.subscribe(oldest())
+			.await
+			.unwrap()
+			.ordered();
+		let mut items = Vec::new();
+		for _ in 0..2 {
+			items.push(match ordered.next_item().await.unwrap() {
+				Some(Item::Group(group)) => format!("group above KEY: {}", group.start > KEY),
+				Some(Item::Gap { range, .. }) => format!("gap from {} past KEY: {}", range.start, range.end > KEY),
+				Some(_) => "another item".to_string(),
+				None => "end".to_string(),
+			});
+		}
+		items
+	})
+	.await
+	.expect("the reader moves past the reclaimed history");
+	assert_eq!(items, ["gap from 0 past KEY: true", "group above KEY: true"]);
+	writer.abort();
+	holder.abort();
+	drop((link, holder_pair, reader_pair));
+}
