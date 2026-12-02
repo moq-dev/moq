@@ -17,9 +17,9 @@ fn presence(registry: &Registry) -> Presence {
 
 async fn wire_sources(io_uring: bool) {
 	// Process-wide: another test in this binary may have installed it first.
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 	let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -33,7 +33,7 @@ async fn wire_sources(io_uring: bool) {
 	std::fs::write(&cert_path, cert.pem()).unwrap();
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.unwrap();
 	let mut config = Config::default();
@@ -54,7 +54,7 @@ async fn wire_sources(io_uring: bool) {
 		config.runtime.io_uring = true;
 	}
 	let relay = Relay::load(config).await.unwrap().with_signals(false);
-	let addr = relay.addr().unwrap();
+	let addr = relay.quic_addr().unwrap();
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
 	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
@@ -80,7 +80,7 @@ async fn wire_sources(io_uring: bool) {
 		// A closed session's final count stays in the row, so each must add to what's there.
 		let base = presence(&registry);
 		let url: url::Url = format!("{scheme}://{addr}/wire").parse().unwrap();
-		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+		let connection = kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 			.await
 			.unwrap()
 			.unwrap();

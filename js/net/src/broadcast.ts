@@ -9,10 +9,11 @@ import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type * as Identity from "./identity.ts";
-import { hooks } from "./internal.ts";
+import { holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
+import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { untilAborted } from "./util/abort.ts";
 import { checkName } from "./util/utf8.ts";
@@ -106,7 +107,7 @@ function createDatagrams(
 	} else {
 		const existing = state.datagrams.get(name);
 		if (existing?.closed.peek() === undefined && existing) return undefined;
-		producer = new datagram.Producer(name).accept(info);
+		producer = new datagram.Producer(name, info);
 		state.datagrams.set(name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
@@ -125,7 +126,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
-	const producer = new datagram.Producer(name);
+	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
 		producer.abort(new NotFound(`datagram track ${name}`));
@@ -322,9 +323,9 @@ async function resolveTrackInfo(
 }
 
 // The newest frame cached for `name`, without subscribing: undefined when nobody serves it yet.
-function largest(state: BroadcastState, name: string, meta = false): track.Position | undefined {
+function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale): track.Position | undefined {
 	const producer = lookup(state, name, meta && state.meta);
-	return producer && hooks.cachedLargest(producer);
+	return producer && hooks.cachedLargest(producer, timescale);
 }
 
 // Fetch one group as a one-range subscription: the cached group at once, or else one the track's
@@ -341,17 +342,9 @@ async function fetchGroup(
 	meta = false,
 ): Promise<GroupConsumer> {
 	options.signal?.throwIfAborted();
-	const subscriber = subscribe(
-		state,
-		name,
-		{
-			...track.Subscription.default(),
-			priority: options.priority,
-			ranges: [{ start: key, end: key }],
-			placed: new Map([[0, key]]),
-		},
-		meta,
-	);
+	const range: track.Range = { start: key, end: key };
+	if (options.priority !== undefined) range.priority = options.priority;
+	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
 	// The lite publisher serving a FETCH from a later frame takes a copy holding that frame on.
 	hooks.fetchFrom(subscriber, (options as FetchFrom).frameStart);
 	try {
@@ -377,9 +370,13 @@ async function fetchGroup(
 					).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
+					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
+					// the group, so a caller may ask again or elsewhere.
+					if (recv.failed && recv.reason === "drop")
+						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
-					throw recv.error;
+					throw holeError(recv);
 				case "error":
 					throw recv.error;
 				case "done":
@@ -467,13 +464,15 @@ export class Producer {
 	constructor() {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
-			largest: (name) => largest(this.#state, name),
+			largest: (name, timescale) => largest(this.#state, name, false, timescale),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => listTracks(this.#state.listing, owner),
@@ -635,13 +634,15 @@ export class Consumer {
 		this.#state.consumers++;
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
-			largest: (name) => largest(this.#state, name),
+			largest: (name, timescale) => largest(this.#state, name, false, timescale),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => this.#tracks(owner),

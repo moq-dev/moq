@@ -7,7 +7,7 @@ use bytes::Bytes;
 use hang::catalog::{AudioConfig, Container as CatalogContainer, VideoCodec, VideoConfig};
 use moq_net::Timestamp;
 
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::codec::av1;
 use crate::container::Frame;
 use crate::container::source::{
@@ -54,7 +54,7 @@ enum Kind {
 /// group has been [`read`](Self::read) to resolve the missing fields from a keyframe.
 pub struct Muxer {
 	kind: Kind,
-	container: HangContainer,
+	container: HangWire,
 	transform: Option<VideoTransform>,
 	/// Resolved codec config record: the catalog `description`, or synthesized by the
 	/// transform from in-band parameter sets.
@@ -290,7 +290,7 @@ impl Muxer {
 				});
 				traks.push(trak);
 			}
-			CatalogContainer::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+			other => return Err(crate::Error::unsupported_container(other)),
 		}
 
 		Ok(Some(super::encode_init(ftyp, traks, trexs)?))
@@ -364,6 +364,7 @@ mod tests {
 	fn frame(micros: u64, keyframe: bool) -> Frame {
 		Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe,
 			duration: None,
@@ -379,7 +380,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -421,7 +422,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Video));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(10_066_000).unwrap())).unwrap();
@@ -444,10 +445,11 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,
+				decode: None,
 				// Key frame tag, start code, and 320x240 geometry.
 				payload: Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
 				keyframe: true,
@@ -606,6 +608,7 @@ mod tests {
 		let opus = Muxer::audio(&AudioConfig::new(AudioCodec::Opus, 48_000, 2)).unwrap();
 		let packet = Frame {
 			timestamp: at(3_980_500),
+			decode: None,
 			payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
 			keyframe: true,
 			duration: None,
@@ -644,6 +647,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -657,6 +661,7 @@ mod tests {
 		let muxer = video_muxer();
 		let input = [0, 33_333, 66_667].map(|micros| Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: micros == 0,
 			duration: None,
@@ -679,6 +684,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -697,6 +703,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -727,6 +734,7 @@ mod tests {
 		// One 30 fps frame period is 3000 ticks at 90 kHz.
 		let frame = Frame {
 			timestamp: Timestamp::from_scale(3_000, 90_000).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(Timestamp::from_scale(3_000, 90_000).unwrap()),
@@ -746,6 +754,7 @@ mod tests {
 		let muxer = video_muxer().with_timescale(timescale).unwrap();
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,

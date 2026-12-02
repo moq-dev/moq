@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, Once, Signal } from "@moq/signals";
-import { nextMedia, subscribeMedia } from "./media";
+import { nextMedia, subscribeMedia } from "./media.ts";
 
 const flush = () => yieldNow();
 
@@ -34,32 +34,34 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	const effect = new Effect();
 
 	subscribeMedia(effect, { broadcast, track: "media", priority, delay });
-	// A live join its min delay behind the live edge, under its max.
-	const live = (max: number) => [{ start: { live: { min: Duration.millis(100), max: Duration.millis(max) } } }];
-	expect(initial).toEqual({ priority: 7, ranges: live(250) });
+	// A live join its min delay behind the live edge, under its max, at the media's priority.
+	const live = (max: number, priority = 7) => [
+		{ start: { live: { min: Duration.millis(100), max: Duration.millis(max) } }, priority },
+	];
+	expect(initial).toEqual({ ranges: live(250) });
 
 	delay.set({ min: Duration.millis(100), max: Duration.millis(500) });
 	await flush();
-	expect(updates.at(-1)).toEqual({ priority: 7, ranges: live(500) });
+	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	// A new min moves no join: the range resolves once, and placing it anew would skip media
 	// buffered behind the new start.
 	delay.set({ min: Duration.millis(300), max: Duration.millis(500) });
 	await flush();
-	expect(updates.at(-1)).toEqual({ priority: 7, ranges: live(500) });
+	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	priority.set(-3);
 	await flush();
-	expect(updates.at(-1)).toEqual({ priority: -3, ranges: live(500) });
+	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
 
 	effect.close();
 });
 
 for (const end of [
-	new Moq.Error.Stream(Moq.StreamCode.Cancel),
-	new Moq.Error.Stream(Moq.StreamCode.Internal),
-	new Moq.Error.Stream(Moq.StreamCode(1234)),
-	new Moq.Error.Session(Moq.SessionCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
+	new Moq.Errors.Stream(Moq.StreamCode.Internal),
+	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
@@ -68,7 +70,7 @@ for (const end of [
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
 			track.abort(end);
-			if (end instanceof Moq.Error.Stream) expect(await pending).toBeUndefined();
+			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();

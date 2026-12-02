@@ -3,16 +3,16 @@ import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Order } from "../order";
-import type { StreamTrack } from "./types";
+import { Order } from "../order.ts";
+import type { StreamTrack } from "./types.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };
 
 mock.module("./capture-worker.ts?worklet", () => ({ default: async () => "blob:fake-worker" }));
-const { Capture } = await import("./capture");
-const { Encoder } = await import("./encoder");
-const { Renderer } = await import("../preview");
+const { Capture } = await import("./capture.ts");
+const { Encoder } = await import("./encoder.ts");
+const { Renderer } = await import("../preview.ts");
 
 /** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
@@ -505,7 +505,7 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 
@@ -619,7 +619,7 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 

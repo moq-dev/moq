@@ -18,13 +18,13 @@
 //! unopinionated about auth: the embedder (e.g. a relay verifying the stream key
 //! as a JWT) owns that policy.
 //!
-//! RTMPS (RTMP over TLS): [`Server::with_tls`] makes the listener terminate TLS
-//! before the RTMP handshake for any client that opens with a ClientHello, so
-//! `rtmps://` and `rtmp://` clients share one port with no other change.
-//! [`Server::with_plaintext`] can refuse the plaintext ones.
+//! RTMPS (RTMP over TLS): [`Server::with_tls`] with [`Tls::Optional`] makes the
+//! listener terminate TLS before the RTMP handshake for any client that opens with
+//! a ClientHello, so `rtmps://` and `rtmp://` clients share one port with no other
+//! change; [`Tls::Required`] refuses the plaintext ones.
 //! If you'd rather own the transport (custom TLS, a non-TCP socket, a test
 //! pipe), accept the connection and complete any handshake yourself, then hand
-//! the established stream to [`accept_stream`]; everything here is generic over
+//! the established stream to [`Request::handshake`]; everything here is generic over
 //! the [`Stream`] trait.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -34,16 +34,16 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::rml::amf0::Amf0Value;
-use crate::rml::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use crate::rml::sessions::{
-	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
-};
-use crate::rml::time::RtmpTimestamp;
 use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
+use kodecs_rtmp::amf0::Amf0Value;
+use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::sessions::{
+	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+};
+use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_mux::select;
@@ -167,7 +167,7 @@ fn advertised_connect_properties() -> HashMap<String, Amf0Value> {
 ///
 /// A plaintext [`tokio::net::TcpStream`] for `rtmp://`, or a TLS stream you've
 /// accepted for `rtmps://`. Implemented for every
-/// `AsyncRead + AsyncWrite + Unpin + Send`, so [`accept_stream`] and
+/// `AsyncRead + AsyncWrite + Unpin + Send`, so [`Request::handshake`] and
 /// [`Request`] work over whatever transport you bring.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
@@ -176,10 +176,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 /// plaintext RTMP, or RTMPS over TLS.
 ///
 /// This is the stream type behind a [`Server`]-produced [`Request`] (hence
-/// `Request<Conn>`). Bring-your-own-transport callers using [`accept_stream`]
+/// `Request<Conn>`). Bring-your-own-transport callers using [`Request::handshake`]
 /// keep their own stream type instead.
-#[non_exhaustive]
-pub enum Conn {
+pub struct Conn(pub(crate) Transport);
+
+/// What carries a [`Conn`].
+pub(crate) enum Transport {
 	/// A plaintext TCP connection (`rtmp://`).
 	Plain(TcpStream),
 
@@ -191,32 +193,32 @@ pub enum Conn {
 
 impl AsyncRead for Conn {
 	fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			Conn::Plain(s) => Pin::new(s).poll_read(cx, buf),
-			Conn::Tls(s) => Pin::new(s).poll_read(cx, buf),
+		match &mut self.get_mut().0 {
+			Transport::Plain(s) => Pin::new(s).poll_read(cx, buf),
+			Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
 		}
 	}
 }
 
 impl AsyncWrite for Conn {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		match self.get_mut() {
-			Conn::Plain(s) => Pin::new(s).poll_write(cx, buf),
-			Conn::Tls(s) => Pin::new(s).poll_write(cx, buf),
+		match &mut self.get_mut().0 {
+			Transport::Plain(s) => Pin::new(s).poll_write(cx, buf),
+			Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
 		}
 	}
 
 	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			Conn::Plain(s) => Pin::new(s).poll_flush(cx),
-			Conn::Tls(s) => Pin::new(s).poll_flush(cx),
+		match &mut self.get_mut().0 {
+			Transport::Plain(s) => Pin::new(s).poll_flush(cx),
+			Transport::Tls(s) => Pin::new(s).poll_flush(cx),
 		}
 	}
 
 	fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			Conn::Plain(s) => Pin::new(s).poll_shutdown(cx),
-			Conn::Tls(s) => Pin::new(s).poll_shutdown(cx),
+		match &mut self.get_mut().0 {
+			Transport::Plain(s) => Pin::new(s).poll_shutdown(cx),
+			Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
 		}
 	}
 }
@@ -227,9 +229,24 @@ impl AsyncWrite for Conn {
 const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// Which connections a [`Server`] serves: plaintext `rtmp://`, `rtmps://`, or both on one port.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub enum Tls {
+	/// Plaintext `rtmp://` only.
+	#[default]
+	Off,
+	/// `rtmps://` with this config alongside plaintext `rtmp://`, told apart by the
+	/// client's first byte.
+	Optional(std::sync::Arc<rustls::ServerConfig>),
+	/// `rtmps://` only, so stream keys never cross the network unencrypted: a client
+	/// that does not open with a TLS ClientHello is dropped at its first byte.
+	Required(std::sync::Arc<rustls::ServerConfig>),
+}
+
 /// An RTMP server that yields each connection's pending request as a [`Request`].
 ///
-/// Build it with [`bind`](Self::bind), optionally enable RTMPS with `with_tls`,
+/// Build it with [`bind`](Self::bind), optionally enable RTMPS with [`with_tls`](Self::with_tls),
 /// then loop on [`accept`](Self::accept). The
 /// handshake and the connect exchange happen inside `accept`, so a [`Request`] is
 /// only produced once a client actually wants to publish or play.
@@ -263,7 +280,6 @@ pub struct Server {
 impl Server {
 	/// Bind an RTMP listener on `addr` (RTMP's well-known port is 1935).
 	pub async fn bind(addr: SocketAddr) -> Result<Self> {
-		moq_crypto::cpu::check()?;
 		let listener = TcpListener::bind(addr).await?;
 
 		Ok(Self {
@@ -278,35 +294,16 @@ impl Server {
 		})
 	}
 
-	/// Serve RTMPS (`rtmps://`) alongside plaintext RTMP on this one port: a
-	/// connection that opens with a TLS ClientHello is TLS-terminated, any other is
-	/// served as plaintext unless [`with_plaintext`](Self::with_plaintext) refuses it.
-	/// Pass a `rustls::ServerConfig` (e.g. from
-	/// `moq_tokio::tls::Listen::server_config` with an empty ALPN list), or
-	/// `None` to serve plaintext only.
-	pub fn with_tls(mut self, tls: impl Into<Option<std::sync::Arc<rustls::ServerConfig>>>) -> Self {
-		self.tls = tls.into().map(tokio_rustls::TlsAcceptor::from);
+	/// Serve RTMPS (`rtmps://`) on this port as `tls` says. The default, [`Tls::Off`],
+	/// serves plaintext only. The config usually comes from
+	/// `moq_tokio::tls::Listen::server_config` with an empty ALPN list.
+	pub fn with_tls(mut self, tls: Tls) -> Self {
+		(self.tls, self.plaintext) = match tls {
+			Tls::Off => (None, true),
+			Tls::Optional(config) => (Some(config.into()), true),
+			Tls::Required(config) => (Some(config.into()), false),
+		};
 		self
-	}
-
-	/// Whether to accept plaintext `rtmp://` (the default). Pass `false` to refuse it and
-	/// serve `rtmps://` only, so stream keys never cross the network unencrypted: a
-	/// client that does not open with a TLS ClientHello is dropped at its first byte.
-	/// That needs `with_tls`, or [`accept`](Self::accept) refuses to run.
-	pub fn with_plaintext(mut self, allow: bool) -> Self {
-		self.plaintext = allow;
-		self
-	}
-
-	/// Refuse a server that would accept no connection at all: plaintext turned off with
-	/// no TLS to serve instead.
-	pub(crate) fn check(&self) -> Result<()> {
-		if !self.plaintext && self.tls.is_none() {
-			return Err(crate::Error::Session(
-				"plaintext RTMP is refused but no TLS config is set, so no client could connect".to_string(),
-			));
-		}
-		Ok(())
 	}
 
 	/// The local address the listener is bound to.
@@ -318,15 +315,9 @@ impl Server {
 	///
 	/// New connections are accepted and handshaked concurrently; this returns the
 	/// next one to reach its `publish` or `play` command. Connections that close or
-	/// error before either are dropped without surfacing here. Returns `None` only
-	/// if the listener itself stops (it currently never does) or the server refuses
-	/// plaintext without TLS, which is logged as an error.
-	pub async fn accept(&mut self) -> Option<Request<Conn>> {
-		if let Err(err) = self.check() {
-			tracing::error!(%err, "RTMP server misconfigured; not accepting connections");
-			return None;
-		}
-
+	/// error before either are dropped without surfacing here, and a failed accept
+	/// backs off and retries, so this only ever resolves to a request.
+	pub async fn accept(&mut self) -> Request<Conn> {
 		loop {
 			// Copied out so the timer arm below doesn't borrow `self` alongside the other two.
 			let retry = self.accept_retry;
@@ -338,7 +329,7 @@ impl Server {
 				Some((id, maybe)) = self.pending.next(), if !self.pending.is_empty() => {
 					self.pending_order.remove(&id);
 					if let Some(request) = maybe {
-						return Some(request);
+						return request;
 					}
 				}
 				// A failed accept's backoff elapsed: start asking the listener again.
@@ -366,18 +357,18 @@ impl Server {
 								// budget, so a client that stalls either is dropped.
 								let outcome = kio::clock::timeout(REQUEST_TIMEOUT, async move {
 									let conn = match tls {
-										Some(acceptor) if starts_tls(&stream).await? => Conn::Tls(Box::new(
+										Some(acceptor) if starts_tls(&stream).await? => Conn(Transport::Tls(Box::new(
 											kio::clock::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
 												.await
 												.map_err(|_| anyhow::anyhow!("RTMPS handshake timed out"))?
 												.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?
 												.into(),
-										)),
+										))),
 										_ if !plaintext => {
 											tracing::warn!(%peer, "refusing plaintext RTMP: this listener requires TLS (rtmps://)");
 											return Ok(None);
 										}
-										_ => Conn::Plain(stream),
+										_ => Conn(Transport::Plain(stream)),
 									};
 									accept_until_request(conn, peer).await
 								})
@@ -449,7 +440,7 @@ async fn sleep_until(at: Option<kio::clock::Instant>) {
 /// pinning a broadcast forever.
 ///
 /// [`Server`] applies this to every socket it accepts. Call it yourself when you own
-/// the listener and hand the stream to [`accept_stream`]: the keepalive is the ONLY
+/// the listener and hand the stream to [`Request::handshake`]: the keepalive is the ONLY
 /// thing bounding a play session whose viewer vanished without a FIN while its
 /// broadcast was quiet. A media timeout covers the publish direction, but
 /// nothing reads or writes on a silent play socket, so it would otherwise live until
@@ -470,31 +461,16 @@ pub fn configure_socket(stream: &TcpStream, peer: SocketAddr) {
 	}
 }
 
-/// Run the RTMP handshake and connect exchange on an already-established byte
-/// stream, yielding the pending publish or play as a [`Request`].
-///
-/// The bring-your-own-transport entry point: accept the connection (and, for
-/// `rtmps://`, complete the TLS handshake) yourself, then hand the stream here.
-/// `peer` is the remote address, used for logging and [`Request::peer`].
-///
-/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
-/// `play`. The handshake must finish in five seconds; wrap the call in
-/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
-pub async fn accept_stream<S: Stream>(stream: S, peer: SocketAddr) -> Result<Option<Request<S>>> {
-	moq_crypto::cpu::check()?;
-	Ok(accept_until_request(stream, peer).await?)
-}
-
 /// What an accepted RTMP connection wants: to contribute media ([`Publish`]) or
 /// to view it ([`Play`]).
 ///
-/// Yielded by [`Server::accept`] / [`accept_stream`] once the client issues its
+/// Yielded by [`Server::accept`] / [`Request::handshake`] once the client issues its
 /// `publish` or `play` command. Inspect [`app`](Self::app) /
 /// [`stream_key`](Self::stream_key), then match to authorize the right
 /// direction. Dropping it without accepting or rejecting closes the connection.
 ///
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
-/// your own transport when built via [`accept_stream`].
+/// your own transport when built via [`Request::handshake`].
 #[non_exhaustive]
 pub enum Request<S = Conn> {
 	/// A client pushing media in (OBS, ffmpeg). Ingest it with [`Publish::accept`].
@@ -504,6 +480,21 @@ pub enum Request<S = Conn> {
 }
 
 impl<S: Stream> Request<S> {
+	/// Run the RTMP handshake and connect exchange on an already-established byte
+	/// stream, yielding the pending publish or play.
+	///
+	/// The bring-your-own-transport entry point: accept the connection (and, for
+	/// `rtmps://`, complete the TLS handshake) yourself, then hand the stream here.
+	/// When it is a `TcpStream`, call [`configure_socket`] on it first, as [`Server`]
+	/// does. `peer` is the remote address, used for logging and [`Request::peer`].
+	///
+	/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
+	/// `play`. The handshake must finish in five seconds; wrap the call in
+	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
+	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
+		Ok(accept_until_request(stream, peer).await?)
+	}
+
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
 	pub fn app(&self) -> &str {
 		match self {
@@ -546,11 +537,11 @@ impl<S: Stream> Request<S> {
 /// connection.
 ///
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
-/// your own transport when built via [`accept_stream`].
+/// your own transport when built via [`Request::handshake`].
 pub struct Publish<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `rml_rtmp` request id for the pending publish, replied to on accept/reject.
+	/// The `kodecs-rtmp` request id for the pending publish, replied to on accept/reject.
 	request_id: u32,
 	/// Session results produced alongside the publish command, processed once the
 	/// publish is accepted.
@@ -611,17 +602,12 @@ impl<S: Stream> Publish<S> {
 		let mut publisher = match Publisher::new(origin, path.as_str(), ingest.catalog()) {
 			Ok(publisher) => publisher,
 			Err(err) => {
-				tracing::warn!(peer = %self.peer, %path, %err, "rejecting RTMP publish: broadcast unavailable");
-				let results = self
-					.session
-					.reject_request(self.request_id, "NetStream.Publish.Denied", "broadcast unavailable")
-					.map_err(|e| anyhow::anyhow!("rtmp reject publish: {e:?}"))?;
-				for result in self.work.drain(..).chain(results) {
-					if let ServerSessionResult::OutboundResponse(packet) = result {
-						self.stream.write_all(&packet.bytes).await?;
-					}
+				// Best effort, so a publisher that hung up does not hide why it was refused.
+				let peer = self.peer;
+				if let Err(reject) = self.reject("broadcast unavailable").await {
+					tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection");
 				}
-				return Ok(());
+				return Err(err);
 			}
 		};
 
@@ -648,20 +634,12 @@ impl<S: Stream> Publish<S> {
 			// arrives after the end still gets the tail. The encoder is done, so hang up first.
 			Ok(End::Unpublished) => {
 				drop(self.stream);
-				match publisher.finish(ingest.linger) {
-					Ok(linger) => {
-						tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
-						linger.wait().await;
-					}
-					Err(err) => tracing::debug!(%peer, %err, "error finishing RTMP publish"),
-				}
+				let linger = publisher.finish(ingest.linger)?;
+				tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
+				linger.wait().await;
 			}
 			// The connection dropped without unpublishing: flush, then close at once.
-			Ok(End::Disconnected) => {
-				if let Err(err) = publisher.close() {
-					tracing::debug!(%peer, %err, "error closing RTMP publish");
-				}
-			}
+			Ok(End::Disconnected) => publisher.close()?,
 			// The pump failed (e.g. the client went silent): abort with the real cause so
 			// subscribers see it instead of a bare drop's Error::Dropped.
 			Err(err) => {
@@ -699,11 +677,11 @@ impl<S: Stream> Publish<S> {
 /// Dropping it without either closes the connection.
 ///
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
-/// your own transport when built via [`accept_stream`].
+/// your own transport when built via [`Request::handshake`].
 pub struct Play<S = Conn> {
 	stream: S,
 	session: ServerSession,
-	/// The `rml_rtmp` request id for the pending play, replied to on accept/reject.
+	/// The `kodecs-rtmp` request id for the pending play, replied to on accept/reject.
 	request_id: u32,
 	/// The RTMP message stream id to address outbound media at (from the `play`).
 	stream_id: u32,
@@ -755,9 +733,13 @@ impl<S: Stream> Play<S> {
 			broadcast: path,
 			delay,
 		} = export;
-		let Ok(mut following) = origin.follow(&path, None) else {
-			tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
-			return self.reject("stream not found").await;
+		// The player hears "stream not found" whatever the cause; the caller gets the cause.
+		let mut following = match origin.follow(&path, None) {
+			Ok(following) => following,
+			Err(err) => {
+				tracing::debug!(peer = %self.peer, %path, %err, "play broadcast unavailable");
+				return self.refuse("stream not found", err.into()).await;
+			}
 		};
 		// Wait for the broadcast before telling the client playback started. Feed the
 		// client's bytes through the session (not discard them) so its deserializer
@@ -774,14 +756,26 @@ impl<S: Stream> Play<S> {
 					Ok(resolved) => resolved,
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play broadcast resolve timed out");
-						return self.reject("stream not found").await;
+						return self.refuse("stream not found", moq_net::Error::Timeout.into()).await;
 					}
 				}
 			}
 		};
-		let Ok(Some(broadcast)) = broadcast else {
-			tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
-			return self.reject("stream not found").await;
+		let broadcast = match broadcast {
+			Ok(Some(broadcast)) => broadcast,
+			Ok(None) => {
+				tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
+				return self
+					.refuse(
+						"stream not found",
+						moq_net::Error::Stream(moq_net::StreamError::NotFound).into(),
+					)
+					.await;
+			}
+			Err(err) => {
+				tracing::debug!(peer = %self.peer, %path, %err, "play broadcast unavailable");
+				return self.refuse("stream not found", err.into()).await;
+			}
 		};
 
 		// Resolve the catalog and reject the play up front if the client can't handle its
@@ -798,15 +792,15 @@ impl<S: Stream> Play<S> {
 			}
 			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, CatalogStream::next(&mut check)) => {
 				match catalog {
-					Ok(Ok(Some(catalog))) => catalog,
+					Ok(Ok(Some(catalog))) => catalog.value,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
-						return self.reject("stream not available").await;
+						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
 					Ok(Err(e)) => return Err(anyhow::anyhow!("play catalog: {e}").into()),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog resolve timed out");
-						return self.reject("stream not available").await;
+						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
 					}
 				}
 			}
@@ -816,7 +810,7 @@ impl<S: Stream> Play<S> {
 			Ok(select) => select,
 			Err(reason) => {
 				tracing::debug!(peer = %self.peer, %path, %reason, "rejecting RTMP play: unsupported client capabilities");
-				return self.reject(&reason).await;
+				return self.refuse(&reason.clone(), crate::Error::Unsupported(reason)).await;
 			}
 		};
 
@@ -849,12 +843,12 @@ impl<S: Stream> Play<S> {
 					Ok(Ok(Some(chunk))) => chunk,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play broadcast ended before FLV header");
-						return self.reject("stream not available").await;
+						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
 					Ok(Err(e)) => return Err(e.into()),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play FLV header resolve timed out");
-						return self.reject("stream not available").await;
+						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
 					}
 				}
 			}
@@ -893,6 +887,17 @@ impl<S: Stream> Play<S> {
 
 		tracing::debug!(peer = %self.peer, %path, "rtmp play ended");
 		result
+	}
+
+	/// Reject the play with `reason`, then fail with `err`: what [`accept`](Self::accept)
+	/// returns when it cannot serve. The rejection is best effort, since a player that hung
+	/// up must not hide why it was refused.
+	async fn refuse(self, reason: &str, err: crate::Error) -> Result<()> {
+		let peer = self.peer;
+		if let Err(reject) = self.reject(reason).await {
+			tracing::debug!(%peer, %reject, "failed to send the RTMP play rejection");
+		}
+		Err(err)
 	}
 
 	/// Reject the play, sending `reason` back to the client as the
@@ -1521,7 +1526,7 @@ struct Publisher {
 impl Publisher {
 	/// Open a broadcast at `path` under a fresh identity and prime the importer with
 	/// the FLV file header, so subsequent tags decode against an initialized demuxer.
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> anyhow::Result<Self> {
+	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
 		let route = origin.route(path, moq_net::origin::RouteOptions::default())?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
@@ -1544,7 +1549,7 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
-	fn finish(self, linger: Duration) -> anyhow::Result<moq_mux::Linger<impl Sized>> {
+	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
 		let Self {
 			importer,
 			mut catalog,
@@ -1563,7 +1568,7 @@ impl Publisher {
 
 	/// Flush any buffered media, finish the catalog, close out the broadcast's open groups, and end
 	/// the broadcast so the origin unannounces it immediately.
-	fn close(mut self) -> anyhow::Result<()> {
+	fn close(mut self) -> crate::Result<()> {
 		// Held until the broadcast closes, so the route retracts before the tracks drop.
 		let _importer = self.importer.finish()?;
 		self.catalog.finish()?;
@@ -1591,7 +1596,7 @@ mod tests {
 	async fn a_silent_peer_cannot_hold_a_handshake() {
 		let (_client, server) = tokio::io::duplex(4096);
 		let start = kio::clock::Instant::now();
-		let result = accept_stream(server, "127.0.0.1:1935".parse().unwrap()).await;
+		let result = Request::handshake(server, "127.0.0.1:1935".parse().unwrap()).await;
 		assert!(result.is_err());
 		assert_eq!(start.elapsed(), HANDSHAKE_TIMEOUT);
 	}
@@ -1617,15 +1622,15 @@ mod tests {
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
-		publisher.abort(moq_net::Error::Cancel);
+		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
 	/// them, stalls on its own TCP window instead of growing the queue of owed replies.
 	#[tokio::test(start_paused = true)]
 	async fn a_flooding_viewer_cannot_grow_the_pre_play_queue() {
-		use crate::rml::chunk_io::ChunkSerializer;
-		use crate::rml::messages::RtmpMessage;
+		use kodecs_rtmp::chunk_io::ChunkSerializer;
+		use kodecs_rtmp::messages::RtmpMessage;
 
 		let (mut stream, mut viewer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
@@ -1697,7 +1702,7 @@ mod tests {
 		let client = tokio::spawn(async move {
 			run_client(TcpStream::connect(addr).await.unwrap(), ClientMode::Publish).await;
 		});
-		let request = server.accept().await.unwrap();
+		let request = server.accept().await;
 		assert!(matches!(request, Request::Publish(_)));
 		assert_eq!(server.pending_order.len(), MAX_PENDING_REQUESTS - 1);
 		assert_eq!(*server.pending_order.first_key_value().unwrap().0, 1);
@@ -1742,7 +1747,7 @@ mod tests {
 			"127.0.0.1:1935".parse().unwrap(),
 		)
 		.await;
-		publisher.abort(moq_net::Error::Cancel);
+		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		assert!(result.is_err(), "a restarted timestamp domain kept publishing");
 	}
 
@@ -1757,7 +1762,7 @@ mod tests {
 			ServerSessionEvent::StreamMetadataChanged {
 				app_name: "live".into(),
 				stream_key: "metadata".into(),
-				metadata: crate::rml::sessions::StreamMetadata::new(),
+				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
 			},
 		)]);
 		// A custom script message goes through the session's own parser.
@@ -1797,7 +1802,7 @@ mod tests {
 		});
 	}
 
-	use crate::rml::sessions::{
+	use kodecs_rtmp::sessions::{
 		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
 	};
 
@@ -1919,7 +1924,7 @@ mod tests {
 	/// Accept the publish arriving on `stream` into `origin` at `live/cam0`, lingering for `linger`.
 	async fn accept_publish(stream: tokio::io::DuplexStream, origin: origin::Producer, linger: Duration) {
 		let peer = "127.0.0.1:1935".parse().unwrap();
-		let Some(Request::Publish(publish)) = accept_stream(stream, peer).await.unwrap() else {
+		let Some(Request::Publish(publish)) = Request::handshake(stream, peer).await.unwrap() else {
 			panic!("expected a publish request");
 		};
 		let mut ingest = moq_mux::Ingest::default();
@@ -2171,28 +2176,22 @@ mod tests {
 	}
 
 	async fn play_client_first_status<S: Stream>(mut stream: S, caps_ex: u32, fourccs: &[&[u8; 4]]) -> Option<String> {
-		fn raw_status(deserializer: &mut crate::rml::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
+		fn raw_status(deserializer: &mut kodecs_rtmp::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
 			let mut input = bytes;
 			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
 				input = &[];
-				match payload.to_rtmp_message() {
-					Ok(crate::rml::messages::RtmpMessage::SetChunkSize { size }) => {
-						deserializer.set_max_chunk_size(size as usize).unwrap();
-					}
-					Ok(crate::rml::messages::RtmpMessage::Amf0Command {
-						command_name,
-						additional_arguments,
-						..
-					}) if command_name == "onStatus" || command_name == "_error" => {
-						let Some(Amf0Value::Object(properties)) = additional_arguments.first() else {
-							continue;
-						};
-						let Some(Amf0Value::Utf8String(code)) = properties.get("code") else {
-							continue;
-						};
-						return Some(code.clone());
-					}
-					_ => {}
+				if let Ok(kodecs_rtmp::messages::RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
+					deserializer.set_max_chunk_size(size as usize).unwrap();
+				}
+				// AMF0 reads through the borrowed views, as the gateway's own sessions do.
+				if let Ok(Some(kodecs_rtmp::messages::Amf0Message::Command {
+					name, mut arguments, ..
+				})) = payload.amf0()
+					&& (name == "onStatus" || name == "_error")
+					&& let Some(kodecs_rtmp::amf0::Value::Object(properties)) = arguments.next()
+					&& let Some(kodecs_rtmp::amf0::Value::Utf8String(code)) = properties.get("code")
+				{
+					return Some(code.to_owned());
 				}
 			}
 			None
@@ -2226,7 +2225,7 @@ mod tests {
 
 		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
-		let mut deserializer = crate::rml::chunk_io::ChunkDeserializer::new();
+		let mut deserializer = kodecs_rtmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {
 			return Some(code);
 		}
@@ -2344,7 +2343,7 @@ mod tests {
 
 		// Serve the first (play) request against the populated origin.
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			let Request::Play(play) = request else {
 				panic!("expected a play request");
 			};
@@ -2419,7 +2418,7 @@ mod tests {
 		let addr = server.local_addr().unwrap();
 		let play_origin = consumer.clone();
 		let played = tokio::spawn(async move {
-			let Some(Request::Play(play)) = server.accept().await else {
+			let Request::Play(play) = server.accept().await else {
 				panic!("expected a play request");
 			};
 			play.accept(Export::new(&play_origin, moq_net::Path::from_static("live/cam0")))
@@ -2491,13 +2490,14 @@ mod tests {
 		let consumer = origin.consume();
 
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			let Request::Play(play) = request else {
 				panic!("expected a play request");
 			};
+			// The refusal reaches the viewer and the caller both.
 			play.accept(Export::new(&consumer, moq_net::Path::from_static("live/cam0")))
 				.await
-				.unwrap();
+				.unwrap_err();
 		});
 
 		let stream = TcpStream::connect(addr).await.unwrap();
@@ -2786,7 +2786,7 @@ mod tests {
 		let consumer = origin.consume();
 
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			let Request::Play(play) = request else {
 				panic!("expected a play request");
 			};
@@ -2841,7 +2841,7 @@ mod tests {
 		let client = tokio::spawn(async move {
 			run_client(stream, ClientMode::Play).await;
 		});
-		let request = server.accept().await.expect("a request");
+		let request = server.accept().await;
 		let Request::Play(play) = request else {
 			panic!("expected a play request");
 		};
@@ -2850,7 +2850,7 @@ mod tests {
 		let server_task = tokio::spawn(async move {
 			play.accept(Export::new(&consumer, moq_net::Path::from_static("live/missing")))
 				.await
-				.unwrap();
+				.unwrap_err();
 		});
 
 		tokio::task::yield_now().await;
@@ -2883,8 +2883,7 @@ mod tests {
 
 		let request = kio::clock::timeout(Duration::from_secs(5), server.accept())
 			.await
-			.expect("server.accept timed out")
-			.expect("server yielded a request");
+			.expect("server.accept timed out");
 
 		assert_eq!(request.app(), "live");
 		assert_eq!(request.stream_key(), "cam0");
@@ -2908,7 +2907,8 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let consumer = origin.consume();
 		let server_task = tokio::spawn(async move {
-			while let Some(request) = server.accept().await {
+			loop {
+				let request = server.accept().await;
 				let Request::Publish(publish) = request else {
 					panic!("expected a publish request");
 				};
@@ -2978,11 +2978,12 @@ mod tests {
 	/// plus our `capsEx` (multitrack), so an enhanced encoder knows what it may
 	/// send. Drives a raw client through the handshake, sends `connect` (itself
 	/// advertising `capsEx`), and deserializes the server's `_result` to read the
-	/// command object (rml's ClientSession discards those properties).
+	/// command object (kodecs-rtmp's ClientSession discards those properties).
 	#[tokio::test]
 	async fn connect_result_advertises_capabilities() {
-		use crate::rml::chunk_io::{ChunkDeserializer, ChunkSerializer};
-		use crate::rml::messages::RtmpMessage;
+		use kodecs_rtmp::amf0::Value;
+		use kodecs_rtmp::chunk_io::{ChunkDeserializer, ChunkSerializer};
+		use kodecs_rtmp::messages::{Amf0Message, RtmpMessage};
 
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = server.local_addr().unwrap();
@@ -3038,22 +3039,19 @@ mod tests {
 
 		// Read inbound and pull out the `_result` command object. Track SetChunkSize
 		// so the multi-chunk _result reassembles correctly.
+		// The command object's AMF0 reads through the borrowed views, as the gateway's own
+		// sessions do, so keep the whole `_result` payload.
 		let mut deserializer = ChunkDeserializer::new();
 		let mut pending = remaining;
-		let command_object = 'outer: loop {
+		let result = 'outer: loop {
 			let mut input: &[u8] = &pending;
 			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
 				input = &[];
-				match payload.to_rtmp_message() {
-					Ok(RtmpMessage::SetChunkSize { size }) => {
-						deserializer.set_max_chunk_size(size as usize).unwrap();
-					}
-					Ok(RtmpMessage::Amf0Command {
-						command_name,
-						command_object,
-						..
-					}) if command_name == "_result" => break 'outer command_object,
-					_ => {}
+				if let Ok(RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
+					deserializer.set_max_chunk_size(size as usize).unwrap();
+				}
+				if let Ok(Some(Amf0Message::Command { name: "_result", .. })) = payload.amf0() {
+					break 'outer payload;
 				}
 			}
 			let n = kio::clock::timeout(Duration::from_secs(5), stream.read(&mut buffer))
@@ -3064,25 +3062,28 @@ mod tests {
 			pending = buffer[..n].to_vec();
 		};
 
-		let Amf0Value::Object(properties) = command_object else {
+		let Ok(Some(Amf0Message::Command { object, .. })) = result.amf0() else {
+			unreachable!("the loop broke on this command");
+		};
+		let Value::Object(properties) = object else {
 			panic!("connect _result command object was not an AMF0 object");
 		};
-		let Some(Amf0Value::Object(video)) = properties.get("videoFourCcInfoMap") else {
+		let Some(Value::Object(video)) = properties.get("videoFourCcInfoMap") else {
 			panic!("connect _result did not advertise videoFourCcInfoMap");
 		};
-		assert!(video.contains_key("hvc1"), "expected hvc1 in videoFourCcInfoMap");
-		assert!(video.contains_key("av01"), "expected av01 in videoFourCcInfoMap");
-		let Some(Amf0Value::Object(audio)) = properties.get("audioFourCcInfoMap") else {
+		assert!(video.get("hvc1").is_some(), "expected hvc1 in videoFourCcInfoMap");
+		assert!(video.get("av01").is_some(), "expected av01 in videoFourCcInfoMap");
+		let Some(Value::Object(audio)) = properties.get("audioFourCcInfoMap") else {
 			panic!("connect _result did not advertise audioFourCcInfoMap");
 		};
-		assert!(audio.contains_key("Opus"), "expected Opus in audioFourCcInfoMap");
+		assert!(audio.get("Opus").is_some(), "expected Opus in audioFourCcInfoMap");
 
 		// The server echoes its supported capsEx, including the multitrack bit.
-		let Some(Amf0Value::Number(caps_ex)) = properties.get("capsEx") else {
+		let Some(Value::Number(caps_ex)) = properties.get("capsEx") else {
 			panic!("connect _result did not advertise capsEx");
 		};
 		assert_eq!(
-			*caps_ex as u32 & CAPS_EX_MULTITRACK,
+			caps_ex as u32 & CAPS_EX_MULTITRACK,
 			CAPS_EX_MULTITRACK,
 			"connect _result should advertise the multitrack capsEx bit"
 		);
@@ -3102,8 +3103,7 @@ mod tests {
 
 		let request = kio::clock::timeout(Duration::from_secs(5), server.accept())
 			.await
-			.expect("server.accept timed out")
-			.expect("server yielded a request");
+			.expect("server.accept timed out");
 
 		assert_eq!(request.app(), "live");
 		assert_eq!(request.stream_key(), "cam0");
@@ -3163,7 +3163,7 @@ mod tests {
 			}
 		}
 
-		let provider = Arc::new(rind_rustls::default_provider().unwrap());
+		let provider = Arc::new(rind_rustls::default_provider());
 
 		let mut tls = moq_tokio::tls::Listen::default();
 		tls.generate = vec!["localhost".to_string()];
@@ -3194,8 +3194,7 @@ mod tests {
 
 		let request = kio::clock::timeout(Duration::from_secs(5), server.accept())
 			.await
-			.expect("server.accept timed out")
-			.expect("server yielded a request");
+			.expect("server.accept timed out");
 
 		assert_eq!(request.app(), "live");
 		assert_eq!(request.stream_key(), "cam0");
@@ -3216,7 +3215,7 @@ mod tests {
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
-			.with_tls(server_config);
+			.with_tls(Tls::Optional(server_config));
 		let addr = server.local_addr().unwrap();
 
 		rtmps_publish(&mut server, connector).await;
@@ -3227,8 +3226,7 @@ mod tests {
 		});
 		let request = kio::clock::timeout(Duration::from_secs(5), server.accept())
 			.await
-			.expect("plaintext accept timed out")
-			.expect("server yielded a plaintext request");
+			.expect("plaintext accept timed out");
 		let Request::Play(play) = request else {
 			panic!("expected a play request");
 		};
@@ -3245,8 +3243,7 @@ mod tests {
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
-			.with_tls(server_config)
-			.with_plaintext(false);
+			.with_tls(Tls::Required(server_config));
 		let addr = server.local_addr().unwrap();
 
 		// The connection is handled inside `accept`, so drive it while the plaintext client
@@ -3264,23 +3261,10 @@ mod tests {
 		// (a bug) fails the outer timeout rather than passing quietly.
 		let refused = tokio::select! {
 			refused = kio::clock::timeout(Duration::from_secs(5), plain) => refused,
-			request = server.accept() => panic!("plaintext client yielded a request: {}", request.is_some()),
+			request = server.accept() => panic!("plaintext client yielded a request from {}", request.peer()),
 		};
 		assert!(refused.expect("plaintext client was not refused").unwrap());
 
 		rtmps_publish(&mut server, connector).await;
-	}
-
-	/// Refusing plaintext with no TLS to serve instead would listen for nothing, so the
-	/// server refuses to run rather than dropping every client.
-	#[tokio::test]
-	async fn plaintext_off_without_tls_is_refused() {
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap())
-			.await
-			.unwrap()
-			.with_plaintext(false);
-
-		assert!(server.check().is_err());
-		assert!(server.accept().await.is_none());
 	}
 }

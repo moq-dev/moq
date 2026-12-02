@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use moq_net::frame::Frame;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use moq_mux::catalog::hang::Extra;
@@ -55,8 +56,8 @@ struct GroupRequest {
 enum Dynamic {
 	/// Track requests on a broadcast, remembered so media can be published onto them.
 	Broadcast(moq_net::broadcast::Requests, Id, Children),
-	/// Group requests (fetches of uncached groups) on a track.
-	Track(moq_net::track::Requests),
+	/// Group requests (fetches of uncached groups) on a track, shared with [`Publish::writers`].
+	Track(Arc<moq_net::track::Requests>),
 	Datagrams(moq_net::broadcast::DatagramRequests, Children),
 }
 
@@ -314,7 +315,7 @@ struct Refreshed<T> {
 }
 
 struct Container {
-	inner: import::Container<Extra>,
+	inner: import::Demuxer<Extra>,
 	driver: crate::ffi::Background,
 	children: Children,
 }
@@ -359,6 +360,15 @@ pub struct Publish {
 	/// Track and group request handlers. Close drops the handler, so pending requests
 	/// are rejected; the task delivers a final callback, then removes itself.
 	dynamic: NonZeroSlab<Task>,
+
+	/// The group request handlers above that write below a track's newest group, by handler id.
+	/// Weak, so the task alone keeps the handler, and a stale entry for an id reused by a handler
+	/// of another kind is removed as it spawns.
+	writers: HashMap<Id, std::sync::Weak<moq_net::track::Requests>>,
+
+	/// The size `writers` sweeps its dead entries at, twice what the last sweep left, so a
+	/// handler that ended on its own costs amortized constant work to forget.
+	writers_sweep: usize,
 
 	/// Track requests delivered to a handler, freed on accept, abort, or free.
 	track_request: NonZeroSlab<TrackRequest>,
@@ -598,7 +608,7 @@ impl Publish {
 			Some(timebase) => init.with_timebase(timebases.get(&timebase).ok_or(Error::NotFound)?.clone()),
 			None => init,
 		};
-		let container = import::Container::new(broadcast.clone(), catalog.reserve(), &init)?;
+		let container = import::Demuxer::new(broadcast.clone(), catalog.reserve(), &init)?;
 		let children = children.clone();
 		let container = Container {
 			inner: container,
@@ -639,23 +649,11 @@ impl Publish {
 
 	/// Draw a group boundary on this media importer.
 	///
-	/// This ends the open group; the next frame starts a new one. Audio has no boundary of its own
-	/// (every frame is independently decodable), so this is the only thing that gives it groups:
-	/// call it after the frame that brings a group (one QUIC stream) to about 100 ms. Frames
-	/// forward as they are written either way.
+	/// This ends the open group; the next frame starts a new one. Audio closes a group on its own
+	/// once it holds about 100 ms, and video at its keyframes, so this only closes one early.
 	pub fn media_cut(&mut self, media: Id) -> Result<(), Error> {
 		let track = self.media.get_mut(media).ok_or(Error::MediaNotFound)?;
 		track.cut(None)?;
-		Ok(())
-	}
-
-	/// Draw a group boundary and start the next group at `start`, in the track's timescale.
-	///
-	/// [`media_cut`](Self::media_cut) keyed explicitly rather than at the next frame's time, which
-	/// has to come after every group the track holds.
-	pub fn media_seek(&mut self, media: Id, start: u64) -> Result<(), Error> {
-		let track = self.media.get_mut(media).ok_or(Error::MediaNotFound)?;
-		track.seek(start)?;
 		Ok(())
 	}
 
@@ -698,15 +696,6 @@ impl Publish {
 		let container = self.containers.get_mut(container).ok_or(Error::MediaNotFound)?;
 		container.driver.check()?;
 		let result = container.inner.cut();
-		container.driver.check()?;
-		Ok(result?)
-	}
-
-	/// Start a new segment whose first group starts at `start`, in its track's timescale.
-	pub fn container_seek(&mut self, container: Id, start: u64) -> Result<(), Error> {
-		let container = self.containers.get_mut(container).ok_or(Error::MediaNotFound)?;
-		container.driver.check()?;
-		let result = container.inner.seek(start);
 		container.driver.check()?;
 		Ok(result?)
 	}
@@ -985,7 +974,7 @@ impl Publish {
 	/// handle via `on_group`.
 	pub fn track_dynamic(&mut self, track: Id, on_group: OnStatus) -> Result<Id, Error> {
 		let dynamic = self.tracks.get(track).ok_or(Error::TrackNotFound)?.inner.requests();
-		self.spawn_dynamic(Dynamic::Track(dynamic), on_group, Default::default())
+		self.spawn_dynamic(Dynamic::Track(Arc::new(dynamic)), on_group, Default::default())
 	}
 
 	/// Serve fetches of uncached groups on a track that has not been accepted yet.
@@ -999,7 +988,7 @@ impl Publish {
 			.ok_or(Error::NotFound)?
 			.request
 			.requests();
-		self.spawn_dynamic(Dynamic::Track(dynamic), on_group, Default::default())
+		self.spawn_dynamic(Dynamic::Track(Arc::new(dynamic)), on_group, Default::default())
 	}
 
 	fn spawn_dynamic(
@@ -1008,11 +997,34 @@ impl Publish {
 		callback: OnStatus,
 		driver: crate::ffi::Background,
 	) -> Result<Id, Error> {
-		self.dynamic.spawn(
+		let writer = match &dynamic {
+			Dynamic::Track(requests) => Some(Arc::downgrade(requests)),
+			_ => None,
+		};
+		let id = self.dynamic.spawn(
 			callback,
 			|state| &mut state.publish.dynamic,
 			|close| async move { driver.watch(Self::run_dynamic(callback, dynamic, close)).await },
-		)
+		)?;
+		// A handler whose task ended on its own leaves a dead entry; sweeping them once the map
+		// doubles keeps it within twice the live handlers.
+		if self.writers.len() >= self.writers_sweep {
+			self.writers.retain(|_, writer| writer.strong_count() > 0);
+			self.writers_sweep = (self.writers.len() * 2).max(16);
+		}
+		match writer {
+			Some(writer) => self.writers.insert(id, writer),
+			None => self.writers.remove(&id),
+		};
+		Ok(id)
+	}
+
+	/// The live track request handler `dynamic`, for writing below the track's newest group.
+	pub(crate) fn writer(&self, dynamic: Id) -> Result<Arc<moq_net::track::Requests>, Error> {
+		self.writers
+			.get(&dynamic)
+			.and_then(std::sync::Weak::upgrade)
+			.ok_or(Error::NotFound)
 	}
 
 	async fn run_dynamic(
@@ -1096,6 +1108,7 @@ impl Publish {
 	/// Stop a track or group request handler. Pending requests are rejected, and the task
 	/// still delivers its terminal callback.
 	pub fn dynamic_close(&mut self, dynamic: Id) -> Result<(), Error> {
+		self.writers.remove(&dynamic);
 		self.dynamic.close(dynamic, Error::NotFound)
 	}
 
@@ -1211,9 +1224,10 @@ impl Publish {
 	/// until its ranges change, as serving it failed.
 	pub fn group_request_abort(&mut self, request: Id, _error_code: u16) -> Result<(), Error> {
 		let request = self.group_request.remove(request).ok_or(Error::NotFound)?;
-		request
-			.fill
-			.refuse_groups(request.start..request.start + 1, moq_net::Error::NotFound);
+		request.fill.refuse_groups(
+			request.start..request.start + 1,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+		);
 		Ok(())
 	}
 
@@ -1227,7 +1241,7 @@ impl Publish {
 		let groups = request.start..request.start + 1;
 		match fill.is_time_start() {
 			true => fill.drop_groups(groups),
-			false => fill.refuse_groups(groups, moq_net::Error::NotFound),
+			false => fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 		}
 		Ok(())
 	}
@@ -1254,24 +1268,41 @@ impl Publish {
 		children.insert(&mut self.tracks, raw, Child::Track)
 	}
 
-	/// Append the next group to a raw track, starting at `start`, returning a group producer.
-	pub fn track_group(&mut self, track: Id, start: moq_net::Timestamp) -> Result<Id, Error> {
+	/// Append the next group to a raw track whose first frame is `payload` at `timestamp`, where
+	/// the group starts, returning a group producer.
+	pub fn track_group(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<Id, Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let group = raw.inner.append_group(start)?;
+		let group = raw
+			.inner
+			.append_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
-	/// Create a raw group starting at `start`, in the track's timescale, which names it.
-	pub fn track_group_at(&mut self, track: Id, start: u64) -> Result<Id, Error> {
-		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let group = raw.inner.create_group(moq_net::group::Info { start })?;
+	/// Create a raw group through track request handler `dynamic`, whose first frame is `payload`
+	/// at `timestamp`, where the group starts, below the newest group or not.
+	pub fn requests_create_group(
+		&mut self,
+		dynamic: Id,
+		timestamp: moq_net::Timestamp,
+		payload: &[u8],
+	) -> Result<Id, Error> {
+		let writer = self.writer(dynamic)?;
+		let group = writer.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
+		drop(writer);
 		self.insert_group(group)
 	}
 
-	/// Declare that a raw track will never produce groups `start..end`.
-	pub fn track_skip(&mut self, track: Id, start: u64, end: u64) -> Result<(), Error> {
-		let raw = self.tracks.get(track).ok_or(Error::TrackNotFound)?;
-		raw.inner.skip_groups(start..end);
+	/// Declare through track request handler `dynamic` that its track will never produce groups
+	/// `start..end`, below the newest group or not.
+	pub fn requests_skip(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
+		self.writer(dynamic)?.skip_groups(start..end);
+		Ok(())
+	}
+
+	/// Declare through track request handler `dynamic` that its track will not produce groups
+	/// `start..end`, below the newest group or not: each drops as not found.
+	pub fn requests_drop(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
+		self.writer(dynamic)?.drop_groups(start..end);
 		Ok(())
 	}
 
@@ -1280,7 +1311,7 @@ impl Publish {
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		raw.inner
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1554,7 +1585,7 @@ impl Publish {
 		group
 			.as_mut()
 			.ok_or(Error::GroupNotFound)?
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1612,14 +1643,25 @@ impl Publish {
 		Ok(())
 	}
 
-	/// Abort a raw group with an application error code.
-	pub fn group_abort(&mut self, group: Id, error_code: u16) -> Result<(), Error> {
+	/// Give up a raw group for now; see [`moq_net::group::Producer::abort`].
+	pub fn group_abort(&mut self, group: Id) -> Result<(), Error> {
 		let group = self
 			.groups
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
-		group.abort(moq_net::Error::App(error_code))?;
+		group.abort();
+		Ok(())
+	}
+
+	/// Give up a raw group for good; see [`moq_net::group::Producer::skip`].
+	pub fn group_skip(&mut self, group: Id) -> Result<(), Error> {
+		let group = self
+			.groups
+			.remove(group)
+			.and_then(|group| group.inner.take())
+			.ok_or(Error::GroupNotFound)?;
+		group.skip();
 		Ok(())
 	}
 }
@@ -1911,7 +1953,7 @@ fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind
 	if let hang::catalog::Container::Cmaf { .. } = container {
 		return Ok(());
 	}
-	let wire = moq_mux::catalog::hang::Container::new(container, kind)?;
+	let wire = moq_mux::catalog::hang::Wire::new(container, kind)?;
 	moq_mux::container::Container::writable(&wire)
 		.map_err(|err| Error::UnsupportedConfig(format!("{container:?} container: {err}")))
 }
@@ -1936,22 +1978,16 @@ impl Publish {
 		children.insert(&mut self.datagrams, entry, Child::Datagrams)
 	}
 
-	pub fn datagrams_append(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<u64, Error> {
+	pub fn datagrams_write(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		Ok(self
 			.datagrams
 			.get_mut(track)
 			.ok_or(Error::TrackNotFound)?
 			.producer
-			.append(timestamp, bytes::Bytes::copy_from_slice(payload))?)
-	}
-
-	pub fn datagrams_insert(&mut self, track: Id, datagram: moq_net::datagram::Datagram) -> Result<(), Error> {
-		Ok(self
-			.datagrams
-			.get_mut(track)
-			.ok_or(Error::TrackNotFound)?
-			.producer
-			.insert(datagram)?)
+			.write(moq_net::datagram::Datagram::new(
+				timestamp,
+				bytes::Bytes::copy_from_slice(payload),
+			))?)
 	}
 
 	pub fn datagrams_priority(&self, track: Id) -> Result<Option<i8>, Error> {

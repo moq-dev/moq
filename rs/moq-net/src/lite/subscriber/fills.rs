@@ -50,29 +50,29 @@ impl FillAsk {
 		}
 	}
 
-	/// The bounded ranges `groups` take on the wire, each ending before a group's first
-	/// frame, as `wire_ranges` ends an absolute one.
-	pub fn wire(groups: &RangeSet<u64>) -> impl Iterator<Item = lite::Range> + '_ {
-		groups.iter().map(|groups| lite::Range {
-			start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
-			end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+	/// The bounded ranges `groups` take on the wire at the fills' priority and order, each
+	/// ending before a group's first frame, as `wire_ranges` ends an absolute one. A fill's
+	/// range is its own, so the demand's ranges keep their priority and the live feed never
+	/// loosens for a fill: a group it drops as stale is recovered on its own (see
+	/// [`Recovery`]).
+	pub fn wire<'a>(&self, groups: &'a RangeSet<u64>) -> impl Iterator<Item = lite::Range> + 'a {
+		let policy = lite::Policy {
+			priority: self.priority,
+			order: self.order,
+		};
+		groups.iter().map(move |groups| {
+			lite::Range {
+				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+				..lite::Range::OPEN
+			}
+			.with_policy(policy)
 		})
 	}
 
-	/// `demand` asked with the fills' priority too. A fill's range is its own, so the demand's
-	/// live joins keep their budgets and the live feed never loosens for a fill: a group it
-	/// drops as stale is recovered on its own (see [`Recovery`]).
-	pub fn merge(&self, demand: Subscription) -> Subscription {
-		let priority = demand.priority.max(self.priority);
-		demand.with_priority(priority)
-	}
-
 	/// A subscription asking for the fills alone: no range of its own, so no floor.
-	pub fn subscription(&self) -> Subscription {
-		Subscription::default()
-			.with_ranges([])
-			.with_priority(self.priority)
-			.with_order(self.order)
+	pub fn subscription() -> Subscription {
+		Subscription::default().with_ranges([])
 	}
 }
 
@@ -123,8 +123,6 @@ pub(super) struct RangeFills {
 	recovered: RangeSet<u64>,
 	/// The subscriptions recovering them.
 	recoveries: Vec<Recovery>,
-	/// TEMPORARY MIGRATION, see [`Recovery::walk`]: fills handed back to FETCH, one key at a time.
-	walking: Vec<track::FillGroups>,
 }
 
 impl RangeFills {
@@ -150,12 +148,6 @@ impl RangeFills {
 		std::mem::take(&mut self.held)
 	}
 
-	/// TEMPORARY MIGRATION, see [`Recovery::walk`]: take the fills a stalled recovery handed back,
-	/// which FETCH walks a key at a time.
-	pub fn take_walks(&mut self) -> Vec<track::FillGroups> {
-		std::mem::take(&mut self.walking)
-	}
-
 	/// Whether no fill is held, asked for, or recovering.
 	pub fn is_empty(&self) -> bool {
 		self.held.is_empty() && self.ask.is_empty() && self.recoveries.is_empty()
@@ -165,9 +157,9 @@ impl RangeFills {
 		self.held.push(fill);
 	}
 
-	/// The subscription will not deliver `groups`: a fill owing one is refused with `err`,
-	/// or recovered once when it was dropped as stale.
-	pub fn refuse(&mut self, groups: Range<u64>, err: StreamError) {
+	/// The subscription will not deliver `groups`: a fill owing one is answered with `refusal`,
+	/// or recovered once when the refusal says another request may still get it.
+	pub fn refuse(&mut self, groups: Range<u64>, refusal: Refusal) {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped
 		// before it.
 		let asked: Vec<_> = self
@@ -177,7 +169,7 @@ impl RangeFills {
 			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect();
 		for groups in asked {
-			if err == StreamError::Old {
+			if refusal.recovers() {
 				for fresh in self.recovered.gaps(&groups).collect::<Vec<_>>() {
 					self.recover.insert(fresh);
 				}
@@ -186,12 +178,12 @@ impl RangeFills {
 				for again in self.recovered.overlapping(&groups).cloned().collect::<Vec<_>>() {
 					let again = again.start.max(groups.start)..again.end.min(groups.end);
 					for stands in self.recovering.gaps(&again).collect::<Vec<_>>() {
-						self.refused.insert(stands, Refusal::dropped(err.clone()));
+						self.refused.insert(stands, refusal.clone());
 					}
 				}
 				continue;
 			}
-			self.refused.insert(groups, Refusal::dropped(err.clone()));
+			self.refused.insert(groups, refusal.clone());
 		}
 	}
 
@@ -266,7 +258,7 @@ impl RangeFills {
 	/// Record `groups` answered skipped by a recovery.
 	#[cfg(test)]
 	pub fn refused_skipped(&mut self, groups: Range<u64>) {
-		self.refused.insert(groups, Refusal::skipped());
+		self.refused.insert(groups, Refusal::Skipped);
 	}
 
 	/// Whether a [`Recovery`] is still out, whose groups the subscription's tail does not wait
@@ -297,7 +289,7 @@ impl RangeFills {
 		}
 		// The subscriber's own range starting past them says nothing of the source.
 		let (groups, _) = self.skipped.get_key_value(&first)?;
-		Some((groups.clone(), Refusal::passing(StreamError::NotFound)))
+		Some((groups.clone(), Refusal::Passing(StreamError::NotFound)))
 	}
 
 	/// Settle each held fill against what the subscription refused, open a [`Recovery`] for
@@ -324,10 +316,11 @@ impl RangeFills {
 		}
 		for groups in skipped {
 			for gap in self.refused.gaps(&groups).collect::<Vec<_>>() {
-				self.refused.insert(gap, Refusal::skipped());
+				self.refused.insert(gap, Refusal::Skipped);
 			}
 		}
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did),
+		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
 		// while a fill could hold them: a fill holds the first to land until its reader takes
 		// it, so each recovery serves at least that one. Past that, the pool would evict a
@@ -348,7 +341,7 @@ impl RangeFills {
 				unfit.extend(fill.unfit());
 			}
 			for run in asked.iter() {
-				for gone in tail.accounted(run.clone()) {
+				for gone in tail.spent(run.clone()) {
 					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
 						for owed in self.unrefused(gap) {
 							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
@@ -361,7 +354,7 @@ impl RangeFills {
 								);
 								for unholdable in unholdable.iter() {
 									self.refused
-										.insert(unholdable.clone(), Refusal::passing(StreamError::NotFound));
+										.insert(unholdable.clone(), Refusal::Passing(StreamError::NotFound));
 								}
 							}
 							for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
@@ -387,14 +380,10 @@ impl RangeFills {
 		}
 		// What a finished recovery did not deliver stands refused.
 		let mut done = Vec::new();
-		let mut walk = RangeSet::new();
 		let mut violation = None;
 		self.recoveries.retain_mut(|recovery| match recovery.poll(waiter) {
 			Poll::Ready(Ok(refused)) => {
 				done.push(refused);
-				for keys in recovery.walk.iter() {
-					walk.insert(keys.clone());
-				}
 				false
 			}
 			Poll::Ready(Err(err)) => {
@@ -418,22 +407,6 @@ impl RangeFills {
 			self.take_refused(&mut recovery.fresh, &mut recovery.released);
 		}
 		self.recoveries = recoveries;
-		// TEMPORARY MIGRATION, see [`Recovery::walk`]: a fill owing keys a stalled recovery left
-		// goes to FETCH whole, as before per-run recoveries, once it takes what was refused
-		// already, which it may not have reached yet.
-		if !walk.is_empty() {
-			let (walking, held): (Vec<_>, _) = std::mem::take(&mut self.held)
-				.into_iter()
-				.partition(|fill| walk.overlaps(&(fill.start().group..fill.end())));
-			self.held = held;
-			for fill in &walking {
-				let span = fill.start().group..fill.end();
-				for (groups, refusal) in self.refused.overlapping(&span) {
-					refusal.answer(fill, groups.start.max(span.start)..groups.end.min(span.end));
-				}
-			}
-			self.walking.extend(walking);
-		}
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		self.cover();
@@ -601,63 +574,45 @@ impl RangeFills {
 
 /// Why the subscription that asked for groups will not deliver them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Refusal {
-	err: StreamError,
-	/// Whether the source no longer has them, which the track records so no reader asks
-	/// again: only a genuine miss, which its publisher named. Anything else answers only the
-	/// fills owing them now, since another request may still get them: a stale drop judges
-	/// a budget, and a range starting past them is the subscriber's own choice.
-	lost: bool,
-	/// Whether the source never produced them (a SUBSCRIBE_SKIP), which the fill answers as a
-	/// skip: its readers pass over them rather than losing them.
-	skip: bool,
+pub(super) enum Refusal {
+	/// The source never had them, as past the track's end: the track records the loss so no
+	/// reader asks again.
+	Lost,
+	/// Never produced, as a SUBSCRIBE_SKIP declared: readers pass over them rather than losing
+	/// them.
+	Skipped,
+	/// Judged stale under a budget (a SUBSCRIBE_OLD, or any drop before lite-07): a fill that
+	/// asked for them is recovered once, since a request of its own may still get them.
+	Stale,
+	/// A lite-07 SUBSCRIBE_DROP, this subscription's alone: recovered once, as a stale drop is.
+	Scoped,
+	/// Not delivered on this subscription, which says nothing of the source.
+	Passing(StreamError),
 }
 
 impl Refusal {
-	/// The publisher gave the groups up with `err` (a SUBSCRIBE_DROP, or an end before them):
-	/// lost only when it never had them.
-	fn dropped(err: StreamError) -> Self {
-		let lost = err == StreamError::NotFound;
-		Self { err, lost, skip: false }
+	/// Whether a fill that asked for the groups is recovered once before being answered.
+	fn recovers(&self) -> bool {
+		matches!(self, Self::Stale | Self::Scoped)
 	}
 
-	/// Not delivered on this subscription, which says nothing of the source.
-	fn passing(err: StreamError) -> Self {
-		Self {
-			err,
-			lost: false,
-			skip: false,
-		}
-	}
-
-	/// Never produced, as the publisher declared.
-	fn skipped() -> Self {
-		Self {
-			err: StreamError::NotFound,
-			lost: false,
-			skip: true,
-		}
-	}
-
-	/// Answer `groups` of `fill`: a lost group is named dropped, as a FETCH's miss is, and
-	/// anything else is refused for now, recorded nowhere.
+	/// Answer `groups` of `fill`: a lost group is named dropped, as a FETCH's miss is, a skipped
+	/// one is passed over, and anything else is refused for now, recorded nowhere.
 	fn answer(&self, fill: &track::FillGroups, groups: Range<u64>) {
-		if self.skip {
-			return fill.skip_groups(groups);
-		}
-		match &self.err {
-			StreamError::NotFound if self.lost => fill.drop_groups(groups),
+		match self {
+			Self::Lost => fill.drop_groups(groups),
+			Self::Skipped => fill.skip_groups(groups),
 			_ => fill.refuse_groups(groups, self.error()),
 		}
 	}
 
 	/// The error a reader asking for the groups gets.
 	pub(super) fn error(&self) -> Error {
-		match &self.err {
-			StreamError::NotFound => Error::NotFound,
-			StreamError::Old => Error::Old,
-			err => Error::Stream(err.clone()),
-		}
+		Error::Stream(match self {
+			Self::Stale => StreamError::Old,
+			Self::Lost | Self::Skipped | Self::Scoped => StreamError::NotFound,
+			Self::Passing(err) => err.clone(),
+		})
 	}
 }
 
@@ -676,16 +631,9 @@ pub(super) struct Recovery {
 	capped: bool,
 	/// Lite-07: sent immediate FIN after SUBSCRIBE (one-shot, 1 RTT total).
 	one_shot: bool,
-	/// TEMPORARY MIGRATION, delete at the next version cut with [`Self::walk`]: armed once the
-	/// cap left keys below the first group unaccounted for.
+	/// TEMPORARY MIGRATION, delete at the next version cut with [`Stall`]: armed once the cap
+	/// left keys below the first group unaccounted for.
 	stall: Option<Stall>,
-	/// TEMPORARY MIGRATION, delete at the next version cut, once no relay of the previous
-	/// release is left: the keys a stalled recovery leaves to FETCH. A relay of that release
-	/// starts the recovery at its floor, then sends the next group it holds and never accounts
-	/// for the keys between: it read a SUBSCRIBE asking no max delay as a 285,000-year grace,
-	/// so it never asks its own upstream. Its FETCH answers them, so once [`crate::tail::GRACE`] passes
-	/// they are walked a key at a time.
-	walk: RangeSet<u64>,
 	state: RecoveryState,
 	/// The groups this subscription said it will not deliver, and why.
 	refused: RangeMap<u64, Refusal>,
@@ -723,12 +671,19 @@ impl Recovery {
 		let end = (!one_start).then_some(groups.end);
 		let subscription = Subscription::default()
 			.with_ranges(track::Range::span(Some(groups.start), end))
-			.with_priority(priority)
-			.with_order(Order::Ascending);
-		let ranges = vec![lite::Range {
-			start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
-			end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
-		}];
+			.prioritized(priority)
+			.ordered(Order::Ascending);
+		let ranges = vec![
+			lite::Range {
+				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
+				..lite::Range::OPEN
+			}
+			.with_policy(lite::Policy {
+				priority,
+				order: Order::Ascending,
+			}),
+		];
 		Self::open(serve, serving, groups, subscription, ranges, !one_start)
 	}
 
@@ -739,13 +694,21 @@ impl Recovery {
 			.with_ranges([track::Range {
 				start: track::Start::Time(time),
 				end: Some(time),
+				..Default::default()
 			}])
-			.with_priority(priority)
-			.with_order(Order::Ascending);
-		let ranges = vec![lite::Range {
-			start: Some(lite::Anchor::Time(time)),
-			end: Some(lite::Anchor::Time(time)),
-		}];
+			.prioritized(priority)
+			.ordered(Order::Ascending);
+		let ranges = vec![
+			lite::Range {
+				start: Some(lite::Anchor::Time(time)),
+				end: Some(lite::Anchor::Time(time)),
+				..lite::Range::OPEN
+			}
+			.with_policy(lite::Policy {
+				priority,
+				order: Order::Ascending,
+			}),
+		];
 		Self::open(serve, serving, groups, subscription, ranges, true)
 	}
 
@@ -779,7 +742,6 @@ impl Recovery {
 			capped,
 			one_shot,
 			stall: None,
-			walk: RangeSet::new(),
 			state: RecoveryState::Establish(Box::new(establish)),
 			refused: Default::default(),
 			fresh: Default::default(),
@@ -825,25 +787,22 @@ impl Recovery {
 		for (refused, _) in self.refused.iter() {
 			owed.remove(refused.clone());
 		}
-		for walked in self.walk.iter() {
-			owed.remove(walked.clone());
-		}
 		for gap in owed.iter() {
-			self.refused.insert(gap.clone(), Refusal::passing(err.clone()));
-			self.fresh.insert(gap.clone(), Refusal::passing(err.clone()));
+			self.refused.insert(gap.clone(), Refusal::Passing(err.clone()));
+			self.fresh.insert(gap.clone(), Refusal::Passing(err.clone()));
 		}
 		self.serve.subscriber.remove_subscribe(self.id);
 		match state {
-			RecoveryState::Establish(est) => est.abort(&Error::Cancel),
+			RecoveryState::Establish(est) => est.abort(&Error::Stream(StreamError::Cancel)),
 			RecoveryState::Active {
 				mut sub,
 				finished,
 				draining: None,
 			} => {
 				if !finished {
-					sub.stream.writer.abort(&Error::Cancel);
+					sub.stream.writer.abort(&Error::Stream(StreamError::Cancel));
 				}
-				sub.stream.reader.abort(&Error::Cancel);
+				sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
 			}
 			_ => {}
 		}
@@ -876,32 +835,30 @@ impl Recovery {
 						tracing::debug!(%err, "recovery subscribe write failed");
 					}
 					// The publisher is done, so only its streams still landing are waited for,
-					// at most the grace, before what is left is refused.
+					// at most the grace, before what is left is refused. A proven tail waits only
+					// for what lies above the runs it forgot: below them it lost proof, so that part
+					// is refused for the fill to ask again.
 					if let Some(settle) = draining {
 						let groups = self.groups.clone();
-						ready!(settle.poll(waiter, |tail| tail.covers(groups.clone())));
-						self.end(StreamError::NotFound);
+						ready!(settle.poll(waiter, |tail| tail.answered(groups.clone())));
+						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
+							true => StreamError::Unroutable,
+							false => StreamError::NotFound,
+						};
+						self.end(err);
 						continue;
 					}
-					// TEMPORARY MIGRATION, see [`Recovery::walk`]: what is still owed once the
-					// grace passed with no progress is left to FETCH.
+					// TEMPORARY MIGRATION, see [`Stall`]: what is still owed once the grace passed
+					// with no progress is refused for now, as this route cannot account for it.
+					// Asked a key at a time instead, a sparse span would cost a FETCH per key.
 					if let Some(stall) = &mut self.stall {
-						let tail = active.tail.read();
-						if stall.poll(&tail, waiter).is_ready() && !tail.covers(self.groups.clone()) {
-							let mut walk = RangeSet::new();
-							if !self.groups.is_empty() {
-								walk.insert(self.groups.clone());
-							}
-							for arrived in tail.accounted(self.groups.clone()) {
-								walk.remove(arrived);
-							}
-							drop(tail);
-							for (refused, _) in self.refused.iter() {
-								walk.remove(refused.clone());
-							}
-							tracing::debug!(track = %self.serve.name, ?walk, "recovery stalled, fetching");
-							self.walk = walk;
-							self.end(StreamError::Cancel);
+						let stalled = {
+							let tail = active.tail.read();
+							stall.poll(&tail, waiter).is_ready() && !tail.covers(self.groups.clone())
+						};
+						if stalled {
+							tracing::debug!(track = %self.serve.name, groups = ?self.groups, "recovery stalled");
+							self.end(StreamError::Unroutable);
 							continue;
 						}
 					}
@@ -937,7 +894,7 @@ impl Recovery {
 								self.groups = groups.start..groups.end.min(first.saturating_add(1));
 								self.capped = true;
 								cap(&self.groups, active)?;
-								// TEMPORARY MIGRATION, see [`Recovery::walk`].
+								// TEMPORARY MIGRATION, see [`Stall`].
 								if !active.tail.read().covers(self.groups.clone()) {
 									self.stall = Some(Stall::new(&self.serve.subscriber.runtime, &active.tail.read()));
 								}
@@ -978,7 +935,7 @@ impl Recovery {
 							let from = start.start.unwrap_or(groups.end);
 							given_up(
 								groups.start..from.clamp(groups.start, groups.end),
-								Refusal::passing(StreamError::NotFound),
+								Refusal::Passing(StreamError::NotFound),
 							);
 							active.started = Some(start.start);
 							self.start = Some(start.start);
@@ -988,26 +945,30 @@ impl Recovery {
 								cap(&self.groups, active)?;
 							}
 						}
+						// Before lite-07 a drop only ever named staleness. A lite-07 drop is this
+						// subscription's alone, so it answers the fills owing the groups now.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							let error = dropped.error(version);
-							if version.has_skip() && error == StreamError::Skip {
-								// Never produced, such as the keys between two sparse group starts: the copy
-								// records the skip, as the subscription itself does, and a fill owing one
-								// is answered rather than asked again.
-								if !dropped.groups.is_empty() {
-									self.serving.skip_received(dropped.groups.clone());
-									given_up(dropped.groups, Refusal::skipped());
-								}
-							} else {
-								given_up(dropped.groups.clone(), Refusal::dropped(error));
+							let refusal = match version.has_skip() {
+								true => Refusal::Passing(StreamError::NotFound),
+								false => Refusal::Stale,
+							};
+							given_up(dropped.groups, refusal);
+						}
+						// Never produced, such as the keys between two sparse group starts: the copy
+						// records the skip, as the subscription itself does, and a fill owing one is
+						// answered rather than asked again.
+						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {
+							if !skipped.groups.is_empty() {
+								self.serving.skip_received(skipped.groups.clone());
+								given_up(skipped.groups, Refusal::Skipped);
 							}
+						}
+						Recv::Message(lite::SubscribeResponse::Old(old)) => {
+							given_up(old.groups, Refusal::Stale);
 						}
 						// Nothing at or past the track's end will be produced.
 						Recv::Message(lite::SubscribeResponse::End(finish)) if active.end.is_none() => {
-							given_up(
-								finish.group.max(groups.start)..groups.end,
-								Refusal::dropped(StreamError::NotFound),
-							);
+							given_up(finish.group.max(groups.start)..groups.end, Refusal::Lost);
 							active.end = Some(finish);
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}
@@ -1069,25 +1030,27 @@ impl Recovery {
 	}
 }
 
-/// TEMPORARY MIGRATION, delete at the next version cut with [`Recovery::walk`]: how long a
-/// capped recovery may go without progress before what it still owes is left to FETCH.
+/// TEMPORARY MIGRATION, delete at the next version cut, once no relay of the previous release is
+/// left: how long a capped recovery may go without progress before what it still owes is refused.
 ///
-/// A relay of the previous release never answers the keys below the first group. A current one
+/// A relay of the previous release starts a recovery at its floor, then sends the next group it
+/// holds and never accounts for the keys between: it read a SUBSCRIBE asking no max delay as a
+/// 285,000-year grace, so it never asks its own upstream. A current one
 /// answers them once its own upstream does, which may take longer than the grace behind a slow
 /// or deep chain, so the grace restarts on every response and data stream instead of running
 /// from the cap.
 struct Stall {
-	runtime: crate::time::Deadlines,
-	deadline: crate::time::Deadline,
+	runtime: crate::clock::Deadlines,
+	deadline: crate::clock::Deadline,
 	/// The tail's streams received and whether one is being read, when last seen.
 	seen: (u64, bool),
 }
 
 impl Stall {
-	fn new(runtime: &crate::time::Deadlines, tail: &Tail) -> Self {
+	fn new(runtime: &crate::clock::Deadlines, tail: &Tail) -> Self {
 		Self {
 			runtime: runtime.clone(),
-			deadline: crate::time::Deadline::after(runtime, crate::tail::GRACE),
+			deadline: crate::clock::Deadline::after(runtime, crate::tail::GRACE),
 			seen: (tail.streams(), tail.is_reading()),
 		}
 	}
@@ -1115,6 +1078,7 @@ fn cap(groups: &Range<u64>, active: &mut SubStream) -> Result<(), Error> {
 	let range = lite::Range {
 		start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
 		end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+		..lite::Range::OPEN
 	};
 	let (edit, _) = active.live.edit_keyed(&[((), range)], |_| ())?;
 	super::buffer_update(active, edit)
@@ -1131,6 +1095,7 @@ impl Drop for Recovery {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::frame::Frame;
 
 	/// A stale drop of groups a fill asked for is recovered once; a second one stands, and a
 	/// drop of groups no fill asked for refuses nothing.
@@ -1139,36 +1104,54 @@ mod tests {
 	fn a_stale_drop_is_recovered_once() {
 		let mut fills = RangeFills::default();
 		fills.ask.groups.insert(2..6);
-		fills.refuse(3..5, StreamError::Old);
+		fills.refuse(3..5, Refusal::Stale);
 		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [3..5]);
 		assert!(fills.refused.is_empty(), "recovered, not refused");
 
 		// Once recovered, the same groups dropped stale again stay dropped.
 		fills.recovered.insert(3..5);
 		fills.recover = Default::default();
-		fills.refuse(2..5, StreamError::Old);
+		fills.refuse(2..5, Refusal::Stale);
 		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [2..3]);
-		assert_eq!(fills.refused.get(&3), Some(&Refusal::dropped(StreamError::Old)));
-		assert!(!fills.refused.get(&3).unwrap().lost, "a stale drop is never a loss");
+		assert_eq!(fills.refused.get(&3), Some(&Refusal::Stale));
 
 		// A stale drop repeated while a recovery still asks for the groups waits on it.
 		fills.recovering.insert(3..5);
-		fills.refuse(3..5, StreamError::Old);
-		assert_eq!(
-			fills.refused.get(&3),
-			Some(&Refusal::dropped(StreamError::Old)),
-			"kept from before"
-		);
+		fills.refuse(3..5, Refusal::Stale);
+		assert_eq!(fills.refused.get(&3), Some(&Refusal::Stale), "kept from before");
 		fills.refused = Default::default();
-		fills.refuse(3..5, StreamError::Old);
+		fills.refuse(3..5, Refusal::Stale);
 		assert_eq!(fills.refused.get(&3), None, "a recovery still asks for it");
 		fills.recovering = Default::default();
 
-		fills.refuse(7..9, StreamError::NotFound);
+		fills.refuse(7..9, Refusal::Lost);
 		assert_eq!(fills.refused.get(&7), None, "no fill asked for it");
-		fills.refuse(5..6, StreamError::NotFound);
-		assert_eq!(fills.refused.get(&5), Some(&Refusal::dropped(StreamError::NotFound)));
-		assert!(fills.refused.get(&5).unwrap().lost, "the publisher never had it");
+		fills.refuse(5..6, Refusal::Lost);
+		assert_eq!(fills.refused.get(&5), Some(&Refusal::Lost));
+	}
+
+	/// A lite-07 drop is this subscription's alone, so groups a fill asked for are recovered
+	/// once, as a stale drop's are, and a second drop answers them without recording a loss.
+	#[test]
+	#[expect(clippy::single_range_in_vec_init, reason = "the recovered runs are a list, here one")]
+	fn a_scoped_drop_is_recovered_once() {
+		let mut fills = RangeFills::default();
+		fills.ask.groups.insert(2..6);
+		fills.refuse(3..5, Refusal::Scoped);
+		assert_eq!(fills.recover.iter().cloned().collect::<Vec<_>>(), [3..5]);
+		assert!(fills.refused.is_empty(), "recovered, not refused");
+
+		fills.recovered.insert(3..5);
+		fills.recover = Default::default();
+		fills.refuse(3..5, Refusal::Scoped);
+		assert!(fills.recover.is_empty(), "recovered once already");
+		assert_eq!(fills.refused.get(&3), Some(&Refusal::Scoped), "answered, never lost");
+
+		// A skip is never recovered: the source never had the groups.
+		fills.refused = Default::default();
+		fills.refuse(5..6, Refusal::Skipped);
+		assert!(fills.recover.is_empty());
+		assert_eq!(fills.refused.get(&5), Some(&Refusal::Skipped));
 	}
 
 	/// A refusal stands while a held fill covers its groups, and ends with them, so a later
@@ -1178,8 +1161,8 @@ mod tests {
 		let (_producer, _requests, _reader, fill) = missed();
 		let mut fills = RangeFills::default();
 		fills.held.push(fill);
-		fills.refused.insert(0..2, Refusal::passing(StreamError::Cancel));
-		fills.refused.insert(2..5, Refusal::dropped(StreamError::NotFound));
+		fills.refused.insert(0..2, Refusal::Passing(StreamError::Cancel));
+		fills.refused.insert(2..5, Refusal::Lost);
 		fills.forget_answered();
 		assert!(fills.refused.get(&0).is_some(), "the held fill still owes it");
 		assert!(fills.refused.get(&2).is_some(), "the held fill still owes it");
@@ -1198,7 +1181,7 @@ mod tests {
 		fills.recovering.insert(1..4);
 		let mut fresh = RangeMap::new();
 		let mut released = RangeSet::new();
-		fresh.insert(1..3, Refusal::passing(StreamError::Cancel));
+		fresh.insert(1..3, Refusal::Passing(StreamError::Cancel));
 		fills.take_refused(&mut fresh, &mut released);
 		assert!(fills.refused.get(&1).is_some(), "handed over");
 		// No longer covered, so a later request asks again rather than waiting on the rest.
@@ -1224,9 +1207,12 @@ mod tests {
 		);
 		let requests = producer.requests();
 		for key in 0..6 {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(
+					crate::Timestamp::from_millis(key * 1000).unwrap(),
+					b"x".as_slice(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1259,7 +1245,7 @@ mod tests {
 	fn a_skipped_start_is_never_a_loss() {
 		let waiter = kio::Waiter::noop();
 		let (producer, requests, mut reader, fill) = missed();
-		Refusal::passing(StreamError::NotFound).answer(&fill, 0..3);
+		Refusal::Passing(StreamError::NotFound).answer(&fill, 0..3);
 		assert!(
 			reader.poll_next_group(&waiter).is_ready(),
 			"the reader stops waiting for the skipped groups"
@@ -1271,7 +1257,7 @@ mod tests {
 		for key in 0..3 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1284,7 +1270,7 @@ mod tests {
 
 		// The publisher naming them not found is a loss: nobody asks again.
 		let (producer, requests, reader, fill) = missed();
-		Refusal::dropped(StreamError::NotFound).answer(&fill, 0..3);
+		Refusal::Lost.answer(&fill, 0..3);
 		drop((reader, fill));
 		let mut reader = producer
 			.subscribe(Subscription::default().with_max(None).with_range(0..3))
@@ -1302,7 +1288,7 @@ mod tests {
 	fn a_skip_answer_is_no_gap_once_the_cache_forgets_it() {
 		let waiter = kio::Waiter::noop();
 		let (producer, _requests, mut reader, fill) = missed();
-		Refusal::skipped().answer(&fill, 0..3);
+		Refusal::Skipped.answer(&fill, 0..3);
 		producer.forget_drops(0..3);
 		assert!(
 			matches!(reader.poll_next_item(&waiter), Poll::Ready(Ok(None))),
@@ -1320,20 +1306,20 @@ mod tests {
 		fills.ask.groups.insert(8..10);
 		fills.skip(2..6, 2..4);
 		fills.skip(8..10, 8..9);
-		assert_eq!(fills.refusal(3), Some((2..4, Refusal::passing(StreamError::NotFound))));
+		assert_eq!(fills.refusal(3), Some((2..4, Refusal::Passing(StreamError::NotFound))));
 
 		// Asking 2..6 whole keeps its range; asking 8..12 retires the range for 8..10.
 		let mut asked = RangeSet::new();
 		asked.insert(2..6);
 		asked.insert(8..12);
 		fills.retire_skipped(&asked);
-		assert_eq!(fills.refusal(3), Some((2..4, Refusal::passing(StreamError::NotFound))));
+		assert_eq!(fills.refusal(3), Some((2..4, Refusal::Passing(StreamError::NotFound))));
 		assert_eq!(fills.refusal(8), None, "the new range says where it starts");
 
 		// A drop stands whatever is asked.
-		fills.refuse(4..5, StreamError::NotFound);
+		fills.refuse(4..5, Refusal::Lost);
 		fills.retire_skipped(&RangeSet::new());
 		assert_eq!(fills.refusal(3), None);
-		assert_eq!(fills.refusal(4), Some((4..5, Refusal::dropped(StreamError::NotFound))));
+		assert_eq!(fills.refusal(4), Some((4..5, Refusal::Lost)));
 	}
 }

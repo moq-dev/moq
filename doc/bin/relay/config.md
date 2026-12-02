@@ -18,7 +18,7 @@ Precedence is CLI, then env, then file, then defaults.
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
 version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07-wip.
-timeout = "30s"                      # Handshake deadline. "0" waits forever.
+timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
 secret = "/etc/moq/reset.key"        # File holding 64 hex chars. Omit for a random key.
@@ -112,8 +112,8 @@ Transport tuning, applied to accepted and dialed connections alike.
 [quic]
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-# keep_alive = "3s"                  # Ping interval; unset or "0s" derives it from the idle timeout.
+# idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
+# ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
@@ -133,16 +133,25 @@ its permissions. `SSLKEYLOGFILE` does not configure native relay logging.
 
 `idle_timeout` is how long a peer that vanished without a close keeps its
 sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
-QUIC uses the smaller of the two endpoints' values, so this also bounds the
-other end.
+Both ends use the smaller of their values, so this also bounds the other end.
+A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
+`unix://`); unset, those keep 30s rather than QUIC's 10s, since their probes
+wait behind TCP's retransmit backoff.
 
-Leave `keep_alive` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
-on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
-advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
-matching change here. If neither end sets an idle timeout, pings still run every
-9s. Set it only for a NAT binding that expires sooner than
-the idle timeout. A value no shorter than the negotiated idle timeout could
-never keep the connection up, so it is capped at the derived interval.
+`ping_interval` is how long a peer may go unheard before a PING probes it, on
+QUIC and QMux alike; the peer counts as stale once unheard for twice it. Leave
+it unset to derive it from the effective idle timeout (the one both ends settle on,
+floored as below): 3/10 of it, so
+3s against the 10s default, and shorter against a peer that advertises a
+shorter `max_idle_timeout`, down to about one probe timeout on QUIC (the idle
+timeout counts as no less than three) and 300ms on QMux. Changing
+`idle_timeout` then needs no matching change here. If both ends turn the idle
+timeout off (`"none"`), QUIC still probes every 9s, while a QMux session sends nothing, so
+behind a proxy with its own idle limit (Cloudflare's is about 100s) expect the
+proxy to close quiet WebSocket sessions. Set it for a NAT binding that expires
+sooner than the idle timeout, or to learn sooner that a peer went quiet. A
+value no shorter than the effective idle timeout could never keep the
+connection up, so the derived interval runs instead.
 
 Raise the receive windows when a fat, long path idles below the link rate: a
 connection carries at most its window per round trip. The 4 MiB
@@ -183,10 +192,11 @@ live_edges = 0                       # No bound.
 max_streams = 100000                 # Concurrent QUIC streams per direction.
 receive_window = 67108864            # Connection-wide receive window (64 MiB).
 send_window = 67108864               # Unacknowledged outgoing data (64 MiB).
+# ping_interval = "500ms"            # Probe peer links faster than [quic]'s; unset by default.
 ```
 
-`[limits.peer.quic]` takes only `max_streams`, `receive_window`, and `send_window`;
-any other `[quic]` key is refused. They replace the `[quic]` values for a
+`[limits.peer.quic]` takes only `max_streams`, `receive_window`, `send_window`, and
+`ping_interval`; any other `[quic]` key is refused. They replace the `[quic]` values for a
 peer's connection once its grant is known, before the SETUP reply, over QUIC,
 WebSocket, or TCP alike. Links the relay dials get them from the handshake on.
 A link carrying a whole cluster is then not throttled by `[quic]` limits sized
@@ -198,6 +208,15 @@ retained groups are bounded separately by its `live_edges` (no bound by
 default), and data sent to it but not yet acknowledged by `send_window`. Peers take the `[quic]` `stream_receive_window`
 like every other connection, so one group stream carries at most about 4 MiB per
 round trip.
+
+`ping_interval` replaces `[quic]`'s for peer links only, so a cluster can notice a
+quiet link sooner without probing every viewer that often. A peer link unheard for
+twice the effective interval counts as stale: the relay ranks the routes it learned
+there as draining, so subscribers prefer another live path, and restores them once
+the peer is heard again. The session stays open until its idle timeout. Every link
+that can probe demotes this way, at the derived interval when this is unset. A
+qmux-00 link has no PING and never demotes, nor does a QMux link whose idle timeout
+both ends turned off with no `ping_interval`, since it sends no probes.
 
 These are the defaults. Each subscription and FETCH holds a stream, as does each
 PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`
@@ -326,7 +345,7 @@ credential to dial come from `[cluster]`, so the relay refuses to start with
 
 ```toml
 [connect]
-timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+timeout = "30s"                      # Dial plus handshake. "none" waits forever; zero is refused.
 tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
 tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API). Reloaded on change.
 tls.key = "relay.key"

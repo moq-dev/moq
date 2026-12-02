@@ -6,10 +6,10 @@ import { Identity, Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import { Source } from "./video/source";
-import { stubSupport } from "./webcodecs.test-util";
+import { Source } from "./video/source.ts";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 function publish(origin: Origin.Producer, path: string, identity?: Identity.Valid) {
 	const publication = origin.route(Path.from(path), { identity: identity && { id: identity, epoch: 0n } });
@@ -442,7 +442,7 @@ it("offers every include's renditions to selection, subscribing only the selecte
 		// Reading the selected rendition, as the decoder does, subscribes that track alone.
 		const frames = broadcast
 			.relativeBroadcast(selection, selected?.broadcast)
-			?.track(Catalog.track("ladder/720p", selected ?? {}))
+			?.track(Catalog.track(selected ?? {}, "ladder/720p"))
 			.subscribe()
 			.ordered();
 		try {

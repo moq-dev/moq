@@ -90,7 +90,7 @@ for source in current released js-current js-released; do
         for verifier in current released; do
             if [[ "$verifier" == current ]]; then bin="$CURRENT"; else bin="$RELEASED"; fi
             "$bin" auth verify --key "$public" --in "$token" >"$token.$verifier.claims"
-            # `auth verify` prints the claims' Rust Debug form, the CLI's only output.
+            # `auth verify` prints the token's JSON payload, or a released CLI the claims' Rust Debug form.
             bun "$DIR/compat/claims.ts" "$token.$verifier.claims"
         done
         bun "$DIR/compat/client.ts" verify "$public" "$token" video ''

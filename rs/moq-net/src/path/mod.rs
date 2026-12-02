@@ -1,17 +1,16 @@
-//! Broadcast paths, the prefixes that grant them, and the patterns that filter them.
+//! Broadcast paths and the prefixes that grant them.
 //!
 //! [`Path`] is a literal coordinate: `/`-separated non-empty segments, with
 //! segment-aware prefix operations. A `\` escapes the `\` or `/` after it, so `a\/b` is one
 //! segment holding a `/`; [`parts`] is the one walk every segment reading goes through.
 //! [`Prefixes`] is a grant or an origin scope: a set of [`Prefix`]es, each covering its
-//! whole subtree. [`Pattern`] describes a set of paths with wildcards, for discovery
-//! filters, and [`Patterns`] is a union of them reduced by containment. All of these live
-//! in [`moq-pattern`](moq_pattern); this module re-exports them beside [`Path`].
+//! whole subtree.
 
-pub use moq_pattern::{
-	InvalidPattern, InvalidPrefix, Parts, Pattern, Patterns, Prefix, Prefixes, Segment, Specificity, escape, parts,
-	unescape,
-};
+mod parts;
+mod prefix;
+
+pub use parts::{Parts, escape, parts, unescape};
+pub use prefix::{InvalidPrefix, Prefix, Prefixes};
 
 use std::fmt::{self, Display};
 use std::sync::Arc;
@@ -73,6 +72,23 @@ pub enum Error {
 	/// A `\` before anything but `\` or `/`, which would give one namespace field several spellings.
 	#[error(r"path contains a `\` that escapes neither `\` nor `/`")]
 	InvalidEscape,
+
+	/// More segments than [`Path::MAX_PARTS`].
+	#[error("path has more than {} segments", Path::MAX_PARTS)]
+	TooDeep,
+}
+
+// How many segments `s` has; an escaped `/` splits none.
+fn segments(s: &str) -> usize {
+	if s.is_empty() { 0 } else { parts(s).count() }
+}
+
+// A resolved path's segment bound, which a `Relative` (holding `..` steps) is exempt from.
+fn bound_depth(s: &str) -> Result<(), Error> {
+	match segments(s) > Path::MAX_PARTS {
+		true => Err(Error::TooDeep),
+		false => Ok(()),
+	}
 }
 
 // A path is refused rather than normalized, so each one has exactly one spelling.
@@ -171,9 +187,17 @@ impl Path {
 	///
 	/// The empty string is the root path. Anything else must be non-empty segments joined
 	/// by `/`: a leading, trailing, or doubled `/` fails with [`Error::EmptySegment`], a `\`
-	/// before anything but `\` or `/` with [`Error::InvalidEscape`], and a string longer
-	/// than [`Path::MAX_BYTES`] with [`Error::TooLong`].
+	/// before anything but `\` or `/` with [`Error::InvalidEscape`], a string longer
+	/// than [`Path::MAX_BYTES`] with [`Error::TooLong`], and one deeper than
+	/// [`Path::MAX_PARTS`] with [`Error::TooDeep`].
 	pub fn new(s: &str) -> Result<Self, Error> {
+		let path = Self::any_depth(s)?;
+		bound_depth(s)?;
+		Ok(path)
+	}
+
+	// `new` without the depth bound, for a `Relative`'s `..` steps.
+	fn any_depth(s: &str) -> Result<Self, Error> {
 		validate(s)?;
 		Ok(Self(Repr::copy_bounded(s)))
 	}
@@ -184,7 +208,7 @@ impl Path {
 	///
 	/// If the literal is not a valid path.
 	pub fn from_static(s: &'static str) -> Self {
-		if let Err(err) = validate(s) {
+		if let Err(err) = validate(s).and_then(|()| bound_depth(s)) {
 			panic!("invalid path literal {s:?}: {err}");
 		}
 		Self(Repr::Static(s))
@@ -355,7 +379,7 @@ impl Path {
 
 	/// Join this path with another path component.
 	///
-	/// Fails if the result is longer than [`Path::MAX_BYTES`].
+	/// Fails if the result is longer than [`Path::MAX_BYTES`] or deeper than [`Path::MAX_PARTS`].
 	///
 	/// # Examples
 	/// ```
@@ -391,6 +415,9 @@ impl Path {
 		if len > Self::MAX_BYTES {
 			return Err(Error::TooLong);
 		}
+		if segments(a) + segments(b) > Self::MAX_PARTS {
+			return Err(Error::TooDeep);
+		}
 		if len <= INLINE {
 			let mut buf = [0; INLINE];
 			buf[..a.len()].copy_from_slice(a.as_bytes());
@@ -421,7 +448,7 @@ impl Path {
 	/// [`Relative::new`] strips redundant `.` segments, but preserves a lone `.` so it can
 	/// reference the base's parent.
 	///
-	/// Fails if the result is longer than [`Path::MAX_BYTES`].
+	/// Fails if the result is longer than [`Path::MAX_BYTES`] or deeper than [`Path::MAX_PARTS`].
 	///
 	/// # Examples
 	/// ```
@@ -667,7 +694,7 @@ impl Display for Path {
 impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
-			Error::TooLong => DecodeError::BoundsExceeded,
+			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
 			Error::EmptySegment | Error::InvalidEscape => DecodeError::InvalidValue,
 		}
 	}
@@ -676,7 +703,7 @@ impl From<Error> for DecodeError {
 impl From<Error> for crate::Error {
 	fn from(err: Error) -> Self {
 		match err {
-			Error::TooLong => crate::Error::BoundsExceeded(crate::BoundsExceeded),
+			Error::TooLong | Error::TooDeep => crate::Error::BoundsExceeded(crate::BoundsExceeded),
 			err => crate::Error::Path(err),
 		}
 	}
@@ -686,6 +713,7 @@ impl<'a, V> Decode<'a, V> for Path {
 	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
 		// Borrowed from the wire bytes, so the path's own copy is the only one.
 		let path = Path::new(r.str()?)?;
+		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
 		if path.depth() > Path::MAX_PARTS {
 			return Err(DecodeError::BoundsExceeded);
 		}
@@ -695,6 +723,7 @@ impl<'a, V> Decode<'a, V> for Path {
 
 impl<V> Encode<V> for Path {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
+		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
 		if self.depth() > Path::MAX_PARTS {
 			return Err(EncodeError::BoundsExceeded);
 		}
@@ -775,12 +804,14 @@ impl Relative {
 	/// Fails like [`Path::new`] on a string that is not a valid path, and strips redundant
 	/// `.` segments from one that is. See the type-level doc for the full rules.
 	pub fn new(s: &str) -> Result<Self, Error> {
-		let path = Path::new(s)?;
+		// Unbounded in depth: `..` steps between two valid paths can pass `Path::MAX_PARTS`,
+		// and only the path it resolves to is held to it.
+		let path = Path::any_depth(s)?;
 		if !path.parts().any(|seg| seg == ".") {
 			return Ok(Self(path));
 		}
 		// Dropping whole segments leaves a valid path no longer than this one.
-		Ok(Self(Path::new(&normalize_relative_segments(&path))?))
+		Ok(Self(Path::any_depth(&normalize_relative_segments(&path))?))
 	}
 
 	/// The normalized path as a string slice.
@@ -1085,6 +1116,34 @@ mod tests {
 	}
 
 	#[test]
+	fn test_max_parts() {
+		let segments = |n: usize| vec!["a"; n].join("/");
+		let deepest = segments(Path::MAX_PARTS);
+		let deeper = segments(Path::MAX_PARTS + 1);
+
+		// Every absolute constructor accepts the limit and refuses one segment more.
+		assert_eq!(Path::new(&deepest).unwrap().depth(), Path::MAX_PARTS);
+		assert_eq!(Path::new(&deeper), Err(Error::TooDeep));
+		assert_eq!(Path::try_from(deeper.clone()), Err(Error::TooDeep));
+
+		// Joins and resolution can outgrow both sides.
+		let half = Path::new(&segments(Path::MAX_PARTS / 2)).unwrap();
+		assert_eq!(half.join(&half).unwrap().depth(), Path::MAX_PARTS);
+		assert_eq!(half.join(&Path::new(&deepest).unwrap()), Err(Error::TooDeep));
+		let base = Path::new(&deepest).unwrap();
+		assert_eq!(base.resolve(&Relative::new("b/c").unwrap()), Err(Error::TooDeep));
+		assert_eq!(base.try_resolve(&Relative::new("b/c").unwrap()), None);
+
+		// A relative reference between two 18-part paths walks up and down past the limit,
+		// so only the path it resolves to is bounded.
+		let from = Path::new(&format!("{}/x", segments(17))).unwrap();
+		let to = Path::new(&vec!["b"; 18].join("/")).unwrap();
+		let rel = to.relative(&from).expect("a reference between valid paths");
+		assert!(rel.as_str().split('/').count() > Path::MAX_PARTS);
+		assert_eq!(from.resolve(&rel), Ok(to));
+	}
+
+	#[test]
 	fn test_max_bytes() {
 		let longest = "a".repeat(Path::MAX_BYTES);
 		let longer = format!("{longest}b");
@@ -1158,16 +1217,13 @@ mod tests {
 			.join("/");
 		let too_deep = format!("{ok}/extra");
 
-		// Encode enforces the limit.
+		// No path past the limit exists to encode.
 		let mut buf = Vec::new();
 		Path::new(&ok)
 			.unwrap()
 			.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
 			.unwrap();
-		assert!(matches!(
-			Path::new(&too_deep).unwrap().encode_bytes(Version::Lite04),
-			Err(EncodeError::BoundsExceeded)
-		));
+		assert_eq!(Path::new(&too_deep).err(), Some(Error::TooDeep));
 
 		// Decode round-trips at the limit.
 		let decoded =

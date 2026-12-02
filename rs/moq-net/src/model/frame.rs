@@ -1,4 +1,4 @@
-//! Frames are the leaf of the model: a sized, optionally timestamped payload within a group.
+//! Frames are the leaf of the model: a sized, timestamped payload within a group.
 //!
 //! A group is a single ordered stream, so at most one frame is ever in flight.
 //! Completed frames are plain data ([`Frame`]); the in-flight frame is written
@@ -17,11 +17,11 @@ use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::cache;
+use crate::clock::Instant;
 use crate::group::{self, GroupState};
-use crate::time::Instant;
 use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
-/// A chunk of data with an upfront size and an optional presentation timestamp.
+/// A chunk of data with an upfront size and a presentation timestamp.
 ///
 /// This is just the header; the payload is carried separately (as a completed
 /// [`Frame`] or streamed via [`Producer`] / [`Consumer`]).
@@ -37,8 +37,8 @@ pub struct Info {
 	pub timestamp: Timestamp,
 }
 
-/// A completed frame: an optional timestamp, its full, contiguous payload, and when it
-/// arrived.
+/// A completed frame: its timestamp, its full, contiguous payload, and when it
+/// was created in this node's cache.
 ///
 /// Reading a frame whole is a zero-copy slice of what its group stores, except for a
 /// frame larger than a storage segment that arrived in pieces: the group keeps that as
@@ -51,8 +51,9 @@ pub struct Frame {
 	pub timestamp: Timestamp,
 	/// The full frame payload.
 	pub payload: Bytes,
-	// Stamped as the frame enters a group's cache; see [`Self::arrived`].
-	pub(super) arrived: Instant,
+	/// When the frame was created in this node's cache, as its last byte landed, on the
+	/// ambient clock; writing the frame to a group replaces any value set here.
+	pub created: Instant,
 }
 
 impl Frame {
@@ -63,17 +64,8 @@ impl Frame {
 			timestamp,
 			payload: payload.into_bytes(),
 			// Stamped when written to a group, so building one never reads the clock.
-			arrived: Instant::ZERO,
+			created: Instant::ZERO,
 		}
-	}
-
-	/// When the frame's last byte landed in this node's cache, on the ambient clock.
-	///
-	/// A frame read from a group carries the instant it was written, received, or fetched
-	/// into it, so a reader judges lateness on that rather than on when it got around to
-	/// reading. A frame not yet written to a group carries the clock's origin.
-	pub fn arrived(&self) -> Instant {
-		self.arrived
 	}
 }
 
@@ -247,8 +239,8 @@ impl Buf for Payload {
 pub(crate) struct Cached {
 	pub timestamp: Timestamp,
 	pub payload: Payload,
-	// When the frame's last byte landed in this node's cache; see [`Frame::arrived`].
-	pub arrived: Instant,
+	// When the frame's last byte landed in this node's cache; see [`Frame::created`].
+	pub created: Instant,
 }
 
 impl From<Frame> for Cached {
@@ -256,7 +248,7 @@ impl From<Frame> for Cached {
 		Self {
 			timestamp: frame.timestamp,
 			payload: Payload::Whole(frame.payload),
-			arrived: frame.arrived,
+			created: frame.created,
 		}
 	}
 }
@@ -1277,7 +1269,7 @@ impl FrameBuf {
 /// the payload streams in. [`Self::group`] still reads the group meanwhile.
 ///
 /// The total bytes written must exactly match [`Info::size`]; call [`Self::finish`] to
-/// commit the frame (or [`Self::abort`] to fail it). Dropping it without either aborts
+/// commit the frame (or [`Self::abort`] to give it up). Dropping it without either aborts
 /// the group, since an unfinished frame leaves the group's stream broken.
 ///
 /// A single whole-frame [`write`](Self::write) keeps the caller's allocation
@@ -1291,8 +1283,6 @@ pub struct Producer {
 	info: Info,
 	// Set once the frame is committed (finished) or aborted, so Drop is a no-op.
 	done: bool,
-	// A receive handler's cancellation cleanup, carried across polls.
-	cancel_on_drop: bool,
 	// Ingress payload meter, inherited from the parent group. Counts each written
 	// chunk's bytes. Empty (no-op) for an untagged group.
 	stats: stats::Meter,
@@ -1315,7 +1305,6 @@ impl Producer {
 			buf,
 			info,
 			done: false,
-			cancel_on_drop: false,
 			stats: stats::Meter::default(),
 			admission,
 		}
@@ -1324,14 +1313,6 @@ impl Producer {
 	/// Attach the parent group's ingress meter, so written chunks bump `bytes`.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter;
-		self
-	}
-
-	/// Transfer a receive handler's cancellation cleanup into its in-flight frame.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	// A dropped receive handler cannot name its error; a public driver aborts explicitly.
-	pub(crate) fn cancel_on_drop(mut self) -> Self {
-		self.cancel_on_drop = true;
 		self
 	}
 
@@ -1425,18 +1406,39 @@ impl Producer {
 			timestamp: self.info.timestamp,
 			payload,
 			// Stamped by the commit, once readable.
-			arrived: Instant::ZERO,
+			created: Instant::ZERO,
 		});
 		self.done = true;
 		committed?;
 		Ok(group)
 	}
 
-	/// Abort the frame (and its group) with the given error.
-	pub fn abort(mut self, err: Error) -> Result<()> {
-		self.group.as_mut().expect("frame owns its group").frame_abort(err);
+	/// Give up the frame and its group, as [`group::Producer::abort`] does, and as dropping
+	/// the frame unfinished does.
+	pub fn abort(mut self) {
+		self.group.as_mut().expect("frame owns its group").frame_abort();
 		self.done = true;
-		Ok(())
+	}
+
+	/// Abort the frame and its group with `err`, for a session tearing down a frame whose
+	/// stream failed here rather than at the peer.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort_with(mut self, err: Error) {
+		let group = self.group.as_mut().expect("frame owns its group");
+		let _ = group.handle().abort(err);
+		self.done = true;
+	}
+
+	/// Abort with the error the peer reset the stream with, as the group's
+	/// [`abort_received`](crate::group::Producer) does: a policy code there is the upstream's,
+	/// not this node's.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort_received(mut self, err: Error) {
+		self.group
+			.as_mut()
+			.expect("frame owns its group")
+			.frame_abort_received(err);
+		self.done = true;
 	}
 
 	/// Heap bytes the frame's buffer currently holds for the payload.
@@ -1448,21 +1450,12 @@ impl Producer {
 
 impl Drop for Producer {
 	fn drop(&mut self) {
-		// An unfinished frame leaves the group stream broken; fail the group so
-		// consumers surface an error instead of hanging on the partial forever.
-		// A group already aborted (superseded, evicted, cancelled) carries its own
-		// reason, so cutting its in-flight frame short is expected.
+		// An unfinished frame leaves the group stream broken, so the group is given up as
+		// `abort` does, rather than its readers hanging on the partial forever.
 		if !self.done
 			&& let Some(group) = self.group.as_mut()
 		{
-			if !group.is_aborted() && !self.cancel_on_drop {
-				tracing::warn!(group = group.start, "frame::Producer dropped before writing all bytes");
-			}
-			group.frame_abort(if self.cancel_on_drop {
-				Error::Cancel
-			} else {
-				Error::Dropped
-			});
+			group.frame_abort();
 		}
 		if let Some(admission) = self.admission.take() {
 			self.buf.release(admission);
@@ -1729,9 +1722,20 @@ impl Consumer {
 				}
 			};
 			// This copy was dense through its frame, so the replacement's must be the same
-			// Object ID: a copy that begins past a gap holds different content there.
-			if frame.fields.as_ref().is_some_and(|fields| fields.id != index) {
-				return Poll::Ready(Err(Error::Unsupported));
+			// Object ID: a copy that begins past a gap holds different content there. A timed
+			// copy's are moq-timestamp IDs instead, the same on every copy aligned from frame 0
+			// (see `group::GroupState::relayed`), whichever draft each route spoke.
+			if let Some(fields) = frame.fields.as_ref()
+				&& fields.id != index
+				&& self.fields.as_ref().is_none_or(|own| own.id != fields.id)
+			{
+				let aligned = frame.info.timestamp.scale().is_some() && {
+					let state = frame.state.read();
+					state.offset == 0 && !state.sparse()
+				};
+				if !aligned {
+					return Poll::Ready(Err(Error::Unsupported));
+				}
 			}
 			// Same name, same content: a different size is the routes disagreeing.
 			if frame.info.size != self.info.size || frame.inflated != self.inflated {
@@ -1757,7 +1761,7 @@ impl Consumer {
 	/// `Old` once the drift budget gives up on a stalled read, else `res`.
 	fn poll_expired_or<T>(&mut self, waiter: &kio::Waiter, res: Poll<Result<T>>) -> Poll<Result<T>> {
 		match self.poll_expired(waiter) {
-			true => Poll::Ready(Err(Error::Old)),
+			true => Poll::Ready(Err(Error::Stream(crate::StreamError::Old))),
 			false => res,
 		}
 	}
@@ -1797,7 +1801,7 @@ impl Consumer {
 			Resume::Route(routed) => Some(&routed.recover),
 			_ => None,
 		};
-		if !expiry.policy.is_expired(recover, waiter) {
+		if expiry.policy.is_expired(recover, waiter).is_none() {
 			return false;
 		}
 
@@ -1825,7 +1829,7 @@ impl Consumer {
 
 	fn poll_read_chunk_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		if self.expired {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		let size = self.info.size as usize;
 		loop {
@@ -1855,7 +1859,7 @@ impl Consumer {
 			// Nothing buffered and the frame isn't finished: this park is the stall the
 			// drift budget exists to bound, and the only place it can apply.
 			if self.poll_expired(waiter) {
-				return Poll::Ready(Err(Error::Old));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 			}
 			let Source::Partial(buf) = &self.source else {
 				unreachable!("only a partial frame waits for its bytes");
@@ -1888,7 +1892,7 @@ impl Consumer {
 
 	fn poll_read_all_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes>> {
 		if self.expired {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		let buf = match &self.source {
 			Source::Complete(payload) => {
@@ -1904,7 +1908,7 @@ impl Consumer {
 		let read_idx = self.read_idx;
 		// Waiting on the rest of the payload is a stall; see `poll_read_chunk`.
 		if buf.written(Ordering::Acquire) < size && self.poll_expired(waiter) {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		ready!(poll_state(&self.state, waiter, |state| {
 			if let Some(err) = state.outcome.error() {

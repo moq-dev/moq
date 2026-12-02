@@ -6,7 +6,7 @@ import {
 	type SourceConfig,
 	type StreamTrack,
 	sourceKind,
-} from "./types";
+} from "./types.ts";
 
 // A MediaStreamTrack stand-in: the helpers only ever check the shape, never the prototype, so they
 // stay correct for a track that came from another realm (an iframe, a worker).

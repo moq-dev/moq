@@ -29,6 +29,7 @@ informative:
   secure: I-D.ietf-moq-secure-objects
   aeadlimits: I-D.irtf-cfrg-aead-limits
   hang: I-D.lcurley-moq-hang
+  moq-timestamp: I-D.lcurley-moq-timestamp
 
 --- abstract
 
@@ -110,7 +111,7 @@ The path carries no protection marker; a plaintext consumer simply fails to find
 
 Epoch and path are neither secret nor authenticated.
 A relay presenting a wrong epoch causes authentication failure, and withholding a newer instance denies service, but neither can cause nonce reuse because only the publisher chooses its encrypting epoch.
-Group starts and datagram sequences restart freely across instances.
+Group starts and datagram timestamps restart freely across instances.
 
 
 # Key Derivation {#derive}
@@ -173,8 +174,8 @@ key      = HKDF-Expand(prk, key_info, 16)
 # Object Identity {#identity}
 A protected object is identified by `(generation, physical_name, domain, group, frame)`.
 
-- **Grouped frames** (`domain = 0x00`): `group` is the group start (moq-lite-07 Group Start, earlier moq-lite Group Sequence, or MOQT Group ID); `frame` is the zero-based write-order frame index within the group. On {{moqt}}, `frame` is the explicit Object ID, never its arrival ordinal: publishers supporting both transports MUST assign contiguous Object IDs from `0` so each matches its {{moql}} write-order index, relays MUST NOT renumber protected objects, and an Object ID above `2^32-1` MUST be refused as `identity` before encryption or decryption.
-- **Datagrams** (`domain = 0x01`): `group` is the datagram sequence (moq-lite-07 Sequence, moq-lite-05/06 Group Sequence, or MOQT `OBJECT_DATAGRAM` Group ID at Object ID `0`); `frame = 0`.
+- **Grouped frames** (`domain = 0x00`): `group` is the group start (moq-lite-07 Group Start, earlier moq-lite Group Sequence, or MOQT Group ID); `frame` is the zero-based write-order frame index within the group. On {{moqt}} without {{moq-timestamp}} Object IDs, `frame` is the explicit Object ID, never its arrival ordinal: publishers supporting both transports MUST assign contiguous Object IDs from `0` so each matches its {{moql}} write-order index, relays MUST NOT renumber protected objects, and an Object ID above `2^32-1` MUST be refused as `identity` before encryption or decryption. When {{moq-timestamp}} encodes timestamps in Object IDs, `frame` remains the zero-based write-order index, so relays bridging {{moql}} and {{moqt}} preserve nonces without re-encrypting. Such an Object ID encodes time rather than frame count, so a partial mid-group {{moqt}} delivery does not reveal its starting index: a consumer of a protected {{moq-timestamp}} track MUST receive each group from its first object (`frame = 0`) unless the transport supplies the starting frame index (as {{moql}} `Frame Start` does), and relays MUST NOT drop or reorder frames inside a protected group.
+- **Datagrams** (`domain = 0x01`): `group` is the datagram's timestamp value, its only key (moq-lite-07 `Timestamp`, or MOQT `OBJECT_DATAGRAM` Group ID at Object ID `0`, which carries the same value); `frame = 0`. This profile targets moq-lite-07 and later and MOQT datagram-only tracks: moq-lite-05/06 convert a datagram's timestamp between timescales and carry a separate Group Sequence, so protected datagrams are not delivered over them.
 
 The 96-bit AES-128-GCM nonce is:
 
@@ -190,7 +191,7 @@ All immutable end-to-end fields are bound via HKDF info or the nonce; mutable ro
 Let `Nt = 16`.
 Each MoQ frame or datagram payload carries `ciphertext || tag` directly, with no inner header.
 
-Within a generation, a publisher MUST assign strictly increasing group starts per semantic name, monotonic datagram sequences, and write-order frame indices; encrypting an already-used identity MUST be refused (`reuse`).
+Within a generation, a publisher MUST assign strictly increasing group starts per semantic name, strictly increasing datagram timestamps, and write-order frame indices; encrypting an already-used identity MUST be refused (`reuse`).
 Relays forward ciphertext unchanged.
 
 ## Plaintext Ceiling
@@ -198,7 +199,7 @@ Protected payload length is `len(plaintext) + 16`.
 A publisher MUST refuse plaintext whose protected payload exceeds the transport limit (`oversize`) before transmission:
 
 - **Grouped frames**: at most `32 MiB - 16` bytes (matching the interoperable 32 MiB grouped-frame cap).
-- **Datagrams**: at most `1200 - 28 - 16 = 1156` bytes, reserving 28 bytes for the widest {{moql}} datagram header (1-byte Type plus three 9-byte varints: Subscribe ID, Sequence, Timestamp).
+- **Datagrams**: at most `1200 - 28 - 16 = 1156` bytes, reserving a fixed 28 bytes for the datagram header, more than any version's widest, so a hop's choice never changes the cap.
 
 ## Catalogs
 Catalogs (e.g., {{hang}} `catalog.json` or MSF `catalog`) are ordinary tracks published under their derived physical names.
@@ -224,13 +225,13 @@ Typed failures:
 - `reuse`: encrypting an identity already used by this instance.
 - `oversize`: protected payload exceeds transport ceiling, or ciphertext is shorter than `16` bytes or exceeds that ceiling.
 - `authentication`: AEAD open fails (including any relocation across context, epoch, kid, track, domain, group, or frame).
-- `duplicate`: datagram sequence already opened within the receiver's retained window (operational, not cryptographic).
+- `duplicate`: datagram timestamp already opened within the receiver's retained window (operational, not cryptographic).
 
 Failure propagation:
 
 - On a grouped track, `authentication` MUST terminate the track with `authentication`.
 - On a datagram track, `identity`, `oversize`, or `authentication` MUST drop that datagram with that code while the track continues; `exhausted` fails the read.
-- Receivers SHOULD suppress duplicate datagram sequences within a bounded window (1024 sequences below the highest opened is RECOMMENDED).
+- Receivers SHOULD suppress duplicate datagram timestamps within a bounded window (the 1024 greatest distinct opened timestamps is RECOMMENDED, counted in datagrams since timestamps are sparse at any scale).
 - Late joiners MAY start at any group; gaps are normal and never errors.
 
 
@@ -271,7 +272,7 @@ This document requests no registrations.
 - Forbid applications from relying on group completeness, which is unauthenticated.
 - Derive physical track names by AES-128-GCM encryption of the padded semantic name under an HMAC-SHA-256 nonce, so a publisher recovers any requested name, and bind AEAD keys to the semantic name.
 - Drop a datagram that fails to open with its own `identity`, `oversize`, or `authentication` code; an `exhausted` open still fails the read.
-- A datagram belongs to a datagram track with its own sequence, independent of a stream track of the same name; the datagram domain keeps the two apart.
+- A datagram belongs to a datagram track keyed by its own timestamps, independent of a stream track of the same name; the datagram domain keeps the two apart.
 
 ## moq-e2ee-00
 {:numbered="false"}

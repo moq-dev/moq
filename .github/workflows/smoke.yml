@@ -311,27 +311,6 @@ jobs:
           fi
           just token --generators "$impls" --verifiers "$impls"
 
-  # The Kotlin cells resolve from Google's Maven Central mirror, since Central
-  # rate-limits shared runner IPs. This one job asks Central, so a lagging mirror
-  # fails loudly here, and a block on this runner leaves the matrix alone.
-  maven-mirror:
-    name: Maven mirror is current
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 5
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/just
-
-      - name: Compare dev.moq:moq on the mirror and Central
-        run: just maven-mirror
-
   relays:
     name: External relay interop
     runs-on: ubuntu-latest
@@ -402,16 +381,16 @@ jobs:
           path: test/smoke/_site/
           if-no-files-found: error
 
-  # Publish the relay report from main only (nightly or on demand), never from a
-  # PR. moq has one Pages site, so this commits under relays/ on the gh-pages
-  # branch the nightly benchmark table and the interop report also write, then
-  # deploys that whole branch. Sharing nightly.yml's concurrency group, with every
+  # Publish the relay report from main only (nightly or on demand). moq has one
+  # Pages site, so this commits under relays/ on the gh-pages branch the nightly
+  # benchmark table and the interop report also write, then deploys that whole
+  # branch. Sharing nightly.yml's concurrency group, with every
   # waiting writer queued, keeps the writers from racing the branch or each
   # other's deploy.
   relays-report:
     name: Publish relay report
     needs: relays
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.relays.outputs.report == 'success' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.relays.outputs.report == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -481,7 +460,7 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
           version: 1.31.0
           github-cache-mode: objects
@@ -525,7 +504,7 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
           version: 1.31.0
           github-cache-mode: objects
@@ -597,7 +576,7 @@ jobs:
   interop-runner-report:
     name: Publish upstream runner report
     needs: interop-runner
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.interop-runner.outputs.report == 'success' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.interop-runner.outputs.report == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:

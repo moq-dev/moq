@@ -55,7 +55,7 @@ class FeaturesTest(unittest.TestCase):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
                         for feature, crates in {
-                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['moq-nvenc'],
+                            'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['kodecs-nvenc'],
                             'render': ['wgpu'], 'vpx': ['libvpx-native-sys'], 'capture': ['cpal'],
                         }.items():
                             if feature in features:
@@ -116,7 +116,7 @@ class FeaturesTest(unittest.TestCase):
         passed, expected = self.run_features(nested=True)
         self.assertEqual(passed.returncode, 0, passed.stderr)
         failures = []
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             failures.append(
                 next(call for call in expected if call[0] == "cargo" and call[1] != "tree" and package in call)
             )
@@ -124,7 +124,7 @@ class FeaturesTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(calls, expected)
         summary = "\n".join(line for line in failed.stderr.splitlines() if line.startswith("checks: failed: "))
-        for package in ("kio", "moq-net", "moq-quic", "moq-crypto", "moq-video"):
+        for package in ("kio", "moq-net", "kuic", "moq-crypto", "moq-video"):
             self.assertIn(package, summary)
         self.assertIn("checks: just rs coroutines", failed.stdout)
 
@@ -326,13 +326,10 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(len(shared), 1)
         self.assertIn("--no-fail-fast", shared[0])
         self.assertIn("--bench http_idle", shared[0])
-        self.assertIn("--bench chunk_interleaving", shared[0])
         self.assertIn("--bench worker_turns", shared[0])
-        self.assertIn("-p moq-pattern", shared[0])
-        self.assertIn("--bench matching", shared[0])
         self.assertIn("--bench containers", shared[0])
-        self.assertIn("-p moq-quic", shared[0])
-        self.assertIn("moq-quic/fuzz", shared[0])
+        self.assertIn("-p kuic", shared[0])
+        self.assertIn("kuic/fuzz", shared[0])
         self.assertIn("--bench wire", shared[0])
 
     def test_every_cargo_bench_target_runs_nightly(self):

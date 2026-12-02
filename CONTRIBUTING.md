@@ -11,7 +11,7 @@ under the files they change.
 
 PRs into `main` are squashed through GitHub's merge queue, so the PR title becomes the commit subject in `git log`.
 The one exception is the maintainer's pre-release merge of `release` into `main`, which lands as a merge commit (see [Releases](#releases)).
-PRs into `release` use a merge commit, so their history survives until they land.
+PRs into `release` land through its merge queue as merge commits, so a cut keeps `main`'s history.
 
 - Use conventional-commit subjects (`feat(watch): ...`, `fix: ...`, `chore: ...`, `docs: ...`)
 - Never commit binaries or build artifacts (`.a`, `.so`, `.dylib`, `.dll`, wheels).
@@ -35,12 +35,12 @@ Run `just ci` before every push, and mark the PR ready yourself when the work is
 
 # Landing gate
 
-**Check** runs only on PRs into `release`, including drafts. PRs into `main` get their verdict from the merge queue; run `just ci` locally for a signal before queueing. **Queue** reports as skipped until queued.
-`main` lands only through GitHub's merge queue, one PR at a time: each `merge_group` build runs `just ci` against the group's base on the maintainer's self-hosted runner (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`, whose last job posts the required **Queue** context), and the queue squashes exactly the tree it tested.
+No CI runs on pull requests: run `just ci` locally before every push. PRs into `main` and `release` get their verdict from the merge queue; **Merge queue / CI** reports as skipped until queued.
+Both branches land only through GitHub's merge queue, one PR at a time: each `merge_group` build runs on the maintainer's self-hosted runner (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`, whose build is the required **Merge queue / CI** context), and the queue lands exactly the tree it tested. A `main` group runs `just ci` against the group's base; a `release` group runs `just gate` and `just api-diff`, which refuses a backport that changes the published API (see [RELEASE.md](RELEASE.md)).
 Request landing with `quest merge <pr> --land <full-head-sha>` once the review is clean and the maintainer has approved merging that PR, by number or through a standing go-ahead that covers it. A clean review, a bot verdict, or an "accept all" on decisions is not that approval.
 An agent that enqueues carries that approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
 `quest merge --land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.
-Local and hosted checks select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and it, the feature matrix, optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main` and on PRs into `release`.
+Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and it, the feature matrix, optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
 Repository tooling tests run whole files in `just gh test`, listed explicitly in
 `.github/justfile`; the merge gate runs them only when a path they read changes (the `tooling` module in `sh/dispatch.sh`), and `just gate` runs them always. Slow fixtures live in separate `*.slow.test.py` files;
 `just gh test-integration` runs those files and selector timing nightly.
@@ -71,9 +71,9 @@ Focus on the core problem, offering a potential solution only if it's obvious.
 
 # Forks
 
-`rs/moq-quic` is our hard fork of quinn, the QUIC stack MoQ builds on.
+`rs/kuic` is our hard fork of quinn, the QUIC stack MoQ builds on.
 It never merges upstream: fixes are ported by hand, and each carried change is listed in its README with its upstream PR, or the reason it has none.
-For an advisory against Quinn, follow the advisory triage in [`rs/moq-quic/README.md`](rs/moq-quic/README.md).
+For an advisory against Quinn, follow the advisory triage in [`rs/kuic/README.md`](rs/kuic/README.md).
 
 # Releases
 

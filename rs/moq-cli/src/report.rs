@@ -410,7 +410,7 @@ impl Echo {
 /// The next catalog update, or never once there is no catalog to read.
 async fn next<S: Stream>(catalog: &mut Option<S>) -> moq_mux::Result<Option<moq_mux::catalog::hang::Catalog<S::Ext>>> {
 	match catalog {
-		Some(catalog) => catalog.next().await,
+		Some(catalog) => Ok(catalog.next().await?.map(|timed| timed.value)),
 		None => std::future::pending().await,
 	}
 }
@@ -805,7 +805,7 @@ mod tests {
 			.await
 			.expect("never asked")
 			.expect("the claim closed")
-			.reject(moq_net::Error::NotFound);
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 
 		let route = origin

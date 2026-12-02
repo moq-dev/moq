@@ -4,7 +4,7 @@
 
 An operator sets one relay config option naming an interface, and the relay's TCP
 listener port is served from the user-space stack. QMux over `tcp://`,
-`tls://`, `ws://`, and `wss://` gets late commit and moq-congestion. HTTP (axum
+`tls://`, `ws://`, and `wss://` gets late commit and kongest. HTTP (axum
 and hyper) and everything else on the port runs over its stream. Startup fails
 with a clear error when XDP cannot attach. Kernel TCP stays the default.
 

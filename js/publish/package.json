@@ -22,7 +22,7 @@
 		"./src/support/element.ts"
 	],
 	"scripts": {
-		"build": "rm -rf dist && vite build && tsc -p tsconfig.build.json && bun ../common/package.ts && tsc --project test-dts/tsconfig.json",
+		"build": "rm -rf dist && vite build && tsc -p tsconfig.build.json && bun ../common/package.ts && tsc --project test-dts/tsconfig.json && tsc --project test-dts/tsconfig.nodenext.json",
 		"check": "bun check --no-script",
 		"test": "bun test --pass-with-no-tests",
 		"release": "bun ../common/release.ts"
@@ -34,14 +34,14 @@
 		"@moq/net": "workspace:^",
 		"@moq/signals": "workspace:^",
 		"@moq/video": "workspace:^",
-		"mediabunny": "^1.66.0"
+		"mediabunny": "^1.66.4"
 	},
 	"devDependencies": {
 		"@moq/common": "workspace:*",
 		"@moq/libav": "workspace:^",
 		"@moq/ui": "workspace:^",
 		"@types/audioworklet": "^0.0.102",
-		"@types/bun": "^1.4.4",
+		"@types/bun": "^1.4.5",
 		"@typescript/lib-dom": "npm:@types/web@^0.0.358",
 		"playwright": "1.64.1",
 		"typescript": "7.0.2",

@@ -27,7 +27,7 @@ openh264 = ["moq-video/openh264"]
 # Intel/AMD VAAPI hardware codecs (Linux; libva dlopen'd at runtime, and
 # moq-vaapi checks its bindings in, so nothing is needed on the build host).
 vaapi = ["moq-video/vaapi"]
-# The V4L2 M2M codecs of an ARM SoC (Linux; moq-v4l checks its bindings in, so
+# The V4L2 M2M codecs of an ARM SoC (Linux; kodecs-v4l checks its bindings in, so
 # nothing is needed on the build host).
 v4l2 = ["moq-video/v4l2"]
 

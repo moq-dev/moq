@@ -18,8 +18,8 @@ use crate::quic::driver::Duration;
 use crate::quic::driver::runtime::{AsyncUdpSocket, wrap_udp_socket};
 use bytes::{Buf, Bytes};
 use kio::clock::{sleep, timeout};
-use moq_quic::RandomConnectionIdGenerator;
-use moq_sock::udp::RecvMeta;
+use kuic::RandomConnectionIdGenerator;
+use kuic_sock::udp::RecvMeta;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
 	RootCertStore,
@@ -48,7 +48,7 @@ async fn handshake_timeout() {
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
@@ -90,7 +90,7 @@ async fn close_endpoint() {
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
@@ -133,7 +133,7 @@ async fn driver_panic_fails_connecting() {
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
@@ -263,7 +263,7 @@ fn server_endpoint(config: server::Config, addr: SocketAddr) -> Result<Endpoint,
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
-	moq_sock::bind::udp(moq_sock::bind::Udp::new(addr))
+	kuic_sock::bind::udp(kuic_sock::bind::Udp::new(addr))
 }
 
 fn endpoint_with_config(transport_config: transport::Config) -> Endpoint {
@@ -280,7 +280,7 @@ impl EndpointFactory {
 	fn new() -> Self {
 		Self {
 			cert: (|| -> std::result::Result<_, rcgen::Error> {
-				let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+				let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 				let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 				params.serial_number = Some(1u64.into());
 				let cert = params.self_signed(&signing_key)?;
@@ -296,7 +296,7 @@ impl EndpointFactory {
 	}
 
 	fn server_config(&self, transport_config: transport::Config) -> server::Config {
-		let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into());
+		let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
 		let mut server_config =
 			crate::quic::driver::server::Config::with_single_cert(vec![self.cert.cert.der().clone()], key).unwrap();
 		server_config.transport = transport_config;
@@ -418,7 +418,7 @@ impl AsyncUdpSocket for FailingSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		self.inner.try_send(transmit)
 	}
 
@@ -449,8 +449,8 @@ fn blocking_server_pair(
 	server_socket: Box<dyn AsyncUdpSocket>,
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
 	let factory = EndpointFactory::new();
-	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into());
-	let provider = Arc::new(default_provider().unwrap());
+	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+	let provider = Arc::new(default_provider());
 	let key = rustls::sign::CertifiedKey::from_der(vec![factory.cert.cert.der().clone()], key, &provider).unwrap();
 	let blocker = Arc::new(HandshakeBlocker::default());
 	let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider)
@@ -477,15 +477,23 @@ fn blocking_server_pair(
 
 	let mut roots = RootCertStore::empty();
 	roots.add(factory.cert.cert.der().clone()).unwrap();
-	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
 	// One classical key share keeps the ClientHello in the first Initial, so a handshake failure
 	// surfaces from `accept` itself. rind's default post-quantum share spills it into a
 	// second packet, which only reaches the connection after it is registered.
-	let mut provider = default_provider().unwrap();
+	let mut provider = default_provider();
 	provider
 		.kx_groups
 		.retain(|group| group.name() == rustls::NamedGroup::X25519);
-	let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.into())
+	let provider = Arc::new(provider);
+	// The dial runs on its endpoint's provider.
+	let mut client_endpoint = endpoint::Config::default();
+	client_endpoint.provider = Some(provider.clone());
+	let client = Endpoint::new(
+		client_endpoint,
+		bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+	)
+	.unwrap();
+	let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
 		.with_root_certificates(roots)
@@ -692,14 +700,14 @@ async fn specific_v6_addr() {
 	let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
 
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok(rcgen::CertifiedKey { cert, signing_key })
 	})()
 	.unwrap();
-	let key = PrivatePkcs8KeyDer::from(cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 	let cert = CertificateDer::from(cert.cert);
 	let server_config = server::Config::with_single_cert(vec![cert.clone()], key.into()).unwrap();
 	let server = server_endpoint(server_config, addr).unwrap();
@@ -802,14 +810,14 @@ fn run_echo(args: EchoArgs) {
 		// We don't use the `endpoint` helper here because we want two different endpoints with
 		// different addresses.
 		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
 			Ok(rcgen::CertifiedKey { cert, signing_key })
 		})()
 		.unwrap();
-		let key = PrivatePkcs8KeyDer::from(cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+		let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 		let cert = CertificateDer::from(cert.cert);
 		let mut server_config =
 			crate::quic::driver::server::Config::with_single_cert(vec![cert.clone()], key.into()).unwrap();
@@ -823,20 +831,19 @@ fn run_echo(args: EchoArgs) {
 			Endpoint::new(endpoint::Config::default().with_server(server_config), server_sock).unwrap()
 		};
 
-		let mut roots = RootCertStore::empty();
-		roots.add(cert).unwrap();
-		let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().unwrap().into())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
-
 		let client = {
 			let _guard = runtime.enter();
 			let _guard = error_span!("client").entered();
 			client_endpoint(args.client_addr).unwrap()
 		};
+		let mut roots = RootCertStore::empty();
+		roots.add(cert).unwrap();
+		let mut client_crypto = rustls::ClientConfig::builder_with_provider(client.provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
 		let mut client_config = client::Config::new(Arc::new(client_crypto));
 		client_config.transport = transport_config;
 		client.set_default_client_config(client_config);
@@ -847,7 +854,7 @@ fn run_echo(args: EchoArgs) {
 			// Note for anyone modifying the platform support in this test:
 			// If `local_ip` gets available on additional platforms - which
 			// requires modifying this test - please update the list of supported
-			// platforms in the doc comment of `moq_sock::udp::RecvMeta::dst_ip`.
+			// platforms in the doc comment of `kuic_sock::udp::RecvMeta::dst_ip`.
 			if cfg!(target_os = "linux")
 				|| cfg!(target_os = "android")
 				|| cfg!(target_os = "freebsd")
@@ -990,14 +997,14 @@ async fn rebind_recv() {
 	let _guard = subscribe();
 
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok(rcgen::CertifiedKey { cert, signing_key })
 	})()
 	.unwrap();
-	let key = PrivatePkcs8KeyDer::from(cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 	let cert = CertificateDer::from(cert.cert);
 
 	let mut roots = RootCertStore::empty();
@@ -1107,7 +1114,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
 	assert!(matches!(
 		error,
 		crate::quic::driver::connection::Error::TransportError(error)
-			if error.code == moq_quic::TransportErrorCode::crypto(0x78)
+			if error.code == kuic::TransportErrorCode::crypto(0x78)
 	));
 	// Repolling wait_idle alone would hide a missing notification now that the endpoint is
 	// idle. Verify that the waiter registered before the failure was actually woken.
@@ -1228,7 +1235,7 @@ async fn close_refuses_queued_incoming() {
 	assert!(matches!(
 		error,
 		crate::quic::driver::connection::Error::ConnectionClosed(close)
-			if close.error_code == moq_quic::TransportErrorCode::CONNECTION_REFUSED
+			if close.error_code == kuic::TransportErrorCode::CONNECTION_REFUSED
 	));
 }
 
@@ -1411,7 +1418,7 @@ async fn remote_address_follows_migration() {
 /// them to the first, which replies to the client directly.
 #[tokio::test]
 async fn forwarded_packets_reach_their_owner() {
-	use crate::quic::driver::forward::{Forward, Map, Peers, ServerIdGenerator};
+	use crate::quic::driver::forward::{self, Forward, Map, Peers, ServerIdGenerator};
 
 	let _guard = subscribe();
 	let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1430,7 +1437,14 @@ async fn forwarded_packets_reach_their_owner() {
 		.map(|(id, socket)| {
 			let mut config = factory.endpoint_config.clone();
 			config.cid_generator = Some(Arc::new(move || Box::new(ServerIdGenerator::new(&[id], 4))));
-			let forward = Forward::new(socket, &[id], peers.clone(), &key, config.max_udp_payload_size).unwrap();
+			let forward = Forward::new(
+				socket,
+				&[id],
+				peers.clone(),
+				forward::test_key(&key),
+				config.max_udp_payload_size,
+			)
+			.unwrap();
 			Endpoint::forwarding(
 				config.with_server(factory.server_config(transport::Config::default())),
 				UdpSocket::bind(localhost).unwrap(),
@@ -1507,7 +1521,7 @@ async fn forwarded_packets_reach_their_owner() {
 /// keeps the endpoint alive, so a listener restarted on the same configuration can bind both.
 #[tokio::test]
 async fn close_releases_the_forward_socket() {
-	use crate::quic::driver::forward::{Forward, Peers};
+	use crate::quic::driver::forward::{self, Forward, Peers};
 
 	let _guard = subscribe();
 	let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1519,7 +1533,7 @@ async fn close_releases_the_forward_socket() {
 		forward_socket,
 		&[1],
 		Peers::default(),
-		&[7; 32],
+		forward::test_key(&[7; 32]),
 		config.max_udp_payload_size,
 	)
 	.unwrap();
@@ -1987,7 +2001,7 @@ async fn dropped_read_leaves_no_waiter() {
 
 			let (waker, wake_counter) = new_count_waker();
 			let mut cx = Context::from_waker(&waker);
-			// A blocking read registers its waiter with moq-quic.
+			// A blocking read registers its waiter with kuic.
 			let mut buf = [0u8; 64];
 			let mut buf = &mut buf[..];
 			let mut read_fut = Box::pin(stream.read(&mut buf));
@@ -2111,6 +2125,93 @@ async fn close_releases_the_port_under_live_connections() {
 	endpoint.close(0u32.into(), "done").await;
 	UdpSocket::bind(addr).expect("close released the port");
 	drop(conns);
+}
+
+/// A connection whose driver ends early still counts as drained, so `close` does not wait on it
+/// while the application holds the handle.
+#[tokio::test]
+async fn close_does_not_wait_on_a_dead_driver() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	let (server, client) = (factory.endpoint(), factory.endpoint());
+	let _client = client.dial(server.local_addr(), "localhost").unwrap();
+	let dead = server.accept().await.unwrap().accept().unwrap();
+	// The driver panics on its first poll, and `dead` keeps the connection alive.
+	dead.poison();
+	timeout(Duration::from_secs(5), server.close(0u32.into(), "done"))
+		.await
+		.expect("close waited on a connection whose driver ended");
+	drop(dead);
+}
+
+/// An embedder can keep an endpoint past its runtime and close it from a thread with none: the
+/// stopped runtime already ended every connection, so the close returns, and its stall timer is
+/// never polled on the stopped runtime.
+#[test]
+fn close_after_its_runtime_stopped_returns() {
+	let _guard = subscribe();
+	// Real sockets on an unpaused runtime run host timers.
+	kio::clock::host_time();
+
+	let runtime = rt_threaded();
+	let (server, _conns) = runtime.block_on(async {
+		let server = endpoint();
+		let conns = connect_self(&server).await;
+		(server, conns)
+	});
+	drop(runtime);
+	futures::executor::block_on(server.close(0u32.into(), "done"));
+}
+
+/// A client that gives up a dial before its first flight leaves the server an Initial that
+/// already carries its close, which the server accepts. That connection is no longer active, so
+/// closing the server does not wait out a handshake timeout on it.
+#[tokio::test(start_paused = true)]
+async fn close_does_not_wait_on_a_dial_closed_before_its_first_flight() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	let (server, client) = (factory.endpoint(), factory.endpoint());
+	// Dropped before the connection's driver ever runs, which closes it unanswered.
+	drop(client.dial(server.local_addr(), "localhost").unwrap());
+	let _accepted = server.accept().await.unwrap().accept().unwrap();
+
+	let start = kio::clock::now();
+	server.close(0u32.into(), "done").await;
+	let elapsed = start.elapsed();
+	assert_eq!(elapsed, Duration::ZERO, "waited {elapsed:?}");
+}
+
+/// The endpoint hears a connection's end exactly once: kuic hands its freed handle to the next
+/// connection, which a repeat would remove.
+#[tokio::test]
+async fn a_dead_driver_reports_drained_once() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	// The first dial has an endpoint of its own, and outlives the test's accepts: dropping it
+	// sends an Initial close that the server would accept as a new attempt.
+	let (server, first_client, client) = (factory.endpoint(), factory.endpoint(), factory.endpoint());
+	let _first = first_client.dial(server.local_addr(), "localhost").unwrap();
+	let dead = server.accept().await.unwrap().accept().unwrap();
+	dead.poison();
+	timeout(Duration::from_secs(5), server.wait_all_draining())
+		.await
+		.expect("the dead connection never drained");
+
+	// The next connection takes the freed handle, and survives the dead one's drop.
+	let (conn, accepted) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+	drop(dead);
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&b"hello"[..]).await.unwrap();
+	let mut recv = accepted.accept_uni().await.unwrap();
+	let mut buf = [0u8; 5];
+	recv.read_exact(&mut buf).await.unwrap();
+	assert_eq!(&buf, b"hello");
 }
 
 /// Closing right after a rebind releases the old port too, which the endpoint keeps receiving on
@@ -2299,7 +2400,7 @@ async fn held_lease_does_not_stall_the_connection() {
 	lease.release();
 }
 
-/// Once `received_reset` reports a reset, moq-quic has freed the stream, so later reads and
+/// Once `received_reset` reports a reset, kuic has freed the stream, so later reads and
 /// leases fail with the same reset instead of finding no stream.
 #[tokio::test]
 async fn reads_after_a_received_reset_fail_with_it() {
@@ -2474,7 +2575,7 @@ async fn unroutable_dial_fails_with_no_viable_path() {
 	let client = Endpoint::new(endpoint::Config::default(), UdpSocket::from(socket)).unwrap();
 
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
@@ -2496,7 +2597,7 @@ async fn unroutable_dial_fails_with_no_viable_path() {
 	let crate::quic::driver::connection::Error::TransportError(err) = err else {
 		panic!("expected a transport error, got {err:?}");
 	};
-	assert_eq!(err.code, moq_quic::TransportErrorCode::NO_VIABLE_PATH);
+	assert_eq!(err.code, kuic::TransportErrorCode::NO_VIABLE_PATH);
 }
 
 /// Once established, a connection treats an unreachable destination as loss: a route that drops
@@ -2551,7 +2652,7 @@ async fn unreachable_handshake_drains_while_held() {
 	let _guard = subscribe();
 
 	let factory = EndpointFactory::new();
-	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into());
+	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
 	let server_config =
 		crate::quic::driver::server::Config::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
 	let outage = Arc::new(Outage::default());
@@ -2576,7 +2677,7 @@ async fn unreachable_handshake_drains_while_held() {
 	let crate::quic::driver::connection::Error::TransportError(err) = connecting_server.await.unwrap_err() else {
 		panic!("expected a transport error");
 	};
-	assert_eq!(err.code, moq_quic::TransportErrorCode::NO_VIABLE_PATH);
+	assert_eq!(err.code, kuic::TransportErrorCode::NO_VIABLE_PATH);
 	timeout(Duration::from_secs(60), server.wait_idle())
 		.await
 		.expect("the failed connection never drained out of the endpoint");
@@ -2606,7 +2707,7 @@ impl AsyncUdpSocket for UnreachableSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		if self.outage.active.load(Ordering::SeqCst) {
 			self.outage.dropped.notify_one();
 			return Err(io::ErrorKind::NetworkUnreachable.into());
@@ -2768,7 +2869,7 @@ impl AsyncUdpSocket for ControlledSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		{
 			let mut output = self.output.lock().unwrap();
 			if output.blocked {
@@ -2845,6 +2946,91 @@ fn a_close_behind_a_blocked_socket_is_bounded() {
 			}
 		});
 	}
+}
+
+/// A peer that stopped answering, its link cut, does not hold the close open past the closing
+/// period: every connection has a timer left to end its activity, with no idle timeout to help.
+#[cfg(feature = "test-support")]
+#[test]
+fn close_ends_at_the_closing_period_for_a_silent_peer() {
+	kio::clock::sim::run(async {
+		let network = super::sim::Network::new(1);
+		let client_addr = SocketAddr::from(([10, 0, 0, 1], 4433));
+		let server_addr = SocketAddr::from(([10, 0, 0, 2], 443));
+		let factory = EndpointFactory::new();
+		let mut transport = transport::Config::default();
+		transport.idle_timeout = None;
+		let mut roots = RootCertStore::empty();
+		roots.add(factory.cert.cert.der().clone()).unwrap();
+		let mut config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		config.transport = transport.clone();
+		let client = Endpoint::new(endpoint::Config::default(), network.bind(client_addr)).unwrap();
+		let server = Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport)),
+			network.bind(server_addr),
+		)
+		.unwrap();
+		let (_conn, _peer) = tokio::try_join!(client.connect(&config, server_addr, "localhost").unwrap(), async {
+			server.accept().await.unwrap().accept().unwrap().await
+		})
+		.unwrap();
+
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.link.loss = 1.0);
+		}
+		let start = kio::clock::now();
+		server.close(0u32.into(), "done").await;
+		let elapsed = start.elapsed();
+		assert!(elapsed <= Duration::from_secs(5), "waited {elapsed:?}");
+	});
+}
+
+/// A close that outlasts [`CLOSE_STALL`] logs once which connections it waits on and where each
+/// stands, and still ends only when they do.
+#[cfg(feature = "test-support")]
+#[tracing_test::traced_test]
+#[test]
+fn a_stalled_close_reports_its_connections() {
+	kio::clock::sim::run(async {
+		let network = super::sim::Network::new(1);
+		let client_addr = SocketAddr::from(([10, 0, 0, 1], 4433));
+		let server_addr = SocketAddr::from(([10, 0, 0, 2], 443));
+		// A round trip of 6 s makes the closing period, three PTOs, last about a minute.
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.latency = Duration::from_secs(3));
+		}
+		let factory = EndpointFactory::new();
+		let mut transport = transport::Config::default();
+		transport.idle_timeout = None;
+		let mut roots = RootCertStore::empty();
+		roots.add(factory.cert.cert.der().clone()).unwrap();
+		let mut config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+		config.transport = transport.clone();
+		let client = Endpoint::new(endpoint::Config::default(), network.bind(client_addr)).unwrap();
+		let server = Endpoint::new(
+			endpoint::Config::default().with_server(factory.server_config(transport)),
+			network.bind(server_addr),
+		)
+		.unwrap();
+		let (_conn, _peer) = tokio::try_join!(client.connect(&config, server_addr, "localhost").unwrap(), async {
+			server.accept().await.unwrap().accept().unwrap().await
+		})
+		.unwrap();
+
+		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+			network.path(from, to, |path| path.link.loss = 1.0);
+		}
+		let start = kio::clock::now();
+		server.close(0u32.into(), "done").await;
+		let elapsed = start.elapsed();
+		assert!(
+			elapsed > super::endpoint::CLOSE_STALL,
+			"ended at {elapsed:?}, before the stall"
+		);
+	});
+	assert!(logs_contain("still waiting for connections"));
+	assert!(logs_contain("close_event_seen=true"));
+	assert!(logs_contain("drained_reported=false"));
 }
 
 /// A datagram the socket held from before a local close is not the CONNECTION_CLOSE, so

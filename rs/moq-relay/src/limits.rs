@@ -135,6 +135,16 @@ pub struct Quic {
 		setting = "limits.peer.quic.send_window"
 	)]
 	pub send_window: std::num::NonZeroU64,
+	/// How long a peer link may go unheard before a PING probes it, in place of `[quic]`'s; the
+	/// link counts as stale, and its routes drain, once unheard for twice it. Unset (the
+	/// default) keeps `[quic]`'s cadence.
+	#[usage(
+		long = "limits-peer-quic-ping-interval",
+		env = "MOQ_LIMITS_PEER_QUIC_PING_INTERVAL",
+		setting = "limits.peer.quic.ping_interval"
+	)]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub ping_interval: Option<moq_tokio::cli::Duration>,
 }
 
 impl Default for Quic {
@@ -148,6 +158,7 @@ impl Default for Quic {
 			max_streams: std::num::NonZeroU64::new(10 * moq_tokio::quic::DEFAULT_MAX_STREAMS).expect("non-zero"),
 			receive_window: window,
 			send_window: window,
+			ping_interval: None,
 		}
 	}
 }
@@ -171,14 +182,18 @@ impl Quic {
 		quic.max_streams = Some(self.max_streams.get());
 		quic.receive_window = Some(self.receive_window.get());
 		quic.send_window = Some(self.send_window.get());
+		if self.ping_interval.is_some() {
+			quic.ping_interval = self.ping_interval;
+		}
 	}
 
 	/// The limits an accepted peer connection widens to, as either QUIC runtime takes them.
-	pub(crate) fn limits(&self) -> moq_quic::Limits {
-		let mut limits = moq_quic::Limits::default();
+	pub(crate) fn limits(&self) -> kuic::Limits {
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = Some(self.max_streams);
 		limits.receive_window = Some(self.receive_window);
 		limits.send_window = Some(self.send_window);
+		limits.ping_interval = self.ping_interval.map(Into::into);
 		limits
 	}
 }
@@ -188,4 +203,30 @@ fn resolve(announces: usize, live_edges: u64) -> moq_net::session::Limits {
 	limits.announces = announces;
 	limits.live_edges = (live_edges > 0).then_some(live_edges);
 	limits
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+
+	/// A peer `ping_interval` reaches both accepted and dialed links; unset keeps `[quic]`'s.
+	#[test]
+	fn peer_ping_interval_applies_to_both_directions() {
+		let mut peer = Quic::default();
+		let mut quic = moq_tokio::quic::Config::default();
+		quic.ping_interval = Some(Duration::from_secs(4).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_secs(4).into()));
+		assert_eq!(peer.limits().ping_interval, None);
+
+		peer.ping_interval = Some(Duration::from_millis(500).into());
+		peer.dial(&mut quic);
+		assert_eq!(quic.ping_interval, Some(Duration::from_millis(500).into()));
+		assert_eq!(peer.limits().ping_interval, Some(Duration::from_millis(500)));
+
+		peer.ping_interval = Some(Duration::ZERO.into());
+		assert!(peer.validate().is_err(), "a zero interval is refused");
+	}
 }

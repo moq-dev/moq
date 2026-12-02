@@ -42,15 +42,15 @@ capture still pulls in `libav*`. This proposal replaces encode **and** capture.
 | Backend | Crate | Role | Linking model |
 |---|---|---|---|
 | VideoToolbox (macOS, iOS) | [`objc2-video-toolbox`](https://docs.rs/objc2-video-toolbox/) + `objc2-core-media` / `objc2-core-video` | Raw FFI. We hand-write the `VTCompressionSession` glue. | System frameworks, always present. Zero external runtime deps. |
-| NVENC (NVIDIA) | `moq-nvenc` (in-tree `rs/moq-nvenc`; fork of [`nvidia-video-codec-sdk`](https://crates.io/crates/nvidia-video-codec-sdk) 0.4 trimmed to dlopen-only) | Safe `Encoder` wrapper. | NVENC API lives in the driver (`libnvidia-encode.so`), `dlopen`'d at runtime. No build-time SDK linking. |
+| NVENC (NVIDIA) | `kodecs-nvenc` (moq-dev/kodecs; fork of [`nvidia-video-codec-sdk`](https://crates.io/crates/nvidia-video-codec-sdk) 0.4 trimmed to dlopen-only) | Safe `Encoder` wrapper. | NVENC API lives in the driver (`libnvidia-encode.so`), `dlopen`'d at runtime. No build-time SDK linking. |
 | VAAPI (Intel/AMD) | `moq-vaapi` (in-tree `rs/moq-vaapi`; fork of cros-libva + discord/cros-codecs) | VAAPI H.264/H.265 encoder and decoder (Google/ChromeOS, ships in crosvm). | libva `dlopen`'d at runtime, bindings checked in: no libva-dev or libclang at build, no `NEEDED libva.so.2`. |
 | Software fallback | [`openh264`](https://crates.io/crates/openh264) | Pure fallback when no GPU. | Vendored build -> static, zero runtime deps. |
 
 Decisions and rationale:
 
 - **NVENC: buy, then vendor.** `nvidia-video-codec-sdk` is an independently-maintained
-  safe wrapper; don't roll our own. We vendor a fork in-tree as `moq-nvenc`
-  (`rs/moq-nvenc`), trimmed to always dlopen `libnvidia-encode` instead of linking
+  safe wrapper; don't roll our own. We maintain a fork as `kodecs-nvenc`
+  (in [moq-dev/kodecs](https://github.com/moq-dev/kodecs)), trimmed to always dlopen `libnvidia-encode` instead of linking
   it, so a driverless / GPU-less build still compiles and starts.
 - **VAAPI: buy `cros-codecs`, but expect the heaviest integration.** It is the
   only credible non-ffmpeg VAAPI encode crate, and the H.264 VAAPI encoder is
@@ -70,7 +70,7 @@ Decisions and rationale:
 ## Target architecture
 
 Today `Encoder` is a monolith wrapping one ffmpeg encoder. Replace it with a
-small trait and one impl per backend, keeping the existing `Kind`-driven
+small trait and one impl per backend, keeping the existing `Backend`-driven
 selection + linear fallback chain (which is already the right shape, see
 [`encoder_candidates`](src/encode/encoder.rs)).
 
@@ -99,7 +99,7 @@ Module layout under `src/encode/`:
 
 ```text
 encode/
-  encoder.rs        # public Encoder: picks a Backend via Kind, owns the color
+  encoder.rs        # public Encoder: picks a backend via `Backend`, owns the color
                     # converter, exposes the unchanged encode_rgba / encode API
   backend/
     mod.rs          # Backend trait + open_backend(kind, config) fallback chain
@@ -109,9 +109,9 @@ encode/
     openh264.rs     # software fallback, all platforms
 ```
 
-The public surface (`Encoder`, `Config`, `Kind`, `Producer`, `Options`,
+The public surface (`Encoder`, `Config`, `Backend`, `Producer`, `Options`,
 `publish_capture`) stays **identical**, so `moq-cli` and the catalog/producer
-path don't change. `Kind::Named(String)` keeps working but its meaning shifts
+path don't change. `Backend::Named(String)` keeps working but its meaning shifts
 from "ffmpeg encoder name" to "backend id" (`"videotoolbox"`, `"nvenc"`,
 `"vaapi"`, `"openh264"`); document the change.
 
@@ -226,7 +226,7 @@ objc2-core-video = "..."
 [target.'cfg(target_os = "linux")'.dependencies]
 # NVENC rides the default-on `nvidia` feature and VAAPI the default-on `vaapi`
 # feature. Both dlopen their drivers at runtime, so they link on a GPU-less builder.
-moq-nvenc = { path = "../moq-nvenc", optional = true }  # in-tree fork, dlopen-only
+kodecs-nvenc = { workspace = true, optional = true }  # kodecs fork, dlopen-only
 moq-vaapi = { path = "../moq-vaapi", optional = true }  # in-tree fork of cros-libva + cros-codecs
 
 [dependencies]
@@ -241,7 +241,7 @@ still builds and runs on a box with no GPU. The default `openh264` feature
 provides the software fallback, so a GPU-less box still encodes (it's also what
 moq-boy uses for its tiny 160x144 frames, which hardware encoders may reject).
 
-### Selection / fallback (`Kind` mapping)
+### Selection / fallback (`Backend` mapping)
 
 `open_backend(kind, config)` builds an ordered candidate list and returns the
 first that opens, mirroring today's `open_encoder` loop:
@@ -365,8 +365,8 @@ Where the implementation differs from the plan above:
 - **Verified on macOS** (real hardware, `just check`): openh264 and VideoToolbox
   encode synthetic frames; a VideoToolbox test asserts the AVCC -> Annex-B IDR
   carries SPS+PPS+slice. moq-cli `--features capture` and moq-boy still build.
-- **NVENC compiles everywhere but its runtime is UNVERIFIED.** The `moq-nvenc`
-  crate (nvidia-video-codec-sdk 0.4 fork, dlopen-only) is a workspace member and
+- **NVENC compiles everywhere but its runtime is UNVERIFIED.** The `kodecs-nvenc`
+  crate (nvidia-video-codec-sdk 0.4 fork, dlopen-only)
   compile-checks on the dev Mac (nothing links; NVENC is only loaded on Linux).
   Actually encoding still needs a Linux+GPU (or CI) pass to confirm: (1) the flat
   input-buffer `write` matches NVENC's pitch (safe only for 64-aligned widths; we
@@ -442,7 +442,7 @@ So `nvenc` dlopens everything at runtime, like `cudarc` does for CUDA:
 
 - `cudarc/fallback-dynamic-loading` dlopens `libcuda`; `cudarc/cuda-12020` pins the
   CUDA API version so the build needs no CUDA toolkit.
-- `moq-nvenc` dlopens `libnvidia-encode`. Our in-tree fork (`rs/moq-nvenc`) is
+- `kodecs-nvenc` dlopens `libnvidia-encode`. Our fork (moq-dev/kodecs's `kodecs-nvenc`) is
   trimmed to this one mode: the SDK already routes every call through a function
   table built from two entry points (`NvEncodeAPICreateInstance` /
   `GetMaxSupportedVersion`), and the fork resolves those two via `dlopen` instead
@@ -477,7 +477,7 @@ afterward on top of the same `Backend` seam:
   `moq_mux::codec` importer (`.avc3` / `.hev1`). The mux + `hang` catalog already
   supported both, so only `moq-video` needed work.
 - Backends advertise the codecs they emit and `backend::open` filters by the
-  requested codec before applying `Kind`. **H.265**: hardware-only (no software
+  requested codec before applying `Backend`. **H.265**: hardware-only (no software
   encoder). On macOS, VideoToolbox (one extra codec type + profile, an
   HVCC->Annex-B path reusing the H.264 conversion, and HEVC NAL/IRAP parsing). On
   Windows, the Media Foundation MFT, which natively emits Annex-B with inline

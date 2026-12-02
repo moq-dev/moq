@@ -142,6 +142,10 @@ struct BroadcastState {
 	datagram_source: Option<Option<Consumer>>,
 	// A session's source, relaying a peer's broadcast; see [`Consumer::has_local_datagrams`].
 	relayed: bool,
+	// Whether that peer names which kind a track is (moq-lite 07), rather than serving a name's
+	// stream and datagram tracks as one (moq-lite 05/06, moq-transport); see
+	// [`Consumer::distinguishes_kinds`].
+	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
 	// [`Consumer::track_meta`].
 	meta: bool,
@@ -233,7 +237,7 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerWeak<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
@@ -343,7 +347,7 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().weak(), self.state.clone())
+		Demand::new(self.alive.token.consume().passive(), self.state.clone())
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -608,7 +612,7 @@ impl Producer {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -784,8 +788,11 @@ pub(crate) struct SourceGuard(Producer);
 
 impl SourceGuard {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn new(producer: Producer) -> Self {
-		producer.state.lock().relayed = true;
+	pub fn new(producer: Producer, kinds: bool) -> Self {
+		let mut state = producer.state.lock();
+		state.relayed = true;
+		state.kinds = kinds;
+		drop(state);
 		Self(producer)
 	}
 }
@@ -976,7 +983,7 @@ impl Requests {
 	}
 
 	/// A handler for the datagram tracks consumers ask for. Until one exists, asking for a
-	/// datagram track nothing publishes fails with [`Error::NotFound`].
+	/// datagram track nothing publishes fails with `Error::Stream(StreamError::NotFound)`.
 	pub fn datagrams(&self) -> DatagramRequests {
 		DatagramRequests::new(self.alive.clone(), self.state.clone(), self.stats.clone())
 	}
@@ -998,7 +1005,7 @@ impl Requests {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1153,7 +1160,7 @@ impl Consumer {
 	///
 	/// Nothing is requested until the handle queries, subscribes, or fetches, each of
 	/// which looks the name up again. Fails with [`Error::Unroutable`] once the broadcast
-	/// has ended, and [`Error::NotFound`] when nothing publishes the track and no
+	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
 		self.lookup(name, false)
@@ -1186,7 +1193,7 @@ impl Consumer {
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
 			if current.is_none() && !state.requests.has_handlers() {
-				return Err(Error::NotFound);
+				return Err(Error::Stream(crate::StreamError::NotFound));
 			}
 			(key, current)
 		};
@@ -1201,7 +1208,7 @@ impl Consumer {
 	///
 	/// Joins the track a producer publishes, or asks a [`DatagramRequests`] handler for it,
 	/// whose answer the consumer reads. Fails with [`Error::Unroutable`] once the broadcast
-	/// has ended, and [`Error::NotFound`] when nothing publishes the track and no handler
+	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
 		let mut state = self.state.lock();
@@ -1219,7 +1226,7 @@ impl Consumer {
 			return Ok(consumer);
 		}
 		if state.datagram_handlers == 0 {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 		let request = datagram::Request::new(name.into());
 		let consumer = request
@@ -1268,6 +1275,24 @@ impl Consumer {
 			}
 			Some(None) => false,
 			None => !state.relayed,
+		}
+	}
+
+	/// Whether the source of this broadcast keeps a name's stream track and datagram track
+	/// apart: a local one, or a moq-lite 07 peer's. The others carry a name's two kinds on one
+	/// subscription, so a datagram beside a stream track of that name may be the same
+	/// subscription's.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn distinguishes_kinds(&self) -> bool {
+		let state = self.state.lock();
+		match &state.datagram_source {
+			Some(Some(source)) => {
+				let source = source.clone();
+				drop(state);
+				source.distinguishes_kinds()
+			}
+			Some(None) => false,
+			None => !state.relayed || state.kinds,
 		}
 	}
 
@@ -1334,7 +1359,7 @@ impl Consumer {
 		// With no handler alive to serve it, the request is dropped: `NotFound` beats
 		// handing back a consumer that would only resolve `Dropped`.
 		if state.requests.insert(key.clone(), request).is_err() {
-			return Err(Error::NotFound);
+			return Err(Error::Stream(crate::StreamError::NotFound));
 		}
 
 		Ok(resolved)
@@ -1345,8 +1370,8 @@ impl Consumer {
 	pub(super) fn peek_track(
 		&self,
 		key: &track::Key,
-		ended: Option<&kio::ConsumerWeak<track::TrackState>>,
-	) -> Option<kio::ConsumerWeak<track::TrackState>> {
+		ended: Option<&kio::ConsumerPassive<track::TrackState>>,
+	) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1374,7 +1399,7 @@ impl Consumer {
 
 	/// Check if this is the exact same identity of a broadcast.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Create a weak reference that doesn't keep the broadcast alive.
@@ -1384,7 +1409,7 @@ impl Consumer {
 	pub(super) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
-			alive: self.alive.weak(),
+			alive: self.alive.passive(),
 			state: self.state.clone(),
 		}
 	}
@@ -1399,7 +1424,7 @@ impl Consumer {
 #[derive(Clone)]
 pub(super) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 }
 
@@ -1421,7 +1446,7 @@ impl super::WeakEntry for WeakConsumer {
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1434,7 +1459,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: usize,
@@ -1453,7 +1478,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerWeak<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::ConsumerPassive<()>, state: kio::Shared<BroadcastState>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state
@@ -1597,6 +1622,7 @@ impl Consumer {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::frame::Frame;
 
 	#[test]
 	fn a_subscription_is_registered_before_its_request_is_visible() {
@@ -1628,7 +1654,7 @@ mod test {
 		let consumer = producer.consume().track("catalog").unwrap();
 		let waiter = kio::Waiter::new(std::task::Waker::from(serve.clone()));
 		assert!(serve.dynamic.lock().unwrap().poll_requested_track(&waiter).is_pending());
-		let expected = track::Subscription::default().with_priority(3);
+		let expected = track::Subscription::default().prioritized(3);
 		let _pending = consumer.subscribe(expected.clone());
 		assert_eq!(*serve.subscription.lock().unwrap(), Some(Some(expected)));
 	}
@@ -1661,7 +1687,7 @@ mod test {
 			} else {
 				inspect.track.consume()
 			};
-			let expected = track::Subscription::default().with_priority(3);
+			let expected = track::Subscription::default().prioritized(3);
 			let _pending = consumer.subscribe(expected.clone());
 			assert_eq!(*inspect.seen.lock().unwrap(), Some(Some(expected)), "lookup: {lookup}");
 		}
@@ -1693,7 +1719,7 @@ mod test {
 		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
 		assert!(track.poll_subscription_changed(&waiter).is_pending());
 		let consumer = producer.consume().track("catalog").unwrap();
-		let _pending = consumer.subscribe(track::Subscription::default().with_priority(3));
+		let _pending = consumer.subscribe(track::Subscription::default().prioritized(3));
 		assert!(reenter.woken.load(std::sync::atomic::Ordering::Relaxed));
 	}
 
@@ -1716,7 +1742,10 @@ mod test {
 		let track = producer.unique_track(".opus", crate::track::Info::timed());
 		assert_eq!(track.name(), "0.opus");
 		drop(track);
-		assert!(matches!(consumer.track("0.opus"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.track("0.opus"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		assert_eq!(producer.unique_name(".opus"), "1.opus");
 	}
 
@@ -1758,7 +1787,7 @@ mod test {
 		let track = producer.create_track("a", crate::track::Info::default()).unwrap();
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
 			.unwrap();
 		let mut handle = consumer.track("a").unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1943,7 +1972,7 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
-		video.abort(Error::Cancel).unwrap();
+		video.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 		assert!(!demand.wanted());
 	}
@@ -1973,7 +2002,9 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		let mut subscriber = video.subscribe(None);
 		let mut writing = video.append_next().unwrap();
-		writing.write_frame(crate::Timestamp::ZERO, &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..]))
+			.unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
 		let mut group = subscriber.assert_group();
@@ -2158,7 +2189,7 @@ mod test {
 
 		// The new consumer should receive the new group, which continues past the first's.
 		producer2
-			.create_group(crate::group::Info { start: 1 })
+			.create_empty(crate::group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2177,8 +2208,8 @@ mod test {
 
 		let track = consumer.track("media").unwrap().subscribe(None);
 		let first = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut group = first.create_group(crate::group::Info { start: 8 }).unwrap();
-		group.write_frame(at(1000), b"a".as_slice()).unwrap();
+		let mut group = first.create_empty(crate::group::Info { start: 8 }).unwrap();
+		group.write_frame(Frame::new(at(1000), b"a".as_slice())).unwrap();
 		group.finish().unwrap();
 		let first = first.finish().unwrap();
 		drop((first, track));
@@ -2187,7 +2218,7 @@ mod test {
 		let second = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut group = second.append_next().unwrap();
 		assert_eq!(group.start, 0);
-		group.write_frame(at(500), b"b".as_slice()).unwrap();
+		group.write_frame(Frame::new(at(500), b"b".as_slice())).unwrap();
 		// Nobody reads it when it goes, so nothing asks for it again.
 		drop((track, group, second));
 
@@ -2257,7 +2288,7 @@ mod test {
 
 		// Aborting the producer closes its lookup entry; the next subscribe sees the
 		// stale weak, evicts it, and creates a fresh request.
-		producer1.abort(Error::Cancel).unwrap();
+		producer1.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 
 		let c4_fut = subscribe_pending!(bc, "unknown_track");
 		let producer2 = broadcast.assert_request().accept(crate::track::Info::timed());
@@ -2508,7 +2539,9 @@ mod test {
 		assert!(futures::poll!(subscribing.as_mut()).is_pending());
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		kio::clock::sim::yield_now().await;
 		assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
 
@@ -2528,7 +2561,9 @@ mod test {
 		let subscribing = track.subscribe(None);
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		drop(staged);
 		assert!(matches!(subscribing.await, Err(Error::Dropped)));
 	}
@@ -2543,7 +2578,7 @@ mod test {
 		let staged = request.stage(crate::track::Info::timed());
 		let mut group = staged.append_next().unwrap();
 		drop(staged);
-		let write = group.write_frame(crate::Timestamp::ZERO, b"x".as_slice());
+		let write = group.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()));
 		assert!(matches!(write, Err(Error::Dropped)), "{write:?}");
 	}
 
@@ -2616,8 +2651,11 @@ mod test {
 		let request = producer.reserve_track("track1").unwrap();
 		let pending = subscribe_pending!(consumer, "track1");
 
-		request.reject(Error::NotFound);
-		assert!(matches!(pending.await, Err(Error::NotFound)));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		producer.close();
 	}
 
@@ -2639,7 +2677,7 @@ mod test {
 		// Demand returns in the gap before it commits.
 		let viewer = consumer.track("video").unwrap().subscribe(None);
 		let track = track
-			.abort_unwanted(Error::Cancel)
+			.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
 			.expect_err("viewer keeps the track alive");
 
 		// So the viewer holds a live track, not a cancelled one.
@@ -2652,8 +2690,11 @@ mod test {
 		// Once the viewer really leaves, the same teardown commits, and the lookup
 		// re-requests the track instead of resolving the closed one.
 		drop(subscriber);
-		assert!(track.abort_unwanted(Error::Cancel).is_ok());
-		assert!(matches!(consumer.track("video"), Err(Error::NotFound)));
+		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
+		assert!(matches!(
+			consumer.track("video"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 
 		producer.close();
 	}
@@ -2772,7 +2813,7 @@ mod test {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = fetch.await.unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2878,7 +2919,7 @@ mod test {
 		let track = dynamic.assert_request().accept(crate::track::Info::timed());
 		drop(first);
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 
 		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2886,7 +2927,10 @@ mod test {
 		assert!(held.read_frame().await.unwrap().is_some());
 		drop((track, open));
 
-		assert!(matches!(held.read_frame().await, Err(Error::Old)));
+		assert!(matches!(
+			held.read_frame().await,
+			Err(Error::Stream(crate::StreamError::Old))
+		));
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
 		next.append_next().unwrap().finish().unwrap();
 		assert_eq!(joined.recv_group().await.unwrap().unwrap().start, 1);
@@ -2910,10 +2954,64 @@ mod test {
 		drop(track);
 
 		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);
 		dynamic.assert_request();
+	}
+
+	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
+	/// asks for it afresh. A clone or fill handler still held doesn't keep it open.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_unwanted_abandon_ends_cleanly() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		drop(reader.await.unwrap());
+		let open = track.append_next().unwrap();
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		assert!(matches!(demand.closed().await, Ok(())));
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
+		dynamic.assert_no_request();
+		let _again = consumer.track("video").unwrap().subscribe(None);
+		dynamic.assert_request();
+	}
+
+	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
+	/// reader, and one holding only the open group, read `Dropped`, even while a clone or fill
+	/// handler is still held.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let mut reader = reader.await.unwrap();
+		let mut open = track.append_next().unwrap();
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
+			.unwrap();
+		let mut held = reader.recv_group().await.unwrap().unwrap();
+		assert!(held.read_frame().await.unwrap().is_some());
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		dynamic.assert_no_request();
+		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
+		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+		assert!(matches!(demand.closed().await, Err(Error::Dropped)));
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
 	}
 
 	/// A track the producer created follows the same rule: a reader still holding it when it
@@ -2943,7 +3041,7 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2964,8 +3062,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 		assert_eq!(
 			handle.resume_position(),
@@ -2986,8 +3084,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		dynamic.assert_request().reject(Error::Unroutable);
@@ -3051,13 +3149,13 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut again = next.create_group(crate::group::Info { start: 0 }).unwrap();
-		again.write_frame(at(0), b"a".as_slice()).unwrap();
+		let mut again = next.create_empty(crate::group::Info { start: 0 }).unwrap();
+		again.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
 		let stopped = Some(crate::track::Position { group: 0, frame: 2 });
 		assert_eq!(handle.resume_position(), stopped);
 		drop((next, again));
@@ -3071,9 +3169,9 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let _viewer = consumer.track("video").unwrap().subscribe(None);
 		assert!(track.demand().is_wanted());
-		track.clone().abort(Error::Cancel).unwrap();
+		track.clone().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(!track.demand().is_wanted());
-		assert!(track.abort_unwanted(Error::Cancel).is_ok());
+		assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
 		producer.close();
 	}
 
@@ -3083,7 +3181,7 @@ mod test {
 
 	fn received(consumer: &mut datagram::Consumer) -> u64 {
 		match recv_datagram(consumer) {
-			Poll::Ready(Ok(Some(datagram))) => datagram.sequence,
+			Poll::Ready(Ok(Some(datagram))) => datagram.timestamp.value(),
 			other => panic!("expected a datagram, got {other:?}"),
 		}
 	}
@@ -3098,13 +3196,18 @@ mod test {
 		assert!(producer.create_datagrams("audio", datagram::Info::default()).is_none());
 
 		let mut reader = consumer.datagrams("audio").unwrap();
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 
 		// Once it ends, the name is free again, and a reader no longer joins it.
 		datagrams.finish();
 		assert!(matches!(recv_datagram(&mut reader), Poll::Ready(Ok(None))));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 		producer.create_datagrams("audio", datagram::Info::default()).unwrap();
 	}
 
@@ -3114,7 +3217,10 @@ mod test {
 	fn a_datagram_request_resolves_with_its_answer() {
 		let producer = Info::new().produce();
 		let consumer = producer.consume();
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 
 		let mut handler = producer.requests().datagrams();
 		let requested = |handler: &mut DatagramRequests| handler.poll_requested(&kio::Waiter::noop());
@@ -3130,7 +3236,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut served = request.accept(info);
 		assert!(matches!(second.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		served.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		served
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut first), 0);
 		assert_eq!(received(&mut second), 0);
 
@@ -3138,8 +3246,11 @@ mod test {
 		let Poll::Ready(Ok(request)) = requested(&mut handler) else {
 			panic!("expected a request");
 		};
-		request.reject(Error::NotFound);
-		assert!(matches!(recv_datagram(&mut refused), Poll::Ready(Err(Error::NotFound))));
+		request.reject(Error::Stream(crate::StreamError::NotFound));
+		assert!(matches!(
+			recv_datagram(&mut refused),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+		));
 	}
 
 	/// Creating a datagram track serves the readers already asking for it, before any
@@ -3153,7 +3264,9 @@ mod test {
 		let info = datagram::Info::default().with_priority(2);
 		let mut datagrams = producer.create_datagrams("audio", info).unwrap();
 		assert!(matches!(reader.poll_info(&kio::Waiter::noop()), Poll::Ready(Ok(got)) if got == info));
-		datagrams.append(crate::Timestamp::unscaled(0), "x").unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
 		assert_eq!(received(&mut reader), 0);
 		assert!(handler.poll_requested(&kio::Waiter::noop()).is_pending());
 	}
@@ -3211,6 +3324,9 @@ mod test {
 		assert!(recv_datagram(&mut queued).is_pending(), "a clone still handles it");
 		drop(handler);
 		assert!(matches!(recv_datagram(&mut queued), Poll::Ready(Err(Error::Dropped))));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::NotFound)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
 	}
 }

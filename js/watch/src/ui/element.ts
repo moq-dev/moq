@@ -8,17 +8,17 @@
 
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqWatch from "../element";
-import { bufferingIndicator } from "./components/buffering-indicator";
-import { centerPlay } from "./components/center-play";
-import { controlBar } from "./components/control-bar";
-import { hiddenIndicator } from "./components/hidden-indicator";
-import { offlineIndicator } from "./components/offline-indicator";
-import { refusedIndicator } from "./components/refused-indicator";
-import { settingsPanel } from "./components/settings-panel";
-import { unsupportedIndicator } from "./components/unsupported-indicator";
-import type { Tab, UiState } from "./state";
+import * as DOM from "@moq/ui/dom";
+import type MoqWatch from "../element.ts";
+import { bufferingIndicator } from "./components/buffering-indicator.ts";
+import { centerPlay } from "./components/center-play.ts";
+import { controlBar } from "./components/control-bar.ts";
+import { hiddenIndicator } from "./components/hidden-indicator.ts";
+import { offlineIndicator } from "./components/offline-indicator.ts";
+import { refusedIndicator } from "./components/refused-indicator.ts";
+import { settingsPanel } from "./components/settings-panel.ts";
+import { unsupportedIndicator } from "./components/unsupported-indicator.ts";
+import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
 
 // How long the chrome lingers after the pointer stops moving (while playing).

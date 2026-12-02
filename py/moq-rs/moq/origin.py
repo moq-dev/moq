@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from moq_ffi import (
@@ -28,9 +29,7 @@ if TYPE_CHECKING:
     from .session import Credential
 
 Announce = MoqAnnounce
-"""A route over a prefix: the origin-relative ``prefix``, what each filter wildcard
-matched (the required list ``captures``), and the ``route`` serving it.
-The list is empty when the filter has no wildcards.
+"""A route over a prefix: the origin-relative ``prefix`` and the ``route`` serving it.
 
 It carries no broadcast. Resolve a specific path with
 :meth:`OriginConsumer.request`. By convention a publisher announces
@@ -226,8 +225,9 @@ class Claim(_Stream[BroadcastRequest]):
 
     Hold it for as long as the claim should stay advertised: dropping or cancelling it
     retracts it and rejects the requests still waiting. Iterate it with ``async for`` for its
-    :class:`BroadcastRequest` values; usable as an async context manager that cancels the
-    claim on exit.
+    :class:`BroadcastRequest` values: a ``break`` leaves the claim advertised, and cancelling the
+    iterating task while it waits retracts it. Usable as an async context manager that cancels
+    the claim on exit.
     """
 
     def __init__(self, inner: MoqClaim) -> None:
@@ -269,7 +269,13 @@ class Claim(_Stream[BroadcastRequest]):
         self._inner.set_auth(None if credential is None else credential._inner)
 
     async def _next(self) -> BroadcastRequest | None:
-        return await self.requested()
+        # Breaking out of `async for` leaves the claim advertised; cancelling the task while it
+        # waits retracts it, as in every binding.
+        try:
+            return await self.requested()
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
 
     async def requested(self) -> BroadcastRequest | None:
         """Await the next broadcast a consumer requests beneath this claim.
@@ -296,12 +302,12 @@ class OriginConsumer:
     def __init__(self, inner: MoqOriginConsumer) -> None:
         self._inner = inner
 
-    def announced(self, prefix: str = "", *, filter: str | None = None, hidden: bool = False) -> AnnounceConsumer:
-        """Iterate routes in the literal ``prefix`` matching the optional pattern ``filter``.
+    def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
+        """Iterate routes at or beneath ``prefix``, which holds no ``*``; empty lists every path.
 
         Paths with a segment starting with ``.`` below ``prefix`` are hidden unless ``hidden``.
         """
-        return AnnounceConsumer(self._inner.announced(MoqAnnounceConfig(prefix=prefix, filter=filter, hidden=hidden)))
+        return AnnounceConsumer(self._inner.announced(MoqAnnounceConfig(prefix=prefix, hidden=hidden)))
 
     def follow(self, path: str, *, identity: Identity | None = None) -> Following:
         """Follow the broadcast at ``path``, resolving each publisher identity that serves it.

@@ -11,8 +11,7 @@ use kio::clock::{Interval, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite;
 
 use super::{READ_BUFFER, Transport};
-use crate::ws::KeepAlive;
-use crate::{Config, Error, MAX_FRAME_SIZE};
+use crate::{Config, Error, MAX_FRAME_SIZE, Version};
 
 type Message = tungstenite::Message;
 
@@ -26,10 +25,39 @@ impl<T> WsStream for T where
 {
 }
 
-/// A WebSocket carrying a session, with its keep-alive.
+/// WebSocket Pings, and how long the peer may go without sending a frame
+///
+/// Draft-00 negotiates no idle timeout and has no QX_PING, and WebSocket has none of its own:
+/// when the peer's host crashes or its network drops without a TCP FIN, the socket stays open
+/// until OS-level TCP keepalive probes, typically hours later. So a draft-00 session pings on the
+/// session's PING interval and closes once its idle timeout passes without a frame. Later drafts
+/// keep the peer alive and close on its silence in-band.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ping {
+	/// How often to send a Ping frame to the peer
+	pub(crate) interval: Duration,
+	/// Close the session if no frame is received from the peer within this window
+	pub(crate) timeout: Duration,
+}
+
+impl Ping {
+	/// The Ping a session under `config` runs: draft-00 with an idle timeout only
+	pub(super) fn for_session(config: &Config) -> Option<Self> {
+		if config.version != Version::QMux00 {
+			return None;
+		}
+		let timeout = config.idle_timeout?;
+		Some(Self {
+			interval: kuic::transport::ping_interval(config.limits.ping_interval, Some(timeout)),
+			timeout,
+		})
+	}
+}
+
+/// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
 pub struct WsTransport<T> {
 	ws: T,
-	keep_alive: Option<KeepAlive>,
+	ping_config: Option<Ping>,
 	/// Sends a Ping on each tick, once bound.
 	ping: Option<Interval>,
 	/// A Ping is due but the socket had no room for it yet.
@@ -48,7 +76,7 @@ impl<T: WsStream> WsTransport<T> {
 	pub(crate) fn new(ws: T, address: moq_net::transport::Address) -> Self {
 		Self {
 			ws,
-			keep_alive: None,
+			ping_config: None,
 			ping: None,
 			ping_due: false,
 			deadline: None,
@@ -59,17 +87,16 @@ impl<T: WsStream> WsTransport<T> {
 		}
 	}
 
-	/// Refuses a keep-alive that would close a healthy idle peer: a zero interval, or a
-	/// timeout no longer than the interval, which expires before the first Pong.
-	pub(crate) fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Result<Self, Error> {
-		if keep_alive.interval.is_zero() {
-			return Err(Error::InvalidConfig("zero keep-alive interval"));
-		}
-		if keep_alive.timeout <= keep_alive.interval {
-			return Err(Error::InvalidConfig("keep-alive timeout not above its interval"));
-		}
-		self.keep_alive = Some(keep_alive);
-		Ok(self)
+	/// Run the [`Ping`] a session under `config` needs, if any
+	pub(crate) fn for_session(mut self, config: &Config) -> Self {
+		self.ping_config = Ping::for_session(config);
+		self
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_ping(mut self, ping: Ping) -> Self {
+		self.ping_config = Some(ping);
+		self
 	}
 
 	pub(crate) fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
@@ -91,7 +118,7 @@ impl<T: WsStream> WsTransport<T> {
 		self.read.split().freeze()
 	}
 
-	/// Note a keep-alive Ping that came due; the driver's next flush sends it.
+	/// Note a Ping that came due; the driver's next flush sends it.
 	fn poll_ping(&mut self, waiter: &kio::Waiter) {
 		let Some(ping) = &mut self.ping else {
 			return;
@@ -109,16 +136,13 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			true => usize::try_from(config.max_record_size).unwrap_or(usize::MAX),
 			false => MAX_FRAME_SIZE,
 		};
-		if let Some(keep_alive) = self.keep_alive {
+		if let Some(config) = self.ping_config {
 			// The first tick is one interval out, so we don't ping on connect. A long pause
 			// sends one Ping, not a catch-up burst.
-			let mut ping = kio::clock::interval_at(
-				kio::clock::now().saturating_add(keep_alive.interval),
-				keep_alive.interval,
-			);
+			let mut ping = kio::clock::interval_at(kio::clock::now().saturating_add(config.interval), config.interval);
 			ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 			self.ping = Some(ping);
-			self.deadline = Some((kio::clock::sleep(keep_alive.timeout), keep_alive.timeout));
+			self.deadline = Some((kio::clock::sleep(config.timeout), config.timeout));
 		}
 	}
 
@@ -163,7 +187,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 
 		if let Some((sleep, _)) = &mut self.deadline {
 			ready!(Pin::new(sleep).poll(&mut cx));
-			tracing::debug!("websocket keep_alive timeout");
+			tracing::debug!("websocket ping timeout");
 			return Poll::Ready(Err(Error::Closed));
 		}
 		Poll::Pending
@@ -183,7 +207,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			.map_err(|_| Error::Closed)
 	}
 
-	/// Queues a due keep-alive Ping first. Waiting for its room here, on the driver's waiter,
+	/// Queues a due Ping first. Waiting for its room here, on the driver's waiter,
 	/// matters: the socket keeps a single write waker, which the driver's own writes take.
 	fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let mut cx = waiter.context();

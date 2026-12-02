@@ -28,7 +28,7 @@ fitting cells: what remained waited on
 `quest/m2/group-drops.md`, an m2 quest, and with the
 overcommitted cells skipped the benchmark no longer fails Nightly, so this
 no longer holds the m0
-[Nightly passes on main](/quest/m0/nightly/README.md) epic open. It replaces
+[Scheduled CI passes on main](/quest/m0/nightly/README.md) epic open. It replaces
 the 2026-11-03 decision (maintainer) that placed it in m0 as that epic's
 child.
 
@@ -109,7 +109,3 @@ connection-wide admission semaphore are recorded in
 [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md) - replaces lite-07 refill FETCH with bounded SUBSCRIBE and settles per-range drop/eviction handling before re-enabling these cells

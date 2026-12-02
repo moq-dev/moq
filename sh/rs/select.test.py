@@ -91,7 +91,14 @@ class SelectTest(unittest.TestCase):
             scratch = Path(directory)
             calls = scratch / "calls"
             just = scratch / "just"
-            just.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SELECT_CALLS"\n')
+            # One write per call: select.sh runs recipes concurrently, and a shell's printf can
+            # split a long line across writes that another call's line lands between.
+            just.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
+                "os.write(fd, (' '.join(sys.argv[1:]) + '\\n').encode())\n"
+            )
             just.chmod(0o755)
             changed = scratch / "changed"
             changed.write_text("\n".join(paths) + "\n")
@@ -160,7 +167,7 @@ class SelectTest(unittest.TestCase):
         for path in (
             "rs/kio/src/lib.rs",
             "rs/moq-tokio/src/lib.rs",
-            "rs/moq-quic/src/lib.rs",
+            "rs/kuic/src/lib.rs",
             "rs/moq-video/src/lib.rs",
             "Cargo.lock",
         ):
@@ -513,7 +520,7 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-stats/benches/producer_tick.rs", "moq-stats/bench"),
             ("rs/moq-net/benches/codec.rs", "moq-net/fuzz"),
             ("rs/moq-relay/benches/session.rs", "moq-relay/test-support"),
-            ("rs/moq-quic/benches/wire.rs", "moq-quic/fuzz"),
+            ("rs/kuic/benches/wire.rs", "kuic/fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
@@ -771,7 +778,7 @@ if [[ $1 == tree ]]; then
  echo 'root v1'
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
-  *'--features nvidia'*) echo 'moq-nvenc v1' ;;
+  *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;

@@ -4,9 +4,9 @@ import { Manual } from "@moq/clock/test";
 import { u53 } from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Fanout } from "../fanout";
-import { Estimator, Order } from "../order";
-import { Encoder } from "./encoder";
+import { Fanout } from "../fanout.ts";
+import { Estimator, Order } from "../order.ts";
+import { Encoder } from "./encoder.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };
@@ -125,7 +125,7 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 		},
 	};
 	const encoder = new Encoder("video", {
-		broadcast: { video: () => rendition, order, join: new Signal(undefined) } as never,
+		broadcast: { video: () => rendition, order, out: { join: new Signal(undefined) } } as never,
 		capture: {
 			in: { source: new Signal({ getSettings: () => ({ frameRate: 25 }), getConstraints: () => ({}) }) },
 			out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(fanout) },

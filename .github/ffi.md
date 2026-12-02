@@ -6,8 +6,9 @@ secrets. It builds each default-feature target once and uploads
 `default-lib-<target>`; binding jobs read the built Linux library with
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
 moq-ffi again. Package workflows select only their own targets and keep their
-own binding names, outputs, publisher steps and credentials. Manual calls and
-Go's and Dart's PR dry-runs stay standalone. Dart reuses the shared libraries
+own binding names, outputs, publisher steps and credentials. Kotlin's tag run
+publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Manual calls and
+Go's and Dart's dry-runs stay standalone. Dart reuses the shared libraries
 and builds only the two Apple targets (`x86_64-apple-darwin`, `x86_64-apple-ios`)
 the shared build lacks, failing if any of its eleven libraries is missing.
 Python keeps its own wheel builds. Sharing produces the same native code as per-language
@@ -29,9 +30,11 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
   ([#5573](https://github.com/moq-dev/moq/pull/5573)).
 - Missing publisher names or an API error fail loudly. No publication is polled.
 
-`sh/size/release.py` reads shared native libraries under the existing Go size
-history keys and excludes Android/iOS libraries already counted inside their
-language packages. `just gh test` covers these rules with local fixtures.
+`sh/size/release.py` reads the shared staticlibs under the existing Go size
+history keys and excludes the Android/iOS ones already counted inside their
+language packages. It also tracks every target's shared library deflated,
+from `default-lib-*` and Dart's two `dart-lib-*` targets. `just gh test` covers
+these rules with local fixtures.
 
 ## C++
 

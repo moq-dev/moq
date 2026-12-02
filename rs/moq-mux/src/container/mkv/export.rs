@@ -434,7 +434,7 @@ impl<S: Stream> Export<S> {
 		// 1. Drain catalog updates.
 		while let Some(catalog) = self.catalog.as_mut() {
 			match catalog.poll_next(waiter)? {
-				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.without_ext())?,
+				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.value.without_ext())?,
 				Poll::Ready(None) => {
 					self.catalog = None;
 					break;
@@ -603,6 +603,7 @@ impl<S: Stream> Export<S> {
 					crate::jitter::Arrival {
 						arrived,
 						read: kio::clock::now(),
+						deadline_floor: None,
 						decode: frame.timestamp.try_into()?,
 						restart: track.source.markers(),
 						sync: track.kind == TrackKind::Audio || frame.keyframe,
@@ -1002,7 +1003,7 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
 			name: name.to_string(),
 		}
 		.into()),
-		Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
+		other => Err(crate::Error::unsupported_container(other)),
 	}
 }
 

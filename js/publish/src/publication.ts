@@ -2,7 +2,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
-import type { Kind, Rendition } from "./rendition";
+import type { Kind, Rendition } from "./rendition.ts";
 
 /**
  * @internal What a rendition's producer keeps for one catalog ID in one network broadcast. A new
@@ -145,7 +145,7 @@ export class Publication {
 	}
 
 	// The next unused `<id>/<n>` track name. This publisher owns the namespace and reserves `<id>/` for
-	// the rendition (see `Broadcast.net`), so skipping every name handed out here and every reserved
+	// the rendition (see `Broadcast.out.active`), so skipping every name handed out here and every reserved
 	// one is enough to never reuse one.
 	#mint(id: string): string {
 		const taken = new Set([...this.#names.keys(), ...this.#entries.keys(), ...this.#reserved()]);

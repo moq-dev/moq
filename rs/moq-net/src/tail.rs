@@ -4,9 +4,9 @@
 //! but QUIC does not order streams, so one opened before the end can still reach us after
 //! it. The subscriber keeps the subscription routable until each owed group is accounted
 //! for, or a grace expires for a group whose stream was reset before its header arrived.
-//! A lite-07 publisher names every start: a group's GROUP_END proves its span, SUBSCRIBE_DROP
-//! with SKIP names any other start it declared empty, a reset delivers the header (reliable reset) or
-//! names the group in a drop, and SUBSCRIBE_END names every start past the last group. So a lite-07 tail waits for no
+//! A lite-07 publisher names every start: a group's GROUP_END proves its span, SUBSCRIBE_SKIP
+//! names any other start it declared empty, a reset delivers the header (reliable reset) or
+//! names the group in SUBSCRIBE_DROP, SUBSCRIBE_SKIP, or SUBSCRIBE_OLD, and SUBSCRIBE_END names every start past the last group. So a lite-07 tail waits for no
 //! grace: it settles once everything owed is accounted for.
 //!
 //! A stream whose header arrived is read to its end whatever the grace says: a group ends
@@ -18,8 +18,8 @@ use std::{ops::Range, task::Poll, time::Duration};
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
 	cache,
+	clock::{Deadline, Instant},
 	ledger::{Ledger, RUN_OVERHEAD},
-	time::{Deadline, Instant},
 	track,
 };
 
@@ -39,8 +39,6 @@ pub(crate) struct Tail {
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
-	// Lite-07: the publisher names every start, so no gap ages out.
-	proven: bool,
 }
 
 impl Default for Tail {
@@ -59,17 +57,49 @@ impl Tail {
 			first: None,
 			active: 0,
 			ended: false,
-			proven: false,
 		}
 	}
 
 	/// A lite-07 tail, whose publisher names every start: no gap ages out, whatever max delay
-	/// its subscription asks, so it settles only once everything owed is accounted for.
+	/// its subscription asks or pool pressure, so it settles only once everything owed is
+	/// accounted for.
 	pub fn proven() -> Self {
 		Self {
-			proven: true,
+			ledger: Ledger::proven(),
 			..Self::new(Duration::MAX)
 		}
+	}
+
+	/// Whether a proven tail lost the proof for `owed`: a range it does not cover reaches below
+	/// what its ledger [forgot](Ledger::forgotten), so it cannot tell a group still owed from one
+	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
+	/// waited for, since the wire can yet account for it.
+	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
+		self.ledger.forgotten().is_some_and(|below| {
+			owed.iter()
+				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+		})
+	}
+
+	/// Whether nothing still on the wire can change what `groups` gets: every group at or above what
+	/// the ledger [forgot](Ledger::forgotten) is accounted for. Below that, [`Self::lost`] says
+	/// whether proof was lost.
+	pub fn answered(&self, groups: Range<u64>) -> bool {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		self.covers(groups.start.max(below)..groups.end)
+	}
+
+	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
+	/// below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	/// subscription, since this one never reopens a group it delivered or dropped.
+	pub fn spent(&self, groups: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		let forgotten = groups.start..groups.end.min(below);
+		let rest = groups.start.max(below)..groups.end;
+		(!forgotten.is_empty())
+			.then_some(forgotten)
+			.into_iter()
+			.chain(self.accounted(rest))
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -84,9 +114,7 @@ impl Tail {
 
 	/// Change the grace, for a subscription whose max delay changed. A proven tail keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
-		if !self.proven {
-			self.ledger.set_grace(grace);
-		}
+		self.ledger.set_grace(grace);
 	}
 
 	/// Follow the copy `track`: wait on its max age and `budget`, and bill the ledger to its
@@ -103,6 +131,8 @@ impl Tail {
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
+	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`]:
+	/// pool debt never costs it proof.
 	fn rebill(&mut self) {
 		let Some(bill) = &mut self.bill else {
 			return;
@@ -237,14 +267,14 @@ impl Drop for Reading {
 
 /// Waits out a subscription's tail: until the owed streams are accounted for, or the grace.
 pub(crate) struct Settle {
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	tail: kio::Consumer<Tail>,
 	grace: Deadline,
 }
 
 impl Settle {
 	/// Start waiting on `tail`, giving up on missing streams after its grace.
-	pub fn new(runtime: &crate::time::Deadlines, tail: kio::Consumer<Tail>) -> Self {
+	pub fn new(runtime: &crate::clock::Deadlines, tail: kio::Consumer<Tail>) -> Self {
 		let grace = tail.read().ledger.grace();
 		Self {
 			runtime: runtime.clone(),
@@ -288,7 +318,7 @@ mod tests {
 	/// its group, or the END_OF_TRACK it carries, still belongs to the track.
 	#[kio::test]
 	async fn the_grace_waits_for_a_stream_being_read() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -307,7 +337,7 @@ mod tests {
 	/// A proven tail waits for what it owes however long that takes, and settles once it has it.
 	#[kio::test]
 	async fn a_proven_tail_waits_out_no_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::proven());
 		if let Ok(mut tail) = tail.write() {
 			tail.set_grace(GRACE);
@@ -328,10 +358,40 @@ mod tests {
 		settled.await;
 	}
 
+	/// A proven tail past MAX_RUNS forgets its lowest runs rather than folding a gap: a range
+	/// reaching below what it forgot has lost its proof, while one above still settles.
+	#[test]
+	fn a_proven_tail_loses_proof_only_below_what_it_forgot() {
+		let lost = |tail: &Tail, owed: Range<u64>| tail.lost(std::slice::from_ref(&owed));
+		let now = Instant::ZERO;
+		let mut tail = Tail::proven();
+		let cap = crate::ledger::MAX_RUNS as u64;
+		for i in 0..=cap {
+			tail.account(i * 2..i * 2 + 1, now);
+		}
+		// The lowest run, 0..1, was forgotten; 1..2 was never named.
+		assert!(lost(&tail, 0..1), "forgotten");
+		assert!(!lost(&tail, 1..2), "a gap above what it forgot is still waited for");
+		assert!(lost(&tail, 0..2), "reaches below what it forgot");
+		let top = cap * 2;
+		assert!(!lost(&tail, top..top + 1), "above what it forgot");
+		assert!(tail.covers(top..top + 1));
+		assert!(!lost(&tail, top + 1..top + 2), "still owed, and waited for");
+
+		// Everything below what it forgot is spent, as is what it still accounts for above.
+		let spent: Vec<_> = tail.spent(0..5).collect();
+		assert_eq!(spent, [0..1, 2..3, 4..5]);
+
+		// Once a merging arrival covers the forgotten prefix again, what it owes above that is still on
+		// the wire, so it has not lost proof.
+		tail.account(0..2, now);
+		assert!(!lost(&tail, 0..4), "only 3 is owed, above what it forgot");
+	}
+
 	/// A stream that outlives the grace still reaches `complete` once it finishes.
 	#[kio::test]
 	async fn completion_is_judged_after_the_grace() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let reading = Reading::open(&tail, Some(0), runtime.now());
 		let mut settle = Settle::new(&runtime, tail.consume());
@@ -352,7 +412,7 @@ mod tests {
 	/// A stream parked on another one does not hold the end open.
 	#[kio::test]
 	async fn a_parked_stream_does_not_hold_the_end() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let tail = kio::Producer::new(Tail::default());
 		let mut reading = Reading::open(&tail, None, runtime.now());
 		reading.park();
@@ -365,13 +425,12 @@ mod tests {
 		assert_eq!(tail.read().active, 0);
 	}
 
-	/// A copy with no max age and a subscription with no max delay never ages a gap out, so a
-	/// publisher's alternating single-group drops bill the pool instead, and the oldest gaps
-	/// fold once it is short of room.
+	/// A publisher's alternating single-group drops, all within the grace, bill the pool, and
+	/// the oldest gaps fold once it is short of room.
 	#[kio::test]
 	async fn drops_are_billed_and_fold_under_pressure() {
 		const DROPS: u64 = 1000;
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let capacity = 64 * RUN_OVERHEAD;
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
 		let broadcast = crate::broadcast::Info {
@@ -383,7 +442,11 @@ mod tests {
 
 		let mut tail = Tail::default();
 		tail.follow(&track, Duration::MAX);
-		assert_eq!(tail.ledger.grace(), Duration::MAX, "nothing ever ages a gap out");
+		assert_eq!(
+			tail.ledger.grace(),
+			crate::ledger::GRACE,
+			"an unbounded budget still ages a gap out"
+		);
 		let now = runtime.now();
 		for drop in 0..DROPS {
 			tail.account(2 * drop..2 * drop + 1, now);
@@ -407,7 +470,7 @@ mod tests {
 	/// Without pressure nothing folds early: the pool bills the gaps and keeps them.
 	#[kio::test]
 	async fn drops_are_kept_while_the_pool_has_room() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let pool = cache::Pool::unbounded();
 		let broadcast = crate::broadcast::Info {
 			pool: pool.clone(),

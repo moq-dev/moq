@@ -43,14 +43,16 @@ export class Producer<T> {
 
 	// The sequence of the newest group written; nothing is restated before one.
 	#largest?: bigint;
-	// The newest timestamp written, which a refresh restates the value at. An update may carry an
-	// older timestamp than its group's first frame, and a new group may not start before that one.
-	// Undefined before the first write.
+	// The newest timestamp written, which a refresh restates the value at. An update may carry its
+	// group's start, never an earlier one, and a new group must start past it. Undefined before the
+	// first write.
 	#at?: Time.Timestamp;
 	// Stops watching the track's demand.
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// Whether the track already ended, cleanly or not, so a later finish or abort changes nothing.
+	#closed = false;
 
 	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
@@ -135,26 +137,17 @@ export class Producer<T> {
 		// replacement before the frame is written, so discovering the limit inside `writeFrame` would
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the last
 		// good value would vanish even though this update reported an error.
-		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Error.FrameTooLarge();
+		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
 
 		if (encoded.keyframe) {
-			// Opened before the previous group finishes, so a key at or before the newest group's is
-			// refused with the previous group still open.
-			const group = this.#track.appendGroup(at);
+			// Opened with its frame before the previous group finishes, so a key at or before the
+			// newest group's, or a frame the track refuses, leaves the previous group still open.
+			const group = this.#track.appendGroup({ payload: encoded.payload, timestamp: at });
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
 			this.#group?.finish();
 			this.#group = undefined;
-			try {
-				group.writeFrame({ payload: encoded.payload, timestamp: at });
-			} catch (err) {
-				// The group carries no frames, so close it rather than leaving it open on the track. A
-				// rejected frame doesn't close the track, and a consumer that already advanced into this
-				// group would otherwise block until some later update opened a newer one.
-				group.finish();
-				throw err;
-			}
 
 			if (this.#deltas) {
 				// Keep the group open so future deltas can be appended.
@@ -216,22 +209,34 @@ export class Producer<T> {
 		return this;
 	}
 
+	/**
+	 * Abort the track with `err`, so readers see the cause rather than a clean end. Idempotent, and
+	 * a no-op after {@link finish}.
+	 */
+	abort(err: Error): void {
+		this.#close(err);
+	}
+
 	#close(abort?: Error): void {
+		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
-		if (abort) this.#group?.abort(abort);
-		else this.#group?.finish();
-		this.#group = undefined;
-
 		// The open group goes with the track, so the encoder must not keep emitting deltas into it.
 		// Any further update fails on the closed track, but it has to fail as a track error rather
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
-		if (abort) this.#track.abort(abort);
-		else {
+		if (abort) {
+			// The track's abort ends the open group with `abort` first, so its readers see the cause.
+			this.#track.abort(abort);
+			this.#group?.abort();
+		} else {
+			this.#group?.finish();
 			this.#track.finish();
 			this.#track.close();
 		}
+		this.#group = undefined;
+		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		this.#closed = true;
 	}
 }
 

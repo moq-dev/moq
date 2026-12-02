@@ -342,13 +342,21 @@ A peer that crashes or drops off the network sends no goodbye, so a relay only
 learns it is gone when the link goes quiet for [`quic.idle_timeout`](/bin/relay/config#quic)
 (10s by default). Until then its routes stay in place and subscribes through
 them go nowhere. Lower it to fail over faster; raise it if a lossy long-haul
-link drops while the peer is still alive. The keep-alive derives from it, so
-leave `quic.keep_alive` unset.
+link drops while the peer is still alive. The PING interval derives from it, so
+leave `quic.ping_interval` unset.
+
+Routes demote sooner than that. A peer link unheard for twice its PING interval
+counts as stale, and the relay ranks the routes it learned there as
+[draining](/bin/relay/config#limits-client-and-limits-peer), so subscribes prefer
+another live path while the session waits out its idle timeout. Hearing the peer
+again restores them. Set `[limits.peer.quic] ping_interval`, such as `"500ms"`, to
+notice a quiet peer link sooner without probing every viewer that often.
 
 QUIC uses the smaller of the two endpoints' idle timeouts
 ([RFC 9000 section 10.1](https://www.rfc-editor.org/rfc/rfc9000#section-10.1)),
-so either relay on a link can shorten it for both. WebSocket links keep their
-own 30s deadline.
+so either relay on a link can shorten it for both. A set `quic.idle_timeout`
+governs WebSocket links too; unset, they keep 30s, since their probes wait
+behind TCP's retransmit backoff.
 
 ## Authentication
 

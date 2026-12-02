@@ -10,16 +10,14 @@ skipping inside the Nix shell.
 ## Plan
 
 - Why they skip: the driver libraries are loaded at runtime (`libcuda` by
-  cudarc, `libnvidia-encode` in `rs/moq-nvenc/src/safe/api.rs`, `libnvcuvid`
-  in `rs/moq-nvenc/src/cuvid.rs`), and the tests return early when they are
+  cudarc, `libnvidia-encode` and `libnvcuvid` by kodecs-nvenc, a crates.io
+  dependency from moq-dev/kodecs), and the tests return early when they are
   missing (`hw_available` in `rs/moq-video/src/decode/backend/nvdec.rs`). The
   Nix shell's loader path lacks Ubuntu's `/usr/lib/x86_64-linux-gnu`.
 - Select every test that needs the GPU, not only names containing `nvdec`,
-  `nvenc`, or `cuda`: `safe::session::tests::failed_submission_releases_the_session`
-  and `safe::session::tests::start_session_refuses_held_frames` in `rs/moq-nvenc`
-  need hardware and match none of them. Find them by
+  `nvenc`, or `cuda`. Find them by
   their driver probes (`hw_available`, `driver_libs_present`, `Api::get` and
-  friends in `moq-nvenc` and `moq-video`, and `hardware_available` in
+  friends in `moq-video`, and `hardware_available` in
   `moq-transcode`, whose `live_multi_rung_hardware` and
   `end_to_end_hardware` pass on Linux without a GPU). Recommendation: follow the
   existing `#[ignore = "requires ..."]` convention (as `frame/vulkan_test.rs`
@@ -45,11 +43,10 @@ skipping inside the Nix shell.
   `vulkan_cuda_auto_external_encode` must pass its per-plane pixel checks
   against the CPU reference for both renditions, RGBA and BGRA, through
   NVENC and CUDA external-image import (the verification #4975 deferred here).
-- Merge queue: a `merge_group` job in `.github/workflows/check.yml` (or
-  `video.yml`) runs `nix develop --command just rs nvidia`, a recipe and not
-  a script path, like every other workflow step, on a self-hosted runner
-  labeled for the NVIDIA host. Scope it like the other queue jobs: run when
-  the queue's diff touches moq-video, moq-nvenc, or what they depend on.
+- Merge queue: the queue runs `nix develop --command just rs nvidia`, a recipe
+  and not a script path, like every other workflow step, where the Waiting
+  decision below places it. Scope it like the other queue jobs: run when
+  the queue's diff touches moq-video or what it depends on.
   Read-only `permissions`, never `pull_request`.
 - Decided 2026-10-20 (maintainer): GPU tests gate in the merge queue on the
   NVIDIA card, because they gate correctness, not trends. Keep the runner
@@ -60,10 +57,43 @@ skipping inside the Nix shell.
   the NVIDIA device nodes and the host driver's libraries bound in, as
   [GPU runners](/quest/m4/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/m0/ci/README.md)'s choice of kernel
+  conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
   sandboxing over a VM).
+- Decided 2026-11-30 (maintainer, /quest-run,
+  https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): kaapi,
+  kodecs-nvenc, and kodecs-v4l move to moq-dev/kodecs in m2 with their hardware tests
+  marked `#[ignore = "requires ..."]`. This runner then registers for
+  moq-dev/kodecs too, approval still required for external contributors,
+  and kodecs's merge queue un-ignores and runs kodecs-nvenc's NVENC tests on it.
+  Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
+  or AMD render node; they gate once a runner provides one. kodecs-v4l's V4L2 tests
+  need no GPU: they run on kodecs's hosted nightly against the kernel's
+  `vivid` camera (moq-dev/kodecs's `.github/workflows/nightly.yml`, where a missing vivid node fails the run).
+- Moved 2026-11-30 ([kodecs-nvenc](https://github.com/moq-dev/kodecs/pull/12)):
+  moq-nvenc's three NVENC session tests left with it for kodecs as kodecs-nvenc's
+  `safe::session::tests::{start_session_refuses_held_frames,
+  failed_submission_releases_the_session,
+  pictures_after_end_of_stream_are_rejected_with_their_buffers}`, ignored
+  there and panicking without a device; they passed on the CI host's RTX 3070
+  Ti with `--include-ignored` and `LD_LIBRARY_PATH=/run/opengl-driver/lib`.
+  kodecs's queue job runs them with `--ignored`. moq-video's NVENC, NVDEC,
+  and CUDA tests stay here.
+- Found 2026-11-30 on the CI host's RTX 3070 Ti (driver 580): moq-video's
+  20 NVIDIA tests (`--features nvidia,openh264`, filter
+  `test(/nvenc|nvdec|cuda/)`) pass except `nvdec_to_nvenc_zero_copy`, which
+  fails with `NVENC loader call failed: IncompatibleClientKey` when nextest
+  runs it beside the other NVENC tests and passes alone, on `main` too. Find
+  the root cause (likely a concurrent-session limit or a loader race) before
+  the job gates, rather than serializing the tests to hide it.
 
 Public API: none. Wire: none.
+
+## Waiting
+
+- Maintainer: the 2026-11-27 CI policy allows no new per-repository self-hosted runner, and Kixel Quest will host every repository's merge queue on its own runners. Where do the NVIDIA tests gate?
+  - On Kixel Quest's merge queue runner on `nixos`, with the NVIDIA device nodes bound in (Recommended) - keeps the hardware gate without a per-repository runner
+  - Nightly on GitHub's NVIDIA GPU runners - billed per minute, and a break lands a day before it is caught
+  - On a moq-dev/moq self-hosted runner, as planned - an exception to the policy
 
 ## Related
 

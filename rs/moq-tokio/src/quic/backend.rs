@@ -15,12 +15,11 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	transport.keep_alive = quic.keep_alive;
 	// MTU discovery is enabled by default; disable it unless asked.
 	if !quic.mtu_discovery {
 		transport.mtu = None;
 	}
-	// The windows replace moq-quic's own defaults, so every runtime honors the same section.
+	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
@@ -81,10 +80,6 @@ pub enum Error {
 	/// The resolved transport settings are ones the QUIC stack refuses.
 	#[error("invalid quic config: {0}")]
 	Config(#[from] driver::ConfigError),
-
-	/// This CPU lacks a feature that rind, MoQ's cryptography, requires.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] crate::crypto::UnsupportedCpu),
 
 	/// The qlog trace file couldn't be created, usually a missing directory.
 	#[error("failed to create qlog file")]
@@ -225,7 +220,7 @@ pub enum Error {
 
 	/// The flow-control limits are ones a peer would refuse, so none were applied.
 	#[error("invalid quic limits: {0}")]
-	Limits(#[from] moq_quic::LimitsError),
+	Limits(#[from] kuic::LimitsError),
 
 	/// The QUIC-LB forward socket failed to bind.
 	#[error("failed to bind the QUIC-LB forward socket")]
@@ -494,7 +489,7 @@ impl Client {
 
 				// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
 				// process default when another crate in the graph builds it as `rustls-no-provider`.
-				crate::crypto::install_default()?;
+				crate::crypto::install_default();
 
 				let resp = reqwest::get(fingerprint.as_str())
 					.await
@@ -630,10 +625,6 @@ fn map_client_error(err: web::Error) -> Error {
 fn client_status(err: &web::Error) -> Option<u16> {
 	match err {
 		web::Error::Handshake(web::HandshakeError::Status(status)) => Some(*status),
-		web::Error::Handshake(web::HandshakeError::Connect(
-			web_transport_proto::ConnectError::ErrorStatus(status)
-			| web_transport_proto::ConnectError::WrongStatus(Some(status)),
-		)) => Some(status.as_u16()),
 		_ => None,
 	}
 }
@@ -645,7 +636,7 @@ pub(crate) struct Server {
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
-	_peers: Option<notify::RecommendedWatcher>,
+	_peers: Option<crate::util::Watcher>,
 }
 
 pub(crate) struct Options {
@@ -696,6 +687,8 @@ impl Server {
 			tls.key_log = keylog;
 		}
 
+		// The endpoint, and so its forwards, run on the provider the served TLS was built on.
+		let provider = tls.crypto_provider().clone();
 		let mut server = driver::server::Config::new(Arc::new(tls));
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
@@ -735,7 +728,7 @@ impl Server {
 				"encoding the shard in connection IDs"
 			);
 			endpoint_config.cid_generator = Some(Arc::new(move || {
-				let mut cids = moq_quic::RandomConnectionIdGenerator::default();
+				let mut cids = kuic::RandomConnectionIdGenerator::default();
 				cids.set_shard(shard.index(), shard.count())
 					.set_generations(shard.generations());
 				Box::new(cids)
@@ -762,6 +755,7 @@ impl Server {
 					config,
 					&server_id,
 					endpoint_config.max_udp_payload_size,
+					&provider,
 				)?);
 			}
 			endpoint_config.cid_generator = Some(Arc::new(move || {
@@ -900,7 +894,7 @@ pub(crate) async fn accept(
 			// The authority the client put in its CONNECT URL.
 			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
 
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web_transport_proto::ConnectResponse::new(http::StatusCode::OK);
 			let mut link = link;
 			if let Some(protocol) = request.protocols.iter().find(|p| alpns.contains(&p.as_str())) {
 				response = response.with_protocol(protocol);
@@ -948,18 +942,27 @@ pub(crate) async fn accept(
 /// A forward socket, and the watcher that keeps its peers current.
 struct Forwarding {
 	forward: driver::forward::Forward,
-	watcher: notify::RecommendedWatcher,
+	watcher: crate::util::Watcher,
 }
 
 impl Forwarding {
-	fn start(config: &crate::quic::Forward, id: &ServerId, max_udp_payload_size: u16) -> Result<Self> {
+	fn start(
+		config: &crate::quic::Forward,
+		id: &ServerId,
+		max_udp_payload_size: u16,
+		provider: &crate::crypto::Provider,
+	) -> Result<Self> {
 		let key = crate::secret::Secret::read(&config.key).map_err(Error::ForwardKey)?;
+		let sha = crate::crypto::Sha256::new(provider).ok_or(Error::Config(driver::ConfigError::MissingSuite(
+			rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+		)))?;
+		let key = driver::forward::Key::new(sha, key.as_bytes());
 		let peers = driver::forward::Peers::default();
 		peers.set(read_peers(&config.peers, id, config.bind)?);
 
 		let reload = peers.clone();
 		let (path, own, bind) = (config.peers.clone(), id.clone(), config.bind);
-		let watcher = crate::watch::callback(std::slice::from_ref(&config.peers), move || {
+		let watcher = crate::util::watch(std::slice::from_ref(&config.peers), move || {
 			match read_peers(&path, &own, bind) {
 				Ok(map) => {
 					reload.set(map);
@@ -968,14 +971,26 @@ impl Forwarding {
 				Err(err) => tracing::warn!(%err, "failed to reload QUIC-LB peers; retaining the previous ones"),
 			}
 		})
-		.map_err(|err| Error::WatchPeers(err.to_string()))?;
+		.map_err(Error::WatchPeers)?;
 
 		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
-		let forward = driver::forward::Forward::new(socket, &id.0, peers, key.as_bytes(), max_udp_payload_size)
+		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
 		Ok(Self { forward, watcher })
 	}
+}
+
+/// The peers file's server IDs, each with the address its packets forward to.
+#[cfg(feature = "toml")]
+fn parse_peers(text: &str) -> std::result::Result<std::collections::HashMap<ServerId, net::SocketAddr>, String> {
+	toml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// The peers file is TOML, which this build cannot parse.
+#[cfg(not(feature = "toml"))]
+fn parse_peers(_text: &str) -> std::result::Result<std::collections::HashMap<ServerId, net::SocketAddr>, String> {
+	Err("parsing it needs the moq-tokio `toml` feature".to_string())
 }
 
 /// Read the peers file, skipping this server's own entry.
@@ -989,8 +1004,7 @@ fn read_peers(path: &std::path::Path, own: &ServerId, bind: net::SocketAddr) -> 
 		reason,
 	};
 	let text = std::fs::read_to_string(path).map_err(|err| invalid(err.to_string()))?;
-	let peers: std::collections::HashMap<ServerId, net::SocketAddr> =
-		toml::from_str(&text).map_err(|err| invalid(err.to_string()))?;
+	let peers = parse_peers(&text).map_err(invalid)?;
 
 	let mut map = driver::forward::Map::default();
 	for (id, addr) in peers {
@@ -1134,7 +1148,7 @@ mod tests {
 				assert_eq!(datagram.remote, peer.local_addr().unwrap());
 				received.push(datagram.data.to_vec());
 			}
-			feed.send(&moq_sock::udp::Transmit {
+			feed.send(&kuic_sock::udp::Transmit {
 				destination: peer.local_addr().unwrap(),
 				ecn: None,
 				contents: b"reply",
@@ -1213,7 +1227,7 @@ mod tests {
 	}
 
 	/// Every window reaches the transport config, and unset windows get our defaults instead
-	/// of moq-quic's.
+	/// of kuic's.
 	#[test]
 	fn transport_writes_each_window() {
 		let quic = crate::quic::Config {
@@ -1246,14 +1260,14 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = moq_congestion::Init {
+		let init = kongest::Init {
 			now: kio::clock::Instant::now(),
 			mtu: 1200,
 			rtt: std::time::Duration::from_millis(333),
 			seed: 0,
 		};
 		let build = |algorithm: CongestionControl| {
-			let factory: Arc<dyn moq_congestion::Factory + Send + Sync> = algorithm.into();
+			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)
 		};
 
@@ -1273,8 +1287,8 @@ mod tests {
 	/// Each end's controller on a live loopback connection, and whether the client's offers
 	/// moq-net a probe target.
 	struct Live {
-		client: Box<dyn moq_congestion::Controller>,
-		server: Box<dyn moq_congestion::Controller>,
+		client: Box<dyn kongest::Controller>,
+		server: Box<dyn kongest::Controller>,
 		probe: bool,
 	}
 
@@ -1370,6 +1384,7 @@ mod tests {
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses
 	/// the whole file for one entry this server could not forward to.
+	#[cfg(feature = "toml")]
 	#[test]
 	fn peers_file_is_shared_and_refused_whole() {
 		let dir = tempfile::tempdir().unwrap();

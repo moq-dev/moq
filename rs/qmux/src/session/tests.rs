@@ -248,7 +248,7 @@ async fn read_exact(recv: &mut RecvStream, want: usize) -> Result<Bytes, Error> 
 }
 
 /// What `send` answers about the bytes below `offset`, without waiting.
-fn acked(send: &SendStream, offset: &moq_quic::send::Offset) -> Poll<Result<(), Error>> {
+fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Error>> {
 	send.poll_acked(&kio::Waiter::noop(), offset)
 }
 
@@ -456,17 +456,17 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
 	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	let mut limits = moq_quic::Limits::default();
+	let mut limits = kuic::Limits::default();
 	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-	limits.receive_rate = Some(moq_quic::Rate::Unlimited);
-	limits.send_rate = Some(moq_quic::Rate::Unlimited);
+	limits.receive_rate = Some(kuic::Rate::Unlimited);
+	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
 	assert_eq!(
 		poll::Session::receive_window(&server).unwrap().connection,
 		std::num::NonZeroU64::new(16 << 20)
 	);
 
-	limits.send_rate = Some(moq_quic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
 	limits.send_rate = None;
 	limits.receive_window = std::num::NonZeroU64::new(1024);
@@ -675,34 +675,13 @@ async fn datagrams_need_records() {
 	));
 }
 
-/// A keep-alive that would expire before the first Pong could return is refused.
-#[tokio::test]
-async fn websocket_keep_alive_needs_room_for_a_pong() {
-	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
-
-	use crate::transport::WsTransport;
-	use crate::ws::KeepAlive;
-
-	for (interval, timeout) in [(0, 30), (5, 5), (5, 1)] {
-		let (socket, _peer) = tokio::io::duplex(PIPE);
-		let ws = WebSocketStream::from_raw_socket(socket, Role::Client, None).await;
-		let keep_alive = KeepAlive::new(Duration::from_secs(interval), Duration::from_secs(timeout));
-		let result = WsTransport::new(ws, Address::Uri).with_keep_alive(keep_alive);
-		assert!(
-			matches!(result, Err(Error::InvalidConfig(_))),
-			"{interval}s / {timeout}s"
-		);
-	}
-}
-
-/// A sender that never runs out of output still sends its WebSocket keep-alive Pings, so
-/// a peer that has no keep-alive and sends nothing back does not let it time out.
+/// A sender that never runs out of output still sends its WebSocket Pings, so
+/// a peer that pings nothing and sends nothing back does not let it time out.
 #[tokio::test(start_paused = true)]
-async fn websocket_keep_alive_runs_during_continuous_output() {
+async fn websocket_ping_runs_during_continuous_output() {
 	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
-	use crate::transport::WsTransport;
-	use crate::ws::KeepAlive;
+	use crate::transport::{Ping, WsTransport};
 
 	// The sender's direction drains at 4 KiB per millisecond, far below what it queues
 	let (a, a_relay) = tokio::io::duplex(PIPE);
@@ -726,9 +705,10 @@ async fn websocket_keep_alive_runs_during_continuous_output() {
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
 	config.idle_timeout = None;
-	let a = WsTransport::new(a, Address::Uri)
-		.with_keep_alive(KeepAlive::new(Duration::from_millis(10), Duration::from_millis(500)))
-		.unwrap();
+	let a = WsTransport::new(a, Address::Uri).with_ping(Ping {
+		interval: Duration::from_millis(10),
+		timeout: Duration::from_millis(500),
+	});
 	let b = WsTransport::new(b, Address::Uri);
 	let sender = spawn(Session::new(a, Side::Client, config.clone()).unwrap());
 	let _receiver = spawn(Session::new(b, Side::Server, config).unwrap());
@@ -761,7 +741,7 @@ async fn an_application_close_is_delivered() {
 
 		for err in [server.closed().await, watcher.closed().await] {
 			assert!(
-				matches!(&err, Error::ConnectionClosed { code: 42, reason } if reason == "bye"),
+				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
 				"{version:?}: got {err:?}"
 			);
 		}
@@ -780,7 +760,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 	client.close(42, "bye");
 	assert!(matches!(
 		server.closed().await,
-		Error::ConnectionClosed { code: 42, .. }
+		Error::ApplicationClosed { code: 42, .. }
 	));
 
 	let mut data = BytesMut::new();
@@ -792,7 +772,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 		}
 	};
 	assert_eq!(&data[..], b"tail");
-	assert!(matches!(err, Error::ConnectionClosed { code: 42, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 	drop(send);
 }
 
@@ -807,10 +787,13 @@ async fn a_local_close_ends_parked_waits() {
 	assert!(futures_poll_once(&mut reading).await.is_none());
 
 	server.close(42, "bye");
-	assert!(matches!(accepting.await, Err(Error::ConnectionClosed { code: 42, .. })));
+	assert!(matches!(
+		accepting.await,
+		Err(Error::ApplicationClosed { code: 42, .. })
+	));
 	let read = reading.await;
 	assert!(
-		matches!(read, Err(Error::ConnectionClosed { code: 42, .. })),
+		matches!(read, Err(Error::ApplicationClosed { code: 42, .. })),
 		"got {read:?}"
 	);
 }
@@ -820,7 +803,7 @@ async fn dropping_the_last_handle_closes_the_session() {
 	let (client, server) = pair(config(Version::QMux01), config(Version::QMux01)).await;
 	drop(client);
 	let err = server.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 0, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 0, .. }), "got {err:?}");
 }
 
 /// A close stuck behind a peer that stopped reading gives up after [`CLOSE_TIMEOUT`]
@@ -839,7 +822,7 @@ async fn a_close_behind_a_stalled_peer_is_bounded() {
 	let start = kio::clock::now();
 	client.close(5, "stalled");
 	let err = client.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 5, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 5, .. }), "got {err:?}");
 	assert!(
 		start.elapsed() <= CLOSE_TIMEOUT + Duration::from_millis(10),
 		"took {:?}",
@@ -1188,7 +1171,7 @@ async fn an_application_close_drains_the_peer() {
 		raw.shutdown().await.unwrap();
 		let err = session.closed().await;
 		assert!(
-			matches!(err, Error::ConnectionClosed { code: 42, .. }),
+			matches!(err, Error::ApplicationClosed { code: 42, .. }),
 			"{version:?}: got {err:?}"
 		);
 	}

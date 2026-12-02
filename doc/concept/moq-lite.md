@@ -193,7 +193,7 @@ explicit opt-in on the announce request. On moq-transport that opt-in is the
 [hidden](/draft/moq-hidden) extension; a peer that never declares it receives
 every authorized namespace, dot-prefixed ones included.
 
-## Grants and filters
+## Grants and listings
 
 A grant, what a token or an origin scope lets a session publish and subscribe
 to, is a set of path prefixes. A prefix covers its path and everything beneath
@@ -209,30 +209,15 @@ it instead, so a claim at `room` through a grant of `room/alice` is announced at
 `room/alice`, and no reader is shown it where it cannot serve. Each relay it
 crosses does the same with the grant it takes the claim under.
 
-Patterns are discovery filters: they pick which announcements a consumer lists,
-and never widen or narrow what it may request. They never travel as
-announcements: the wire carries prefixes, and each side filters locally.
-
-A pattern matches the whole path. `room` matches only `room`, while `room/**`
-matches `room` and every descendant. Segments are separated by `/`:
-
-| Segment | Matches |
-| --- | --- |
-| `room` | That literal segment. |
-| `*` | Exactly one nonempty segment. |
-| `camera-*` | One segment starting with `camera-`. |
-| `pre*suf` | One segment with that prefix and suffix, without overlapping them. |
-| `**` | Zero or more segments. |
-
-A pattern may contain at most 32 segments and one `**`. A literal escapes a `/`
-the way a path does, so `room/a\/b/*` names a namespace field holding a `/`;
-there is no escape for a literal `*`. The empty pattern matches the empty path.
+A listing names the prefixes to watch, the same way a grant does, and a
+consumer narrows it to any subset locally. There is no wildcard, and no path
+may hold a `*`, so a pattern written where a prefix belongs fails loudly.
 
 A subscriber watching under a root sees advertisements named relative to that
 root. When several routes advertise one prefix, each reader sees the best route
-its scope can use. A listing reports only routes whose literal name matches its
-filter: under `**/*.chat`, a claim at `room` is left out even though it could
-serve `room/lobby.chat`, and so is a route above the root. Requests still
+its scope can use. A listing reports only routes its prefixes cover: listing
+`room/lobby.chat`, a claim at `room` is left out even though it could serve
+`room/lobby.chat`, and so is a route above the root. Requests still
 resolve through such covering routes, and a session still forwards them to its
 peer, which routes through them. Code that routes or forwards opts in with the
 origin consumer's covering view: `covering()` in Rust, `{ covering: true }` in
@@ -242,7 +227,7 @@ JS.
 
 On moq-lite 07 (`moq-lite-07-wip`, opt-in) each side presents a token on its
 own Auth stream and learns what it may publish and subscribe to: a set of
-[path prefixes](#grants-and-filters), delivered exactly as issued. Right after setup both sides present the credential the connection
+[path prefixes](#grants-and-listings), delivered exactly as issued. Right after setup both sides present the credential the connection
 already carried (the URL token, a client certificate, or nothing), so a
 publisher learns before anyone subscribes whether its broadcasts can reach the
 peer. More tokens can be added without reconnecting; the session's scope is the
@@ -280,8 +265,9 @@ A subscriber names a broadcast and track. Delivery starts at the oldest group
 it can still use, which at the default budget is the latest one, so every group
 must begin at a point a fresh subscriber can decode from (a keyframe, a full
 JSON snapshot). A moq-lite 05 or moq-transport publisher starts at the latest
-group whatever the budget, so a subscription there reads older groups only from
-a starting group it names. Groups can also be fetched by start, which is how the
+group whatever the budget, so a subscription there reads older groups only from a
+starting group it names. A live join over moq-lite 06 still gets the backlog its
+budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history.
 
@@ -295,14 +281,20 @@ Announcement-interest refusal is logged and releases discovery sync. The merged
 announcement listing keeps its existing event and sync API, with no per-source
 error result, and continues receiving announcements from unrelated sources.
 
-Each subscription carries the knobs that decide behavior under congestion:
+Each subscription carries the knobs that decide behavior under congestion. Priority and
+order belong to each range, so one subscription can ask for the live edge urgently and
+backfill history in the background:
 
 | Knob | Effect |
 | --- | --- |
-| **Priority** (-128..127, default 0) | Higher-priority tracks get bandwidth first. Audio above video, base layer above enhancement. The publisher's track priority breaks ties between subscriptions at one priority. From a native Rust publisher over QUIC or WebTransport, subscriptions at the same priority and publisher priority split bandwidth evenly by bytes, streams and datagrams alike, however many groups each has queued. A browser publisher and other transports without send groups are not covered. |
+| **Priority** (-128..127, default 0) | Higher-priority ranges get bandwidth first. Audio above video, base layer above enhancement. The publisher's track priority breaks ties between subscriptions at one priority. From a native Rust publisher over QUIC or WebTransport, subscriptions at the same priority and publisher priority split bandwidth evenly by bytes, streams and datagrams alike, however many groups each has queued. A browser publisher and other transports without send groups are not covered. |
 | **Order** | Which group to send first when several are pending. Newest first for live (the default), oldest first for catch-up. Needs moq-lite 07 or moq-transport; older moq-lite always sends newest first. |
 | **Ranges** | Which groups to ask for, through the group containing an end time or onward with the live edge. A range starts at the oldest group or at the group containing a time, which asks for history, or as a live join (the default joins at the live edge). Each group arrives whole, from its first frame. |
 | **Max** (live joins) | How long a non-latest group a live join reaches stays worth delivering before it is skipped. Zero means "live edge only", the default. Unset leaves the publisher's max age alone to bound it. History has none: its groups arrive in full, bounded only by the publisher's max age. |
+
+Only moq-lite 07 carries a priority and order per range. Older moq-lite and
+moq-transport carry one per subscription: the highest priority among its ranges,
+newest first if any range at that priority asks for it.
 
 A **metadata subscription** (`broadcast.meta(name)` in Rust and TypeScript) takes
 the same knobs and delivers a track's groups with each frame's timestamp and
@@ -341,8 +333,8 @@ asks for history.
 
 On moq-lite 05 and later, a publisher explicitly reports groups that will not arrive.
 This lets a finished subscription settle without waiting for missing groups.
-A reader of a reported group, including one still arriving, ends with the publisher's error, such as `OLD` or `NOT_FOUND`.
-Before moq-lite 07 that code is application-specific, so every reported group ends with `OLD`.
+On moq-lite 07 a report says why: the publisher skipped the group, so readers pass over it; judged it stale under a max age, so a reader no wider ends with `OLD`; or dropped it from this subscription alone, so a relay asks for it again on a request of its own and a reader nothing delivers it to ends with `NOT_FOUND`.
+Before moq-lite 07 every reported group, including one still arriving, ends with `OLD`.
 Datagram delivery stays best effort.
 
 A peer that grants fewer streams than its subscriptions have groups in flight, as a
@@ -401,9 +393,10 @@ reported as skipped, so a reader sees a gap at once. Older versions and
 moq-transport carry no end.
 
 Order only decides what goes first, never what is skipped, so catching up oldest
-first needs a history range, or a live join whose max covers the backlog. When a relay serves subscribers of
-both orders from one upstream subscription, it asks upstream for newest first, and
-still sends each subscriber its groups in that subscriber's own order. Over
+first needs a history range, or a live join whose max covers the backlog. When a relay serves subscribers
+asking for the same groups at different priorities or orders from one upstream
+subscription, it asks upstream at the highest priority, newest first if any of those
+asks it, and still sends each subscriber its groups in that subscriber's own order. Over
 moq-transport the upstream order is fixed by whichever subscriber arrived first.
 
 A live join's max starts counting when a group's successor arrives, on two clocks, and
@@ -419,18 +412,24 @@ across its subscribers.
 A track is timed or untimed: it declares a timescale or none, and a frame that
 doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
-moq-transport without a `TIMESCALE`, arrive
+moq-transport without an `ID_TIMESCALE` (or `TIMESCALE` on pre-draft-23), arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
-out as milliseconds, each frame stamped with its group's start; the
-work-in-progress 07 carries it without a timescale, with the same stamps.
+out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
+without a timescale, each frame at its group's start.
 
-A publisher refuses a group that starts before a lower one, and so does a
-moq-lite 07 receiver. A receiver passes on the timestamps it gets over moq-lite
-05 and 06 without checking them, since an older publisher stamps an untimed
-track there with send times, which look like media time, and an older group
-fetched later would look like a rewind. A relay serves them on
-over every version. A moq-transport frame's time is its Group ID, so its
-timestamps cannot rewind and are checked like any other.
+A group starts at its first frame's timestamp and is created with that frame,
+so no group is empty, and moq-lite 07 sends frame 0 with no timestamp of its own.
+A group's timestamps never decrease either: writing a frame
+below its predecessor fails, so a stream with B-frames stamps decode time and
+carries presentation time in its payload, as hang's `cts` container does.
+moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
+groups by sequence and carry no trusted media time, since an older publisher
+stamps an untimed track there with send times. A copy received over them keys
+each group by its sequence and drops the frame timestamps, so the track arrives
+untimed and its groups age by when they arrived. On moq-transport draft-23 and later, a timed frame's
+timestamp is `Group ID + Object ID - TIMESTAMP_TIE` in the track's `ID_TIMESCALE`,
+and a group whose first object misses its Group ID is refused;
+earlier drafts use `TIMESCALE`, with every frame at its Group ID.
 
 A publisher may [compress](/concept/compression) a track, which pays off for
 repetitive data such as JSON and not for media. Each group's frames become one
@@ -479,9 +478,10 @@ that keeps up loses nothing. A slower reader is never waited on: one that trails
 the fastest by more than the group's 32 MB tail reaches a shed frame, and asks
 for a new group on tracks that opt into [refresh](#refresh) or ends with
 `Evicted`. A group a subscriber has yet to pick up is paced from its start, where
-that reader begins. A hop with no reader keeps receiving and shedding, so pacing
-never stalls an unwatched track, and the publisher's own writes never wait unless
-it asks to. A stopped stream keeps its receive credit, so a hop stops at most as
+that reader begins, while some subscriber's ranges still admit it. A hop with no
+reader for a group keeps receiving and shedding it, so pacing never stalls an
+unwatched track or a group every subscriber passed over, and the publisher's own
+writes never wait unless it asks to. A stopped stream keeps its receive credit, so a hop stops at most as
 many streams per connection as fit in half its connection window, and the rest
 keep receiving and shedding.
 
@@ -537,7 +537,7 @@ keyframes do not use this mechanism.
 A track is either a stream track, made of groups, or a datagram track, decided
 when the publisher creates it. A datagram track is a series of QUIC datagrams:
 unreliable, unordered, under about 1200 bytes, and never retransmitted. Each
-has the datagram track's own sequence number and a timestamp, and no group. It
+is keyed by its timestamp, as a group is by its start, and has no group. It
 suits real-time audio and sensor data. There is no stream fallback, so a
 datagram that doesn't fit isn't delivered.
 

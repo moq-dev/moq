@@ -24,6 +24,7 @@ import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { Cursor, Reader, Stream, Writer } from "../stream.ts";
+import { topPolicy } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
 import { unwanted } from "../util/demand.ts";
@@ -35,7 +36,7 @@ import { SubscribeRefused, toRequestCode } from "./error.ts";
 import { FetchHeader } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import { framed, unframed } from "./message.test-util.ts";
-import { decodeGroupGap, Frame, Group as GroupMessage } from "./object.ts";
+import { decodeGroupGap, decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { toWire } from "./priority.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -245,7 +246,7 @@ test("TRACK_STATUS is answered on every draft without subscribing", async () => 
 					priority: 2,
 				}),
 			);
-			const group = track.createGroup(4n);
+			const group = hooks.createEmpty(track, 4n);
 			group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(0) });
 			group.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(1) });
 			const subscribed = spyOn(track, "subscribe");
@@ -599,7 +600,7 @@ test("a live SUBSCRIBE asks its track for a live join with no Min Age", async ()
 			if (!request) throw new Error("no track was requested");
 			const track = request.accept({ timescale: Timescale.MILLI });
 			for (const key of [0n, 1n]) {
-				const group = track.createGroup(key);
+				const group = hooks.createEmpty(track, key);
 				group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(Number(key)) });
 				group.finish();
 			}
@@ -931,19 +932,19 @@ test("a blocked group header is reset when the group expires", async () => {
 			server,
 		);
 
-		const old = track.createGroup(0n);
+		const old = hooks.createEmpty(track, 0n);
 		old.writeFrame({ payload: new TextEncoder().encode("old"), timestamp: Timestamp.fromMillis(0) });
 		old.finish();
 		await headerStarted;
 
-		const edge = track.createGroup(1n);
+		const edge = hooks.createEmpty(track, 1n);
 		edge.writeFrame({ payload: new TextEncoder().encode("edge"), timestamp: Timestamp.fromMillis(10_000) });
 		edge.finish();
 
 		// A group beyond the edge, so group 0's reach (10s, where group 1 begins) is
 		// provably past the budget. A group is bounded by where its successor starts, so
 		// the successor alone never convicts it: nothing yet proves group 0 ends sooner.
-		const later = track.createGroup(2n);
+		const later = hooks.createEmpty(track, 2n);
 		later.writeFrame({ payload: new TextEncoder().encode("later"), timestamp: Timestamp.fromMillis(20_000) });
 		later.finish();
 
@@ -1010,7 +1011,7 @@ test("a group stream whose FIN never completes is reset when the group expires",
 		);
 
 		const write = (key: bigint) => {
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			group.writeFrame({
 				payload: new TextEncoder().encode("frame"),
 				timestamp: Timestamp.fromMillis(Number(key)),
@@ -1097,7 +1098,7 @@ test("a group stream whose FIN never completes is reset after the cache evicts i
 
 		// Timestamps a millisecond apart, so only the wall clock since group 1 arrived convicts group 0.
 		const write = (key: bigint) => {
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			group.writeFrame({
 				payload: new TextEncoder().encode("frame"),
 				timestamp: Timestamp.fromMillis(Number(key)),
@@ -1187,7 +1188,7 @@ test("a group that goes stale while its stream opens writes nothing", async () =
 		);
 
 		const write = (key: bigint, ms: number) => {
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			group.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Timestamp.fromMillis(ms) });
 			group.finish();
 		};
@@ -2732,7 +2733,10 @@ test.each(["nextObject", "unfiltered"] as const)(
 		writeGroup(track, 1);
 		const group = hooks.appendNext(track);
 		for (let i = 0; i < 2; i++) {
-			group.writeFrame({ payload: new TextEncoder().encode(`1.${i}`), timestamp: Timestamp.now() });
+			group.writeFrame({
+				payload: new TextEncoder().encode(`1.${i}`),
+				timestamp: Timestamp.fromMillis(Number(group.start) + i),
+			});
 		}
 
 		const { client, ok } = await runSubscribe(
@@ -2762,7 +2766,10 @@ test.each(["nextObject", "unfiltered"] as const)(
 			});
 
 			// Everything past the snapshot belongs to the subscription, not the fill.
-			group.writeFrame({ payload: new TextEncoder().encode("1.2"), timestamp: Timestamp.now() });
+			group.writeFrame({
+				payload: new TextEncoder().encode("1.2"),
+				timestamp: Timestamp.fromMillis(Number(group.start) + 2),
+			});
 			group.finish();
 
 			const live = await nextUni(fx.uni);
@@ -2801,7 +2808,10 @@ test("draft-22: a fill never rewinds an absolute live join", async () => {
 			{ group: 0, id: 1, payload: "0.1" },
 		]);
 		const group = hooks.appendNext(track);
-		group.writeFrame({ payload: new TextEncoder().encode("1.0"), timestamp: Timestamp.now() });
+		group.writeFrame({
+			payload: new TextEncoder().encode("1.0"),
+			timestamp: Timestamp.fromMillis(Number(group.start)),
+		});
 		group.finish();
 		const live = await nextUni(fx.uni);
 		expect(await readGroup(live)).toEqual({
@@ -2826,7 +2836,10 @@ test("draft-22: an open group with a shed front refuses a tail join", async () =
 
 	const group = hooks.appendNext(track);
 	for (let i = 0; i < 40; i++) {
-		group.writeFrame({ payload: new Uint8Array(1024 * 1024), timestamp: Timestamp.now() });
+		group.writeFrame({
+			payload: new Uint8Array(1024 * 1024),
+			timestamp: Timestamp.fromMillis(Number(group.start) + i),
+		});
 	}
 
 	const { client, ok } = await runSubscribe(
@@ -2892,7 +2905,7 @@ test.each(["ascending", "descending"] as const)("draft-22: a wider fill is refus
 	// live group supersedes it, racing this test's read of the refused fill.
 	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	for (const key of [0n, 3n, 9n]) {
-		const group = track.createGroup(key);
+		const group = hooks.createEmpty(track, key);
 		for (let i = 0; i < 2; i++)
 			group.writeFrame({
 				payload: new TextEncoder().encode(`${key}.${i}`),
@@ -2919,7 +2932,10 @@ test.each(["ascending", "descending"] as const)("draft-22: a wider fill is refus
 		expect(served.reset).toBeInstanceOf(StreamError);
 		expect(served.objects).toEqual([]);
 		const live = hooks.appendNext(track);
-		live.writeFrame({ payload: new TextEncoder().encode("live"), timestamp: Timestamp.now() });
+		live.writeFrame({
+			payload: new TextEncoder().encode("live"),
+			timestamp: Timestamp.fromMillis(Number(live.start)),
+		});
 		live.finish();
 		const objects = [];
 		while (objects.length === 0) {
@@ -2968,9 +2984,12 @@ async function subscribeOkLargest(version: IetfVersion): Promise<SubscribeOk["la
 	const fx = fixture(version);
 	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 
-	const group = track.createGroup(5n);
+	const group = hooks.createEmpty(track, 5n);
 	for (let i = 0; i < 4; i++) {
-		group.writeFrame({ payload: new TextEncoder().encode(`5.${i}`), timestamp: Timestamp.now() });
+		group.writeFrame({
+			payload: new TextEncoder().encode(`5.${i}`),
+			timestamp: Timestamp.fromMillis(Number(group.start) + i),
+		});
 	}
 	group.finish();
 
@@ -3003,10 +3022,11 @@ test("LARGEST_OBJECT is the live edge", async () => {
 	}
 });
 
-/** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; objects carry none either way. */
+/** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; draft-23 Object IDs stay timestamps either way. */
 test.each([
 	[ALPN.DRAFT_20, Version.DRAFT_20],
 	[ALPN.DRAFT_22, Version.DRAFT_22],
+	[ALPN.DRAFT_23, Version.DRAFT_23],
 ] as const)("%s: opt-out omits the Track Properties", async (_alpn, version) => {
 	for (const propertiesWanted of [true, false]) {
 		const fx = fixture(version);
@@ -3031,9 +3051,11 @@ test.each([
 		const served = await nextUni(fx.uni);
 		const reader = new Reader(served, undefined, version);
 		const header = await GroupMessage.decode(reader, version);
-		expect(header.flags.hasExtensions).toBe(false);
+		const expectsTimedIds = version === Version.DRAFT_23;
+		expect(header.flags.hasExtensions).toBe(expectsTimedIds);
 
 		await reader.u53(); // object id delta
+		if (expectsTimedIds) expect(await reader.u53()).toBe(0); // empty properties block
 		expect(await reader.read(await reader.u53())).toEqual(new TextEncoder().encode("0.0"));
 
 		fx.close();
@@ -3119,7 +3141,7 @@ test.each(["skipGroups", "append"] as const)("our object 0 names the skipped key
 				track.writeFrame({ payload: new TextEncoder().encode(`${key}.0`), timestamp: Timestamp.unscaled(key) });
 				return;
 			}
-			const group = track.createGroup(key);
+			const group = hooks.createEmpty(track, key);
 			for (let i = 0; i < frames; i++) {
 				group.writeFrame({
 					payload: new TextEncoder().encode(`${key}.${i}`),
@@ -3134,7 +3156,7 @@ test.each(["skipGroups", "append"] as const)("our object 0 names the skipped key
 		expect(first.gaps).toBeUndefined();
 
 		if (how === "skipGroups") {
-			track.skipGroups(1n, 4n);
+			hooks.skipTrackGroups(track, 1n, 4n);
 			write(4n, 2);
 		} else write(4n, 1);
 		const next = await readGroup(await nextUni(fx.uni));
@@ -3162,7 +3184,7 @@ test.each([false, true])("draft-22: exact terminal 5/5 survives group FIN=%s", a
 		}),
 	);
 	try {
-		const group = track.createGroup(5n);
+		const group = hooks.createEmpty(track, 5n);
 		for (let i = 0; i < 5; i++)
 			group.writeFrame({ payload: new Uint8Array([i]), timestamp: Timestamp.unscaled(group.start) });
 		const uni = await fx.uni.read();
@@ -3233,7 +3255,7 @@ test("draft-22: an inline terminal reset after its FIN falls back to a standalon
 		}),
 	);
 	try {
-		const group = track.createGroup(5n);
+		const group = hooks.createEmpty(track, 5n);
 		for (let i = 0; i < 5; i++)
 			group.writeFrame({ payload: new Uint8Array([i]), timestamp: Timestamp.unscaled(group.start) });
 		const uni = await fx.uni.read();
@@ -3376,7 +3398,10 @@ test("draft-22: a fill works on a dynamically requested track", async () => {
 		const track = request.accept({ timescale: Timescale.MILLI });
 		const group = hooks.appendNext(track);
 		for (let i = 0; i < 2; i++) {
-			group.writeFrame({ payload: new TextEncoder().encode(`0.${i}`), timestamp: Timestamp.now() });
+			group.writeFrame({
+				payload: new TextEncoder().encode(`0.${i}`),
+				timestamp: Timestamp.fromMillis(Number(group.start) + i),
+			});
 		}
 		return group;
 	})();
@@ -3711,13 +3736,15 @@ test("REQUEST_UPDATE applies priority and preserves it when omitted", async () =
 		await client.writer.write(new Uint8Array([0x02, 0, 4, 2, 1, 0x20, 10]));
 		expect(await client.reader.u53()).toBe(RequestOk.id);
 		await RequestOk.decode(client.reader, fx.version);
-		expect(track.subscription.peek()?.priority).toBe(117);
+		expect(topPolicy(track.subscription.peek())?.priority).toBe(117);
 		// Only the priority changes; the group range, and so its retention, survives.
-		expect(track.subscription.peek()?.ranges).toEqual(before?.ranges);
+		expect(track.subscription.peek()?.ranges).toEqual(
+			before?.ranges?.map((range) => ({ ...range, priority: 117 })),
+		);
 		await client.writer.write(new Uint8Array([0x02, 0, 2, 4, 0]));
 		expect(await client.reader.u53()).toBe(RequestOk.id);
 		await RequestOk.decode(client.reader, fx.version);
-		expect(track.subscription.peek()?.priority).toBe(117);
+		expect(topPolicy(track.subscription.peek())?.priority).toBe(117);
 	} finally {
 		client.close();
 		track.finish();
@@ -3883,10 +3910,11 @@ test("a SUBSCRIBE pauses without demand and resumes as a new subscriber", async 
 	}
 });
 
+// The source here is a datagram-only name: one with a stream track of the same name answers with
+// that track alone, as its kinds are kept apart.
 test("a paused relay subscription reacquires its upstream datagrams", async () => {
 	const source = new OriginProducer();
 	const route = source.route(Path.from("test"));
-	const track = defined(route.broadcast.createTrack("audio", {}));
 	const datagrams = defined(route.broadcast.createDatagrams("audio", {}));
 	const upstream = createMockTransportPair(ALPN.DRAFT_18);
 	const url = new URL("https://localhost/resume");
@@ -3928,14 +3956,14 @@ test("a paused relay subscription reacquires its upstream datagrams", async () =
 		await RequestOk.decode(client.reader, V22);
 	};
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		expect((await received.read()).done).toBe(false);
 		await forward(2n, false);
-		while (track.subscription.peek() !== undefined) await track.subscription.changed();
+		while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
 		const before = upstream.client.sendStreams.bidi.length;
 		await forward(4n, true);
 		expect(upstream.client.sendStreams.bidi.length).toBe(before + 1);
-		datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 		const next = await received.read();
 		if (!next.value) throw new Error("no resumed relay datagram");
 		expect((await ObjectDatagram.decode(next.value, V22)).body).toEqual({ payload: Uint8Array.of(2) });
@@ -3974,7 +4002,7 @@ test.each(["writable", "createWritable"] as const)(
 				clients.push(client);
 			}
 			for (const [i, producer] of producers.entries()) {
-				producer.append(Timestamp.unscaled(0n), Uint8Array.of(i));
+				producer.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(i) });
 				const next = await received.read();
 				if (!next.value) throw new Error("missing concurrent datagram");
 				const decoded = await ObjectDatagram.decode(next.value, V22);
@@ -4015,7 +4043,7 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 		}),
 	);
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		await started.promise;
 		const parameters = new Parameters();
 		parameters.forward = false;
@@ -4029,6 +4057,80 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 		client.close();
 		datagrams.finish();
 		fx.pub.close();
+		fx.close();
+	}
+});
+
+test.each([false, true])(
+	"a name with both kinds answers a SUBSCRIBE with its stream track alone (front %p)",
+	async (routed) => {
+		const fx = fixture(V22, undefined, undefined, routed);
+		const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+		const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+		const received = fx.pair.client.datagrams.readable.getReader();
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 0n,
+				trackNamespace: Path.from("test"),
+				trackName: "audio",
+				subscriberPriority: 128,
+			}),
+		);
+		try {
+			datagrams.write({ timestamp: Timestamp.fromMillis(0), payload: Uint8Array.of(9) });
+			writeGroup(track, 1);
+			const group = await readGroup(await nextUni(fx.uni));
+			expect(group.objects).toHaveLength(1);
+			// The stream track answered, so the datagram track's write went nowhere.
+			datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(10) });
+			expect(datagrams.priority.peek()).toBeUndefined();
+		} finally {
+			received.releaseLock();
+			client.close();
+			track.close();
+			datagrams.finish();
+			fx.close();
+		}
+	},
+);
+
+test("a resume looks its datagram track up again once its stream track aborted", async () => {
+	const fx = fixture(V22);
+	const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+	const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+	const received = fx.pair.client.datagrams.readable.getReader();
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 0n,
+			trackNamespace: Path.from("test"),
+			trackName: "audio",
+			subscriberPriority: 128,
+		}),
+	);
+	const forward = async (id: bigint, on: boolean) => {
+		const parameters = new Parameters();
+		parameters.forward = on;
+		await client.writer.u53(SubscribeUpdate.id);
+		await new SubscribeUpdate({ requestId: id, parameters }).encode(client.writer, V22);
+		expect(await client.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(client.reader, V22);
+	};
+	try {
+		await forward(2n, false);
+		track.abort(new Error("gone"));
+		// Only an abort evicts a track; its release settles asynchronously.
+		await Promise.resolve();
+		await forward(4n, true);
+		datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(7) });
+		const next = await received.read();
+		if (!next.value) throw new Error("no resumed datagram");
+		expect((await ObjectDatagram.decode(next.value, V22)).body).toEqual({ payload: Uint8Array.of(7) });
+	} finally {
+		received.releaseLock();
+		client.close();
+		datagrams.finish();
 		fx.close();
 	}
 });
@@ -4058,14 +4160,14 @@ test("a datagram-only SUBSCRIBE releases demand on pause and resumes", async () 
 		};
 		try {
 			if (!startPaused) {
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				expect((await received.read()).done).toBe(false);
 				await forward(2n, false);
 			}
 			while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
-			datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+			datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 			await forward(4n, true);
-			datagrams.append(Timestamp.unscaled(2n), Uint8Array.of(3));
+			datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: Uint8Array.of(3) });
 			const next = await received.read();
 			if (!next.value) throw new Error("no resumed datagram");
 			const decoded = await ObjectDatagram.decode(next.value, V22);
@@ -4561,7 +4663,10 @@ test("draft-22: Next Object behind an upstream group report still delivers its f
 	try {
 		expect(ok.largest).toBeUndefined();
 		expect(group.start).toBe(0n);
-		group.writeFrame({ payload: new TextEncoder().encode("first"), timestamp: Timestamp.now() });
+		group.writeFrame({
+			payload: new TextEncoder().encode("first"),
+			timestamp: Timestamp.fromMillis(Number(group.start)),
+		});
 		group.finish();
 		const stream = await nextUni(fx.uni);
 		expect((await readGroup(stream)).objects).toEqual([{ id: 0, payload: "first" }]);
@@ -4591,7 +4696,10 @@ test("draft-22: Next Object on an empty group still delivers its first object", 
 	);
 	try {
 		expect(ok.largest).toBeUndefined();
-		group.writeFrame({ payload: new TextEncoder().encode("first"), timestamp: Timestamp.now() });
+		group.writeFrame({
+			payload: new TextEncoder().encode("first"),
+			timestamp: Timestamp.fromMillis(Number(group.start)),
+		});
 		group.finish();
 		const stream = await nextUni(fx.uni);
 		expect((await readGroup(stream)).objects).toEqual([{ id: 0, payload: "first" }]);
@@ -4725,7 +4833,7 @@ test("draft-22: a later frame failing leaves a fill whose FIN is unacknowledged"
 	);
 	try {
 		await finished.promise;
-		group.abort(new Error("upstream failed"));
+		hooks.abortGroup(group, new Error("upstream failed"));
 		// A task turn drains every microtask the failure schedules.
 		await yieldNow();
 		expect(reset).toBe(false);
@@ -4814,7 +4922,7 @@ test("draft-22: a SUBSCRIBE's fill reads the cache at the converted subscriber p
 		}),
 	);
 	try {
-		expect(track.subscription.peek()?.priority).toBe(-64);
+		expect(topPolicy(track.subscription.peek())?.priority).toBe(-64);
 		const stream = await nextUni(fx.uni);
 		const served = await readFill(new Reader(stream, undefined, V22), "ascending");
 		expect(served.reset).toBeUndefined();
@@ -4853,7 +4961,7 @@ test("draft-22: an update's fill reads the cache at the converted subscriber pri
 			}),
 		);
 		try {
-			expect(track.subscription.peek()?.priority).toBe(model);
+			expect(topPolicy(track.subscription.peek())?.priority).toBe(model);
 			spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
 			const parameters = new Parameters();
 			parameters.fillParameters = Filter.encodeFill(
@@ -4866,7 +4974,7 @@ test("draft-22: an update's fill reads the cache at the converted subscriber pri
 			await RequestOk.decode(client.reader, fx.version);
 			// The fill is parked writing its header, so the fork it reads through is still live.
 			await parked.promise;
-			expect(track.subscription.peek()?.priority, `wire ${wire}`).toBe(model);
+			expect(topPolicy(track.subscription.peek())?.priority, `wire ${wire}`).toBe(model);
 		} finally {
 			client.close();
 			track.finish();
@@ -4990,7 +5098,10 @@ test("draft-22: widening with a fill keeps the open live group", async () => {
 		await RequestOk.decode(client.reader, fx.version);
 		const fill = await nextUni(fx.uni);
 		expect((await readFill(fill, "ascending")).objects).toEqual([{ group: 1, id: 0, payload: "1.0" }]);
-		open.writeFrame({ payload: new TextEncoder().encode("1.1"), timestamp: Timestamp.now() });
+		open.writeFrame({
+			payload: new TextEncoder().encode("1.1"),
+			timestamp: Timestamp.fromMillis(Number(open.start)),
+		});
 		open.finish();
 		// The live stream still owns the rest of its group, so nothing else repeats it.
 		expect((await reading).objects).toEqual([
@@ -5036,7 +5147,10 @@ test("draft-22: a fill-only update short of the edge keeps the live join's floor
 		await RequestOk.decode(client.reader, fx.version);
 		const fill = await nextUni(fx.uni);
 		expect((await readFill(fill, "ascending")).reset).toBeDefined();
-		open.writeFrame({ payload: new TextEncoder().encode("1.1"), timestamp: Timestamp.now() });
+		open.writeFrame({
+			payload: new TextEncoder().encode("1.1"),
+			timestamp: Timestamp.fromMillis(Number(open.start)),
+		});
 		open.finish();
 		expect((await reading).objects).toEqual([
 			{ id: 0, payload: "1.0" },
@@ -5078,7 +5192,10 @@ test("draft-22: a fill-only update keeps the subscription's floor", async () => 
 		await RequestOk.decode(client.reader, fx.version);
 		const fill = await nextUni(fx.uni);
 		expect((await readFill(fill, "ascending")).objects).toEqual([{ group: 1, id: 0, payload: "1.0" }]);
-		open.writeFrame({ payload: new TextEncoder().encode("1.1"), timestamp: Timestamp.now() });
+		open.writeFrame({
+			payload: new TextEncoder().encode("1.1"),
+			timestamp: Timestamp.fromMillis(Number(open.start)),
+		});
 		open.finish();
 		expect((await reading).objects).toEqual([
 			{ id: 0, payload: "1.0" },
@@ -5171,7 +5288,7 @@ test("a SUBSCRIBE carries no budget, so the publisher's own policy bounds it", a
 	try {
 		// With no group yet it asks history from time zero, whose groups only the publisher's max
 		// age expires.
-		const unbounded = [{ start: 0n }];
+		const unbounded = [{ start: 0n, priority: -1 }];
 		expect(track.subscription.peek()?.ranges).toEqual(unbounded);
 		await client.writer.u53(SubscribeUpdate.id);
 		await new SubscribeUpdate({ requestId: 2n }).encode(client.writer, fx.version);
@@ -5227,4 +5344,213 @@ test("a max age is never sent as MAX_CACHE_DURATION", () => {
 		true,
 	);
 	expect(properties.maxCacheDuration).toBeUndefined();
+});
+
+test("draft-23: TRACK_STATUS reports sparse objectLargest whether or not properties are wanted", async () => {
+	const version = Version.DRAFT_23;
+	for (const propertiesWanted of [true, false]) {
+		const pair = createMockTransportPair(ALPNS[version]);
+		const session = new NativeSession(pair.server, version, true);
+		const { pub, origin } = publisher(pair.server, { session });
+		const broadcast = publish(origin, Path.from("room"));
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+		const group = hooks.createEmpty(track, 1000n);
+		group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(1000) });
+		group.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(1033) });
+
+		const { stream, wire } = requestStream(version);
+		await pub.runTrackStatusRequest(trackStatus("room", propertiesWanted), stream);
+		const r = wire();
+		expect(await r.u53()).toBe(TrackStatusOk.id);
+		const ok = await TrackStatusOk.decode(r, version);
+		expect(ok.largest).toEqual({ groupId: 1000n, objectId: 33n });
+		origin.close();
+	}
+});
+
+test("draft-23: bounded filter does not emit END_OF_TRACK from an excluded or truncated group", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 7n,
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			subscriberPriority: 0,
+			filter: { kind: "absolute", startGroup: 1000n, startObject: 0n, endGroup: 1000n, endObject: 10n },
+		}),
+	);
+	try {
+		const group = hooks.createEmpty(track, 1000n);
+		group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
+		group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
+		group.finish();
+		track.finish();
+
+		const stream = await nextUni(fx.uni);
+		const reader = new Reader(stream, undefined, version);
+		const header = await GroupMessage.decode(reader, version);
+		expect(header.groupId).toBe(1000n);
+		const idDelta = await reader.u53();
+		expect(idDelta).toBe(0);
+		expect(await reader.u53()).toBe(0); // extensions len
+		expect(new TextDecoder().decode(await reader.read(await reader.u53()))).toBe("f0");
+		// Capped at endObject=10: stream closes right after f0 with no END_OF_TRACK status.
+		expect(await reader.done()).toBe(true);
+	} finally {
+		fx.close();
+		client.close();
+	}
+});
+
+// Each Object ID is its frame's timestamp offset from the group start, computed in order from frame
+// 0: a tie takes one past the previous ID and says how far past in TIMESTAMP_TIE. Mirrors the Rust
+// `TimedIds`.
+test("draft-23: a group stream numbers tied frames past each other with TIMESTAMP_TIE", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
+	);
+	try {
+		const group = hooks.createEmpty(track, 1000n);
+		for (const [ms, payload] of [
+			[1000, "f0"],
+			[1033, "f1"],
+			[1033, "f2"],
+			[1100, "f3"],
+		] as const)
+			group.writeFrame({ payload: new TextEncoder().encode(payload), timestamp: Timestamp.fromMillis(ms) });
+		group.finish();
+
+		const reader = new Reader(await nextUni(fx.uni), undefined, version);
+		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
+		const objects: { id: number; tie?: bigint; payload: string }[] = [];
+		let id = -1;
+		for (let i = 0; i < 4; i++) {
+			id += (await reader.u53()) + 1;
+			const properties = await reader.read(await reader.u53());
+			const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
+			const payload = new TextDecoder().decode(await reader.read(await reader.u53()));
+			objects.push(tie === undefined ? { id, payload } : { id, tie, payload });
+		}
+		expect(objects).toEqual([
+			{ id: 0, payload: "f0" },
+			{ id: 33, payload: "f1" },
+			{ id: 34, tie: 1n, payload: "f2" },
+			{ id: 100, payload: "f3" },
+		]);
+	} finally {
+		fx.close();
+		client.close();
+	}
+});
+
+// A copy that never held frame 0 can't prove the Object IDs its frames take, so it serves none
+// rather than guessing. Mirrors the Rust `TimedIds::at` refusing with Unsupported.
+test("draft-23: a group without its first frame is not served", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
+	);
+	try {
+		const group = hooks.receiveGroup(track, { start: 1000n, offset: 2 });
+		group.writeFrame({ payload: new TextEncoder().encode("f2"), timestamp: Timestamp.fromMillis(1066) });
+		group.finish();
+
+		const reader = new Reader(await nextUni(fx.uni), undefined, version);
+		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
+		await expect(reader.done()).rejects.toMatchObject({ code: StreamCode.Internal });
+	} finally {
+		fx.close();
+		client.close();
+	}
+});
+
+/**
+ * A timed stream starting past Object 0 still starts at frame 0 when frame 0's ID reaches the start,
+ * whether frame 0 is written before the stream opens or after.
+ */
+test.each([false, true])(
+	"draft-23: a timed filter past Object 0 that reaches frame 0 sets FIRST_OBJECT (late %p)",
+	async (late) => {
+		const version = Version.DRAFT_23;
+		const fx = fixture(version);
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const group = hooks.createEmpty(track, 1000n);
+		// Frame 0 presents 30 ms past its group's start: Object ID 30.
+		const write = () => {
+			group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1030) });
+			group.finish();
+		};
+		if (!late) write();
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 7n,
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				subscriberPriority: 0,
+				groupOrder: "ascending",
+				filter: { kind: "absolute", startGroup: 1000n, startObject: 10n, endGroup: 1001n, endObject: 0n },
+			}),
+		);
+		try {
+			const stream = nextUni(fx.uni);
+			if (late) write();
+			const reader = new Reader(await stream, undefined, version);
+			const header = await GroupMessage.decode(reader, version);
+			expect(header.groupId).toBe(1000n);
+			expect(header.flags.firstObject).toBe(true);
+			expect(await reader.u53()).toBe(30);
+		} finally {
+			fx.close();
+			client.close();
+		}
+	},
+);
+
+test("draft-23: standalone END_OF_TRACK translates final frame ordinal to sparse wire Object ID", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 7n,
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			subscriberPriority: 0,
+		}),
+	);
+	try {
+		const group = hooks.createEmpty(track, 1000n);
+		group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1000) });
+		group.writeFrame({ payload: new TextEncoder().encode("f1"), timestamp: Timestamp.fromMillis(1033) });
+		group.finish();
+		// Drain the group stream before finishing the track so END_OF_TRACK goes standalone.
+		const groupStream = await nextUni(fx.uni);
+		await readGroup(groupStream);
+
+		track.finishAt({ group: 1000n, frame: 2 });
+		const endStream = await nextUni(fx.uni);
+		const reader = new Reader(endStream, undefined, version);
+		const header = await GroupMessage.decode(reader, version);
+		expect(header.groupId).toBe(1000n);
+		// Frame 0 -> oid 0, frame 1 -> oid 33 => END_OF_TRACK at wire Object ID 34 (not ordinal 2).
+		expect(await reader.u53()).toBe(34);
+		expect(await reader.u53()).toBe(0);
+		expect(await reader.u53()).toBe(0x04);
+		expect(await reader.done()).toBe(true);
+	} finally {
+		fx.close();
+		client.close();
+	}
 });

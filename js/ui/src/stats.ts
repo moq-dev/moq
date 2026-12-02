@@ -1,5 +1,5 @@
-import * as DOM from "@moq/signals/dom";
-import { icon } from "./button";
+import { icon } from "./button.ts";
+import * as DOM from "./dom.ts";
 
 /** Which accent a {@link statCard} takes. */
 export type StatKind = "network" | "video" | "audio";

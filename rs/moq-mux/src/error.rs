@@ -198,10 +198,6 @@ pub enum Error {
 	/// mapping, or a catalog root `clock` would change or clear the producer's fixed clock.
 	#[error("timestamp cannot be mapped onto the broadcast clock: {0}")]
 	UnmappableTimestamp(String),
-	/// Tried to set an application catalog section whose name collides with a
-	/// reserved media section (`video`/`audio`).
-	#[error("reserved catalog section: {0}")]
-	ReservedSection(String),
 
 	/// A rendition declared a container `kind` this build does not recognize, so its
 	/// frames cannot be parsed. Such a rendition must be ignored, not guessed at.
@@ -242,6 +238,10 @@ pub enum Error {
 	/// would break the byte identity passthrough exists for.
 	#[error("transport stream uses {0}-byte packets; passthrough carries 188-byte packets only")]
 	TsPacketSize(usize),
+
+	/// A passthrough object did not contain whole TS packets on the sync-byte grid.
+	#[error("MPEG-TS object must contain whole 188-byte packets starting with sync bytes")]
+	InvalidTsObject,
 
 	/// The clock PID carried no PCR across more bytes than a group may hold.
 	///
@@ -285,9 +285,9 @@ pub enum Error {
 }
 
 impl Error {
-	/// The error for a rendition whose container this build does not recognize.
-	pub(crate) fn unsupported_container(container: &hang::catalog::UnknownContainer) -> Self {
-		Self::UnsupportedContainer(container.kind().to_string())
+	/// The error for a rendition whose container this build does not support.
+	pub(crate) fn unsupported_container(container: &hang::catalog::Container) -> Self {
+		Self::UnsupportedContainer(container_kind(container))
 	}
 
 	/// The reason a track this error aborts gives its subscribers. Only a transport error has a
@@ -341,3 +341,21 @@ impl From<std::io::Error> for Error {
 
 /// A Result type alias for moq-mux operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The wire `kind` of a catalog container, for messages and for passing an unrecognized one through.
+///
+/// `Container` is `#[non_exhaustive]`, so a hang newer than this crate can hand it a variant it has
+/// no name for; that is reported as `unknown` rather than guessed at.
+pub(crate) fn container_kind(container: &hang::catalog::Container) -> String {
+	use hang::catalog::Container;
+
+	match container {
+		Container::Legacy => "legacy".to_string(),
+		Container::Cmaf { .. } => "cmaf".to_string(),
+		Container::Loc => "loc".to_string(),
+		Container::Raw => "raw".to_string(),
+		Container::Cts => "cts".to_string(),
+		Container::Unknown(unknown) => unknown.kind().to_string(),
+		_ => "unknown".to_string(),
+	}
+}

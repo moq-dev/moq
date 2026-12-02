@@ -17,6 +17,8 @@ use crate::mesh_withdraw::{PRODUCTION, PRODUCTION_LATENCY_MS};
 use crate::path_routes::{DEBOUNCE, HOLD, lite07};
 use crate::route_change::{payload, produce_origin, timed};
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -152,21 +154,20 @@ impl Feed {
 	async fn run(&mut self, count: u64) {
 		for _ in 0..count {
 			let index = self.written.len() as u64;
-			if index.is_multiple_of(FRAMES) {
-				if let Some(group) = self.group.take() {
-					group.finish().unwrap();
-				}
-				self.group = Some(
-					self.track
-						.append_group(Timestamp::from_millis(index / FRAMES).unwrap())
-						.unwrap(),
-				);
-			}
-			let group = self.group.as_mut().unwrap();
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
-			group
-				.write_frame(timestamp, payload(index / FRAMES, index % FRAMES))
-				.unwrap();
+			let frame = payload(index / FRAMES, index % FRAMES);
+			match self.group.as_mut() {
+				Some(group) if !index.is_multiple_of(FRAMES) => {
+					group.write_frame(Frame::new(timestamp, frame)).unwrap()
+				}
+				_ => {
+					if let Some(group) = self.group.take() {
+						group.finish().unwrap();
+					}
+					// Each group starts at its first frame.
+					self.group = Some(self.track.append_group(Frame::new(timestamp, frame)).unwrap());
+				}
+			}
 			self.written
 				.push(kio::clock::now().saturating_duration_since(self.start));
 			kio::clock::sleep(self.step).await;
@@ -193,7 +194,7 @@ async fn reader_of(
 	let remote = node.consume().request(path, None).await.unwrap();
 	let prefs = track::Subscription::default()
 		.with_max(Duration::from_secs(60))
-		.with_order(track::Order::Ascending);
+		.ordered(track::Order::Ascending);
 	let mut sub = remote.track(name).unwrap().subscribe(prefs).await.unwrap();
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
@@ -364,8 +365,8 @@ fn delta(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> BTree
 
 /// Close a session at both ends, as a dropped connection does.
 fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// How long the moves in [`next_hop_moves_keep_a_live_reader`] take to land: past the new

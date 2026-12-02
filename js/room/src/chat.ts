@@ -69,7 +69,7 @@ export class Publisher {
 	}
 
 	/** Finish the track and cancel expiry timers. */
-	finish(): void {
+	close(): void {
 		this.#signals.close();
 		this.#producer.finish();
 	}
@@ -100,7 +100,7 @@ export class Subscriber {
 	 * Return the next window change and when its frame was sent, or undefined on clean completion;
 	 * failures throw. A message first seen in a later window's header carries that header's time.
 	 */
-	async recv(): Promise<Timed<Event> | undefined> {
+	async next(): Promise<Timed<Event> | undefined> {
 		await this.#positioned;
 		const next = await this.#consumer.next();
 		if (!next) return undefined;

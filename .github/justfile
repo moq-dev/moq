@@ -72,6 +72,7 @@ check:
 test:
     #!/usr/bin/env bash
     set -euo pipefail
+    uv run --no-project python sh/js/install.py frozen
     max=${CHECK_TOOLING_JOBS:-8}
     if ! [[ $max =~ ^[1-9][0-9]*$ ]]; then
         echo "error: CHECK_TOOLING_JOBS must be a positive integer, got '$max'" >&2
@@ -118,6 +119,7 @@ test:
     slot; run python3 sh/rs/package-rename.test.py & pids+=($!)
     slot; run python3 sh/dart/build.test.py & pids+=($!)
     slot; run python3 sh/kt/gradle.test.py & pids+=($!)
+    slot; run python3 infra/maven/upload.test.py & pids+=($!)
     slot; run python3 sh/rs/select.test.py & pids+=($!)
     slot; run python3 sh/rs/config.test.py & pids+=($!)
     slot; run python3 sh/rs/hakari.test.py & pids+=($!)
@@ -127,9 +129,7 @@ test:
     slot; run python3 sh/js/audit.test.py & pids+=($!)
     slot; run python3 sh/gh/nightly.test.py & pids+=($!)
     slot; run python3 sh/gh/bench-report.test.py & pids+=($!)
-    slot; run python3 sh/gh/ts-paths.test.py & pids+=($!)
     slot; run sh/go/publish-wrapper.test.sh & pids+=($!)
-    slot; run python3 sh/rs/uring.test.py & pids+=($!)
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
 

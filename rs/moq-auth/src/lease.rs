@@ -382,7 +382,7 @@ impl Consumer {
 	}
 
 	/// Resolve once the lease has ended and the decider heard: after an auth server's
-	/// `end` POST returns or fails, so its request timeout bounds the wait, and as soon
+	/// end report returns or fails, so its request timeout bounds the wait, and as soon
 	/// as the lease ends when nobody needs telling. Take it before [`close`](Self::close)
 	/// to learn when that close was reported.
 	#[cfg(feature = "async")]
@@ -456,10 +456,7 @@ mod tests {
 	use std::task::{Context, Waker};
 
 	fn grant(publish: &str) -> Grant {
-		Grant::new(
-			publish.parse::<moq_pattern::Prefix>().unwrap(),
-			moq_pattern::Prefixes::new(),
-		)
+		Grant::new(publish.parse::<moq_net::Prefix>().unwrap(), moq_net::Prefixes::new())
 	}
 
 	fn poll<F: Future>(future: F) -> Poll<F::Output> {

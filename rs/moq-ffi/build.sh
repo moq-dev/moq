@@ -104,11 +104,35 @@ can_run_on_host() {
     [[ "$target" == "$HOST_TARGET" ]]
 }
 
+# The Android library links its C++ runtime statically, through link flags in
+# .cargo/config.toml that an exported RUSTFLAGS drops. Refuse a library that
+# needs libc++_shared.so, which no package ships, or leaves the C++ ABI
+# undefined: either fails only in the app's `System.loadLibrary`.
+check_android_library() {
+    local clang bin
+    # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    bin=$(dirname "$clang")
+    if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
+        echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
+        exit 1
+    fi
+    # Captured first, so a tool that fails stops the build rather than reading as a clean library.
+    local dynamic undefined
+    dynamic=$("$bin/llvm-readelf" -d "$1")
+    undefined=$("$bin/llvm-nm" -D --undefined-only "$1")
+    if grep -q 'libc++_shared' <<<"$dynamic" ||
+        grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality' <<<"$undefined"; then
+        echo "Error: $1 does not carry its C++ runtime; is RUSTFLAGS set?" >&2
+        exit 1
+    fi
+}
+
 # Build the library for a single target
 build_target() {
     local target="$1"
     # The shared default build (.cargo/config.toml): releases carry the OpenH264
-    # software fallback, the only encoder on API-24 Android and the Apple
+    # software fallback, for when no hardware codec opens, as on the Apple
     # simulators.
     local cargo_args=(build-ffi --release --message-format=json-render-diagnostics --target-dir "$TARGET_BASE_DIR" --manifest-path "$WORKSPACE_DIR/Cargo.toml")
     echo "Building moq-ffi for $target..."
@@ -124,9 +148,11 @@ build_target() {
     local messages
     if is_android "$target"; then
         # cargo-ndk consumes Cargo's artifact messages. It always passes an
-        # explicit target, so its output directory is unambiguous.
-        (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 24 -- "${cargo_args[@]}")
+        # explicit target, so its output directory is unambiguous. API 26 is
+        # MediaCodec's floor, matching kt/'s minSdk.
+        (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 26 -- "${cargo_args[@]}")
         BUILT_LIBRARY="$TARGET_BASE_DIR/$target/release/libmoq_ffi.so"
+        check_android_library "$BUILT_LIBRARY" "$target"
         return
     else
         # Set up cross-compilation for Linux ARM64

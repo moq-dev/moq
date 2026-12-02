@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use crate::container::test_util::Lazy;
+
 use bytes::Bytes;
 use kio::clock::Instant;
 
@@ -46,6 +48,7 @@ async fn import(data: &[u8]) -> Imported {
 	let mut passthrough = Passthrough::new(broadcast.clone(), catalog.reserve()).unwrap();
 	let name = passthrough.track().to_string();
 	passthrough.decode(data).unwrap();
+	let pcr_pid = passthrough.pacing_pid();
 	let passthrough = passthrough.finish().unwrap();
 
 	let mut track = consumer
@@ -69,19 +72,13 @@ async fn import(data: &[u8]) -> Imported {
 		.unwrap()
 	{
 		while let Some(frame) = group.read_frame().await.unwrap() {
-			if frame.payload.is_empty() {
-				let micros = objects.last().map_or(0, |object: &Object| object.micros);
-				objects.push(Object {
-					group: group.start,
-					micros,
-					payload: Bytes::new(),
-				});
-				continue;
-			}
-			let frame = hang::container::Frame::decode(frame.payload).unwrap();
+			assert!(!frame.payload.is_empty());
+			let transport = frame.timestamp;
 			objects.push(Object {
 				group: group.start,
 				micros: frame.timestamp.as_micros().unwrap() as u64,
+				transport,
+				pcr_pid,
 				payload: frame.payload,
 			});
 		}
@@ -169,10 +166,13 @@ fn publish(
 	let cut = cut.to_vec();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
-	let name = track.name().to_string();
+	let mut passthrough = PassthroughTrack::new(track.name());
+	// These recordings can omit the original tables, for example when the only
+	// group with PSI is dropped. Give the synthetic publisher an explicit clock.
+	passthrough.pcr_pid = objects.first().and_then(|object| object.pcr_pid);
 	catalog
 		.mutate(
-			|catalog| catalog.ext.mpegts.passthrough = Some(PassthroughTrack::new(name)),
+			|catalog| catalog.ext.mpegts.passthrough = Some(passthrough),
 			catalog.next_timestamp(),
 		)
 		.unwrap();
@@ -180,7 +180,9 @@ fn publish(
 	let start = Instant::now();
 	let task = tokio::spawn(async move {
 		let _keep = (&broadcast, &keep);
-		let mut group: Option<(u64, moq_net::group::Producer)> = None;
+		// A relay's copy creates what arrives, at any start.
+		let requests = track.requests();
+		let mut group: Option<(u64, Lazy)> = None;
 		let mut skips = skips.into_iter().peekable();
 		let mut due = Duration::ZERO;
 		for (i, object) in objects.into_iter().enumerate() {
@@ -191,22 +193,19 @@ fn publish(
 					end(sequence, group, &cut);
 				}
 				while let Some(run) = skips.next_if(|run| run.end <= object.group) {
-					track.skip_groups(run);
+					requests.skip_groups(run);
 				}
-				let info = moq_net::group::Info { start: object.group };
-				group = Some((object.group, track.create_group(info).unwrap()));
+				// What the relay neither delivered nor skipped below this group it lost.
+				let from = track.largest().map_or(0, |largest| largest.group + 1);
+				if from < object.group {
+					requests.drop_groups(from..object.group);
+				}
+				group = Some((object.group, Lazy::creating(&track, &requests)));
 			}
-			let timestamp = moq_net::Timestamp::from_micros(object.micros).unwrap();
 			let group = &mut group.as_mut().unwrap().1;
-			if object.payload.is_empty() {
-				group.write_frame(timestamp, Bytes::new()).unwrap();
-				continue;
-			}
-			let frame = hang::container::Frame {
-				timestamp,
-				payload: object.payload,
-			};
-			frame.write_to(group).unwrap();
+			group.write_frame(object.transport, object.payload).unwrap();
+			// The importer keyed each group by its first frame, which recreates it at the same start.
+			assert_eq!(group.start, object.group);
 		}
 		if let Some((sequence, group)) = group {
 			end(sequence, group, &cut);
@@ -231,9 +230,9 @@ fn publish(
 }
 
 /// Finish `group`, or abort it as evicted if it is one of the `cut`.
-fn end(sequence: u64, group: moq_net::group::Producer, cut: &[u64]) {
+fn end(sequence: u64, group: Lazy, cut: &[u64]) {
 	match cut.contains(&sequence) {
-		true => group.abort(moq_net::Error::Old).unwrap(),
+		true => group.abort(),
 		false => {
 			group.finish().unwrap();
 		}
@@ -341,6 +340,394 @@ async fn a_capture_is_released_byte_identical_on_its_own_pcr() {
 	}
 }
 
+/// An external MSFTS publisher uses opaque group IDs and fixed-size objects that can
+/// straddle several PCR samples. The packet positions still follow the declared clock.
+#[tokio::test(start_paused = true)]
+async fn untimed_msfts_uses_pcr_inside_objects() {
+	use moq_net::Timestamp;
+
+	const CATALOG: &str = r#"{
+		"version": "draft-01",
+		"tracks": [{
+			"name": "program-1",
+			"packaging": "mpeg2ts",
+			"isLive": true,
+			"role": "video",
+			"mimeType": "video/mp2t",
+			"mpeg2tsMode": "unmodified-program",
+			"mpeg2tsPacketSize": 188,
+			"mpeg2tsProgramNumber": 1
+		}]
+	}"#;
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = broadcast
+		.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	catalog
+		.write_frame(moq_net::frame::Frame::new(
+			Timestamp::from_micros(0).unwrap(),
+			CATALOG.as_bytes(),
+		))
+		.unwrap();
+	let track = broadcast
+		.create_track("program-1", moq_net::track::Info::default().with_max_age(RECORDING))
+		.unwrap();
+	let mut mux = fixture::Mux::default();
+	for i in 0..12 {
+		if i == 3 {
+			// A subscriber can join after the PSI. The next PMT identifies the PCRs
+			// already present in the opening objects.
+			mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x100, &[(0x1b, 0x100)], 0);
+		}
+		mux.packet(0x100, fixture::Flags::pcr((i + 2) * 40 * fixture::MS));
+		mux.fill(0x1fff, 7);
+	}
+	let expected = mux.bytes();
+	let source = crate::source::announced(&broadcast.consume()).await;
+	let mut release = Release::new(source, CatalogFormat::Msf, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let mut older = Lazy::new(&track);
+	let mut newer = Lazy::new(&track);
+	let first = Timestamp::unscaled(1 << 61);
+	let second = Timestamp::unscaled((1 << 61) + 1);
+	let (head, tail) = expected.split_at(188 * 57);
+	for object in head[..188 * 38].chunks(188 * 19) {
+		older.write_frame(first, Bytes::copy_from_slice(object)).unwrap();
+	}
+	let publisher = async {
+		// Give the ordered reader data in the next group while the first is still open.
+		kio::clock::sleep(Duration::from_millis(1)).await;
+		for object in tail.chunks(188 * 19) {
+			newer.write_frame(second, Bytes::copy_from_slice(object)).unwrap();
+		}
+		let _newer = newer.finish().unwrap();
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		older
+			.write_frame(first, Bytes::copy_from_slice(&head[188 * 38..]))
+			.unwrap();
+		let _older = older.finish().unwrap();
+		track.finish().unwrap()
+	};
+	let read = async {
+		let mut frames = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
+			frames.push((Instant::now(), frame));
+		}
+		frames
+	};
+	let (_finished, released) = tokio::join!(publisher, read);
+	let actual = payloads(&released);
+	assert!(
+		actual == expected,
+		"released {} of {} packets, first difference at packet {:?}, {} late and {} gaps",
+		actual.len() / 188,
+		expected.len() / 188,
+		actual.chunks(188).zip(expected.chunks(188)).position(|(a, b)| a != b),
+		release.dropped(),
+		release.stats().gaps,
+	);
+	assert_eq!(release.dropped(), 0);
+	assert!(released.last().unwrap().0.duration_since(released[0].0) >= Duration::from_millis(440));
+}
+
+/// One packet per object, with a run after the last PCR.
+fn clock_run(start_ms: u64, tail_pid: u16) -> Vec<Object> {
+	let mut mux = fixture::Mux::default();
+	mux.packet(0x100, fixture::Flags::pcr(start_ms * fixture::MS))
+		.packet(0x100, fixture::Flags::pcr((start_ms + 40) * fixture::MS))
+		.fill(tail_pid, 1);
+	mux.out
+		.chunks(188)
+		.enumerate()
+		.map(|(i, payload)| {
+			let micros = (start_ms + 40 * i as u64) * 1000;
+			Object {
+				group: start_ms * 1000,
+				micros,
+				transport: moq_net::Timestamp::from_micros(micros).unwrap(),
+				pcr_pid: Some(0x100),
+				payload: Bytes::copy_from_slice(payload),
+			}
+		})
+		.collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_pcr_stall_releases_the_received_tail() {
+	let objects = clock_run(100, 0x1fff);
+	let skipped = skips(&objects);
+	let published = publish(
+		moq_net::broadcast::Info::new().produce(),
+		(),
+		objects.clone(),
+		skipped,
+		&[],
+		|i, _| Duration::from_millis(40 * i as u64),
+		Ending::Silent,
+	);
+	let source = crate::source::announced(&published.consumer).await;
+	let delay = Duration::from_millis(300);
+	let mut release = Release::new(source, CatalogFormat::Hang, delay)
+		.await
+		.unwrap()
+		.with_replay();
+	let first = release.next().await.unwrap().unwrap();
+	assert_eq!(first.payload, objects[0].payload);
+	let first_due = Instant::now();
+	for (i, object) in objects.iter().enumerate().skip(1) {
+		let frame = kio::clock::timeout(Duration::from_millis(41), release.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.payload, object.payload);
+		assert_eq!(Instant::now() - first_due, Duration::from_millis(40 * i as u64));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_after_a_lone_pcr_keeps_its_arrival_budget() {
+	let mut objects = clock_run(100, 0x1fff);
+	objects.remove(1);
+	let interval = Duration::from_millis(20);
+	let published = publish(
+		moq_net::broadcast::Info::new().produce(),
+		(),
+		objects.clone(),
+		skips(&objects),
+		&[],
+		move |i, _| interval * i as u32,
+		Ending::Silent,
+	);
+	let source = crate::source::announced(&published.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(10))
+		.await
+		.unwrap();
+	let first = release.next().await.unwrap().unwrap();
+	assert_eq!(first.payload, objects[0].payload);
+	let due = Instant::now();
+	let tail = kio::clock::timeout(STALL, release.next())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(tail.payload, objects[1].payload);
+	assert_eq!(Instant::now() - due, interval);
+	assert_eq!(release.dropped(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stitch_drains_runs_that_are_still_waiting_on_a_pcr() {
+	let origin = crate::source::produce_origin();
+	let head = clock_run(100, 0x1fff);
+	let tail = clock_run(40, 0x180);
+	let at = |i, _: &Object| Duration::from_millis(40 * i as u64);
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let _first = republish_route(&origin, route(), head.clone(), at, Ending::Silent);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+		.await
+		.unwrap()
+		.with_replay();
+	let mut follower = super::Follower::new(release).unwrap().with_stitch(true);
+	let restart = async {
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		republish_route(&origin, route(), tail.clone(), at, Ending::Finish)
+	};
+	let read = async {
+		let mut frames = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, follower.next()).await.unwrap().unwrap() {
+			frames.push((Instant::now(), frame));
+		}
+		frames
+	};
+	let (_second, released) = tokio::join!(restart, read);
+	assert_paced(&released, &[&head, &tail]);
+	assert_eq!(follower.export().stats().gaps, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let first = origin.route("live", route()).unwrap();
+	let head = clock_run(100, 0x1fff);
+	let later = clock_run(220, 0x1fff);
+	let bytes: Bytes = head
+		.iter()
+		.chain(&later)
+		.flat_map(|object| object.payload.iter().copied())
+		.collect();
+	// The entire object reaches Release at once. Its later runs still wait for room in jitter.
+	let head = vec![Object {
+		payload: bytes.clone(),
+		..head[0].clone()
+	}];
+	let skipped = skips(&head);
+	let _published = publish(
+		first.broadcast().clone(),
+		(),
+		head,
+		skipped,
+		&[],
+		|_, _| Duration::ZERO,
+		Ending::Silent,
+	);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+		.await
+		.unwrap()
+		.with_replay();
+	let mut follower = super::Follower::new(release).unwrap().with_stitch(true);
+	let withdraw = async {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		let second = origin.route("live", route()).unwrap();
+		first.withdraw();
+		let mut broadcast = second.broadcast().clone();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
+		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
+		catalog
+			.mutate(
+				|snapshot| snapshot.ext.mpegts.passthrough = Some(PassthroughTrack::new(track.name())),
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		second.withdraw();
+		track.abort(moq_net::Error::Unroutable).unwrap();
+		catalog.abort(moq_net::Error::Unroutable);
+	};
+	let read = async {
+		let mut packets = Vec::new();
+		while let Ok(Some(frame)) = kio::clock::timeout(STALL, follower.next()).await.unwrap() {
+			packets.extend_from_slice(&frame.payload);
+		}
+		packets
+	};
+	let ((), released) = tokio::join!(withdraw, read);
+	assert_eq!(released, bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_packets_keep_their_spacing_across_pcr_wrap() {
+	let mut mux = fixture::Mux::default();
+	mux.fill(0x1fff, 1)
+		.packet(0x100, fixture::Flags::pcr(0))
+		.packet(0x100, fixture::Flags::pcr(40 * fixture::MS));
+	let mut clock = super::release_clock::Clock::default();
+	clock.declare(Some(0x100), None).unwrap();
+	for payload in mux.out.chunks(188) {
+		let frame = Frame {
+			timestamp: moq_net::Timestamp::ZERO,
+			payload: Bytes::copy_from_slice(payload),
+			decode: None,
+			duration: None,
+			keyframe: false,
+		};
+		clock.push(frame, Instant::now(), false).unwrap();
+	}
+	let before = clock.next(false).unwrap().unwrap().frame.timestamp;
+	let after = clock.next(false).unwrap().unwrap().frame.timestamp;
+	let spacing = after.checked_sub(before).unwrap().as_micros().unwrap();
+	assert_eq!(spacing, 40_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_departure_before_the_first_pcr_preserves_the_retryable_error() {
+	let mut mux = fixture::Mux::default();
+	mux.fill(0x1fff, 1);
+	let objects = vec![Object {
+		group: 0,
+		micros: 0,
+		transport: moq_net::Timestamp::ZERO,
+		pcr_pid: Some(0x100),
+		payload: mux.bytes().into(),
+	}];
+	for ending in [Ending::Silent, Ending::Finish] {
+		let clean = matches!(ending, Ending::Finish);
+		let published = publish(
+			moq_net::broadcast::Info::new().produce(),
+			(),
+			objects.clone(),
+			vec![],
+			&[],
+			|_, _| Duration::ZERO,
+			ending,
+		);
+		let source = crate::source::announced(&published.consumer).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, Duration::ZERO).await.unwrap();
+		if !clean {
+			assert!(
+				kio::clock::timeout(Duration::from_millis(1), release.next())
+					.await
+					.is_err()
+			);
+			super::follower::sealed::Followed::depart(&mut release, moq_net::Error::Unroutable.into()).unwrap();
+		}
+		let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
+			panic!("expected the track to end with an error");
+		};
+		assert_eq!(super::follower::left(&err), !clean, "{err:?}");
+		assert_eq!(release.stats().gaps, u64::from(!clean));
+	}
+}
+
+/// A short capture whose delivered groups carry no PAT and PMT, from a publisher that declared no
+/// `pcrPid`, fails with an error naming the override rather than guessing a clock.
+#[tokio::test(start_paused = true)]
+async fn a_capture_without_a_pmt_or_declared_pcr_pid_fails_naming_the_override() {
+	let mut objects = clock_run(100, 0x1fff);
+	for object in &mut objects {
+		object.pcr_pid = None;
+	}
+	let republished = republish(objects, |_, _| Duration::ZERO);
+	let source = crate::source::announced(&republished.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, Duration::ZERO).await.unwrap();
+	let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
+		panic!("expected the release to fail without a clock PID");
+	};
+	let message = err.to_string();
+	assert!(
+		message.contains("`pcrPid`") && message.contains("--pcr-pid"),
+		"{message}"
+	);
+	assert!(!super::follower::left(&err), "{err:?}");
+}
+
+/// A PAT that moves the PMT just before the track ends forgets the PMT's clock PID, but the clock
+/// already sampled keeps pacing the tail rather than failing for want of a `pcrPid`.
+#[tokio::test(start_paused = true)]
+async fn a_pmt_move_just_before_the_end_releases_the_tail_on_the_sampled_clock() {
+	let mut mux = fixture::Mux::default();
+	fixture::program(&mut mux, 0x100);
+	mux.packet(0x100, fixture::Flags::pcr(100 * fixture::MS))
+		.packet(0x100, fixture::Flags::pcr(140 * fixture::MS))
+		.fill(0x101, 1)
+		.pat(&[(1, 0x30)])
+		.fill(0x101, 1);
+	let objects: Vec<Object> = mux
+		.out
+		.chunks(188)
+		.map(|payload| Object {
+			group: 0,
+			micros: 0,
+			transport: moq_net::Timestamp::ZERO,
+			pcr_pid: None,
+			payload: Bytes::copy_from_slice(payload),
+		})
+		.collect();
+	let republished = republish(objects, |_, _| Duration::ZERO);
+	let source = crate::source::announced(&republished.consumer).await;
+	// A delay keeps the run after the last PCR pending until the track ends.
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(500))
+		.await
+		.unwrap();
+	let (released, _) = drain(release).await;
+	assert_eq!(bytes(released.iter().map(|(_, frame)| &frame.payload)), mux.bytes());
+}
+
 /// Each object goes out across its PCR interval, a UDP datagram's worth at a time, not in one
 /// burst: only one whose successor is more than 100 ms on, or the last, is written whole.
 #[tokio::test(start_paused = true)]
@@ -379,6 +766,7 @@ fn an_object_spreads_across_a_pcr_interval_its_drift_stretched() {
 	let start = Instant::now();
 	let frame = Frame {
 		timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+		decode: None,
 		duration: None,
 		payload: Bytes::from(vec![0x47; 3 * RUN]),
 		keyframe: true,
@@ -494,11 +882,6 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 	] {
 		let input = stepped(step, flagged);
 		let objects = import(&input).await.objects;
-		assert_eq!(
-			objects.iter().filter(|object| object.payload.is_empty()).count(),
-			1,
-			"{name}: a marker declares the break"
-		);
 
 		// The bytes keep coming at the source's pace across the break: only the PCR moves.
 		let mut arrivals = vec![Duration::from_millis(40)];
@@ -716,7 +1099,7 @@ async fn fixtures_are_released_at_their_exact_positions() {
 		("mpts", fixture::mpts(150, GOP)),
 	];
 	for (name, data) in fixtures {
-		let objects = import(&data).await.objects;
+		let mut objects = import(&data).await.objects;
 		let mut groups: Vec<u64> = objects.iter().map(|object| object.group).collect();
 		groups.dedup();
 		let groups = groups.len();
@@ -724,6 +1107,16 @@ async fn fixtures_are_released_at_their_exact_positions() {
 			groups >= 5,
 			"{name}: {groups} groups, one per random access point of program 1"
 		);
+		if name == "assorted" {
+			// The first access point follows a PCR that acquisition did not publish. A receiver
+			// gets the next two PCRs, 40 ms apart, and extrapolates the opening run from those.
+			let [opening, first, second, ..] = &mut objects[..] else {
+				panic!("expected an opening run and two PCRs");
+			};
+			assert_eq!(first.payload[5] & 0x10, 0x10);
+			assert_eq!(second.payload[5] & 0x10, 0x10);
+			opening.micros = first.micros - 40_000 * opening.payload.len() as u64 / first.payload.len() as u64;
+		}
 		let admitted = Admitted::new(&data, &objects);
 		assert!(
 			admitted.prefix() < data.len() / 150 * GOP as usize,
@@ -783,8 +1176,9 @@ async fn a_backlog_stays_in_the_source_until_due() {
 	let mut objects = import(KYRION).await.objects;
 	// Keep the capture in one retained group: joining newer groups is a separate
 	// live-edge policy, while this regression bounds an unread group itself.
+	let first = objects[0].group;
 	for object in &mut objects {
-		object.group = 0;
+		object.group = first;
 	}
 	let origin = objects[0].micros;
 	for delay in [Duration::ZERO, Duration::from_millis(100)] {
@@ -796,7 +1190,7 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		let opened = release.next().await.unwrap().unwrap();
 		let first = objects
 			.iter()
-			.position(|object| object.micros == opened.timestamp.as_micros().unwrap() as u64)
+			.position(|object| object.payload.starts_with(&opened.payload))
 			.unwrap();
 		let remainder = rest(&mut release, objects[first].payload.len() - opened.payload.len()).await;
 		assert!(
@@ -881,6 +1275,12 @@ async fn follow(
 		let rewind = tail[0].micros - head.last().unwrap().micros + back.as_micros() as u64;
 		for object in &mut tail {
 			object.micros -= rewind;
+			// The track counts microseconds, so its keys and transport times rewind with it.
+			object.group -= rewind;
+			object.transport = object
+				.transport
+				.checked_sub(moq_net::Timestamp::from_micros(rewind).unwrap())
+				.unwrap();
 		}
 	}
 

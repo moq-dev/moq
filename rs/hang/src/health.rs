@@ -321,7 +321,7 @@ pub struct Rendition {
 	/// Media payload bytes sent or received over the interval.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bytes: Option<u64>,
-	/// Media bitrate over the interval, in bits per second.
+	/// Media bitrate over the interval, in bits per second; `None` past `u64`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bitrate: Option<u64>,
 }
@@ -496,7 +496,9 @@ fn assess<S: Kind>(sample: &Sample<'_, S>, thresholds: &Thresholds) -> Health {
 				evidence,
 				frames,
 				bytes,
-				bitrate: bytes.zip(interval).map(|(bytes, interval)| bitrate(bytes, interval)),
+				bitrate: bytes
+					.zip(interval)
+					.and_then(|(bytes, interval)| bitrate(bytes, interval)),
 			},
 		);
 	}
@@ -577,7 +579,7 @@ fn connection(link: &Link<'_>, role: Role, thresholds: &Thresholds) -> Connectio
 				.checked_sub(link.current.age.unwrap_or_default())
 				.filter(|span| !span.is_zero())
 		});
-		let media = sent.zip(span).map(|(sent, span)| bitrate(sent, span));
+		let media = sent.zip(span).and_then(|(sent, span)| bitrate(sent, span));
 		let headroom = link
 			.current
 			.rate
@@ -624,9 +626,10 @@ fn ratio(count: u64, of: u64) -> Option<f64> {
 	(of > 0).then(|| count as f64 / of as f64)
 }
 
-fn bitrate(bytes: u64, interval: Duration) -> u64 {
+// `None` past u64, which only an interval of a few nanoseconds reaches: no bitrate to report.
+fn bitrate(bytes: u64, interval: Duration) -> Option<u64> {
 	let bits = u128::from(bytes) * 8 * 1_000_000_000;
-	u64::try_from(bits / interval.as_nanos()).unwrap_or(u64::MAX)
+	u64::try_from(bits / interval.as_nanos()).ok()
 }
 
 fn above(input: Input, value: Option<f64>, limits: &Limits<f64>) -> Evidence {
@@ -814,7 +817,9 @@ mod tests {
 		let sample = Sample::new(&current, Duration::ZERO).with_previous(&previous, Duration::from_secs(1));
 		let health = publisher(&sample, &Thresholds::default());
 		assert_eq!(health.renditions["0.avc3"].bytes, Some(u64::MAX));
+		// 2^64 bytes a second is more bits than a u64 holds, so neither bitrate nor headroom is graded.
+		assert_eq!(health.renditions["0.avc3"].bitrate, None);
 		assert_eq!(health.transport.evidence[2].input, Input::Headroom);
-		assert_eq!(health.transport.evidence[2].verdict, Verdict::Unhealthy);
+		assert_eq!(health.transport.evidence[2].verdict, Verdict::Unknown);
 	}
 }

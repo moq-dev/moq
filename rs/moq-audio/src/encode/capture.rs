@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::task::Poll;
 
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
 
@@ -264,7 +264,7 @@ impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
 		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Cancel);
+			producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);
@@ -500,7 +500,7 @@ fn frame(samples: &[f32], timestamp_us: u64) -> Result<Frame, Error> {
 	for sample in samples {
 		bytes.extend_from_slice(&sample.to_le_bytes());
 	}
-	Ok(Frame::new(bytes.into(), moq_net::Timestamp::from_micros(timestamp_us)?))
+	Ok(Frame::new(moq_net::Timestamp::from_micros(timestamp_us)?, bytes.into()))
 }
 
 #[cfg(test)]
@@ -598,7 +598,7 @@ mod tests {
 			.run_until(async {
 				let (capture, samples) = capture::test_source();
 				let (origin, origin_driver) = moq_net::origin::Producer::new(Default::default());
-				tokio::spawn(moq_net::time::run(origin_driver));
+				tokio::spawn(moq_net::clock::run(origin_driver));
 				let publication = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 				publication.announce().unwrap();
 				let mut broadcast = publication.broadcast().clone();
@@ -617,7 +617,7 @@ mod tests {
 					.with_interval(Duration::from_secs(2))
 					.video(
 						net,
-						moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+						moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 						config,
 					)
 					.unwrap();
@@ -641,7 +641,7 @@ mod tests {
 					.unwrap();
 				let source = moq_mux::Source::new(origin.consume(), remote);
 				let (broadcaster, export) =
-					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default()).unwrap();
+					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default());
 				tokio::spawn(export.run());
 
 				// The capture runs on, writing video only while the export wants it.
@@ -665,6 +665,7 @@ mod tests {
 						video
 							.write(moq_mux::container::Frame {
 								timestamp: catalog.timestamp(None).unwrap(),
+								decode: None,
 								payload: bytes::Bytes::copy_from_slice(payload),
 								keyframe,
 								duration: None,

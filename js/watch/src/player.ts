@@ -3,12 +3,12 @@ import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import * as Audio from "./audio";
-import { Broadcast, type CatalogFormat } from "./broadcast";
-import { type Delay, STRETCH, Sync } from "./sync";
-import * as Text from "./text";
-import * as Video from "./video";
-import { holdViewer } from "./viewer";
+import * as Audio from "./audio/index.ts";
+import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import { type Delay, STRETCH, Sync } from "./sync.ts";
+import * as Text from "./text/index.ts";
+import * as Video from "./video/index.ts";
+import { holdViewer } from "./viewer.ts";
 
 /** Inputs for a complete broadcast playback pipeline. */
 export type PlayerInput = {
@@ -37,7 +37,7 @@ export type PlayerInput = {
 		/** Desired video rendition or quality limits. */
 		target: Getter<Video.Target | undefined>;
 		/** Canvas to paint video into. */
-		canvas: Getter<HTMLCanvasElement | undefined>;
+		canvas: Getter<Video.Canvas | undefined>;
 		/** Canvas visibility policy for video downloads. */
 		visible: Getter<Video.Visible>;
 		/** Which graphics API paints the canvas. */
@@ -203,7 +203,7 @@ export class Player {
 		});
 
 		this.emitter = new Audio.Emitter({
-			source: this.audio,
+			decoder: this.audio,
 			volume: this.in.audio.volume,
 			muted: this.in.audio.muted,
 			paused: this.in.paused,

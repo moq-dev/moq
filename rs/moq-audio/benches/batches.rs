@@ -184,7 +184,7 @@ impl Case {
 				let frames = (index * self.batch) as u64;
 				let timestamp = Timestamp::from_micros(frames * 1_000_000 / self.input_rate as u64).unwrap();
 				let data: Vec<u8> = chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-				Frame::new(Bytes::from(data), timestamp)
+				Frame::new(timestamp, Bytes::from(data))
 			})
 			.collect()
 	}

@@ -1,4 +1,5 @@
 import type * as netGroup from "../group.ts";
+import { hooks } from "../internal.ts";
 import type { Tail } from "../tail.ts";
 
 /** The head and the Object ID its live tail must start at. */
@@ -103,9 +104,9 @@ export class Join {
 		return undefined;
 	}
 
-	/** The head wrote its next object. */
-	wrote(): void {
-		if (this.#state.kind === "writing") this.#state.next += 1;
+	/** The head wrote an object; `next` is one past its Object ID (default `state.next + 1`). */
+	wrote(next?: number): void {
+		if (this.#state.kind === "writing") this.#state.next = next ?? this.#state.next + 1;
 	}
 
 	/**
@@ -134,10 +135,10 @@ export class Join {
 		if (state.kind === "pending") {
 			this.#transition({ kind: "done" });
 		} else if (state.kind === "writing" && state.producer === producer) {
-			state.producer.abort(err);
+			hooks.abortGroup(state.producer, err);
 			this.#transition({ kind: "done" });
 		} else if (state.kind === "ended" && state.producer && state.producer === producer) {
-			state.producer.abort(err);
+			hooks.abortGroup(state.producer, err);
 			this.#state = { kind: "done" };
 		}
 	}
@@ -149,7 +150,7 @@ export class Join {
 	refuse(err: Error): void {
 		const state = this.#state;
 		if (state.kind === "writing") {
-			state.producer.abort(err);
+			hooks.abortGroup(state.producer, err);
 			this.#transition({ kind: "done" });
 		} else if (state.kind === "pending") {
 			this.#transition({ kind: "done" });
@@ -172,7 +173,7 @@ export class Join {
 		}
 		if (state.kind === "writing" || state.kind === "ready") {
 			console.warn(`a whole group arrived for one its fetch stream already headed: group=${this.key}`);
-			state.producer.abort(new Error("the publisher served the group's head twice"));
+			hooks.abortGroup(state.producer, new Error("the publisher served the group's head twice"));
 			this.#transition({ kind: "done" });
 			return false;
 		}
@@ -188,7 +189,7 @@ export class Join {
 	 * continue, and drops a head that ends somewhere other than where the tail starts, since
 	 * that hole is something the model cannot express.
 	 */
-	async claim(start: number | undefined, suspend?: () => () => void): Promise<Head | undefined> {
+	async claim(start: number | undefined, suspend?: () => () => void, sparse = false): Promise<Head | undefined> {
 		const { kind } = this.#state;
 		if (kind === "pending" || kind === "writing") {
 			const resume = suspend?.();
@@ -202,9 +203,10 @@ export class Join {
 
 		const state = this.#state;
 		if (state.kind !== "ready") return undefined;
-		if (start !== undefined && start !== state.next) {
+		const mismatch = start !== undefined && (sparse ? start < state.next : start !== state.next);
+		if (mismatch) {
 			console.warn(`the head does not meet the live tail: group=${this.key} head=${state.next} tail=${start}`);
-			state.producer.abort(new Error("the head and the live tail do not meet"));
+			hooks.abortGroup(state.producer, new Error("the head and the live tail do not meet"));
 			this.#transition({ kind: "done" });
 			return undefined;
 		}
@@ -230,13 +232,13 @@ export class Join {
 	cancel(err: Error): void {
 		const state = this.#state;
 		if (state.kind === "writing" || state.kind === "ready") {
-			state.producer.abort(err);
+			hooks.abortGroup(state.producer, err);
 			this.#transition({ kind: "done" });
 		} else if (state.kind === "pending") {
 			this.#transition({ kind: "done" });
 		} else if (state.kind === "ended") {
 			// Already settled: only a head still being written is left to drop.
-			state.producer?.abort(err);
+			if (state.producer) hooks.abortGroup(state.producer, err);
 			this.#state = { kind: "done" };
 		}
 	}

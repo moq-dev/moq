@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Decision, decide, HOLD, type Inputs, Stretch } from "./stretch";
+import { type Decision, decide, HOLD, type Inputs, Stretch } from "./stretch.ts";
 
 interface Rule extends Inputs {
 	name: string;

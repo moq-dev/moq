@@ -51,11 +51,25 @@ backfill had nothing to copy (proxy.golang.org and go.moq.dev both list the
 same 46 versions), and `verify --proxy direct` and
 `verify --proxy https://proxy.golang.org` each printed 46 go.sum lines.
 
+The cutover broke releases: tags are cut from `release`, whose
+`release-go-ffi.yml` still pushed only to the mirror, so `moq-ffi-v0.4.28`
+(2026-11-23) never reached go.moq.dev, `go get moq.dev/moq-ffi@v0.4.28`
+fails, and every Release Go wrapper run since has failed downloading it.
+moq-dev/moq#9844 backports the publisher to `release`, and `just infra go
+backfill` now also builds mirror tags proxy.golang.org does not list from
+their trees with `sh/go/modzip`. Built from the mirror's `v0.4.27` tree, modzip
+reproduces the hash sum.golang.org pinned for it.
+
+Cleared 2026-11-29 (/quest-run): moq-dev/moq#9844 is on `release`, and
+`https://go.moq.dev/moq.dev/moq-ffi/@v/list` lists v0.4.28, the mirror's
+newest tag. Only the next `moq-ffi` release through go.moq.dev and the
+mirror's archive remain.
+
 ## Waiting
 
-- Maintainer: once the next `moq-ffi` release publishes through go.moq.dev
-  (its `Publish to go.moq.dev` step succeeds), archive the mirror with
-  `gh repo archive moq-dev/moq-go-ffi --yes`, step 6. Done when
+- Maintainer (action): once a `moq-ffi` release publishes through go.moq.dev
+  (its `Publish to go.moq.dev` step succeeds), archive the
+  moq-dev/moq-go-ffi mirror with `gh repo archive moq-dev/moq-go-ffi --yes`. Done when
   `gh api repos/moq-dev/moq-go-ffi --jq .archived` prints `true`.
 
 ## Related

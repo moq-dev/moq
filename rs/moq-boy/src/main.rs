@@ -281,14 +281,8 @@ async fn run(config: &Config) -> Result<()> {
 		.scope(&viewer_path, &moq_net::Prefixes::all())
 		.context("invalid viewer prefix")?;
 
-	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");
-
-	let reconnect = client
-		.with_publisher(&publish_origin)
-		.with_subscriber(consume_origin)
-		.connect(url);
-
-	// Set up catalog and encoders.
+	// Set up catalog and encoders before connecting, so a viewer that discovers the route
+	// finds its tracks.
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
 	let video_encoder = video::VideoEncoder::spawn(route.broadcast().clone(), catalog.clone()).await;
 
@@ -298,6 +292,15 @@ async fn run(config: &Config) -> Result<()> {
 	let audio_track = audio_encoder.demand();
 
 	let status_publisher = status::StatusPublisher::new(&mut route.broadcast().clone())?;
+
+	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");
+
+	let reconnect = client
+		.with_publisher(&publish_origin)
+		.with_subscriber(consume_origin)
+		.connect(url)
+		.await
+		.context("failed to connect")?;
 
 	let session = Arc::new(Session {
 		video_encoder,

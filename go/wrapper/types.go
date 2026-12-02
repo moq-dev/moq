@@ -5,20 +5,9 @@ import (
 )
 
 // Record, enum, and small object types re-exported from the ffi layer without the Moq prefix.
-// These are plain data, so type aliases are exact: a moq.AudioFrame is an
-// ffi.MoqAudioFrame, constructible and comparable across the boundary.
+// These are plain data, so type aliases are exact: a moq.Position is an
+// ffi.MoqPosition, constructible and comparable across the boundary.
 type (
-	// AudioCodec selects the audio encoder codec. Build one with OpusAudioCodec or AacAudioCodec;
-	// adding a codec later adds a constructor, not a breaking enum change.
-	AudioCodec = ffi.MoqAudioCodec
-	// AudioEncoderInput declares the PCM sample format, sample rate, and channel count of frames written to an audio producer.
-	AudioEncoderInput = ffi.MoqAudioEncoderInput
-	// AudioEncoderOutput configures the encoder: codec, optional sample rate, channels, bitrate, and frame duration.
-	AudioEncoderOutput = ffi.MoqAudioEncoderOutput
-	// AudioSampleFormat is a raw PCM sample layout, mirroring WebCodecs AudioData.format.
-	AudioSampleFormat = ffi.MoqAudioSampleFormat
-	// AudioFrame is one audio frame: PCM payload plus a presentation Timestamp.
-	AudioFrame = ffi.MoqAudioFrame
 	// CongestionControl is the congestion control algorithm for a QUIC connection. Build one with
 	// BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
 	// joins as a new builder named after it.
@@ -36,10 +25,8 @@ type (
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
 	Identity = ffi.MoqIdentity
-	// Announce is a route over a prefix: the origin-relative Prefix, what each filter
-	// wildcard matched (Captures), and the RouteInfo serving it. It carries no broadcast;
-	// resolve a path with [OriginConsumer.Request]. Captures is a required slice,
-	// empty when the filter has no wildcards.
+	// Announce is a route over a prefix: the origin-relative Prefix and the RouteInfo
+	// serving it. It carries no broadcast; resolve a path with [OriginConsumer.Request].
 	Announce = ffi.MoqAnnounce
 	// AnnounceEvent is what an AnnounceConsumer yields: AnnounceEventPresent or AnnounceEventAbsent.
 	// Another publisher identity taking a path over keeps it present; see it with [OriginConsumer.Follow].
@@ -54,9 +41,12 @@ type (
 	// refused). Every start is the first frame of its group, and every end includes its whole
 	// group. A nil Start is no start, which the subscription's Delay places: a stated Min is a
 	// live join that far behind the live edge (zero is the latest group), and an unstated one
-	// reaches back as far as Max allows. A nil End keeps following the live edge.
+	// reaches back as far as Max allows. A nil End keeps following the live edge. Priority is
+	// how urgently its groups go out, higher first, and Order which of them comes first, nil for
+	// newest first. Before moq-lite-07 the publisher sends every range at the highest priority
+	// any asks, newest first.
 	Range = ffi.MoqRange
-	// Order is which of a subscription's groups comes first, as the publisher sends them and
+	// Order is which of a range's groups comes first, as the publisher sends them and
 	// RecvGroup returns those held. Before moq-lite-07 the publisher sends newest first whatever
 	// this asks.
 	Order = ffi.MoqOrder
@@ -66,84 +56,7 @@ type (
 	Compression = ffi.MoqCompression
 	// Position is a location within a track: a group start and a frame index in it.
 	Position = ffi.MoqPosition
-	// VideoCodec selects the video encoder codec. Build one with H264VideoCodec or
-	// H265VideoCodec; adding a codec later adds a constructor, not a breaking enum change.
-	VideoCodec = ffi.MoqVideoCodec
-	// VideoPixelFormat is a CPU pixel layout (I420 or RGBA): written to video.Producer, or read from a VideoDecodedFrame.
-	VideoPixelFormat = ffi.MoqVideoPixelFormat
-	// VideoEncoderInput declares the pixel layout, resolution, and framerate of frames written to a video producer.
-	VideoEncoderInput = ffi.MoqVideoEncoderInput
-	// VideoEncoderOutput configures the video codec, bitrate, keyframe interval, and backend preference.
-	VideoEncoderOutput = ffi.MoqVideoEncoderOutput
-	// VideoFrame is one raw video frame: pixels in the configured layout plus a presentation Timestamp.
-	VideoFrame = ffi.MoqVideoFrame
-	// VideoEncoderKind selects the encoder implementation. Build one with
-	// AutoEncoder, HardwareEncoder, SoftwareEncoder, or NamedEncoder.
-	VideoEncoderKind = ffi.MoqVideoEncoderKind
-	// VideoEncoderKindAuto is the automatic variant of VideoEncoderKind; build one with AutoEncoder.
-	VideoEncoderKindAuto = ffi.MoqVideoEncoderKindAuto
-	// VideoEncoderKindHardware is the hardware-only variant of VideoEncoderKind; build one with HardwareEncoder.
-	VideoEncoderKindHardware = ffi.MoqVideoEncoderKindHardware
-	// VideoEncoderKindSoftware is the software-only variant of VideoEncoderKind; build one with SoftwareEncoder.
-	VideoEncoderKindSoftware = ffi.MoqVideoEncoderKindSoftware
-	// VideoEncoderKindNamed is the specific-backend variant of VideoEncoderKind; build one with NamedEncoder.
-	VideoEncoderKindNamed = ffi.MoqVideoEncoderKindNamed
 )
-
-// OpusAudioCodec selects Opus (RFC 6716) for an audio encoder.
-func OpusAudioCodec() *AudioCodec {
-	return ffi.MoqAudioCodecOpus()
-}
-
-// AacAudioCodec selects AAC-LC through the platform's encoder for an audio encoder.
-// A host without one refuses it. Leave FrameDuration at 0 for AAC's own frame.
-func AacAudioCodec() *AudioCodec {
-	return ffi.MoqAudioCodecAac()
-}
-
-// I420VideoPixelFormat is tightly-packed planar I420: Y, then U, then V.
-func I420VideoPixelFormat() *VideoPixelFormat {
-	return ffi.MoqVideoPixelFormatI420()
-}
-
-// RgbaVideoPixelFormat is tightly-packed RGBA, four bytes per pixel.
-func RgbaVideoPixelFormat() *VideoPixelFormat {
-	return ffi.MoqVideoPixelFormatRgba()
-}
-
-// H264VideoCodec publishes H.264 / AVC as an avc3 track.
-func H264VideoCodec() *VideoCodec {
-	return ffi.MoqVideoCodecH264()
-}
-
-// H265VideoCodec publishes H.265 / HEVC as a hev1 track. Hardware only, so it
-// fails where no hardware encoder is available.
-func H265VideoCodec() *VideoCodec {
-	return ffi.MoqVideoCodecH265()
-}
-
-// AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() VideoEncoderKind {
-	return VideoEncoderKindAuto{}
-}
-
-// HardwareEncoder requires a hardware encoder, failing if none is available.
-func HardwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindHardware{}
-}
-
-// SoftwareEncoder requires the software encoder (openh264, H.264 only).
-func SoftwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindSoftware{}
-}
-
-// NamedEncoder selects a specific backend these bindings compile:
-// "videotoolbox" (macOS, iOS), "mediafoundation" (Windows), or "openh264"
-// (software, everywhere). Naming one this build lacks fails with a no-encoder
-// error.
-func NamedEncoder(name string) VideoEncoderKind {
-	return VideoEncoderKindNamed{Name: name}
-}
 
 // Order values: which group comes first, as the publisher sends them and RecvGroup returns
 // those held.
@@ -190,7 +103,7 @@ func LogLevel(level string) error {
 	return ffi.MoqLogLevel(level)
 }
 
-// Protocol registries and recognized kinds carried by ProtocolError.
+// Protocol registries and recognized kinds carried by a ProtocolError.
 const (
 	// ErrorScopeSession identifies a session close code.
 	ErrorScopeSession = ffi.MoqErrorScopeSession
@@ -242,25 +155,12 @@ const (
 	ProtocolKindTooManyRequests = ffi.MoqProtocolKindTooManyRequests
 	// ProtocolKindMalformedAuthToken identifies an unparseable authorization token.
 	ProtocolKindMalformedAuthToken = ffi.MoqProtocolKindMalformedAuthToken
-)
-
-// AudioSampleFormat values: the raw PCM sample layout fed to or returned from the
-// in-process Opus codec.
-const (
-	// AudioSampleFormatU8 is unsigned 8-bit interleaved PCM.
-	AudioSampleFormatU8 = ffi.MoqAudioSampleFormatU8
-	// AudioSampleFormatS16 is signed 16-bit interleaved PCM.
-	AudioSampleFormatS16 = ffi.MoqAudioSampleFormatS16
-	// AudioSampleFormatS32 is signed 32-bit interleaved PCM.
-	AudioSampleFormatS32 = ffi.MoqAudioSampleFormatS32
-	// AudioSampleFormatF32 is 32-bit float interleaved PCM.
-	AudioSampleFormatF32 = ffi.MoqAudioSampleFormatF32
-	// AudioSampleFormatU8Planar is unsigned 8-bit planar PCM, one buffer per channel.
-	AudioSampleFormatU8Planar = ffi.MoqAudioSampleFormatU8Planar
-	// AudioSampleFormatS16Planar is signed 16-bit planar PCM, one buffer per channel.
-	AudioSampleFormatS16Planar = ffi.MoqAudioSampleFormatS16Planar
-	// AudioSampleFormatS32Planar is signed 32-bit planar PCM, one buffer per channel.
-	AudioSampleFormatS32Planar = ffi.MoqAudioSampleFormatS32Planar
-	// AudioSampleFormatF32Planar is 32-bit float planar PCM, one buffer per channel.
-	AudioSampleFormatF32Planar = ffi.MoqAudioSampleFormatF32Planar
+	// ProtocolKindUnsupported identifies a requested feature, token, or grant the peer cannot support (session only).
+	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
+	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
+	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout
+	// ProtocolKindGroupTooLarge identifies a group that could not make room for a write and was aborted.
+	ProtocolKindGroupTooLarge = ffi.MoqProtocolKindGroupTooLarge
+	// ProtocolKindSkip identifies a publisher declaring that no group will ever exist at these starts.
+	ProtocolKindSkip = ffi.MoqProtocolKindSkip
 )

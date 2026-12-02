@@ -32,10 +32,13 @@ final class ListenOptions {
   /// decrypting a capture. Off by default; on without `SSLKEYLOGFILE` fails.
   final bool keylog;
 
-  /// Origin whose broadcasts are served to incoming sessions; auto-created when null.
+  /// Origin whose broadcasts are served to incoming sessions. Null gives each
+  /// accepted session a fresh one of its own.
   final OriginProducer? publish;
 
-  /// Origin that receives broadcasts published by incoming sessions; auto-created when null.
+  /// Origin that receives broadcasts published by incoming sessions. Null gives
+  /// each accepted session a fresh one of its own; with [publish] also null,
+  /// it is the same origin, so a session reads back what it publishes.
   final OriginProducer? consume;
 
   const ListenOptions({
@@ -53,9 +56,10 @@ final class ListenOptions {
 
 /// A listening MoQ server with publishing and subscription conveniences.
 ///
-/// Build one with [Server.listen]. Broadcasts of routes created via [route] are
-/// served to incoming sessions, and [requests] streams each incoming [Request]
-/// for the caller to accept or reject. [close] stops accepting new sessions and
+/// Build one with [Server.listen]. Routes created on the
+/// [ListenOptions.publish] origin are served to incoming sessions, and
+/// [requests] streams each incoming [Request] for the caller to accept or
+/// reject. [close] stops accepting new sessions and
 /// releases the listening socket before it returns; in-flight sessions stay
 /// alive until their handles are dropped or cancelled.
 final class Server {
@@ -65,24 +69,17 @@ final class Server {
   /// The bound local address, e.g. `127.0.0.1:4443`. Resolved by [listen].
   final String localAddr;
 
-  final OriginProducer? _publishOrigin;
-
-  Server._(this.server, this.localAddr, this._publishOrigin);
+  Server._(this.server, this.localAddr);
 
   /// Bind a server at [ListenOptions.bind] and start accepting.
   ///
-  /// With neither [ListenOptions.publish] nor [ListenOptions.consume] given,
-  /// both sides share one origin, so a broadcast created here is also visible
-  /// to sessions publishing into this server. Wiring either side opts out and
-  /// isolates the two directions.
+  /// Sessions are isolated by default: an omitted [ListenOptions.publish] or
+  /// [ListenOptions.consume] origin gives each accepted session its own. Pass
+  /// the same [OriginProducer] as both to relay between sessions, or answer a
+  /// [Request] with `accept(publish:, consume:)` to choose per session.
   static Future<Server> listen({
     ListenOptions options = const ListenOptions(),
   }) async {
-    final shared = options.publish == null && options.consume == null
-        ? OriginProducer(config: OriginConfig())
-        : null;
-    final publishOrigin = options.publish ?? shared;
-
     final server = MoqServer(
       config: MoqServerConfig(
         bind: options.bind,
@@ -97,30 +94,22 @@ final class Server {
           keylog: options.keylog,
         ),
         implementation: implementation,
-        publish: publishOrigin,
-        consume: options.consume ?? shared,
+        publish: options.publish,
+        consume: options.consume,
       ),
     );
     try {
       final localAddr = await server.listen();
-      return Server._(server, localAddr, publishOrigin);
+      return Server._(server, localAddr);
     } catch (_) {
       // listen() failed: don't leak the server handle.
-      server.cancel();
+      try {
+        server.cancel();
+      } finally {
+        server.dispose();
+      }
       rethrow;
     }
-  }
-
-  /// Create a route at exactly [path], owning a broadcast served to incoming sessions.
-  ///
-  /// Visible at once unless [options] is hidden; hold the route, since
-  /// cancelling or disposing it retracts it. Throws when [listen] was given a
-  /// [ListenOptions.consume] origin but no [ListenOptions.publish] one, since
-  /// there is then nothing to serve from.
-  MoqRoute route(String path, {RouteOptions? options}) {
-    final origin = _publishOrigin;
-    if (origin == null) throw StateError('no publish origin configured');
-    return origin.route(path: path, options: options ?? RouteOptions());
   }
 
   /// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
@@ -131,8 +120,9 @@ final class Server {
 
   /// Stream of incoming sessions.
   ///
-  /// Each [Request] must be answered with `accept()` to complete the handshake
-  /// or `reject(code:)` to refuse it; the returned session must be held to keep
+  /// Each [Request] must be answered with `accept()` to complete the handshake,
+  /// or refused with `reject(code:)`, which sends an application code, or
+  /// `rejectUnauthorized()`; the returned session must be held to keep
   /// the connection alive. The stream ends when the server stops accepting.
   /// Cancelling releases only its pending accept; the server keeps listening.
   Stream<Request> requests() => _Requests(server).cast<Request>();

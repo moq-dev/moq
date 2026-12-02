@@ -37,8 +37,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
+use kodecs_v4l::sys::{V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, V4L2_DEC_CMD_START, V4L2_DEC_CMD_STOP};
 use moq_net::Timestamp;
-use moq_v4l::sys::{V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, V4L2_DEC_CMD_START, V4L2_DEC_CMD_STOP};
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
@@ -376,7 +376,7 @@ impl V4l2 {
 
 			if let Some(decoded) = decoded {
 				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
-				self.ready.push_back(Frame::new(Surface::I420(decoded), timestamp));
+				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded)));
 			}
 			if buffer.last() {
 				return Ok(true);

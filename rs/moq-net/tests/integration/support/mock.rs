@@ -22,7 +22,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use moq_net::{
-	time::Instant,
+	clock::Instant,
 	transport::{memory, poll},
 };
 
@@ -520,8 +520,8 @@ pub struct MockStats {
 }
 
 impl moq_net::transport::Metrics for MockStats {
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.estimated_send_rate
+	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.estimated_send_rate.map(moq_net::bandwidth::Rate::from_bps)
 	}
 
 	fn rtt(&self) -> Option<Duration> {

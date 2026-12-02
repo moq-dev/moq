@@ -1,9 +1,9 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqPublish from "../../element";
-import type { SourceType } from "../../element";
-import type * as Source from "../../source";
-import { ban, camera, file, icon, microphone, screen } from "../icons";
+import * as DOM from "@moq/ui/dom";
+import type MoqPublish from "../../element.ts";
+import type { SourceType } from "../../element.ts";
+import type * as Source from "../../source/index.ts";
+import { ban, camera, file, icon, microphone, screen } from "../icons.ts";
 
 type SourceValue = SourceType | undefined;
 

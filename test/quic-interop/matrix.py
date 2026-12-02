@@ -4,7 +4,7 @@
     matrix.py peers
     matrix.py check RESULTS.json...
 
-`prepare` points the runner at moq-quic's image and the pinned peers and
+`prepare` points the runner at kuic's image and the pinned peers and
 simulator, and `peers` lists the peers. `check` fails on every cell whose
 result differs from what cases.toml expects, and deletes the runner's logs of
 every other cell.
@@ -20,7 +20,7 @@ from pathlib import Path
 import tomllib
 
 CONFIG = Path(__file__).with_name("cases.toml")
-SELF = "moq-quic"
+SELF = "kuic"
 
 
 def load(path=CONFIG):
@@ -69,6 +69,12 @@ def prepare(args):
         text = re.sub(
             r"^(\s+)container_name: ", r"\1security_opt:\n\1  - label=disable\n\1container_name: ", text, flags=re.M
         )
+    # Both endpoints see KUIC_TRACE, which the interop.py patch below sets.
+    text, n = re.subn(
+        r"^(\s+)(- TESTCASE=\$TESTCASE_(?:SERVER|CLIENT))$", r"\1\2\n\1- KUIC_TRACE=${KUIC_TRACE:-}", text, flags=re.M
+    )
+    if n != 2:
+        sys.exit("docker-compose.yml no longer sets TESTCASE where expected; update the patch")
     compose.write_text(text)
 
     # The runner keeps logs only for cells that failed or passed, so an unexpected
@@ -82,6 +88,28 @@ def prepare(args):
     )
     if n != 1:
         sys.exit("interop.py no longer saves logs where expected; update the patch")
+    # A cell that times out is stopped without the variables its Compose file needs, so
+    # Compose rejects the file and the cell's containers keep running into the next cell,
+    # whose simulator then forwards to a server that is gone.
+    text, n = re.subn(
+        r'^(\s+)"docker compose --env-file empty\.env stop " \+ containers,',
+        r'\1params + " docker compose --env-file empty.env stop " + containers,',
+        text,
+        flags=re.M,
+    )
+    if n != 1:
+        sys.exit("interop.py no longer stops a timed-out cell where expected; update the patch")
+    # A failed test case keeps kuic's trace log (run_endpoint.sh), but a measurement must not
+    # pay for tracing, and the endpoint cannot tell one from a test case: both read as
+    # TESTCASE=transfer.
+    text, n = re.subn(
+        r"^(\s+)(params \+= \" \"\.join\(test\.additional_envs\(\)\))$",
+        r'\1\2\n\1if not isinstance(test, testcases_quic.Measurement):\n\1    params += " KUIC_TRACE=1"',
+        text,
+        flags=re.M,
+    )
+    if n != 1:
+        sys.exit("interop.py no longer passes a test's environment where expected; update the patch")
     interop.write_text(text)
 
 

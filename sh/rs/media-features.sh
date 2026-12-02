@@ -23,7 +23,7 @@ check() {
     run cargo check --locked "${targets[@]}" "$@"
 }
 
-# Resolved for Linux, the platform every asserted dependency targets: moq-nvenc
+# Resolved for Linux, the platform every asserted dependency targets: kodecs-nvenc
 # and cpal's PipeWire host are Linux-only, so a host-native graph would fail
 # the proof on macOS or Windows.
 tree() {
@@ -64,7 +64,7 @@ forbid_crate "$software" wgpu "moq-video software-only"
 
 if ((all)); then check -p moq-video --no-default-features --features nvidia; fi
 native=$(tree -p moq-video --no-default-features --features nvidia)
-require_crate "$native" moq-nvenc "moq-video native-only"
+require_crate "$native" kodecs-nvenc "moq-video native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$native" "$crate" "moq-video native-only"
 done
@@ -93,7 +93,7 @@ done
 
 check -p moq-transcode --no-default-features
 transcode_minimal=$(tree -p moq-transcode --no-default-features)
-for crate in openh264 openh264-sys2 wgpu moq-nvenc; do
+for crate in openh264 openh264-sys2 wgpu kodecs-nvenc; do
     forbid_crate "$transcode_minimal" "$crate" "moq-transcode minimal"
 done
 
@@ -104,7 +104,7 @@ forbid_crate "$transcode_software" wgpu "moq-transcode software-only"
 
 if ((all)); then check -p moq-transcode --no-default-features --features nvidia; fi
 transcode_native=$(tree -p moq-transcode --no-default-features --features nvidia)
-require_crate "$transcode_native" moq-nvenc "moq-transcode native-only"
+require_crate "$transcode_native" kodecs-nvenc "moq-transcode native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
 done

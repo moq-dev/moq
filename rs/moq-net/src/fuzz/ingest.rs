@@ -37,6 +37,8 @@ struct Ingested {
 	frames: Vec<Seen>,
 	/// How the stream ended: cleanly with what it said, or refused with the error.
 	end: Result<String, String>,
+	/// Where a lite-07 GROUP_END the group took says it ends.
+	fin: Option<u64>,
 }
 
 /// How a run reads the stream: the session's settings, decoded from the input's first
@@ -90,9 +92,9 @@ pub fn ingest(data: &[u8]) -> bool {
 	let (session, info, body) = match selector % 2 {
 		0 => {
 			let version = super::LITE_VERSIONS[(*selector as usize / 2) % super::LITE_VERSIONS.len()];
-			// The track arrives timed exactly when the wire stamps it: never before Lite05,
-			// always on Lite05/06 (an untimed one carries its keys), as declared after.
-			let timed = version.wire_timescale(timed.then_some(Timescale::MILLI)).is_some();
+			// The track arrives timed exactly when the wire carries its media time: only on
+			// lite-07. Lite05/06 stamp every frame, but a copy drops them and stays scale-less.
+			let timed = timed && version.has_group_end();
 			// Only the `ietf` extension carries a Version, and only on a track that has one.
 			let draft = draft.filter(|_| settings & 0x10 != 0 && version.has_ietf());
 			let session = Session::Lite {
@@ -134,7 +136,18 @@ pub fn ingest(data: &[u8]) -> bool {
 fn check(session: Session, info: &track::Info, body: &[u8], ingested: &Ingested) {
 	let mut ids = None;
 	let mut payload = 0;
+	let mut latest = None;
 	for (index, frame) in ingested.frames.iter().enumerate() {
+		// Regression guards on what the group keeps, which `Timestamp` and the group also
+		// enforce: a timed frame's time is below 2^61 and never below the one before.
+		if let Some(timestamp) = frame.timestamp.timed() {
+			assert!(timestamp.value() < 1 << 61, "frame {index} at {timestamp:?}");
+			assert!(
+				latest.is_none_or(|latest| timestamp.value() >= latest),
+				"frame {index} at {timestamp:?} rewinds past {latest:?}"
+			);
+			latest = Some(timestamp.value());
+		}
 		assert_eq!(
 			frame.timestamp.scale().is_some(),
 			info.timescale.is_some(),
@@ -152,6 +165,11 @@ fn check(session: Session, info: &track::Info, body: &[u8], ingested: &Ingested)
 		);
 		ids = Some(id);
 		payload += frame.payload.len();
+	}
+
+	// A group ends no earlier than its last frame.
+	if let (Some(fin), Some(latest)) = (ingested.fin, latest) {
+		assert!(fin >= latest, "the group ends at {fin}, before its frame at {latest}");
 	}
 
 	// Each frame has at least a one-byte size ahead of its payload.
@@ -216,7 +234,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 	let broadcast = broadcast.produce();
 	let track = broadcast.create_track("ingest", info.clone())?;
 
-	let (end, fin, group) = match session {
+	let (end, fin, group): (_, Option<u64>, _) = match session {
 		Session::Lite {
 			version,
 			records,
@@ -224,7 +242,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 		} => {
 			let mut reader = reader(Bytes::copy_from_slice(body), chunk, version);
 			let producer = track.append_next().ok()?;
-			let clock = lite::Clock::new(version, producer.start);
+			let clock = lite::Clock::new(version, producer.start, frame_start);
 			let consumer = producer.consume();
 			let mut viewer = stored(producer.consume(), info.compressed());
 			let mut group = crate::recv::Group::new(producer);
@@ -242,7 +260,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 		Session::Ietf { version } => {
 			let (header, used) = ietf::GroupHeader::decode_slice(body, version).ok()?;
 			let mut reader = reader(Bytes::copy_from_slice(&body[used..]), chunk, version);
-			let producer = track.create_group(group::Info { start: header.group_id }).ok()?;
+			let producer = track.create_empty(group::Info { start: header.group_id }).ok()?;
 			producer
 				.set_wire(group::Wire {
 					sparse: false,
@@ -250,7 +268,7 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 					first_id: 0,
 					extensions: header.flags.has_extensions,
 					has_end: header.flags.has_end,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.ok()?;
@@ -278,9 +296,11 @@ fn run(session: Session, info: &track::Info, body: &[u8], chunk: usize) -> Optio
 		}
 	};
 
+	let fin = fin.filter(|_| end.is_ok());
 	Some(Ingested {
 		frames: read(consumer, info.compressed()),
 		end: end.map_err(|err| err.to_string()),
+		fin,
 	})
 }
 
@@ -363,9 +383,10 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 		})
 	};
 
-	// moq-lite: three plain frames, at every version, timed and untimed. The timing
-	// prefix is a zigzag delta, so 0x02 steps the clock forward by one; an untimed lite-07
-	// frame carries none. Lite-07 also ends the group whole with a GROUP_END.
+	// moq-lite: three plain frames, at every version, timed and untimed. Before lite-07 the
+	// timing prefix is a zigzag delta, so 0x02 steps the clock forward by one; lite-07's is
+	// unsigned, and its frame 0, at the group's start, and an untimed frame carry none.
+	// Lite-07 also ends the group whole with a GROUP_END.
 	for (index, version) in super::LITE_VERSIONS.iter().enumerate() {
 		for timed in [false, true] {
 			let mut data = vec![(index * 2) as u8, timed as u8, 3];
@@ -377,8 +398,11 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 				if length_first {
 					data.push(payload.len() as u8 + 1);
 				}
-				if timing {
-					data.push(if n == 0 || !timed { 0 } else { 2 });
+				match (timing, length_first, n) {
+					(false, _, _) | (true, true, 0) => {}
+					(true, true, _) => data.push(1),
+					(true, false, 0) => data.push(0),
+					(true, false, _) => data.push(if timed { 2 } else { 0 }),
 				}
 				if !length_first {
 					data.push(payload.len() as u8);

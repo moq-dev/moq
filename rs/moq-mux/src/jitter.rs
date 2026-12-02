@@ -86,6 +86,15 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			_ => None,
 		}
 	}
+	/// The engine a replacement's clock runs on: its own while it acquires, the active one once
+	/// committed. `None` before a replacement starts.
+	pub fn replacement_engine(&self) -> Option<&Engine<K, T>> {
+		match self.handoff.as_deref()? {
+			Handoff::Pending(pending) => Some(&pending.engine),
+			Handoff::Committed(_) => Some(&self.active),
+		}
+	}
+
 	fn committed(&self) -> Option<&Committed<K, T>> {
 		match self.handoff.as_deref() {
 			Some(Handoff::Committed(committed)) => Some(committed),
@@ -296,6 +305,12 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		if let Some(acquire) = &mut engine.acquire {
 			acquire.generation += offset;
 		}
+		// Every deadline moved later by the shift, so every frame had that much more to spare.
+		let later = shift.as_secs_f64();
+		engine.margin = engine.margin.map(|margin| margin + later);
+		if let Some((_, spare)) = &mut engine.spare {
+			*spare += later;
+		}
 		engine.horizon = engine
 			.horizon
 			.map(|horizon| horizon.checked_add(shift).ok_or(moq_net::TimeOverflow))
@@ -409,6 +424,8 @@ pub(crate) struct Arrival<T> {
 	/// When it was read: the latest it could have arrived, which its freshness is judged on,
 	/// so frames read together do not look fresher than they are.
 	pub read: Instant,
+	/// A run without a media rate keeps its own arrival budget and cannot steer the clock.
+	pub deadline_floor: Option<Instant>,
 	/// When the frame decodes, nondecreasing within a track.
 	pub decode: Decode,
 	/// How many times the source had restarted its timeline when the frame was read.
@@ -883,10 +900,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(Push::Queued);
 		};
 		if let Some(previous) = self.lagging(&key, &arrival) {
-			let deadline = self.deadline(&previous, arrival.decode);
+			let deadline = self.deadline(&previous, arrival.decode).max(arrival.deadline_floor);
 			return Ok(self.queue(key, arrival, previous.generation, deadline, false));
 		}
-		let deadline = self.deadline(&clock, arrival.decode);
+		let deadline = self.deadline(&clock, arrival.decode).max(arrival.deadline_floor);
 		// A track still on an earlier generation, crossing no restart, that the previous clock
 		// refused and the current one does not land is on the old timeline: it is late, and
 		// says nothing about the current clock.
@@ -902,7 +919,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(self.queue(key, arrival, generation, None, false));
 		}
 		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
-		if self.released.is_some() && !self.delay.is_zero() && !shed {
+		if self.released.is_some() && !self.delay.is_zero() && !shed && arrival.deadline_floor.is_none() {
 			self.steer(&key, deadline, &arrival)?;
 		}
 		Ok(self.queue(key, arrival, clock.generation, deadline, false))
@@ -1060,7 +1077,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// A held frame's deadline on `clock`, and whether it was due before it was read, when
 	/// `acquiring`.
 	fn judge(&self, clock: &Clock, frame: &Arrival<T>, acquiring: bool) -> (Option<Instant>, bool) {
-		let deadline = self.deadline(clock, frame.decode);
+		let deadline = self.deadline(clock, frame.decode).max(frame.deadline_floor);
 		(
 			deadline,
 			acquiring && deadline.is_none_or(|deadline| deadline < frame.read),
@@ -1322,6 +1339,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.flatten()
 			.find(|clock| clock.generation == generation)?;
 		self.deadline(&clock, decode)
+	}
+
+	/// Project a deadline without admitting the frame or steering the clock.
+	pub(crate) fn projected(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let track = self.tracks.get(key)?;
+		if self.acquire.is_some() || track.restart != restart {
+			return None;
+		}
+		self.at(track.generation, decode)
 	}
 
 	/// When a frame decoding at `decode` goes out on `clock`, if any instant holds it.
@@ -1669,6 +1695,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.margin
 	}
 
+	/// The least time a frame arrived before its deadline, in seconds: [`Self::margin`], or before
+	/// a second has passed, so far. `None` until a frame has a deadline, so while the clock is
+	/// still acquired, which anchors it on whatever the frames hold by then.
+	pub fn spare_seen(&self) -> Option<f64> {
+		self.margin.or(self.spare.map(|(_, spare)| spare))
+	}
+
 	/// How far the clock sits off the source's plus the delay, in seconds, as last measured:
 	/// positive holds the track sent latest longer than the delay, negative shorter. The
 	/// clock pulls it shut over [`RESPONSE`]. `None` until the clock has measured the source's
@@ -1828,6 +1861,43 @@ mod tests {
 		assert_eq!(buffer.reporting().dropped(), 0);
 	}
 
+	/// A commit that moves the replacement's deadlines later to keep the output in order moves
+	/// what its frames had to spare with them: the margin of a whole second, and before one has
+	/// passed, the least so far.
+	#[kio::test]
+	async fn a_commit_shift_moves_the_spare_with_the_deadlines() {
+		for whole in [false, true] {
+			let start = kio::clock::now();
+			let delay = Duration::from_millis(500);
+			let mut buffer = Buffer::new(delay).replay();
+			buffer.push(0u16, arrival(start, 0, "A0")).unwrap();
+			buffer.push(0, arrival(start, 100, "A1")).unwrap();
+			buffer.start([1], [1]);
+			buffer.push(1, arrival(start, 10_000, "B")).unwrap();
+			kio::clock::sleep(delay + Duration::from_millis(100)).await;
+			assert_eq!(due(&mut buffer), ["A0", "A1"]);
+			if whole {
+				// A second after B's first, the next completes B's window.
+				kio::clock::sleep(Duration::from_millis(400)).await;
+				buffer.push(1, arrival(kio::clock::now(), 11_000, "B1")).unwrap();
+			}
+			let engine = buffer.replacement_engine().unwrap();
+			assert_eq!(engine.margin().is_some(), whole);
+			let before = engine.spare_seen().unwrap();
+			assert!((before - 0.5).abs() < 1e-6, "B arrived a delay ahead: {before} s");
+			let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+				panic!("B ready");
+			};
+			// A1 went out 100 ms after B's first deadline, so the commit shifts B 100 ms later.
+			buffer.commit(first).unwrap();
+			let after = buffer.replacement_engine().unwrap().spare_seen().unwrap();
+			assert!(
+				(after - 0.6).abs() < 1e-6,
+				"whole {whole}: shifted with the deadlines: {after} s"
+			);
+		}
+	}
+
 	/// A cancel after commit resumes the old publisher at its next sync frame, since the frames
 	/// after its cut tail may reference it.
 	#[kio::test]
@@ -1929,6 +1999,7 @@ mod tests {
 			let frame = Arrival {
 				arrived: now,
 				read: now,
+				deadline_floor: None,
 				decode: ms(u64::from(key) * 100_000 + (now - start).as_millis() as u64)
 					.try_into()
 					.unwrap(),
@@ -2067,6 +2138,7 @@ mod tests {
 		Arrival {
 			arrived,
 			read: arrived,
+			deadline_floor: None,
 			decode: ms(decode).try_into().unwrap(),
 			restart: 0,
 			sync: true,
@@ -2177,17 +2249,24 @@ mod tests {
 	}
 
 	/// The margin is the least any frame had to spare over a whole second, a frame that missed
-	/// its deadline included, and holds until the next second has passed.
+	/// its deadline included, and holds until the next second has passed. Before a second has
+	/// passed, the spare seen is the least so far, and nothing while the clock is acquired.
 	#[tokio::test(start_paused = true)]
 	async fn the_margin_is_the_least_spare_over_a_second() {
 		let start = Instant::now();
 		let at = |ms: u64| start.saturating_add(Duration::from_millis(ms));
+		let mut acquiring = Buffer::new(DELAY);
+		assert_eq!(acquiring.push(1, arrival(at(0), 0, "v0")).unwrap(), Push::Queued);
+		assert_eq!(acquiring.spare_seen(), None, "no frame has a deadline yet");
+
 		let mut buffer = Buffer::new(DELAY).replay();
 		assert_eq!(buffer.push(1, arrival(at(0), 0, "v0")).unwrap(), Push::Queued);
 		assert_eq!(buffer.push(1, arrival(at(30), 40, "v40")).unwrap(), Push::Queued);
 		// Due at 180 ms.
 		assert_eq!(buffer.push(1, arrival(at(200), 80, "v80")).unwrap(), Push::Late);
 		assert_eq!(buffer.margin(), None, "no second has passed");
+		let seen = buffer.spare_seen().expect("frames have deadlines");
+		assert!((seen + 0.020).abs() < 1e-6, "seen {seen} s");
 
 		assert_eq!(
 			buffer.push(1, arrival(at(1_000), 1_000, "v1000")).unwrap(),
@@ -2195,6 +2274,11 @@ mod tests {
 		);
 		let margin = buffer.margin().expect("a second has passed");
 		assert!((margin + 0.020).abs() < 1e-6, "margin {margin} s");
+		assert_eq!(
+			buffer.spare_seen(),
+			Some(margin),
+			"the margin, once a second has passed"
+		);
 
 		assert_eq!(
 			buffer.push(1, arrival(at(1_500), 1_500, "v1500")).unwrap(),
@@ -2859,6 +2943,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3072,6 +3157,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3214,6 +3300,7 @@ mod tests {
 				let frame = Arrival {
 					arrived,
 					read: arrived,
+					deadline_floor: None,
 					decode: Timestamp::from_micros((decode * 1e6).round() as u64)
 						.unwrap()
 						.try_into()

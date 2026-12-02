@@ -139,7 +139,7 @@ impl<'a> Request<'a> {
 /// The offer is the raw SDP body; the caller is responsible for checking the
 /// `Content-Type: application/sdp` request header. Fails with
 /// [`Error::InvalidSdp`] on a malformed offer and surfaces
-/// [`moq_net::Error::Unauthorized`] if the broadcast is
+/// `moq_net::Error::Stream(StreamError::Unauthorized)` if the broadcast is
 /// outside the producer's scope.
 ///
 /// The ingest's [rate](moq_mux::Ingest::rate) caps the session's media; it is uncapped by default. The answer
@@ -174,7 +174,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
-	let mut rtc = session::rtc_config()?
+	let mut rtc = session::rtc_config()
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -230,7 +230,7 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-		Error::Moq(moq_net::Error::Unauthorized) => StatusCode::UNAUTHORIZED,
+		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
@@ -246,7 +246,7 @@ mod tests {
 
 	/// An encoder's offer to send one Opus track.
 	fn offer() -> String {
-		let mut rtc = session::rtc_with_codecs(&[Codec::Opus]).unwrap();
+		let mut rtc = session::rtc_with_codecs(&[Codec::Opus]);
 		let mut api = rtc.sdp_api();
 		api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
 		let (offer, _pending) = api.apply().expect("an offer");

@@ -170,7 +170,7 @@ async fn ending_reads_the_transport_outside_the_stats_lock() {
 		});
 
 		armed.store(true, Ordering::Relaxed);
-		pair.client.abort(moq_net::Error::Cancel);
+		pair.client.abort(moq_net::Error::GoawayTimeout);
 		kio::clock::timeout(Duration::from_secs(10), pair.server.closed())
 			.await
 			.unwrap_or_else(|_| panic!("{version}: the session's end deadlocked on the stats cell"));
@@ -244,7 +244,7 @@ async fn wire_collection_never_arms_the_idle_sampler() {
 			pair.server_transport.wire().set_sent_bytes(tick);
 			pair.server_transport.wire().set_received_bytes(tick * 2);
 			let mut report = moq_net::stats::Report::default();
-			registry.report(&mut report, moq_net::time::Instant::now());
+			registry.report(&mut report, moq_net::clock::Instant::now());
 			assert_eq!(
 				(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
 				(tick, tick * 2)

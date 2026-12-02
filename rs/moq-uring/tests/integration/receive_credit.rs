@@ -13,13 +13,17 @@
 #![cfg(feature = "quic")]
 
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moq_net::{Timestamp, frame, origin, track::Subscription};
+use moq_net::{
+	Timestamp, frame, origin,
+	track::{Range, Subscription},
+};
 use moq_uring::{Config, Error, Worker, quic, udp};
 
 const ALPN: &str = "moq-lite-06";
@@ -85,7 +89,7 @@ fn partial_frame_gives_way() {
 			.build()
 			.expect("tokio runtime");
 		rt.block_on(async move {
-			tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+			tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 		});
 	});
 
@@ -116,7 +120,7 @@ fn partial_frame_gives_way() {
 		let (session, driver) = moq_net::Server::new()
 			.with_publisher(&pub_origin)
 			.accept(
-				moq_net::time::Instant::now(),
+				moq_net::clock::Instant::now(),
 				moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 			)
 			.await
@@ -134,7 +138,7 @@ fn partial_frame_gives_way() {
 			let (session, driver) = moq_net::Client::new()
 				.with_subscriber(sub.clone())
 				.connect(
-					moq_net::time::Instant::now(),
+					moq_net::clock::Instant::now(),
 					moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 				)
 				.await
@@ -157,7 +161,7 @@ fn partial_frame_gives_way() {
 				let track = remote.track(name).expect("track");
 				async move {
 					track
-						.subscribe(Subscription::default().with_priority(priority))
+						.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)]))
 						.await
 						.expect("subscribe")
 				}
@@ -166,12 +170,9 @@ fn partial_frame_gives_way() {
 			let mut high_sub = within(&handle, "the high subscription", subscribe("high", 100)).await;
 
 			// Three quarters of the window, held by a frame that never finishes.
-			let group = low
-				.append_group(Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap())
-				.expect("low group");
-			let timestamp = Timestamp::from_millis(group.start).unwrap();
-			let mut low_frame = group
-				.create_frame(frame::Info {
+			let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
+			let mut low_frame = low
+				.append_frame(frame::Info {
 					size: WINDOW as u64,
 					timestamp,
 				})
@@ -198,34 +199,27 @@ fn partial_frame_gives_way() {
 
 			// Half the window, which only fits once the low frame lets go.
 			let payload = Bytes::from(vec![2u8; WINDOW / 2]);
-			let mut high_group = high
-				.append_group(
+			let high_group = high
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
-				.expect("high group");
-			high_group
-				.write_frame(
-					moq_net::Timestamp::from_millis(high_group.start).unwrap(),
 					payload.clone(),
-				)
-				.expect("high frame");
+				))
+				.expect("high group");
 			high_group.finish().expect("finish high");
 			assert_eq!(next_frame(&handle, &mut high_sub).await, payload);
 
 			// The session survives, and the low track keeps delivering what fits.
 			drop(low_frame);
-			let mut group = low
-				.append_group(
+			let group = low
+				.append_group(Frame::new(
 					moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
+					&b"after"[..],
+				))
 				.expect("after group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), &b"after"[..])
-				.expect("after frame");
 			group.finish().expect("finish after");
 			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);
 
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		})
 		.expect("worker");
 
@@ -254,7 +248,7 @@ fn javascript_partial_frame_gives_way() {
 			.enable_time()
 			.build()
 			.expect("tokio runtime");
-		rt.block_on(moq_net::time::run(sub_driver));
+		rt.block_on(moq_net::clock::run(sub_driver));
 	});
 
 	let certs = support::certs().expect("certificates");
@@ -296,12 +290,15 @@ fn javascript_partial_frame_gives_way() {
 				.await
 				.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(ALPN))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(ALPN))
 				.await
 				.expect("respond");
 			let (session, driver) = moq_net::Server::new()
 				.with_subscriber(sub.clone())
-				.accept(moq_net::time::Instant::now(), moq_uring::transport::Local::new(session))
+				.accept(
+					moq_net::clock::Instant::now(),
+					moq_uring::transport::Local::new(session),
+				)
 				.await
 				.expect("accept");
 			let task_handle = handle.clone();
@@ -322,7 +319,7 @@ fn javascript_partial_frame_gives_way() {
 				let track = remote.track(name).expect("track");
 				async move {
 					track
-						.subscribe(Subscription::default().with_priority(priority))
+						.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)]))
 						.await
 						.expect("subscribe")
 				}
@@ -355,7 +352,10 @@ fn javascript_partial_frame_gives_way() {
 			let err = within(&handle, "the low stop", partial.read_chunk())
 				.await
 				.expect_err("the partial frame must be evicted");
-			assert!(matches!(err, moq_net::Error::Evicted), "{err}");
+			assert!(
+				matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+				"{err}"
+			);
 
 			// The session survives, and the low track keeps delivering what fits.
 			commands.write_all(b"after\n").expect("command");

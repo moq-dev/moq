@@ -10,12 +10,13 @@
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
+use moq_net::frame::Frame;
 use std::task::Poll;
 
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{Container, ContainerFormat, ContainerInit, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
@@ -99,7 +100,7 @@ fn container(format: ContainerFormat, data: &[u8]) -> bool {
 	};
 	let (broadcast, catalog) = broadcast();
 	let init = ContainerInit::new(format, Bytes::new());
-	let Ok(mut import) = Container::<()>::new(broadcast, catalog.reserve(), &init) else {
+	let Ok(mut import) = Demuxer::<()>::new(broadcast, catalog.reserve(), &init) else {
 		return false;
 	};
 	for chunk in chunked(data, selector) {
@@ -200,25 +201,27 @@ pub fn catalog(data: &[u8]) -> bool {
 		.expect("a fresh broadcast has no catalog");
 	let mut next: Box<dyn FnMut() -> Poll<CatalogUpdate>> = if selector & 1 == 0 {
 		let mut consumer = crate::catalog::hang::Consumer::<()>::new(track.consume());
-		Box::new(move || consumer.poll_next(&waiter).map_ok(|next| next.map(|timed| timed.value)))
+		Box::new(move || consumer.poll_next(&waiter))
 	} else {
 		let mut consumer = crate::catalog::msf::Consumer::<()>::new(track.subscribe(None));
 		Box::new(move || consumer.poll_next(&waiter))
 	};
 
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(0).unwrap())
-		.expect("a fresh track takes a group");
+	let mut group: Option<moq_net::group::Producer> = None;
 	let mut accepted = false;
 	for frame in data.split(|&byte| byte == 0) {
-		if group
-			.write_frame(moq_net::Timestamp::ZERO, Bytes::copy_from_slice(frame))
-			.is_err()
-		{
+		let frame = Bytes::copy_from_slice(frame);
+		let written = match &mut group {
+			Some(group) => group.write_frame(Frame::new(moq_net::Timestamp::ZERO, frame)),
+			None => track
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, frame))
+				.map(|created| group = Some(created)),
+		};
+		if written.is_err() {
 			return false;
 		}
 		match next() {
-			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog),
+			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog.value),
 			Poll::Ready(Ok(None)) | Poll::Pending => {}
 			Poll::Ready(Err(_)) => return false,
 		}
@@ -227,14 +230,14 @@ pub fn catalog(data: &[u8]) -> bool {
 }
 
 /// What a catalog consumer yields when polled.
-type CatalogUpdate = crate::Result<Option<crate::catalog::hang::Catalog<()>>>;
+type CatalogUpdate = crate::Result<Option<moq_json::Timed<crate::catalog::hang::Catalog<()>>>>;
 
 /// Build every audio and video rendition's container, returning whether all of them parsed.
 fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {
-	use crate::catalog::hang::Container;
+	use crate::catalog::hang::Wire;
 
-	let video = catalog.video.renditions.values().map(Container::try_from);
-	let audio = catalog.audio.renditions.values().map(Container::try_from);
+	let video = catalog.video.renditions.values().map(Wire::try_from);
+	let audio = catalog.audio.renditions.values().map(Wire::try_from);
 	video.chain(audio).all(|container| container.is_ok())
 }
 

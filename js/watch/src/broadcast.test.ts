@@ -8,7 +8,7 @@ import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {
@@ -673,7 +673,7 @@ describe("refusal", () => {
 		for (const answer of answers) answer.close();
 		const second = owner.claim(Path.from("room"));
 		const refused = await second.requested().next();
-		refused.value?.reject(new Moq.Error.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
+		refused.value?.reject(new Moq.Errors.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
 		await settle();
 		expect(source.out.error.peek()?.message).toBe("refused");
 		expect(source.out.status.peek()).toBe("error");
@@ -803,13 +803,41 @@ describe("cross-broadcast renditions", () => {
 		}
 	});
 
+	it("refuses a catalog naming a reference that resolves past the path limits", async () => {
+		// A sibling past the wire's byte limit can never be named, so the catalog is refused as
+		// Rust's `try_resolve` refuses it.
+		const owner = new Origin.Producer();
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("public/transcode.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+			catalog: {
+				video: {
+					renditions: {
+						local: video("avc1.64001e"),
+						remote: video("avc1.640028", `../${"x".repeat(4097)}`),
+					},
+				},
+			} as Catalog.Root,
+		});
+
+		try {
+			await settle();
+			expect(videoRenditions(source)).toEqual([]);
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+
 	it("watches each resolved reference and never the root", async () => {
 		const owner = new Origin.Producer();
 		const scopes: string[] = [];
 		const announced = owner.announced.bind(owner);
-		owner.announced = (filter, options) => {
-			scopes.push(filter?.text ?? "**");
-			return announced(filter, options);
+		owner.announced = (prefix, options) => {
+			scopes.push(prefix ?? "");
+			return announced(prefix, options);
 		};
 		const source = new Broadcast({
 			origin: owner,

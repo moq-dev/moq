@@ -140,14 +140,14 @@ fun CatalogConsumer.updates(): Flow<Catalog> = pull({ cancel() }) { next() }
  * returning. Convenience for callers that only need the current catalog rather than a stream of
  * updates (use [updates] for that).
  */
-suspend fun catalog(broadcast: dev.moq.BroadcastConsumer): Catalog {
-    val consumer = CatalogConsumer.subscribe(broadcast, java.time.Duration.ZERO)
-    try {
-        return consumer.next() ?: throw MoqException.Closed()
-    } finally {
-        consumer.cancel()
+suspend fun catalog(broadcast: dev.moq.BroadcastConsumer): Catalog =
+    CatalogConsumer.subscribe(broadcast, java.time.Duration.ZERO).use { consumer ->
+        try {
+            consumer.next() ?: throw MoqException.Closed()
+        } finally {
+            consumer.cancel()
+        }
     }
-}
 
 /** Stream of decoded frames from one finite media group. */
 fun GroupConsumer.frames(): Flow<MediaFrame> = pull({ cancel() }) { next() }

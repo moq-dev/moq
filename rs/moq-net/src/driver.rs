@@ -3,19 +3,19 @@
 use std::task::Poll;
 
 use crate::Error;
-use crate::time::{Deadlines, Instant};
+use crate::clock::{Deadlines, Instant};
 
 /// Drives a session with caller-supplied time.
 ///
 /// Returned by [`crate::Client::connect`] and [`crate::Server::accept`]. Call
 /// [`poll`](Self::poll) when external activity wakes the waiter or when the
 /// returned deadline is reached, supplying nondecreasing instants; see
-/// [`crate::time::Driver`] for the contract. Completion is cached, so
+/// [`crate::clock::Driver`] for the contract. Completion is cached, so
 /// subsequent polls return the same error.
 ///
 /// It holds no session handle: dropping the last [`crate::Session`] requests
 /// closure on the next poll. Dropping the driver cancels the session, and
-/// [`crate::Session::closed`] resolves with [`Error::Cancel`]. It is `Send` on
+/// [`crate::Session::closed`] resolves with `Error::Session(SessionError::Cancel)`. It is `Send` on
 /// native, like the [`Boxable`](crate::transport::poll::Boxable) transport it drives, and never `Sync`.
 /// A panic during polling is published as a transport failure before unwinding to the caller.
 #[must_use = "the session makes no progress unless its driver is polled"]
@@ -24,7 +24,12 @@ pub struct Driver {
 	// non-`Sync` children anyway. The definite no keeps a `Sync` check, such as an exporter's,
 	// from overflowing the default recursion limit on the session model's depth.
 	not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
-	state: State,
+	// Boxed: the state is hundreds of bytes, and every future that carries the driver, such as
+	// a runtime's task, holds it several times over.
+	//
+	// In a `Cell`, which is never `Sync` whatever it holds, so the `Sync` check stops there
+	// instead of walking into the box (which overflows the recursion limit).
+	state: std::cell::Cell<Box<State>>,
 	clock: Deadlines,
 }
 
@@ -75,7 +80,7 @@ impl Driver {
 	pub(crate) fn new(clock: Deadlines, state: State) -> Self {
 		Self {
 			not_sync: std::marker::PhantomData,
-			state,
+			state: std::cell::Cell::new(Box::new(state)),
 			clock,
 		}
 	}
@@ -84,7 +89,7 @@ impl Driver {
 	///
 	/// Panics if `now` is earlier than the previous poll or construction time.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
-		let state = Polling(&mut self.state);
+		let state = Polling(self.state.get_mut());
 		waiter.batch(|| {
 			self.clock.advance(now);
 			match state.0.poll(waiter) {
@@ -162,7 +167,7 @@ impl State {
 	}
 }
 
-impl crate::time::Driver for Driver {
+impl crate::clock::Driver for Driver {
 	fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
 		self.poll(now, waiter)
 	}
@@ -170,9 +175,7 @@ impl crate::time::Driver for Driver {
 
 impl std::fmt::Debug for Driver {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Driver")
-			.field("done", &self.state.result.is_some())
-			.finish()
+		f.debug_struct("Driver").finish_non_exhaustive()
 	}
 }
 

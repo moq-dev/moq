@@ -9,19 +9,20 @@ inputs:
     description: B2 application key matching `access-key-id`.
     default: ""
   write:
-    description: Whether a run on `main` publishes its compilations. A job whose builds nothing reuses, such as one per mutant, passes false and reads with the repository's key.
+    description: Whether a run on `main` publishes its compilations. Nightly's Gate passes false, reading with the repository's key, since a read-write build of every package overflows a hosted runner's disk.
     default: "true"
 
 runs:
   using: composite
   steps:
-    # Only main's merge queue builds on the self-hosted runner: a maintainer
-    # picked each group's PR, so nothing unreviewed writes its persistent caches.
-    - name: Require main's merge queue on self-hosted runners
-      if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))
+    # Only the merge queue, on `main` or `release`, builds on the self-hosted
+    # runner: a maintainer picked each group's PR, so nothing unreviewed writes
+    # its persistent caches.
+    - name: Require the merge queue on self-hosted runners
+      if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/')))
       shell: bash
       run: |
-        echo "::error::Persistent self-hosted caches require Queue on main's merge queue." >&2
+        echo "::error::Persistent self-hosted caches require Queue on the merge queue." >&2
         exit 1
 
     # Hosted runs on `main` write, unless the job passes `write: false`;
@@ -56,6 +57,15 @@ runs:
         fi
         if [ -z "$KEY_ID" ] || [ -z "$SECRET" ]; then
           echo "::error::only one of the B2 key id and key is set; check the MBX_B2_* secrets"
+          exit 1
+        fi
+        # A Cargo.lock change starts a new task manifest, which mbx seeds from
+        # earlier lockfile states in Git history only while none exists. A
+        # shallow writer publishes it unseeded, holding just its own build's
+        # predictions, and every later job on the new lockfile loads that one
+        # instead of history and misses everything a different build compiled.
+        if [ "$WRITE" = "true" ] && [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+          echo "::error::a cache writer needs Git history; check out with fetch-depth: 0 and filter: blob:none"
           exit 1
         fi
         {
@@ -95,7 +105,7 @@ runs:
     # Task manifests must fit the remote reader's bound; 1.28 caps new
     # manifests below it. Already oversized remote manifests age out under
     # the bucket lifecycle, so they may still miss until they expire.
-    - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+    - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
       id: mbx
       with:
         version: 1.31.0
@@ -151,9 +161,18 @@ runs:
     # costs every job its full build, so refuse instead. A writer also has to
     # come out read-write, or nothing would publish and every reader would
     # drift cold unnoticed.
+    #
+    # B2 throttles per account, and every Nightly job probes in the same
+    # second. mbx retries a 503 SlowDown 3 times over about 5 s by default,
+    # which this probe spent inside one throttled window. Six retries wait up
+    # to about 50 s in total. Only the probe gets them: a build read that fails
+    # compiles locally, so waiting that long on each one would only slow the
+    # job. A rejected key (a 403) is never retried, so it still fails at once.
     - name: Check the cache
       if: runner.environment != 'self-hosted' && inputs.access-key-id != '' && inputs.secret-access-key != ''
       shell: bash
+      env:
+        MBX_HTTP_RETRIES: "6"
       run: |
         report=$(mbx doctor --json || true)
         remote=$(jq -r '.checks[] | select(.name == "remote") | "\(.severity): \(.detail)"' <<< "$report")

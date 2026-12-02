@@ -6,17 +6,19 @@ name: Android
 # Linux job compiles them to nothing, and a moq-net change that breaks them
 # (a bitrate turning into a `bandwidth::Rate`, say) lands on main unnoticed.
 #
-# Outside Nix, unlike check.yml: the dev shell has no NDK, and the GitHub
+# Outside Nix, unlike the merge queue: the dev shell has no NDK, and the GitHub
 # ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`. The
 # recipe is still `just rs android`, so a local run and this one compile the
 # same thing, and rust-toolchain.toml still pins the compiler.
 #
-# It also builds moq-ffi and asserts the `.so` imports `__android_log_*`, so a
-# build that stops linking logcat fails here.
+# It also builds moq-ffi and asserts the `.so` imports `__android_log_*` and
+# MediaCodec, so a build that stops linking logcat, or drops the bindings to
+# their OpenH264 fallback, fails here.
 #
 # The `emulator` job runs moq-video's ignored MediaCodec tests on an x86_64
 # emulator, through `just rs android-test`, the recipe a local phone or emulator
-# uses too. The emulator's software Codec2 H.264 pair is enough for them. Hosted
+# uses too, including that automatic selection opens MediaCodec ahead of
+# OpenH264. The emulator's software Codec2 H.264 pair is enough for them. Hosted
 # Linux runners expose KVM, so the emulator runs accelerated.
 #
 # Narrow trigger. The filter is moq-video's in-repo dependency
@@ -41,7 +43,7 @@ env:
 jobs:
   android:
     name: Android
-    # x86_64 rather than the arm runners check.yml uses: GitHub documents the
+    # x86_64 rather than the arm runners Nightly uses: GitHub documents the
     # Android SDK and NDK as preinstalled on this image.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -57,8 +59,8 @@ jobs:
       - name: Add the Android target
         run: rustup target add aarch64-linux-android
 
-      # No Rust cache: this workflow only runs on pull requests, which may not
-      # save one, so it would have nothing to restore.
+      # No Rust cache: only this nightly job builds the Android target, so a
+      # cache would save one build a day.
       - uses: ./.github/actions/just
 
       - name: Install cargo-ndk

@@ -103,17 +103,22 @@ compare() {
 }
 
 # cargo-semver-checks over every published library crate, against its newest
-# crates.io release, with every feature on. `--release-type minor` holds every
+# crates.io release, with every public feature on. `--release-type minor` holds every
 # crate to "no breaking change" whatever its version says, since the versions
 # are bumped only after a cut.
 #
 # Both sides are documented as rustdoc JSON in one build each, sharing their
 # dependencies: cargo-semver-checks would otherwise build each crate, baseline
 # and current, in a workspace of its own and compile the dependencies again.
+#
+# A feature whose name starts with `_` is private, as cargo-semver-checks' own
+# feature heuristic has it, so a crate whose current or released version defines
+# one is documented again alone on both sides without it: in the shared builds, a
+# dependent that enables it would unify it in.
 rust() {
-    local name kinds lib id path index version features status log target
-    local crates=() libs=() versions=() current=() baseline=()
-    local -A released=()
+    local name kinds lib id path index version features status log target private public dir
+    local crates=() libs=() versions=() ids=() current=() baseline=()
+    local -A released=() isolated=() isolated_released=()
     local manifest=$out/rust/baseline/Cargo.toml
     mkdir -p "$out/rust/baseline/src"
     : >"$out/rust/baseline/src/lib.rs"
@@ -125,8 +130,8 @@ rust() {
     local packages
     packages=$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r '.packages[] | select(.publish != []) |
-            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \(.id)"')
-    while read -r name kinds lib id; do
+            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \(any(.features | keys[]; startswith("_"))) [\([.features | keys[] | select(startswith("_") | not)] | join(","))] \(.id)"')
+    while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
         # The sparse index shards names by length: 3/k/kio, ha/ng/hang.
@@ -153,9 +158,17 @@ rust() {
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
         features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
+        # Either side's, so deleting a crate's last private feature still diffs it alone.
+        if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
+            # The brackets keep an empty list one field wide.
+            public=${public#[}
+            isolated[${#crates[@]}]=${public%]}
+            isolated_released[${#crates[@]}]=$(jq -c 'map(select(startswith("_") | not))' <<<"$features")
+        fi
         crates+=("$name")
         libs+=("$lib")
         versions+=("$version")
+        ids+=("$id")
         current+=(-p "$id")
     done <<<"$packages"
 
@@ -180,6 +193,18 @@ rust() {
     target=$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
     cargo doc --locked --no-deps --all-features "${current[@]}"
     CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+    for i in "${!isolated[@]}"; do
+        # Unset above when the release has no library.
+        [[ -n ${crates[$i]:-} ]] || continue
+        cargo doc --locked --no-deps --features "${isolated[$i]}" -p "${ids[$i]}"
+        dir=$out/rust/baseline-${crates[$i]}
+        mkdir -p "$dir/src"
+        : >"$dir/src/lib.rs"
+        printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n%s = { version = "=%s", features = %s }\n' \
+            "${crates[$i]}" "${versions[$i]}" "${isolated_released[$i]}" >"$dir/Cargo.toml"
+        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$dir/Cargo.toml" --no-deps \
+            -p "${crates[$i]}@${versions[$i]}"
+    done
     unset RUSTC_BOOTSTRAP RUSTDOCFLAGS
 
     for i in "${!crates[@]}"; do
@@ -222,6 +247,9 @@ js() {
     uv run --no-project python sh/js/install.py frozen >&2
     # Not local: the trap runs after a failure has unwound this function's locals.
     checkout=$out/js/checkout
+    # A run killed before its trap leaves the worktree registered, as on a
+    # persistent runner, which would refuse this add.
+    git worktree prune
     git worktree add --detach "$checkout" "$base" >&2
     trap 'git worktree remove --force "$checkout"' EXIT
     (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2

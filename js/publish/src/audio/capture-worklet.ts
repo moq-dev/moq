@@ -1,4 +1,4 @@
-import type { WorkletFrame } from "./capture";
+import type { WorkletFrame } from "./capture.ts";
 
 // Posts each render quantum to the main thread with the wall time it was rendered at: the audio
 // thread runs on time while the page may not, and `Date.now()` is the one clock a worklet has.

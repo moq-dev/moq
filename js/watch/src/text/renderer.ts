@@ -1,12 +1,12 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import { Error as NetError } from "@moq/net";
+import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { subscribeMedia } from "../media";
-import type { Sync, Track } from "../sync";
-import type { Source } from "./source";
+import { subscribeMedia } from "../media.ts";
+import type { Sync, Track } from "../sync.ts";
+import type { Source } from "./source.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -294,7 +294,7 @@ export class Renderer {
 
 		const abort = effect.abort;
 		effect.spawn(async () => {
-			const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions");
+			const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
 			if (abort.aborted) return;
 			// The media-captions stylesheet, mounted as a sibling of the overlay (its `[part]` selectors are
 			// global). It can't live inside the overlay: the renderer clears `overlay.textContent` on every
@@ -319,7 +319,7 @@ export class Renderer {
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
-				track: Catalog.track(track, config),
+				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
 				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
 			});
@@ -386,7 +386,7 @@ export class Renderer {
 	// Parse one cue payload into the cue/region store. The frame timestamp is the authoritative cue
 	// start on the media clock; a VTT payload also carries its own absolute timing.
 	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<void> {
-		const { VTTCue, parseText } = await import("./captions");
+		const { VTTCue, parseText } = await import("./captions.ts");
 		const text = new TextDecoder().decode(sample.payload);
 		const start = sample.timestamp.asSecs();
 

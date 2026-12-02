@@ -6,20 +6,21 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
+import { hooks } from "../../../net/src/internal.ts";
+import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync";
-import { Decoder as VideoDecoder } from "../video/decoder";
-import { Source as VideoSource } from "../video/source";
-import { stubSupport } from "../webcodecs.test-util";
-import type { Message, State, Terms } from "./render";
-import { AudioRingBuffer } from "./ring-buffer";
-import { Source } from "./source";
-import { Terminal } from "./terminal";
+import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
+import { Decoder as VideoDecoder } from "../video/decoder.ts";
+import { Source as VideoSource } from "../video/source.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import type { Message, State, Terms } from "./render.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
+import { Source } from "./source.ts";
+import { Terminal } from "./terminal.ts";
 
 // Bun cannot load the blob-URL worklet import.
 mock.module("./render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-const { Decoder } = await import("./decoder");
+const { Decoder } = await import("./decoder.ts");
 
 // Drain reactive work without advancing playback time.
 async function microtasks() {
@@ -1628,7 +1629,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		ring,
 		// The priority the publisher sees: the highest of the decoder's subscriptions to the track.
 		get priority() {
-			return track.subscription.peek()?.priority;
+			return track.subscription.peek()?.ranges?.[0]?.priority ?? 0;
 		},
 		get burst() {
 			return burst;
@@ -1666,7 +1667,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 					held.push(frame * FRAME);
 					if (held.length < burst) continue;
 					for (const timestamp of held) {
-						const group = track.createGroup(sequence++);
+						const group = hooks.createEmpty(track, sequence++);
 						group.writeFrame(legacyFrame(Duration.millis(timestamp)));
 						group.finish();
 					}

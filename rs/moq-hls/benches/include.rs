@@ -72,7 +72,7 @@ fn include(c: &mut Criterion) {
 				catalogs.push(publish_catalog(route.broadcast(), &root));
 				route.announce().unwrap();
 				publications.push(route);
-				let server = Server::new(origin.consume(), Default::default()).unwrap();
+				let server = Server::new(origin.consume(), Default::default());
 				let broadcaster = server.broadcaster("room/live").await.unwrap();
 				kio::clock::timeout(Duration::from_secs(5), async {
 					while broadcaster.master_playlist(None).matches("#EXT-X-STREAM-INF:").count() != count * renditions
@@ -94,7 +94,7 @@ fn include(c: &mut Criterion) {
 				b.iter(|| black_box(broadcaster.master_playlist(None)))
 			});
 			group.bench_function(BenchmarkId::new("lookup", &shape), |b| {
-				b.iter(|| black_box(runtime.block_on(server.respond(&route, None))))
+				b.iter(|| black_box(runtime.block_on(server.respond(&route, Default::default()))))
 			});
 			// Let cancelled driver tasks release their subscriptions before the next shape.
 			drop((server, broadcaster, _publications, _catalogs, _origin));

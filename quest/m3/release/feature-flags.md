@@ -58,20 +58,20 @@ judged, so this pass reads only the difference:
   - Large HTTP stacks a library embedder owns: moq-auth's `client`
     (reqwest) and `serve` (axum), moq-hls's and moq-webrtc's `server` (axum).
   - moq-crypto's `endpoint`, `cpu`, and `provider`: they keep moq-net out
-    of moq-quic's graph, a layering need rather than a trim. Corrected
+    of kuic's graph, a layering need rather than a trim. Corrected
     2026-11-16: `sign` left in
     [moq-dev/moq#8855](https://github.com/moq-dev/moq/pull/8855), and `e2ee`
     left with the crate move
     ([moq-dev/moq#8947](https://github.com/moq-dev/moq/pull/8947)).
-  - `serde` in moq-pattern and moq-crypto: an optional dependency, by
+  - `serde` in moq-crypto: an optional dependency, by
     ecosystem convention.
   - moq-video's `capture`: device I/O the bindings deliberately leave to the
     language wrappers, and its platform frameworks would bloat mobile builds.
   - moq-cli's `capture`, `play`, and `transcode`: [Ship capture and
     playback](/quest/m3/cli-packaging.md) owns them and the `full` set.
   - Test and harness hooks, off by default and never in a shipped build:
-    `fuzz` (moq-net, moq-mux, moq-quic, moq-rtmp, moq-sock, moq-uring),
-    `sim` (moq-quic, moq-tokio), `test-support` (moq-relay, moq-rtsp),
+    `fuzz` (moq-net, moq-mux, kuic, kuic-sock, moq-uring),
+    `sim` (kuic, moq-tokio), `test-support` (moq-relay, moq-rtsp),
     `testing` (moq-ffi), `test` (moq-shaper), `bench` (moq-json, moq-stats),
     `_manual` and `_probe` (moq-uring), and uniffi-bindgen's `cli`. Cross-crate
     tests and fuzz crates are separate packages, so a dev-dependency cannot

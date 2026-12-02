@@ -8,8 +8,8 @@
 //! producer per broadcast; the producer stores no identity. See the [crate docs](crate#layout) for
 //! what it writes.
 //!
-//! A producer started under a prefix that already holds objects resumes each track at the frame
-//! after its last stored one, and one under a prefix holding `.end` records nothing.
+//! A producer resumes each track after its last stored frame or declared group end. A prefix
+//! holding `.end` is already complete. The producer lists the prefix and reads only listed keys.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -39,7 +39,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use moq_net::broadcast::{Listed, TracksEvent};
 use moq_net::{StreamError, broadcast};
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
 use crate::layout::{self, End};
 use crate::path::push;
@@ -59,6 +59,16 @@ pub struct Config {
 	pub flush: Duration,
 	/// Prune old objects (a DVR), or keep everything when `None` (an archive).
 	pub dvr: Option<Dvr>,
+	/// The host guarantees this producer is the prefix's only writer, so `.info` and objects are
+	/// written with plain overwriting PUTs instead of create-only ones.
+	///
+	/// For stores without conditional create, such as Backblaze B2, which refuses
+	/// `If-None-Match: *`. The promise covers every other process, including an earlier run on the
+	/// same prefix: every PUT it issued must have settled, so use a fresh prefix when one's outcome
+	/// is unknown. It also needs a store that keeps keys differing only in case apart. A second
+	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
+	/// default.
+	pub exclusive: bool,
 }
 
 impl Default for Config {
@@ -67,6 +77,7 @@ impl Default for Config {
 			duration: Duration::from_secs(2),
 			flush: Duration::from_secs(4),
 			dvr: None,
+			exclusive: false,
 		}
 	}
 }
@@ -89,13 +100,27 @@ impl Config {
 		self.dvr = dvr.into();
 		self
 	}
+
+	/// Set [`exclusive`](Self::exclusive).
+	pub fn with_exclusive(mut self, exclusive: bool) -> Self {
+		self.exclusive = exclusive;
+		self
+	}
+
+	/// How `.info` and objects are written.
+	fn put_mode(&self) -> PutMode {
+		match self.exclusive {
+			true => PutMode::Overwrite,
+			false => PutMode::Create,
+		}
+	}
 }
 
 /// A DVR's pruning, for hosts without bucket lifecycle rules.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Dvr {
-	/// How long an object stays after a newer one of its track supersedes it.
+	/// How long an object stays after a newer media object in its track supersedes it.
 	pub window: Duration,
 	/// How much longer it stays, so readers that already listed it finish their GETs.
 	pub grace: Duration,

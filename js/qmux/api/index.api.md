@@ -21,11 +21,6 @@ export interface Config {
 	streamReceiveWindow?: bigint;
 }
 
-export interface KeepAlive {
-	hard: Duration;
-	soft: Duration;
-}
-
 export interface SendStream extends WritableStream<Uint8Array> {
 	getStats(): Promise<SendStreamStats>;
 	readonly reliableReset: boolean;
@@ -60,7 +55,7 @@ export class Session implements WebTransport {
 	}>;
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
 	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	keepAlive(config: KeepAlive): void;
+	get probes(): boolean;
 	get protocol(): string;
 	readonly ready: Promise<void>;
 	get reliability(): "reliable-only";

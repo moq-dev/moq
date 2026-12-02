@@ -3,7 +3,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 # Crates
 
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception); binaries never carry a `-cli` suffix.
-- `moq-quic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
+- `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 
@@ -19,5 +19,5 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 - Flushing, cutting, and expiry advance on `max(wall clock, pts)` through a timer (peer timestamps are untrusted and sparse tracks may stall).
 - Apply `#[non_exhaustive]` to returned event/item types (including struct variants) as well as extensible enums/configs.
 - Renamed flags/env vars stay as hidden args reported via `deprecated()` into `moq_tokio::cli::Deprecated` (failing startup naming the replacement).
-- Time-dependent async tests default to `#[kio::test]`. Use `#[tokio::test]` with `tokio::time::pause()` only when needing a real tokio runtime with no socket I/O racing a timer. Real-socket tests call `kio::clock::host_time()` (`just test` sets `KIO_DENY_HOST_TIMERS=1`) and assert lower bounds.
+- Time-dependent async tests use `#[kio::test]`, or `#[tokio::test]` with `tokio::time::pause()` only when they need a real tokio runtime and no socket I/O races a timer. Real-socket tests call `kio::clock::host_time()` (`just test` sets `KIO_DENY_HOST_TIMERS=1`) and assert lower bounds.
 - A SLOW nextest test is a bug to fix, not a threshold to raise. Local checks build host-only; nightly covers `just rs features` and Windows/macOS.

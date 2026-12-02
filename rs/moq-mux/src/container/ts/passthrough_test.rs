@@ -30,8 +30,6 @@ struct Object {
 struct Imported {
 	catalog: hang::catalog::Catalog<Ext>,
 	objects: Vec<Object>,
-	/// The start of each break marker: a group of one object with no bytes.
-	markers: Vec<u64>,
 	/// The runs between consecutive groups that the publisher did not declare skipped, where a
 	/// reader can't tell that no group lies.
 	holes: Vec<std::ops::Range<u64>>,
@@ -113,7 +111,6 @@ async fn import_onto(
 		.await?
 		.ordered();
 	let mut objects = Vec::new();
-	let mut markers = Vec::new();
 	let mut starts = Vec::new();
 	while let Some(mut group) = kio::clock::timeout(Duration::from_secs(1), track.next_group())
 		.await
@@ -121,11 +118,8 @@ async fn import_onto(
 	{
 		starts.push(group.start);
 		while let Some(frame) = group.read_frame().await? {
-			if frame.payload.is_empty() {
-				markers.push(group.start);
-				continue;
-			}
-			let frame = hang::container::Frame::decode(frame.payload)?;
+			assert!(!frame.payload.is_empty());
+			assert_eq!(frame.payload.len() % 188, 0);
 			objects.push(Object {
 				group: group.start,
 				micros: frame.timestamp.as_micros().unwrap() as u64,
@@ -142,7 +136,6 @@ async fn import_onto(
 	Ok(Imported {
 		catalog: catalog.snapshot(),
 		objects,
-		markers,
 		holes,
 	})
 }
@@ -550,7 +543,7 @@ async fn the_section_goes_with_the_importer() {
 		passthrough.decode(KYRION_H264).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "abort {abort}");
 		if abort {
-			passthrough.abort(moq_net::Error::Cancel);
+			passthrough.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		} else {
 			let passthrough = passthrough.finish().unwrap();
 			assert!(
@@ -584,11 +577,11 @@ async fn the_pcr_wrap_continues_the_timeline() {
 	assert!(imported.section().random_access, "a wrap is not a discontinuity");
 }
 
-/// A flagged jump forward starts a group behind a break marker, and the count carries on by the
+/// A flagged jump forward starts a group at the break, and the count carries on by the
 /// jump, so the timeline never steps back. The break is marked whether or not the splice is also a
 /// random access point, and only a group started by the break alone gives up random access.
 #[tokio::test(start_paused = true)]
-async fn a_flagged_jump_forward_starts_a_group_behind_a_break() {
+async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 	for random_access in [false, true] {
 		let mut mux = Mux::default();
 		program(&mut mux, 0x100);
@@ -615,20 +608,7 @@ async fn a_flagged_jump_forward_starts_a_group_behind_a_break() {
 		let after = groups[jump][0].micros;
 		assert!((11_959_000..11_960_000).contains(&before), "{before}");
 		assert!((29_999_000..30_000_000).contains(&after), "{after}");
-		// Starts are micros, like the objects' timestamps. The marker lies between the two groups,
-		// not below the last object it ends, and the publisher declared every other start between
-		// them skipped.
-		let [marker] = imported.markers[..] else {
-			panic!("one marker, random access {random_access}: {:?}", imported.markers);
-		};
-		assert!(
-			groups[jump - 1][0].group < marker && marker < groups[jump][0].group,
-			"a marker group between them declares the break, random access {random_access}"
-		);
-		assert!(
-			marker >= before,
-			"the marker ends the content before it: {marker} {before}"
-		);
+		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
 		assert_eq!(imported.section().random_access, random_access);
 	}
@@ -680,13 +660,6 @@ async fn an_import_shifts_onto_a_clock_already_in_use() {
 			"one offset for every object and its group"
 		);
 	}
-	let markers: Vec<i64> = shifted
-		.markers
-		.iter()
-		.zip(&verbatim.markers)
-		.map(|(shifted, verbatim)| *shifted as i64 - *verbatim as i64)
-		.collect();
-	assert_eq!(markers, [offset], "the break moves with the timeline");
 }
 
 /// The clock steps that are not elapsed time: back with or without the flag, and forward more
@@ -699,7 +672,7 @@ const SPLICES: [(&str, u64, bool); 3] = [
 
 /// A step that is not elapsed time, as a switch between two unlocked encoders makes, is spliced:
 /// the import carries on, the count resumes where the rate before the step puts it, and the next
-/// group starts behind a break marker, whether the step lands on a random access point or not.
+/// group starts at the break, whether the step lands on a random access point or not.
 #[tokio::test(start_paused = true)]
 async fn a_step_that_is_not_elapsed_time_is_spliced() {
 	for (name, to, flagged) in SPLICES {
@@ -740,13 +713,7 @@ async fn a_step_that_is_not_elapsed_time_is_spliced() {
 				(after + 1_150_000..after + 1_250_000).contains(&last),
 				"{case}: {after} {last}"
 			);
-			let [marker] = imported.markers[..] else {
-				panic!("{case}: one marker: {:?}", imported.markers);
-			};
-			assert!(
-				groups[jump - 1][0].group < marker && marker < groups[jump][0].group,
-				"{case}: a marker group between them declares the break"
-			);
+			assert!(groups[jump - 1][0].group < groups[jump][0].group, "{case}");
 			assert_eq!(imported.holes, [], "{case}");
 			assert_eq!(imported.section().random_access, !mid_gop, "{case}");
 		}
@@ -764,7 +731,6 @@ async fn an_unflagged_step_within_ten_seconds_is_elapsed_time() {
 	let data = mux.bytes();
 	let imported = import(&data, data.len(), None).await.unwrap();
 	assert_suffix(&data, &imported);
-	assert_eq!(imported.markers, Vec::<u64>::new());
 	let last = imported.objects.last().unwrap().micros;
 	assert!((21_150_000..21_200_000).contains(&last), "{last}");
 }
@@ -781,7 +747,14 @@ async fn a_lone_corrupt_pcr_splices_twice() {
 	let data = mux.bytes();
 	let imported = import(&data, data.len(), None).await.unwrap();
 	assert_suffix(&data, &imported);
-	assert_eq!(imported.markers.len(), 2, "{:?}", imported.markers);
+	for pcr in [40_000_000 * MS, 11_240 * MS] {
+		assert!(
+			imported
+				.groups()
+				.iter()
+				.any(|group| header(&group[0].payload).pcr == Some(pcr))
+		);
+	}
 	let micros: Vec<u64> = imported.objects.iter().map(|object| object.micros).collect();
 	assert!(micros.windows(2).all(|pair| pair[0] <= pair[1]), "{micros:?}");
 	let last = *micros.last().unwrap();
@@ -789,9 +762,9 @@ async fn a_lone_corrupt_pcr_splices_twice() {
 }
 
 /// A repeated PCR gives the interval before a step no rate, so the splice resumes on the last
-/// object's microsecond, where the marker sits: the group behind it still starts past it.
+/// object's microsecond: the group at the break still starts after the preceding object.
 #[tokio::test(start_paused = true)]
-async fn a_splice_after_a_repeated_pcr_starts_past_the_marker() {
+async fn a_splice_after_a_repeated_pcr_starts_a_new_group() {
 	let mut mux = Mux::default();
 	program(&mut mux, 0x100);
 	paced(&mut mux, 0x100, 10_000 * MS, 30, 10, 2);
@@ -803,9 +776,6 @@ async fn a_splice_after_a_repeated_pcr_starts_past_the_marker() {
 	let data = mux.bytes();
 	let imported = import(&data, data.len(), None).await.unwrap();
 	assert_suffix(&data, &imported);
-	let [marker] = imported.markers[..] else {
-		panic!("one marker: {:?}", imported.markers);
-	};
 	let groups = imported.groups();
 	let jump = groups
 		.iter()
@@ -813,7 +783,7 @@ async fn a_splice_after_a_repeated_pcr_starts_past_the_marker() {
 		.expect("the step starts a group");
 	let before = groups[jump - 1].last().unwrap().micros;
 	let after = groups[jump][0].micros;
-	assert!(groups[jump - 1][0].group < marker && marker < groups[jump][0].group);
+	assert!(groups[jump - 1][0].group < groups[jump][0].group);
 	assert!(before < after && after < before + 50_000, "{before} {after}");
 }
 
@@ -850,7 +820,6 @@ async fn a_retransmitted_break_declares_one_jump() {
 		.filter(|group| header(&group[0].payload).discontinuity)
 		.count();
 	assert_eq!(breaks, 1);
-	assert_eq!(imported.markers.len(), 1, "one marker for the one jump");
 	assert_suffix(&data, &imported);
 }
 
@@ -1022,6 +991,7 @@ async fn an_overriding_clock_paces_on_its_own_pcrs() {
 	}
 	let data = mux.bytes();
 	let imported = import(&data, data.len(), Some(0x1ee)).await.unwrap();
+	assert_eq!(imported.section().pcr_pid, Some(0x1ee));
 	for group in imported.groups() {
 		assert_eq!(header(&group[0].payload).pid, 0x1ee, "its own random access points");
 		for object in &group[1..] {

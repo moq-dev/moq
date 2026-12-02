@@ -4,7 +4,7 @@ import * as z from "zod/mini";
 
 /** Zod schema for a track's wire packaging. Accepts known values or any future string. */
 export const PackagingSchema = z.union([
-	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts"]),
+	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts", "mpeg2ts"]),
 	z.string(),
 ]);
 
@@ -27,6 +27,18 @@ const trackShape = {
 	/** The track's absolute namespace; absent inherits the catalog's namespace. */
 	namespace: z.optional(z.string()),
 	packaging: PackagingSchema,
+	/** MPEG-2 TS carriage mode. */
+	mpeg2tsMode: z.optional(z.string()),
+	/** MPEG-2 TS source packet size in bytes. */
+	mpeg2tsPacketSize: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** MPEG-2 TS program number, or the reference program of a multiplex. */
+	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** PID carrying the reference program clock. */
+	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
+	/** Whether every group's first object contains a random access point. */
+	mpeg2tsRandomAccess: z.optional(z.boolean()),
+	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
+	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
 	// draft-00 marks isLive required but omits it on mediatimeline/eventtimeline
 	// tracks, so accept its absence rather than reject the whole catalog.
 	isLive: z.optional(z.boolean()),
@@ -126,7 +138,33 @@ const WireCatalogSchema = z.object({
 	initDataList: z.optional(z.array(InitDataSchema)),
 });
 
-/** Serialize a catalog to its JSON wire representation (draft-01). */
+// Mirrors `moq-msf`: the most serialized catalog bytes, and the most initData bytes summed across
+// resolved tracks, that `decode` accepts and `encode` emits.
+const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
+
+// The bytes `TextEncoder` writes for `value`, counted like Rust's `str::len` without allocating.
+function utf8Length(value: string): number {
+	let bytes = 0;
+	for (let i = 0; i < value.length; i++) {
+		const unit = value.charCodeAt(i);
+		if (unit < 0x80) bytes += 1;
+		else if (unit < 0x800) bytes += 2;
+		else if (unit >= 0xd800 && unit < 0xdc00 && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+			// A surrogate pair: one four-byte character.
+			bytes += 4;
+			i++;
+		} else {
+			// The rest of the BMP, and a lone surrogate, which `TextEncoder` writes as U+FFFD.
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
+/**
+ * Serialize a catalog to its JSON wire representation (draft-01).
+ * Throws if the catalog fails `CatalogSchema`, or exceeds either 32 MiB limit `decode` enforces.
+ */
 export function encode(catalog: Catalog): Uint8Array {
 	// Refuse what `decode` would reject, so a publisher fails here instead of its subscribers.
 	CatalogSchema.parse(catalog);
@@ -134,21 +172,27 @@ export function encode(catalog: Catalog): Uint8Array {
 	// Hoist inline init payloads into a shared, deduplicated initDataList and
 	// reference each from its track via initRef (the draft-01 wire shape).
 	const initDataList: z.infer<typeof InitDataSchema>[] = [];
-	const ids = new Map<string, string>();
+	// payload -> its entry and UTF-8 size, measured once however many tracks share it.
+	const entries = new Map<string, { id: string; bytes: number }>();
+	let resolved = 0;
 
 	const tracks = catalog.tracks.map((track) => {
 		const { initData, ...rest } = track;
 		const wireTrack = { ...rest, isLive: rest.isLive ?? false };
 		if (initData === undefined) return wireTrack;
 
-		let id = ids.get(initData);
-		if (id === undefined) {
-			id = `init${initDataList.length}`;
-			initDataList.push({ id, type: "inline", data: initData });
-			ids.set(initData, id);
+		let entry = entries.get(initData);
+		if (entry === undefined) {
+			entry = { id: `init${initDataList.length}`, bytes: utf8Length(initData) };
+			initDataList.push({ id: entry.id, type: "inline", data: initData });
+			entries.set(initData, entry);
 		}
-		return { ...wireTrack, initRef: id };
+		resolved += entry.bytes;
+		return { ...wireTrack, initRef: entry.id };
 	});
+	if (resolved > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+	}
 
 	// Null prototype: a `__proto__` member of the extension must land as an own property.
 	// Assigning it to an ordinary object would invoke the prototype setter instead, dropping
@@ -166,11 +210,22 @@ export function encode(catalog: Catalog): Uint8Array {
 		wire[name] = value;
 	}
 
-	return new TextEncoder().encode(JSON.stringify(wire));
+	const raw = new TextEncoder().encode(JSON.stringify(wire));
+	if (raw.byteLength > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
+	}
+	return raw;
 }
 
-/** Parse and validate a catalog from its JSON wire representation. Throws if invalid. */
+/**
+ * Parse and validate a catalog from its JSON wire representation.
+ * Throws if invalid, over 32 MiB, or resolving to over 32 MiB of initData summed across tracks.
+ */
 export function decode(raw: Uint8Array): Catalog {
+	// A catalog is peer input: refuse an oversized one before parsing any of it.
+	if (raw.byteLength > MAX_CATALOG_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
+	}
 	const root = new Json.Stream.Decoder().decode(raw);
 	const wire = WireCatalogSchema.parse(root);
 
@@ -186,9 +241,28 @@ export function decode(raw: Uint8Array): Catalog {
 	// of tracks rather than tracks x entries. A repeated id is refused: readers
 	// that kept different entries would disagree on a track's init bytes.
 	const byId = new Map<string, z.infer<typeof InitDataSchema>>();
+	// Each entry's UTF-8 size, measured once so tracks sharing it cost nothing more to count.
+	const entryBytes = new Map<string, number>();
 	for (const entry of wire.initDataList ?? []) {
 		if (byId.has(entry.id)) throw new Error(`MSF catalog has duplicate initData id "${entry.id}"`);
 		byId.set(entry.id, entry);
+		entryBytes.set(entry.id, utf8Length(entry.data));
+	}
+
+	// Bound the initData callers see summed across tracks, as `moq-msf` does: a caller that
+	// decodes each track's payload must not multiply one shared entry past the limit. A track's
+	// inline data counts once even when it also carries a matching initRef. Checked before
+	// resolving, so an oversized catalog fails here rather than on a later missing reference.
+	let resolved = 0;
+	for (const track of wire.tracks ?? []) {
+		if (track.initData !== undefined) {
+			resolved += utf8Length(track.initData);
+		} else if (track.initRef !== undefined) {
+			resolved += entryBytes.get(track.initRef) ?? 0;
+		}
+		if (resolved > MAX_CATALOG_BYTES) {
+			throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+		}
 	}
 
 	const tracks = (wire.tracks ?? []).map(({ initRef, ...track }) => {

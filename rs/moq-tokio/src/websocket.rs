@@ -78,11 +78,6 @@ pub enum Error {
 	/// The qmux handshake failed while accepting an incoming connection.
 	#[error("WebSocket accept failed: {0}")]
 	Accept(String),
-
-	/// [`Config::idle_timeout`] is under a millisecond, QMux's unit, or past what its
-	/// millisecond varint can carry.
-	#[error("WebSocket idle timeout must be from 1ms to under 2^62 milliseconds")]
-	IdleTimeoutRange,
 }
 
 impl crate::failover::Aggregate for Error {
@@ -121,13 +116,13 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Options {
 	pub(crate) url: Url,
 	pub(crate) server: moq_net::Server,
-	pub(crate) active: moq_net::server::Admitted,
+	pub(crate) active: kuic_sock::admission::Admitted,
 	/// The addresses and negotiated subprotocol captured before the upgrade.
 	pub link: crate::server::Link,
 	/// The verified TLS peer, when the HTTP server requested a certificate.
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// The socket measurements captured before the HTTP server erased its descriptor.
-	pub socket_stats: Option<qmux::SharedSocketStats>,
+	pub socket: Option<SocketStats>,
 	/// The `[quic]` windows and stream count the session starts with, until
 	/// [`crate::server::Request::with_quic_limits`] widens it. Defaults to the `[quic]`
 	/// defaults, so a server passes its own resolved section.
@@ -136,16 +131,48 @@ pub struct Options {
 
 impl Options {
 	/// Carry an accepted connection's guard, URL, and MoQ policy through its upgrade.
-	pub fn new(url: Url, server: moq_net::Server, active: moq_net::server::Admitted) -> Self {
+	pub fn new(url: Url, server: moq_net::Server, active: kuic_sock::admission::Admitted) -> Self {
 		Self {
 			url,
 			server,
 			active,
 			link: Default::default(),
 			identity: None,
-			socket_stats: None,
+			socket: None,
 			quic: Default::default(),
 		}
+	}
+}
+
+/// The kernel's view of the TCP connection an HTTP request arrived on, for [`Options::socket`].
+///
+/// An HTTP upgrade hands over a type-erased stream with no socket left to read, so a
+/// session would report no RTT until its own `QX_PING` completes a round trip. Capture
+/// this at accept time, before TLS and the HTTP server take the socket.
+#[derive(Clone)]
+pub struct SocketStats(qmux::SharedSocketStats);
+
+impl SocketStats {
+	/// Capture `stream`'s statistics, or `None` where this platform exposes none or the
+	/// read fails.
+	pub fn new(stream: &tokio::net::TcpStream) -> Option<Self> {
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		{
+			qmux::TcpStats::new(stream)
+				.ok()
+				.map(|stats| Self(std::sync::Arc::new(stats)))
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+		{
+			let _ = stream;
+			None
+		}
+	}
+}
+
+impl std::fmt::Debug for SocketStats {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("SocketStats").finish_non_exhaustive()
 	}
 }
 
@@ -162,14 +189,10 @@ where
 {
 	crate::runtime::scope(async move {
 		let deadline = options.server.deadline(kio::clock::now());
-		// A vanished peer sends no FIN. Ping and timeout bound the same stale-session
-		// lifetime that QUIC's idle timeout bounds on the native path.
 		// The subprotocol names the QMux version; an upgrade without one has no wire format.
 		let alpn = options.link.alpn.as_deref().unwrap_or_default();
-		let mut upgraded = qmux::ws::Upgraded::new(io, alpn)
-			.with_keep_alive(qmux::ws::KeepAlive::default())
-			.with_session_config(crate::qmux_config(&options.quic));
-		if let Some(stats) = &options.socket_stats {
+		let mut upgraded = qmux::ws::Upgraded::new(io, alpn).with_session_config(crate::qmux_config(&options.quic));
+		if let Some(SocketStats(stats)) = &options.socket {
 			upgraded = upgraded.with_socket_stats(stats.clone());
 		}
 		// The deadline covers QMux establishment too, which waits for the peer's parameters.
@@ -293,7 +316,6 @@ pub struct Config {
 
 	/// Head start given to the QUIC dial before the WebSocket fallback joins the
 	/// race. Defaults to 200ms, and drops to zero for a server WebSocket already won.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-websocket-delay",
 		long = "connect-websocket-delay",
@@ -302,19 +324,6 @@ pub struct Config {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub delay: Option<crate::cli::Duration>,
-
-	/// How long a dialed session may go without a frame before it closes, like
-	/// `quic.idle_timeout`. Defaults to 30s, and a quiet session pings every sixth of it.
-	/// `None` uses the default; zero turns it off, for a server whose own is off too, so a
-	/// quiet session sends nothing and a dead link surfaces only as the WebSocket closing.
-	#[usage(
-		name = "connect-websocket-idle-timeout",
-		long = "connect-websocket-idle-timeout",
-		env = "MOQ_CONNECT_WEBSOCKET_IDLE_TIMEOUT",
-		setting = "connect.websocket.idle_timeout"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub idle_timeout: Option<crate::cli::Duration>,
 
 	/// The released `MOQ_CLIENT_WEBSOCKET_*` env vars, named by [`Config::deprecated`].
 	#[usage(flatten)]
@@ -353,10 +362,6 @@ pub(crate) struct Legacy {
 /// The QUIC head start when `--connect-websocket-delay` is unset.
 const DEFAULT_DELAY: time::Duration = time::Duration::from_millis(200);
 
-/// The session idle timeout when `--connect-websocket-idle-timeout` is unset, matching
-/// `@moq/net`'s and qmux's.
-const DEFAULT_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(30);
-
 impl Config {
 	/// The released spellings in use, each paired with what replaced it. Reached
 	/// through [`crate::connect::Config::deprecated`].
@@ -379,25 +384,11 @@ impl Config {
 		found
 	}
 
-	/// Reject an idle timeout QMux can't carry. Called when the client is built.
-	pub(crate) fn validate(&self) -> Result<()> {
-		const MAX_MILLIS: u128 = (1 << 62) - 1;
-		match self.resolve().idle_timeout {
-			Some(timeout) if timeout < time::Duration::from_millis(1) || timeout.as_millis() > MAX_MILLIS => {
-				Err(Error::IdleTimeoutRange)
-			}
-			_ => Ok(()),
-		}
-	}
-
 	/// The fallback knobs with defaults applied, ready to run the race with.
 	pub fn resolve(&self) -> Resolved {
 		Resolved {
 			enabled: self.enabled.unwrap_or(true),
 			delay: self.delay.map(Into::into).unwrap_or(DEFAULT_DELAY),
-			// A configured zero turns the idle timeout off.
-			idle_timeout: Some(self.idle_timeout.map(Into::into).unwrap_or(DEFAULT_IDLE_TIMEOUT))
-				.filter(|timeout: &time::Duration| !timeout.is_zero()),
 		}
 	}
 }
@@ -413,33 +404,6 @@ pub struct Resolved {
 	pub enabled: bool,
 	/// The head start a QUIC dial gets before the fallback joins the race.
 	pub delay: time::Duration,
-	/// How long a dialed session may go without a frame, or `None` to never time out.
-	pub idle_timeout: Option<time::Duration>,
-}
-
-impl Resolved {
-	/// `session` with this idle timeout applied to both layers that enforce one: QMux's,
-	/// which only drafts 01 and later negotiate, and the WebSocket Ping keep-alive, which
-	/// covers `qmux-00` too. Off turns off both, and QMux's RTT probe, so a quiet session
-	/// sends nothing; it then reports no RTT.
-	fn session(&self, session: &qmux::Config) -> Session {
-		let mut config = session.clone();
-		config.idle_timeout = self.idle_timeout;
-		if self.idle_timeout.is_none() {
-			config.rtt_interval = None;
-		}
-		// A sixth keeps the 5s ping against the 30s default.
-		let keep_alive = self
-			.idle_timeout
-			.map(|timeout| qmux::ws::KeepAlive::new(timeout / 6, timeout));
-		Session { config, keep_alive }
-	}
-}
-
-/// What a dialed session runs with, from [`Resolved::session`].
-struct Session {
-	config: qmux::Config,
-	keep_alive: Option<qmux::ws::KeepAlive>,
 }
 
 /// The fallback arm of the QUIC-vs-WebSocket race.
@@ -463,9 +427,25 @@ pub(crate) async fn race_handle(
 		_ => return None,
 	}
 
-	let res = connect(config, tls, tls_host_name, addr, alpns, session).await;
-	if let Err(err) = &res {
-		tracing::warn!(%err, "WebSocket connection failed");
+	// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
+	// unless we've already had to fall back to WebSockets for this server.
+	let key = match won_key(url) {
+		Ok(key) => key,
+		Err(err) => return Some(Err(err)),
+	};
+	let delay = config.resolve().delay;
+	if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) {
+		kio::clock::sleep(delay).await;
+		tracing::debug!(peer = %crate::connect::Endpoint(url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
+	}
+
+	let res = connect(config, tls, tls_host_name, addr.clone(), alpns, session).await;
+	match &res {
+		Ok(_) => {
+			tracing::warn!(peer = %crate::connect::Endpoint(url), "using WebSocket fallback");
+			WEBSOCKET_WON.lock().unwrap().insert(key);
+		}
+		Err(err) => tracing::warn!(%err, "WebSocket connection failed"),
 	}
 	Some(res)
 }
@@ -483,7 +463,6 @@ pub(crate) async fn connect(
 	if !resolved.enabled {
 		return Err(Error::Disabled);
 	}
-	let session = &resolved.session(session);
 
 	// Convert URL scheme: http:// -> ws://, https:// -> wss://
 	// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
@@ -501,8 +480,7 @@ pub(crate) async fn connect(
 		_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 	};
 
-	let key = won_key(&url)?;
-	let (host, port) = key.clone();
+	let (host, port) = won_key(&url)?;
 
 	// A secure dial presents this name on every attempt; the override was checked when the client was built.
 	if needs_tls && tls_host_name.is_none() {
@@ -511,17 +489,6 @@ pub(crate) async fn connect(
 			Some(url::Host::Ipv6(ip)) => crate::tls::server_name(&ip.to_string())?,
 			_ => crate::tls::server_name(&host)?,
 		}
-	}
-
-	// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
-	// unless we've already had to fall back to WebSockets for this server.
-	// TODO if let chain
-	match resolved.delay {
-		delay if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) => {
-			kio::clock::sleep(delay).await;
-			tracing::debug!(peer = %crate::connect::Endpoint(&url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
-		}
-		_ => {}
 	}
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via WebSocket");
@@ -554,23 +521,16 @@ pub(crate) async fn connect(
 			// `qmux-00`) by default so we still interop with relays that only know a
 			// wire-format version.
 			// The existing TLS config (which respects tls-disable-verify) for secure connections.
-			let mut client = qmux::ws::Client::new()
+			qmux::ws::Client::new()
 				.with_protocols(alpns.iter().map(|&a| (a, qmux_versions_for(a))))
 				.with_tls(Arc::new(tls.clone()))
-				.with_session_config(session.config.clone());
-			if let Some(keep_alive) = session.keep_alive {
-				client = client.with_keep_alive(keep_alive);
-			}
-			client
+				.with_session_config(session.clone())
 				.connect(url.as_str())
 				.await
 				.map(crate::spawn_qmux)
 				.map_err(Error::connect)?
 		}
 	};
-
-	tracing::warn!(peer = %crate::connect::Endpoint(&url), "using WebSocket fallback");
-	WEBSOCKET_WON.lock().unwrap().insert(key);
 
 	Ok(session)
 }
@@ -583,7 +543,7 @@ async fn connect_tls_override(
 	stream: tokio::net::TcpStream,
 	stats: Option<qmux::SharedSocketStats>,
 	alpns: &[&str],
-	session: &Session,
+	session: &qmux::Config,
 ) -> Result<qmux::Session> {
 	let mut request = url
 		.as_str()
@@ -605,10 +565,7 @@ async fn connect_tls_override(
 		.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
 	let negotiated = upgrade(&mut stream, &request).await?;
 
-	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.config.clone());
-	if let Some(keep_alive) = session.keep_alive {
-		upgraded = upgraded.with_keep_alive(keep_alive);
-	}
+	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.clone());
 	if let Some(stats) = stats {
 		upgraded = upgraded.with_socket_stats(stats);
 	}
@@ -833,17 +790,14 @@ impl Listener {
 	}
 
 	/// Accept the next connection, performing the WebSocket upgrade and qmux handshake.
-	///
-	/// A failed `accept(2)` is handled here rather than yielded: it is classified,
-	/// counted, logged, and paced by [`accept_health`](Self::accept_health), then
-	/// retried, because the caller has no better answer than to ask again. A
-	/// per-connection upgrade failure is still returned as an error.
-	pub async fn accept(&self) -> Result<qmux::Session> {
+	#[cfg(test)]
+	pub(crate) async fn accept(&self) -> Result<qmux::Session> {
 		crate::runtime::scope(async move { self.accept_with_url().await.map(|(session, _, _)| session) }).await
 	}
 
 	/// Accept the next connection and retain the WebSocket request URL, the chosen
 	/// sub-protocol, and the peer's address.
+	#[cfg(test)]
 	pub(crate) async fn accept_with_url(&self) -> Result<(qmux::Session, Url, Accepted)> {
 		self.accept_pending().await.await
 	}
@@ -912,9 +866,7 @@ impl Listener {
 				.unwrap()
 				.take()
 				.expect("successful upgrade selected a protocol");
-			let mut upgraded = qmux::ws::Upgraded::new(stream, &protocol)
-				.with_keep_alive(qmux::ws::KeepAlive::default())
-				.with_session_config(session);
+			let mut upgraded = qmux::ws::Upgraded::new(stream, &protocol).with_session_config(session);
 			if let Some(stats) = stats {
 				upgraded = upgraded.with_socket_stats(stats);
 			}
@@ -1015,6 +967,23 @@ mod tests {
 		assert_eq!(select_subprotocol(&["webtransport"], &supported), None);
 	}
 
+	/// The kernel measured a connected socket during its handshake, so its RTT is readable
+	/// from the capture, which is what lets the Probe capability be decided at SETUP.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[tokio::test]
+	async fn captured_socket_reports_rtt_immediately() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+			.await
+			.unwrap();
+		let (accepted, _) = listener.accept().await.unwrap();
+		let SocketStats(stats) = SocketStats::new(&accepted).expect("captured");
+		assert!(
+			stats.rtt().is_some(),
+			"a connected TCP socket must report an RTT immediately"
+		);
+	}
+
 	/// A client offering no subprotocol names no QMux version, so the upgrade is refused
 	/// rather than falling back to the retired `webtransport` wire format.
 	#[tokio::test]
@@ -1087,7 +1056,7 @@ mod tests {
 		let expected_sni = name.parse::<net::IpAddr>().is_err().then_some(name);
 
 		let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new([name.to_string()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
@@ -1095,10 +1064,8 @@ mod tests {
 		})()
 		.unwrap();
 		let cert = CertificateDer::from(cert);
-		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-			signing_key.to_pkcs8().secret_pkcs8_der().to_vec(),
-		));
-		let provider = crate::crypto::provider().unwrap();
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+		let provider = crate::crypto::provider();
 		let server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
 			.with_safe_default_protocol_versions()
 			.unwrap()
@@ -1206,10 +1173,10 @@ mod tests {
 			stream_receive_window: Some(256 * 1024),
 			..Default::default()
 		};
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1220,9 +1187,9 @@ mod tests {
 		tokio::spawn(driver);
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
 		let client = tokio::spawn(async move {
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await?;
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await?;
+			moq_net::clock::run(driver).await;
 			moq_net::Result::Ok(())
 		});
 
@@ -1285,10 +1252,10 @@ mod tests {
 
 		let alpn = supported_subprotocols(moq_net::ALPNS).remove(0);
 		let (server_ws, client_ws) = tokio::io::duplex(1 << 20);
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let mut options = Options::new(
 			"ws://localhost/room".parse().unwrap(),
-			moq_net::Server::new().with_versions(moq_net::Versions::all()),
+			moq_net::Server::new().with_versions(moq_net::Versions::default()),
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
@@ -1297,9 +1264,9 @@ mod tests {
 		let client = tokio::spawn(async move {
 			let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
 			tokio::spawn(driver);
-			let client = moq_net::Client::new().with_versions(moq_net::Versions::all());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await.unwrap();
-			moq_net::time::run(driver).await;
+			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await.unwrap();
+			moq_net::clock::run(driver).await;
 		});
 
 		let worker = tokio::task::LocalSet::new();
@@ -1478,13 +1445,9 @@ mod legacy_tests {
 		assert!(!resolved.enabled);
 		assert_eq!(resolved.delay, time::Duration::from_secs(2));
 
-		let config = parse(&["--connect-websocket-idle-timeout", "0s"]);
-		assert_eq!(config.resolve().idle_timeout, None);
-
 		// Neither given: the parser resolves to the typed defaults.
 		let config = parse(&[]);
 		assert_eq!(config.resolve().delay, DEFAULT_DELAY);
-		assert_eq!(config.resolve().idle_timeout, Some(DEFAULT_IDLE_TIMEOUT));
 	}
 }
 
@@ -1512,7 +1475,7 @@ mod timeout_tests {
 	#[tokio::test(start_paused = true)]
 	async fn silent_qmux_peer_is_refused_at_the_deadline() {
 		const ALPN: &str = "qmux-01.moq-lite-06";
-		let admission = moq_net::server::Admission::default();
+		let admission = kuic_sock::admission::Admission::default();
 		let timeout = time::Duration::from_secs(1);
 		let mut options = Options::new(
 			"ws://localhost/".parse().unwrap(),
@@ -1536,7 +1499,7 @@ mod timeout_tests {
 		const ALPN: &str = "qmux-01.moq-lite-06";
 		let short = time::Duration::from_secs(1);
 		for (timeout, expires) in [(Some(short), true), (None, false)] {
-			let admission = moq_net::server::Admission::default();
+			let admission = kuic_sock::admission::Admission::default();
 			let mut options = Options::new(
 				"ws://localhost/".parse().unwrap(),
 				moq_net::Server::new().with_timeout(timeout),
@@ -1594,9 +1557,9 @@ mod idle_timeout_tests {
 		value
 	}
 
-	/// The `max_idle_timeout` a dial with `config` advertises, read off the wire: its first
+	/// The `max_idle_timeout` a dial under `quic` advertises, read off the wire: its first
 	/// QMux record leads with `QX_TRANSPORT_PARAMETERS`, absent meaning zero (off).
-	async fn advertised(config: Config) -> u64 {
+	async fn advertised(quic: crate::quic::Config) -> u64 {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
 		let server = tokio::spawn(async move {
@@ -1650,67 +1613,57 @@ mod idle_timeout_tests {
 
 		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
 		let tls = crate::tls::Connect::default().build().unwrap();
+		let config = Config {
+			delay: Some(time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		let session = crate::qmux_config(&quic.resolve());
 		let client = tokio::spawn(async move {
-			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
+			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &session).await;
 		});
 		let advertised = server.await.unwrap();
 		client.abort();
 		advertised
 	}
 
-	/// The dial carries `idle_timeout` into QMux: unset is the 30s default, and zero is off.
+	/// A direct dial names its transport, so it skips the head start a race gives QUIC.
+	#[tokio::test]
+	async fn a_direct_dial_skips_the_head_start() {
+		kio::clock::host_time(); // real sockets over loopback
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let config = Config {
+			delay: Some(time::Duration::from_secs(60).into()),
+			..Default::default()
+		};
+		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
+		let tls = crate::tls::Connect::default().build().unwrap();
+		let client = tokio::spawn(async move {
+			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
+		});
+		kio::clock::timeout(time::Duration::from_secs(5), listener.accept())
+			.await
+			.expect("the dial waited out the head start")
+			.unwrap();
+		client.abort();
+	}
+
+	/// The dial carries `quic.idle_timeout` into QMux: unset is QMux's own 30s default, and
+	/// `none` is off.
 	#[tokio::test]
 	async fn the_idle_timeout_reaches_the_wire() {
 		kio::clock::host_time(); // real sockets over loopback
-		let delay = Some(time::Duration::ZERO.into());
-		assert_eq!(
-			advertised(Config {
-				delay,
-				..Default::default()
-			})
-			.await,
-			30_000
-		);
-		let idle_timeout = Some(time::Duration::from_secs(12).into());
-		assert_eq!(
-			advertised(Config {
-				delay,
-				idle_timeout,
-				..Default::default()
-			})
-			.await,
-			12_000
-		);
-		let idle_timeout = Some(time::Duration::ZERO.into());
-		assert_eq!(
-			advertised(Config {
-				delay,
-				idle_timeout,
-				..Default::default()
-			})
-			.await,
-			0
-		);
-	}
-
-	/// The WebSocket Ping keep-alive follows the idle timeout, so turning it off leaves a
-	/// quiet session silent.
-	#[test]
-	fn the_keep_alive_follows_the_idle_timeout() {
-		let session = crate::qmux_default();
-		let keep_alive = Config::default().resolve().session(&session).keep_alive.unwrap();
-		assert_eq!(
-			(keep_alive.interval, keep_alive.timeout),
-			(time::Duration::from_secs(5), time::Duration::from_secs(30))
-		);
-
-		let off = Config {
-			idle_timeout: Some(time::Duration::ZERO.into()),
+		assert_eq!(advertised(crate::quic::Config::default()).await, 30_000);
+		let quic = crate::quic::Config {
+			idle_timeout: Some(time::Duration::from_secs(12).into()),
 			..Default::default()
 		};
-		let session = off.resolve().session(&session);
-		assert_eq!(session.config.idle_timeout, None);
-		assert!(session.keep_alive.is_none());
+		assert_eq!(advertised(quic).await, 12_000);
+		let quic = crate::quic::Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		assert_eq!(advertised(quic).await, 0);
 	}
 
 	/// IO that counts the bytes written through it.
@@ -1750,22 +1703,18 @@ mod idle_timeout_tests {
 		}
 	}
 
-	/// Bytes a dialed session with `config` sends over two quiet minutes, against a server
-	/// whose own idle timeout and probes are off.
-	async fn quiet_bytes(config: Config) -> usize {
-		const ALPN: &str = "qmux-02.moq-lite-06";
-		let session = config.resolve().session(&crate::qmux_default());
+	/// Bytes a dialed session under `quic` sends over two quiet minutes, against a server whose
+	/// own idle timeout and probes are off.
+	async fn quiet_bytes(quic: crate::quic::Config, alpn: &str) -> usize {
 		let (client_io, server_io) = tokio::io::duplex(1 << 16);
 		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-		let mut client =
-			qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), ALPN).with_session_config(session.config);
-		if let Some(keep_alive) = session.keep_alive {
-			client = client.with_keep_alive(keep_alive);
-		}
-		let mut quiet = crate::qmux_default();
-		quiet.idle_timeout = None;
-		quiet.rtt_interval = None;
-		let server = qmux::ws::Upgraded::new(server_io, ALPN).with_session_config(quiet);
+		let client = qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), alpn)
+			.with_session_config(crate::qmux_config(&quic.resolve()));
+		let off = crate::quic::Config {
+			idle_timeout: Some(crate::cli::Bound::NONE),
+			..Default::default()
+		};
+		let server = qmux::ws::Upgraded::new(server_io, alpn).with_session_config(crate::qmux_config(&off.resolve()));
 		let (client, server) = tokio::join!(client.connect(), server.accept());
 		let (_client, client_driver) = client.unwrap();
 		let (_server, server_driver) = server.unwrap();
@@ -1782,31 +1731,17 @@ mod idle_timeout_tests {
 		sent.load(std::sync::atomic::Ordering::Relaxed) - before
 	}
 
-	/// With the idle timeout off, a quiet session sends nothing at all: no QMux keep-alive,
-	/// RTT probe, or WebSocket Ping. The default keeps pinging.
+	/// With the idle timeout off on both ends and no PING interval, a quiet session sends nothing at all, on every
+	/// QMux version: no QX_PING, RTT probe, or WebSocket Ping. The default keeps probing.
 	#[tokio::test(start_paused = true)]
 	async fn an_idle_timeout_off_leaves_a_quiet_session_silent() {
-		assert!(quiet_bytes(Config::default()).await > 0);
-		let off = Config {
-			idle_timeout: Some(time::Duration::ZERO.into()),
-			..Default::default()
-		};
-		assert_eq!(quiet_bytes(off).await, 0);
-	}
-
-	#[test]
-	fn an_idle_timeout_qmux_cannot_carry_is_refused() {
-		for timeout in [time::Duration::from_micros(999), time::Duration::from_millis(1 << 62)] {
-			let config = Config {
-				idle_timeout: Some(timeout.into()),
+		for alpn in ["qmux-02.moq-lite-06", "qmux-00.moq-lite-06"] {
+			assert!(quiet_bytes(crate::quic::Config::default(), alpn).await > 0, "{alpn}");
+			let off = crate::quic::Config {
+				idle_timeout: Some(crate::cli::Bound::NONE),
 				..Default::default()
 			};
-			assert!(matches!(config.validate(), Err(Error::IdleTimeoutRange)));
+			assert_eq!(quiet_bytes(off, alpn).await, 0, "{alpn}");
 		}
-		let config = Config {
-			idle_timeout: Some(time::Duration::from_millis(1).into()),
-			..Default::default()
-		};
-		assert!(config.validate().is_ok());
 	}
 }

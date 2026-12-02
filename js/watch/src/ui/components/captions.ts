@@ -1,8 +1,8 @@
 import type { Catalog } from "@moq/hang";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
-import type MoqWatch from "../../element";
-import { check, icon } from "../icons";
+import * as DOM from "@moq/ui/dom";
+import type MoqWatch from "../../element.ts";
+import { check, icon } from "../icons.ts";
 
 // A readable label for a caption rendition: prefer its label, then a language + role, then the name.
 function label(name: string, config: Catalog.TextConfig): string {

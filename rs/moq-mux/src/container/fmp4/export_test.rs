@@ -4,6 +4,8 @@ use std::future::Future;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use crate::container::test_util::Lazy;
+
 use bytes::{Bytes, BytesMut};
 use mp4_atom::{DecodeMaybe, Encode};
 
@@ -1092,7 +1094,7 @@ fn a_long_gop_does_not_cost_a_stack_frame_per_sample() {
 }
 
 /// A live A/V broadcast: one Legacy Opus track beside the H.264 one.
-fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Container>) {
+fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Wire>) {
 	use hang::catalog::{AudioCodec, AudioConfig, Container};
 
 	let mut live = Live::avc3();
@@ -1371,6 +1373,7 @@ fn annexb_frame(timestamp_us: u64, nals: &[&[u8]]) -> crate::container::Frame {
 	}
 	crate::container::Frame {
 		timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe: true,
 		duration: None,
@@ -1452,7 +1455,7 @@ async fn video_cut_preserves_the_exact_duration_without_a_successor() {
 const OPUS: &[u8] = &[0x08, 0xaa, 0xbb, 0xcc];
 
 /// Write `count` 20 ms Opus packets from `start_us`, in 100 ms groups.
-fn write_audio(audio: &mut crate::container::Producer<crate::catalog::hang::Container>, start_us: u64, count: u64) {
+fn write_audio(audio: &mut crate::container::Producer<crate::catalog::hang::Wire>, start_us: u64, count: u64) {
 	for i in 0..count {
 		audio.write(raw_frame(start_us + i * 20_000, OPUS, i % 5 == 0)).unwrap();
 	}
@@ -1577,7 +1580,7 @@ async fn returning_rendition_keeps_its_track_id() {
 }
 
 /// Add an Opus rendition to `live`, returning its producer and name.
-fn add_opus(live: &mut Live) -> (crate::container::Producer<crate::catalog::hang::Container>, String) {
+fn add_opus(live: &mut Live) -> (crate::container::Producer<crate::catalog::hang::Wire>, String) {
 	use hang::catalog::{AudioCodec, AudioConfig, Container};
 
 	let audio = live.add_track(".opus", |catalog, name| {
@@ -2451,6 +2454,7 @@ async fn hevc_main10_is_described_from_its_sps() {
 	live.track
 		.write(crate::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
 			payload: keyframe.freeze(),
 			keyframe: true,
 			duration: None,
@@ -2509,6 +2513,7 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 	let source = 3_600_000_000;
 	let sample = |micros: u64, keyframe: bool| crate::container::Frame {
 		timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+		decode: None,
 		payload: Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
 		keyframe,
 		duration: Some(moq_net::Timestamp::from_micros(33_000).unwrap()),
@@ -2526,9 +2531,7 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 	};
 	let fragment = super::encode_fragment(info, &samples).unwrap();
 
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(10_000).unwrap())
-		.unwrap();
+	let mut group = Lazy::new(&track);
 	group
 		.write_frame(moq_net::Timestamp::from_secs(10).unwrap(), fragment)
 		.unwrap();
@@ -2696,6 +2699,7 @@ async fn avc3_with_a_record_exports_as_avc3() {
 	live.track
 		.write(crate::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
 			payload: length_prefixed(&[SPS, PPS, IDR]).into(),
 			keyframe: true,
 			duration: None,

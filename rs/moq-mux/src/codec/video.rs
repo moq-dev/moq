@@ -168,7 +168,7 @@ pub(crate) fn fill_display_aspect(config: &mut hang::catalog::VideoConfig, aspec
 	}
 }
 
-type Track = crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>;
+type Track = crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>;
 
 /// The reordering a video sequence header declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,7 +460,7 @@ mod tests {
 		let mut track = catalog
 			.video(
 				raw,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -471,6 +471,7 @@ mod tests {
 		track
 			.write(Frame {
 				timestamp: moq_net::Timestamp::ZERO,
+				decode: None,
 				payload: bytes::Bytes::from_static(b"old"),
 				keyframe: true,
 				duration: None,
@@ -501,6 +502,7 @@ mod tests {
 		track
 			.write(Frame {
 				timestamp: moq_net::Timestamp::ZERO,
+				decode: None,
 				payload: bytes::Bytes::from_static(b"new"),
 				keyframe: true,
 				duration: None,

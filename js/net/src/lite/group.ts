@@ -1,11 +1,12 @@
 import { race } from "@moq/signals";
-import { FrameTooLarge, StreamCode, StreamError } from "../error.ts";
+import { error, FrameTooLarge, StreamCode, StreamError } from "../error.ts";
 import type * as netGroup from "../group.ts";
 import { hooks } from "../internal.ts";
 import { decodePayload, receiveFrame, type WirePayload } from "../payload.ts";
 import type { Cursor, Reader, Writer } from "../stream.ts";
 import * as Time from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
+import { isDecodeError } from "../util/decode_error.ts";
 import { RESERVED } from "../util/key.ts";
 import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Message from "./message.ts";
@@ -73,13 +74,8 @@ export class Group {
  * A malformed FRAME on a Group Stream, which ends only that stream while the session and its other
  * streams go on (lite-07). Mirrors the Rust `UniState::Group`, which aborts only the stream.
  */
-function malformed(message: string): StreamError {
-	return new StreamError(StreamCode.MalformedTrack, { message });
-}
-
-/** Decode an unsigned zigzag varint back to a signed delta (mirrors Rust `varint::unzigzag`). */
-function unzigzag(v: bigint): bigint {
-	return (v >> 1n) ^ -(v & 1n);
+function malformed(message: string, cause?: unknown): StreamError {
+	return new StreamError(StreamCode.MalformedTrack, { message, cause });
 }
 
 /** A decoded frame, whose payload may still be a stored slice or follow on the stream. */
@@ -97,19 +93,26 @@ export interface GroupEnd {
 
 /** How {@link frameDecoder} reads each frame's optional fields. */
 export interface FrameFormat {
-	/** The wire timescale; non-zero means every frame carries a zigzag-delta timestamp. */
+	/** The wire timescale; non-zero means every frame carries a delta timestamp. */
 	scale: number;
 	/**
-	 * The group's start, which a lite-07 stream's first timestamp delta counts from and a
-	 * GROUP_END's End counts from when the stream carries no timestamp. Before lite-07 the first
-	 * delta counts from 0.
+	 * The group's start: lite-07's frame 0 sits there, a later stream's first timestamp delta counts
+	 * from it, and so does a GROUP_END's End when the stream carries no timestamp. Before lite-07
+	 * the first delta counts from 0.
 	 */
 	start?: bigint;
+	/**
+	 * The index of the stream's first frame, from its GROUP header: on lite-07, frame 0 carries no
+	 * delta, and a GROUP_END before any frame is malformed only for a stream from frame 0.
+	 * {@link readFrames} defaults it to where its group begins.
+	 */
+	frameStart?: number;
 	/** Whether every frame declares its plain size ahead of a stored slice. */
 	compress?: boolean;
 	/**
 	 * Whether every frame leads with its `Payload Length`, the payload size plus one (lite-07),
-	 * rather than ending its header with the size.
+	 * rather than ending its header with the size. Lite-07 also carries unsigned timestamp deltas;
+	 * earlier versions carry zigzag ones that a receiver reads and drops.
 	 */
 	lengthFirst?: boolean;
 	/**
@@ -126,13 +129,15 @@ export interface FrameFormat {
  * closes the group; before it the size ends the header, and stream end at the frame's first field
  * ends the group.
  *
- * On lite-07 the first delta counts from the group's `start`, whatever frame the stream starts at,
- * and GROUP_END's End counts from the highest timestamp the stream carried (B-frames go
- * backwards), or from `start` when it carried none. Mirrors the Rust `FrameIngest`.
+ * On lite-07 frame 0 carries no delta, sitting at the group's `start`; every other delta is an
+ * unsigned offset from the prior frame, or from `start` for a stream that begins later, and
+ * GROUP_END's End counts from the last frame's timestamp, or from `start` when the stream carried
+ * none. Before lite-07 every delta is read and dropped: a publisher may stamp send times there. Mirrors the Rust `FrameIngest`.
  */
 export function frameDecoder({
 	scale,
 	start = 0n,
+	frameStart = 0,
 	compress = false,
 	lengthFirst = false,
 	meta = false,
@@ -140,20 +145,24 @@ export function frameDecoder({
 	if (meta && !lengthFirst) throw new Error("a metadata Group Stream needs moq-lite-07");
 	const timescale = scale === 0 ? undefined : Time.Timescale(scale);
 	let prevTs = lengthFirst ? start : 0n;
-	// The highest timestamp decoded so far, which a GROUP_END's End counts from.
-	let highest: bigint | undefined;
+	// Lite-07's frame 0 sits at the group's start, so it carries no delta.
+	let implicit = lengthFirst && frameStart === 0;
+	// Before lite-07 a delta may be a send time rather than media time, so it is read and dropped.
+	const dropped = !lengthFirst;
 	return (c) => {
 		let size = 0;
 		if (lengthFirst) {
 			const length = c.u53();
 			if (length === 0) {
-				const end = (highest ?? start) + c.u62();
+				// A group starts at its first frame, so a stream from frame 0 carries one.
+				if (implicit) throw malformed("GROUP_END before frame 0");
+				const end = prevTs + c.u62();
 				if (end > RESERVED) throw malformed(`GROUP_END at ${end}, past the largest group end`);
 				return { end };
 			}
 			size = length - 1;
 		}
-		const delta = timescale !== undefined ? unzigzag(c.u62()) : 0n;
+		const delta = timescale === undefined || implicit ? 0n : c.u62();
 		const inflated = compress && !meta ? c.u53() : undefined;
 		if (!lengthFirst) size = c.u53();
 		// A compressed frame is stored whole; a plain one past a segment streams in after this,
@@ -163,9 +172,9 @@ export function frameDecoder({
 		const payload = meta ? undefined : compress ? c.read(size) : decodePayload(c, size);
 		const header = meta || undefined;
 		// Commit the delta only after the last read: an incomplete decode gets retried.
-		if (timescale === undefined) return { size, payload, inflated, header };
+		implicit = false;
+		if (timescale === undefined || dropped) return { size, payload, inflated, header };
 		prevTs += delta;
-		if (highest === undefined || prevTs > highest) highest = prevTs;
 		return { size, payload, inflated, header, timestamp: new Time.Timestamp(toNumber(prevTs), timescale) };
 	};
 }
@@ -181,7 +190,23 @@ export async function readFrames(
 	producer: netGroup.Producer,
 	format: FrameFormat,
 ): Promise<bigint | undefined> {
-	const decode = frameDecoder({ ...format, start: producer.start, meta: hooks.groupMeta(producer) });
+	try {
+		return await readEach(stream, producer, format);
+	} catch (err: unknown) {
+		// A frame this hop cannot decode is a malformed track to everyone it forwards the group
+		// to, as the Rust `StreamError::from(Decode)` says, rather than a bare internal error.
+		if (isDecodeError(err) && !(err instanceof StreamError)) throw malformed(error(err).message, err);
+		throw err;
+	}
+}
+
+async function readEach(stream: Reader, producer: netGroup.Producer, format: FrameFormat): Promise<bigint | undefined> {
+	const decode = frameDecoder({
+		...format,
+		start: producer.start,
+		frameStart: format.frameStart ?? hooks.groupOffset(producer),
+		meta: hooks.groupMeta(producer),
+	});
 
 	for (;;) {
 		// Every frame already buffered is written without an await, so the reader wakes once

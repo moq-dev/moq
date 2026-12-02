@@ -86,9 +86,22 @@ class GroupProducer:
         """
         self._inner.finish_at(end)
 
-    def abort(self, error_code: int) -> None:
-        """Abort this group with an application error code."""
-        self._inner.abort(error_code)
+    def abort(self) -> None:
+        """Give up this copy of the group for now.
+
+        Its readers end with a cancel, and a reader still owed it asks the track's requests for it
+        again. A finished group only releases this handle. Use :meth:`skip` for a group that will
+        never exist.
+        """
+        self._inner.abort()
+
+    def skip(self) -> None:
+        """Give up this group for good: it will never be produced.
+
+        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
+        the group finished, since it was produced after all.
+        """
+        self._inner.skip()
 
 
 class TrackDemand:
@@ -149,25 +162,14 @@ class TrackProducer:
         """Serve fetches for groups that are not currently cached."""
         return TrackRequests(self._inner.requests())
 
-    def append_group(self, start: Timestamp) -> GroupProducer:
-        """Start the next group at ``start``; write frames into it, then finish().
+    def append_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Start the next group with its first frame; write more frames into it, then finish().
 
-        ``start`` is converted to the track's timescale; on a scale-less track it is
-        :meth:`Timestamp.unscaled` at the group's key. A start at or before a group the
-        track holds is refused.
+        The group starts at the frame's ``timestamp``, converted to the track's timescale; on a
+        scale-less track it is :meth:`Timestamp.unscaled` at the group's key. A start at or
+        before a group the track holds is refused.
         """
-        return GroupProducer(self._inner.append_group(start._ffi()))
-
-    def create_group(self, start: int) -> GroupProducer:
-        """Create a group with an explicit start."""
-        return GroupProducer(self._inner.create_group(start))
-
-    def skip_groups(self, start: int, end: int) -> None:
-        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
-
-        Readers move past them, and creating a group there then fails.
-        """
-        self._inner.skip_groups(start, end)
+        return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
 
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.
@@ -300,6 +302,8 @@ class Fill:
         """Insert group ``start`` and return a producer for it.
 
         The first group starts at :attr:`start`'s frame, so its frames keep their indices.
+        On a timed track, frame 0 must be stamped at ``start``, the group's name, or its
+        write fails.
         """
         return GroupProducer(self._inner.accept(start))
 
@@ -328,12 +332,46 @@ class TrackRequests(_Stream[Fill]):
     def __init__(self, inner: MoqTrackRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> Fill:
+    async def _next(self) -> Fill | None:
         return await self.requested_fill()
 
-    async def requested_fill(self) -> Fill:
-        """Wait for the next fill."""
-        return Fill(await self._inner.requested_fill())
+    async def requested_fill(self) -> Fill | None:
+        """Wait for the next fill.
+
+        Raises the abort's error once the track is aborted. ``None`` is for a track no reader
+        can ask a fill of again, which this handler never sees yet: it holds the track open, so
+        a finished or released track keeps asking while readers do. Call :meth:`cancel` to stop
+        serving it.
+        """
+        fill = await self._inner.requested_fill()
+        return None if fill is None else Fill(fill)
+
+    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Create a group at its first frame's ``timestamp``, below the newest group or not.
+
+        For out-of-order or replayed tracks. A group below it the track never produced stays
+        owed while this handle (or another) lives, so a reader waits on it; once the last one is
+        cancelled or released, those groups are skipped. A group already skipped is refused.
+        """
+        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
+
+    def skip_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
+
+        Below the newest group or not: readers move past them. A skip is final: creating a group
+        there then fails, while a group already finished keeps what it is and one still being
+        written ends skipped.
+        """
+        self._inner.skip_groups(start, end)
+
+    def drop_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will not be produced.
+
+        Below the newest group or not: each drops as not found, so readers move past it. Unlike a
+        skip it says nothing of whether a group ever existed, and a drop is not final:
+        :meth:`create_group` may create one again. A group already written keeps what it is.
+        """
+        self._inner.drop_groups(start, end)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""
@@ -350,12 +388,14 @@ class BroadcastRequests(_Stream[TrackRequest]):
     def __init__(self, inner: MoqBroadcastRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> TrackRequest:
+    async def _next(self) -> TrackRequest | None:
         return await self.requested_track()
 
-    async def requested_track(self) -> TrackRequest:
-        """Await the next track a subscriber requested but that isn't published yet."""
-        return TrackRequest(await self._inner.requested_track())
+    async def requested_track(self) -> TrackRequest | None:
+        """Await the next track a subscriber requested but that isn't published yet,
+        or ``None`` once the broadcast closes."""
+        request = await self._inner.requested_track()
+        return None if request is None else TrackRequest(request)
 
     def datagrams(self) -> DatagramRequests:
         """Serve on-demand datagram tracks through their own request queue."""

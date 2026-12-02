@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`moq-nvenc` + cudarc).
+//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`kodecs-nvenc` + cudarc).
 //!
 //! Linux only, always-on (cfg-gated). The NVENC API lives in the driver
 //! (`libnvidia-encode.so`) and cudarc loads CUDA dynamically, so this is not a
@@ -42,12 +42,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
-use moq_nvenc::sys::nvEncodeAPI::{
+use kodecs_nvenc::sys::nvEncodeAPI::{
 	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
 	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO,
 	NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 };
-use moq_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
+use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
 use super::super::encoder::{Applied, Codec, Config, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
@@ -350,7 +350,7 @@ impl Backend for Nvenc {
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC output bitstream: {e}")))?,
 		};
 
-		let params = moq_nvenc::EncodePictureParams {
+		let params = kodecs_nvenc::EncodePictureParams {
 			input_timestamp: self.timestamp,
 			force_idr: cut,
 		};
@@ -443,10 +443,10 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// moq-nvenc hands back only the bytes, not the picture type it locked them with.
+			// kodecs-nvenc hands back only the bytes, not the picture type it locked them with.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
-				.push_back(Encoded::new(Bytes::from(data), frame.timestamp, keyframe));
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
 		}
 		Ok(())
 	}
@@ -489,7 +489,7 @@ impl Backend for Nvenc {
 /// for the next frame. The lock returning is also what guarantees NVENC
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
-fn drain_output<I>(submission: moq_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
+fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
 	submission
 		.finish()
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))
@@ -581,7 +581,7 @@ mod tests {
 	use crate::encode::Config;
 
 	/// On a host without the NVIDIA driver, opening NVENC must return an `Err`
-	/// (so `Kind::Auto` falls back) rather than panicking in cudarc / the NVENC
+	/// (so `Backend::Auto` falls back) rather than panicking in cudarc / the NVENC
 	/// SDK loader. On a box that does have the driver this is a no-op.
 	#[test]
 	fn missing_driver_errors_instead_of_panicking() {
@@ -602,7 +602,7 @@ mod tests {
 			return;
 		}
 		let mut config = Config::new(1920, 1080, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = crate::encode::Kind::Named(NAME.into());
+		config.backend = crate::encode::Backend::Named(NAME.into());
 		let error = crate::encode::backend::open(&config)
 			.err()
 			.expect("an unavailable named backend must be refused");
@@ -622,7 +622,7 @@ mod tests {
 	/// Wrap a 320x240 gray RGBA buffer as the `index`th frame of a 30fps stream.
 	fn gray_frame(rgba: &[u8], index: u64) -> crate::Frame {
 		let surface = crate::Surface::rgba(rgba, crate::Size::new(320, 240)).unwrap();
-		crate::Frame::new(surface, moq_net::Timestamp::from_micros(index * 33_333).unwrap())
+		crate::Frame::new(moq_net::Timestamp::from_micros(index * 33_333).unwrap(), surface)
 	}
 
 	/// H.264 NAL unit types in an Annex-B buffer, found via 3-byte start codes (a
@@ -668,7 +668,7 @@ mod tests {
 			return;
 		}
 		let config = crate::encode::Config {
-			kind: crate::encode::Kind::Named(NAME.into()),
+			backend: crate::encode::Backend::Named(NAME.into()),
 			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
@@ -721,7 +721,7 @@ mod tests {
 				(Preset::Quality, "p7"),
 			] {
 				let config = crate::encode::Config {
-					kind: crate::encode::Kind::Named(NAME.into()),
+					backend: crate::encode::Backend::Named(NAME.into()),
 					codec,
 					preset,
 					..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
@@ -751,7 +751,7 @@ mod tests {
 
 		for codec in [Codec::H264, Codec::H265] {
 			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-			config.kind = crate::encode::Kind::Named(NAME.into());
+			config.backend = crate::encode::Backend::Named(NAME.into());
 			config.codec = codec;
 			config.join = std::time::Duration::from_secs(10);
 			let at = |bps: u64| crate::encode::Config {
@@ -792,7 +792,7 @@ mod tests {
 			return;
 		}
 		let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = crate::encode::Kind::Named(NAME.into());
+		config.backend = crate::encode::Backend::Named(NAME.into());
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(1_000_000));
 		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
 			return;
@@ -823,7 +823,7 @@ mod tests {
 		}
 		let config = crate::encode::Config {
 			codec: crate::encode::Codec::H265,
-			kind: crate::encode::Kind::Named(NAME.into()),
+			backend: crate::encode::Backend::Named(NAME.into()),
 			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
@@ -872,7 +872,7 @@ mod tests {
 			return;
 		}
 		let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = crate::encode::Kind::Named(NAME.into());
+		config.backend = crate::encode::Backend::Named(NAME.into());
 		config.join = std::time::Duration::from_millis(100);
 		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
 			return;
@@ -925,7 +925,7 @@ mod tests {
 		}
 		let (w, h) = (300u32, 240u32);
 		let config = crate::encode::Config {
-			kind: crate::encode::Kind::Named(NAME.into()),
+			backend: crate::encode::Backend::Named(NAME.into()),
 			..crate::encode::Config::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
@@ -936,7 +936,7 @@ mod tests {
 		let expected = crate::frame::I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
 
 		let decode_config = crate::decode::Config {
-			kind: crate::decode::Kind::Software,
+			backend: crate::decode::Backend::Software,
 			..crate::decode::Config::new()
 		};
 		let mut decoder =
@@ -950,7 +950,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				for out in decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap() {
 					decoded = Some(out.surface.to_i420().unwrap().into_owned());
@@ -995,7 +995,7 @@ mod tests {
 		}
 		let (w, h) = (1280u32, 720u32);
 		let mut config = crate::encode::Config::new(w, h, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = crate::encode::Kind::Named(NAME.into());
+		config.backend = crate::encode::Backend::Named(NAME.into());
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(4_000_000));
 		config.join = std::time::Duration::from_secs(1);
 		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
@@ -1004,7 +1004,7 @@ mod tests {
 		for i in 0..frames {
 			let rgba = textured_rgba(w, h, (i * 4) as usize);
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				// Skip the first GOP: rate control is still converging there.
 				if i < 30 {

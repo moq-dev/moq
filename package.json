@@ -2,7 +2,7 @@
 	"name": "moq",
 	"version": "0.0.0",
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.7",
+		"@biomejs/biome": "^2.6.9",
 		"@moq/auth": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
@@ -12,8 +12,8 @@
 		"@moq/web-transport": "^0.1.6",
 		"concurrently": "^10.0.7",
 		"esbuild": "^0.28.1",
-		"fallow": "3.44.0",
-		"fallow-type-aware": "3.44.0",
+		"fallow": "3.48.0",
+		"fallow-type-aware": "3.48.0",
 		"markdown-extensions": "^2.0.0",
 		"remark-cli": "^12.0.1",
 		"remark-frontmatter": "^5.0.0",
@@ -27,11 +27,12 @@
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
 		"chokidar@3": "^4.0.3",
-		"glob": "^14.0.3",
-		"minimatch": "^11.0.3",
+		"glob": "^14.0.6",
+		"minimatch": "^11.0.8",
 		"postcss-selector-parser@6": "^7.1.7",
 		"undici@7": "^7.30.1",
-		"vite@5": "^6.4.5"
+		"vite@5": "^6.4.5",
+		"ws@8": "^8.23.0"
 	},
 	"private": true,
 	"scripts": {
@@ -48,7 +49,6 @@
 		"js/net",
 		"js/qmux",
 		"js/clock",
-		"js/pattern",
 		"js/auth",
 		"js/e2ee",
 		"js/json",
