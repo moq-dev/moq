@@ -14,13 +14,31 @@ set -euo pipefail
 # signal (128 and up) stops the loop, so neither repeats nor starts the next run.
 if [[ " $* " != *" --version "* ]]; then
     status=0
+    child=
+    # Each run is a background job, so a signal to this shell runs its trap at once instead of
+    # after the run. A background job ignores ^C, so either signal reaches it as TERM, whose trap
+    # tears the run down; this shell waits for that before exiting.
+    # shellcheck disable=SC2329  # invoked indirectly via the traps below
+    stop() {
+        if [[ -n $child ]]; then
+            kill -TERM "$child" 2>/dev/null || true
+            wait "$child" || true
+        fi
+        exit "$1"
+    }
+    trap 'stop 130' INT
+    trap 'stop 143' TERM
     for version in moq-lite-07-wip moq-lite-06; do
         echo "── $version ──"
-        "${BASH_SOURCE[0]}" "$@" --version "$version" || {
-            code=$?
-            ((code == 2 || code >= 128)) && exit $code
+        "${BASH_SOURCE[0]}" "$@" --version "$version" &
+        child=$!
+        code=0
+        wait "$child" || code=$?
+        child=
+        if ((code != 0)); then
+            ((code == 2 || code >= 128)) && exit "$code"
             status=1
-        }
+        fi
     done
     exit $status
 fi
