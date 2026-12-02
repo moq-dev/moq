@@ -24,7 +24,7 @@ Sites, with recommendations (re-grep each on the head):
   moqsink, so the producer is never asked. The same for `NotPublished` in
   `container/producer.rs`.
 - moq-transcode `choose_source` returns `Err(NoSource)` to mean "wait":
-  return `Result<Option<_>>`. Also remove the test and benchmark track-polling loops matching `StreamError::NotFound` in `rs/moq-transcode/benches/ladder.rs:222` and `rs/moq-transcode/src/lib.rs` (19 test sites, folded 2026-12-02 from closed [moq-dev/moq#10329](https://github.com/moq-dev/moq/issues/10329)).
+  return `Result<Option<_>>`. Also remove the production `StreamError::NotFound` match in `rs/moq-transcode/src/rung.rs:898` (`locate`, turning `NotFound` into `Ok(None)`) and the test and benchmark track-polling loops matching `StreamError::NotFound` in `rs/moq-transcode/benches/ladder.rs:222` and `rs/moq-transcode/src/lib.rs` (folded 2026-12-02 from closed [moq-dev/moq#10329](https://github.com/moq-dev/moq/issues/10329)).
 - moq-hls `import.rs` matches `ResourceRefused`, `Decode`, and
   `PlaylistEnded` beside the existing `err.settled()`: fold them into it, or
   end the import on any error.

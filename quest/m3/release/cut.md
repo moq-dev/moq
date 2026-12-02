@@ -407,4 +407,7 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/ques
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
 - [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the cut is a `main -> release` PR, which lands only after `release-checks.yml` passes on its own candidate (decided 2026-12-01; Interop is never a release gate, so interop green no longer blocks the cut)
 - [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - a breaking `moq_hls::Server` API change, m2 work held at its claimed m3 path (decided 2026-12-01)
+- [Propagate Rust baseline target features through crate2nix builds](/quest/m2/crate2nix-target-features.md) - Nix/Docker release binaries must build accelerated Rind (AES-GCM) rather than portable ChaCha20 before the cut and perf recheck (decided 2026-12-02)
+- [Fix --stats-enabled breaking --cache-capacity eviction under subscriber rejoins](/quest/m2/relay-stats-cache-eviction.md) - production relay OOM under `--stats-enabled --cache-capacity` must be fixed before the cut (decided 2026-12-02)
+- [Fix idle-timer reset, qmux-00 ping_interval, and drain_route cost](/quest/m2/liveness-retro-fixes.md) - `#10130`/`#9838` liveness regressions pulled into `0.22.0` (decided 2026-12-02)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

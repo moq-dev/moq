@@ -16,8 +16,9 @@ Caused by:
 Steps:
 - In `rs/moq-ffi/src/session.rs` (`moq_client_defaults()`), return `idle_timeout: None` and `idle_timeout_unlimited: false`; in `rs/libmoq/src/api.rs` (`moq_client_defaults()`), leave `has_quic_idle_timeout = false` and `quic_idle_timeout_us = 0` so saving the struct back keeps each transport's own default.
 - Add per-transport default fields (QUIC and WebSocket effective idle timeouts) on the UniFFI record and C `moq_client_config` struct (or matching defaults record) so UIs can display effective values without setting the override.
-- Update `moq-ffi`, `libmoq`, and every language binding and wrapper (`c`, `cpp`, `dart`, `go`, `kt`, `py`, `swift`) together, and remove the OBS compare-by-value workaround from [moq-dev/moq#10174](https://github.com/moq-dev/moq/pull/10174).
-- Add unit tests verifying that passing `moq_client_defaults()` straight back leaves both QUIC and WebSocket fallback at their own defaults, and run `just test interop --all`.
+- Update `moq-ffi`, `libmoq`, and every language binding and wrapper (`c`, `cpp`, `dart`, `go`, `kt`, `py`, `swift`) together.
+- In OBS (`cpp/obs/src/moq-settings.cpp`), preserve existing user profiles where older OBS releases saved `quic_idle_timeout_ms = 10000` untouched: add an explicit transport-default selection (preserving `0` as unlimited), migrate the legacy saved default (`10000`) to it so existing profiles keep each transport's own default (10 s QUIC / 30 s WebSocket) instead of overriding WebSocket to 10 s, and display the new per-transport effective defaults from the library rather than relying on [moq-dev/moq#10174](https://github.com/moq-dev/moq/pull/10174)'s value comparison alone.
+- Add unit tests verifying that passing `moq_client_defaults()` straight back leaves both QUIC and WebSocket fallback at their own defaults, that a legacy OBS profile storing `10000` still preserves per-transport defaults while `0` stays unlimited, and run `just test interop --all`.
 
 Public API: breaking (`moq_client_defaults()` return value and new per-transport default fields in `moq-ffi`, `libmoq`, and all wrappers; PR title takes `!` and Impact carries the migration note). Wire: none.
 
