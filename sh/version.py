@@ -10,6 +10,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
@@ -169,6 +171,30 @@ def lock_version(root, package):
     return matches[0][1]
 
 
+def check_groups(root):
+    """Each release-plz version_group bumps together for its own changes, but a
+    dependency-only bump patches just the dependent, so only the minor is shared."""
+    path = root / ".release-plz.toml"
+    groups = {}
+    for p in tomllib.loads(path.read_text()).get("package", []) if path.exists() else []:
+        if "version_group" in p:
+            groups.setdefault(p["version_group"], []).append(p["name"])
+    if not groups:
+        return
+    versions = {p["name"]: p["version"] for p in cargo_metadata(root)["packages"]}
+    errors = []
+    for group, names in sorted(groups.items()):
+        if missing := [n for n in names if n not in versions]:
+            errors.append(f"version group {group}: names missing crates {missing}")
+            continue
+        if len({version(versions[n])[:2] for n in names}) != 1:
+            found = ", ".join(f"{n} {versions[n]}" for n in names)
+            errors.append(f"version group {group}: members must share a minor, found {found}")
+    if errors:
+        raise ValueError("\n".join(errors))
+    print(f"version groups: {', '.join(sorted(groups))} each share a minor")
+
+
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
 PHASES = (None, "additive", "api", "wire")
 
@@ -176,6 +202,7 @@ PHASES = (None, "additive", "api", "wire")
 def check(root, config):
     if config["phase"] not in PHASES:
         raise ValueError(f"invalid phase {config['phase']!r}: expected one of {PHASES}")
+    check_groups(root)
     minor = config["minor"]
     if minor is None:
         print("shared version: disabled until the release cut runs just version")

@@ -357,6 +357,14 @@ class Versions(unittest.TestCase):
                 for name in members
             }
             self.assertEqual(versions, {"0.2.0"}, group)
+        self.assertIn("each share a minor", self.check().stdout)
+        # A dependency-only patch keeps the minor; a member left on another minor fails.
+        name = next(iter(groups.values()))[0]
+        manifest = self.root / f"rs/{name}/Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('version = "0.2.0"', 'version = "0.2.1"'))
+        self.check()
+        manifest.write_text(manifest.read_text().replace('version = "0.2.1"', 'version = "0.3.0"'))
+        self.assertIn("must share a minor", self.check(ok=False).stderr)
 
 
 if __name__ == "__main__":

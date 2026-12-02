@@ -34,9 +34,11 @@ release-plz `version_group`.
 `kio`, `kio-macros`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` keep
 their own version lines, since a generic crate's version should move with its
 own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
-Crates that ship as one library share a full version through a release-plz
-`version_group` in `.release-plz.toml`, so a bump to any member bumps them all:
-`kuic`, `kuic-sock`, and `kongest` form `kuic`; `kio` and `kio-macros` form `kio`.
+Crates that ship as one library share a minor through a release-plz
+`version_group` in `.release-plz.toml`: `kuic`, `kuic-sock`, and `kongest` form
+`kuic`; `kio` and `kio-macros` form `kio`. A member's own change bumps the whole
+group, but a dependency-only bump patches just the dependent, so patches can
+drift; `just version` rejects a group whose minors differ.
 moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 Dart's `moq` wrapper keeps its own 0.x version too, since Dart is
 experimental: no interop client runs it and nobody has loaded it on iOS. An

@@ -125,7 +125,7 @@ io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
-kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+kio-macros = { version = "0.7.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
