@@ -4020,9 +4020,11 @@ impl Reader {
 		// Only what the serving copy already queued: polling for the serving route here would
 		// take a wake meant for the read.
 		let serving = self.generation;
+		let mut bound = None;
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
+			bound = sub.max_age_bound();
 			let route_failed = sub.route_failed();
 			for (run, hole) in sub.take_queued_drops(below) {
 				// As in `collect_drops`.
@@ -4039,7 +4041,8 @@ impl Reader {
 			}
 		}
 		let feeding = self.feeding();
-		let budget = self.budget();
+		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
+		let budget = self.budget().clamped(bound);
 		let (start, end) = self.groups;
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
@@ -4050,8 +4053,8 @@ impl Reader {
 			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
 			// the copy received it as its upstream's verdict on groups there: a live join reaching
 			// back past groups its max expired is told of each, and reads them as gaps directly too.
-			// Only for a reader within the budget it was judged under: one widened since waits for
-			// the groups its wider budget asks upstream for again.
+			// Only for a reader within the budget it was judged under, as the copy bounds it: one
+			// widened since waits for the groups its wider budget asks upstream for again.
 			let runs: Vec<_> = match hole.error() == crate::StreamError::Old {
 				true => (self.received.overlapping(&run))
 					.map(|held| held.start.max(run.start)..held.end.min(run.end))
@@ -10697,6 +10700,43 @@ mod test {
 		assert_eq!(read(&mut sub), ["gap 3..4 (old, landed true)"]);
 		write(&a, 6);
 		assert_eq!(read(&mut sub), ["group 6"]);
+	}
+
+	/// A front's ordered read reports an `OLD` verdict its copy received under the copy's own
+	/// max age bound, below a reader's wider budget: the copy asks upstream no wider, so the
+	/// verdict answers that reader too.
+	#[test]
+	fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let broadcast = broadcast::Info {
+			cache_duration: Some(Duration::from_secs(2)),
+			..Default::default()
+		};
+		let info = crate::track::Info {
+			max_age: Some(HOUR),
+			..crate::track::Info::timed()
+		};
+		let a = track::Producer::new(Arc::new(broadcast), "video", info);
+		a.received();
+		routes.serve(a.consume());
+		write(&a, 0);
+		let mut sub = subscribe(&logical, Duration::from_secs(5)).ordered();
+		let waiter = kio::Waiter::noop();
+		let mut read = || -> Vec<String> {
+			let mut items = Vec::new();
+			while let Poll::Ready(Ok(Some(item))) = sub.poll_next_item(&waiter) {
+				items.push(match item {
+					track::Item::Group(group) => format!("group {}", group.start),
+					track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+				});
+			}
+			items
+		};
+		assert_eq!(read(), ["group 0"]);
+		a.give_up(1..3000, track::Hole::stale(Duration::from_secs(2)));
+		write(&a, 3000);
+		assert_eq!(read(), ["gap 1..3000 (old)", "group 3000"]);
 	}
 
 	/// A front's ordered read that ends past a group its copy gave up, as one missing its head
