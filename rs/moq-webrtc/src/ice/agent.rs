@@ -1,16 +1,16 @@
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use kio::clock::Instant;
 use str0m::ice::{StunMessage, TransId};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
-use tokio::net::UdpSocket;
 
-use super::{Inbound, Socket};
+use super::{Inbound, Pin, Socket, Transmit};
 
 /// Backstop deadline for reaching a connected ICE state, covering the one case
 /// str0m's agent deliberately never times out: a peer that provides no remote
@@ -65,13 +65,18 @@ enum Phase {
 	Failed(Error),
 }
 
+/// The remote of the candidate pair ICE selected.
+struct Selected {
+	remote: SocketAddr,
+	/// Released when ICE moves to another pair or the connection ends.
+	_pin: Option<Pin>,
+}
+
 /// Drives one [`Rtc`] over a UDP socket until the connection ends.
 pub struct Agent {
 	rtc: Rtc,
 	/// Send side, possibly shared by several agents (a demuxed server socket).
-	socket: Arc<UdpSocket>,
-	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
-	socket_v6: bool,
+	transmit: Arc<dyn Transmit>,
 	/// The host candidates advertised to the peer. Each inbound datagram is tagged
 	/// with the one whose family matches its source: str0m drops a STUN request
 	/// whose destination is not a local candidate, and a wildcard bind is not one.
@@ -84,24 +89,25 @@ pub struct Agent {
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
 	outbox: VecDeque<(Vec<u8>, SocketAddr)>,
 	phase: Phase,
+	/// The remote of the pair ICE selected, pinned to WebRTC on a shared port while it
+	/// stays selected and the connection lives.
+	selected: Option<Selected>,
 	/// Close once connected with nothing due, which [`Agent::close`] asked for.
 	closing: bool,
 }
 
 impl Agent {
 	/// Drive `rtc` over `socket`.
-	pub fn new(rtc: Rtc, socket: Socket) -> std::io::Result<Self> {
+	pub fn new(rtc: Rtc, socket: Socket) -> Self {
 		let Socket {
-			udp: socket,
+			transmit,
 			locals,
 			inbound,
 		} = socket;
-		let socket_v6 = socket.local_addr()?.is_ipv6();
 		let now = Instant::now();
 		let mut agent = Self {
 			rtc,
-			socket,
-			socket_v6,
+			transmit,
 			locals,
 			inbound,
 			events: VecDeque::new(),
@@ -112,6 +118,7 @@ impl Agent {
 				checks: VecDeque::new(),
 				answered: Vec::new(),
 			},
+			selected: None,
 			closing: false,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
@@ -122,7 +129,7 @@ impl Agent {
 		if let Err(err) = result {
 			agent.fail(Error::rtc(err));
 		}
-		Ok(agent)
+		agent
 	}
 
 	/// The connection being driven, read only.
@@ -163,9 +170,9 @@ impl Agent {
 			}
 			// Sent before reporting an end too, which may have queued a close_notify.
 			while let Some((data, dst)) = self.outbox.front() {
-				match self.socket.send_to(data, *dst).await {
-					Ok(_) => {}
-					Err(err) => tracing::warn!(%err, dst = %dst, "send failed"),
+				let transmit = &self.transmit;
+				if let Err(err) = kio::wait(|waiter| transmit.poll_send(waiter, data, *dst)).await {
+					tracing::warn!(%err, dst = %dst, "send failed");
 				}
 				self.outbox.pop_front();
 			}
@@ -257,6 +264,10 @@ impl Agent {
 						}
 						checks.push_back((check.trans_id(), transmit.destination));
 					}
+					// str0m sends DTLS and RTP only to the selected pair, never on another path.
+					if transmit.contents.first().is_some_and(|first| *first > 3) {
+						self.select(transmit.destination);
+					}
 					self.send(&transmit.contents, transmit.destination)
 				}
 				Output::Event(event) => {
@@ -281,27 +292,33 @@ impl Agent {
 		}
 	}
 
-	/// Keep the first reason the connection ended.
+	/// Keep the first reason the connection ended, releasing its pair.
 	fn fail(&mut self, err: Error) {
 		if !matches!(self.phase, Phase::Failed(_)) {
 			self.phase = Phase::Failed(err);
+			self.selected = None;
 		}
+	}
+
+	/// Pin `remote`, the pair ICE now sends on, releasing the pair it replaced.
+	fn select(&mut self, remote: SocketAddr) {
+		if self.selected.as_ref().is_some_and(|selected| selected.remote == remote) {
+			return;
+		}
+		tracing::debug!(%remote, "ice selected a pair");
+		let pin = self.transmit.pin(remote);
+		self.selected = Some(Selected { remote, _pin: pin });
 	}
 
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr) {
-		let dst = to_family(dst, self.socket_v6);
-		match self.socket.try_send_to(data, dst) {
-			Ok(_) => {}
+		match self.transmit.poll_send(&kio::Waiter::noop(), data, dst) {
+			Poll::Ready(Ok(())) => {}
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
-				self.outbox.push_back((data.to_vec(), dst))
-			}
-			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
-			}
-			Err(err) => tracing::warn!(%err, %dst, "send failed"),
+			Poll::Pending if self.outbox.len() < crate::ice::INBOX => self.outbox.push_back((data.to_vec(), dst)),
+			Poll::Pending => tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full"),
+			Poll::Ready(Err(err)) => tracing::warn!(%err, %dst, "send failed"),
 		}
 	}
 
@@ -384,15 +401,6 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
 	SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-/// Adapt a destination to what the socket accepts: an AF_INET6 socket only sends
-/// to IPv6, so an IPv4 destination goes back to its mapped form.
-fn to_family(addr: SocketAddr, socket_v6: bool) -> SocketAddr {
-	match addr.ip() {
-		IpAddr::V4(ip) if socket_v6 => SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), addr.port()),
-		_ => addr,
-	}
-}
-
 /// The advertised candidate to tag an inbound datagram with: the first of the
 /// source's family, falling back to the first, so a dual-stack peer's packets keep
 /// a same-family host candidate and str0m's pairing stays consistent.
@@ -407,6 +415,7 @@ fn pick_local(locals: &[SocketAddr], src: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use tokio::net::UdpSocket;
 
 	#[test]
 	fn pick_local_matches_address_family() {
@@ -426,8 +435,8 @@ mod tests {
 		socket.set_nonblocking(true).unwrap();
 		let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
 		let local = socket.local_addr().unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap()
+		let socket = Socket::udp(socket, vec![local]).unwrap();
+		Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket)
 	}
 
 	#[tokio::test]
@@ -463,8 +472,8 @@ mod tests {
 
 		let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let local = socket.local_addr().unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		let mut agent = Agent::new(offerer, socket).unwrap();
+		let socket = Socket::udp(socket, vec![local]).unwrap();
+		let mut agent = Agent::new(offerer, socket);
 		// Hold the deadline past the handshake's retransmissions, so DTLS
 		// deterministically gives up first.
 		let held = Instant::now().saturating_add(Duration::from_secs(3600));
@@ -519,8 +528,8 @@ mod tests {
 		let mut answerer = crate::session::rtc_config().build(now);
 		answerer.add_local_candidate(str0m::Candidate::host(local, "udp").unwrap());
 		answerer.sdp_api().accept_offer(offer).unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		let mut agent = Agent::new(answerer, socket).unwrap();
+		let socket = Socket::udp(socket, vec![local]).unwrap();
+		let mut agent = Agent::new(answerer, socket);
 
 		let mut buf = [0u8; 1500];
 		tokio::select! {
@@ -560,11 +569,7 @@ mod tests {
 		sender.sdp_api().accept_answer(pending, answer).unwrap();
 		let agent = |rtc, socket: Arc<UdpSocket>| {
 			let local = socket.local_addr().unwrap();
-			Agent::new(
-				rtc,
-				Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap(),
-			)
-			.unwrap()
+			Agent::new(rtc, Socket::udp(socket, vec![local]).unwrap())
 		};
 		let mut sender = agent(sender, sender_socket);
 		let mut receiver = agent(receiver, receiver_socket);
@@ -606,14 +611,5 @@ mod tests {
 			}
 		}
 		assert_eq!(received, FRAMES, "frames written before the close were lost");
-	}
-
-	#[test]
-	fn mapped_addresses_round_trip() {
-		let v4: SocketAddr = "1.2.3.4:5000".parse().unwrap();
-		let mapped = to_family(v4, true);
-		assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
-		assert_eq!(canonical(mapped), v4);
-		assert_eq!(to_family(v4, false), v4);
 	}
 }

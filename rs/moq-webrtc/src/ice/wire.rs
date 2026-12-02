@@ -1,5 +1,7 @@
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::task::Poll;
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -14,11 +16,61 @@ pub type Packet = (Vec<u8>, SocketAddr);
 /// and a stalled session must not grow memory without limit.
 pub const INBOX: usize = 256;
 
+/// Keeps a remote address routed to WebRTC on a port shared with other stacks, until dropped.
+pub type Pin = Box<dyn Send + Sync>;
+
+/// Where an [`super::Agent`] sends from: a UDP socket of its own, or a port it shares
+/// with other stacks.
+pub trait Transmit: Send + Sync + 'static {
+	/// Send `data` to `dst`, which is in [`canonical`] form: the implementation maps it to
+	/// what the real socket accepts.
+	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>>;
+
+	/// Route every datagram from `remote` to WebRTC, whatever it looks like, until the
+	/// returned guard drops. `None` where nothing else shares the port.
+	fn pin(&self, remote: SocketAddr) -> Option<Pin>;
+}
+
+/// A UDP socket WebRTC alone reads and writes.
+struct Udp {
+	socket: Arc<UdpSocket>,
+	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
+	v6: bool,
+}
+
+impl Transmit for Udp {
+	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>> {
+		let dst = to_family(dst, self.v6);
+		self.socket
+			.poll_send_to(&mut waiter.context(), data, dst)
+			.map_ok(|_| ())
+	}
+
+	fn pin(&self, _remote: SocketAddr) -> Option<Pin> {
+		None
+	}
+}
+
+/// Send from a UDP socket WebRTC alone uses.
+pub fn udp(socket: Arc<UdpSocket>) -> io::Result<Arc<dyn Transmit>> {
+	let v6 = socket.local_addr()?.is_ipv6();
+	Ok(Arc::new(Udp { socket, v6 }))
+}
+
+/// Adapt a destination to what the socket accepts: an AF_INET6 socket only sends
+/// to IPv6, so an IPv4 destination goes back to its mapped form.
+fn to_family(addr: SocketAddr, socket_v6: bool) -> SocketAddr {
+	match addr.ip() {
+		IpAddr::V4(ip) if socket_v6 => SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), addr.port()),
+		_ => addr,
+	}
+}
+
 /// The UDP socket an [`super::Agent`] runs on: where it sends, what it receives,
 /// and the host candidates it is reachable at.
 pub struct Socket {
 	/// Sends datagrams, possibly shared by several agents (a demuxed server socket).
-	pub(crate) udp: Arc<UdpSocket>,
+	pub(crate) transmit: Arc<dyn Transmit>,
 	/// The host candidates advertised to the peer, not the socket's bind address.
 	/// Must not be empty.
 	pub(crate) locals: Vec<SocketAddr>,
@@ -28,17 +80,26 @@ pub struct Socket {
 
 impl Socket {
 	/// Build a socket with at least one advertised host candidate.
-	pub fn new(udp: Arc<UdpSocket>, locals: Vec<SocketAddr>, inbound: Inbound) -> std::io::Result<Self> {
+	pub fn new(transmit: Arc<dyn Transmit>, locals: Vec<SocketAddr>, inbound: Inbound) -> io::Result<Self> {
 		if locals.is_empty() {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::InvalidInput,
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
 				"no host candidate to receive on",
 			));
 		}
 		// ICE on a real socket races the network on the host clock: pacing, checks, and
 		// retransmits fire whenever the scheduler lets them.
 		kio::clock::host_time();
-		Ok(Self { udp, locals, inbound })
+		Ok(Self {
+			transmit,
+			locals,
+			inbound,
+		})
+	}
+
+	/// A UDP socket the caller owns 1:1, read by its own [`reader`].
+	pub fn udp(socket: Arc<UdpSocket>, locals: Vec<SocketAddr>) -> io::Result<Self> {
+		Self::new(udp(socket.clone())?, locals, reader(socket))
 	}
 
 	/// The advertised host candidates, which are never empty.
@@ -58,7 +119,7 @@ pub struct Inbound {
 
 /// Pump every datagram from a socket the caller owns 1:1 into a queue for
 /// an agent, until the queue's receiver is dropped.
-pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
+fn reader(socket: Arc<UdpSocket>) -> Inbound {
 	let (tx, rx) = mpsc::channel(INBOX);
 	tokio::spawn(async move {
 		let mut buf = vec![0u8; 65_535];
@@ -93,11 +154,18 @@ mod tests {
 	#[tokio::test]
 	async fn construction_refuses_a_socket_without_advertised_candidates() {
 		let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let (_, packets) = mpsc::channel(INBOX);
-		let inbound = Inbound { packets, route: None };
-		let Err(err) = Socket::new(udp, Vec::new(), inbound) else {
+		let Err(err) = Socket::udp(udp, Vec::new()) else {
 			panic!("an unusable socket escaped construction");
 		};
-		assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+		assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+	}
+
+	#[test]
+	fn mapped_addresses_round_trip() {
+		let v4: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+		let mapped = to_family(v4, true);
+		assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
+		assert_eq!(canonical(mapped), v4);
+		assert_eq!(to_family(v4, false), v4);
 	}
 }

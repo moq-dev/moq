@@ -125,10 +125,10 @@ pub struct Session {
 
 impl Session {
 	/// Convenience for the ingest case (WHIP server, WHEP client). The socket's
-	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>) -> Result<Self> {
-		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+	/// `inbound` comes from the server mux, or its own reader for a 1:1 client socket ([`crate::ice::Socket::udp`]).
+	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>) -> Self {
+		Self {
+			agent: crate::ice::Agent::new(rtc, socket),
 			role: MediaRole::Ingest(sink),
 			opened_media: HashSet::new(),
 			writes_rx: None,
@@ -137,16 +137,16 @@ impl Session {
 			egress_clock: EgressClock::default(),
 			rate: None,
 			ingest_order: IngestOrder::default(),
-		})
+		}
 	}
 
 	/// Convenience for the egress case (WHEP server, WHIP client). The socket's
-	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource) -> Result<Self> {
+	/// `inbound` comes from the server mux, or its own reader for a 1:1 client socket ([`crate::ice::Socket::udp`]).
+	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource) -> Self {
 		let writes_rx = source.take_writes();
 		let catalog_end = source.take_catalog_end();
-		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+		Self {
+			agent: crate::ice::Agent::new(rtc, socket),
 			role: MediaRole::Egress(Box::new(source)),
 			opened_media: HashSet::new(),
 			writes_rx: Some(writes_rx),
@@ -155,7 +155,7 @@ impl Session {
 			egress_clock: EgressClock::default(),
 			rate: None,
 			ingest_order: IngestOrder::default(),
-		})
+		}
 	}
 
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
@@ -925,7 +925,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 }
 
 /// Bind an ephemeral UDP socket for a single client session, read by its own
-/// [`crate::ice::reader`], advertising the bound address (loopback when it is
+/// reader, advertising the bound address (loopback when it is
 /// unspecified).
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
@@ -933,7 +933,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 pub async fn bind_udp() -> Result<crate::ice::Socket> {
 	let udp = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
 	let locals = advertised_candidates(&[], udp.local_addr()?)?;
-	Ok(crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?)
+	Ok(crate::ice::Socket::udp(udp, locals)?)
 }
 
 /// The ICE host candidates to advertise for a socket bound at `local`, validated.

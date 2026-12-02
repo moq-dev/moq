@@ -32,12 +32,21 @@
 //! A session holds or claims at most [`MAX_ADDRS`] addresses, least recently signed
 //! first out, so a peer signing requests from rotating spoofed sources grows only its
 //! own short list, and a session's end removes its entries without a sweep.
+//!
+//! The socket is either bound by the mux, or a port shared with other stacks that
+//! feeds the mux the WebRTC media path ([`Feed`]), such as a QUIC listener's
+//! [`moq_tokio::quic::demux::WebRtc`]. A feed that ends closes every session and
+//! refuses new ones, since nothing will reach them again.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
-use crate::ice::{Inbound, Packet};
+use crate::ice::{Inbound, Packet, Pin, Transmit};
+use bytes::Bytes;
+use moq_tokio::quic::demux::WebRtc;
 use str0m::ice::{IceCreds, StunMessage};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -63,6 +72,8 @@ struct Registry {
 	/// Source address -> the session a signed binding request claimed it for while
 	/// another session holds it, until [`Route::confirm`] or the holder's end.
 	claims: HashMap<SocketAddr, Arc<Entry>>,
+	/// The feed ended: every session was dropped, and no new one registers.
+	closed: bool,
 }
 
 /// A registered session and the addresses it holds or claims.
@@ -81,16 +92,17 @@ struct Entry {
 
 /// The shared media socket plus its demux routing table.
 ///
-/// One per [`Server`](crate::server::Server), bound when the server is.
+/// One per [`Server`](crate::server::Server), bound or fed when the server is.
 pub(crate) struct Mux {
-	socket: Arc<UdpSocket>,
-	/// The address `socket` is bound to.
+	/// Sends from the shared socket.
+	transmit: Arc<dyn Transmit>,
+	/// The address the shared socket is bound to.
 	local: SocketAddr,
 	registry: Arc<Mutex<Registry>>,
 	/// ICE host candidates to advertise: the configured addresses (or the
 	/// bound address if none).
 	candidates: Vec<SocketAddr>,
-	/// The task reading `socket`, which holds it open until aborted.
+	/// The task reading the socket or feed, which holds it open until aborted.
 	demux: tokio::task::JoinHandle<()>,
 }
 
@@ -142,6 +154,33 @@ impl Route {
 }
 
 impl Registry {
+	fn new() -> Self {
+		Self {
+			hmac: rind_str0m::default_provider().sha1_hmac_provider,
+			by_ufrag: HashMap::new(),
+			by_addr: HashMap::new(),
+			claims: HashMap::new(),
+			closed: false,
+		}
+	}
+
+	/// Deliver a datagram from `src`, in [`crate::ice::canonical`] form, to its sessions.
+	fn dispatch(&mut self, src: SocketAddr, data: &[u8]) {
+		for entry in self.route(src, &Datagram::parse(data)).into_iter().flatten() {
+			// Bounded like a socket buffer: drop on full, as WebRTC tolerates loss. A closed
+			// inbox is evicted on its address's next route.
+			let _ = entry.sender.try_send((data.to_vec(), src));
+		}
+	}
+
+	/// Drop every session, ending each one's inbound, and refuse new ones.
+	fn close(&mut self) {
+		self.closed = true;
+		self.by_ufrag.clear();
+		self.by_addr.clear();
+		self.claims.clear();
+	}
+
 	/// The sessions a datagram from `src` goes to.
 	///
 	/// A binding request goes to the session it names. Signed with that session's password,
@@ -260,19 +299,39 @@ impl Mux {
 		let socket = Arc::new(UdpSocket::bind(udp_bind).await?);
 		let local = socket.local_addr()?;
 		let candidates = advertised_candidates(ice_candidates, local)?;
-
-		let crypto = rind_str0m::default_provider();
-		let registry = Arc::new(Mutex::new(Registry {
-			hmac: crypto.sha1_hmac_provider,
-			by_ufrag: HashMap::new(),
-			by_addr: HashMap::new(),
-			claims: HashMap::new(),
-		}));
-		let demux = tokio::spawn(demux(socket.clone(), registry.clone()));
+		let transmit = crate::ice::udp(socket.clone())?;
+		let registry = Arc::new(Mutex::new(Registry::new()));
+		let demux = tokio::spawn(read(socket, registry.clone()));
 
 		tracing::info!(?candidates, bound = %local, "webrtc media mux listening");
 		Ok(Self {
-			socket,
+			transmit,
+			local,
+			registry,
+			candidates,
+			demux,
+		})
+	}
+
+	/// Serve the WebRTC media path a listener on a shared port diverts to `webrtc`,
+	/// answering through that port. Candidates are chosen as [`Self::bind`] does, against
+	/// the port's address.
+	pub(crate) fn feed(webrtc: WebRtc, ice_candidates: &[SocketAddr]) -> Result<Self> {
+		let local = webrtc
+			.local_addr()
+			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the webrtc feed has no listening socket"))?;
+		Self::fed(Arc::new(webrtc), local, ice_candidates)
+	}
+
+	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
+	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
+		let candidates = advertised_candidates(ice_candidates, local)?;
+		let registry = Arc::new(Mutex::new(Registry::new()));
+		let demux = tokio::spawn(follow(feed.clone(), registry.clone()));
+
+		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
+		Ok(Self {
+			transmit: feed,
 			local,
 			registry,
 			candidates,
@@ -288,8 +347,9 @@ impl Mux {
 	/// Mint ICE credentials for a new session and register its inbox. Returns
 	/// the credentials (set on the session's [`Rtc`](str0m::Rtc) so the demux's
 	/// ufrag lookup matches), the inbox receiver the session reads from, and a
-	/// [`Registration`] guard the session task must hold for its lifetime.
-	pub(crate) fn register(&self) -> (IceCreds, Inbound, Registration) {
+	/// [`Registration`] guard the session task must hold for its lifetime. Fails
+	/// once the feed ended.
+	pub(crate) fn register(&self) -> Result<(IceCreds, Inbound, Registration)> {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
 		let entry = Arc::new(Entry {
@@ -301,11 +361,12 @@ impl Mux {
 			entry,
 			addrs: VecDeque::new(),
 		};
-		self.registry
-			.lock()
-			.unwrap()
-			.by_ufrag
-			.insert(creds.ufrag.clone(), session);
+		let mut registry = self.registry.lock().unwrap();
+		if registry.closed {
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the webrtc feed ended").into());
+		}
+		registry.by_ufrag.insert(creds.ufrag.clone(), session);
+		drop(registry);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
@@ -318,12 +379,12 @@ impl Mux {
 			packets: rx,
 			route: Some(route),
 		};
-		(creds, inbound, registration)
+		Ok((creds, inbound, registration))
 	}
 
-	/// The shared socket, handed to each session for sending.
-	pub(crate) fn socket(&self) -> Arc<UdpSocket> {
-		self.socket.clone()
+	/// Sends from the shared socket, handed to each session.
+	pub(crate) fn transmit(&self) -> Arc<dyn Transmit> {
+		self.transmit.clone()
 	}
 
 	/// ICE host candidates to advertise in the SDP answer. The session tags each
@@ -334,8 +395,41 @@ impl Mux {
 	}
 }
 
+/// A port shared with other stacks, which delivers the WebRTC media path and sends
+/// replies from the same port.
+trait Feed: Transmit {
+	/// The next datagram and its source, in [`crate::ice::canonical`] form, or `None`
+	/// once nothing more will arrive.
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>>;
+}
+
+impl Feed for WebRtc {
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>> {
+		WebRtc::poll_recv(self, waiter).map(|datagram| datagram.map(|datagram| (datagram.data, datagram.remote)))
+	}
+}
+
+impl Transmit for WebRtc {
+	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>> {
+		// The feed maps an IPv4 destination for an AF_INET6 socket itself. The kernel picks
+		// the source address, as it does for a bound mux.
+		let transmit = moq_tokio::quic::demux::Transmit {
+			destination: dst,
+			ecn: None,
+			contents: data,
+			segment_size: None,
+			src_ip: None,
+		};
+		WebRtc::poll_send(self, waiter, &transmit)
+	}
+
+	fn pin(&self, remote: SocketAddr) -> Option<Pin> {
+		Some(Box::new(WebRtc::pin(self, remote)))
+	}
+}
+
 /// Read the shared socket forever, routing each datagram to its session.
-async fn demux(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
+async fn read(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
 	let mut buf = vec![0u8; 65_535];
 	loop {
 		let (len, src) = match socket.recv_from(&mut buf).await {
@@ -350,16 +444,17 @@ async fn demux(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
 		// A dual-stack bind reports IPv4 peers as `::ffff:a.b.c.d`; unmap before
 		// this address becomes a registry key or reaches ICE (see `crate::ice::canonical`).
 		let src = crate::ice::canonical(src);
-		let data = &buf[..len];
-
-		let datagram = Datagram::parse(data);
-		let targets = registry.lock().unwrap().route(src, &datagram);
-		for entry in targets.into_iter().flatten() {
-			// Bounded like a socket buffer: drop on full, as WebRTC tolerates loss. A closed
-			// inbox is evicted on its address's next route.
-			let _ = entry.sender.try_send((data.to_vec(), src));
-		}
+		registry.lock().unwrap().dispatch(src, &buf[..len]);
 	}
+}
+
+/// Route everything `feed` delivers until it ends, then close every session.
+async fn follow<F: Feed>(feed: Arc<F>, registry: Arc<Mutex<Registry>>) {
+	while let Some((data, src)) = kio::wait(|waiter| feed.poll_recv(waiter)).await {
+		registry.lock().unwrap().dispatch(src, &data);
+	}
+	tracing::error!("the webrtc feed ended: its shared port's listener is gone, so every session closes");
+	registry.lock().unwrap().close();
 }
 
 #[cfg(test)]
@@ -402,8 +497,8 @@ mod tests {
 	#[tokio::test]
 	async fn routes_per_peer_until_unregistered() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (a, mut inbound_a, registration_a) = mux.register();
-		let (b, mut inbound_b, _registration_b) = mux.register();
+		let (a, mut inbound_a, registration_a) = mux.register().unwrap();
+		let (b, mut inbound_b, _registration_b) = mux.register().unwrap();
 		let unknown = IceCreds::new();
 		let (request_a, request_b, request_unknown) =
 			(binding_request(&a), binding_request(&b), binding_request(&unknown));
@@ -456,8 +551,8 @@ mod tests {
 		kio::clock::host_time();
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
 		let port = mux.local_addr().port();
-		let (old, mut old_inbound, _old_registration) = mux.register();
-		let (new, mut new_inbound, _new_registration) = mux.register();
+		let (old, mut old_inbound, _old_registration) = mux.register().unwrap();
+		let (new, mut new_inbound, _new_registration) = mux.register().unwrap();
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 		let send = async |data: &[u8]| peer.send_to(data, (Ipv4Addr::LOCALHOST, port)).await.unwrap();
 		let recv = async |inbound: &mut Inbound| {
@@ -558,17 +653,12 @@ mod tests {
 			_ => victim_socket.local_addr().unwrap(),
 		};
 
-		let (victim, _victim_inbound, _victim_registration) = mux.register();
-		let deliver = |data: &[u8], src: SocketAddr| {
-			let targets = mux.registry.lock().unwrap().route(src, &Datagram::parse(data));
-			for entry in targets.into_iter().flatten() {
-				let _ = entry.sender.try_send((data.to_vec(), src));
-			}
-		};
+		let (victim, _victim_inbound, _victim_registration) = mux.register().unwrap();
+		let deliver = |data: &[u8], src: SocketAddr| mux.registry.lock().unwrap().dispatch(src, data);
 		deliver(&binding_request(&victim), held);
 
 		let now = Instant::now().into_std();
-		let (creds, inbound, _registration) = mux.register();
+		let (creds, inbound, _registration) = mux.register().unwrap();
 		let session = creds.clone();
 		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
 		answerer.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -585,7 +675,7 @@ mod tests {
 		let (offer, pending) = api.apply().unwrap();
 		let answer = answerer.sdp_api().accept_offer(offer).unwrap();
 		offerer.sdp_api().accept_answer(pending, answer).unwrap();
-		let mut agent = Agent::new(answerer, Socket::new(mux.socket(), vec![local], inbound).unwrap()).unwrap();
+		let mut agent = Agent::new(answerer, Socket::new(mux.transmit(), vec![local], inbound).unwrap());
 
 		// A request the session accepts from `held`, which claims it. With `switch`, it also
 		// tells the session to control, as a peer with a larger tie-breaker does.
@@ -687,8 +777,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_claim_survives_its_holder_refreshing() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (old, _old_inbound, _old_registration) = mux.register();
-		let (new, new_inbound, _new_registration) = mux.register();
+		let (old, _old_inbound, _old_registration) = mux.register().unwrap();
+		let (new, new_inbound, _new_registration) = mux.register().unwrap();
 		let (request_old, request_new) = (binding_request(&old), binding_request(&new));
 		let address = "127.0.0.1:10001".parse().unwrap();
 		let mut registry = mux.registry.lock().unwrap();
@@ -707,8 +797,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_session_holds_its_most_recent_addresses() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register();
-		let (other, _other_inbound, _other_registration) = mux.register();
+		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register().unwrap();
+		let (other, _other_inbound, _other_registration) = mux.register().unwrap();
 		let (request, request_other) = (binding_request(&spoofer), binding_request(&other));
 		let addr = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 		let held_by = |registry: &Registry, port: u16| registry.by_addr.get(&addr(port)).map(|e| e.ufrag.clone());
@@ -745,8 +835,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_claim_outlives_its_holder() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (old, old_inbound, old_registration) = mux.register();
-		let (new, mut new_inbound, _new_registration) = mux.register();
+		let (old, old_inbound, old_registration) = mux.register().unwrap();
+		let (new, mut new_inbound, _new_registration) = mux.register().unwrap();
 		let (request_old, request_new) = (binding_request(&old), binding_request(&new));
 		let address = "127.0.0.1:10001".parse().unwrap();
 		let mut registry = mux.registry.lock().unwrap();
@@ -777,7 +867,7 @@ mod tests {
 		];
 		let mux = Mux::bind(bind, &advertise).await.expect("dual-stack bind");
 		let port = mux.local_addr().port();
-		let (creds, mut rx, registration) = mux.register();
+		let (creds, mut rx, registration) = mux.register().unwrap();
 
 		// Dial the mux over IPv4, which a dual-stack socket accepts as v4-mapped.
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -795,5 +885,196 @@ mod tests {
 		assert_eq!(src, peer_addr, "an IPv4 peer's source must arrive unmapped");
 		assert!(src.is_ipv4());
 		drop(registration);
+	}
+
+	/// The server end of an in-memory port: what the peer sent, and the pins taken.
+	struct Shared {
+		local: SocketAddr,
+		inbox: Mutex<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>>,
+		peer: mpsc::Sender<Packet>,
+		pins: Arc<Mutex<Vec<SocketAddr>>>,
+	}
+
+	/// Unpins its remote when dropped.
+	struct Pinned(Arc<Mutex<Vec<SocketAddr>>>, SocketAddr);
+
+	impl Drop for Pinned {
+		fn drop(&mut self) {
+			let mut pins = self.0.lock().unwrap();
+			let at = pins.iter().position(|pin| *pin == self.1).expect("pinned");
+			pins.remove(at);
+		}
+	}
+
+	impl Transmit for Shared {
+		fn poll_send(&self, _waiter: &kio::Waiter, data: &[u8], _dst: SocketAddr) -> Poll<io::Result<()>> {
+			let _ = self.peer.try_send((data.to_vec(), self.local));
+			Poll::Ready(Ok(()))
+		}
+
+		fn pin(&self, remote: SocketAddr) -> Option<Pin> {
+			self.pins.lock().unwrap().push(remote);
+			Some(Box::new(Pinned(self.pins.clone(), remote)))
+		}
+	}
+
+	impl Feed for Shared {
+		fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>> {
+			self.inbox.lock().unwrap().poll_recv(&mut waiter.context())
+		}
+	}
+
+	/// The peer end of an in-memory port, sending to the server's.
+	struct Peer {
+		local: SocketAddr,
+		server: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+	}
+
+	impl Transmit for Peer {
+		fn poll_send(&self, _waiter: &kio::Waiter, data: &[u8], _dst: SocketAddr) -> Poll<io::Result<()>> {
+			let _ = self.server.send((Bytes::copy_from_slice(data), self.local));
+			Poll::Ready(Ok(()))
+		}
+
+		fn pin(&self, _remote: SocketAddr) -> Option<Pin> {
+			None
+		}
+	}
+
+	/// A fed mux with one session, and a str0m peer offering to it over memory: the
+	/// session's agent, its registration, the peer's agent, the pins, and the feed's sender.
+	struct Fed {
+		mux: Mux,
+		session: crate::ice::Agent,
+		registration: Registration,
+		peer: crate::ice::Agent,
+		pins: Arc<Mutex<Vec<SocketAddr>>>,
+		feed: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+	}
+
+	const SHARED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+	const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 5000);
+
+	fn fed() -> Fed {
+		use crate::ice::{Agent, Socket};
+		use kio::clock::Instant;
+		use str0m::Candidate;
+
+		let (feed, inbox) = mpsc::unbounded_channel();
+		let (to_peer, peer_packets) = mpsc::channel(crate::ice::INBOX);
+		let pins = Arc::new(Mutex::new(Vec::new()));
+		let shared = Arc::new(Shared {
+			local: SHARED,
+			inbox: Mutex::new(inbox),
+			peer: to_peer,
+			pins: pins.clone(),
+		});
+		let mux = Mux::fed(shared, SHARED, &[]).unwrap();
+		assert_eq!(mux.candidates(), [SHARED]);
+		let (creds, inbound, registration) = mux.register().unwrap();
+
+		let now = Instant::now().into_std();
+		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
+		answerer.add_local_candidate(Candidate::host(SHARED, "udp").unwrap());
+		let mut offerer = crate::session::rtc_config().build(now);
+		offerer.add_local_candidate(Candidate::host(PEER, "udp").unwrap());
+		let mut api = offerer.sdp_api();
+		api.add_media(
+			str0m::media::MediaKind::Audio,
+			str0m::media::Direction::RecvOnly,
+			None,
+			None,
+			None,
+		);
+		let (offer, pending) = api.apply().unwrap();
+		let answer = answerer.sdp_api().accept_offer(offer).unwrap();
+		offerer.sdp_api().accept_answer(pending, answer).unwrap();
+
+		let session = Agent::new(
+			answerer,
+			Socket::new(mux.transmit(), mux.candidates().to_vec(), inbound).unwrap(),
+		);
+		let peer = Arc::new(Peer {
+			local: PEER,
+			server: feed.clone(),
+		});
+		let peer_inbound = Inbound {
+			packets: peer_packets,
+			route: None,
+		};
+		let peer = Agent::new(offerer, Socket::new(peer, vec![PEER], peer_inbound).unwrap());
+		Fed {
+			mux,
+			session,
+			registration,
+			peer,
+			pins,
+			feed,
+		}
+	}
+
+	/// Drive both ends until ICE and DTLS are up on both.
+	async fn connect(session: &mut crate::ice::Agent, peer: &mut crate::ice::Agent) {
+		let connect = async {
+			while !(session.rtc().is_connected() && peer.rtc().is_connected()) {
+				tokio::select! {
+					event = session.next() => { event.unwrap(); }
+					event = peer.next() => { event.unwrap(); }
+				}
+			}
+		};
+		kio::clock::timeout(Duration::from_secs(10), connect)
+			.await
+			.expect("ICE and DTLS connect over the feed");
+	}
+
+	/// A session on a fed mux connects through the shared port, pins the remote its ICE
+	/// selected while it lives, and releases it when it ends.
+	#[tokio::test]
+	async fn a_fed_session_pins_its_selected_pair_while_it_lives() {
+		kio::clock::host_time();
+		let Fed {
+			mux: _mux,
+			mut session,
+			registration,
+			mut peer,
+			pins,
+			feed: _feed,
+		} = fed();
+		connect(&mut session, &mut peer).await;
+		assert_eq!(*pins.lock().unwrap(), [PEER]);
+
+		drop((session, registration));
+		assert!(pins.lock().unwrap().is_empty(), "the ended session kept its pin");
+	}
+
+	/// A feed that ends closes its live sessions, releasing their pins, and refuses new ones.
+	#[tokio::test]
+	async fn an_ended_feed_closes_every_session() {
+		kio::clock::host_time();
+		let Fed {
+			mux,
+			mut session,
+			registration: _registration,
+			mut peer,
+			pins,
+			feed,
+		} = fed();
+		connect(&mut session, &mut peer).await;
+
+		// The peer holds a sender too, so the feed ends once both are gone.
+		drop((feed, peer));
+		let ended = kio::clock::timeout(Duration::from_secs(10), async {
+			loop {
+				if let Err(err) = session.next().await {
+					break err;
+				}
+			}
+		})
+		.await
+		.expect("the session outlived its feed");
+		assert!(matches!(ended, crate::ice::Error::Closed), "{ended:?}");
+		assert!(pins.lock().unwrap().is_empty(), "the closed session kept its pin");
+		assert!(mux.register().is_err(), "an ended feed took a session");
 	}
 }

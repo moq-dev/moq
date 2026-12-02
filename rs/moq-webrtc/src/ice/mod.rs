@@ -1,5 +1,6 @@
 //! The ICE side of a str0m peer connection: one UDP socket, its candidates, and
-//! the loop that drives an [`str0m::Rtc`](str0m::Rtc) over it.
+//! the loop that drives an [`str0m::Rtc`](str0m::Rtc) over it. The socket is
+//! either the agent's own or a port shared with other stacks ([`Transmit`]).
 //!
 //! str0m is sans-IO, so [`Agent::next`] alternates between feeding it datagrams
 //! and timeouts and draining what it produces (transmits, events, the next
@@ -13,10 +14,11 @@
 //! A dual-stack socket (`[::]`) reports an IPv4 peer as an IPv4-mapped IPv6
 //! address and refuses a send to a real `V4` destination. Neither form leaks past
 //! this module: inbound sources are unmapped by [`canonical`], since ICE pairs
-//! candidates by address family, and outbound destinations are mapped back.
+//! candidates by address family, and each [`Transmit`] maps outbound destinations
+//! back for its real socket.
 
 mod agent;
 mod wire;
 
 pub(crate) use agent::{Agent, Error, canonical};
-pub(crate) use wire::{INBOX, Inbound, Packet, Socket, reader};
+pub(crate) use wire::{INBOX, Inbound, Packet, Pin, Socket, Transmit, udp};

@@ -134,7 +134,8 @@ pub(crate) fn session_location(uri: &Uri, resource_id: &str) -> Option<HeaderVal
 pub struct Config {
 	/// Public UDP socket addresses advertised as ICE host candidates, each sent
 	/// as given in its own `candidate` line of the SDP answer. A port of 0 takes
-	/// the bound port, so a public IP can sit in front of an OS-picked port.
+	/// the bound port (the shared port's, for [`Server::feed`]), so a public IP can
+	/// sit in front of an OS-picked port.
 	///
 	/// If empty, the server advertises the bound address, substituting loopback
 	/// when the socket is bound to an unspecified address. That works for
@@ -150,7 +151,8 @@ pub struct Server {
 
 struct Inner {
 	/// The shared media socket and its demux. Every WHIP/WHEP session shares
-	/// this one UDP port, demuxed by ICE ufrag.
+	/// this one UDP port, demuxed by ICE ufrag, whether bound here or fed from a
+	/// port other stacks share.
 	mux: Mux,
 	/// Live sessions keyed by resource id, each holding a cancel sender the
 	/// session task selects on. Lets [`Server::terminate`] (and the bundled
@@ -167,12 +169,30 @@ impl Server {
 	/// the last clone, and every session it accepted, releases the port.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
 		let mux = Mux::bind(addr, &config.ice_candidates).await?;
-		Ok(Self {
+		Ok(Self::new(mux))
+	}
+
+	/// Serve WHIP and WHEP sessions on a UDP port shared with other stacks, such as
+	/// the QUIC port of a [`moq_tokio::Server`] or `moq_relay::Relay` (`webrtc()`).
+	///
+	/// ICE, DTLS, and RTP arrive from `webrtc`, replies leave from the shared port,
+	/// and each session pins the remote its ICE selected to WebRTC, so that tuple
+	/// keeps reaching it whatever its datagrams look like. [`Self::local_addr`] is
+	/// the shared port's address. Fails if no listening socket is attached to the
+	/// feed yet, or an advertised candidate is invalid. Once every listener behind
+	/// the feed is gone, every session closes and new ones are refused.
+	pub fn feed(webrtc: moq_tokio::quic::demux::WebRtc, config: Config) -> Result<Self> {
+		let mux = Mux::feed(webrtc, &config.ice_candidates)?;
+		Ok(Self::new(mux))
+	}
+
+	fn new(mux: Mux) -> Self {
+		Self {
 			inner: Arc::new(Inner {
 				mux,
 				sessions: Mutex::new(HashMap::new()),
 			}),
-		})
+		}
 	}
 
 	/// The shared media mux.
@@ -180,7 +200,8 @@ impl Server {
 		&self.inner.mux
 	}
 
-	/// The address the shared media socket is bound to.
+	/// The address the shared media socket is bound to: this server's own, or the
+	/// shared port's when [fed](Self::feed).
 	pub fn local_addr(&self) -> SocketAddr {
 		self.inner.mux.local_addr()
 	}

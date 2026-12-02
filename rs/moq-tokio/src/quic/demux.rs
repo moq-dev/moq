@@ -110,7 +110,7 @@ impl Demux {
 	pub(crate) fn attach(&self, endpoint: &Endpoint) {
 		self.sockets.lock().unwrap().push(Answer {
 			slot: endpoint.inner.slot.clone(),
-			ipv6: endpoint.local_addr().is_ipv6(),
+			local: endpoint.local_addr(),
 		});
 	}
 }
@@ -119,8 +119,9 @@ impl Demux {
 #[derive(Debug)]
 struct Answer {
 	slot: Arc<Slot>,
-	/// Whether the socket is AF_INET6, so an IPv4 destination needs its mapped form.
-	ipv6: bool,
+	/// The address it is bound to. An AF_INET6 socket needs an IPv4 destination in its
+	/// mapped form.
+	local: SocketAddr,
 }
 
 /// A datagram diverted to the WebRTC media path.
@@ -180,7 +181,7 @@ impl WebRtc {
 		let Some(socket) = sockets.iter().find(|socket| !socket.slot.is_released()) else {
 			return Poll::Ready(Ok(()));
 		};
-		let destination = match (transmit.destination, socket.ipv6) {
+		let destination = match (transmit.destination, socket.local.is_ipv6()) {
 			(SocketAddr::V4(v4), true) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
 			(destination, _) => destination,
 		};
@@ -189,6 +190,16 @@ impl WebRtc {
 			..*transmit
 		};
 		socket.slot.poll_send(&transmit, &mut waiter.context())
+	}
+
+	/// The address the shared port is bound to, or `None` before a listening socket
+	/// is attached or once every one is released. Members of a reuseport group share it.
+	pub fn local_addr(&self) -> Option<SocketAddr> {
+		let sockets = self.sockets.lock().unwrap();
+		sockets
+			.iter()
+			.find(|socket| !socket.slot.is_released())
+			.map(|socket| socket.local)
 	}
 
 	/// Route every datagram from `remote` to this feed, whatever its first byte,

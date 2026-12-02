@@ -31,8 +31,10 @@ relay. The worker is thread-per-core and `!Send`, while the consumers
 of the other classes (`moq-webrtc`, `moq-srt`) run on
 tokio, so non-QUIC datagrams cross to them on a `Send` channel, and their
 replies come back through a remote-send path into the owning worker's ring,
-which is what a fed `moq-webrtc` takes as its `Transmit`
-([WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md)). A flow
+which a fed `moq-webrtc` sends through. `moq_webrtc::Server::feed` takes the
+tokio demux's `moq_tokio::quic::demux::WebRtc` today; its mux reads and sends
+through crate-private `Feed` and `ice::Transmit` traits, so the ring's feed
+implements those and gets its own constructor or joins that type. A flow
 pinned on one shard keeps landing there because reuseport steers only QUIC by
 connection ID.
 
@@ -50,7 +52,6 @@ off on the ring, from shard steering.
 
 ## Required
 
-- [WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md) - the fed RTC socket and transmit contract the ring integrates
 - [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
 
 ## Related

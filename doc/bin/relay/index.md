@@ -113,6 +113,9 @@ relay.with_web(web).run().await?;
   picks the source address, which the peer may not accept. It is `None` once
   taken, and unless the tokio runtime serves QUIC: on a stream-only relay, and
   with `runtime.io_uring`, whose workers do not split the port yet.
+  `moq_webrtc::Server::feed` serves WHIP and WHEP on it, advertising the QUIC
+  port as its ICE candidates and pinning each session's selected remote to
+  WebRTC; it leaves `src_ip` to the kernel, as a server binding its own socket does.
 - To serve RTMP on the web ports, take `relay.rtmp()` (`None` once taken) and
   pass each accepted stream to `moq_rtmp::Request::handshake`. The HTTP and HTTPS
   listeners hand it plaintext RTMP, and RTMPS (TLS with no ALPN) already
