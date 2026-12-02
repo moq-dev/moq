@@ -20,6 +20,8 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ m0, blocks the 0.22.0 cut (reje
 
 Decided 2026-11-30 (maintainer, /quest-run): ✅ land moq-dev/moq#10051's regression tests now, keep this quest in m0 blocking 0.22.0, and reproduce the hang next in the downstream app's load test, where it was seen, with trace (rejected: m3 to unblock 0.22.0; continuing the search inside moq)
 
+Decided 2026-12-02 (maintainer, /quest-run, [moq-dev/moq#10180](https://github.com/moq-dev/moq/pull/10180)): ✅ no longer blocks the 0.22.0 cut, superseding the two decisions above; move this quest to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that claim fixes it (`quest mv` refuses a claimed quest). The regression tests stay (rejected: keeping it blocking until a downstream trace; an agent reproducing it in the downstream load test).
+
 Evidence:
 [moq-dev/moq#9961 (comment)](https://github.com/moq-dev/moq/pull/9961#issuecomment-7291663550).
 A downstream load test hung 24 of 192 runs at `1518f576f7`, and still 30 of 192 with #9961
