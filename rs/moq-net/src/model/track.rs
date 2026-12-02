@@ -31858,6 +31858,61 @@ mod test {
 		a_suffix_fetch_keeps_its_start(true);
 	}
 
+	/// A lite-07 drop answering a fill of a group's later frames refuses that fetch alone: it
+	/// says nothing of the group's earlier frames, nor of the group to another request, so a
+	/// whole-group fetch after it still asks the source, which delivers the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.start_at(3).unwrap();
+		write_group(&producer, 3);
+		let waiter = kio::Waiter::noop();
+
+		let mut suffix = consumer.fetch_group(
+			1,
+			group::Fetch {
+				frame_start: 2,
+				..Default::default()
+			},
+		);
+		assert!(kio::Task::poll(&mut *suffix, &waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the suffix asks its source");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 2 });
+		fill.group(1).drop_groups(1..2);
+		assert!(
+			matches!(
+				kio::Task::poll(&mut *suffix, &waiter),
+				Poll::Ready(Err(Error::Stream(StreamError::NotFound)))
+			),
+			"the drop refuses the suffix"
+		);
+
+		let mut whole = consumer.fetch_group(1, None);
+		assert!(
+			kio::Task::poll(&mut *whole, &waiter).is_pending(),
+			"the drop is not cached for the whole group"
+		);
+		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the whole group asks its source again");
+		};
+		assert_eq!(fill.start(), Position { group: 1, frame: 0 });
+		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+		group
+			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"whole")))
+			.unwrap();
+		group.finish().unwrap();
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *whole, &waiter) else {
+			panic!("the whole-group fetch reads the group");
+		};
+		assert_eq!(group.index(), 0);
+	}
+
 	/// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
 	/// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
 	#[cfg(feature = "async")]
