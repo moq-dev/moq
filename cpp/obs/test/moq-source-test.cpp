@@ -743,35 +743,35 @@ int main()
 	}
 	report("plays video and audio");
 
-	// moq-video drains the decoder ahead of a gap or an encoder end, so a break leaves the
-	// source only to keep reading the same track. The group is written whole and nothing
-	// follows it until the end of the track, so the pictures the decoder still holds back to
-	// reorder when the break arrives come out at that end, each with its own timestamp. A
-	// second group would supersede this one, which the default delay skips at once.
+	// moq-video drains the decoder ahead of a gap or an encoder end (its own tests cover the
+	// pictures held at the break), so a break leaves the source only to keep reading the same
+	// track. The break arrives while the read is provably idle, before anything is written, so
+	// the read it replaces cannot have completed. The group is then written whole and the
+	// track ends, so the pictures the decoder holds back to reorder come out at that end, each
+	// with its own timestamp. A second group would supersede this one, which the default
+	// delay skips at once.
 	for (bool gap : {true, false}) {
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", true, false, 1'000'000, BFRAMES_INIT);
 		void *source = createSource();
 		auto *ctx = static_cast<moq_source *>(source);
-		// Write only once the source reads the track, so it sees the whole group.
 		CHECK(WaitFor([&] { return ReadsVideo(ctx); }));
-		const uint64_t start_us = 2'000'000;
-		WriteBframes(publisher.video, start_us, 0, BFRAMES_GROUP);
-		CHECK(WaitFor([] { return g_output_frames > 0; }));
 		std::weak_ptr<Track> held;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto conn = ctx->connection;
-			auto track = conn->video;
+			auto track = conn->pending_video;
 			CHECK(track != nullptr);
 			held = track;
 			const auto read = gap ? moq::VideoRead{moq::VideoRead::kGap{Micros(123456),
 										    std::chrono::microseconds(78901)}}
 					      : moq::VideoRead{moq::VideoRead::kEnd{Micros(2'500'000)}};
 			moq_source_on_video_read(ctx, conn, track, std::optional<moq::VideoRead>{read});
-			CHECK(conn->video == track && track->call.has_value());
+			CHECK(conn->pending_video == track && track->call.has_value());
 		}
+		const uint64_t start_us = 2'000'000;
+		WriteBframes(publisher.video, start_us, 0, BFRAMES_GROUP);
 		TestOk(publisher.video->finish(), "finish video");
 		CHECK(WaitFor([] { return g_output_frames >= BFRAMES_GROUP; }));
 		CHECK(SawTimestamps(BframeTimestamps(start_us, 0, BFRAMES_GROUP)));
@@ -1272,6 +1272,149 @@ int main()
 	}
 	report("undecodable replacement preserves playback");
 
+	// Any setup failure tries the next ranked rendition, not only a decoder's refusal: here
+	// the preferred rendition names a track the publisher never made.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto catalog = CatalogSnapshot(publisher);
+		const auto video_id = catalog.video.begin()->first;
+		const auto video = catalog.video.begin()->second;
+		catalog.video.clear();
+		auto missing = video;
+		missing.preference = 2;
+		catalog.video.emplace("!unavailable", missing);
+		// A new shape, so choosing it starts a replacement rather than keeping the playing track.
+		auto playable = video;
+		playable.track = video_id;
+		playable.preference = 1;
+		playable.coded = moq::Dimensions{(video.coded ? video.coded->width : 0) + 16, 16};
+		catalog.video.emplace("c", playable);
+		DeliverCatalog(ctx, catalog);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "c";
+		}));
+		destroySource(source);
+	}
+	report("a refused subscription falls through to the next rendition");
+
+	// A candidate whose decoder opened but whose stream then fails before a picture gives way
+	// to the next ranked rendition, as a setup failure does.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto bad = Publisher::VideoTrack(publisher.broadcast, "!bad", TestH264Init());
+		auto good = Publisher::VideoTrack(publisher.broadcast, "!good");
+		auto catalog = CatalogSnapshot(publisher);
+		catalog.video.at("!bad").preference = 2;
+		catalog.video.at("!good").preference = 1;
+		DeliverCatalog(ctx, catalog);
+		uint64_t candidate_us = 1'000'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			candidate_us += 20'000;
+			TestOk(bad->write_frame(moq::Frame{TestH264Keyframe(), Micros(candidate_us)}), "bad frame");
+			TestOk(good->write_frame(moq::Frame{BLUE[0], Micros(candidate_us)}), "good frame");
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "!good";
+		}));
+		destroySource(source);
+	}
+	report("a candidate failing after setup falls through to the next rendition");
+
+	// Once a rendition has failed, a metadata-only catalog update keeps the fallback that is
+	// waiting for its first picture instead of starting over at the failed one.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto replacement = Publisher::VideoTrack(publisher.broadcast, "!replacement");
+		auto catalog = CatalogPreferring(publisher, "!replacement");
+		auto vp9 = catalog.video.at("!replacement");
+		vp9.codec = "vp09.00.10.08";
+		vp9.preference = 2;
+		catalog.video.emplace("vp9", vp9);
+		DeliverCatalog(ctx, catalog);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &pending = ctx->connection->pending_video;
+			return pending && pending->id == "!replacement" && pending->video_consumer;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto waiting = ctx->connection->pending_video;
+			auto relabeled = catalog;
+			relabeled.video.at("!replacement").label = "relabeled";
+			relabeled.video.at("vp9").label = "relabeled";
+			moq_source_subscribe_video(ctx, ctx->connection, relabeled);
+			CHECK(ctx->connection->pending_video == waiting);
+		}
+		uint64_t replacement_us = 1'000'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			replacement_us += 20'000;
+			TestOk(replacement->write_frame(moq::Frame{BLUE[0], Micros(replacement_us)}),
+			       "replacement frame");
+			return g_last_timestamp >= 1'000'000'000'000;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->video && ctx->connection->video->id == "!replacement");
+		}
+		destroySource(source);
+	}
+	report("a metadata-only update keeps the pending fallback");
+
+	// A playing track that fails is released, its last picture staying on screen, and its
+	// rendition subscribes afresh, so a fault such as a decoder session lost to the GPU does
+	// not freeze the source.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		std::weak_ptr<Track> failed;
+		std::string id;
+		const int blanks = g_blank_calls;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			auto active = conn->video;
+			CHECK(active != nullptr);
+			failed = active;
+			id = active->id;
+			moq_source_on_video_read(
+				ctx, conn, active,
+				moq::unexpected(moq::Error(moq::Error::kVideo{"refused access unit"})));
+			CHECK(!conn->video);
+			CHECK(conn->pending_video && conn->pending_video != active && conn->pending_video->id == id);
+		}
+		const int frames = g_output_frames;
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return g_output_frames > frames && ctx->connection->video && ctx->connection->video->id == id;
+		}));
+		CHECK(failed.expired());
+		CHECK(g_blank_calls == blanks);
+		destroySource(source);
+	}
+	report("a failed playing track resubscribes its rendition");
+
 	// An audio replacement whose packets moq-audio refuses is dropped, and the current
 	// audio keeps playing.
 	{
@@ -1375,8 +1518,8 @@ int main()
 	}
 	report("failed active audio keeps pending replacement");
 
-	// A decoded frame that is not whole samples of the track's layout stops the track
-	// rather than reaching OBS.
+	// A decoded frame that is not whole samples of the track's layout fails the track rather
+	// than reaching OBS.
 	{
 		TestRelay relay;
 		reset(relay.Url());

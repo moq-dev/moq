@@ -45,12 +45,6 @@ struct AudioLayout {
 	uint32_t sample_rate = 0;
 };
 
-// Own the ranked snapshot while setup asynchronously tries each rendition once.
-template<typename Rendition> struct Selection {
-	std::vector<std::pair<std::string, Rendition>> candidates;
-	size_t next = 0;
-};
-
 // One subscribed track: what it is, the decoding consumer once subscribed, and the pending
 // call that subscribes or reads its next frame. Dropping it cancels that call and releases
 // the decoder.
@@ -75,8 +69,6 @@ struct Track {
 	// moq-video and moq-audio decode inside moq-ffi; each read is a decoded picture or PCM.
 	std::shared_ptr<moq::VideoConsumer> video_consumer;
 	std::shared_ptr<moq::AudioConsumer> audio_consumer;
-	std::shared_ptr<Selection<moq::Video>> video_selection;
-	std::shared_ptr<Selection<moq::Audio>> audio_selection;
 	std::optional<moq::Continuation> call;
 };
 
@@ -108,6 +100,15 @@ struct Connection {
 	std::shared_ptr<Track> audio;
 	std::shared_ptr<Track> pending_video;
 	std::shared_ptr<Track> pending_audio;
+
+	// The newest catalog's enabled renditions, best first: what selection walks, again after
+	// every failure.
+	std::vector<std::pair<std::string, moq::Video>> video_renditions;
+	std::vector<std::pair<std::string, moq::Audio>> audio_renditions;
+	// This identity's renditions that failed before delivering anything, at setup or after,
+	// which selection skips until the next identity.
+	std::vector<std::pair<std::string, moq::Video>> failed_video;
+	std::vector<std::pair<std::string, moq::Audio>> failed_audio;
 };
 
 struct moq_source {
@@ -162,13 +163,11 @@ static void moq_source_next_catalog(struct moq_source *ctx, const std::shared_pt
 static void moq_source_clear_video_locked(struct moq_source *ctx);
 static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				       const moq::Catalog &catalog);
-static void moq_source_try_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
-				 const std::shared_ptr<Selection<moq::Video>> &selection);
+static void moq_source_select_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn);
 static void moq_source_clear_audio_locked(struct moq_source *ctx);
 static void moq_source_subscribe_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				       const moq::Catalog &catalog);
-static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
-				 const std::shared_ptr<Selection<moq::Audio>> &selection);
+static void moq_source_select_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn);
 
 // Wraps a continuation so it runs under ctx->mutex, and only while `conn` is still
 // the source's connection. Dropping a connection cancels its calls, but a result
@@ -413,6 +412,10 @@ static void moq_source_on_broadcast(struct moq_source *ctx, const std::shared_pt
 	conn->catalog.reset();
 	conn->pending_video.reset();
 	conn->pending_audio.reset();
+	conn->video_renditions.clear();
+	conn->audio_renditions.clear();
+	conn->failed_video.clear();
+	conn->failed_audio.clear();
 
 	conn->catalog_call =
 		moq::MediaCatalogConsumer::subscribe(conn->consumer, {})
@@ -590,13 +593,39 @@ moq_source_track_current(struct moq_source *ctx, const std::shared_ptr<Connectio
 					  });
 }
 
-// A failed candidate owns no active playback state and can be released immediately.
-static void moq_source_discard_candidate(const std::shared_ptr<Connection> &conn, const std::shared_ptr<Track> &track)
+// A track failed, or ended before delivering anything. A candidate that never delivered is
+// remembered, so selection skips it for this identity; a playing track is released, its
+// last output staying on screen. Selection then runs again, which resubscribes a released
+// track's rendition afresh: that one must deliver before another failure can do it again,
+// so retrying is paced by the media rather than by how fast setup fails.
+template<typename Rendition>
+static void moq_source_fail(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
+			    const std::shared_ptr<Track> &track, std::shared_ptr<Track> &active,
+			    std::shared_ptr<Track> &pending, std::vector<std::pair<std::string, Rendition>> &failed,
+			    const Rendition &config,
+			    void (*select)(struct moq_source *, const std::shared_ptr<Connection> &))
 {
-	if (track == conn->pending_video)
-		conn->pending_video.reset();
-	if (track == conn->pending_audio)
-		conn->pending_audio.reset();
+	if (track == active)
+		active.reset();
+	else
+		failed.emplace_back(track->id, config);
+	if (track == pending)
+		pending.reset();
+	select(ctx, conn);
+}
+
+static void moq_source_fail_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
+				  const std::shared_ptr<Track> &track)
+{
+	moq_source_fail(ctx, conn, track, conn->video, conn->pending_video, conn->failed_video, *track->video_config,
+			moq_source_select_video);
+}
+
+static void moq_source_fail_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
+				  const std::shared_ptr<Track> &track)
+{
+	moq_source_fail(ctx, conn, track, conn->audio, conn->pending_audio, conn->failed_audio, *track->audio_config,
+			moq_source_select_audio);
 }
 
 static void moq_source_on_video_subscribed(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -604,14 +633,12 @@ static void moq_source_on_video_subscribed(struct moq_source *ctx, const std::sh
 					   moq::expected<std::shared_ptr<moq::VideoConsumer>> result)
 {
 	if (!result) {
+		// Whether the decoder refused the rendition, its device faulted, or the peer refused the
+		// subscription, the next ranked rendition may still play.
 		LOG_ERROR("Failed to subscribe to %s track: %s", track->kind, result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
-		// Setup refused the codec or its description: the next ranked rendition may decode.
-		if (std::holds_alternative<moq::Error::kUnsupportedConfig>(result.error().get_variant()))
-			moq_source_try_video(ctx, conn, track->video_selection);
+		moq_source_fail_video(ctx, conn, track);
 		return;
 	}
-	track->video_selection.reset();
 	track->video_consumer = *result;
 	LOG_INFO("Subscribed to %s track successfully", track->kind);
 	moq_source_read_video(ctx, conn, track);
@@ -661,14 +688,16 @@ static void moq_source_on_video_read(struct moq_source *ctx, const std::shared_p
 {
 	if (!result) {
 		LOG_ERROR("%s track error: %s", track->kind, result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
+		moq_source_fail_video(ctx, conn, track);
 		return;
 	}
 	// The pictures the decoder held back have already been read, so a candidate that ends
-	// here never decoded one and leaves playback alone.
+	// here never decoded one and leaves playback alone. A playing track that ends holds its
+	// last picture.
 	if (!*result) {
 		LOG_DEBUG("%s track closed cleanly", track->kind);
-		moq_source_discard_candidate(conn, track);
+		if (track == conn->pending_video)
+			moq_source_fail_video(ctx, conn, track);
 		return;
 	}
 	const auto *read = std::get_if<moq::VideoRead::kFrame>(&(*result)->get_variant());
@@ -676,9 +705,9 @@ static void moq_source_on_video_read(struct moq_source *ctx, const std::shared_p
 		auto decoded = read->frame;
 		// Only `decoded` may hold the decoder's buffer, so outputting it releases the buffer.
 		result = std::optional<moq::VideoRead>{};
-		// Like a track error, a picture that cannot convert stops the track where it is.
+		// A picture that cannot convert fails the track like a read error.
 		if (!moq_source_output_video(ctx, conn, track, std::move(decoded))) {
-			moq_source_discard_candidate(conn, track);
+			moq_source_fail_video(ctx, conn, track);
 			return;
 		}
 	}
@@ -694,19 +723,11 @@ static void moq_source_read_video(struct moq_source *ctx, const std::shared_ptr<
 						ctx, conn, track, moq_source_on_video_read));
 }
 
-// Stops a failed audio track, leaving a pending replacement to take over.
-static void moq_source_stop_audio(const std::shared_ptr<Connection> &conn, const std::shared_ptr<Track> &track)
-{
-	moq_source_discard_candidate(conn, track);
-	if (track == conn->audio)
-		conn->audio.reset();
-}
-
 static void moq_source_read_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				  const std::shared_ptr<Track> &track);
 
 // Takes one decoded read under the source lock. A candidate's first frame commits it, and
-// any failure stops the track. On a frame `audio` points into it, for output once the lock
+// any failure fails the track. On a frame `audio` points into it, for output once the lock
 // is released. A gap or encoder end needs nothing here: OBS buffers by timestamp, so the
 // next frame resumes wherever its timestamp lands.
 static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -716,12 +737,13 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 {
 	if (!result) {
 		LOG_ERROR("Audio track error: %s", result.error().to_string().c_str());
-		moq_source_stop_audio(conn, track);
+		moq_source_fail_audio(ctx, conn, track);
 		return false;
 	}
 	if (!*result) {
 		LOG_DEBUG("Audio track closed cleanly");
-		moq_source_discard_candidate(conn, track);
+		if (track == conn->pending_audio)
+			moq_source_fail_audio(ctx, conn, track);
 		return false;
 	}
 
@@ -738,7 +760,7 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	if (plane == 0 || plane % sizeof(float) != 0 || plane * layout.channels != frame.data.size()) {
 		LOG_ERROR("Decoded audio frame of %zu bytes is not whole %u-channel samples", frame.data.size(),
 			  layout.channels);
-		moq_source_stop_audio(conn, track);
+		moq_source_fail_audio(ctx, conn, track);
 		return false;
 	}
 	for (uint32_t i = 0; i < layout.channels; i++)
@@ -790,12 +812,9 @@ static void moq_source_on_audio_subscribed(struct moq_source *ctx, const std::sh
 {
 	if (!result) {
 		LOG_ERROR("Failed to subscribe to Audio track: %s", result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
-		if (std::holds_alternative<moq::Error::kUnsupportedConfig>(result.error().get_variant()))
-			moq_source_try_audio(ctx, conn, track->audio_selection);
+		moq_source_fail_audio(ctx, conn, track);
 		return;
 	}
-	track->audio_selection.reset();
 	track->audio_consumer = *result;
 	LOG_INFO("Subscribed to Audio track successfully");
 	moq_source_read_audio(ctx, conn, track);
@@ -837,15 +856,14 @@ static bool moq_source_same_container(const moq::Container &a, const moq::Contai
 	return !cmaf || cmaf->init == std::get<moq::Container::kCmaf>(y).init;
 }
 
-// Whether `track` already plays this rendition. Metadata such as the label or bitrate may
-// change; the track, its broadcast and everything its decoder was built from may not.
-static bool moq_source_same_video(const Track *track, const std::string &id, const moq::Video &config)
+// Whether two catalog entries are the same rendition. Metadata such as the label or bitrate
+// may change; the track, its broadcast and everything its decoder is built from may not.
+static bool moq_source_same_video(const std::pair<std::string, moq::Video> &a, const std::string &id,
+				  const moq::Video &config)
 {
-	if (!track)
-		return false;
-	const auto &old = *track->video_config;
+	const auto &old = a.second;
 	// The same track under a new catalog ID is the same rendition.
-	if (old.track.value_or(track->id) != config.track.value_or(id))
+	if (old.track.value_or(a.first) != config.track.value_or(id))
 		return false;
 	const bool same_coded =
 		old.coded.has_value() == config.coded.has_value() &&
@@ -855,17 +873,35 @@ static bool moq_source_same_video(const Track *track, const std::string &id, con
 	       moq_source_same_container(old.container, config.container);
 }
 
-static bool moq_source_same_audio(const Track *track, const std::string &id, const moq::Audio &config)
+static bool moq_source_same_audio(const std::pair<std::string, moq::Audio> &a, const std::string &id,
+				  const moq::Audio &config)
 {
-	if (!track)
-		return false;
-	const auto &old = *track->audio_config;
+	const auto &old = a.second;
 	// The same track under a new catalog ID is the same rendition.
-	if (old.track.value_or(track->id) != config.track.value_or(id))
+	if (old.track.value_or(a.first) != config.track.value_or(id))
 		return false;
 	return old.broadcast == config.broadcast && old.codec == config.codec &&
 	       old.description == config.description && old.sample_rate == config.sample_rate &&
 	       old.channel_count == config.channel_count && moq_source_same_container(old.container, config.container);
+}
+
+// Whether `track` already plays or sets up this rendition.
+static bool moq_source_is_video(const Track *track, const std::string &id, const moq::Video &config)
+{
+	return track && moq_source_same_video({track->id, *track->video_config}, id, config);
+}
+
+static bool moq_source_is_audio(const Track *track, const std::string &id, const moq::Audio &config)
+{
+	return track && moq_source_same_audio({track->id, *track->audio_config}, id, config);
+}
+
+// Whether this identity already saw the rendition fail before it delivered anything.
+template<typename Rendition, typename Same>
+static bool moq_source_failed(const std::vector<std::pair<std::string, Rendition>> &failed, const std::string &id,
+			      const Rendition &config, Same same)
+{
+	return std::any_of(failed.begin(), failed.end(), [&](const auto &entry) { return same(entry, id, config); });
 }
 
 // Subscribe to the best video rendition moq-video decodes. The current track keeps
@@ -874,45 +910,38 @@ static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared
 				       const moq::Catalog &catalog)
 {
 	const auto candidates = moq_source_candidates(moq_source_ranked_video(catalog.video));
+	conn->video_renditions.clear();
 	if (candidates.empty()) {
 		LOG_INFO("Catalog has no enabled video rendition; audio only");
 		moq_source_clear_video_locked(ctx);
 		moq_source_blank_video(ctx);
 		return;
 	}
-
-	auto selection = std::make_shared<Selection<moq::Video>>();
-	selection->candidates.reserve(candidates.size());
 	for (const auto *rendition : candidates)
-		selection->candidates.emplace_back(rendition->first, rendition->second);
-	moq_source_try_video(ctx, conn, selection);
+		conn->video_renditions.emplace_back(rendition->first, rendition->second);
+	moq_source_select_video(ctx, conn);
 }
 
-// Subscribes to the next candidate (following its broadcast and track), then reads it, each
-// as a call `track` owns, so replacing or dropping the track cancels whichever one is pending.
-// Setup refusing the codec resumes here with the next candidate.
-static void moq_source_try_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
-				 const std::shared_ptr<Selection<moq::Video>> &selection)
+// Subscribes to the best rendition not already playing, pending, or failed (following its
+// broadcast and track), then reads it, each as a call the track owns, so replacing or
+// dropping the track cancels whichever one is in flight.
+static void moq_source_select_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn)
 {
-	while (selection->next < selection->candidates.size()) {
-		const auto *rendition = &selection->candidates[selection->next++];
-		const auto &id = rendition->first;
-		const auto &config = rendition->second;
-		if (moq_source_same_video(conn->video.get(), id, config) && conn->video->identity == conn->identity) {
+	for (const auto &[id, config] : conn->video_renditions) {
+		if (moq_source_is_video(conn->video.get(), id, config) && conn->video->identity == conn->identity) {
 			conn->pending_video.reset();
 			return;
 		}
-		if (moq_source_same_video(conn->pending_video.get(), id, config)) {
-			// Keep the in-flight setup, but fall through against the newest catalog if it refuses.
-			if (!conn->pending_video->video_consumer)
-				conn->pending_video->video_selection = selection;
+		// Keep the in-flight setup: a metadata-only update must not restart it.
+		if (moq_source_is_video(conn->pending_video.get(), id, config))
 			return;
-		}
+		if (moq_source_failed(conn->failed_video, id, config, moq_source_same_video))
+			continue;
+
 		LOG_INFO("Subscribing to video track (%s)", config.codec.c_str());
 		auto track = std::make_shared<Track>("Video", id);
 		track->identity = conn->identity;
 		track->video_config = config;
-		track->video_selection = selection;
 		conn->pending_video = track;
 
 		// Decoded to CPU memory, for OBS's async video path.
@@ -934,42 +963,36 @@ static void moq_source_subscribe_audio(struct moq_source *ctx, const std::shared
 				       const moq::Catalog &catalog)
 {
 	const auto candidates = moq_source_candidates(moq_source_ranked_audio(catalog.audio));
+	conn->audio_renditions.clear();
 	if (candidates.empty()) {
 		LOG_INFO("Catalog has no enabled audio rendition; video only");
 		moq_source_clear_audio_locked(ctx);
 		return;
 	}
-
-	auto selection = std::make_shared<Selection<moq::Audio>>();
-	selection->candidates.reserve(candidates.size());
 	for (const auto *rendition : candidates)
-		selection->candidates.emplace_back(rendition->first, rendition->second);
-	moq_source_try_audio(ctx, conn, selection);
+		conn->audio_renditions.emplace_back(rendition->first, rendition->second);
+	moq_source_select_audio(ctx, conn);
 }
 
-static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
-				 const std::shared_ptr<Selection<moq::Audio>> &selection)
+static void moq_source_select_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn)
 {
-	while (selection->next < selection->candidates.size()) {
-		const auto *rendition = &selection->candidates[selection->next++];
-		const auto &id = rendition->first;
-		const auto &config = rendition->second;
-		if (moq_source_same_audio(conn->audio.get(), id, config) && conn->audio->identity == conn->identity) {
+	for (const auto &[id, config] : conn->audio_renditions) {
+		if (moq_source_is_audio(conn->audio.get(), id, config) && conn->audio->identity == conn->identity) {
 			conn->pending_audio.reset();
 			return;
 		}
-		if (moq_source_same_audio(conn->pending_audio.get(), id, config)) {
-			// Keep the in-flight setup, but fall through against the newest catalog if it refuses.
-			if (!conn->pending_audio->audio_consumer)
-				conn->pending_audio->audio_selection = selection;
+		// Keep the in-flight setup: a metadata-only update must not restart it.
+		if (moq_source_is_audio(conn->pending_audio.get(), id, config))
 			return;
-		}
+		if (moq_source_failed(conn->failed_audio, id, config, moq_source_same_audio))
+			continue;
 
 		// OBS's speaker layout is independent of the decoder's capabilities.
 		auto layout = moq_source_audio_layout(config.channel_count);
 		if (!layout) {
 			LOG_ERROR("Unsupported audio channel count %u in rendition %s: OBS has no layout for it",
 				  config.channel_count, id.c_str());
+			conn->failed_audio.emplace_back(id, config);
 			continue;
 		}
 		if (!ctx->sample_rate) {
@@ -984,7 +1007,6 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		track->identity = conn->identity;
 		track->audio_config = config;
 		track->audio_layout = *layout;
-		track->audio_selection = selection;
 		conn->pending_audio = track;
 
 		moq::AudioDecoderOutput output{};
