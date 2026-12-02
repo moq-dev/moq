@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.20](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.19...moq-cli-v0.14.20) - 2026-12-02
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.14.19](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.18...moq-cli-v0.14.19) - 2026-12-01
 
 ### Other
