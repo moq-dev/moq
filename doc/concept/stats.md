@@ -483,7 +483,7 @@ records its connection's cumulative totals on it, and holds the returned guard.
 Dropping the guard records the final reading.
 `moq-srt` fills one per connection through the `wire` field of its `Import` and
 `Export`: SRT packet bytes, headers and retransmits included, without IP and
-UDP, refreshed every 250 ms, so a connection's last quarter second goes uncounted.
+UDP, refreshed every 250 ms and once more when the connection ends.
 
 A qmux session over TCP, which is every WebSocket session, counts the kernel's
 `TCP_INFO` bytes for its socket. `wire_tx` includes TLS, WebSocket, and qmux

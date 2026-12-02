@@ -465,3 +465,46 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: String, options: SocketO
 		Packets::Socket(socket, buffer),
 	))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A connection's last report counts everything it did, however long its statistics
+	/// interval: here, longer than the connection lives.
+	#[tokio::test]
+	async fn a_connection_reports_once_more_as_it_ends() {
+		clock::host_time(); // real SRT sockets
+		const MESSAGES: u64 = 10;
+		let mut options = crate::server::options(Duration::from_millis(50));
+		options.session.statistics_interval = Duration::from_secs(3600);
+
+		let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+			.await
+			.unwrap();
+		let caller = tokio::spawn(call(listener.local_addr(), "report".to_string(), options));
+		let mut sender = listener.accept().await.expect("a handshake").accept().await.unwrap();
+		let mut receiver = caller.await.unwrap().unwrap();
+
+		let mut statistics = sender.statistics();
+		for _ in 0..MESSAGES {
+			sender.send(Instant::now(), Bytes::from_static(&[7; 188])).await.unwrap();
+		}
+		for _ in 0..MESSAGES {
+			clock::timeout(Duration::from_secs(3), receiver.recv())
+				.await
+				.expect("the receiver stalled")
+				.expect("the sender closed early");
+		}
+		drop(sender);
+
+		// Wait for the task to end, which closes the channel after its last report.
+		let report = clock::timeout(Duration::from_secs(10), async {
+			while statistics.changed().await.is_ok() {}
+			statistics.borrow().clone()
+		})
+		.await
+		.expect("the connection never ended");
+		assert_eq!(report.tx_unique_data, MESSAGES);
+	}
+}

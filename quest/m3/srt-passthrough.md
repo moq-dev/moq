@@ -24,5 +24,4 @@ Public API: additive passthrough mode on `moq-srt` ingest/egress config and `--p
 
 ## Related
 
-- [The SRT stack lives in kodecs as kodecs-srt](/quest/m3/srt-fork.md) - underlying SRT transport stack
 - [The TS export releases its multiplex on its PCR](/quest/m3/ts-export-pace.md) - shared egress pacing behavior

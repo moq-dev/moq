@@ -25,7 +25,7 @@ The fork is kodecs's `kodecs-srt` (decided 2026-11-30), so the sender hook lands
 Decided 2026-10-20 (maintainer): planned upstream now, because moq.pro's SRT
 enforcement needs it and nobody owned it.
 
-- Target `kodecs-srt`, the [SRT fork](/quest/m3/srt-fork.md), which replaced
+- Target `kodecs-srt`, the [SRT fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt), which replaced
   the plan to drive upstream `srt-protocol` from the shared-socket driver
   (decided 2026-11-28, maintainer, on
   [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)). The hook
@@ -63,10 +63,6 @@ maintainer, /quest-plan of the pre-cut audit), so this quest enforces a
 field that already exists. The egress cap is a field on `moq_srt::Export`,
 which both `Play::accept` and a dial-out `Client::publish` take, never a
 `with_*` setter. Wire: none.
-
-## Required
-
-- [SRT fork](/quest/m3/srt-fork.md) - the owned SRT stack whose sender this hooks into
 
 ## Related
 
