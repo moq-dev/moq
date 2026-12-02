@@ -808,17 +808,17 @@ function parseCap(value: string | null): Duration {
 	throw invalidAttribute("cap", value, 'a duration like "10s"', "moq-sync");
 }
 
-// The `<moq-sync>` holding `element`, looking past the shadow root of any component in between, as
-// a `<camera-tile>` that renders its `<moq-watch>` in its own shadow DOM.
+// The `<moq-sync>` holding `element` in the flat tree, as rendered: through the slot a component
+// assigns it to, and past the shadow root of any component in between, as a `<camera-tile>` that
+// renders its `<moq-watch>` in its own shadow DOM.
 function enclosingSync(element: Element): MoqSync | undefined {
-	let node: Element | null = element.parentElement;
-	let root: Node = element.getRootNode();
+	let node = element;
 	for (;;) {
-		const group = node?.closest("moq-sync");
-		if (group) return group instanceof MoqSync ? group : undefined;
-		if (!("host" in root)) return undefined;
-		node = (root as ShadowRoot).host;
-		root = node.getRootNode();
+		const root = node.getRootNode();
+		const parent = node.assignedSlot ?? node.parentElement ?? ("host" in root ? (root as ShadowRoot).host : null);
+		if (!parent) return undefined;
+		if (parent instanceof MoqSync) return parent;
+		node = parent;
 	}
 }
 

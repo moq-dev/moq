@@ -17,7 +17,7 @@ afterAll(() => {
 const registry = new Map<string, CustomElementConstructor>();
 globalThis.HTMLElement = class {
 	style = {};
-	parentElement: { closest(selector: string): unknown } | null = null;
+	parentElement: unknown = null;
 	#attributes = new Map<string, string>();
 	getAttribute(name: string) {
 		return this.#attributes.get(name) ?? null;
@@ -157,7 +157,8 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 	globalThis.reportError = (error: unknown) => reported.push(error);
 	const MoqSync = registry.get("moq-sync") as unknown as new () => { sync: { close(): void } };
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
-		parentElement: { closest(selector: string): unknown } | null;
+		parentElement: unknown;
+		assignedSlot?: unknown;
 		connection: { enabled: { peek(): boolean } };
 		sync: {
 			in: { sync: { peek(): unknown } };
@@ -172,7 +173,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 	const group = new MoqSync();
 	const watch = new MoqWatch();
 	try {
-		watch.parentElement = { closest: () => group };
+		watch.parentElement = group;
 		watch.connectedCallback();
 
 		// Inside the group, "instant" is a valid delay the group can't honor: it plays alone and says why.
@@ -185,14 +186,25 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		expect(reported).toEqual([watch.sync.out.error.peek()]);
 
 		// Rendered in a component's shadow root, inside the group: it still finds it.
+		const outside = { parentElement: null, getRootNode: () => document };
 		watch.disconnectedCallback();
-		watch.parentElement = { closest: () => null };
-		const host = { closest: () => group, getRootNode: () => document };
+		watch.parentElement = null;
+		const host = { parentElement: group, getRootNode: () => document };
 		(watch as unknown as { root: unknown }).root = { host };
 		watch.connectedCallback();
 		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
 		(watch as unknown as { root: unknown }).root = undefined;
+
+		// Slotted into a component whose shadow root holds the group: it finds it through its slot,
+		// though its own ancestors hold none.
+		watch.disconnectedCallback();
+		watch.parentElement = { parentElement: null, getRootNode: () => document };
+		watch.assignedSlot = { parentElement: group, getRootNode: () => ({ host: outside }) };
+		watch.connectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.sync.peek()).toBe(group.sync);
+		watch.assignedSlot = undefined;
 
 		// Moved out of the group, nothing refuses it.
 		watch.disconnectedCallback();
