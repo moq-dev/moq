@@ -111,8 +111,9 @@ final class ConnectOptions {
 }
 
 /// QUIC transport tuning for [ConnectOptions.quic]. The WebSocket fallback
-/// also takes [maxStreams], [idleTimeout], and [pingInterval], with a 30s idle
-/// timeout when [idleTimeout] is null. Null fields keep the library or backend
+/// also takes [maxStreams], [idleTimeout], [idleTimeoutUnlimited], and
+/// [pingInterval], with a 30s idle timeout when [idleTimeout] is null and
+/// [idleTimeoutUnlimited] is false. Null fields keep the library or backend
 /// default.
 final class QuicConfig {
   /// Cap on the concurrent QUIC streams the peer may open toward this
