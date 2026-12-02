@@ -513,12 +513,6 @@ class SubscriptionControls {
 		return this.#live.get(id);
 	}
 
-	/** The staleness budget in milliseconds of Range ID `id` when it is live and a live join. */
-	joinBudget(id: bigint): number | undefined {
-		const range = this.#live.get(id);
-		return range && joinBudget(range);
-	}
-
 	/** Whether {@link take} has a control to answer with now. */
 	pending(): boolean {
 		return this.#update !== undefined || (this.#peerFin && !this.#finTaken) || this.#end !== undefined;
@@ -756,13 +750,6 @@ function framed(range: WireRange): boolean {
 	return start?.absolute !== undefined && !!start.frame;
 }
 
-// A live join's staleness budget in milliseconds, undefined for any other range, one already placed
-// included: it answers no join. Mirrors the Rust `join_budget`.
-function joinBudget(range: WireRange): number | undefined {
-	const live = range.start?.live;
-	return live && (live.max ?? NO_MAX_DELAY);
-}
-
 // `entry`, a range this subscription already held, resolved as it was: a range resolves once, so
 // an update that leaves it live never looks a time start up again in newer holdings. A live join
 // stays as asked (see `due`). A start reaching back to the oldest group held stays as it was, since
@@ -789,8 +776,11 @@ function retunedRange(current: WireRange, asked: WireRange): WireRange {
 
 /** A lite-07 range still waiting for its SUBSCRIBE_START, as it was asked. Mirrors the Rust `Unstarted`. */
 interface Asked {
-	/** Its staleness budget in milliseconds when it starts with a live join not yet placed, which starts past the groups that budget expired. */
-	joins: number | undefined;
+	/**
+	 * It starts with a live join not yet placed, which starts at the history this hop vouches for
+	 * from where it is placed, whatever its max: delivery names the groups the max expired as old.
+	 */
+	joins: boolean;
 	/** It follows the live edge, starting with a live join or ending at none, so its answer waits until this hop knows the largest position. */
 	live: boolean;
 	/** It starts at the oldest group, which places it at group 0 on a track with none yet. */
@@ -801,7 +791,7 @@ interface Asked {
 
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
-	return { joins: joinBudget(range), live, oldest: range.start === undefined, time: range.start?.time };
+	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time: range.start?.time };
 }
 
 /**
@@ -2006,15 +1996,16 @@ export class Publisher {
 				const range = resolution[index];
 				// An update taken while an earlier start went out may have retired it.
 				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
-				// A live join starts where it was placed, past the groups its max expired, which may be
-				// below where delivery starts: a relay serves first the groups it holds, before those the
-				// join is owed arrive. It moves delivery down to it. Any other range starts no earlier
-				// than delivery.
+				// A live join starts at the history this hop vouches for from where it was placed, whatever
+				// its max, which may be below where delivery starts: a relay serves first the groups it
+				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
+				// range starts no earlier than delivery.
 				const ask = unstarted.get(id);
-				const budget = ask?.joins;
-				if (budget === undefined && reaches && !range.floored) continue;
-				const start =
-					budget !== undefined ? hooks.joinStart(track, range.start, budget) : historyStart(ask, range, from);
+				const joins = ask?.joins === true;
+				if (!joins && reaches && !range.floored) continue;
+				const start = joins
+					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
+					: historyStart(ask, range, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
@@ -2157,12 +2148,13 @@ export class Publisher {
 				let start: bigint | undefined;
 				if (range) {
 					// A live join placed behind where delivery started, further from the live edge than
-					// the first ranges, starts where it was placed, past the groups its max expired: the
-					// subscriber reads its answer as the join's start, so its groups from there are owed,
-					// and delivery now starts there too. So does a range naming a group on a copy that
-					// places it as its upstream answered. One reaching back there starts where the copy's
+					// the first ranges, starts at the history this hop vouches for from where it was
+					// placed, even past groups its max expired, which delivery names as old, so a wider max
+					// reads them later: the subscriber reads its answer as the join's start, so its groups
+					// from there are owed, and delivery now starts there too. So does a range naming a
+					// group on a copy that places it as its upstream answered. One reaching back there starts where the copy's
 					// feed does, once the copy knows. Any other range starts no earlier than delivery.
-					if (ask?.joins !== undefined) start = hooks.joinStart(track, range.start, ask.joins);
+					if (ask?.joins) start = hooks.joinStart(track, range.start, NO_MAX_DELAY);
 					else if (per && range.floored) start = range.start;
 					else if (per) {
 						const source = hooks.sourceStart(track);

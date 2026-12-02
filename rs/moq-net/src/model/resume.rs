@@ -4043,14 +4043,25 @@ impl Reader {
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
 			let run = run.start.max(start)..run.end.min(below).min(end.unwrap_or(u64::MAX));
-			// An OLD drop is passed as before: it may be a skip, which a version with no drop code
-			// says only that way, or a verdict under a budget other than the read's.
-			if run.is_empty() || hole.error() == crate::StreamError::Old {
+			if run.is_empty() {
 				continue;
 			}
-			for gap in delivered.gaps(run) {
-				for open in feeding.gaps(&gap) {
-					taken.push((open, hole.clone()));
+			// An OLD drop is passed, as a direct read passes the keys it owed that went stale, unless
+			// the copy received it as its upstream's verdict on groups there: a live join reaching
+			// back past groups its max expired is told of each, and reads them as gaps directly too.
+			let runs = match hole.error() == crate::StreamError::Old {
+				true => self
+					.received
+					.overlapping(&run)
+					.map(|held| held.start.max(run.start)..held.end.min(run.end))
+					.collect(),
+				false => vec![run],
+			};
+			for run in runs {
+				for gap in delivered.gaps(run) {
+					for open in feeding.gaps(&gap) {
+						taken.push((open, hole.clone()));
+					}
 				}
 			}
 		}

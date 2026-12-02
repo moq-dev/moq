@@ -354,9 +354,8 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		// The widened reader still wants the stale group, which a request of its own fills
 		// from upstream.
 		let want: BTreeSet<u64> = (0..GROUPS).collect();
-		// Widening a live join keeps where it started, past the groups B1 expired, so it takes
-		// back only the stale group above its start.
-		let widened: BTreeSet<u64> = [7].into();
+		// The join started at the oldest group, so widening takes back every group B1 expired.
+		let widened: BTreeSet<u64> = (0..5).chain([7]).collect();
 		first.update(reading(B2, [Range::ALL])).unwrap();
 		assert_eq!(received(&mut first).await, widened, "{name}: the widened reader");
 		let mut second = chain.subscribe(reading(B2, [Range::ALL])).await;

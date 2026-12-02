@@ -5994,9 +5994,10 @@ struct TrackRun {
 /// A lite-07 range still waiting for its SUBSCRIBE_START, as it was asked.
 #[derive(Clone, Copy, Debug)]
 struct Unstarted {
-	/// Its staleness budget when it starts with a live join not yet placed, which starts past
-	/// the groups that budget expired. A placed join starts where it was placed, as a time start does.
-	joins: Option<Duration>,
+	/// It starts with a live join not yet placed, which starts at the history this hop vouches
+	/// for from where it is placed, whatever its max: delivery names the groups the max expired
+	/// as old. A placed join starts where it was placed, as a time start does.
+	joins: bool,
 	/// It follows the live edge, starting with a live join or ending at none, so its answer
 	/// waits until this hop knows the largest position.
 	live: bool,
@@ -6010,7 +6011,7 @@ impl Unstarted {
 	fn new(range: &crate::track::Range, placed: bool) -> Self {
 		use crate::track::Start;
 		Self {
-			joins: join_budget(range).filter(|_| !placed),
+			joins: matches!(range.start, Start::Live { .. }) && !placed,
 			live: (matches!(range.start, Start::Live { .. }) && !placed) || range.end.is_none(),
 			oldest: range.start == Start::Oldest,
 			time: range.time(),
@@ -6056,11 +6057,6 @@ impl Unpinned {
 	fn due(&self, latest: u64) -> Vec<u64> {
 		self.by_due.range(..=(latest, u64::MAX)).map(|(_, id)| *id).collect()
 	}
-}
-
-/// A live join's staleness budget, `None` for any other range.
-fn join_budget(range: &crate::track::Range) -> Option<Duration> {
-	matches!(range.start, crate::track::Start::Live { .. }).then(|| range.budget())
 }
 
 /// The lowest latest group start that could resolve `range`'s start, unless `started`, then
@@ -6661,9 +6657,11 @@ impl TrackRun {
 			let start = match resolved {
 				Some(resolved) => {
 					// A live join placed behind where delivery started, further from the live edge
-					// than the first ranges, starts where it was placed, past the groups its max
-					// expired, even once pinned there: the subscriber reads its answer as the join's
-					// start, so its groups from there are owed, and delivery now starts there too.
+					// than the first ranges, starts at the history this hop vouches for from where it
+					// was placed, even past groups its max expired, which delivery names as old, so a
+					// wider max reads them later. So it does even once pinned there: the subscriber
+					// reads its answer as the join's start, so its groups from there are owed, and
+					// delivery now starts there too.
 					// So does a range naming a group on a copy that places it as its upstream
 					// answered. One reaching back there starts where the copy's feed does, once the
 					// copy knows. Any other range starts no earlier than delivery, except on the
@@ -6671,7 +6669,7 @@ impl TrackRun {
 					// where the source does (see [`track::Subscriber::source_start`]), so a relay's
 					// fill reaching back past the live join is served the history the source still
 					// keeps, and one in which no group will start has none.
-					let source = match own && asked.joins.is_none() {
+					let source = match own && !asked.joins {
 						true => Some((self.track).source_start(
 							resolved.start,
 							asked.reach(&resolved),
@@ -6681,21 +6679,21 @@ impl TrackRun {
 						false => None,
 					};
 					let start = match (asked.joins, source) {
-						(Some(budget), _) => Some(self.track.join_start(resolved.start, budget)),
-						(None, Some(SourceStart::Empty)) => None,
-						(None, Some(SourceStart::Named(at))) => Some(at),
+						(true, _) => Some(self.track.join_start(resolved.start, Duration::MAX)),
+						(false, Some(SourceStart::Empty)) => None,
+						(false, Some(SourceStart::Named(at))) => Some(at),
 						// Never below the floor, as a delivery an earlier range lowered would put it.
-						(None, Some(SourceStart::At { floor, first })) => {
+						(false, Some(SourceStart::At { floor, first })) => {
 							let start = floor.max(from);
 							Some(first.map_or(start, |first| first.min(start)))
 						}
-						(None, _) if per_range && resolved.floored => Some(resolved.start),
-						(None, _) if per_range => match self.track.poll_start(waiter) {
+						(false, _) if per_range && resolved.floored => Some(resolved.start),
+						(false, _) if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
 							Poll::Pending if finished => Some(resolved.start.max(from)),
 							Poll::Pending => continue,
 						},
-						(None, _) => Some(resolved.start.max(from)),
+						(false, _) => Some(resolved.start.max(from)),
 					};
 					let start = start.filter(|start| resolved.end.is_none_or(|end| end > *start));
 					if let Some(start) = start {
@@ -7410,31 +7408,33 @@ impl TrackRun {
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
 			let (from, end) = match resolved {
-				// A live join starts where it was placed, past the groups its max expired, which
-				// may be below where delivery starts: a relay serves first the groups it holds,
-				// before those the join is owed arrive.
+				// A live join starts at the history this hop vouches for from where it was placed,
+				// whatever its max, which may be below where delivery starts: a relay serves first
+				// the groups it holds, before those the join is owed arrive.
 				Some(resolved) => match asked.joins {
-					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
-					None if reaches && !resolved.floored => continue,
+					true => (self.track.join_start(resolved.start, Duration::MAX), resolved.end),
+					false if reaches && !resolved.floored => continue,
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
-					None if own
-						&& let SourceStart::Named(at) = (self.track).source_start(
-							resolved.start,
-							asked.reach(&resolved),
-							resolved.end,
-							&kio::Waiter::noop(),
-						) =>
+					false
+						if own
+							&& let SourceStart::Named(at) = (self.track).source_start(
+								resolved.start,
+								asked.reach(&resolved),
+								resolved.end,
+								&kio::Waiter::noop(),
+							) =>
 					{
 						(at, resolved.end)
 					}
 					// Never below a time start's time, which would name a group as containing it.
-					None if resolved.end.is_some_and(|end| end <= start)
-						&& self.track.reads_source(&kio::Waiter::noop()) =>
+					false
+						if resolved.end.is_some_and(|end| end <= start)
+							&& self.track.reads_source(&kio::Waiter::noop()) =>
 					{
 						(asked.reach(&resolved), resolved.end)
 					}
-					None => (resolved.start.max(start), resolved.end),
+					false => (resolved.start.max(start), resolved.end),
 				},
 				// A time start still waiting at or below the floor, as an update before the start
 				// leaves one: whichever group contains it is out of range, so the range starts
@@ -11365,11 +11365,11 @@ mod serve_group_test {
 		assert_eq!(started, [Some(2000)]);
 	}
 
-	/// An added live join reaching back past groups its max already expired starts at the
-	/// first one it hasn't, as SUBSCRIBE_START names the first group delivery serves: the
-	/// subscriber owes itself every group from the start it is told.
+	/// An added live join reaching back past groups its max already expired starts where it
+	/// was placed, and names the expired groups in SUBSCRIBE_OLD under its max, so a reader
+	/// that widens the max asks for them again.
 	#[kio::test]
-	async fn lite07_an_added_join_starts_past_the_groups_its_max_expired() {
+	async fn lite07_an_added_join_names_the_groups_its_max_expired() {
 		let mut track = track::Producer::new(
 			Arc::new(broadcast::Info::default()),
 			"test",
@@ -11401,11 +11401,16 @@ mod serve_group_test {
 		};
 		run.update(lite07_add(&run, &[(0, first)], 1, &[back]));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		let started: Vec<_> = starts(&responses(&mut writer, &log).await)
-			.into_iter()
-			.filter(|(id, _)| *id == 1)
+		let responses = responses(&mut writer, &log).await;
+		let started: Vec<_> = starts(&responses).into_iter().filter(|(id, _)| *id == 1).collect();
+		assert_eq!(started, [(1, Some(0))]);
+		let old: Vec<_> = (responses.iter())
+			.filter_map(|msg| match msg {
+				lite::SubscribeResponse::Old(old) => Some((old.groups.clone(), old.max_age)),
+				_ => None,
+			})
 			.collect();
-		assert_eq!(started, [(1, Some(2000))]);
+		assert_eq!(old, [(1000..1001, Duration::from_millis(1500))], "{responses:?}");
 	}
 
 	/// A range an update adds learns where it starts from SUBSCRIBE_START, after

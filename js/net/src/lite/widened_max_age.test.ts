@@ -59,10 +59,14 @@ for (const [version, alpn] of [
 		expect(await received(reader, 4)).toEqual([6n, 7n, 8n, 9n]);
 
 		reader.update(withMax({ delay: { max: Duration.millis(6500) } }));
-		// Lite-07 carries the live join, and widening only its max keeps where it started, past the
-		// groups the narrow max expired. A lite-06 hop carries only the max, so the join reaches back
-		// to the oldest group and takes the publisher's re-offer.
-		if (version === Version.DRAFT_06) expect(await received(reader, 4)).toEqual([2n, 3n, 4n, 5n]);
+		// Lite-07 starts the join at the oldest group, naming the groups the narrow max expired old, so
+		// the widened reader asks for them again. A lite-06 hop carries only the max, so the join reaches
+		// back to the oldest group and takes the publisher's re-offer, which the publisher judges.
+		// Lite-07's recovery lands its groups oldest first, and this reader hands out each as it lands,
+		// before the next one bounds its reach, where Rust's takes them together and finds 0 and 1 stale:
+		// asserted, so a fix shows up here.
+		const widened = version === Version.DRAFT_07 ? [0n, 1n, 2n, 3n, 4n, 5n] : [2n, 3n, 4n, 5n];
+		expect(await received(reader, widened.length)).toEqual(widened);
 		// Ending the track flushes anything else the publisher would send: nothing, not even a repeat.
 		producer.finish();
 		producer.close();

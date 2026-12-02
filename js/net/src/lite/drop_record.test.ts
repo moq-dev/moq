@@ -274,7 +274,7 @@ function behindTheEdge(write: (millis: number) => void) {
 
 // Readers on the viewer while the publisher still holds groups 0 to 5 and the relay and the
 // viewer evicted all but group 5: `owed` subscribed before the eviction and read nothing, `fresh`
-// subscribes after it, and `widened` joined past the groups its max expired and widens to history
+// subscribes after it, and `widened` was told the groups its max expired were old and widens to history
 // after it. Each is filled through the relay and never told a group was dropped. Mirrors the Rust
 // `a_relay_eviction_is_filled_by_range_for_every_reader`.
 async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<void> {
@@ -289,11 +289,15 @@ async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<
 	const read: unknown[][] = [];
 	for (let i = 0; i < 5; i++) read.push(settled(await next(first)));
 	expect(groupsOf(read)).toEqual([0n, 1000n, 2000n, 3000n, 4000n]);
-	// Half a second expires groups 0 to 2 behind the 4s edge, so the live join starts past them, at
-	// group 3, and names none of them dropped.
+	// Half a second expires groups 0 to 2 behind the 4s edge, so the live join, starting at the oldest
+	// group, names each of them old.
 	const widened = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(500) } }));
 	const stale = await drain(clock, widened);
-	expect(stale.filter((row) => row[0] !== "group")).toEqual([]);
+	expect(stale.filter((row) => row[0] !== "group")).toEqual([
+		["drop", 0n, 1n, StreamCode.Old],
+		["drop", 1000n, 1001n, StreamCode.Old],
+		["drop", 2000n, 2001n, StreamCode.Old],
+	]);
 	expect(groupsOf(stale)).toEqual([3000n, 4000n]);
 
 	// The relay and the viewer age out everything but the live edge; the publisher keeps it all.

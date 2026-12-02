@@ -72,6 +72,29 @@ struct Case {
 	early: &'static [&'static str],
 	/// Everything the ordered reader reads, ending with `end`.
 	ordered: &'static [&'static str],
+	/// A live join with its own budget instead of reading every group, widened before `after`.
+	join: Option<Join>,
+}
+
+/// A live join from the oldest group whose readers widen its budget once `early` is read.
+struct Join {
+	max: Duration,
+	widened: Duration,
+	/// Everything the arrival reader reads: the groups the widened budget still reaches, which
+	/// the ordered reader already passed as old.
+	arrived: &'static [&'static str],
+}
+
+impl Join {
+	fn subscription(max: Duration) -> Subscription {
+		let start = track::Start::Live {
+			min: None,
+			max: Some(max),
+		};
+		Subscription::default()
+			.with_ranges([track::Range::from(start)])
+			.ordered(Order::Ascending)
+	}
 }
 
 struct Publisher {
@@ -166,7 +189,11 @@ async fn remote(reader: &origin::Producer) -> moq_net::broadcast::Consumer {
 	remote.unwrap().expect("the broadcast resolves")
 }
 
-fn oldest(time: Option<u64>, until: Option<u64>) -> Subscription {
+fn oldest(case: &Case) -> Subscription {
+	if let Some(join) = &case.join {
+		return Join::subscription(join.max);
+	}
+	let (time, until) = (case.time, case.until);
 	let mut range = match time {
 		Some(time) => track::Range::from(track::Start::Time(time)),
 		None => keys(0..),
@@ -226,10 +253,11 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let ordered = broadcast
 		.track("text")
 		.unwrap()
-		.subscribe(oldest(case.time, case.until))
+		.subscribe(oldest(case))
 		.await
 		.unwrap()
 		.ordered();
+	let mut controls = vec![ordered.control()];
 	let ordered_task = {
 		let items = items.clone();
 		let mut ordered = ordered;
@@ -249,12 +277,8 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 		})
 	};
 	let arrivals = Arc::new(Mutex::new(Vec::new()));
-	let mut arrival = broadcast
-		.track("text")
-		.unwrap()
-		.subscribe(oldest(case.time, case.until))
-		.await
-		.unwrap();
+	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest(case)).await.unwrap();
+	controls.push(arrival.control());
 	let arrival_task = {
 		let arrivals = arrivals.clone();
 		kio::clock::sim::spawn(async move {
@@ -275,6 +299,12 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 
 	kio::clock::sleep(SETTLE).await;
 	let early = items.lock().unwrap().clone();
+	if let Some(join) = &case.join {
+		for control in &controls {
+			control.update(Join::subscription(join.widened)).unwrap();
+		}
+		kio::clock::sleep(SETTLE).await;
+	}
 	source.run(case.after);
 	let finished = kio::clock::timeout(TIMEOUT, async {
 		ordered_task.await.unwrap();
@@ -296,8 +326,8 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 async fn check(case: Case) {
 	let mut wrong = Vec::new();
 	let want_arrived: Vec<String> = {
-		let mut groups: Vec<String> = case
-			.ordered
+		let read = case.join.as_ref().map_or(case.ordered, |join| join.arrived);
+		let mut groups: Vec<String> = read
 			.iter()
 			.filter(|item| item.starts_with("group") || **item == "end")
 			.map(|item| item.to_string())
@@ -341,6 +371,7 @@ async fn a_created_first_group() {
 		after: &[],
 		early: &["group 1000", "end"],
 		ordered: &["group 1000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -358,6 +389,7 @@ async fn an_append_after_a_created_group_skips_from_zero() {
 		after: &[Step::Finish],
 		early: &["group 5", "group 7"],
 		ordered: &["group 5", "group 7", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -375,6 +407,7 @@ async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 		after: &[Step::Create(4), Step::Release, Step::Finish],
 		early: &[],
 		ordered: &["group 2", "group 4", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -392,6 +425,7 @@ async fn a_handle_dropped_after_the_finish_skips_its_keys() {
 		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
 		ordered: &["group 2", "group 4", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -415,6 +449,7 @@ async fn a_drop_before_the_first_append() {
 		after: &[Step::Finish],
 		early: &["gap 0..10 not found", "group 12", "group 13"],
 		ordered: &["gap 0..10 not found", "group 12", "group 13", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -431,6 +466,7 @@ async fn a_drop_between_appends() {
 		after: &[Step::Finish],
 		early: &["group 1", "gap 2..5 not found", "group 7"],
 		ordered: &["group 1", "gap 2..5 not found", "group 7", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -447,6 +483,7 @@ async fn an_append_keeps_a_drop_below_it() {
 		after: &[Step::Release, Step::Finish],
 		early: &["gap 2..4 not found", "group 6"],
 		ordered: &["gap 2..4 not found", "group 6", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -463,6 +500,7 @@ async fn a_dropping_handler_reports_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -480,6 +518,7 @@ async fn a_refusing_handler_reports_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -496,6 +535,7 @@ async fn an_unanswering_handler_reports_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -512,6 +552,7 @@ async fn a_range_before_every_group() {
 		after: &[],
 		early: &["group 10", "group 11", "end"],
 		ordered: &["group 10", "group 11", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -540,6 +581,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..4 not found", "group 4"],
 		ordered: &["gap 0..4 not found", "group 4", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -557,6 +599,7 @@ async fn in_order_creates_on_an_open_track() {
 		after: &[Step::Release, Step::Finish],
 		early: &["group 0"],
 		ordered: &["group 0", "group 1000", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -573,6 +616,7 @@ async fn in_order_appends_on_an_open_track() {
 		after: &[Step::Finish],
 		early: &["group 0", "group 1000", "group 2000"],
 		ordered: &["group 0", "group 1000", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -590,6 +634,7 @@ async fn a_time_start_between_created_groups() {
 		after: &[Step::Release, Step::Finish],
 		early: &[],
 		ordered: &["group 0", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -606,6 +651,7 @@ async fn a_time_start_between_appended_groups() {
 		after: &[Step::Finish],
 		early: &["group 0", "group 2000"],
 		ordered: &["group 0", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -635,6 +681,7 @@ async fn a_time_start_in_an_evicted_group() {
 		after: &[Step::Finish],
 		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
 		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -651,6 +698,7 @@ async fn a_time_start_before_every_group() {
 		after: &[Step::Finish],
 		early: &["group 10", "group 11"],
 		ordered: &["group 10", "group 11", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -668,6 +716,7 @@ async fn a_bounded_time_range_before_every_group() {
 		after: &[Step::Finish],
 		early: &["end"],
 		ordered: &["end"],
+		join: None,
 	})
 	.await;
 }
@@ -689,6 +738,7 @@ async fn a_time_start_in_a_recorded_drop() {
 		after: &[Step::Finish],
 		early: &["gap 2500..3000 not found", "group 4000", "group 5000"],
 		ordered: &["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -713,6 +763,49 @@ async fn a_bounded_time_range_in_evicted_groups() {
 		after: &[],
 		early: &["gap 2500..2901 not found", "end"],
 		ordered: &["gap 2500..2901 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A live join reaching back past every group skips none: the groups its max already expired
+/// are old gaps on every path, and once the readers widen the max, the arrival reader gets
+/// those the wider budget reaches.
+#[kio::test]
+async fn a_live_join_reports_the_groups_its_max_expired() {
+	check(Case {
+		name: "join past expired groups",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &[
+			"gap 0..1 old",
+			"gap 1000..1001 old",
+			"group 2000",
+			"group 3000",
+			"group 4000",
+		],
+		ordered: &[
+			"gap 0..1 old",
+			"gap 1000..1001 old",
+			"group 2000",
+			"group 3000",
+			"group 4000",
+			"end",
+		],
+		join: Some(Join {
+			max: Duration::from_millis(1500),
+			widened: Duration::from_millis(3500),
+			arrived: &["group 0", "group 1000", "group 2000", "group 3000", "group 4000", "end"],
+		}),
 	})
 	.await;
 }
