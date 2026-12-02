@@ -20,6 +20,8 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ m0, blocks the 0.22.0 cut (reje
 
 Decided 2026-11-30 (maintainer, /quest-run): ✅ land moq-dev/moq#10051's regression tests now, keep this quest in m0 blocking 0.22.0, and reproduce the hang next in the downstream app's load test, where it was seen, with trace (rejected: m3 to unblock 0.22.0; continuing the search inside moq)
 
+Decided 2026-12-02 (maintainer, /quest-run, [moq-dev/moq#10180](https://github.com/moq-dev/moq/pull/10180)): ✅ no longer blocks the 0.22.0 cut, superseding the two decisions above; move this quest to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that claim fixes it (`quest mv` refuses a claimed quest). The regression tests stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
+
 Evidence:
 [moq-dev/moq#9961 (comment)](https://github.com/moq-dev/moq/pull/9961#issuecomment-7291663550).
 A downstream load test hung 24 of 192 runs at `1518f576f7`, and still 30 of 192 with #9961
@@ -65,7 +67,7 @@ one poll, and the mock never drops bytes. The one setup that has shown it is the
 app's load test (`chains::chains`), 16 copies at once beside 40 busy loops, with each relay its own
 process.
 
-Next step: reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
+Next step, no longer cut-blocking (see the 2026-12-02 decision; the open claim decides whether to pursue it before the quest moves to m3): reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
 `1518f576f7` with the app's workaround reverted (it now starts a timed output's whole read
 30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
 beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
