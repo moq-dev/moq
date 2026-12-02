@@ -812,10 +812,15 @@ export class Sync {
 
 		const lock = effect.get(clock.lock);
 		const reference = lock === undefined ? undefined : effect.get(clock.out.reference);
-		clock.out.delay.set(
-			lock !== undefined && reference !== undefined ? Duration.millis(Math.max(0, lock - reference)) : need,
-		);
+		if (lock === undefined) this.#held = undefined;
+		else if (reference !== undefined) this.#held = Duration.millis(Math.max(0, lock - reference));
+		clock.out.delay.set(this.#held ?? need);
 	}
+
+	// In step with a group, the delay its last reference held: kept while its timeline restarts, as a
+	// hidden tile's does, so a new subscription joins the live edge as far behind as it will play
+	// rather than at its own target, which would hold its first picture until the playhead came.
+	#held: Duration | undefined;
 
 	// Why the group refuses this member, if it does. Kept while the reason holds, so a change
 	// elsewhere in the group doesn't report it again.

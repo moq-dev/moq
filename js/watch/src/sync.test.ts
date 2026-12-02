@@ -1652,6 +1652,34 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("keeps a member's delay while its timeline restarts in step, so it joins again as far behind", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// A's path takes 1.5s more than B's: B holds 1520ms to stay in step.
+		a.video.received(Duration.millis(1000), at(6500));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(1520));
+
+		// B is hidden: it stops showing video and its timeline ends. It still follows the playhead, so
+		// the delay it subscribes with on return must still reach it, not its own 20ms target.
+		b.sync.video.set(false);
+		b.video.reset();
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(1520));
+
+		// Back on screen, its first frame places it again.
+		b.sync.video.set(true);
+		b.video.received(Duration.millis(2000), at(6010));
+		await flush();
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(1510));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.
