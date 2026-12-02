@@ -38,8 +38,8 @@ to [interop green](/quest/m3/interop-green/README.md), the rest to the open
 `test-flakes-N` epic or the ci epic (narrowed 2026-12-01, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164), since those
 suites gate no release). Work that can only run after a release, such as archiving a mirror
-once a package publishes, joins m3 or waits under `## Parked`, so it never holds
-the release it waits on. The `release` branch's merge queue (to be renamed
+once a package publishes, joins m3, so it never holds the release it waits on
+(a quest parked in m0 still holds every release). The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
 into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
 `quest land` is to file a red release check, or a red Nightly batch suite

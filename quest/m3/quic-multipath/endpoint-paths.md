@@ -25,7 +25,7 @@ Split out of [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
   `handle` with its cold `undecodable` and `handle_rest`, the per-path arms
   of `handle_event`, `send_new_identifiers`, `new_path_cid`, `unused_cid`
   and `cids_full` covering both maps, `ConnectionIndex`'s path maps, and the
-  reset-token table keyed by connection and path.
+  reset-token table mapping `(remote address, reset token)` to `(connection handle, path ID)`, since a stateless reset that arrives without a usable destination CID carries only those two, with the per-path record used for cleanup.
 - `connection/mod.rs`: path 0 on the events it emits, and a cold
   `handle_other`.
 

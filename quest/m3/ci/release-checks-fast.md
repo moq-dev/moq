@@ -34,7 +34,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; the Python and Dart repeats wait for [ffi-exporter](/quest/m3/ffi-exporter.md) |
 | `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted by [drop x86_64 macOS](/quest/m2/drop-x86-macos.md) |
 
-Instructions counts its range from its newest tested run, usually a few landings ([the release count](/quest/m3/landing-counts/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
+Instructions counts a backport's range, and a promotion's or direct cut's only when no passing count covers it, usually a few landings ([the release count](/quest/m3/landing-counts/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
 
 Caching:
 

@@ -46,8 +46,12 @@ abandoned-path ACK loops:
 Defer PR 9897's helpers the one-path route never calls
 (`PendingAcks::follow`, the `PendingAcks::heard_since_sent()` method,
 `NumberSpace::resend_in_flight`) to the protocol rather than land dead code.
-The connection's own `heard_since_sent` field on `main` drives keep-alive
-and stays.
+The connection's own `heard_since_sent` field on `main` gates PTO recovery
+(`probe_when_heard`) and stays. Keep-alive follows `heard` and the probe
+interval (`Timer::KeepAlive`, `probe`), and `PathTimer` keeps main's current
+probe timer policy rather than PR 9897's `Timer::Silent` and keep-alive
+policy at `540565525`, which [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)
+superseded: each path owns that probe timer.
 
 It changes no behavior, so verify that three ways: the whole kuic suite
 passes unchanged and every drill mutation still trips, `one_path_layout` holds, and no
