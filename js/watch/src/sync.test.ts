@@ -1065,7 +1065,15 @@ describe("group", () => {
 		early.video.received(Duration.millis(1000), at(4950));
 		late.video.received(Duration.millis(1000), at(5200));
 		await flush();
-		// The faster audio-only member follows A; the slower one would hold the wall back, so it plays alone.
+		// The slower one's first arrivals may only be a backlog: it plays at its own pace, unflagged.
+		expect(late.sync.out.outOfSync.peek()).toBe(false);
+		expect(late.sync.grouped.peek()).toBe(true);
+		steady(a.video, 4000, 5040, 2300);
+		steady(early.video, 3950, 5040, 2300);
+		steady(late.video, 4200, 5240, 2100);
+		await flush();
+		// Settled, the faster audio-only member follows A; the slower one would hold the wall back, so it
+		// plays alone, flagged.
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
 		expect(early.sync.out.delay.peek()).toEqual(Duration.millis(70));
 		expect(early.sync.out.outOfSync.peek()).toBe(false);
@@ -1187,7 +1195,7 @@ describe("group", () => {
 		a.sync.close();
 	});
 
-	it("holds a restarting member's place, so the others don't jump ahead and back", async () => {
+	it("places nothing for a restarting member while nothing arrives, and lets its backlog move no one", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
 		const b = member(group, 1000);
@@ -1197,14 +1205,17 @@ describe("group", () => {
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
-		// B's publisher restarts: its only track's timeline ends until the new one's first frame.
+		// B's publisher restarts: its only track's timeline ends. Nothing says it will return, so it
+		// holds no one back meanwhile.
 		b.video.reset();
 		await flush();
 		expect(b.sync.out.reference.peek()).toBeUndefined();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
-		b.video.received(Duration.millis(2000), at(6100));
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		// Its new timeline opens on a backlog 500ms old: it places from where it was, not from that.
+		b.video.received(Duration.millis(1500), at(6100));
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
 
 		// Hidden, B shows no video and lets go of the playhead at once.
 		b.video.reset();
@@ -1615,7 +1626,7 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
-	it("holds the place of a restarting member whose clock arrived after its first frame", async () => {
+	it("holds the place of a member whose clock arrived after its first frame, across a restart", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
 		const wall = new Signal<Catalog.Clock | undefined>(undefined);
@@ -1631,8 +1642,11 @@ describe("group", () => {
 		expect(b.sync.out.outOfSync.peek()).toBe(false);
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
-		// B's timeline restarts: it keeps its place, so A doesn't jump ahead and back.
+		// B's timeline restarts and opens on a backlog 500ms old: B places from the place it held, read
+		// on the clock that arrived after its first frame, not from the backlog.
 		b.video.reset();
+		await flush();
+		b.video.received(Duration.millis(1500), at(6100));
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
@@ -1841,6 +1855,38 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("lets a member restarted on a slower path catch up for one window, then places it there", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		steady(a.video, 4000, 5000, 2100);
+		steady(b.video, 4100, 5000, 2100);
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		// B's publisher restarts on a path 300ms slower. Until its arrivals settle they may be a
+		// backlog: B follows the playhead from where it was, its frames presenting late, unflagged.
+		b.video.reset();
+		await flush();
+		let late = 0;
+		for (let t = 8000; t < 9900; t += 40) {
+			if (b.video.received(Duration.millis(t - 4400), at(t))) late++;
+			await flush();
+			expect(b.sync.out.outOfSync.peek()).toBe(false);
+		}
+		expect(late).toBeGreaterThan(0);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		// Once they settle, they place it: the wall moves to it, and its frames are on time again.
+		for (let t = 9900; t < 10_300; t += 40) b.video.received(Duration.millis(t - 4400), at(t));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(420));
+		expect(b.video.received(Duration.millis(10_300 - 4400), at(10_300))).toBe(false);
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
 	it("holds a re-shown tile's place until its arrivals settle, so its backlog moves no one", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
@@ -1874,7 +1920,7 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
-	it("holds a restarting member's place across its catalog's gap, and until its new timeline settles", async () => {
+	it("holds a restarting member's place across its catalog's gap once its frames return, until they settle", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
 		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
@@ -1886,11 +1932,12 @@ describe("group", () => {
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
 		// B's publisher restarts: its catalog, and with it its clock, goes away, then returns unchanged.
+		// Meanwhile nothing arrives from B, so it holds no one back, yet still follows the playhead.
 		wall.set(undefined);
 		b.video.reset();
 		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
-		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
 		wall.set(zero(1000));
 		await flush();
 		// Its first frames are a backlog 1s old: until they settle, B keeps the place it had.
@@ -2226,6 +2273,142 @@ describe("group", () => {
 			for (const sync of [a.sync, b, group]) sync.close();
 			await Promise.all(parked);
 		}
+	});
+});
+
+// Properties of the group's placement over seeded random walls: what each example test checks for one
+// order of events, these check for many, so a fix for one order can't quietly break another.
+describe("group properties", () => {
+	const START = 100_000;
+	let clock: Manual;
+	let installed: Installed;
+	beforeEach(() => {
+		clock = new Manual();
+		clock.jump(Duration.millis(START));
+		installed = clock.install();
+	});
+	afterEach(() => installed.close());
+
+	const zero = (ms: number) => ({ wall: Catalog.u53(ms * 1000), timescale: 1_000_000 });
+	// mulberry32: a small seeded generator, so a failing seed replays.
+	const random = (seed: number) => {
+		let a = seed >>> 0;
+		return (n: number) => {
+			a = (a + 0x6d2b79f5) >>> 0;
+			let t = a;
+			t = Math.imul(t ^ (t >>> 15), t | 1);
+			t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+			return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+		};
+	};
+
+	it("holds one playhead on a steady network, however the members start, and flags no one", async () => {
+		const failing: string[] = [];
+		for (let seed = 1; seed <= 60; seed++) {
+			const pick = random(seed);
+			const group = new Sync();
+			const members = Array.from({ length: 2 + pick(5) }, () => {
+				const sync = new Sync({ sync: group, clock: zero(1000) });
+				const target = 20 * (1 + pick(3));
+				const video = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(target)) });
+				// A path of 0-600ms, a first frame within 1.5s, then a frame every 40ms.
+				return { sync, video, target, path: 4000 + pick(13) * 50, first: START + pick(75) * 20 + pick(2) * 20 };
+			});
+			await flush();
+			const expected = Math.max(...members.map((m) => m.path - 1000 + m.target));
+			const started = Math.max(...members.map((m) => m.first)) + 40;
+			for (let t = START; t <= START + 6000; t += 20) {
+				await clock.advance(Duration.millis(20));
+				for (const m of members) {
+					if (t >= m.first && (t - m.first) % 40 === 0) m.video.received(Duration.millis(t - m.path), at(t));
+				}
+				await flush();
+				if (t < started) continue;
+				const heads = members.map((m) =>
+					m.sync.out.outOfSync.peek() ? "alone" : (m.sync.anchor() ?? 0) - 1000,
+				);
+				if (heads.some((head) => head !== expected)) {
+					failing.push(`seed ${seed} at +${t - START}ms: ${heads} against ${expected}`);
+					break;
+				}
+			}
+			for (const m of members) m.sync.close();
+			group.close();
+		}
+		expect(failing).toEqual([]);
+	});
+
+	it("settles in one pass, on one playhead within the cap, under random events", async () => {
+		const failing: string[] = [];
+		for (let seed = 1; seed <= 100; seed++) {
+			const pick = random(seed);
+			const capMs = [300, 500, 2000, 10000][pick(4)];
+			const cap = new Signal(Duration.millis(capMs));
+			const delay = new Signal<Delay>(pick(4) === 0 ? Duration.millis([50, 200, 290][pick(3)]) : "auto");
+			const group = new Sync({ cap, delay });
+			const n = 2 + pick(4);
+			const members = Array.from({ length: n }, () => {
+				const wall = new Signal<Catalog.Clock | undefined>(zero(1000 + pick(3) * 50));
+				const sync = new Sync({ sync: group, clock: wall });
+				const target = new Signal<Duration | undefined>(Duration.millis(20 * (1 + pick(4))));
+				const video = sync.track({ target });
+				const audio = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+				return { sync, video, audio, target, wall, path: 4000 + pick(8) * (capMs / 6) };
+			});
+			await flush();
+			let now = START;
+			const check = async (label: string) => {
+				await flush();
+				const state = () =>
+					members.map(
+						({ sync }) =>
+							`${sync.out.outOfSync.peek()}:${sync.out.delay.peek().asMillis()}:${sync.anchor()}`,
+					);
+				const before = state();
+				cap.set(cap.peek(), true);
+				await flush();
+				if (state().join() !== before.join()) failing.push(`seed ${seed} ${label}: not settled in one pass`);
+				const heads = new Set<number>();
+				for (const m of members) {
+					const reference = m.sync.out.reference.peek();
+					const clock = m.wall.peek();
+					const anchor = m.sync.anchor();
+					if (!m.sync.grouped.peek() || reference === undefined || !clock || anchor === undefined) continue;
+					if (anchor === reference) continue;
+					heads.add(Math.round((anchor - (clock.wall * 1000) / clock.timescale) * 1000) / 1000);
+					const held = m.sync.out.delay.peek().asMillis();
+					if (held > capMs + 1e-6)
+						failing.push(`seed ${seed} ${label}: holds ${held}ms past the ${capMs}ms cap`);
+				}
+				if (heads.size > 1) failing.push(`seed ${seed} ${label}: ${heads.size} playheads`);
+			};
+			for (let step = 0; step < 60; step++) {
+				const m = members[pick(n)];
+				const op = pick(12);
+				const gap = 40 + pick(600);
+				await clock.advance(Duration.millis(gap));
+				now += gap;
+				if (op <= 5) {
+					const frames = [1, 3, 60][pick(3)];
+					for (let i = 0; i < frames; i++) {
+						const arrival = now + i * 40;
+						m.video.received(Duration.millis(arrival - m.path - 30 + pick(30)), at(arrival));
+					}
+					await clock.advance(Duration.millis(frames * 40));
+					now += frames * 40;
+				} else if (op === 6) m.video.reset();
+				else if (op === 7) m.sync.video.set(!m.sync.video.peek());
+				else if (op === 8) m.path = Math.max(1000, m.path + (pick(3) - 1) * (capMs / 4));
+				else if (op === 9) m.target.set(Duration.millis(20 * (1 + pick(6))));
+				else if (op === 10) m.wall.set(pick(10) < 3 ? undefined : zero(1000 + pick(3) * 50));
+				else m.audio.received(Duration.millis(now - m.path - 10), at(now));
+				if (pick(10) < 7) await check(`step ${step}`);
+			}
+			await check("end");
+			for (const m of members) m.sync.close();
+			group.close();
+		}
+		expect(failing).toEqual([]);
 	});
 });
 

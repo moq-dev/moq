@@ -573,23 +573,31 @@ export class Track {
 type Verdict = { kind: "waiting" } | { kind: "joined"; lock: number } | { kind: "alone" } | { kind: "apart" };
 
 /**
- * Where a member stands with its group, decided by the group's pass alone. `new` before it has a
- * place the playhead can trust: no frame yet, a join's backlog, or a clock that changed. `placed`
- * while its fresh arrivals place it, on the clock and timeline (`zero`, `epoch`) it was placed on.
- * `restarting` once that timeline restarted, as when its publisher does: it holds `place` until the
- * new one settles, so the others neither jump ahead nor are dragged back by its backlog.
+ * Where a member stands with its group, decided by the group's pass alone. `new` places nothing
+ * until its arrivals settle, so a join's backlog drags no one, unless no settled member places
+ * yet, as when a wall starts. `placed` places from its arrivals on the clock and timeline (`zero`,
+ * `epoch`) it was placed on, until that timeline ends. `held` is one that was in step when its
+ * timeline ended or it stopped showing video: it places nothing while nothing arrives, so one gone
+ * for good holds no one, and from `place` while a new timeline's arrivals still read as a backlog.
  */
 type Standing =
-	| { kind: "new" }
-	| { kind: "placed"; zero: number; epoch: number; place: number; holdable: boolean }
-	| { kind: "restarting"; zero: number; place: number };
+	| { kind: "new"; judged?: number }
+	| { kind: "placed"; zero: number; epoch: number; place: number }
+	| { kind: "held"; zero: number; place: number };
 
 /**
  * A member of a group. The group reads the member's own sync first hand, every input in the one
  * pass that places the playhead, so no value it reads lags another it pairs it with. Its standing
  * is the group's, written only by that pass, and its verdict, which the member applies.
  */
-type Member = { sync: Sync; verdict: Signal<Verdict>; standing: Standing };
+type Member = {
+	sync: Sync;
+	verdict: Signal<Verdict>;
+	standing: Standing;
+	// Whether it held the playhead the last pass placed: only such a member counts as already in step
+	// on a tie, not one that merely followed it, as a hidden tile does.
+	holding: boolean;
+};
 
 /**
  * The group's playhead offset: the latest each member wants to trail is `place + cap`, the
@@ -602,8 +610,8 @@ type Member = { sync: Sync; verdict: Signal<Verdict>; standing: Standing };
  */
 function playhead(spans: Reach[]): { at: number; holds: Set<number> } | undefined {
 	let best: { at: number; holds: Set<number>; rank: number[] } | undefined;
-	for (const { lo: at } of spans) {
-		const holds = holders(spans, at);
+	for (const [by, { lo: at }] of spans.entries()) {
+		const holds = holders(spans, at, by);
 		let joined = 0;
 		let first = spans.length;
 		for (const index of holds) {
@@ -626,15 +634,19 @@ function playhead(spans: Reach[]): { at: number; holds: Set<number> } | undefine
  */
 type Reach = { lo: number; hi: number; tight: number; joined: boolean; returning: boolean };
 
-// The spans that hold a playhead at `at`. One coming back counts only where every holder keeps a
-// tenth of its slack under the cap, its own and the others' alike: otherwise a slow member hovering
+// The spans that hold a playhead at `at`, the earliest of span `by`. One coming back counts only
+// where it keeps a tenth of its slack under the cap; and where it would move the others, as at its
+// own earliest playhead, only where every holder keeps that much: otherwise a slow member hovering
 // at the cap would drag the others' delay to the cap and let go of it with every small change.
 // Reads no verdict but the last, so a pass that places the playhead from it settles at once.
-function holders(spans: Reach[], at: number): Set<number> {
+function holders(spans: Reach[], at: number, by: number): Set<number> {
 	const holds = new Set<number>();
-	for (const [index, span] of spans.entries()) if (span.lo <= at && at <= span.hi) holds.add(index);
-	const tight = [...holds].every((index) => at <= spans[index].tight);
-	if (!tight) for (const index of holds) if (spans[index].returning) holds.delete(index);
+	for (const [index, span] of spans.entries()) {
+		if (span.lo <= at && at <= (span.returning ? span.tight : span.hi)) holds.add(index);
+	}
+	if (spans[by].returning && ![...holds].every((index) => at <= spans[index].tight)) {
+		for (const index of holds) if (spans[index].returning) holds.delete(index);
+	}
 	return holds;
 }
 
@@ -670,9 +682,9 @@ export class Sync {
 	#members = new Signal<Member[]>([]);
 
 	/**
-	 * Whether this member's video is playing. Only such members place the group's playhead; one with
-	 * only audio follows it, or plays alone when it can't, and one receiving nothing, as captions
-	 * alone, always follows it. Set by the player.
+	 * Whether this member's video is playing. Such members place the group's playhead; one with only
+	 * audio follows it, or plays alone when it can't, and places it only where no member shows video;
+	 * one receiving nothing, as captions alone, always follows it. Set by the player.
 	 * @internal
 	 */
 	readonly video = new Signal<boolean>(true);
@@ -884,6 +896,7 @@ export class Sync {
 			sync: this,
 			verdict: new Signal<Verdict>({ kind: "waiting" }),
 			standing: { kind: "new" },
+			holding: false,
 		};
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
@@ -932,22 +945,15 @@ export class Sync {
 		return undefined;
 	}
 
-	// As a group: read `member` first hand and move its standing on. PTS zero on the group's timeline:
-	// only differences between members matter, so the viewer's own wall clock never enters, and a step
-	// in it moves nothing. Without a clock, or refused, the member has no place on it, and it is apart
-	// once it plays media without one (before its catalog it only waits); refused, at once.
-	//
-	// A refused member, or one whose clock changed, lets go of its place. A placed member that stops
-	// showing video, as a hidden tile, or whose timeline restarts, seen by its clock's epoch even when
-	// the new frame landed in the same turn, holds its place, across a gap in its catalog too, until a
-	// new timeline settles while it shows video: its first frames are a join's backlog, which would
-	// drag the wall back. A hidden member places nothing meanwhile, so it doesn't hold the others up.
-	// `fresh` is where its own arrivals put it now; `place` where it places the playhead from, if it
-	// does. `own` is its deepest track's target, as its `"auto"` delay holds alone.
-	#seat(
-		effect: Effect,
-		member: Member,
-	): { apart: boolean; zero?: number; fresh?: number; place?: number; video: boolean; own: Duration } {
+	// As a group: read `member` first hand and move its standing on, all but its promotion from `new`,
+	// which depends on the others. PTS zero on the group's timeline: only differences between members
+	// matter, so the viewer's own wall clock never enters, and a step in it moves nothing. Without a
+	// clock, or refused, the member has no place on it, and it is apart once it plays media without
+	// one (before its catalog it only waits); refused, at once. A refused member, or one whose clock
+	// changed, starts over. One in step whose timeline ends, seen by its clock's epoch even when the
+	// next frame lands in the same turn, or that stops showing video, is held at its place; one out of
+	// step starts over. `fresh` is where its own arrivals put it now.
+	#seat(effect: Effect, member: Member) {
 		const sync = member.sync;
 		const refused = sync.#refused(effect, this) !== undefined;
 		const clock = effect.get(sync.in.clock);
@@ -958,33 +964,31 @@ export class Sync {
 		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
 
 		let standing = member.standing;
-		if (refused) standing = { kind: "new" };
-		// A clock that changed while placed still places it, on the new clock, but the place mixes a
-		// reference read on the old one, so it is not held across a restart.
-		const rebased = standing.kind === "placed" && zero !== undefined && zero !== standing.zero;
-		if (standing.kind === "restarting" && zero !== undefined && zero !== standing.zero) standing = { kind: "new" };
-		// A member in step whose timeline restarts, or that stops showing video, holds its place; one out
-		// of step, or holding a mixed place, starts over.
+		if (refused || (zero !== undefined && standing.kind !== "new" && zero !== standing.zero))
+			standing = { kind: "new" };
 		if (standing.kind === "placed" && (!video || epoch !== standing.epoch)) {
-			const holds = standing.holdable && !rebased && member.verdict.peek().kind === "joined";
-			standing = holds ? { kind: "restarting", zero: standing.zero, place: standing.place } : { kind: "new" };
+			const joined = member.verdict.peek().kind === "joined";
+			standing = joined ? { kind: "held", zero: standing.zero, place: standing.place } : { kind: "new" };
 		}
 		// Its catalog gone while its timeline restarts: it is still on the clock it was placed on.
 		if (zero === undefined && standing.kind !== "new" && reference === undefined) zero = standing.zero;
 		const fresh = zero === undefined || reference === undefined ? undefined : reference - zero;
-
-		// A member showing video places from its own arrivals, unless it holds a place across a restart
-		// its new timeline hasn't settled yet.
-		if (video && zero !== undefined && fresh !== undefined && (standing.kind !== "restarting" || settled)) {
-			const holdable = standing.kind === "placed" ? standing.holdable && !rebased : true;
-			standing = { kind: "placed", zero, epoch, place: fresh, holdable };
+		// Arrivals showing video place a held member again from where they are once they settle, or at
+		// once when they put it sooner than its held place: a backlog only ever reads as later.
+		if (
+			standing.kind === "held" &&
+			video &&
+			fresh !== undefined &&
+			zero !== undefined &&
+			(settled || fresh <= standing.place)
+		) {
+			standing = { kind: "placed", zero, epoch, place: fresh };
+		}
+		// A placed member's arrivals move its place along its own timeline.
+		if (standing.kind === "placed" && fresh !== undefined && zero !== undefined) {
+			standing = { ...standing, zero, place: fresh };
 		}
 		member.standing = standing;
-
-		// One without video places from its arrivals only where no member shows video.
-		let place = fresh;
-		if (standing.kind === "placed") place = standing.place;
-		else if (standing.kind === "restarting") place = video ? standing.place : undefined;
 
 		let own = Duration.ZERO;
 		for (const { props } of effect.get(sync.#clock.parts)) own = own.max(effect.get(props.target) ?? Duration.ZERO);
@@ -992,7 +996,8 @@ export class Sync {
 			apart: refused || (!clock && reference !== undefined),
 			zero,
 			fresh,
-			place,
+			epoch,
+			settled,
 			video,
 			own: own.min(DELAY_MAX),
 		};
@@ -1006,24 +1011,62 @@ export class Sync {
 		// The delay a member needs held behind its earliest arrival: its own measured target in "auto",
 		// or the group's fixed delay, which replaces it as it would for a sync playing alone.
 		const mode = effect.get(this.in.delay);
-		const members = effect.get(this.#members).map((member) => {
-			const seat = this.#seat(effect, member);
-			const target = (Duration.is(mode) ? mode : seat.own).asMillis();
+		const read = effect.get(this.#members).map((member) => ({ member, ...this.#seat(effect, member) }));
+
+		// A new member showing video places from its arrivals once they settle, or at once while no
+		// settled member places, as when a wall starts. Read before any promotion, so the order of the
+		// members changes nothing.
+		const anchored = read.some(
+			(m) => !m.apart && m.video && m.settled && m.fresh !== undefined && m.member.standing.kind !== "held",
+		);
+		for (const m of read) {
+			const s = m.member.standing;
+			if (s.kind !== "new" || m.apart || !m.video || m.fresh === undefined || m.zero === undefined) continue;
+			if (m.settled || !anchored)
+				m.member.standing = { kind: "placed", zero: m.zero, epoch: m.epoch, place: m.fresh };
+		}
+
+		// Where each places the playhead from, if it does: a placed member from its arrivals, a held one
+		// from its held place while a new timeline's arrivals come in, a member without video from its
+		// arrivals where none shows video.
+		const sources = read.map((m) => {
+			const standing = m.member.standing;
+			let place: number | undefined;
+			if (standing.kind === "placed") place = standing.place;
+			else if (standing.kind === "held") place = m.video && m.fresh !== undefined ? standing.place : undefined;
+			else if (!m.video) place = m.fresh;
+			return { m, place };
+		});
+		// A held place only shields the others from a backlog: with no other member placing beside it, its
+		// own arrivals place it, as they would a lone player's.
+		const shields = (m: (typeof read)[number]) =>
+			sources.some((other) => other.m !== m && other.place !== undefined && other.m.video === m.video);
+		const members = sources.map(({ m, place: from }) => {
+			const standing = m.member.standing;
+			const place = standing.kind === "held" && from !== undefined && !shields(m) ? m.fresh : from;
+			const target = (Duration.is(mode) ? mode : m.own).asMillis();
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
 			// the verdict is this pass's output.
-			const last = member.verdict.peek().kind;
+			const last = m.member.verdict.peek().kind;
 			const tight = Math.min(cap, cap - (cap - target) / 10);
-			const reach = last === "alone" ? tight : cap;
-			return { member, ...seat, target, reach, tight, joined: last === "joined", returning: last === "alone" };
+			return {
+				...m,
+				standing,
+				place,
+				target,
+				tight,
+				joined: last === "joined" && m.member.holding,
+				returning: last === "alone",
+			};
 		});
 
-		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
-		// Only a member that can hold some delay within its reach places it: one whose own target is
-		// past it plays alone, and leaves the playhead to the others.
+		// Members showing video place the playhead; the rest only follow it, unless none shows video.
+		// Only a member that can hold some delay within its reach places it: one whose own target is past
+		// it plays alone, and leaves the playhead to the others.
 		const able = members.flatMap((m) =>
-			m.apart || m.zero === undefined || m.place === undefined || m.target > m.reach
+			m.apart || m.zero === undefined || m.place === undefined || m.target > (m.returning ? m.tight : cap)
 				? []
 				: [{ ...m, place: m.place }],
 		);
@@ -1032,7 +1075,7 @@ export class Sync {
 		const chosen = playhead(
 			placing.map((m) => ({
 				lo: m.place + m.target,
-				hi: m.place + m.reach,
+				hi: m.place + cap,
 				tight: m.place + m.tight,
 				joined: m.joined,
 				returning: m.returning,
@@ -1040,9 +1083,10 @@ export class Sync {
 		);
 		const at = chosen?.at;
 		const held = new Set(placing.flatMap((m, index) => (chosen?.holds.has(index) ? [m.member] : [])));
-		const placers = new Set(placing.map((m) => m.member));
+		for (const m of members) m.member.holding = held.has(m.member);
 
-		for (const { member, apart, zero, fresh, target, reach } of members) {
+		for (const { member, apart, zero, fresh, epoch, standing, place, target, tight, returning } of members) {
+			const reach = returning ? tight : cap;
 			let verdict: Verdict;
 			if (apart) verdict = { kind: "apart" };
 			// No clock yet, as before its catalog arrives: nowhere to place it, nothing to flag.
@@ -1051,17 +1095,32 @@ export class Sync {
 			// received or not.
 			else if (target > reach) verdict = { kind: "alone" };
 			else if (at === undefined) verdict = { kind: "waiting" };
-			// A member placing the playhead is in step exactly when it holds it, from the place it holds,
-			// across a restart too. One following it is judged on its own arrivals; one that has received
-			// nothing, as a hidden tile or captions alone, follows it. The lock is the playhead in its own
-			// reference domain, from the very zero its place was read with.
-			else if (
-				placers.has(member)
-					? held.has(member)
-					: fresh === undefined || (fresh + target <= at && at <= fresh + reach)
-			)
-				verdict = { kind: "joined", lock: at + zero };
-			else verdict = { kind: "alone" };
+			// A member placing the playhead from its arrivals is in step exactly when it holds it. Any
+			// other, a held one placing from its held place included, is judged on its own arrivals, and
+			// one that has received nothing, as a hidden tile or captions alone, follows it. Arrivals that
+			// may still be a backlog, a restart's or a newcomer's not yet judged on this timeline, don't
+			// flag it either: it follows the playhead, its backlog presenting late as it lands, until they
+			// settle. The lock is the playhead in its own reference domain, from the very zero its place
+			// was read with.
+			else {
+				const fits =
+					standing.kind === "placed" && place !== undefined
+						? held.has(member)
+						: fresh === undefined || (fresh + target <= at && at <= fresh + reach);
+				// A backlog only ever reads as later than it is: one placing it too late to hold the playhead
+				// may be one; too early, never.
+				const backlog =
+					!member.sync.#clock.settled.peek() &&
+					fresh !== undefined &&
+					fresh + target > at &&
+					(standing.kind === "held" || (standing.kind === "new" && standing.judged !== epoch));
+				verdict = fits || backlog ? { kind: "joined", lock: at + zero } : { kind: "alone" };
+				// A new member judged on its arrivals is past its backlog on this timeline, so the call
+				// doesn't depend on when the pass runs.
+				if (standing.kind === "new" && fresh !== undefined && !(backlog && !fits)) {
+					member.standing = { kind: "new", judged: epoch };
+				}
+			}
 			member.verdict.set(verdict);
 		}
 	}
