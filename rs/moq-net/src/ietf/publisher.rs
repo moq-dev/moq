@@ -4688,16 +4688,9 @@ impl Joining {
 		subscribe_id: RequestId,
 	) -> Poll<Result<JoinAnswer, Error>> {
 		let joined = 'joined: {
-			// The request reader is what the subscriber FINs or resets.
-			if super::request_stream::poll_cancel(
-				stream,
-				finished,
-				messages,
-				super::request_stream::fin_cancels(publisher.version),
-				waiter,
-			)
-			.is_ready()
-			{
+			// The request reader is what the subscriber FINs or resets. A FIN is not a
+			// cancel of a FETCH (see [`FetchOpen::fin_cancels`]).
+			if super::request_stream::poll_cancel(stream, finished, messages, false, waiter).is_ready() {
 				break 'joined Err(Error::Stream(StreamError::Cancel));
 			}
 			let pending = &mut self.pending;
@@ -4995,8 +4988,12 @@ impl FetchServe {
 }
 
 impl FetchOpen {
+	/// A FIN only ends the requester's input on every draft: a FETCH is cancelled with
+	/// STOP_SENDING on its request stream (draft-18 section 5.2) or a reset, which the
+	/// writer closing reports. A requester may FIN as soon as the FETCH is out, and reading
+	/// that as a cancel drops any fetch whose FIN is seen before it is answered.
 	fn fin_cancels(&self) -> bool {
-		super::request_stream::fin_cancels(self.publisher.version)
+		false
 	}
 
 	/// Refuse the request with `error`, delivered on the following polls.
@@ -15092,6 +15089,55 @@ mod serve_tests {
 		}
 	}
 
+	/// A requester may FIN its request stream as soon as the FETCH is out (a relay proxying
+	/// a FETCH does): that ends its input, not the request, so the group is still served.
+	#[kio::test]
+	async fn a_fetch_is_served_after_its_requester_fins() {
+		for version in FETCH_DRAFTS {
+			let h = serve(version);
+			let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"fetched after FIN".as_slice()))
+				.unwrap();
+			group.finish().unwrap();
+			settle().await;
+
+			// The request stream reads as finished from the start: the FETCH, then a FIN.
+			let requester = ScriptedSession::per_stream_eof(vec![Vec::new()]);
+			let stream = Stream::open(&crate::driver::Transport::new(requester), version)
+				.await
+				.unwrap();
+			let fetch_type = fetch_range(
+				version,
+				"video",
+				Location { group: 0, object: 0 },
+				Location { group: 0, object: 1 },
+			);
+			h.publisher
+				.clone()
+				.run_fetch_stream(
+					stream,
+					ietf::Fetch {
+						authorization_token: None,
+						request_id: FETCH_ID,
+						subscriber_priority: 128,
+						group_order: GroupOrder::Ascending,
+						fetch_type,
+						range_filters: false,
+						fill_timeout: true,
+						properties_wanted: true,
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(
+				occurrences(&h.log, b"fetched after FIN"),
+				1,
+				"{version}: the FETCH was dropped at its requester's FIN"
+			);
+		}
+	}
+
 	/// A standalone FETCH of `room/<track>`, spelled as [`standalone_fetch`] describes.
 	fn fetch_range(version: Version, track: &'static str, start: Location, end: Location) -> FetchType<'static> {
 		let namespace = crate::Path::from_static("room");
@@ -17692,8 +17738,10 @@ mod serve_tests {
 		assert_eq!(demanded(), !matches!(setup, Setup::Resolving), "{version} {setup:?}");
 
 		match kind {
-			// A FIN only ends a TRACK_STATUS requester's input; a reset withdraws it.
-			request::Kind::TrackStatus => request.close(crate::lite::test_transport::Close::Reset),
+			// A FIN only ends a FETCH or TRACK_STATUS requester's input; a reset withdraws it.
+			request::Kind::Fetch | request::Kind::TrackStatus => {
+				request.close(crate::lite::test_transport::Close::Reset)
+			}
 			_ => withdraw(&request, version),
 		}
 		let res = kio::clock::timeout(std::time::Duration::from_secs(1), serving)
