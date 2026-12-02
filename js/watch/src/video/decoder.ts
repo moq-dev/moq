@@ -612,7 +612,7 @@ class Rendition {
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// The consumer reads it exactly; the subscription asks upstream for `#wire` instead.
 	#delay: Getter<Container.Delay>;
 	// What the subscription asks upstream: the delay, under the sync's coarse budget.
 	#wire: Getter<Container.Delay>;

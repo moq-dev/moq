@@ -1077,7 +1077,8 @@ export class Sync {
 
 	/**
 	 * The PTS that should be rendering right now, derived from the reference and delay; zero until
-	 * media time zero's turn. Undefined before ingress or while buffered startup is filling.
+	 * media time zero's turn. Undefined before ingress or while buffered startup is filling; in step
+	 * with a group, its playhead places it before anything is received.
 	 */
 	now(): Duration | undefined {
 		return this.#clock.now();

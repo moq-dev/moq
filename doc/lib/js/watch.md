@@ -114,7 +114,8 @@ and each publisher must advertise one. A `<moq-watch>` that a component renders
 in its own shadow DOM joins the `<moq-sync>` holding that component, and one
 slotted into a component joins the `<moq-sync>` its slot sits in. The group is
 found when the `<moq-watch>` connects: a slot assigned only later, as a
-component rendering after its children connect, is not followed.
+component rendering after its children connect, is not followed, nor is a slot
+in a closed shadow root, which hides its assignment.
 
 ```html
 <moq-sync style="display: grid; grid-template-columns: 1fr 1fr">
@@ -179,8 +180,8 @@ which links to the shared one; `player.sync.out.outOfSync` and
 
 ## Binding from a framework
 
-`import "@moq/watch/element"` registers `<moq-watch>` when the module
-evaluates. Until then the tag is a plain `HTMLElement`, so a framework ref
+`import "@moq/watch/element"` registers `<moq-watch>` and `<moq-sync>` when the
+module evaluates. Until then the tag is a plain `HTMLElement`, so a framework ref
 (Svelte's `bind:this`, React's `ref`) to it reads `undefined` for
 `el.broadcast` and friends. Import the element statically in browser-only
 entrypoints. With SSR, import it in a client-side mount hook and wait:
