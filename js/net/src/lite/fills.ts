@@ -16,16 +16,22 @@ import { hasRanges, type Version } from "./version.ts";
 const NO_PRIORITY = -128;
 
 /**
- * Why the subscription that asked for groups will not deliver them.
+ * Why the subscription that asked for groups will not deliver them, and the error a reader asking
+ * for them gets. Mirrors the Rust `Refusal`.
  *
- * `lost` when the source can never have them, past the track's end, which the track records so no
- * reader asks again. Anything else answers only the fills owing them now, since another request
- * may still get them: a SUBSCRIBE_DROP is the subscription's alone, a stale drop judges a budget,
- * and a range starting past them is the subscriber's own choice.
+ * - `lost`: the source can never have them, past the track's end, which the track records so no
+ *   reader asks again.
+ * - `stale`: judged stale under a budget (a SUBSCRIBE_OLD, or any drop before lite-07).
+ * - `scoped`: a lite-07 SUBSCRIBE_DROP, the subscription's alone.
+ * - `passing`: not delivered on this subscription, which says nothing of the source.
+ *
+ * A fill that asked for `stale` or `scoped` groups is recovered once, since another request may
+ * still get them. Anything but `lost` answers only the fills owing them now. A SUBSCRIBE_SKIP's
+ * groups are `passing`: the skip the track records answers the fills owing them first.
  */
 export interface Refusal {
+	kind: "lost" | "stale" | "scoped" | "passing";
 	error: Error;
-	lost: boolean;
 }
 
 /** Groups a subscription refused, and why. */
@@ -35,12 +41,22 @@ export interface Refused extends Run {
 
 /** The source does not have the groups, as past the track's end: lost, so the track records it. */
 export function dropped(error: Error): Refusal {
-	return { error, lost: true };
+	return { kind: "lost", error };
 }
 
 /** Not delivered on this subscription, which says nothing of the source. */
 export function passing(error: Error): Refusal {
-	return { error, lost: false };
+	return { kind: "passing", error };
+}
+
+/** Judged stale, so an asked fill is recovered once. */
+export function stale(error: Error): Refusal {
+	return { kind: "stale", error };
+}
+
+/** Dropped by a lite-07 subscription alone, so an asked fill is recovered once. */
+export function scoped(error: Error): Refusal {
+	return { kind: "scoped", error };
 }
 
 /** `runs` with `[start, end)` refused by `refusal` instead, so a repeated refusal costs nothing. */
@@ -180,14 +196,13 @@ export class RangeFills {
 	}
 
 	/**
-	 * The subscription will not deliver `[start, end)`: a fill owing one is refused with `error`,
-	 * or, when `recover` says another request may still get it (a drop, never a skip), recovered
-	 * once first.
+	 * The subscription will not deliver `[start, end)`: a fill owing one is answered with `refusal`,
+	 * or recovered once first when the refusal says another request may still get it.
 	 */
-	refuse(start: bigint, end: bigint, error: Error, recover: boolean): void {
+	refuse(start: bigint, end: bigint, refusal: Refusal): void {
 		// Only what a fill asked for: a fill asks for nothing the subscription dropped before it.
 		for (const run of clip(this.ask.groups, start, end)) {
-			if (recover) {
+			if (refusal.kind === "stale" || refusal.kind === "scoped") {
 				const done = clip(this.#recovered, run.start, run.end);
 				for (const fresh of runGaps(done, run.start, run.end))
 					insertRun(this.#toRecover, fresh.start, fresh.end);
@@ -195,10 +210,10 @@ export class RangeFills {
 				// recovery still out asks for it, whose answer it waits on.
 				for (const again of done)
 					for (const stands of runGaps(this.#recovering, again.start, again.end))
-						this.#setRefused(stands.start, stands.end, passing(error));
+						this.#setRefused(stands.start, stands.end, refusal);
 				continue;
 			}
-			this.#setRefused(run.start, run.end, passing(error));
+			this.#setRefused(run.start, run.end, refusal);
 		}
 		this.#bump();
 	}
@@ -520,7 +535,7 @@ export class Stall {
 }
 
 function answer(refusal: Refusal, fill: track.FillGroups, start: bigint, end: bigint): void {
-	if (refusal.lost) fill.dropGroups(start, end);
+	if (refusal.kind === "lost") fill.dropGroups(start, end);
 	else fill.refuseGroups(start, end, refusal.error);
 }
 

@@ -20,9 +20,9 @@ quest gate just rs tla moq-net/verify/subscribe/SubscribeDedup.tla -config rs/mo
 
 | Config | States, time |
 | --- | --- |
-| `SubscribeAccounting.cfg` | 122M, 13 minutes |
+| `SubscribeAccounting.cfg` | 163M, 19 minutes |
 | `SubscribeAccountingCutGroupEnd.cfg` | a second |
-| `SubscribeAccountingPlainReset.cfg` | 51.8M, 5 minutes |
+| `SubscribeAccountingPlainReset.cfg` | 93.8M, 11 minutes |
 | `SubscribeDedupQuick.cfg` (iterate with this first) | 7.34M, 36 seconds |
 | `SubscribeDedup.cfg` | 53.8M, 6 minutes |
 | `SubscribeDedupThree.cfg` | 256M, 37 minutes |

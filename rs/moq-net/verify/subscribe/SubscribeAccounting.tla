@@ -92,11 +92,12 @@ DropMsg(gs) == [type |-> "drop", gs |-> gs]
 OldMsg(gs) == [type |-> "old", gs |-> gs]
 SkipMsg(gs) == [type |-> "skip", gs |-> gs]
 
-\* The message naming a group given up with `err` (`settle_failed`, `given_up`).
-GivenUpMsg(gs, err) ==
-    CASE err = "old" -> OldMsg(gs)
-      [] err = "skip" -> SkipMsg(gs)
-      [] OTHER -> DropMsg(gs)
+\* The messages that may name a group given up with `err` (`settle_failed`, `given_up`): a
+\* stale one is named in an OLD under a finite budget, or in a DROP under none.
+GivenUpMsgs(gs, err) ==
+    CASE err = "old" -> {OldMsg(gs), DropMsg(gs)}
+      [] err = "skip" -> {SkipMsg(gs)}
+      [] OTHER -> {DropMsg(gs)}
 
 VARIABLES
     \* The publisher's track cursor: its verdict on each start.
@@ -196,7 +197,7 @@ CursorGiveUp(g, kind) ==
             /\ nskip' = Named(nskip, {g})
             /\ UNCHANGED ndrop
        ELSE /\ served' = served \cup Span(g)
-            /\ resp' = Append(resp, GivenUpMsg(Span(g), kind))
+            /\ \E m \in GivenUpMsgs(Span(g), kind) : resp' = Append(resp, m)
             /\ ndrop' = Named(ndrop, {g})
             /\ UNCHANGED nskip
     /\ UNCHANGED <<late, ends, outq, folded, streams, subVars>>
@@ -281,7 +282,7 @@ PubOutcomes ==
     /\ LET g == Head(outq)[1]
            err == Head(outq)[2]
            gs == Span(g)
-       IN /\ resp' = Append(resp, GivenUpMsg(gs, err))
+       IN /\ \E m \in GivenUpMsgs(gs, err) : resp' = Append(resp, m)
           /\ served' = served \cup gs
           /\ IF err = "skip"
              THEN nskip' = Named(nskip, {g}) /\ UNCHANGED ndrop

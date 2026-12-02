@@ -7087,7 +7087,7 @@ mod tests {
 		assert!(fills.poll(&serve, &copy, None, true, &waiter).unwrap());
 		assert_eq!(fills.ask.groups.iter().cloned().collect::<Vec<_>>(), [0..4]);
 
-		fills.refuse(0..2, Refusal::dropped(crate::StreamError::Old));
+		fills.refuse(0..2, Refusal::Stale);
 		assert!(fills.poll(&serve, &copy, None, true, &waiter).unwrap());
 		assert!(fills.recovering(), "0..2 recovered on its own subscription");
 		assert_eq!(
@@ -7594,7 +7594,7 @@ mod tests {
 
 	/// On lite-07 an OLD drop is final, recorded as a stale verdict under the max age it names:
 	/// a SUBSCRIBE_UPDATE widening the budget reopens nothing, and a drop judged under the
-	/// wider one, or the publisher's own, is recorded under that, never the narrowest asked.
+	/// wider one is recorded under that, never the narrowest asked.
 	#[kio::test]
 	async fn an_update_reopens_no_stale_drop() {
 		let budget = Duration::from_millis(500);
@@ -16475,12 +16475,11 @@ impl ServeLoop {
 				match serve.subscriber.version.has_skip() {
 					true => {
 						self.serving.drop_received(groups.clone());
-						self.range_fills.refuse(groups, Refusal::scoped());
+						self.range_fills.refuse(groups, Refusal::Scoped);
 					}
 					false => {
 						self.serving.give_up(groups.clone(), track::Hole::superseded());
-						self.range_fills
-							.refuse(groups, Refusal::dropped(crate::StreamError::Old));
+						self.range_fills.refuse(groups, Refusal::Stale);
 					}
 				}
 			}
@@ -16495,7 +16494,7 @@ impl ServeLoop {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
 				// A fill owing them is answered: the source never had them.
-				self.range_fills.refuse(groups.clone(), Refusal::skipped());
+				self.range_fills.refuse(groups.clone(), Refusal::Skipped);
 				// A group that finished here was produced after all, so the skip contradicts it:
 				// it keeps the group, and the session goes on, since the draft requires no more.
 				let cached = self.serving.skip_received(groups.clone());
@@ -16530,8 +16529,7 @@ impl ServeLoop {
 					self.serving
 						.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
 				}
-				self.range_fills
-					.refuse(groups, Refusal::dropped(crate::StreamError::Old));
+				self.range_fills.refuse(groups, Refusal::Stale);
 			}
 			// OK just resolves the range (the producer already orders
 			// groups).

@@ -57,7 +57,7 @@ Scope in `rs/moq-hls`:
        leave `moq-mux`'s publisher discontinuity contract untouched so legacy
        (`lite-06` / `moq-transport`) and JS subscribers keep receiving
        hang-04 pause markers on the shared track. In `WatchMedia`'s metadata
-       watcher, combine wire `GROUP_END` / `SUBSCRIBE_DROP(SKIP)` with marker
+       watcher, combine wire `GROUP_END` / `SUBSCRIBE_SKIP` with marker
        detection from what metadata already reports: recognize candidate
        discontinuity or trailing stop markers by their tiny declared wire size
        (accounting for LOC variable-length headers, not only fixed empty-frame

@@ -94,6 +94,8 @@ import {
 	type Refused,
 	refuseRun,
 	Stall,
+	scoped,
+	stale,
 } from "./fills.ts";
 import * as Fit from "./fit.ts";
 import { type Group as GroupMessage, readFrames } from "./group.ts";
@@ -3115,26 +3117,26 @@ export class Subscriber {
 				if (hasSkip(this.version)) entry.tail.drop(start, end);
 				else entry.tail.account(start, end);
 				this.#dropped(entry, start, end);
-				let error: Error;
+				let refusal: Refusal;
 				if ("old" in resp) {
 					// Stale, recorded under the max age it names it judged under: a reader wider than that
 					// does not settle on it, and asks for the group with a request of its own.
 					hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
-					error = new StreamError(StreamCode.Old);
+					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
 					// Before lite-07 a drop carries no code and only ever names staleness, judged under no
 					// budget this side can see: superseded, as it always read. Mirrors the Rust
 					// `ServeLoop::apply_response`.
 					hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
-					error = new StreamError(StreamCode.Old);
+					refusal = stale(new StreamError(StreamCode.Old));
 				} else {
 					// A lite-07 drop is this subscription's alone, which says nothing of whether the groups
 					// exist: a copy of one still arriving on it is given up for now, and a reader that still
 					// wants one asks a fill, which another request or route may answer.
 					hooks.loseTrackGroups(entry.track, start, end);
-					error = new NotFound(`group ${start}`);
+					refusal = scoped(new NotFound(`group ${start}`));
 				}
-				entry.fills?.refuse(start, end, error, true);
+				entry.fills?.refuse(start, end, refusal);
 			}
 		}
 	}
@@ -3185,7 +3187,7 @@ export class Subscriber {
 	#skipped(entry: SubscribeEntry, start: bigint, end: bigint): void {
 		entry.tail.account(start, end);
 		// A fill owing them is answered: the source never had them.
-		entry.fills?.refuse(start, end, new NotFound(`group ${start}`), false);
+		entry.fills?.refuse(start, end, passing(new NotFound(`group ${start}`)));
 		// A group that arrived was produced after all, so the skip contradicts it: it keeps the
 		// group, and the session goes on, since the draft requires no more.
 		const [cached] = hooks.skipTrackGroups(entry.track, start, end);

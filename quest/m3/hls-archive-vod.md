@@ -48,7 +48,7 @@ Scope:
      the `0.22.0` cut, and a reader accepts exactly `VERSION`
      (`rs/moq-archive/src/lib.rs`), so changing what existing bytes mean would
      refuse every 0.22 recording. Persist each group's explicit `GROUP_END`
-     extent and the declared skip ranges (`SUBSCRIBE_DROP(SKIP)`) in an
+     extent and the declared skip ranges (`SUBSCRIBE_SKIP`) in an
      additive member or companion record a reader can skip, beside the group
      starts, frame timestamps, and frame lengths it already writes.
    - Because archive objects are write-once (`rs/moq-archive/src/producer/track.rs`),
@@ -88,7 +88,7 @@ Scope:
      full VOD. Then trim the rendered playlist to `[start, end)`. Test an off-grid group whose
      placement depends on a successor past the rounded boundary.
    - Pauses and group extents come from wire `GROUP_END` and
-     `SUBSCRIBE_DROP(SKIP)`, plus tiny-size candidate marker probing when
+     `SUBSCRIBE_SKIP`, plus tiny-size candidate marker probing when
      ambiguous, matching `hls-server-lifecycle.md` and accounting for LOC
      variable-length headers. A probe over moq-net fetches the whole group
      (`fetch_group` has no end; `group::Consumer::with_range` moves only the
