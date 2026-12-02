@@ -227,7 +227,7 @@ async fn a_recovery_outlives_the_track_finishing() {
 async fn a_recovery_takes_a_skip_inside_it() {
 	kio::clock::timeout(TIMEOUT + cache::DEFAULT_EXPIRY * 3, async {
 		let fixture = Fixture::new(2).await;
-		fixture.track.skip_to(3);
+		fixture.track.requests().skip_groups(2..3);
 		for start in 3..6 {
 			let group = fixture
 				.track

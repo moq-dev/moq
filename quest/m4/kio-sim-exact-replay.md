@@ -96,6 +96,10 @@ Agent's choices, for the implementer to revisit:
 
 Public API: additive (a new opt-in in `kio::clock::sim`). Wire: none.
 
+## Closes
+
+- [#10160](https://github.com/moq-dev/moq/issues/10160)
+
 ## Related
 
 - [Cluster fault schedules](/quest/m4/cluster-fault-schedules.md) - its

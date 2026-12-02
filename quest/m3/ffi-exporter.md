@@ -11,9 +11,13 @@ UniFFI dependency are deleted, and the three `kixelated/uniffi-*` generator
 forks are archived. The switch is a breaking release of every binding
 (decided 2026-11-16): the hand-written parts of each wrapper keep their API
 except where a decision below says so, and the generated names the wrappers
-re-export may change.
+re-export may change. Nightly compiles each target once for every binding,
+with no second moq-ffi build for the Python wheels or for generating the Dart
+bindings.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns [cpp-ffi-reuse](/quest/m3/cpp-ffi-reuse.md)'s four-host gates. Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/m0/release-checks.md).
 
 Decided 2026-11-02 (maintainer, /quest-unblock): moq skips rust2's UniFFI fork and switches straight to the
 exporter. rust2 decided on 2026-10-25, from
@@ -145,8 +149,9 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     `moq_ffi` and, in a checkout, on the export's `dart/` by path.
   - Consumers lose what rust2 rejected in #915: the hook's `user_defines`
     override of the library (a checkout builds from source instead), the
-    `x86_64-apple-ios` simulator library (Intel Macs; the source build still
-    maps it), and the `.sha256` release assets (`release.json` pins them).
+    `x86_64-apple-ios` simulator library (Intel Macs; [drop x86_64
+    macOS](/quest/m2/drop-x86-macos.md) drops it first, decided 2026-12-01),
+    and the `.sha256` release assets (`release.json` pins them).
     Floors are not Flutter's defaults: the build carries moq's Android API 26
     (MediaCodec, checked today in `dart/moq_ffi/hook/build.dart`) and iOS 16.0
     (the `IPHONEOS_DEPLOYMENT_TARGET` `release-ffi.yml` sets to avoid
@@ -306,8 +311,7 @@ generated C type names become CamelCase, every generated C async callback gains
 `MoqAudioEncoderFinished` becomes `MoqAudioEncoderFinish` in every language,
 the FFI Swift module
 becomes `MoqFfi`, moq-ffi's floors rise to Python 3.11, macOS 13, and Swift
-6.2 with no sdist, `moq_ffi` loses its `user_defines` override and its
-x86_64 iOS simulator library, and any other generated name the wrappers
+6.2 with no sdist, `moq_ffi` loses its `user_defines` override, and any other generated name the wrappers
 re-export may change, each listed in the PR.
 Wire: none.
 

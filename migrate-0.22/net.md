@@ -492,7 +492,7 @@ group.finish()?;
 ```
 
 To stream a large first frame, `track::Producer::{append_frame, create_frame}` take a `frame::Info` and return a `frame::Producer`, whose `finish` hands back the group.
-Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::TimestampMismatch`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range, err)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
+Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::TimestampMismatch`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
 A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)` as each frame's timestamp, every frame of a group carrying its group's key, with keys increasing as sequences did.
 `Error::Unsupported` now resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`, `StreamError::NotSupported`) instead of `INTERNAL`; an older peer reads it as an unknown code.
 

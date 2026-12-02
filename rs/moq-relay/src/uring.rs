@@ -493,7 +493,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
+	transport.limits.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
 	// the same ones rather than each backend's own.
@@ -699,7 +699,7 @@ async fn accept(
 				.iter()
 				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
 				.cloned();
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web_transport_proto::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}

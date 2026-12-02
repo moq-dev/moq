@@ -3,7 +3,7 @@ import { Duration, now, Wall, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Path } from "@moq/net";
-import { arrivedAt, Tally } from "./feedback";
+import { arrivedAt, Tally } from "./feedback.ts";
 
 const live = { path: Path.from("room/live.hang"), id: "video" };
 

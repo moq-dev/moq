@@ -8,8 +8,8 @@ import type { Manual } from "@moq/clock/test";
 import * as cache from "../cache.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { StreamCode, StreamError, toStreamCode } from "../error.ts";
-import { hooks, type Recv, staleHole } from "../internal.ts";
+import { StreamCode, toStreamCode } from "../error.ts";
+import { holeError, hooks, type Recv, staleHole } from "../internal.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -18,8 +18,8 @@ import { withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Subscription, Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { SubscribeDrop, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP, hasSkip, Version } from "./version.ts";
+import { SubscribeDrop, SubscribeOld, SubscribeSkip, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
+import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -29,16 +29,17 @@ afterEach(() => mock.restore());
 // A hop of the chain: the publisher to the relay, or the relay to the viewer.
 type Hop = "up" | "down";
 
-// A SUBSCRIBE_DROP or SUBSCRIBE_SKIP a subscriber decoded, and on which hop.
+// A SUBSCRIBE_DROP, SUBSCRIBE_SKIP, or SUBSCRIBE_OLD a subscriber decoded, and on which hop.
 interface Heard {
 	hop: Hop;
 	// Heard on a subscription opened after the chain's two, such as a recovery: its drops refuse
 	// only the fills owing the groups then, and settle no copy's record.
 	recovery: boolean;
-	kind: "drop" | "skip";
+	kind: "drop" | "skip" | "old";
 	start: bigint;
 	end: bigint;
-	error?: number;
+	/** For `old`, the max age it was judged under. */
+	maxAge?: number;
 }
 
 /**
@@ -59,19 +60,27 @@ function tap() {
 		if (!hops.has(r)) hops.set(r, { hop: hops.size === 0 ? "up" : "down", recovery: hops.size >= 2 });
 		return start(r, version);
 	});
+	const hear = async (r: Reader, entry: Omit<Heard, "hop" | "recovery">) => {
+		const full: Heard = { ...(hops.get(r) ?? { hop: "down", recovery: true }), ...entry };
+		heard.push(full);
+		if (full.kind !== "skip" && hold?.(full)) await new Promise<void>((release) => held.push(release));
+	};
 	const drop = SubscribeDrop.decode.bind(SubscribeDrop);
 	spyOn(SubscribeDrop, "decode").mockImplementation(async (r, version) => {
 		const msg = await drop(r, version);
-		const isSkip = hasSkip(version) && msg.error === StreamCode.Skip;
-		const entry: Heard = {
-			...(hops.get(r) ?? { hop: "down", recovery: true }),
-			kind: isSkip ? "skip" : "drop",
-			start: msg.start,
-			end: msg.end,
-			...(isSkip ? {} : { error: msg.error }),
-		};
-		heard.push(entry);
-		if (!isSkip && hold?.(entry)) await new Promise<void>((release) => held.push(release));
+		await hear(r, { kind: "drop", start: msg.start, end: msg.end });
+		return msg;
+	});
+	const skip = SubscribeSkip.decode.bind(SubscribeSkip);
+	spyOn(SubscribeSkip, "decode").mockImplementation(async (r, version) => {
+		const msg = await skip(r, version);
+		await hear(r, { kind: "skip", start: msg.start, end: msg.end });
+		return msg;
+	});
+	const old = SubscribeOld.decode.bind(SubscribeOld);
+	spyOn(SubscribeOld, "decode").mockImplementation(async (r, version) => {
+		const msg = await old(r, version);
+		await hear(r, { kind: "old", start: msg.start, end: msg.end, maxAge: msg.maxAge });
 		return msg;
 	});
 	const update = SubscribeUpdate.decodeMaybe.bind(SubscribeUpdate);
@@ -85,12 +94,18 @@ function tap() {
 		heard,
 		updates,
 		held,
-		/** The drops and skips heard on `hop` from entry `from` on, as `[kind, start, end, code]`. */
+		/** The drops, skips, and stale verdicts heard on `hop` from entry `from` on, as `[kind, start, end, maxAge]`. */
 		on(hop: Hop, from = 0) {
 			return heard
 				.slice(from)
 				.filter((entry) => entry.hop === hop)
-				.map((entry) => [entry.kind, entry.start, entry.end, entry.error]);
+				.map((entry) => [entry.kind, entry.start, entry.end, entry.maxAge]);
+		},
+		/** {@link on}, but only the chain's own subscriptions, no recovery's. */
+		main(hop: Hop): unknown[][] {
+			return heard
+				.filter((entry) => entry.hop === hop && !entry.recovery)
+				.map((entry) => [entry.kind, entry.start, entry.end, entry.maxAge]);
 		},
 		hold(fn: ((heard: Heard) => boolean) | undefined) {
 			hold = fn;
@@ -222,7 +237,7 @@ function settled(recv: Recv | undefined): unknown[] {
 		case "group":
 			return ["group", recv.group.start];
 		case "drop":
-			return [recv.skip ? "skip" : "drop", recv.start, recv.end, toStreamCode(recv.error)];
+			return [recv.reason === "skip" ? "skip" : "drop", recv.start, recv.end, toStreamCode(holeError(recv))];
 		case "error":
 			return ["error", recv.error];
 		default:
@@ -327,34 +342,30 @@ test("a group the relay evicted while the publisher holds it is filled for a wid
 
 // Mirrors Rust `an_origin_eviction_drop_is_forwarded_final` in
 // rs/moq-net/tests/integration/drop_record.rs.
-test("an origin's evicted drops cross the relay unchanged, and no update re-offers them", async () => {
+test("an origin's dropped groups reach a relay reader not found, and no update re-offers them", async () => {
 	using clock = manual();
 	const wire = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
 	const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(2000) } }));
 	await chained.reached();
-	const evicted = () => ({ error: new StreamError(StreamCode.Evicted, { message: "group evicted from the cache" }) });
 	chained.write(0);
 	expect(settled(await next(reader))).toEqual(["group", 0n]);
-	// The groups before 200 the origin's cache evicted, and those before 400 its retention expired:
-	// both EVICTED, never OLD.
-	hooks.dropTrackGroups(chained.track, 1n, 200n, evicted());
+	// The groups before 200 and between 200 and 400 the origin no longer has.
+	hooks.dropTrackGroups(chained.track, 1n, 200n, { reason: "drop" });
 	chained.write(200);
-	hooks.dropTrackGroups(chained.track, 201n, 400n, evicted());
+	hooks.dropTrackGroups(chained.track, 201n, 400n, { reason: "drop" });
 	chained.write(400);
-	const got: unknown[][] = [];
-	for (let i = 0; i < 4; i++) got.push(settled(await next(reader)));
+	const got = await drain(clock, reader);
 	expect(groupsOf(got)).toEqual([200n, 400n]);
-	expect(got.filter((row) => row[0] !== "group")).toEqual([
-		["drop", 1n, 200n, StreamCode.Evicted],
-		["drop", 201n, 400n, StreamCode.Evicted],
-	]);
-	for (const hop of ["up", "down"] as const) {
-		expect(wire.on(hop)).toEqual([
-			["drop", 1n, 200n, StreamCode.Evicted],
-			["drop", 201n, 400n, StreamCode.Evicted],
-		]);
-	}
+	// A not-found drop is its subscription's alone, so the relay records none: its reader asks a
+	// recovery for the groups, which the origin names not found.
+	const notFound = [
+		["drop", 1n, 200n, StreamCode.NotFound],
+		["drop", 201n, 400n, StreamCode.NotFound],
+	];
+	expect(got.filter((row) => row[0] !== "group")).toEqual(notFound);
+	const wired = notFound.map(([kind, start, end]) => [kind, start, end, undefined]);
+	for (const hop of ["up", "down"] as const) expect(wire.main(hop)).toEqual(wired);
 
 	// A widening and a narrowing each reach the publisher, and neither drops nor offers them again.
 	const heard = wire.heard.length;
@@ -391,8 +402,8 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 			["drop", 2n, 3n, StreamCode.Old],
 		]);
 		expect(wire.on("up")).toEqual([
-			["drop", 1n, 2n, 0],
-			["drop", 2n, 3n, 0],
+			["drop", 1n, 2n, undefined],
+			["drop", 2n, 3n, undefined],
 		]);
 
 		// A widened reader and a new one each find groups 1 and 2 still dropped, though the
@@ -564,18 +575,13 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 			narrow.close();
 		}
 	}
-	// Nothing a narrow budget gave up is named dropped with anything but OLD on the wire, which
-	// would settle every reader, wide ones too. A recovery stops a group no fill owes any more with
-	// CANCEL, which its publisher names back in a drop when the stop beats the stream's end: that
-	// drop settles nothing.
+	// Nothing a narrow budget gave up is named on the wire but as OLD, which settles no wider reader.
+	// A recovery stops a group no fill owes any more, which its publisher names back in a drop when
+	// the stop beats the stream's end: that drop settles nothing.
 	if (readers.includes("wide")) {
 		const final = wire.heard
 			.slice(heard)
-			.filter(
-				(row) =>
-					row.kind !== "drop" ||
-					(row.error !== StreamCode.Old && !(row.recovery && row.error === StreamCode.Cancel)),
-			);
+			.filter((row) => row.kind === "skip" || (row.kind === "drop" && !row.recovery));
 		expect(final).toEqual([]);
 	}
 	expect(chained.ended()).toBe(false);
@@ -603,25 +609,35 @@ test("a run of billions of sequences is settled by each reader in one step, drop
 	for (const reader of [narrow, wide]) expect(settled(await next(reader))).toEqual(["group", 0n]);
 	const before = chained.fetches();
 
-	hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, { error: new StreamError(StreamCode.Cancel) });
+	hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, { reason: "drop" });
 	hooks.skipTrackGroups(chained.track, 1n + BILLIONS, 1n + 2n * BILLIONS);
 	chained.write(Number(1n + 2n * BILLIONS));
+	// The skip is final for the relay, and the drop is its subscription's alone, so each reader asks
+	// for the dropped run again, in one recovery the publisher names not found.
 	for (const reader of [narrow, wide]) {
-		const got: unknown[][] = [];
-		for (let i = 0; i < 3; i++) got.push(settled(await within(clock, reader)));
-		expect(got).toEqual([
-			["drop", 1n, 1n + BILLIONS, StreamCode.Cancel],
-			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.NotFound],
-			["group", 1n + 2n * BILLIONS],
-		]);
+		const got = await drain(clock, reader);
+		expect(got).toHaveLength(3);
+		expect(got).toEqual(
+			expect.arrayContaining([
+				["drop", 1n, 1n + BILLIONS, StreamCode.NotFound],
+				["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, StreamCode.NotFound],
+				["group", 1n + 2n * BILLIONS],
+			]),
+		);
 	}
 	// Each run goes out as it was learned, as one message.
-	for (const hop of ["up", "down"] as const)
-		expect(wire.on(hop)).toEqual([
-			["drop", 1n, 1n + BILLIONS, StreamCode.Cancel],
+	expect(wire.main("up")).toEqual([
+		["drop", 1n, 1n + BILLIONS, undefined],
+		["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
+	]);
+	expect(wire.main("down")).toEqual(
+		expect.arrayContaining([
+			["drop", 1n, 1n + BILLIONS, undefined],
 			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
-		]);
-	expect(chained.fetches()).toEqual(before);
+		]),
+	);
+	// One recovery each for the readers and the relay's own reader, however many sequences the run holds.
+	expect(chained.fetches().up - before.up).toBeLessThanOrEqual(3);
 
 	for (const reader of [narrow, wide]) reader.close();
 	await chained.close();
@@ -644,7 +660,7 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		expect(settled(await next(reader))).toEqual(["group", 0n]);
 		if (judged === "unsettled by a widening")
 			hooks.dropTrackGroups(chained.track, 1n, 1n + BILLIONS, staleHole(1500));
-		else chained.track.skipTo(1n + BILLIONS);
+		else hooks.skipTrackGroups(chained.track, 1n, 1n + BILLIONS);
 		chained.write(Number(1n + BILLIONS));
 		const expected = judged === "unsettled by a widening" ? StreamCode.Old : StreamCode.NotFound;
 		expect(settled(await next(reader))[3]).toBe(expected);
@@ -656,7 +672,9 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		else await clock.advance(cache.DEFAULT_EXPIRY.mul(2));
 		const after = await drain(clock, reader);
 		expect(after.length).toBeLessThanOrEqual(1);
-		expect(chained.fetches().up - before.up).toBeLessThanOrEqual(1);
+		// The relay's recovery and its reader's each ask once: a not-found answer is the asking
+		// subscription's alone, so neither settles the other.
+		expect(chained.fetches().up - before.up).toBeLessThanOrEqual(2);
 
 		reader.close();
 		wide?.close();

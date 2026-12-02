@@ -779,7 +779,7 @@ test("snapshot consumer skips a group the publisher dropped mid-read", async () 
 	expect((await consumer.latest())?.value).toEqual({ v: 0 });
 
 	const next = consumer.latest();
-	first.abort(new NetError.Stream(StreamCode.Old));
+	hooks.abortGroup(first, new NetError.Stream(StreamCode.Old));
 	track.appendGroup({ payload: new TextEncoder().encode('{"v":1}'), timestamp: Time.Timestamp.fromMillis(2) });
 	expect((await next)?.value).toEqual({ v: 1 });
 });
@@ -796,7 +796,7 @@ test("snapshot consumer reads past any failed group and ends only with the track
 	expect((await consumer.next())?.value).toEqual({ ok: true });
 
 	const next = consumer.next();
-	group.abort(new NetError.Stream(StreamCode.Internal));
+	hooks.abortGroup(group, new NetError.Stream(StreamCode.Internal));
 	track.appendGroup({
 		payload: new TextEncoder().encode('{"ok":false}'),
 		timestamp: Time.Timestamp.fromMillis(2),

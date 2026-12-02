@@ -52,7 +52,15 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>) -> Result<Option<Hash
 
 async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stored> {
 	let entries: Vec<_> = store.inner().list(Some(dir)).try_collect().await?;
+
+	// Every key read here comes from the listing: a store may refuse, rather than report missing,
+	// a GET of a key it does not hold. `.info` is decoded first, so an archive in another format
+	// version is refused as such, whatever its other keys look like. The producer writes it before
+	// anything else of its track.
 	let info_path = crate::path::push(dir, layout::TRACK_INFO)?;
+	if !entries.iter().any(|entry| entry.location == info_path) {
+		return Err(Error::NotFound(info_path.to_string()));
+	}
 	let info = Info::decode(&store.inner().get(&info_path).await?.bytes().await?)?;
 	let timed = info.timescale.is_some();
 

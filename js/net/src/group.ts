@@ -345,7 +345,7 @@ export class Producer {
 			state.compressed = compressed;
 			if (!compressed) return;
 			const flate = new Compression();
-			flate.failed = (error) => group.abort(error);
+			flate.failed = (error) => group.#end(error);
 			state.flate = flate;
 			const frames = Array.from(state.frames.peek(), (frame) => flate.push(frame));
 			state.frames.set(new Queue(frames));
@@ -480,6 +480,7 @@ export class Producer {
 			group.#aborted ??= [];
 			group.#aborted.push(fn);
 		};
+		hooks.abortGroup = (group, error) => group.#end(error);
 		hooks.overRefresh = (group, ratio) => {
 			const state = group.#state;
 			if (state.offset !== 0) return false;
@@ -640,7 +641,7 @@ export class Producer {
 					this.#writeFrame({ payload, timestamp });
 					return this;
 				},
-				abort: (error) => this.abort(error),
+				abort: (error) => this.#end(error),
 			});
 			this.#open = open;
 			return open;
@@ -670,7 +671,7 @@ export class Producer {
 				for (const mirror of this.#mirrors?.keys() ?? []) mirror.frames.mutate(() => {});
 				return this;
 			},
-			abort: (error) => this.abort(error),
+			abort: (error) => this.#end(error),
 		});
 		this.#open = open;
 		return open;
@@ -861,11 +862,23 @@ export class Producer {
 	}
 
 	/**
-	 * Ends the group with `error`, which readers that have not drained it see. A no-op once the
-	 * group finished or aborted: the outcome is already settled.
+	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
+	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
+	 * evicted group, recording nothing, so a reader that still wants it asks a fill for it again. A
+	 * no-op once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
 	 */
-	abort(error: Error) {
-		this.#end(error);
+	abort(): void {
+		this.#end(new StreamError(StreamCode.Cancel, { message: "group aborted" }));
+	}
+
+	/**
+	 * Declares that the group will never exist: readers that have not drained it end with
+	 * `StreamCode.Skip`, and its track records the key skipped for good, refusing to create it again,
+	 * which a relay forwards. A no-op once the group finished, aborted, or skipped. Mirrors the Rust
+	 * `group::Producer::skip`.
+	 */
+	skip(): void {
+		this.#end(new StreamError(StreamCode.Skip, { message: "group skipped" }));
 	}
 
 	#end(outcome: Error | null) {

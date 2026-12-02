@@ -9,7 +9,7 @@ import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type * as Identity from "./identity.ts";
-import { hooks } from "./internal.ts";
+import { holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
@@ -370,9 +370,13 @@ async function fetchGroup(
 					).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
+					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
+					// the group, so a caller may ask again or elsewhere.
+					if (recv.failed && recv.reason === "drop")
+						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
-					throw recv.error;
+					throw holeError(recv);
 				case "error":
 					throw recv.error;
 				case "done":

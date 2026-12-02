@@ -3,7 +3,7 @@
 ## Goal
 
 On lite-07, every start inside a group span is named to the subscriber
-(`GROUP_END` or `SUBSCRIBE_DROP(SKIP)`) or re-asked, even when the group's
+(`GROUP_END` or `SUBSCRIBE_SKIP`) or re-asked, even when the group's
 stream is reset mid-send, evicted after its FIN, or outside a bounded request's
 range, so no ordered reader, `SUBSCRIBE_START`, or graceful close waits until
 track end or eviction. Each bug has a regression test. No public API or wire

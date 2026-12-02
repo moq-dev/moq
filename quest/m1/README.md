@@ -5,10 +5,27 @@
 Until the `0.22.0` cut, only in-flight additive work that open PRs claimed
 before 2026-11-28: each lands with its PR, and what a PR leaves moves to m3
 once its claim ends. Non-breaking work the cut or lite-07 finalization
-requires joins m2, and other additive work joins m3. The cut does not wait on
-m1.
+requires joins m2, and other additive work joins m3. The cut waits on m1 only
+through quests its `Required` names.
 
 ## Plan
+
+Decided 2026-12-01 (maintainer, `/quest-import` of
+[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)): ✅ a new
+m1 quest, [SRT handshake panics](/quest/m1/srt-handshake-panics.md), turns
+the srt-protocol panics any caller can reach to stop a whole SRT listener
+into refusals, ahead of the [SRT fork](/quest/m3/srt-fork.md)'s trim
+(rejected: leaving them in `srt-fork.md` in m3). It is the second exception
+to the 2026-11-28 rule, after liveness knobs below.
+
+Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest, liveness
+knobs, gated the `0.22.0` cut, so the cut never publishes the unreleased
+soft/hard keep-alive surface, and the claimed
+stale-route demotion ([moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838)) builds on it
+([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished it; (rejected: rescoping
+[moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) to do it). It was
+the first exception to the 2026-11-28 rule below that m1 holds only claimed,
+in-flight work.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus

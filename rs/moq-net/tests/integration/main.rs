@@ -34,6 +34,7 @@ mod fastest_reader;
 mod fetch_cancel;
 mod fetch_fanout;
 mod fetch_from_feed;
+mod fetch_idle;
 mod fetch_only;
 mod fetch_pipeline;
 mod finished_broadcast_mock;

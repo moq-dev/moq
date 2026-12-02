@@ -14,18 +14,26 @@
 (* sends a group at the highest priority among the ranges covering it      *)
 (* whose Max Age has not expired it, in that priority's order, Descending  *)
 (* breaking ties. A group every covering range expired is OLD, named in    *)
-(* SUBSCRIBE_DROP under the widest Max Age that covers it (`Budget::at`,   *)
-(* `Consumer::expired_under`). With `Shed`, it may also drop a wanted      *)
+(* SUBSCRIBE_OLD under the widest Max Age that covers it (`Budget::at`,    *)
+(* `Consumer::expired_under`). With `Shed`, it may also give up a wanted   *)
 (* group OLD with no verdict of its own, as when its upstream stream was   *)
-(* reset OLD, named under the narrowest live join's Max Age, `0` (no       *)
-(* limit here) when there is none (`hole`, `Subscription::narrowest`).     *)
+(* reset OLD, named in SUBSCRIBE_OLD under the narrowest live join's Max   *)
+(* Age, or in SUBSCRIBE_DROP when no live join has a finite one (`hole`,   *)
+(* `Subscription::narrowest`, `SubscribeResponse::given_up`). Until the    *)
+(* first SUBSCRIBE_START it holds what it gives up, and an unjudged OLD    *)
+(* then names no wider than the narrowest Max Age asked as each held group *)
+(* was given up (`hold_hole`, `held_narrowest`): an update applied between *)
+(* two give-ups lowers nothing, since no group was given up under it.      *)
 (*                                                                         *)
-(* The relay's copy records a drop under exactly the Max Age the wire      *)
-(* names (`apply_response`). A reader no wider than it settles on it       *)
-(* (`settles`); for a wider one the relay asks for the group once on a     *)
-(* request of its own with no Max Age (`Recovery`), which delivers it or   *)
-(* drops it final. A delivered group lands in the copy, which every reader *)
-(* reads.                                                                  *)
+(* The relay's copy records a SUBSCRIBE_OLD under exactly the Max Age the  *)
+(* wire names (`apply_response`). A reader no wider than it settles on it  *)
+(* (`settles`); for a wider one the relay asks for the group on a request  *)
+(* of its own with no Max Age (`Recovery`). A SUBSCRIBE_DROP is the        *)
+(* subscription's alone, so the copy records nothing and the relay asks    *)
+(* for the group the same way for any reader owed it. A recovery delivers  *)
+(* the group, or refuses the readers owing it then, recorded nowhere, so a *)
+(* reader joining later asks again. A delivered group lands in the copy,   *)
+(* which every reader reads.                                               *)
 (*                                                                         *)
 (* Time is each group's age: how many groups landed above it, since only a *)
 (* group landing above lets a clock convict one (`GroupExpiry::is_expired` *)
@@ -82,8 +90,9 @@ Asks(e) == Live(e, Prios, Orders) \cup Hist(Prios, Orders)
 NoAsk == [kind |-> "none", lo |-> 0, hi |-> 0, max |-> 0, prio |-> 0, order |-> "asc"]
 
 \* What the publisher decided for a group: nothing yet, "sent", "judged" stale, or "shed",
-\* the Max Age a drop names, and the group's age when judged.
-NoVerdict == [kind |-> "none", m |-> 0, age |-> 0]
+\* the Max Age the message names (INF for a SUBSCRIBE_DROP), the group's age when judged,
+\* and, for a shed group, the narrowest live join's Max Age when it was given up.
+NoVerdict == [kind |-> "none", m |-> 0, age |-> 0, gave |-> 0]
 NoUpdate == [on |-> FALSE, up |-> {}, snap |-> {}]
 
 -----------------------------------------------------------------------------
@@ -146,21 +155,28 @@ VARIABLES
     ask,      \* each reader's range
     upd,      \* the relay's newest update in flight, if `on`: the folded ranges, and
               \* (ghost) the readers' ranges they were folded from
-    copy,     \* the copy's record of each group: "none", "cached", "stale", or "final"
+    copy,     \* each group at the copy: "none", "cached", "stale" (recorded under `rm`),
+              \* or "dropped" (the upstream subscription dropped it for itself alone, so
+              \* the copy records nothing and only a request of the relay's own brings it)
     rm,       \* the Max Age the copy recorded a stale group under
-    how,      \* how each reader accounted for each group: "no", "got", "stale", "final"
+    how,      \* how each reader accounted for each group: "no", "got", "stale", or
+              \* "refused" (a recovery refused it, for the readers owing it then)
     recov,    \* the relay's own request for a group: "none", "asked", or "done"
     \* The publisher.
     pubR,     \* the upstream ranges it applied
     pubSnap,  \* ghost: the readers' ranges those were folded from
     told,     \* `Record::told`: groups it served or named
     verdict,  \* ghost: what it decided for each group
+    started,  \* the first SUBSCRIBE_START went out, so nothing given up is held any more
+    hn,       \* `held_narrowest`: the narrowest live join's Max Age as each held group
+              \* was given up, INF with none held
     \* The wire.
-    wire,     \* each group's message in flight: "none", "group", or "drop"
+    wire,     \* each group's message: "none", "held" (given up before the first
+              \* SUBSCRIBE_START), or in flight: "group", "old", or "drop"
     sends     \* ghost: how many times each group's bytes went upstream
 
 relayVars == <<phase, ask, upd, copy, rm, how, recov>>
-pubVars == <<pubR, pubSnap, told, verdict>>
+pubVars == <<pubR, pubSnap, told, verdict, started, hn>>
 vars == <<edge, relayVars, pubVars, wire, sends>>
 
 \* Each group's age: how many groups landed above it.
@@ -178,6 +194,8 @@ Init ==
     /\ pubR = {} /\ pubSnap = {}
     /\ told = {}
     /\ verdict = [g \in Groups |-> NoVerdict]
+    /\ started = FALSE
+    /\ hn = INF
     /\ wire = [g \in Groups |-> "none"]
     /\ sends = [g \in Groups |-> 0]
 
@@ -197,25 +215,25 @@ OwedBy(p, a, g) == p = "in" /\ g <= edge /\ a.lo <= g /\ g <= a.hi
 Owed(r, g) == OwedBy(phase[r], ask[r], g)
 
 \* How a reader with range a, owing g, accounts for it from a copy holding c under m: the
-\* group, a final drop, or a stale one recorded under a Max Age no narrower than its own
-\* (`settles`), else not yet.
+\* group, or a stale record under a Max Age no narrower than its own (`settles`), else not
+\* yet. A drop settles no reader.
 Take(a, c, m) ==
     CASE c = "cached" -> "got"
-      [] c = "final" -> "final"
       [] c = "stale" /\ a.max <= m -> "stale"
       [] OTHER -> "no"
 
 \* Every reader takes what it can from copy c with stale records m, in phases p with
-\* ranges k; then the relay asks once, on a request of its own, for each group a stale
-\* record leaves a wider reader owed (`RangeFills`, `Recovery`).
+\* ranges k; then the relay asks, on a request of its own, for each group a drop or a
+\* stale record leaves a reader owed (`RangeFills`, `Recovery`).
 Serve(p, k, c, m) ==
-    /\ how' = [r \in Readers |-> [g \in Groups |->
-                 IF how[r][g] = "no" /\ OwedBy(p[r], k[r], g)
-                 THEN Take(k[r], c[g], m[g]) ELSE how[r][g]]]
-    /\ recov' = [g \in Groups |->
-                 IF recov[g] = "none" /\ c[g] = "stale"
-                    /\ \E r \in Readers : OwedBy(p[r], k[r], g) /\ k[r].max > m[g]
-                 THEN "asked" ELSE recov[g]]
+    LET took == [r \in Readers |-> [g \in Groups |->
+                   IF how[r][g] = "no" /\ OwedBy(p[r], k[r], g)
+                   THEN Take(k[r], c[g], m[g]) ELSE how[r][g]]]
+    IN /\ how' = took
+       /\ recov' = [g \in Groups |->
+                    IF recov[g] = "none" /\ c[g] \in {"stale", "dropped"}
+                       /\ \E r \in Readers : OwedBy(p[r], k[r], g) /\ took[r][g] = "no"
+                    THEN "asked" ELSE recov[g]]
 
 -----------------------------------------------------------------------------
 (* The track                                                               *)
@@ -252,29 +270,38 @@ Leave(r) ==
           /\ upd' = Update(p, ask)
     /\ UNCHANGED <<edge, ask, copy, rm, how, recov, pubVars, wire, sends>>
 
-\* `apply_response`: a group stream lands in the copy, or a drop records the group stale
-\* under the Max Age the wire names.
+\* `apply_response`: a group stream lands in the copy, a SUBSCRIBE_OLD records the group
+\* stale under the Max Age the wire names, and a SUBSCRIBE_DROP records nothing
+\* (`drop_received`).
 Arrive(g) ==
-    /\ wire[g] # "none"
+    /\ wire[g] \in {"group", "old", "drop"}
     /\ wire' = [wire EXCEPT ![g] = "none"]
-    /\ LET c == [copy EXCEPT ![g] = IF wire[g] = "group" THEN "cached" ELSE "stale"]
-           m == IF wire[g] = "group" THEN rm ELSE [rm EXCEPT ![g] = verdict[g].m]
+    /\ LET c == [copy EXCEPT ![g] = CASE wire[g] = "group" -> "cached"
+                                      [] wire[g] = "old" -> "stale"
+                                      [] OTHER -> "dropped"]
+           m == IF wire[g] = "old" THEN [rm EXCEPT ![g] = verdict[g].m] ELSE rm
        IN /\ copy' = c
           /\ rm' = m
           /\ Serve(phase, ask, c, m)
     /\ UNCHANGED <<edge, phase, ask, upd, pubVars, sends>>
 
 \* The publisher answers the relay's request, with no Max Age to expire the group: it
-\* delivers it, or drops it final, as when it no longer holds it.
+\* delivers it, or refuses it, as when it no longer holds it, which answers the readers
+\* owing it now and is recorded nowhere: a reader owing it later asks again.
 RecoverAnswer(g, ok) ==
     /\ recov[g] = "asked"
-    /\ LET c == [copy EXCEPT ![g] = IF ok THEN "cached" ELSE "final"]
-       IN /\ copy' = c
-          /\ how' = [r \in Readers |-> [x \in Groups |->
-                       IF how[r][x] = "no" /\ Owed(r, x) THEN Take(ask[r], c[x], rm[x])
-                       ELSE how[r][x]]]
-    /\ recov' = [recov EXCEPT ![g] = "done"]
-    /\ sends' = IF ok THEN [sends EXCEPT ![g] = @ + 1] ELSE sends
+    /\ IF ok
+       THEN LET c == [copy EXCEPT ![g] = "cached"]
+            IN /\ copy' = c
+               /\ how' = [r \in Readers |-> [x \in Groups |->
+                            IF how[r][x] = "no" /\ Owed(r, x) THEN Take(ask[r], c[x], rm[x])
+                            ELSE how[r][x]]]
+               /\ recov' = [recov EXCEPT ![g] = "done"]
+               /\ sends' = [sends EXCEPT ![g] = @ + 1]
+       ELSE /\ how' = [r \in Readers |-> [x \in Groups |->
+                         IF x = g /\ how[r][x] = "no" /\ Owed(r, x) THEN "refused" ELSE how[r][x]]]
+            /\ recov' = [recov EXCEPT ![g] = "none"]
+            /\ UNCHANGED <<copy, sends>>
     /\ UNCHANGED <<edge, phase, ask, upd, rm, pubVars, wire>>
 
 -----------------------------------------------------------------------------
@@ -287,13 +314,17 @@ PubApply ==
     /\ pubR' = upd.up
     /\ pubSnap' = upd.snap
     /\ upd' = NoUpdate
-    /\ UNCHANGED <<edge, phase, ask, copy, rm, how, recov, told, verdict, wire, sends>>
+    /\ UNCHANGED <<edge, phase, ask, copy, rm, how, recov, told, verdict, started, hn, wire, sends>>
 
 \* The scheduler's view of a group, from the ranges it applied.
 PubPrio(g) == TopPrio(pubR, g, age)
 PubOrder(g) == TopOrder(pubR, g, age)
 PubJudged(g) == Widest(pubR, g)
 PubUnjudged == Narrowest(pubR)
+
+\* The message naming a group given up under Max Age m: SUBSCRIBE_OLD for a finite one, else
+\* SUBSCRIBE_DROP (`SubscribeResponse::given_up`).
+GivenUp(m) == IF m < INF THEN "old" ELSE "drop"
 
 \* `serve`: a group some applied range wants goes out once, at `PubPrio` and `PubOrder`.
 Send(g) ==
@@ -304,39 +335,61 @@ Send(g) ==
     /\ wire' = [wire EXCEPT ![g] = "group"]
     /\ sends' = [sends EXCEPT ![g] = @ + 1]
     /\ verdict' = [verdict EXCEPT ![g] = [NoVerdict EXCEPT !.kind = "sent"]]
-    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap>>
+    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, started, hn>>
 
 \* `forward_range` with a stale verdict: every applied range covering the group expired it,
-\* and the drop names the widest Max Age among them.
+\* and the message names the widest Max Age among them, held until the first
+\* SUBSCRIBE_START (`buffer_hole`).
 Judge(g) ==
     /\ g <= edge
     /\ g \notin told
     /\ Covering(pubR, g) # {}
     /\ Wanting(pubR, g, age) = {}
     /\ told' = told \cup {g}
-    /\ wire' = [wire EXCEPT ![g] = "drop"]
-    /\ verdict' = [verdict EXCEPT ![g] = [kind |-> "judged", m |-> PubJudged(g), age |-> age[g]]]
-    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, sends>>
+    /\ LET m == PubJudged(g)
+       IN /\ verdict' = [verdict EXCEPT ![g] = [NoVerdict EXCEPT !.kind = "judged", !.m = m, !.age = age[g]]]
+          /\ IF started
+             THEN wire' = [wire EXCEPT ![g] = GivenUp(m)] /\ UNCHANGED hn
+             ELSE wire' = [wire EXCEPT ![g] = "held"] /\ hn' = MinOf({hn, PubUnjudged})
+    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, started, sends>>
 
-\* `hole`: a wanted group dropped OLD with no verdict of its own, such as one whose upstream
-\* stream was reset OLD, named under the narrowest live join's Max Age.
+\* `hole`: a wanted group given up OLD with no verdict of its own, such as one whose upstream
+\* stream was reset OLD, named under the narrowest live join's Max Age, or held until the
+\* first SUBSCRIBE_START (`hold_hole`), which then names it.
 GiveUp(g) ==
     /\ Shed
     /\ g <= edge
     /\ g \notin told
     /\ Wanting(pubR, g, age) # {}
     /\ told' = told \cup {g}
-    /\ wire' = [wire EXCEPT ![g] = "drop"]
-    /\ verdict' = [verdict EXCEPT ![g] = [NoVerdict EXCEPT !.kind = "shed", !.m = PubUnjudged]]
-    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, sends>>
+    /\ verdict' = [verdict EXCEPT ![g] = [NoVerdict EXCEPT !.kind = "shed", !.m = PubUnjudged, !.gave = PubUnjudged]]
+    /\ IF started
+       THEN wire' = [wire EXCEPT ![g] = GivenUp(PubUnjudged)] /\ UNCHANGED hn
+       ELSE wire' = [wire EXCEPT ![g] = "held"] /\ hn' = MinOf({hn, PubUnjudged})
+    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, started, sends>>
+
+\* The first SUBSCRIBE_START goes out once the publisher applied the readers' ranges, then
+\* every message it held: a shed group names the narrowest Max Age asked now or as each
+\* held group was given up (`TrackRun::hole`), and the bound resets (`release_held`).
+PubStart ==
+    /\ ~started
+    /\ pubR # {}
+    /\ started' = TRUE
+    /\ hn' = INF
+    /\ LET named == MinOf({PubUnjudged, hn})
+           m(g) == IF verdict[g].kind = "shed" THEN named ELSE verdict[g].m
+       IN /\ verdict' = [g \in Groups |-> IF wire[g] = "held" THEN [verdict[g] EXCEPT !.m = m(g)] ELSE verdict[g]]
+          /\ wire' = [g \in Groups |-> IF wire[g] = "held" THEN GivenUp(m(g)) ELSE wire[g]]
+    /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, told, sends>>
 
 -----------------------------------------------------------------------------
 
-\* Nothing in flight, and nothing the publisher's applied ranges leave undecided.
+\* Nothing in flight, nothing held but for ranges that all left before any start, and
+\* nothing the publisher's applied ranges leave undecided.
 Quiet ==
     /\ ~upd.on
     /\ \A g \in Groups :
-        /\ wire[g] = "none"
+        /\ wire[g] = "none" \/ (wire[g] = "held" /\ pubR = {})
         /\ recov[g] # "asked"
         /\ g <= edge => g \in told \/ Covering(pubR, g) = {}
 
@@ -352,6 +405,7 @@ Next ==
     \/ \E g \in Groups : Arrive(g)
     \/ \E g \in Groups, ok \in BOOLEAN : RecoverAnswer(g, ok)
     \/ PubApply
+    \/ PubStart
     \/ \E g \in Groups : Send(g) \/ Judge(g) \/ GiveUp(g)
     \/ Done
 
@@ -367,7 +421,7 @@ Sym == Permutations(Readers)
 \* on the subscription, or one request of the relay's own after it was dropped stale.
 SentOnce == \A g \in Groups : sends[g] <= 1
 
-\* No reader settles on a stale drop of a group that was not too old for it: a verdict
+\* No reader settles on a stale verdict for a group that was not too old for it: a verdict
 \* found the group older than the reader's Max Age, and a shed names one no narrower.
 NoPoison ==
     \A r \in Readers, g \in Groups : how[r][g] = "stale" =>
@@ -375,8 +429,14 @@ NoPoison ==
           [] verdict[g].kind = "shed" -> ask[r].max <= verdict[g].m
           [] OTHER -> FALSE
 
+\* A shed group names a Max Age no wider than the narrowest live join's when it was given up,
+\* even when held while the readers widened: a widening since never judged it.
+ShedNoWider ==
+    \A g \in Groups : verdict[g].kind = "shed" => verdict[g].m <= verdict[g].gave
+
 \* Once quiet, every reader accounted for every group it is owed: it got the group, a
-\* final drop, or a stale one judged under a Max Age no narrower than its own.
+\* recovery refused it, or it took a stale verdict judged under a Max Age no narrower than
+\* its own.
 QuietIsSettled ==
     Quiet => \A r \in Readers, g \in Groups : Owed(r, g) => how[r][g] # "no"
 

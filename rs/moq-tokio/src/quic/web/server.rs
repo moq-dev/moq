@@ -29,7 +29,7 @@ impl Request {
 
 	/// Accept the request without selecting a subprotocol.
 	pub async fn ok(self) -> Result<Session, Error> {
-		self.respond(ConnectResponse::OK).await
+		self.respond(ConnectResponse::new(http::StatusCode::OK)).await
 	}
 
 	/// Reply to the session with the given response, usually 200 OK.

@@ -932,9 +932,10 @@ impl TcpTls {
 
 /// A bound stream listener, before its accept loop is spawned.
 enum BoundListener {
-	Tcp(crate::tcp::Listener),
+	// Boxed, as each carries a whole session config and the two differ by a TLS one.
+	Tcp(Box<crate::tcp::Listener>),
 	#[cfg(unix)]
-	Unix(crate::unix::Listener),
+	Unix(Box<crate::unix::Listener>),
 }
 
 impl StreamBind {
@@ -1037,7 +1038,7 @@ impl StreamListeners {
 					let local = listener.local_addr()?;
 					tracing::info!(addr = %local, tls = encrypted, "listening (tcp)");
 					self.tcp_local_addr = Some(local);
-					pending.push(BoundListener::Tcp(listener));
+					pending.push(BoundListener::Tcp(Box::new(listener)));
 				}
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
@@ -1053,7 +1054,7 @@ impl StreamListeners {
 					// directory or uid/gid/pid allowlist is the access gate.
 					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
-					pending.push(BoundListener::Unix(listener));
+					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
 			}
 		}
@@ -1078,9 +1079,9 @@ impl StreamListeners {
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		for listener in self.pending.drain(..) {
 			let task = match listener {
-				BoundListener::Tcp(listener) => spawn_tcp_loop(listener, setup.clone(), tx.clone()),
+				BoundListener::Tcp(listener) => spawn_tcp_loop(*listener, setup.clone(), tx.clone()),
 				#[cfg(unix)]
-				BoundListener::Unix(listener) => spawn_unix_loop(listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
+				BoundListener::Unix(listener) => spawn_unix_loop(*listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
 			};
 			self.tasks.push(task);
 		}

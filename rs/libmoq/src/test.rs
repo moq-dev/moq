@@ -2773,8 +2773,8 @@ fn raw_track_skips_are_final() {
 	let group = id(create_group(dynamic, 3));
 	assert_eq!(moq_publish_group_finish(group), 0);
 
-	// An in-order skip covers the head past the newest group.
-	assert_eq!(moq_publish_track_skip_to(track, 8), 0);
+	// A skip above the newest group covers the head too.
+	assert_eq!(moq_publish_requests_skip(dynamic, 6, 8), 0);
 	assert!(append_group(track, 7) < 0);
 	let group = id(append_group(track, 8));
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -2786,9 +2786,8 @@ fn raw_track_skips_are_final() {
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
 
-/// A drop at the head reaches a raw reader as a not-found gap, where skipped groups never existed
-/// and leave none, and unlike a skip it is not final: a request handler may create a dropped
-/// group again.
+/// A drop reaches a raw reader as a not-found gap, where skipped groups never existed and leave
+/// none, and unlike a skip it is not final: a request handler may create a dropped group again.
 #[test]
 fn raw_track_drops_are_not_found_gaps() {
 	let origin = id(moq_origin_create());
@@ -2827,7 +2826,8 @@ fn raw_track_drops_are_not_found_gaps() {
 
 	let dropped_cb = Callback::new();
 	let (dropped, dropped_reader) = publish(b"dropped", &dropped_cb);
-	assert_eq!(moq_publish_track_drop_to(dropped, 3), 0);
+	let dynamic = id(unsafe { moq_publish_track_requests(dropped, Some(channel_callback), group_cb.ptr) });
+	assert_eq!(moq_publish_requests_drop(dynamic, 0, 3), 0);
 	assert_eq!(moq_publish_group_finish(id(append_group(dropped, 3))), 0);
 	let not_found = moq_protocol_kind::MOQ_PROTOCOL_KIND_NOT_FOUND as u32;
 	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
@@ -2838,7 +2838,6 @@ fn raw_track_drops_are_not_found_gaps() {
 		Some((stream, not_found))
 	);
 	// The drop is not final.
-	let dynamic = id(unsafe { moq_publish_track_requests(dropped, Some(channel_callback), group_cb.ptr) });
 	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 1))), 0);
 	assert_eq!(moq_publish_requests_drop(dynamic, 4, 6), 0);
 	assert_eq!(moq_publish_group_finish(id(create_group(dynamic, 5))), 0);
@@ -2851,7 +2850,7 @@ fn raw_track_drops_are_not_found_gaps() {
 
 	let skipped_cb = Callback::new();
 	let (skipped, skipped_reader) = publish(b"skipped", &skipped_cb);
-	assert_eq!(moq_publish_track_skip_to(skipped, 3), 0);
+	// The first append skips every group below it.
 	assert_eq!(moq_publish_group_finish(id(append_group(skipped, 3))), 0);
 	// The skipped groups never existed, so the reader's first read is group 3.
 	let read = id(skipped_cb.recv());
@@ -2886,7 +2885,7 @@ fn raw_track_and_group_abort_consume_their_handles() {
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 	let group = id(track_group(track, b"", micros(0)));
-	assert_eq!(moq_publish_group_abort(group, 409), 0);
+	assert_eq!(moq_publish_group_abort(group), 0);
 	assert!(moq_publish_group_finish(group) < 0);
 	assert_eq!(moq_publish_track_abort(track, 410), 0);
 	assert!(moq_publish_track_finish(track) < 0);
@@ -2908,14 +2907,13 @@ fn raw_track_reads_past_an_aborted_group() {
 
 	let group = id(track_group(track, b"cut", micros(0)));
 	assert_eq!(moq_consume_track_read_free(id(frame_cb.recv())), 0);
-	assert_eq!(moq_publish_group_abort(group, 409), 0);
-	// The publisher's code reaches the reader as the gap's protocol error.
-	let app = moq_protocol_kind::MOQ_PROTOCOL_KIND_APP as u32;
+	assert_eq!(moq_publish_group_abort(group), 0);
+	// The reader is told the group was given up.
+	let cancel = moq_protocol_kind::MOQ_PROTOCOL_KIND_CANCEL as u32;
 	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
-	assert_eq!(
-		raw_gap(id(frame_cb.recv())),
-		(0..1, MOQ_ERROR_MOQ, Some((stream, 64 + 409, app)))
-	);
+	let (range, code, protocol) = raw_gap(id(frame_cb.recv()));
+	assert_eq!((range, code), (0..1, MOQ_ERROR_MOQ));
+	assert_eq!(protocol.map(|(scope, _, kind)| (scope, kind)), Some((stream, cancel)));
 
 	assert_eq!(
 		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(1)) },
@@ -3025,7 +3023,7 @@ fn meta_reads_past_an_aborted_group() {
 
 	let group = id(track_group(track, b"key", micros(0)));
 	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(0, 0, 3, 0));
-	assert_eq!(moq_publish_group_abort(group, 409), 0);
+	assert_eq!(moq_publish_group_abort(group), 0);
 	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..1, MOQ_ERROR_MOQ));
 
 	assert_eq!(

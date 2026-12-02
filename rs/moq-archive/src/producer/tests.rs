@@ -911,7 +911,11 @@ async fn a_failed_put_fails_the_recording() {
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
-		.put_info("video", &Info::new(0, Some(Timescale::MILLI)).unwrap())
+		.put_info(
+			"video",
+			&Info::new(0, Some(Timescale::MILLI)).unwrap(),
+			object_store::PutMode::Create,
+		)
 		.await
 		.unwrap();
 	store.inner().fail_lists();
@@ -967,4 +971,65 @@ async fn a_stalled_put_holds_only_its_track() {
 	finished(task).await;
 	assert_eq!(objects(&store, "video", true).await.len(), 1);
 	assert!(complete(&store).await);
+}
+
+/// On a store without conditional create, which refuses a missing key's GET rather than report it
+/// Not Found, an exclusive producer records and resumes, never rewriting the stored `.info`, while
+/// a create-only one fails rather than fall back.
+#[tokio::test(start_paused = true)]
+async fn an_exclusive_producer_records_and_resumes_without_conditional_create() {
+	let store = store();
+	store.inner().no_create().deny_missing();
+	// Shares the objects but reports a missing key as Not Found.
+	let view = Store::new(store.inner().fork(), "rec");
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	group(&video, &[(0, "a")]);
+
+	let err = spawn(&store, &broadcast, config()).await.unwrap().unwrap_err();
+	assert!(matches!(err, Error::Store(_)), "{err}");
+	assert!(keys(&store).await.is_empty());
+
+	let config = config().with_flush(SECOND).with_exclusive(true);
+	let task = spawn(&store, &broadcast, config.clone());
+	settle().await;
+	sleep(SECOND).await;
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	assert_eq!(
+		keys(&store).await,
+		["video/.info".to_string(), format!("video/{}", key(0, 0))]
+	);
+
+	// A member a newer writer added survives the resume.
+	let info = br#"{"version":2,"priority":0,"timescale":1000,"added":true}"#;
+	let info_path = object_store::path::Path::from("rec/video/.info");
+	store
+		.inner()
+		.fork()
+		.put(&info_path, info.to_vec().into())
+		.await
+		.unwrap();
+
+	group(&video, &[(1000, "b")]);
+	let task = spawn(&store, &broadcast, config);
+	settle().await;
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(0, 0), key(1000, 0)]);
+	let frames: Vec<String> = contents(&stored)
+		.into_iter()
+		.flatten()
+		.flat_map(|(_, frames)| frames)
+		.collect();
+	assert_eq!(frames, ["0/a", "1000/b"]);
+	assert_eq!(get(&view, "video/.info").await.unwrap(), &info[..]);
+	assert_eq!(
+		end(&view, "video").await,
+		Some(End::Finish(At { group: 1001, frame: 0 }))
+	);
+	assert!(complete(&view).await);
 }
