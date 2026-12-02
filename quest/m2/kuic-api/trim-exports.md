@@ -22,7 +22,7 @@ Items to hide (all verified with 0 production MoQ callers; keep `pub(crate)` so 
   - `ConnectionId::from_buf` (`rs/kuic/src/shared.rs`)
   - `RandomConnectionIdGenerator::set_lifetime` (`rs/kuic/src/cid_generator.rs`; keep `set_shard` and `set_generations`)
   - `Streams::remote_open_streams` (`rs/kuic/src/connection/streams/mod.rs`; also check whether `Streams::send_streams` can be dropped or kept for `moq-tokio/src/quic/driver/tests.rs:1888`)
-  - `Datagrams::send_buffer_space` (`rs/kuic/src/connection/datagrams.rs`) and its unused forwarding methods in `moq-tokio` (`quic::driver::Connection::datagram_send_buffer_space`, `quic::web::Session::datagram_send_buffer_space`)
+  - `Datagrams::send_buffer_space` (`rs/kuic/src/connection/datagrams.rs`): gate behind `#[cfg(any(test, feature = "fuzz"))]` (matching `BenchSentPackets`) so `rs/kuic/benches/wire.rs` and `rs/kuic/benches/common/mod.rs` keep their empty-queue drain baseline, while removing it from the default public API and deleting the unused forwarding methods in `moq-tokio` (`quic::driver::Connection::datagram_send_buffer_space`, `quic::web::Session::datagram_send_buffer_space`)
   - `Endpoint::retry`, `RetryError`, and `Incoming::may_retry` (`rs/kuic/src/endpoint.rs`), plus the dead `pub(crate)` `retry` wrappers in `rs/moq-tokio/src/quic/driver/incoming.rs` and `endpoint.rs` (`moq-tokio`'s public API already dropped `retry`)
 - **Unused quinn-inherited config knobs:**
   - `server::Config::{validation_token, incoming_buffer_size}` and `pub mod validation_token` (`rs/kuic/src/config/server/`)
