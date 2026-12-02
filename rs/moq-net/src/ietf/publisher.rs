@@ -604,13 +604,18 @@ struct Watched {
 	refused: Refused,
 	/// How long to stay away the next time the peer ends this advertisement while idle.
 	lapse: Duration,
+	/// How long to stay away the next time the peer refuses this namespace with a retry
+	/// interval of 0.
+	reoffer: Duration,
 }
 
 /// What a refusal said about re-offering the namespace.
 ///
 /// A peer answers a request it declines with a retry interval ({{moqt}} REQUEST_ERROR),
 /// and ignoring it is how a permanent refusal (unauthorized, uninterested) turns into a
-/// request every few seconds for the life of the session.
+/// request every few seconds for the life of the session. An interval of 0 asks not to be
+/// offered the namespace again, but a peer has nothing else to say when it only cannot take
+/// it now, so that one is honored as a long wait rather than forever ([`Watched::declined`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Refused {
 	/// Never refused, or refused on a draft whose error carries no interval, so our own
@@ -619,7 +624,7 @@ enum Refused {
 	No,
 	/// Refused with a minimum wait before re-offering.
 	Until(crate::clock::Instant),
-	/// Refused with an interval of 0: the peer does not want this offered again.
+	/// Refused with an interval past the clock's range: there is no coming back to wait for.
 	Never,
 }
 
@@ -652,6 +657,7 @@ impl Watched {
 			deferred: false,
 			refused: Refused::No,
 			lapse: RETRY_BASE,
+			reoffer: REOFFER_BASE,
 		}
 	}
 
@@ -660,6 +666,18 @@ impl Watched {
 	fn lapsed(&mut self, now: crate::clock::Instant) -> Refused {
 		let wait = self.lapse;
 		self.lapse = (wait * 2).min(RETRY_MAX);
+		Refused::Until(now.saturating_add(wait))
+	}
+
+	/// The peer refused the namespace with a retry interval of 0. That is all a relay can
+	/// say when another session still holds the name, as the old one does for a moment when
+	/// a publisher moves between sessions, and it sends nothing when the name frees up. Read
+	/// as forever, the name is then published by nobody for the rest of the session. So the
+	/// offer comes back, on a wait that doubles up to [`REOFFER_MAX`]: a peer that could not
+	/// take the name yet is asked again soon, one that never wants it once a minute.
+	fn declined(&mut self, now: crate::clock::Instant) -> Refused {
+		let wait = self.reoffer;
+		self.reoffer = (wait * 2).min(REOFFER_MAX);
 		Refused::Until(now.saturating_add(wait))
 	}
 }
@@ -713,6 +731,14 @@ const RETRY_BASE: Duration = Duration::from_millis(100);
 /// Ceiling on that wait. The loop retries for the life of the session, so it must settle
 /// into a slow poll rather than a spin.
 const RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// First wait before offering again a namespace the peer refused with a retry interval of 0.
+/// The peer asked not to be asked, so this is far slower than [`RETRY_BASE`], yet short
+/// enough that a name another session was letting go of is taken up within the handover.
+const REOFFER_BASE: Duration = Duration::from_secs(5);
+
+/// Ceiling on that wait: a peer that never wants the namespace hears of it once a minute.
+const REOFFER_MAX: Duration = Duration::from_secs(60);
 
 /// Spread a retry over half its window, so every namespace on a busy relay does not come
 /// back at the same instant.
@@ -4155,6 +4181,10 @@ impl Publisher {
 						}
 						tracing::debug!(message = ?msg, "publish_namespace ok");
 						request.accepted = true;
+						// Taken: the next refusal starts its wait over.
+						if let Some(watch) = ns.watched.get_mut(&suffix) {
+							watch.reoffer = REOFFER_BASE;
+						}
 						// Whatever changed while it was in flight goes out next.
 						return self.sync_namespace(ns, &suffix, &prefix.rejoin(&suffix));
 					}
@@ -4165,7 +4195,10 @@ impl Publisher {
 						tracing::warn!(message = ?msg, "publish_namespace error");
 						// The peer closed its side; closing ours completes the withdrawal.
 						self.withdraw_namespace(&mut ns.target, &mut ns.requests, suffix.clone())?;
-						self.refusal(msg.retry_interval)
+						match (msg.retry_interval, ns.watched.get_mut(&suffix)) {
+							(0, Some(watch)) => watch.declined(self.runtime.now()),
+							(interval, _) => self.refusal(interval),
+						}
 					}
 					_ => return Err(request.messages.failed(Error::UnexpectedMessage)),
 				}
@@ -4180,11 +4213,11 @@ impl Publisher {
 		Ok(None)
 	}
 
-	/// How to read a refusal's retry interval, in milliseconds.
+	/// How to read a refusal's retry interval, in milliseconds, where the namespace has no
+	/// wait of its own to fall back on ([`Watched::declined`] reads a 0 for one that does).
 	///
-	/// 0 is the peer asking not to be offered this again, which is what keeps a permanent
-	/// refusal (unauthorized, uninterested) from becoming a request every few seconds for
-	/// the life of the session. An interval past the clock's range reads the same way.
+	/// 0 is the peer asking not to be offered this again. An interval past the clock's range
+	/// reads the same way.
 	fn refusal(&self, retry_interval: u64) -> Refused {
 		match retry_interval {
 			0 => Refused::Never,
@@ -20394,11 +20427,72 @@ mod tests {
 	}
 
 	/// A peer that refuses an advertisement with a retry interval of 0 is asking not to be
-	/// offered it again. Coming back anyway turns a permanent refusal (unauthorized,
-	/// uninterested) into a request every few seconds for the life of the session.
+	/// offered it again, and a relay says the same when another session only still holds the
+	/// name. So the offer comes back, but slowly: after [`REOFFER_BASE`] and not before, on a
+	/// wait that doubles, and once a [`REOFFER_MAX`] at most from then on. That keeps a
+	/// permanent refusal (unauthorized, uninterested) from becoming a request every few
+	/// seconds for the life of the session.
 	#[kio::test]
-	async fn a_refusal_that_forbids_retrying_is_not_retried() {
-		refused_once(0).await;
+	async fn a_refusal_that_forbids_retrying_comes_back_on_a_slow_backoff() {
+		const VERSION: Version = Version::Draft18;
+
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let _cam = origin.announce("lonely-cam", crate::origin::RouteInfo::new()).unwrap();
+		settle().await;
+
+		// Every offer is refused, so each one on the wire is one the loop chose to make.
+		let refusal = publish_namespace_error(VERSION, 0).await;
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![refusal; 16]);
+		let log = session.log.clone();
+
+		let publisher = Publisher::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Control::new(false),
+			None,
+			declared(Some(false)),
+			VERSION,
+		);
+
+		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
+		for _ in 0..100 {
+			assert!(futures::poll!(run.as_mut()).is_pending());
+			if occurrences(&log, b"lonely-cam") > 0 {
+				break;
+			}
+			settle().await;
+		}
+		assert_eq!(occurrences(&log, b"lonely-cam"), 1, "the advertisement never went out");
+
+		// Offers so far, once the clock has moved `wait` on and the loop has run.
+		let mut after = async |wait: Duration| {
+			kio::clock::sim::advance(wait).await;
+			for _ in 0..10 {
+				assert!(futures::poll!(run.as_mut()).is_pending());
+				settle().await;
+			}
+			occurrences(&log, b"lonely-cam")
+		};
+		let margin = Duration::from_secs(1);
+		assert_eq!(
+			after(REOFFER_BASE - margin).await,
+			1,
+			"came back before the first wait was over"
+		);
+		assert_eq!(after(margin * 2).await, 2, "never came back");
+		// The second refusal doubles the wait.
+		assert_eq!(after(REOFFER_BASE * 2 - margin * 2).await, 2, "the wait did not double");
+		assert_eq!(after(margin * 2).await, 3);
+		// And it settles at the ceiling: over the next five minutes, one offer a minute at most.
+		let before = after(Duration::ZERO).await;
+		let later = after(REOFFER_MAX * 5).await;
+		assert!(later > before, "stopped offering");
+		assert!(
+			later - before <= 5 + 2,
+			"offered {} times in five minutes",
+			later - before
+		);
 	}
 
 	/// The largest retry interval a peer can encode is past the clock's range: it waits
@@ -20408,7 +20502,8 @@ mod tests {
 		refused_once(crate::coding::varint::MAX_QUIC).await;
 	}
 
-	/// Refuse the only advertisement with `retry_interval`, and assert it is never re-offered.
+	/// Refuse the only advertisement with `retry_interval`, one past the clock's range, and
+	/// assert it is never re-offered.
 	async fn refused_once(retry_interval: u64) {
 		const VERSION: Version = Version::Draft18;
 
