@@ -41,7 +41,8 @@ once a package publishes, joins m3 or waits under `## Parked`, so it never holds
 the release it waits on. The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
 into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
-`quest land` is to file a red Nightly batch suite or release check in m0, as
+`quest land` is to file a red release check, or a red Nightly batch suite
+the release checks also run, in m0 (a signal-only suite files in m3, below), as
 kixel-ai/quest's
 [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
 and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
