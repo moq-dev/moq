@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Effect, Signal } from "@moq/signals";
-import { decoderConfig, decoderDescription, frameDuration, packetDuration, playbackIdentity } from "./config";
+import { decoderConfig, decoderDescription, frameDuration, packetDuration, playbackIdentity } from "./config.ts";
 
 const flush = () => yieldNow();
 

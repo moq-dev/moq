@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead";
+import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
 
 // `jitter` is a branded u53 in the catalog schema, so build the config through a cast.
 function config(props: { jitter?: number; delay?: number; framerate?: number }): Catalog.VideoConfig {

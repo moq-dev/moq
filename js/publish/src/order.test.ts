@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { u53 } from "@moq/hang/catalog";
-import { Estimator, Order } from "./order";
+import { Estimator, Order } from "./order.ts";
 
 // Video at 20ms and audio at 15ms, interleaved `v0 v20 a0 a15 v40 a30 v60 a45 a60` for two seconds:
 // audio trails video by anything from nothing to 20ms, which varies frame to frame and so is no
