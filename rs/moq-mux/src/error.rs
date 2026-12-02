@@ -239,6 +239,10 @@ pub enum Error {
 	#[error("transport stream uses {0}-byte packets; passthrough carries 188-byte packets only")]
 	TsPacketSize(usize),
 
+	/// A passthrough object did not contain whole TS packets on the sync-byte grid.
+	#[error("MPEG-TS object must contain whole 188-byte packets starting with sync bytes")]
+	InvalidTsObject,
+
 	/// The clock PID carried no PCR across more bytes than a group may hold.
 	///
 	/// Those bytes cannot be timed, and holding them for a PCR that may never come is unbounded.

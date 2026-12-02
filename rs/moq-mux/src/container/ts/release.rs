@@ -8,6 +8,7 @@ use kio::clock::{Instant, Sleep};
 
 use super::error::unsupported;
 use super::export;
+use super::release_clock::{Clock, Timed};
 
 use crate::catalog::hang::Catalog;
 use crate::catalog::{CatalogFormat, Stream};
@@ -25,9 +26,8 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// back out byte-identical, each packet a fixed delay after its time on the source's PCR, like
 /// an SRT receiver.
 ///
-/// The [importer](super::Passthrough) stamps each object, the packets from one PCR to the
-/// next, with the PCR time of its first byte on the catalog clock. The release holds every
-/// object until that time plus the delay on the jitter buffer's clock, which follows the
+/// The release recovers the time of each packet run from the in-band PCRs. It holds each
+/// run until that time plus the delay on the jitter buffer's clock, which follows the
 /// source's, then spreads its packets evenly up to the next object's time, seven at a time
 /// (a UDP datagram's worth), so the output keeps the source's rate whatever the arrival jitter.
 /// An object whose successor is not yet buffered when it comes due, follows a loss, or is more
@@ -38,8 +38,7 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// too, so a delay longer than the arrival jitter by a PCR interval keeps them in step. An
 /// object that arrives past its deadline is dropped and counted; the output shows a continuity
 /// error there, since nothing is rewritten, and carries on with the next object. A PCR clock
-/// break, which the importer declares with a discontinuity marker, opens a new clock, so the
-/// output does not wait out a jump; the bytes carry the break as the source sent it.
+/// break opens a new clock. The bytes carry the break as the source sent it.
 ///
 /// A [`Follower`](super::Follower) carries it across its broadcast's returns and, when
 /// stitching, onto another publisher identity, whose track it reads from the first group its
@@ -56,7 +55,8 @@ pub struct Release {
 	/// The catalog last subscribed has delivered a snapshot.
 	cataloged: bool,
 	/// The passthrough track, once a catalog names it.
-	track: Option<(String, ExportSource)>,
+	track: Option<Track>,
+	clock: Clock,
 	/// When the track was subscribed. Nothing it delivers reached the release before then,
 	/// however long the cache held it.
 	subscribed: Instant,
@@ -84,6 +84,13 @@ pub struct Release {
 	spread: Option<Spread>,
 	timer: Option<Pin<Box<Sleep>>>,
 	replay: bool,
+}
+
+/// The identity and reader of the track chosen from the catalog.
+struct Track {
+	path: moq_net::Path,
+	name: String,
+	source: ExportSource,
 }
 
 /// An object waiting in the jitter buffer.
@@ -176,8 +183,7 @@ impl Spread {
 }
 
 impl Release {
-	/// Subscribe to the catalog of `source`, in either format, waiting for the `mpegts` section to
-	/// name its passthrough track.
+	/// Subscribe to the catalog of `source`, waiting for a Hang passthrough or MSFTS track.
 	///
 	/// Each object is written `delay` after its PCR time; late objects are dropped.
 	#[cfg(feature = "async")]
@@ -193,6 +199,7 @@ impl Release {
 			catalog: Some(catalog),
 			cataloged: false,
 			track: None,
+			clock: Clock::default(),
 			subscribed: kio::clock::now(),
 			finished: false,
 			resume: None,
@@ -250,8 +257,8 @@ impl Release {
 	pub fn stats(&self) -> super::stats::Release {
 		let mut stats = super::stats::Release::of(&self.jitter);
 		stats.gaps = self.gaps;
-		if let Some((_, track)) = &self.track {
-			stats.gaps += track.skips() - track.markers();
+		if let Some(track) = &self.track {
+			stats.gaps += track.source.skips();
 		}
 		stats
 	}
@@ -271,7 +278,8 @@ impl Release {
 			match catalog.poll_next(waiter) {
 				Poll::Ready(Ok(Some(snapshot))) => {
 					self.cataloged = true;
-					self.update_catalog(&snapshot.value)?
+					let target = Self::target(self.format, &snapshot.value, catalog.mpeg2ts(), self.source.path())?;
+					self.update_catalog(target, &snapshot.value)?;
 				}
 				Poll::Ready(Ok(None)) => self.catalog = None,
 				Poll::Ready(Err(err)) => self.leave(err)?,
@@ -279,52 +287,59 @@ impl Release {
 			}
 		}
 
-		if !self.finished
-			&& let Some((name, track)) = self.track.as_mut()
-		{
-			loop {
-				if self.jitter.full(&(), waiter) {
-					let _ = track.poll_received(waiter);
-					break;
-				}
-				let (frame, arrived) = match track.poll_event(waiter) {
-					Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => (frame, arrived),
-					Poll::Ready(Ok(Some(Event::Cut { .. }))) => {
-						self.lost = true;
-						continue;
-					}
-					Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => continue,
-					Poll::Ready(Ok(None)) => {
-						self.finished = true;
-						break;
-					}
-					Poll::Ready(Err(err)) => {
-						self.leave(err)?;
-						break;
-					}
-					Poll::Pending => break,
-				};
-				let skipped = track.skips() - track.markers();
-				let after_loss = std::mem::take(&mut self.lost) || skipped != self.skipped;
-				self.skipped = skipped;
-				// Judged on when the object landed, so a sink that leaves arrived objects unread
-				// does not make them late, and a stall of the whole path does not hide that they are.
+		while let Some(track) = self.track.as_mut() {
+			if self.jitter.full(&(), waiter) {
+				let _ = track.source.poll_received(waiter);
+				break;
+			}
+			let mut ready = self.clock.next(self.delay.is_zero())?;
+			if ready.is_none() && self.finished {
+				self.clock.finish()?;
+				ready = self.clock.next(self.delay.is_zero())?;
+			}
+			if let Some(Timed {
+				frame,
+				arrived,
+				restart,
+				after_loss,
+			}) = ready
+			{
+				// Judge lateness by when the object landed, including time spent waiting for a PCR.
+				let lost = std::mem::take(&mut self.lost);
 				let arrival = Arrival {
 					arrived: arrived.max(self.subscribed),
 					read: kio::clock::now(),
 					decode: frame.timestamp.try_into()?,
-					restart: self.restarts + track.markers(),
-					// The output opens on a group, at a random access point; from then on every
-					// object goes out on its own, so one dropped late is a gap of its packets only.
+					restart: self.restarts + restart,
 					sync: frame.keyframe || self.released,
 					leading: false,
 					bytes: frame.payload.len(),
-					item: Held { frame, after_loss },
+					item: Held {
+						frame,
+						after_loss: after_loss || lost,
+					},
 				};
 				if self.jitter.push((), arrival)? == Push::Late {
 					self.lost = true;
-					tracing::warn!(track = %name, dropped = self.jitter.dropped(), "object missed its deadline; dropped");
+					tracing::warn!(track = %track.name, dropped = self.jitter.dropped(), "object missed its deadline; dropped");
 				}
+				continue;
+			}
+			if self.finished {
+				break;
+			}
+			match track.source.poll_event(waiter) {
+				Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => {
+					let skipped = track.source.skips();
+					let after_loss = skipped != self.skipped;
+					self.skipped = skipped;
+					self.clock.push(frame, arrived, after_loss)?;
+				}
+				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
+				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
+				Poll::Ready(Ok(None)) => self.finished = true,
+				Poll::Ready(Err(err)) => self.leave(err)?,
+				Poll::Pending => break,
 			}
 		}
 
@@ -370,7 +385,7 @@ impl Release {
 			}
 		}
 		let ended = match &self.track {
-			Some(_) => self.finished,
+			Some(_) => self.finished && self.clock.is_empty(),
 			None => self.catalog.is_none(),
 		};
 		if !(ended && self.jitter.is_empty()) {
@@ -396,9 +411,64 @@ impl Release {
 		Ok(())
 	}
 
-	/// Subscribe to the passthrough track the catalog names, the first time it names one.
-	fn update_catalog(&mut self, catalog: &Catalog<super::Ext>) -> crate::Result<()> {
-		let Some(passthrough) = &catalog.ext.mpegts.passthrough else {
+	/// Choose the first supported whole-stream track in catalog order.
+	fn target(
+		format: CatalogFormat,
+		catalog: &Catalog<super::Ext>,
+		msfts: &[moq_msf::Track],
+		base: &moq_net::Path,
+	) -> crate::Result<Option<Target>> {
+		match format {
+			CatalogFormat::Hang => Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
+				path: base.clone(),
+				name: track.track.clone(),
+				pcr_pid: track.pcr_pid,
+				program: None,
+			})),
+			CatalogFormat::Msf => {
+				let track = msfts.iter().find(|track| {
+					track.mpeg2ts_packet_size == Some(188)
+						&& matches!(
+							track.mpeg2ts_mode.as_deref(),
+							Some("unmodified-program" | "unmodified-multiplex")
+						)
+				});
+				let Some(track) = track else {
+					if msfts.is_empty() {
+						return Ok(None);
+					}
+					return Err(unsupported!("the MSF catalog has no unmodified 188-byte MPEG-TS track").into());
+				};
+				let path = match &track.namespace {
+					Some(namespace) => {
+						let path = moq_net::Path::new(namespace)
+							.map_err(|_| unsupported!("invalid MSF namespace `{namespace}`"))?;
+						if crate::catalog::msf::names_catalog(&path, base) {
+							base.clone()
+						} else {
+							path
+						}
+					}
+					None => base.clone(),
+				};
+				Ok(Some(Target {
+					path,
+					name: track.name.clone(),
+					pcr_pid: track.mpeg2ts_pcr_pid,
+					program: track.mpeg2ts_program_number,
+				}))
+			}
+		}
+	}
+
+	fn update_catalog(&mut self, target: Option<Target>, catalog: &Catalog<super::Ext>) -> crate::Result<()> {
+		let Some(Target {
+			path,
+			name,
+			pcr_pid,
+			program,
+		}) = target
+		else {
 			if self.track.is_none() && !(catalog.video.renditions.is_empty() && catalog.audio.renditions.is_empty()) {
 				return Err(
 					unsupported!("the broadcast is demultiplexed, with no passthrough track to release").into(),
@@ -406,31 +476,35 @@ impl Release {
 			}
 			return Ok(());
 		};
+		self.clock.declare(pcr_pid, program)?;
 		match &self.track {
 			None => {
 				let source =
-					ExportSource::for_stream(&self.source, &passthrough.track, export::subscribed(self.delay))?;
+					ExportSource::for_mpeg2ts(&self.source, &name, path.clone(), export::subscribed(self.delay));
 				let source = export::skipping(source, self.delay);
-				// The identity returning carries on after the group it was reading, which it
-				// would otherwise replay, rather than at its live edge, which would skip the
-				// groups after it that the delay may still reach.
+				// A returning identity resumes its cursor; a new identity starts at its live edge.
 				let source = match (self.resume.take(), self.replay) {
 					(Some(resume), _) => source.resuming(&resume),
 					(None, true) => source,
 					(None, false) => source.live(),
 				};
-				self.track = Some((passthrough.track.clone(), source));
+				self.track = Some(Track { path, name, source });
 				self.subscribed = kio::clock::now();
 			}
-			Some((name, _)) if *name != passthrough.track => {
-				return Err(
-					unsupported!("the passthrough track moved from `{name}` to `{}`", passthrough.track).into(),
-				);
+			Some(track) if track.name != name || track.path != path => {
+				return Err(unsupported!("the passthrough track moved from `{}` to `{name}`", track.name).into());
 			}
 			Some(_) => {}
 		}
 		Ok(())
 	}
+}
+
+struct Target {
+	path: moq_net::Path,
+	name: String,
+	pcr_pid: Option<u16>,
+	program: Option<u16>,
 }
 
 impl super::follower::sealed::Followed for Release {
@@ -472,9 +546,8 @@ impl super::follower::sealed::Followed for Release {
 	) -> crate::Result<()> {
 		let same = self.identity.is_some() && broadcast.info().identity == self.identity;
 		let track = self.track.take();
-		if let Some((_, track)) = &track {
-			self.gaps += track.skips() - track.markers();
-			self.restarts += track.markers();
+		if let Some(track) = &track {
+			self.gaps += track.source.skips();
 		}
 		// The next track's counts start over, and its first object follows whatever the switch lost.
 		self.skipped = 0;
@@ -482,14 +555,15 @@ impl super::follower::sealed::Followed for Release {
 		if same {
 			self.source.pin(broadcast);
 			// A track never read has no cursor, but an earlier one still might.
-			if let Some((_, track)) = &track {
-				self.resume = Some(track.resume());
+			if let Some(track) = &track {
+				self.resume = Some(track.source.resume());
 			}
 		} else {
 			self.source = self.source.switched(broadcast);
 			self.identity = broadcast.info().identity.clone();
 			self.resume = None;
-			self.restarts += 1;
+			self.restarts += self.clock.restarts + 1;
+			self.clock = Clock::default();
 		}
 		self.catalog = Some(catalog);
 		self.cataloged = false;

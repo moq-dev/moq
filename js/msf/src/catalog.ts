@@ -4,7 +4,7 @@ import * as z from "zod/mini";
 
 /** Zod schema for a track's wire packaging. Accepts known values or any future string. */
 export const PackagingSchema = z.union([
-	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts"]),
+	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts", "mpeg2ts"]),
 	z.string(),
 ]);
 
@@ -27,6 +27,18 @@ const trackShape = {
 	/** The track's absolute namespace; absent inherits the catalog's namespace. */
 	namespace: z.optional(z.string()),
 	packaging: PackagingSchema,
+	/** MPEG-2 TS carriage mode. */
+	mpeg2tsMode: z.optional(z.string()),
+	/** MPEG-2 TS source packet size in bytes. */
+	mpeg2tsPacketSize: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** MPEG-2 TS program number, or the reference program of a multiplex. */
+	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** PID carrying the reference program clock. */
+	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** Whether every group's first object contains a random access point. */
+	mpeg2tsRandomAccess: z.optional(z.boolean()),
+	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
+	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
 	// draft-00 marks isLive required but omits it on mediatimeline/eventtimeline
 	// tracks, so accept its absence rather than reject the whole catalog.
 	isLive: z.optional(z.boolean()),

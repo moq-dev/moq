@@ -29,10 +29,6 @@ Implementation guidance:
 
 Public API: additive stream-clocked RTP packetizer in `moq-mux` and `--rtp` / `--ssrc` / `--rtp-rate` flags on `moq export ts --passthrough`. Wire: standard RFC 2250 / SMPTE ST 2022-7 RTP over UDP egress; no MoQ wire change.
 
-## Required
-
-- [MPEG-TS passthrough carries raw 188-byte packets and converges with MSFTS](/quest/m2/ts-passthrough-msfts.md) - settles passthrough track framing
-
 ## Closes
 
 - [#10120](https://github.com/moq-dev/moq/issues/10120)

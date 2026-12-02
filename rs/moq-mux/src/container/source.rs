@@ -377,6 +377,20 @@ impl ExportSource {
 		Ok(Self::new(source, name, target, media, delay))
 	}
 
+	/// Read a whole-multiplex track as TS packet runs.
+	pub(crate) fn for_mpeg2ts(
+		source: &crate::Source,
+		name: &str,
+		path: moq_net::Path,
+		delay: crate::container::Delay,
+	) -> Self {
+		let target = Target {
+			path,
+			track: name.to_string(),
+		};
+		Self::new(source, name, target, HangWire::mpeg2ts(), delay)
+	}
+
 	/// A source of rendition `name` reading `target`, with no codec configuration yet.
 	fn new(
 		source: &crate::Source,

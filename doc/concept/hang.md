@@ -164,16 +164,16 @@ it:
 {
   "mpegts": {
     "muxRate": 2499999,
-    "passthrough": { "track": "0.m2ts", "randomAccess": true }
+    "passthrough": { "track": "0.m2ts", "randomAccess": true, "pcrPid": 256 }
   }
 }
 ```
 
-Each frame is a run of whole 188-byte packets in input order, timestamped on
-the multiplex's own PCR clock, which never steps back: a source whose clock
-steps back is a new broadcast. `randomAccess` says whether every published group
-began where a receiver can start decoding, and `muxRate` is the measured
-constant multiplex rate in bits per second, absent for a variable-rate source.
+Each object contains only whole 188-byte packets in input order. Exporters pace
+by the PCRs on `pcrPid`, or the first program's PMT clock when omitted. This
+also works across `moq-transport` hops, where objects inherit their group's
+timestamp. `randomAccess` describes the published group starts. `muxRate` gives
+the measured constant multiplex rate in bits per second when known.
 A player has nothing to decode here. `moq import ts --passthrough` writes this
 member (see [MPEG-TS](/bin/ts#passthrough-mode)); the section, which also
 describes a demultiplexed stream, is in

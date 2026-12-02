@@ -4,7 +4,7 @@
 
 `moq_msf::Packaging`, `moq_msf::Role`, and `hang::catalog::Container` are marked `#[non_exhaustive]` before `0.22.0` publishes so future named wire-registry variants can be added without a semver-breaking Rust release.
 
-Non-goals: adding new enum variants (such as `Packaging::Mpeg2ts`, owned by [ts-passthrough-msfts](/quest/m2/ts-passthrough-msfts.md)) or changing JSON/wire formats.
+Non-goals: adding new enum variants (such as `Packaging::Mpeg2ts`, owned by the raw MPEG-TS passthrough change) or changing JSON/wire formats.
 
 ## Plan
 
@@ -20,7 +20,3 @@ Public API: breaking (`!`) Rust API fence on `moq_msf::Packaging`, `moq_msf::Rol
 ## Closes
 
 - [#10208](https://github.com/moq-dev/moq/issues/10208)
-
-## Related
-
-- [MPEG-TS passthrough carries raw 188-byte packets and converges with MSFTS](/quest/m2/ts-passthrough-msfts.md) - adds `Packaging::Mpeg2ts`

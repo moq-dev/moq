@@ -51,7 +51,7 @@ informative:
 
 This document defines the `mpegts` catalog section, which records what demultiplexing an MPEG-2 Transport Stream {{mpeg2}} into a MoQ broadcast would otherwise lose: each track's PID and PMT descriptors, program identity, service information tables, and carriage records for undecoded elementary streams.
 It sits as a root member of either a hang {{hang}} or MSF {{msf}} catalog so players ignoring it still play media while consumers reading it can rebuild the source multiplex.
-The same section can instead name one `passthrough` track carrying the multiplex whole, mapped onto MSFTS {{msfts}}.
+The same section can name a `passthrough` track carrying the multiplex whole. MSF catalogs list it as MSFTS {{msfts}}.
 
 --- note_Note_to_Readers
 
@@ -225,19 +225,20 @@ A publisher carrying a transport stream whole names its track in `passthrough`:
 type Passthrough = {
   "track": TrackName,
   "randomAccess": boolean,
+  "pcrPid"?: uint,
 }
 ~~~
 
 One broadcast carries at most one multiplex.
 `randomAccess` MUST be written by publishers (consumers default absent to `false`).
-`muxRate` ({{field-mux-rate}}) gives the track's multiplex rate; nothing else is recorded.
+`muxRate` ({{field-mux-rate}}) gives the track's multiplex rate.
+`pcrPid` overrides the PID used to pace the multiplex. When absent, use the `PCR_PID` of the first PAT program's PMT.
 A publisher MUST NOT also list the `passthrough` track as a rendition, in `tracks`, or in `si`, and consumers MUST refuse a catalog that does.
 
 ## Objects {#passthrough-objects}
-Each frame is a run of whole 188-byte packets in input order inside hang's `legacy` container ({{hang}}).
+Each object is a nonempty run of whole 188-byte packets in input order. The first byte is the first packet's sync byte.
 Publishers MUST refuse 192- or 204-byte packet sources rather than reframing them.
 
-The multiplex is paced by one clock PID (the `PCR_PID` of the first PAT program's PMT unless configured otherwise).
 A frame spans from one PCR packet on the clock PID up to the next, also cutting at group starts.
 Nothing is published until PAT, the clock program's PMT, and a PCR have been read and the first group start arrives ({{passthrough-groups}}); bytes prior to that group or off the 188-byte grid are discarded.
 Thereafter, concatenating consecutive groups reproduces the input byte-for-byte without drops, reordering, or edits.
@@ -255,7 +256,7 @@ Otherwise the publisher republishes the catalog with `randomAccess: false` perma
 Both indicators live in the unencrypted adaptation field, so scrambled multiplexes group identically to clear ones.
 
 ## Timestamps {#passthrough-timestamps}
-Each frame's timestamp is its first byte's PCR time in microseconds rounded down (PCR references the byte holding the last bit of `program_clock_reference_base`, 10 bytes into its packet).
+On timed tracks, the transport timestamp is the object's first byte's PCR time in microseconds rounded down (PCR references the byte holding the last bit of `program_clock_reference_base`, 10 bytes into its packet).
 Bytes between PCRs interpolate linearly; bytes past the last or before the first PCR of a timebase extrapolate from the adjacent interval.
 
 PCRs unwrap into a non-decreasing 64-bit 27 MHz tick count:
@@ -264,30 +265,30 @@ PCRs unwrap into a non-decreasing 64-bit 27 MHz tick count:
 - Flagged forward discontinuities break the timebase and add their step.
 - Backwards steps and unflagged leaps over 10 seconds break the timebase and splice from the prior rate's extrapolated time.
 - Either break floors the new timebase at the last frame's timestamp, so timestamps never go back.
-- At any break, prior bytes use the old rate and the new group MUST follow hang's discontinuity marker ({{hang}}).
+- At any break, prior bytes use the old rate. The object starting the next group carries the PCR at the break.
+
+Subscribers derive pacing and detect breaks from the carried PCRs. Transport timestamps may be absent or common to every object in a group.
 
 ## Mapping onto MSFTS {#passthrough-msfts}
-Stripping each frame's timestamp yields {{msfts}} objects with unchanged groups.
-An MSF catalog lists the `legacy` hang-framed `passthrough` track only inside `mpegts`; a converter republishing stripped objects maps fields as follows:
+Hang and {{msfts}} carry the same object payloads. An MSF catalog lists the track as follows:
 
 | MSFTS track field | Value |
 |:--------|:--------|
 | `packaging` | `mpeg2ts` |
 | `mpeg2tsMode` | `unmodified-program` (single-program PAT) or `unmodified-multiplex` |
 | `mpeg2tsPacketSize` | `188` |
-| `mpeg2tsRandomAccess` | `randomAccess` |
-| `mpeg2tsMuxRate` | `muxRate` (`unmodified-program` only) |
-| `mpeg2tsProgramNumber`, `mpeg2tsPcrPid`, `mpeg2tsScte35Pid` | extracted from PAT/PMT packets where {{msfts}} permits |
-| `mpeg2tsTimestampMode`, `mpeg2tsEsPid`, `mpeg2tsSiPids` | absent |
+| `mpeg2tsPcrPid` | `pcrPid` |
+| `mpeg2tsProgramNumber` | Program whose PMT names the override PID, when known |
+| `mpeg2tsRandomAccess` | `true` when `randomAccess` is true |
 
-When `randomAccess` is `true`, a converter extracts PAT and PMT from the track's packets for {{msfts}} `initDataList`; the copies the publisher read before the first group are not carried, so a converter waits for the source to repeat them.
+`mpeg2tsMuxRate` is absent because unmodified carriage preserves null packets.
 
 
 # Carriage {#carriage}
 The `mpegts` JSON object is identical in both catalog formats:
 
 - **hang** ({{hang}}): root member `mpegts` beside `video` and `audio`. All binary fields here are base64 (unlike hang's hex `description`).
-- **MSF** ({{msf}}): root member `mpegts` beside `tracks`. Keys in `mpegts.tracks` are MSF track names (decoded tracks also have MSF track objects; verbatim and passthrough tracks do not).
+- **MSF** ({{msf}}): root member `mpegts` beside `tracks`. Keys in `mpegts.tracks` are MSF track names (decoded tracks also have MSF track objects; verbatim tracks do not). Passthrough tracks are listed as described in {{passthrough-msfts}}.
 
 
 # Rebuilding a Transport Stream {#rebuild}
@@ -361,7 +362,7 @@ A DVB broadcast with decoded video/audio, a verbatim SCTE-35 stream (`0x86`), an
 {:numbered="false"}
 
 - Programs without media anchor on PCR, preserving its era across the wrap; rebuilding supports audio clocks and a dedicated PCR-only PID for data-only programs.
-- Added the `passthrough` member, naming a track that carries the transport stream whole, with its mapping onto MSFTS; the section's `muxRate` is that track's rate. The comparison uses MSFTS's `mpeg2ts` names.
+- Added whole-multiplex passthrough with raw 188-byte objects, PCR breaks carried in-band, and a catalog declaration of the pacing PID. MSF catalogs carry the same objects as MSFTS `mpeg2ts` tracks.
 - Section-framed `verbatim` timestamps use PCR-derived placement at the first section byte, as whole PES do, rather than a video presentation time.
 - A `verbatim` SCTE-35 section absorbs the media's clock shift in `pts_adjustment`.
 - Added the `pesPacket` record: each frame one whole PES packet, timestamped with its placement. A consumer that predates it drops the track rather than refusing the catalog.

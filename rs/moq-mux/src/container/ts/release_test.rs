@@ -48,6 +48,7 @@ async fn import(data: &[u8]) -> Imported {
 	let mut passthrough = Passthrough::new(broadcast.clone(), catalog.reserve()).unwrap();
 	let name = passthrough.track().to_string();
 	passthrough.decode(data).unwrap();
+	let pcr_pid = passthrough.pacing_pid();
 	let passthrough = passthrough.finish().unwrap();
 
 	let mut track = consumer
@@ -71,22 +72,13 @@ async fn import(data: &[u8]) -> Imported {
 		.unwrap()
 	{
 		while let Some(frame) = group.read_frame().await.unwrap() {
-			if frame.payload.is_empty() {
-				let micros = objects.last().map_or(0, |object: &Object| object.micros);
-				objects.push(Object {
-					group: group.start,
-					micros,
-					transport: frame.timestamp,
-					payload: Bytes::new(),
-				});
-				continue;
-			}
+			assert!(!frame.payload.is_empty());
 			let transport = frame.timestamp;
-			let frame = hang::container::Frame::decode(frame.payload).unwrap();
 			objects.push(Object {
 				group: group.start,
 				micros: frame.timestamp.as_micros().unwrap() as u64,
 				transport,
+				pcr_pid,
 				payload: frame.payload,
 			});
 		}
@@ -174,10 +166,13 @@ fn publish(
 	let cut = cut.to_vec();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 	let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
-	let name = track.name().to_string();
+	let mut passthrough = PassthroughTrack::new(track.name());
+	// These recordings can omit the original tables, for example when the only
+	// group with PSI is dropped. Give the synthetic publisher an explicit clock.
+	passthrough.pcr_pid = objects.first().and_then(|object| object.pcr_pid);
 	catalog
 		.mutate(
-			|catalog| catalog.ext.mpegts.passthrough = Some(PassthroughTrack::new(name)),
+			|catalog| catalog.ext.mpegts.passthrough = Some(passthrough),
 			catalog.next_timestamp(),
 		)
 		.unwrap();
@@ -207,20 +202,8 @@ fn publish(
 				}
 				group = Some((object.group, Lazy::creating(&track, &requests)));
 			}
-			let timestamp = moq_net::Timestamp::from_micros(object.micros).unwrap();
 			let group = &mut group.as_mut().unwrap().1;
-			if object.payload.is_empty() {
-				group.write_frame(object.transport, Bytes::new()).unwrap();
-				continue;
-			}
-			let mut buf = bytes::BytesMut::new();
-			hang::container::Frame {
-				timestamp,
-				payload: object.payload,
-			}
-			.encode(&mut buf)
-			.unwrap();
-			group.write_frame(object.transport, buf.freeze()).unwrap();
+			group.write_frame(object.transport, object.payload).unwrap();
 			// The importer keyed each group by its first frame, which recreates it at the same start.
 			assert_eq!(group.start, object.group);
 		}
@@ -355,6 +338,69 @@ async fn a_capture_is_released_byte_identical_on_its_own_pcr() {
 		assert_eq!(admitted.grade(&released, TOLERANCE), Loss::default(), "{format:?}");
 		assert_eq!(release.dropped(), 0);
 	}
+}
+
+/// An external MSFTS publisher uses opaque group IDs and fixed-size objects that can
+/// straddle several PCR samples. The packet positions still follow the declared clock.
+#[tokio::test(start_paused = true)]
+async fn untimed_msfts_uses_pcr_inside_objects() {
+	use moq_net::Timestamp;
+
+	const CATALOG: &str = r#"{
+		"version": "draft-01",
+		"tracks": [{
+			"name": "program-1",
+			"packaging": "mpeg2ts",
+			"isLive": true,
+			"role": "video",
+			"mimeType": "video/mp2t",
+			"mpeg2tsMode": "unmodified-program",
+			"mpeg2tsPacketSize": 188,
+			"mpeg2tsProgramNumber": 1
+		}]
+	}"#;
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = broadcast
+		.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	catalog
+		.write_frame(moq_net::frame::Frame::new(
+			Timestamp::from_micros(0).unwrap(),
+			CATALOG.as_bytes(),
+		))
+		.unwrap();
+	let track = broadcast
+		.create_track("program-1", moq_net::track::Info::default())
+		.unwrap();
+	let mut mux = fixture::Mux::default();
+	for i in 0..12 {
+		if i == 3 {
+			// A subscriber can join after the PSI. The next PMT identifies the PCRs
+			// already present in the opening objects.
+			mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x100, &[(0x1b, 0x100)], 0);
+		}
+		mux.packet(0x100, fixture::Flags::pcr((i + 2) * 40 * fixture::MS));
+		mux.fill(0x1fff, 7);
+	}
+	let expected = mux.bytes();
+	let mut group = Lazy::new(&track);
+	for object in expected.chunks(188 * 19) {
+		group
+			.write_frame(Timestamp::unscaled(1 << 61), Bytes::copy_from_slice(object))
+			.unwrap();
+	}
+	let _group = group.finish().unwrap();
+	let _track = track.finish().unwrap();
+
+	let source = crate::source::announced(&broadcast.consume()).await;
+	let release = Release::new(source, CatalogFormat::Msf, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let (released, release) = drain(release).await;
+	assert_eq!(payloads(&released), expected);
+	assert_eq!(release.dropped(), 0);
+	assert!(released.last().unwrap().0.duration_since(released[0].0) >= Duration::from_millis(440));
 }
 
 /// Each object goes out across its PCR interval, a UDP datagram's worth at a time, not in one
@@ -511,11 +557,6 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 	] {
 		let input = stepped(step, flagged);
 		let objects = import(&input).await.objects;
-		assert_eq!(
-			objects.iter().filter(|object| object.payload.is_empty()).count(),
-			1,
-			"{name}: a marker declares the break"
-		);
 
 		// The bytes keep coming at the source's pace across the break: only the PCR moves.
 		let mut arrivals = vec![Duration::from_millis(40)];
@@ -733,7 +774,7 @@ async fn fixtures_are_released_at_their_exact_positions() {
 		("mpts", fixture::mpts(150, GOP)),
 	];
 	for (name, data) in fixtures {
-		let objects = import(&data).await.objects;
+		let mut objects = import(&data).await.objects;
 		let mut groups: Vec<u64> = objects.iter().map(|object| object.group).collect();
 		groups.dedup();
 		let groups = groups.len();
@@ -741,6 +782,16 @@ async fn fixtures_are_released_at_their_exact_positions() {
 			groups >= 5,
 			"{name}: {groups} groups, one per random access point of program 1"
 		);
+		if name == "assorted" {
+			// The first access point follows a PCR that acquisition did not publish. A receiver
+			// gets the next two PCRs, 40 ms apart, and extrapolates the opening run from those.
+			let [opening, first, second, ..] = &mut objects[..] else {
+				panic!("expected an opening run and two PCRs");
+			};
+			assert_eq!(first.payload[5] & 0x10, 0x10);
+			assert_eq!(second.payload[5] & 0x10, 0x10);
+			opening.micros = first.micros - 40_000 * opening.payload.len() as u64 / first.payload.len() as u64;
+		}
 		let admitted = Admitted::new(&data, &objects);
 		assert!(
 			admitted.prefix() < data.len() / 150 * GOP as usize,
@@ -814,7 +865,7 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		let opened = release.next().await.unwrap().unwrap();
 		let first = objects
 			.iter()
-			.position(|object| object.micros == opened.timestamp.as_micros().unwrap() as u64)
+			.position(|object| object.payload.starts_with(&opened.payload))
 			.unwrap();
 		let remainder = rest(&mut release, objects[first].payload.len() - opened.payload.len()).await;
 		assert!(
