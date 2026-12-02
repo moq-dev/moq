@@ -581,3 +581,28 @@ Owned elsewhere:
 - Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
+
+## Waiting
+
+- moq-dev/moq: Recheck the next scheduled results on `main`. The 12-02
+  [Nightly](https://github.com/moq-dev/moq/actions/runs/46804888103) passed its
+  other executed release-check members. Three still need a passing result:
+  - [Features](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200293367)
+    was cancelled. Check all five shards introduced by
+    [the merged split](https://github.com/moq-dev/moq/pull/10290).
+  - [Verus](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200291119)
+    failed before [the lockfile fix](https://github.com/moq-dev/moq/pull/10268).
+  - [v4l2](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143200292151)
+    failed at the cache probe with B2 `503 SlowDown`. The
+    [typed cache verdict](/quest/m3/ci/mbx-doctor-throttled.md) owns that cause.
+- moq-dev/moq: Confirm the Linux moq.sh installer smoke on `main` once
+  [the release-check coordinator](https://github.com/moq-dev/moq/pull/10311)
+  restores its reusable dry run. The standalone installer workflow has no
+  run on `main`. Nightly's [macOS installer fixtures and smoke](https://github.com/moq-dev/moq/actions/runs/46804888103/job/143205372507)
+  both passed.
+
+The separately scheduled [TS](https://github.com/moq-dev/moq/actions/runs/46816052046),
+[Video](https://github.com/moq-dev/moq/actions/runs/46818552967), and
+[Instructions](https://github.com/moq-dev/moq/actions/runs/46804808275) passed on
+12-02. The [released wire compatibility step](https://github.com/moq-dev/moq/actions/runs/46817302001/job/143242050574)
+also passed in the failed Interop run.
