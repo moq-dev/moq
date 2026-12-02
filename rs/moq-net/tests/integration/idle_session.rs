@@ -198,6 +198,32 @@ async fn send_estimate_resumes_with_a_fresh_sample() {
 	}
 }
 
+/// A PROBE-driven sample leaves an idle send estimate cleared: nothing refreshes it there once
+/// PROBE closes.
+#[kio::test]
+async fn probe_samples_leave_the_idle_send_estimate_cleared() {
+	for version in VERSIONS {
+		let origin = origin();
+		let (pair, mut probe) = viewer(version, &origin, None).await;
+		let first = pair.server.send_bandwidth().expect("transport estimate");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		drop(first);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		pair.server_transport.set_stats(MockStats {
+			estimated_send_rate: Some(2_000_000),
+			..STATS
+		});
+		// Server work for this session samples for PROBE.
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		broadcast.announce().unwrap();
+		assert_eq!(probe.changed().await.unwrap(), Some(Rate::from_bps(2_000_000)), "{version}");
+
+		let resumed = pair.server.send_bandwidth().unwrap();
+		assert_eq!(resumed.peek(), None, "{version}: a PROBE sample refilled the idle estimate");
+	}
+}
+
 /// A stats tick reads the transport's wire counters and adds no sampler timer or session wake.
 #[kio::test]
 async fn wire_collection_never_arms_the_idle_sampler() {

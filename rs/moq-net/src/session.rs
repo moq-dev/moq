@@ -1011,17 +1011,10 @@ impl Supervisor {
 		true
 	}
 
-	/// Take one sample, publishing it to the bandwidth and estimate channels.
+	/// Take one sample, publishing it to the estimate channel.
 	fn sample(&mut self) -> Stats {
 		let sample = snapshot(&self.session);
 		self.sampled = Some(self.runtime.now());
-		if let Some(producer) = &self.send_bandwidth {
-			// An error means every consumer is gone for good; the stats cell
-			// still wants the sample.
-			if producer.set(sample.estimated_send_rate).is_err() {
-				self.send_bandwidth = None;
-			}
-		}
 		if let Some(estimate) = &self.estimate
 			&& let Ok(mut current) = estimate.write()
 		{
@@ -1035,8 +1028,18 @@ impl Supervisor {
 	}
 
 	/// Take one sample for the readers that asked, and arm the next deadline.
+	///
+	/// Only this publishes the send estimate, so while the sampler idles it stays cleared
+	/// through PROBE-driven samples, which nothing refreshes once PROBE closes.
 	fn sample_demanded(&mut self) {
 		let sample = self.sample();
+		if let Some(producer) = &self.send_bandwidth {
+			// An error means every consumer is gone for good; the stats cell
+			// still wants the sample.
+			if producer.set(sample.estimated_send_rate).is_err() {
+				self.send_bandwidth = None;
+			}
+		}
 		let mut stats = self.stats.lock();
 		stats.sample = sample;
 		stats.demanded = false;

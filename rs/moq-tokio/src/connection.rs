@@ -471,6 +471,15 @@ struct Draining {
 	session: moq_net::Session,
 	deadline: kio::clock::Instant,
 	transport: crate::Transport,
+	/// Its estimates when the GOAWAY arrived, restored if it serves again.
+	frozen: Estimates,
+}
+
+/// A session's send and receive estimates, as its forward last mirrored them.
+#[derive(Clone, Copy, Default)]
+struct Estimates {
+	send: Option<moq_net::bandwidth::Rate>,
+	recv: Option<moq_net::bandwidth::Rate>,
 }
 
 impl Lifecycle {
@@ -564,7 +573,10 @@ impl Shared {
 	/// Either the live session got the GOAWAY and is that predecessor, so only the status
 	/// moves, or the replacement serving on top of the mirrored predecessor closed, and the
 	/// handle serves on the predecessor again rather than on a closed session.
-	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant) {
+	///
+	/// `frozen` is what the live session's forward last mirrored, which a predecessor keeps to
+	/// serve on again: once nothing reads its estimates, the session clears them.
+	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant, frozen: Estimates) {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
@@ -584,15 +596,16 @@ impl Shared {
 				live.session = predecessor.session.clone();
 				live.transport = predecessor.transport;
 				// The closed replacement's estimates are gone, and the predecessor's no
-				// longer forward, so freeze on its latest like any handover does.
-				let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
-				let _ = self.recv_bw.set(session.recv_bandwidth().and_then(|bw| bw.peek()));
+				// longer forward, so freeze on its last like any handover does.
+				let _ = self.send_bw.set(predecessor.frozen.send);
+				let _ = self.recv_bw.set(predecessor.frozen.recv);
 			}
 			None => {
 				live.predecessor = Some(Box::new(Draining {
 					session: session.clone(),
 					deadline,
 					transport: live.transport,
+					frozen,
 				}));
 			}
 		}
@@ -1469,11 +1482,11 @@ impl Connection {
 				}
 				Action::Migrating => {
 					left_fallback(&mut probe, &mut fallback);
-					forward = None;
+					let frozen = forward.take().map(|forward| forward.frozen()).unwrap_or_default();
 					// One write publishes the predecessor with this status, so a close woken by
 					// it finds the predecessor and honors its handover deadline.
 					if let Some((session, deadline)) = policy.predecessor() {
-						shared.migrating(session, deadline);
+						shared.migrating(session, deadline, frozen);
 					}
 				}
 				Action::Retired => shared.retired(),
@@ -1696,6 +1709,14 @@ impl Forward {
 		self.send.poll(&shared.send_bw, waiter, || session.send_bandwidth());
 		self.recv.poll(&shared.recv_bw, waiter, || session.recv_bandwidth());
 	}
+
+	/// What each direction mirrors now.
+	fn frozen(&self) -> Estimates {
+		Estimates {
+			send: self.send.current(),
+			recv: self.recv.current(),
+		}
+	}
 }
 
 /// Own one live session estimate's consumer only while an external consumer needs it.
@@ -1708,6 +1729,12 @@ struct Mirror {
 }
 
 impl Mirror {
+	/// The estimate this mirrors now: the session's, read through the consumer it holds, or
+	/// none while nothing reads it.
+	fn current(&self) -> Option<moq_net::bandwidth::Rate> {
+		self.source.as_ref().and_then(BandwidthConsumer::peek)
+	}
+
 	fn poll(
 		&mut self,
 		out: &BandwidthProducer,
