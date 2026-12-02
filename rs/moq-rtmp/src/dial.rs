@@ -408,8 +408,8 @@ impl<S: Stream> Client<S> {
 	/// This future resolves when the remote stream ends, so callers usually run it
 	/// on its own task.
 	///
-	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`)
-	/// ends cleanly: the finished broadcast stays up for the ingest's
+	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`, at a
+	/// non-error level) ends cleanly: the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
 	/// future ends the linger early. A connection that drops first closes the broadcast at once.
 	pub async fn pull(mut self, pull: Pull<'_>) -> Result<()> {
@@ -525,6 +525,12 @@ impl<S: Stream> Client<S> {
 					// data isn't forwarded.
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// An error level or failure code fails the play, even on a completion code.
+					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
+						if error || is_status_failure(&code) =>
+					{
+						return Err(anyhow::anyhow!("rtmp play failed by remote: {code}").into());
+					}
 					// The remote's clean end of the stream it plays out, after its final media.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
@@ -923,6 +929,31 @@ mod tests {
 				Err(format!("warnings={warnings}, summary={summary}"))
 			}
 		});
+	}
+
+	/// A completion code ends a pull cleanly only at a non-error level.
+	#[tokio::test(start_paused = true)]
+	async fn pull_fails_on_error_level_completion() {
+		for (error, clean) in [(false, true), (true, false)] {
+			let (stream, _peer) = tokio::io::duplex(1024);
+			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let mut client = Client {
+				stream,
+				session,
+				work: VecDeque::new(),
+				app: "live".into(),
+				metadata: crate::metadata::Dropped::new("status"),
+			};
+			let origin = moq_tokio::origin::spawn();
+			let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+			let stop = ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode {
+				code: "NetStream.Play.Stop".into(),
+				error,
+			});
+			let result = client.pull_results([stop], &mut publisher).await;
+			assert_eq!(result.ok(), clean.then_some(true));
+			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		}
 	}
 
 	use crate::server::{Export, Import, Request, Server};
