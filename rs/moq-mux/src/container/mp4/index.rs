@@ -826,18 +826,21 @@ impl Table {
 			}
 		}
 
-		// The decode time past the last sample, from the durations of the samples listed.
-		let mut left = u64::from(count);
-		let mut end = 0i128;
+		// The durations must cover exactly the samples listed, as ISO/IEC 14496-12 requires.
 		let stts = std::mem::take(&mut stbl.stts.entries);
-		for entry in &stts {
-			let samples = left.min(u64::from(entry.sample_count));
-			end += i128::from(samples) * i128::from(entry.sample_delta);
-			left -= samples;
+		let timed: u64 = stts.iter().map(|entry| u64::from(entry.sample_count)).sum();
+		if timed != u64::from(count) {
+			return Err(Error::InvalidSampleTable(match timed < u64::from(count) {
+				true => "the durations list fewer samples than the sizes",
+				false => "the durations list more samples than the sizes",
+			})
+			.into());
 		}
-		if left > 0 {
-			return Err(Error::InvalidSampleTable("the durations list fewer samples than the sizes").into());
-		}
+		// The decode time past the last sample.
+		let end: i128 = stts
+			.iter()
+			.map(|entry| i128::from(entry.sample_count) * i128::from(entry.sample_delta))
+			.sum();
 		let end = i64::try_from(end).map_err(|_| Error::PtsOverflow)?;
 
 		Ok(Self {
@@ -1350,16 +1353,18 @@ pub(super) mod tests {
 		assert_eq!(pts(&tracks[0].samples), [0, 120, 40, 80]);
 	}
 
-	/// Durations that run out before the sizes do are refused, and a sample past the edit's end
-	/// must still lie within an `mdat`, though it presents nothing.
+	/// Durations for fewer or more samples than the sizes list are refused, and a sample past the
+	/// edit's end must still lie within an `mdat`, though it presents nothing.
 	#[test]
 	fn tables_are_checked_past_what_presents() {
-		let mut short = stbl(3);
-		short.stts.entries[0].sample_count = 1;
-		assert!(matches!(
-			index_plain(3, &moov(short, Vec::new())),
-			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
-		));
+		for timed in [1, 4] {
+			let mut tables = stbl(3);
+			tables.stts.entries[0].sample_count = timed;
+			assert!(matches!(
+				index_plain(3, &moov(tables, Vec::new())),
+				Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
+			));
+		}
 
 		// The second sample ends the edit, so the third is checked walking past its end.
 		let trimmed = moov(stbl(3), vec![edit(100, Some(0))]);
