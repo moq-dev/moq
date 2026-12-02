@@ -285,7 +285,9 @@ impl Session {
 	/// Returns a consumer for the estimated send bitrate (from the congestion controller).
 	///
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
-	/// Otherwise it holds an estimate from the start, the session's first sample.
+	/// Otherwise it holds an estimate from the start, the session's first sample. Holding one
+	/// keeps the session sampling; once none is held the estimate clears, so a consumer taken
+	/// later reads `None` until the next sample.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
@@ -1114,6 +1116,13 @@ impl Supervisor {
 						.as_ref()
 						.is_some_and(|producer| producer.demand().wanted());
 					if !wanted && !self.stats.read().demanded {
+						// Unsampled from here on, so a reader that returns waits for a fresh
+						// sample instead of acting on this one, however old it gets.
+						if let Some(producer) = &self.send_bandwidth
+							&& producer.set(None).is_err()
+						{
+							self.send_bandwidth = None;
+						}
 						self.mode = SamplerMode::Idle;
 						continue;
 					}
