@@ -729,10 +729,10 @@ pub(crate) enum SourceStart {
 		/// one may still be produced.
 		first: Option<u64>,
 	},
-	/// At `floor` exactly, wherever delivery starts: keys from there to the first group held
-	/// were neither skipped nor held, so the source names them, as a direct read from there
-	/// reports them. Only on a track whose feed declared no start, which would owe nothing
-	/// below it.
+	/// At this key, wherever delivery starts: the first below the first group held, from where
+	/// a reader is told of its misses, that a direct read reports (a drop, or a key nothing
+	/// accounts for), which the source names. Only on a track whose feed declared no start,
+	/// which would owe nothing below it.
 	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
@@ -1826,10 +1826,11 @@ impl TrackState {
 	}
 
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
-	/// own publisher's. The span of a group held whole below it holds no other group's start
-	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
-	/// past it starts no earlier than its end.
-	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+	/// own publisher's, for a reader told of the keys it misses from `reach` (see
+	/// [`Window`](super::subscription::Window)). The span of a group held whole below it holds no
+	/// other group's start (see [`group::Producer::finish_at`]): a range inside it starts nowhere,
+	/// and one reaching past it starts no earlier than its end.
+	fn source_start(&self, start: u64, reach: u64, end: Option<u64>) -> SourceStart {
 		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
 		if let (Some(end), Some(whole)) = (end, spanned)
 			&& whole >= end
@@ -1847,11 +1848,21 @@ impl TrackState {
 					.map(|(key, _)| *key)
 			}
 		};
-		match first {
-			Some(first) if first > floor && self.start == FeedStart::Unknown && !self.never_produced(floor..first) => {
-				SourceStart::Named(floor)
-			}
-			first => SourceStart::At { floor, first },
+		let Some(held) = first.filter(|first| *first > floor && self.start == FeedStart::Unknown) else {
+			return SourceStart::At { floor, first };
+		};
+		// What a reader from `reach` is told below that group: the drops recorded there, and the
+		// keys nothing accounts for. Never below `reach`: a time start reaching back past every
+		// group answered below its time would name a group as containing it that a reader then
+		// waits on, though none does.
+		let from = reach.max(floor);
+		let dropped = (self.drops.overlapping(&(from..held)))
+			.find(|(_, hole)| **hole != Hole::Skip)
+			.map(|(run, _)| run.start.max(from));
+		let missed = self.dropped.gaps(&(from..held)).next().map(|gap| gap.start);
+		match dropped.into_iter().chain(missed).min() {
+			Some(named) => SourceStart::Named(named),
+			None => SourceStart::At { floor, first },
 		}
 	}
 
@@ -15459,13 +15470,20 @@ impl Subscriber {
 		}
 	}
 
-	/// Where the source starts a range from `start`, below `end` when bounded, read on the
-	/// track's own publisher's copy (see [`Self::reads_source`]).
+	/// Where the source starts a range from `start`, below `end` when bounded, for a reader
+	/// told of its misses from `reach`, read on the track's own publisher's copy (see
+	/// [`Self::reads_source`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
+	pub(crate) fn source_start(
+		&mut self,
+		start: u64,
+		reach: u64,
+		end: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> SourceStart {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
-			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, reach, end),
+			Inner::Resume(resume, _) => resume.source_start(start, reach, end, waiter),
 		}
 	}
 

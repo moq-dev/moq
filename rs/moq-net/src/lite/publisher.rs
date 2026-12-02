@@ -6672,7 +6672,12 @@ impl TrackRun {
 					// fill reaching back past the live join is served the history the source still
 					// keeps, and one in which no group will start has none.
 					let source = match own && asked.joins.is_none() {
-						true => Some(self.track.source_start(asked.reach(&resolved), resolved.end, waiter)),
+						true => Some((self.track).source_start(
+							resolved.start,
+							asked.reach(&resolved),
+							resolved.end,
+							waiter,
+						)),
 						false => None,
 					};
 					let start = match (asked.joins, source) {
@@ -7419,8 +7424,12 @@ impl TrackRun {
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
 					None if own
-						&& let SourceStart::Named(at) =
-							(self.track).source_start(asked.reach(&resolved), resolved.end, &kio::Waiter::noop()) =>
+						&& let SourceStart::Named(at) = (self.track).source_start(
+							resolved.start,
+							asked.reach(&resolved),
+							resolved.end,
+							&kio::Waiter::noop(),
+						) =>
 					{
 						(at, resolved.end)
 					}
