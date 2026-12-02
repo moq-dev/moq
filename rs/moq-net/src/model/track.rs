@@ -2639,12 +2639,17 @@ impl TrackState {
 	/// reaching it extends it down instead: that opens no gap. A proven copy never folds a gap,
 	/// so what it leaves unaccounted under the floor would hold a reader reaching there, such as
 	/// an oldest read, forever: its arrivals forget it instead, as they forget a run past their
-	/// bound, so the reader asks the source for it rather than wait on the live feed.
+	/// bound, so the reader asks the source for it rather than wait on the live feed. Their
+	/// forgotten mark is a prefix, so only a run it reaches through accounted keys extends it.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
 		let accounted = self.account_given(run.clone()).unwrap_or(run.end);
-		if self.proven && run.start < accounted {
+		// The forgotten mark is a prefix, so it extends only over a run it already reaches
+		// through accounted keys: it never gives up a key under the floor the copy did not
+		// forget, which a feed widened later may still deliver.
+		let mark = self.arrivals.forgotten().unwrap_or(0);
+		if self.proven && run.start < accounted && self.arrivals.covers(mark..run.start) {
 			self.arrivals.forget_below(accounted);
 			self.cache.wakes().arrived(run.start..accounted);
 		}
@@ -41046,6 +41051,26 @@ mod test {
 		};
 		// With group 0, which expired too.
 		assert_eq!(fill.start().group..fill.end(), 0..2);
+	}
+
+	/// A forgotten skip below the start that the forgotten prefix does not reach gives up nothing
+	/// else: a key under it the copy never forgot, which a feed widened later may still deliver,
+	/// stays owed.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_past_an_unforgotten_key_marks_nothing_forgotten() {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		producer.skip_received(8..9);
+		write_group(&producer, 10);
+		elapse(&producer, Duration::from_secs(40));
+		write_group(&producer, 11);
+		pool.sweep();
+		assert!(producer.state.read().drops.is_empty(), "the skip expired");
+		assert_eq!(producer.state.read().arrivals.forgotten(), None, "group 5 stays owed");
 	}
 
 	/// A copy whose wire names every start forgets the skip below where its feed starts once

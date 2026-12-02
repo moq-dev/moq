@@ -1739,7 +1739,10 @@ export class Producer {
 				this.#feedStart() === undefined && lowest !== undefined && run.start < lowest && lowest <= run.end;
 			let start = reaches ? run.start : max(run.start, floor);
 			const accounted = min(start, run.end);
-			if (this.#proven && run.start < accounted) {
+			// The forgotten mark is a prefix: it extends only over a run it reaches through accounted
+			// keys, so it never gives up a key the copy did not forget.
+			const mark = this.#arrivals.forgotten ?? 0n;
+			if (this.#proven && run.start < accounted && this.#arrivals.covers(mark, run.start)) {
 				this.#arrivals.forgetBelow(accounted);
 				this.#owe();
 			}
