@@ -555,3 +555,29 @@ Triaged 2026-11-30 (agent, run unattended; recommendations for review), the late
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
 Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m0/release-checks.md) joined m0 and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and [Cache's cadence](/quest/m3/ci/cache-per-batch.md). Interop green and test-flakes-5 moved to m3.
+
+Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
+[46804888103](https://github.com/moq-dev/moq/actions/runs/46804888103) (`8d36b4c11a`), scheduled Interop
+[46817302001](https://github.com/moq-dev/moq/actions/runs/46817302001) and Smoke
+[46817590453](https://github.com/moq-dev/moq/actions/runs/46817590453) (`caebaed0d3`), and Cache on `main` since
+12-01's fix.
+
+Fixed in this triage's PR:
+- `Nightly (JS audit)`: `ws` below 8.23.0 (GHSA-37g9-w4hg-h9qr, high), pinned exactly by miniflare (even its newest beta) under wrangler in all eight Bun projects, plus the root's minimatch, glob, and terser advisories. Each project now overrides `ws@8`, the root's minimatch and glob overrides start past their advisories, and terser updated within its range.
+- `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large subscribe configs now run in two legs of their own, `SubscribeDedupThree` alone since its CI time is only estimated.
+- Release FFI's Kotlin publish ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905) called it without `secrets: inherit`), which kept `moq-ffi` 0.4.29 off maven.moq.dev and failed Smoke's Kotlin cells. Decided (maintainer): ✅ republish 0.4.29 now (rejected: Kotlin only; skipping 0.4.29): `release-kt-ffi.yml` dispatched on `release` with `tag=moq-ffi-v0.4.29`, and the 0.4.29 run's Go bindings job, which hung 50 minutes in `cargo install uniffi-bindgen-go` with no log, re-run. The `release` port is [its backport](/quest/m1/kt-ffi-secrets-backport.md).
+
+New children (outside m0, by the questline's routing):
+- [the sparse-poll cliff](/quest/m1/track-sparse-poll.md) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
+- [Miri through `Prefetch`'s own module](/quest/m3/ci/miri-prefetch.md): `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
+- [the supplemental benchmarks' split](/quest/m3/ci/bench-extra-split.md): timed out two minutes short, a repeat of 11-25.
+- [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
+- [kuic on a reused address](/quest/m3/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
+
+Owned elsewhere:
+- `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
+- `Features (rs features)`: [Features finishes inside its job limit](/quest/m0/nightly/features-limit.md) ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
+- `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
+- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
+
+Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.

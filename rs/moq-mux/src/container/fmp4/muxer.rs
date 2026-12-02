@@ -290,7 +290,7 @@ impl Muxer {
 				});
 				traks.push(trak);
 			}
-			CatalogContainer::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+			other => return Err(crate::Error::unsupported_container(other)),
 		}
 
 		Ok(Some(super::encode_init(ftyp, traks, trexs)?))

@@ -16,17 +16,17 @@ export type { BufferedRange, BufferedRanges } from "@moq/hang/container";
 export * as Net from "@moq/net";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/signals | @moq/signals}, the reactive primitives used throughout this package. */
 export * as Signals from "@moq/signals";
-export { assets } from "./assets";
+export { assets } from "./assets.ts";
 /** Audio rendition selection, decoding, and playback. */
-export * as Audio from "./audio";
-export * from "./broadcast";
-export { toHang } from "./msf";
-export * from "./player";
-export { type Delay, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync";
+export * as Audio from "./audio/index.ts";
+export * from "./broadcast.ts";
+export { toHang } from "./msf.ts";
+export * from "./player.ts";
+export { type Delay, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
 /** Caption and subtitle playback. */
-export * as Text from "./text";
+export * as Text from "./text/index.ts";
 /** Video rendition selection, decoding, and rendering. */
-export * as Video from "./video";
+export * as Video from "./video/index.ts";
 
 // NOTE: element is not exported from this module
 // You have to import it from @moq/watch/element instead.

@@ -634,7 +634,7 @@ impl Fmp4Track {
 					let trak = super::synthesize_video_trak(self.track_id, self.timescale, &config, description)?;
 					return Ok(Some(Declaration::synthesized(trak)));
 				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+				other => return Err(crate::Error::unsupported_container(other)),
 			},
 			Rendition::Audio(config) => match &config.container {
 				Container::Cmaf { init, .. } => init,
@@ -644,7 +644,7 @@ impl Fmp4Track {
 					declaration.provisional = matches!(config.codec, AudioCodec::Opus) && config.description.is_none();
 					return Ok(Some(declaration));
 				}
-				Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+				other => return Err(crate::Error::unsupported_container(other)),
 			},
 		};
 
@@ -1732,7 +1732,7 @@ pub(crate) fn catalog_timescale_video(config: &VideoConfig) -> Result<u64> {
 		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => {
 			crate::container::fmp4::default_video_timescale(config)
 		}
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 
@@ -1740,7 +1740,7 @@ pub(crate) fn catalog_timescale_audio(config: &hang::catalog::AudioConfig) -> Re
 	Ok(match &config.container {
 		Container::Cmaf { init, .. } => parse_timescale_from_init(init).unwrap_or(config.sample_rate as u64),
 		Container::Loc | Container::Legacy | Container::Raw | Container::Cts => config.sample_rate as u64,
-		Container::Unknown(unknown) => return Err(crate::Error::unsupported_container(unknown)),
+		other => return Err(crate::Error::unsupported_container(other)),
 	})
 }
 

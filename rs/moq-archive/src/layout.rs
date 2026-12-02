@@ -50,8 +50,7 @@ pub(crate) fn parse_track(segment: &str) -> Result<String> {
 	decode_track(segment)
 }
 
-/// Where an object's content starts, which is its key: its first group's start, and the index
-/// of the first frame within that group.
+/// Where an object's content starts: its first group and frame index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Start {
 	pub group: u64,
@@ -151,17 +150,18 @@ pub(crate) struct Frame {
 	pub payload: Bytes,
 }
 
-/// One stored group: all of its frames, or the run of them this object holds.
+/// One group's stored run of frames and optional declared end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
 	pub sequence: u64,
 	pub frames: Vec<Frame>,
+	pub end: Option<u64>,
 }
 
 /// One object: entries in ascending sequence order, the first starting at `frame_start`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Object {
-	/// The index of the first entry's first stored frame.
+	/// The first entry's first frame index, or the next index for an end-only object.
 	pub frame_start: u64,
 	pub entries: Vec<Entry>,
 }
@@ -181,15 +181,23 @@ impl Object {
 		self.entries.first()?.frames.first()?.timestamp
 	}
 
+	/// Whether this object closes a previously stored run without adding frames.
+	pub(crate) fn is_end_only(&self) -> bool {
+		self.entries.first().is_some_and(|entry| entry.frames.is_empty())
+	}
+
 	/// Its payload bytes plus a small per-frame overhead, for a byte-bounded cache.
 	pub(crate) fn weight(&self) -> u64 {
 		let frames = self.entries.iter().flat_map(|entry| &entry.frames);
 		frames.map(|frame| frame.payload.len() as u64 + 32).sum::<u64>() + 64
 	}
 
-	/// The position just past the last stored frame.
-	pub(crate) fn end(&self) -> Result<Position> {
+	/// Where recording resumes: after the last frame or, if its end is known, after its group.
+	pub(crate) fn next(&self) -> Result<Position> {
 		let last = self.entries.last().ok_or(Error::Empty)?;
+		if last.end.is_some() {
+			return Ok(Position::group(last.sequence + 1));
+		}
 		let first = match self.entries.len() {
 			1 => self.frame_start,
 			_ => 0,
@@ -200,8 +208,7 @@ impl Object {
 		))
 	}
 
-	/// The version, the first frame index, then each entry's sequence (the first absolute, the
-	/// rest `current - previous - 1`) and frame table, followed by every payload in order.
+	/// The version, first frame index, and entry tables, followed by every payload in order.
 	pub(crate) fn encode(&self, timed: bool) -> Result<Bytes> {
 		self.validate(timed)?;
 
@@ -219,6 +226,10 @@ impl Object {
 			};
 			prev = Some(entry.sequence);
 			write(&mut table, delta)?;
+			write(&mut table, u64::from(entry.end.is_some()))?;
+			if let Some(end) = entry.end {
+				table.put_u64(end);
+			}
 			write(&mut table, entry.frames.len() as u64)?;
 			for frame in &entry.frames {
 				if let Some(timestamp) = frame.timestamp {
@@ -237,12 +248,12 @@ impl Object {
 	/// declares a timescale, which says whether each frame stores a timestamp.
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
 		let version = read(&mut buf)?;
-		if version != VERSION {
+		if !(2..=VERSION).contains(&version) {
 			return Err(Error::Version(version));
 		}
 		let frame_start = read(&mut buf)?;
-		// Each entry is at least a sequence and a frame count.
-		let count = read_count(&mut buf, 2)?;
+		// Each entry has at least a sequence, end presence, and frame count.
+		let count = read_count(&mut buf, 3)?;
 
 		let per_frame = if timed { 2 } else { 1 };
 		let mut lengths = Vec::new();
@@ -259,6 +270,11 @@ impl Object {
 			};
 			check_id(sequence)?;
 			prev = Some(sequence);
+			let end = match read(&mut buf)? {
+				0 => None,
+				1 => Some(buf.try_get_u64().map_err(|_| Error::Table)?),
+				_ => return Err(Error::Table),
+			};
 			let frames = read_count(&mut buf, per_frame)?;
 			let mut timestamps = Vec::with_capacity(frames);
 			for _ in 0..frames {
@@ -268,7 +284,7 @@ impl Object {
 				});
 				lengths.push(read(&mut buf)?);
 			}
-			raw.push((sequence, timestamps));
+			raw.push((sequence, end, timestamps));
 		}
 
 		let mut payload = buf.copy_to_bytes(buf.remaining());
@@ -283,8 +299,9 @@ impl Object {
 		let mut lengths = lengths.into_iter();
 		let entries = raw
 			.into_iter()
-			.map(|(sequence, timestamps)| Entry {
+			.map(|(sequence, end, timestamps)| Entry {
 				sequence,
+				end,
 				frames: timestamps
 					.into_iter()
 					.map(|timestamp| {
@@ -315,13 +332,19 @@ impl Object {
 				return Err(Error::Sequence);
 			}
 			prev = Some(sequence);
-			if entry.frames.is_empty() {
-				return Err(Error::Empty);
+			if entry.frames.is_empty() && (entry.end.is_none() || self.entries.len() != 1 || self.frame_start == 0) {
+				return Err(Error::Table);
+			}
+			if entry.end.is_some_and(|end| end < sequence) {
+				return Err(Error::Table);
 			}
 			for frame in &entry.frames {
 				match frame.timestamp {
 					Some(timestamp) if timed => {
 						check_id(timestamp)?;
+						if entry.end.is_some_and(|end| timestamp > end) {
+							return Err(Error::Table);
+						}
 					}
 					None if !timed => {}
 					_ => return Err(Error::Timing),
@@ -432,10 +455,12 @@ mod tests {
 			entries: vec![
 				Entry {
 					sequence: 3,
+					end: Some(10),
 					frames: vec![frame(Some(10), b"a"), frame(Some(9), b"bb")],
 				},
 				Entry {
 					sequence: 7,
+					end: None,
 					frames: vec![frame(Some(12), b"ccc")],
 				},
 			],
@@ -445,13 +470,13 @@ mod tests {
 		assert!(Object::decode(bytes, false).is_err());
 		assert_eq!(object.start().unwrap(), Start { group: 3, frame: 4 });
 		assert_eq!(object.timestamp(), Some(10));
-		assert_eq!(object.end().unwrap(), Position::new(7, 1));
+		assert_eq!(object.next().unwrap(), Position::new(7, 1));
 
 		let split = Object {
 			frame_start: 4,
 			entries: vec![object.entries[0].clone()],
 		};
-		assert_eq!(split.end().unwrap(), Position::new(3, 6));
+		assert_eq!(split.next().unwrap(), Position::group(4));
 	}
 
 	#[test]
@@ -460,14 +485,40 @@ mod tests {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 2,
+				end: None,
 				frames: vec![frame(None, b"x"), frame(None, b"yz")],
 			}],
 		};
 		let bytes = object.encode(false).unwrap();
-		// version, frame start, one entry: sequence 2 with two frames, then the payloads.
-		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 2, 1, 2, b'x', b'y', b'z']);
+		// Version, frame start, one entry: sequence 2, no end, two frame lengths, then payloads.
+		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
 		assert_eq!(Object::decode(bytes.clone(), false).unwrap(), object);
 		assert!(matches!(object.encode(true), Err(Error::Timing)));
+	}
+
+	#[test]
+	fn an_end_only_object_uses_the_next_frame_key() {
+		let mut object = Object {
+			frame_start: 3,
+			entries: vec![Entry {
+				sequence: 7,
+				frames: Vec::new(),
+				end: Some(12),
+			}],
+		};
+		for timed in [false, true] {
+			let bytes = object.encode(timed).unwrap();
+			assert_eq!(bytes.as_ref(), &[2, 3, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+			assert_eq!(Object::decode(bytes, timed).unwrap(), object);
+		}
+		assert_eq!(object.start().unwrap(), Start { group: 7, frame: 3 });
+		assert_eq!(object.next().unwrap(), Position::group(8));
+		object.entries[0].end = Some(u64::MAX);
+		assert_eq!(Object::decode(object.encode(true).unwrap(), true).unwrap(), object);
+		object.entries[0].end = Some(6);
+		assert!(object.encode(true).is_err());
+		assert!(Object::decode(&[2, 3, 1, 7, 2, 12, 0][..], true).is_err());
+		assert!(Object::decode(&[2, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 12, 0][..], true).is_err());
 	}
 
 	#[test]
@@ -480,10 +531,12 @@ mod tests {
 			entries: vec![
 				Entry {
 					sequence: 5,
+					end: None,
 					frames: vec![frame(None, b"a")],
 				},
 				Entry {
 					sequence: 5,
+					end: None,
 					frames: vec![frame(None, b"b")],
 				},
 			],
@@ -494,15 +547,17 @@ mod tests {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 5,
+				end: None,
 				frames: Vec::new(),
 			}],
 		};
-		assert!(matches!(no_frames.encode(false), Err(Error::Empty)));
+		assert!(matches!(no_frames.encode(false), Err(Error::Table)));
 
 		let good = Object {
 			frame_start: 0,
 			entries: vec![Entry {
 				sequence: 1,
+				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
 		}
@@ -530,6 +585,7 @@ mod tests {
 			frame_start: ID_MAX,
 			entries: vec![Entry {
 				sequence: 1,
+				end: None,
 				frames: vec![frame(None, b"abc")],
 			}],
 		};
@@ -538,7 +594,7 @@ mod tests {
 		past.frame_start = ID_MAX + 1;
 		assert!(matches!(past.encode(false), Err(Error::Id(_))));
 		let mut table = BytesMut::new();
-		for value in [VERSION, ID_MAX + 1, 1, 1, 1, 3] {
+		for value in [VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
 			write(&mut table, value).unwrap();
 		}
 		table.extend_from_slice(b"abc");

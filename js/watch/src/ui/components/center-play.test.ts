@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { centerPlay } from "./center-play";
+import type MoqWatch from "../../element.ts";
+import { centerPlay } from "./center-play.ts";
 
 test("hides the play button while the catalog needs a newer player", async () => {
 	// Effects run asynchronously, so each write to `style.display` resolves the pending wait.

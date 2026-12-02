@@ -73,7 +73,13 @@ The delta pass, once m2 has landed:
   heading in moq-net's and `@moq/net`'s sections; the `nix` section goes in
   moq-relay's; the wire sections go in
   [the upgrade guide](/doc/setup/upgrade.md), which describes wire and
-  format limits. Delete `/migrate-0.22/` in the same PR.
+  format limits. Also update [the upgrade guide](/doc/setup/upgrade.md) for two
+  gaps from [moq-dev/moq#10211](https://github.com/moq-dev/moq/issues/10211):
+  (a) clarify under the `**Grants are prefixes.**` bullet that exact-only `foo` grants must
+  be audited or isolated before upgrading verifiers (since bare `foo` widens to
+  its subtree and prefixes have no exact-only syntax), and (b) add a
+  `moq-archive` v1->v2 bullet noting v1-reader retention / fresh-v2-prefix
+  rollout alongside `migrate-0.22/formats.md`. Delete `/migrate-0.22/` in the same PR.
 - Re-run the API-diff report (`just api-diff`) on the cut's head and read the diff of the
   hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `dart/moq`,
   `go/wrapper`, `swift`, `cpp/moq`, `cpp/obs`) and of each binary's flags,

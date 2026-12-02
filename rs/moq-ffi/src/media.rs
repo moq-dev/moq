@@ -90,6 +90,11 @@ impl MoqContainer {
 				tracing::warn!(kind = unknown.kind(), "ignoring unknown container");
 				None
 			}
+			// Not `{other:?}`: an unknown container keeps every JSON field, so it can be megabytes.
+			_ => {
+				tracing::warn!("ignoring unsupported container");
+				None
+			}
 		}
 	}
 }
