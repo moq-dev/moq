@@ -913,6 +913,8 @@ export class MoqSync extends HTMLElement {
 		if (!Duration.is(value) && typeof value !== "string")
 			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
 		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
+		// A valid value written as a property corrects a refused attribute too.
+		this.#refused.delete("delay");
 	}
 
 	/** The most a member may trail its own earliest arrival to stay in step (default: 10 s). */
@@ -923,6 +925,7 @@ export class MoqSync extends HTMLElement {
 	set cap(value: Duration) {
 		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
 		this.controls.cap.set(value);
+		this.#refused.delete("cap");
 	}
 
 	// Write a property's value back to its attribute, so the markup never shows a stale value that

@@ -167,6 +167,7 @@ test("<moq-sync> keeps refused markup visible until it is corrected", async () =
 		getAttribute(name: string): string | null;
 		setAttribute(name: string, value: string): void;
 		delay: unknown;
+		controls: { delay: { set(value: unknown): void } };
 		close(): void;
 	};
 	const group = new MoqSync();
@@ -176,6 +177,12 @@ test("<moq-sync> keeps refused markup visible until it is corrected", async () =
 	await yieldNow();
 	expect(group.getAttribute("delay")).toBe("instant");
 	expect(group.delay).toBe("auto");
+	// A valid value set as a property corrects it, and the markup follows.
+	group.delay = "auto";
+	group.controls.delay.set("auto");
+	(group as unknown as { delay: unknown }).delay = require("@moq/clock").Duration.millis(300);
+	await yieldNow();
+	expect(group.getAttribute("delay")).toBe("300ms");
 	group.close();
 });
 
