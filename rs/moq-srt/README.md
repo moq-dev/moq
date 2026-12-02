@@ -20,11 +20,15 @@ Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crate
 `kodecs-srt` takes [`kio`](https://crates.io/crates/kio)'s `Instant`, so both
 must resolve to one `kio`. From crates.io they do. A workspace that takes
 `moq-srt` by git or path needs this repository's `kio` patch in its own root
-`Cargo.toml`, since Cargo ignores a dependency's patches:
+`Cargo.toml`, since Cargo ignores a dependency's patches, pointing at the same
+source it takes `moq-srt` from:
 
 ```toml
 [patch.crates-io]
-kio = { git = "https://github.com/moq-dev/moq" } # or { path = "<moq>/rs/kio" }
+# Taking moq-srt by path:
+kio = { path = "<moq>/rs/kio" }
+# Or by git, with the same URL and rev/branch/tag as the moq-srt dependency:
+# kio = { git = "https://github.com/moq-dev/moq", rev = "<rev>" }
 ```
 
 ## Library

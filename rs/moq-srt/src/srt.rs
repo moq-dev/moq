@@ -69,7 +69,14 @@ impl Connection {
 			released,
 			report,
 		};
-		tokio::spawn(task.run());
+		tokio::spawn(async move {
+			let (held, released) = task.run().await;
+			// The connection is over and has let go of its socket, the network and the handle's
+			// sends, so the last payload waits only for the handle to take it or drop.
+			if let Some(data) = held {
+				let _ = released.send(data).await;
+			}
+		});
 		Self {
 			settings,
 			send,
@@ -158,7 +165,9 @@ impl Task {
 	/// the handle has no room for waits for room while the task keeps serving the network and
 	/// the handle's sends: a handle that stops reading backs the peer off through flow control
 	/// rather than stalling the connection.
-	async fn run(mut self) {
+	///
+	/// Returns the payload still waiting for room when the connection ended, with where it goes.
+	async fn run(mut self) -> (Option<(Instant, Bytes)>, mpsc::Sender<(Instant, Bytes)>) {
 		// Until the handle drops, which asks the connection to flush and close.
 		let mut sending = true;
 		// A payload TSBPD released, waiting for room in `released`.
@@ -204,14 +213,7 @@ impl Task {
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
-		// The connection is over, so let go of the network and the handle's sends before the
-		// last payload waits for the handle to take it or drop.
-		drop(self.packets);
-		drop(self.outgoing);
-		drop(self.report);
-		if let Some(data) = held {
-			let _ = self.released.send(data).await;
-		}
+		(held, self.released)
 	}
 }
 
