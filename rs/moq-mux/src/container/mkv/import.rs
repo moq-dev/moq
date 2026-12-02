@@ -165,6 +165,17 @@ struct MkvTrack {
 	record: Option<Record>,
 	/// Where an audio track's open group closes.
 	join: crate::container::Join,
+	/// The CEA-608 captions an H.264 or H.265 track's SEI carries.
+	captions: Option<Box<Captioned>>,
+}
+
+/// The CEA-608 captions of a video track, read from its frames as they stream in and published as
+/// `cea608` text tracks while the SEI stays in the video.
+struct Captioned {
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+	/// The open frame's presentation time and keyframe flag.
+	open: Option<(Timestamp, bool)>,
 }
 
 struct Record {
@@ -697,10 +708,30 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				TrackKind::Audio => crate::container::Kind::Audio,
 			},
 		)?;
+		let mut captions = None;
 		let (media, record) = match kind {
 			TrackKind::Video => {
 				let mut config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
 				config.container = self.container.clone();
+				let record = codec_private.as_deref().unwrap_or_default();
+				let captioned = match config.codec {
+					VideoCodec::H264(_) => Some((
+						crate::codec::cea608::avcc_length_size(record),
+						crate::codec::cea608::Codec::H264,
+					)),
+					VideoCodec::H265(_) => Some((
+						crate::codec::cea608::hvcc_length_size(record),
+						crate::codec::cea608::Codec::H265,
+					)),
+					_ => None,
+				};
+				captions = captioned.map(|(length_size, codec)| {
+					Box::new(Captioned {
+						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+						captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
+						open: None,
+					})
+				});
 				match config.codec {
 					VideoCodec::H264(_) | VideoCodec::H265(_) => {
 						let record = Record { config, keyframe: None };
@@ -724,6 +755,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				track: media,
 				record,
 				join: crate::container::Join::default(),
+				captions,
 			},
 		);
 
@@ -930,6 +962,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
 					}
+					if let Some(captioned) = &mut track.captions {
+						// A frame a failed block cut short leaves no captions.
+						captioned.scanner.finish();
+						captioned.open = Some((timestamp, keyframe));
+					}
 					frames.open.insert(frame)
 				}
 			};
@@ -942,6 +979,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				{
 					scan.scan(bytes);
 				}
+				if let Some(captioned) = &mut track.captions {
+					captioned.scanner.push(bytes)?;
+				}
 			}
 			chunk = rest;
 			if frame.remaining() > 0 {
@@ -949,6 +989,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			let frame = frames.open.take().expect("a frame is open");
 			track.track.commit(frame)?;
+			if let Some(captioned) = &mut track.captions
+				&& let Some((timestamp, keyframe)) = captioned.open.take()
+			{
+				let triples = captioned.scanner.finish();
+				captioned.captions.push(timestamp, None, keyframe, triples)?;
+			}
 			if let Some(Record {
 				mut config,
 				keyframe: Some(scan),
@@ -1061,6 +1107,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.tracks.values_mut() {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
 			// aborts with the cause, so none is left open.
+			if let Some(captioned) = &mut track.captions {
+				result = result.and(captioned.captions.end());
+			}
 			result = result.and(track.track.end());
 		}
 		match &result {
@@ -1082,6 +1131,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// group with `err` too.
 		let block = self.block.take();
 		for track in std::mem::take(&mut self.tracks).into_values() {
+			if let Some(mut captioned) = track.captions {
+				captioned.captions.abort(err.clone());
+			}
 			track.track.abort(err.clone());
 		}
 		drop(block);
@@ -1130,6 +1182,11 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 		// A frame cut short fails its group before the track ends.
 		self.abort_block();
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
+			if let Some(captioned) = &mut track.captions
+				&& let Err(err) = captioned.captions.end()
+			{
+				tracing::warn!(%err, "failed to end a dropped MKV caption track");
+			}
 			let ended = track.track.end();
 			drop(track);
 			if let Err(err) = ended {

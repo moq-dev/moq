@@ -12,6 +12,8 @@
 
 use bytes::Bytes;
 
+pub(crate) mod captions;
+pub use captions::InvalidCaptions;
 mod consumer;
 mod declared;
 pub use declared::ReorderError;
