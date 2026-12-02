@@ -32,7 +32,7 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 `sh/size/release.py` reads the shared staticlibs under the existing Go size
 history keys and excludes the Android/iOS ones already counted inside their
 language packages. It also tracks every target's shared library deflated,
-from `default-lib-*` and Dart's two `dart-lib-*` targets. `just gh test` covers
+from `default-lib-*`. `just gh test` covers
 these rules with local fixtures.
 
 ## C++

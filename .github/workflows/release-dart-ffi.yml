@@ -11,7 +11,7 @@ on:
   workflow_call:
     inputs:
       reuse-native:
-        description: "Take the targets the shared coordinator built instead of rebuilding them"
+        description: "Take every target from the shared coordinator instead of building them"
         type: boolean
         default: false
   workflow_dispatch:
@@ -63,7 +63,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: libs-raw
-          pattern: "{default,dart}-lib-*"
+          # One source per run, so a target's library never comes from a mix of the two.
+          pattern: ${{ inputs.reuse-native && 'default-lib-*' || 'dart-lib-*' }}
 
       - name: Stage
         env:

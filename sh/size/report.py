@@ -56,9 +56,18 @@ def compare(current, history):
     ]
 
 
+# Artifacts deliberately no longer shipped, so a retained report naming them is not a removal.
+# Temporary: delete each entry once retain() has dropped every report measuring it (31 days).
+RETIRED = {
+    # Dart stopped shipping x86_64 macOS and the x86_64 iOS simulator (moq-dev/moq#10302).
+    "release/dart-lib-x86_64-apple-darwin/libmoq_ffi.dylib.deflated",
+    "release/dart-lib-x86_64-apple-ios/libmoq_ffi.dylib.deflated",
+}
+
+
 def tracked(history):
-    """Every artifact name a retained report measured."""
-    return {name for row in history for name in row["bytes"]}
+    """Every artifact name a retained report measured, except retired ones."""
+    return {name for row in history for name in row["bytes"]} - RETIRED
 
 
 def retain(current, history):

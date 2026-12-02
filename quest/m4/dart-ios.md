@@ -33,7 +33,7 @@ upload is accepted. A rejection there is the outcome worth knowing early, and
 would send this back to a static-linking story that waits on the SDK.
 
 Record the verdict either way. If iOS cannot work, say so in `/doc/lib/dart`
-and drop the three iOS targets from `release-dart-ffi.yml` rather than paying
+and drop the two iOS targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) from `release-dart-ffi.yml` rather than paying
 ~15 minutes a release for an asset nothing loads.
 
 ## Related
