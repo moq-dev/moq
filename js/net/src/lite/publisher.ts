@@ -654,7 +654,7 @@ class Requested {
 		let narrowest: number | undefined;
 		for (const range of this.#ranges.values()) {
 			const max = range.start?.live?.max ?? range.start?.joined?.max;
-			if (typeof max === "number") narrowest = Math.min(narrowest ?? max, max);
+			if (typeof max === "number" && max < NO_MAX_DELAY) narrowest = Math.min(narrowest ?? max, max);
 		}
 		return narrowest;
 	}
