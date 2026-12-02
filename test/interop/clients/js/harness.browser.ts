@@ -324,3 +324,69 @@ test("watch volume controls retain the level through mute and keep zero independ
 		await server.close();
 	}
 }, 30_000);
+
+test("a <moq-sync> links its <moq-watch> in a real DOM, through a component's shadow root and a late slot", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/watch-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.waitForFunction(() => !!customElements.get("moq-sync"));
+		const result = await page.evaluate(async () => {
+			const settle = async () => {
+				for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
+			};
+			type Linked = HTMLElement & { sync: { in: { sync: { peek(): unknown } } } };
+			type Group = HTMLElement & { sync: unknown };
+			// Direct children.
+			document.body.insertAdjacentHTML("beforeend", "<moq-sync id='direct'><moq-watch></moq-watch></moq-sync>");
+			const direct = document.getElementById("direct") as Group;
+			// A component rendering its <moq-watch> in its own shadow root, inside the group.
+			customElements.define(
+				"x-tile",
+				class extends HTMLElement {
+					connectedCallback() {
+						this.attachShadow({ mode: "open" }).innerHTML = "<moq-watch></moq-watch>";
+					}
+				},
+			);
+			document.body.insertAdjacentHTML("beforeend", "<moq-sync id='shadowed'><x-tile></x-tile></moq-sync>");
+			const shadowed = document.getElementById("shadowed") as Group;
+			// A component rendering <moq-sync><slot> a microtask after its light-DOM children connected.
+			customElements.define(
+				"x-wall",
+				class extends HTMLElement {
+					connectedCallback() {
+						queueMicrotask(() => {
+							this.attachShadow({ mode: "open" }).innerHTML = "<moq-sync><slot></slot></moq-sync>";
+						});
+					}
+				},
+			);
+			document.body.insertAdjacentHTML("beforeend", "<x-wall><moq-watch></moq-watch></x-wall>");
+			const wall = document.body.lastElementChild as HTMLElement;
+			await settle();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const late = wall.shadowRoot?.querySelector("moq-sync") as Group | null;
+			const tile = (document.querySelector("x-tile") as HTMLElement).shadowRoot?.querySelector(
+				"moq-watch",
+			) as Linked;
+			return {
+				direct: (direct.firstElementChild as Linked).sync.in.sync.peek() === direct.sync,
+				shadowed: tile.sync.in.sync.peek() === shadowed.sync,
+				late: late !== null && (wall.firstElementChild as Linked).sync.in.sync.peek() === late.sync,
+				display: getComputedStyle(direct).display,
+			};
+		});
+		expect(result).toEqual({ direct: true, shadowed: true, late: true, display: "contents" });
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
