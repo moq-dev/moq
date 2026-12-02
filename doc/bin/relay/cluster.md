@@ -358,6 +358,28 @@ so either relay on a link can shorten it for both. A set `quic.idle_timeout`
 governs WebSocket links too; unset, they keep 30s, since their probes wait
 behind TCP's retransmit backoff.
 
+A route can stop delivering without going away: a peer that vanished without a
+close keeps its session until the idle timeout, and one whose payload stalls
+while the session stays up never times out. With `cluster.standby`, a relay
+watches each track it reads from a peer on the next-best route to the same
+identity, through a metadata subscription that carries frame headers alone. Once
+a frame that route reported is still missing from the route the track reads after
+the readers' max age (2 s for readers asking none), the track moves to the
+standby's route, continuing from the first frame its readers lack, and stays
+there while that route delivers.
+
+```toml
+[cluster]
+standby = true
+```
+
+The same setting is `--cluster-standby` or `MOQ_CLUSTER_STANDBY`, and it is off
+by default. Each read track then costs its standby's metadata subscription on a
+second route. A group the serving route gives up as stale while it keeps
+delivering newer groups on time is no reason to move, and a track quiet on both
+routes never moves. A track moves alone: the rest of the broadcast stays on the
+route it reads.
+
 ## Authentication
 
 Peers dial with **mTLS** (recommended: `connect.tls.cert`/`key` on the dialer,

@@ -499,6 +499,11 @@ impl Join {
 }
 
 impl FillState {
+	/// Whether a fill not yet ended still waits on `key`: asked, and not yet arrived.
+	pub(super) fn awaits(&self, key: u64) -> bool {
+		self.covers.contains_key(&key)
+	}
+
 	pub(super) fn add_handler(&mut self) {
 		self.handlers += 1;
 	}

@@ -247,6 +247,7 @@ async fn rust_ffi() {
 	for case in Case::all() {
 		let origin = MoqOriginProducer::new(MoqOriginConfig {
 			cache_capacity_bytes: Some(CACHE_BYTES),
+			..Default::default()
 		});
 		let route = origin
 			.route(

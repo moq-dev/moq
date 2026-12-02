@@ -880,6 +880,21 @@ pub struct Config {
 		setting = "cluster.tier"
 	)]
 	pub tier: Option<String>,
+
+	/// Keep a standby for each track read from a peer: a metadata subscription on the
+	/// next-best route to the same publisher, which moves the track there once its frames
+	/// are later than the route it reads by more than the readers' max age (2 s for readers
+	/// asking none). It recovers a peer that stops delivering without closing, which
+	/// otherwise waits out the idle timeout, or forever while the session stays up.
+	/// Boolean flag, off by default.
+	#[usage(
+		name = "cluster-standby",
+		long = "cluster-standby",
+		env = "MOQ_CLUSTER_STANDBY",
+		setting = "cluster.standby",
+		bool_value
+	)]
+	pub standby: bool,
 }
 
 impl Config {
@@ -1731,6 +1746,7 @@ impl Cluster {
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
+		origin_config.standby = config.standby;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		work.push(Child::new("origin driver", async move {
 			moq_net::clock::run(driver).await;
@@ -4131,6 +4147,16 @@ mod tests {
 			};
 			assert!(new_cluster(config).is_err(), "{peer:?} was accepted");
 		}
+	}
+
+	#[tokio::test]
+	async fn cluster_standby_reaches_the_shared_origin() {
+		assert!(!new_cluster(Config::default()).unwrap().origin.config().standby);
+		let config = Config {
+			standby: true,
+			..Default::default()
+		};
+		assert!(new_cluster(config).unwrap().origin.config().standby);
 	}
 
 	#[tokio::test]

@@ -340,8 +340,8 @@ class OriginProducer:
     :class:`OriginConsumer`.
     """
 
-    def __init__(self, *, cache_capacity_bytes: int | None = None) -> None:
-        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes))
+    def __init__(self, *, cache_capacity_bytes: int | None = None, standby: bool = False) -> None:
+        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes, standby=standby))
 
     @classmethod
     def _from_inner(cls, inner: MoqOriginProducer) -> OriginProducer:

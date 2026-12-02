@@ -262,7 +262,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Origin (advanced)
 
-- **`OriginProducer(*, cache_capacity_bytes=None)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin.
+- **`OriginProducer(*, cache_capacity_bytes=None, standby=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, and `standby` to move a track read through a peer to the next-best route to the same publisher once the route it reads falls behind.
   - `.consume() → OriginConsumer`
   - `.route(path, *, hidden=False, cost=0, identity=None, epoch=0) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity unless `identity` names an `Identity`.
   - `.claim(prefix, *, hidden=False, cost=0, identity=None, epoch=0) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.

@@ -6,9 +6,10 @@ public final class OriginProducer: Sendable {
     let ffi: MoqOriginProducer
 
     /// Create a standalone origin, optionally capping its cache at `cacheCapacityBytes`
-    /// (nil uses the default capacity).
-    public init(cacheCapacityBytes: UInt64? = nil) {
-        ffi = MoqOriginProducer(config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes))
+    /// (nil uses the default capacity). With `standby`, a track read through a peer moves to
+    /// the next-best route to the same publisher once the route it reads falls behind.
+    public init(cacheCapacityBytes: UInt64? = nil, standby: Bool = false) {
+        ffi = MoqOriginProducer(config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes, standby: standby))
     }
 
     init(_ ffi: MoqOriginProducer) {

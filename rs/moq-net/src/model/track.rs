@@ -1667,6 +1667,23 @@ impl TrackState {
 		self.lookup.get(&key).map(|slot| slot.serving().clone())
 	}
 
+	/// See [`Consumer::owed_from`].
+	fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		if self.dropped.contains(&key) {
+			return None;
+		}
+		match self.cached_handle(key) {
+			Some(group) if group.is_aborted() || group.is_finished() => None,
+			// Still arriving, even below the start: an older subscription's group a reader drains.
+			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
+			// Below the start, only a fetch still waiting on it is owed.
+			None if self.start.key().is_some_and(|start| key < start) => self.fills.read().awaits(key).then_some(from),
+			// Arrived and since let go, or a gap the live feed gave up on.
+			None if self.arrivals.covers(key..key.saturating_add(1)) => None,
+			None => Some(from),
+		}
+	}
+
 	/// The head lent for group `key`, taken; see [`Consumer::lend_head`].
 	fn take_lent(&self, key: u64) -> Option<Arc<group::Head>> {
 		self.lent.lock().unwrap_or_else(PoisonError::into_inner).take(key)
@@ -8780,6 +8797,25 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn declared_error(&self) -> Option<Error> {
 		self.with_state(|state| state?.read().outcome.end()?.error.clone())
+	}
+
+	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
+	/// `None` once it owes nothing of the group from there: it gave the group up (skipped,
+	/// dropped, superseded, or cut), holds it whole, started past it with no fetch waiting on
+	/// it, or let go of it after it arrived. A copy whose track ended still owes the rest of a
+	/// group it holds part of, or fetches. What a standby compares another route's reports with.
+	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		self.with_state(|state| state?.read().owed_from(key, from))
+	}
+
+	/// The newest group this copy holds and how many of its frames it committed: whether it
+	/// moved, for a standby telling a quiet track from a stalled one.
+	pub(super) fn progress(&self) -> Option<(u64, usize)> {
+		self.with_state(|state| {
+			let state = state?.read();
+			let key = state.latest_group?;
+			Some((key, state.cached_handle(key).map_or(0, |group| group.committed())))
+		})
 	}
 
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {

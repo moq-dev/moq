@@ -1,11 +1,11 @@
 ---
 name: verify-failover
-description: Model-check multi-hop relay failover (`rs/moq-net/verify/failover/FailoverChain.tla`) with TLA+. Use when changing front switching, track finish, resume/backfill, or mid-read recovery across relays in `rs/moq-net`.
+description: Model-check multi-hop relay failover (`rs/moq-net/verify/failover/FailoverChain.tla`) with TLA+. Use when changing front switching, track finish, resume/backfill, mid-read recovery, or route-health standbys across relays in `rs/moq-net`.
 ---
 
 # Verify failover along a relay chain
 
-`rs/moq-net/verify/failover/FailoverChain.tla` checks that one track read by a client through a chain of relays ends cleanly and whole while relays die, switch routes, and recover groups mid-read. Its header states the model and scope; each rule and `.cfg` carries its own comment. `Settles` is TLC's deadlock check: every path must end with the read over (`Finished`).
+`rs/moq-net/verify/failover/FailoverChain.tla` checks that one track read by a client through a chain of relays ends cleanly and whole while relays die, switch routes, recover groups mid-read, and move a track whose route stalled to their standby's. Its header states the model and scope; each rule and `.cfg` carries its own comment. `Settles` is TLC's deadlock check: every path must end with the read over (`Finished`), or waiting on routes that all cross a stalled hop (`Stuck`). A step still enabled hides a hang from it, so a config whose relays may still die checks no hang a death would end.
 
 ## Run
 
@@ -13,6 +13,9 @@ description: Model-check multi-hop relay failover (`rs/moq-net/verify/failover/F
 quest gate just rs tla moq-net/verify/failover/FailoverChain.tla
 quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/Leave.cfg
 quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/Deaths.cfg
+quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/Standby.cfg
+quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/Return.cfg
+quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/EndedRead.cfg
 quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-net/verify/failover/Mesh.cfg -simulate num=200000 -depth 100
 ```
 
@@ -21,13 +24,16 @@ quest gate just rs tla moq-net/verify/failover/FailoverChain.tla -config rs/moq-
 | `FailoverChain.cfg` | about 7.5M, 3 to 5 minutes |
 | `Leave.cfg` | about 8.0M, 3 to 5 minutes |
 | `Deaths.cfg` | about 11.6M, 3 to 5 minutes |
+| `Standby.cfg` | about 466K, under a minute |
+| `Return.cfg` | about 7.4M, 3 to 5 minutes |
+| `EndedRead.cfg` | an open finding: deadlock at depth 42, after about 10M states |
 | `Mesh.cfg` | samples per its `Simulate:` line, about 10 minutes |
 
 A passing `Mesh.cfg` sample is weak evidence: check a change at the middle hop by running it without `-simulate`.
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/tests/integration/failover_chain.rs`: relays are `origin::Producer`s linked over the memory transport (`link`, `priced_link`, a cost to make a route win), a death aborts its sessions, a group read past a failed copy makes `Recover` fetch, and time is simulated. Pin a path the code follows as a `residual_*` test with its own config so the others still pass.
+Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/tests/integration/failover_chain.rs`: relays are `origin::Producer`s linked over the memory transport (`link`, `priced_link`, a cost to make a route win), a death aborts its sessions, a group read past a failed copy makes `Recover` fetch, and time is simulated. Replay a `Stall` with `rs/moq-net/tests/integration/route_health.rs`, which holds a hop's payload while its sessions stay up. Pin a path the code follows as a `residual_*` test with its own config so the others still pass.
 
 ## Coverage
 
@@ -35,7 +41,7 @@ Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backf
 
 | Code | Model |
 | --- | --- |
-| `rs/moq-net/src/model/resume.rs` `Reader::sync`, `boundary`, `Copy::cap`, `backfill_gaps`, `Producer::subscription`; `rs/moq-net/src/model/track/demand.rs` the folded `cap` | `Boundary`, `CapAt`, `StopAt`, `Stopped`, `Unstopped`, `ResumeAsk`, `Demand`, `Switch`, `Subscribe`, `Frame` |
+| `rs/moq-net/src/model/resume.rs` `Reader::sync`, `boundary`, `Copy::cap`, `backfill_gaps`, `Producer::subscription`; `rs/moq-net/src/model/track/demand.rs` the folded `cap` | `Boundary`, `CapAt`, `StopAt`, `Stopped`, `Unstopped`, `ResumeAsk`, `Demand`, `Moved`, `Switch`, `Subscribe`, `Frame` |
 | `rs/moq-net/src/model/resume.rs` `Reader::resume_at`, `held_at`, `Resumed`; `rs/moq-net/src/model/track.rs` `Consumer::lend_head`, the loan taken in `create_group_at` | `Resume`, `Lend`, `HandOut` |
 | `rs/moq-net/src/model/resume.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track.rs` a recovery outliving the track's finish | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
 | `rs/moq-net/src/model/resume.rs` `Reader::let_go`, `Copy::retains`, `Producer::park` | `LetGo`, `Park` |
@@ -46,7 +52,9 @@ Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backf
 | `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
 | `rs/moq-net/src/model/front.rs` `Action::Forget`; `rs/moq-net/src/model/track.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads` |
+| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Standby::report`, `Standby::settle`; `rs/moq-net/src/model/track.rs` `Consumer::owed_from`, `TrackState::owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
+| `rs/moq-net/tests/integration/route_health.rs` `Stall` | `Stall`, `Flows`, `Stuck` |
 
 ## Not covered
 
-No source refuses the track, so `Action::Conclude` and `Front::refuse_stranded` are left out (the front's unit tests and `claim_refused_exact_route.rs` cover the latter). No copy closes a group short unprompted (`resume_model.rs` and `resume.model.test.ts` own `Closed`). No cache evicts, so `backfill_gaps` refetching an evicted group (`Copy::drains`) is `verify-resume`'s `Evict.cfg`. Loans happen only at a switch and never run out of cache budget, so the query before a switch (`Action::Query`, `follow_demand`) is the unit test `a_query_resuming_a_new_copy_lends_it_the_head`. Compressed groups are left out.
+No source refuses the track, so `Action::Conclude` and `Front::refuse_stranded` are left out (the front's unit tests and `claim_refused_exact_route.rs` cover the latter). No copy closes a group short unprompted (`resume_model.rs` and `resume.model.test.ts` own `Closed`). No cache evicts, so `backfill_gaps` refetching an evicted group (`Copy::drains`) is `verify-resume`'s `Evict.cfg`. Loans happen only at a switch and never run out of cache budget, so the query before a switch (`Action::Query`, `follow_demand`) is the unit test `a_query_resuming_a_new_copy_lends_it_the_head`. Compressed groups are left out. No copy's subscription widens after it subscribes, as `follow_demand` in `rs/moq-net/src/model/origin.rs` keeps it on its readers' demand, so the standby configs allow at most one early lag and no switch at will: a track that moves back to a route twice can find a relay there that forgot it and subscribed narrower meanwhile, and hang where `follow_demand` would widen it. A standby stops at its track's end, so a read draining an ended track is not recovered when the route it reads stalls (`EndedRead.cfg`, moq-dev/moq#10339). Standbys are checked without Mesh.
