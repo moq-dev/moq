@@ -155,7 +155,8 @@ regenerates the repository metadata, signs it, and uploads the diff.
 
 ## The landing gate
 
-PRs land through GitHub's merge queue, one at a time with squash merges. Each
+PRs land through GitHub's merge queue, one at a time, squashed on `main` and
+as merge commits on `release`. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
 self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
 their local caches and `/dev/kvm`), without secrets and read-only
@@ -166,7 +167,8 @@ other workflow, a fork's included, reaches them. The `main` and `release`
 rulesets require the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
 (or the administrator bypass) lands on either branch. A `release` group runs
-`just gate` and `just api-diff --deny` instead of `just ci "$BASE"`.
+`just gate` and `just api-diff` (with `--deny` except on a cut) instead of
+`just ci "$BASE"`.
 kixel-ai/quest's queue watcher, `quest land watch`, runs on the maintainer's
 NixOS host (kixel-ai/dotfiles, `nixos/modules/quest-land.nix`) with moq-bot's
 key, one daemon per base: it comments on each PR the queue drops, runs the

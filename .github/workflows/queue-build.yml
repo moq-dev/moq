@@ -65,23 +65,33 @@ jobs:
           rm -rf target/cargo-timings
           exec nix develop --command just ci "$BASE"
 
-      # A `release` group, a backport or a release-plz PR (the cut merges by the
-      # maintainer's bypass; see RELEASE.md), runs every module: it publishes
-      # with no Nightly behind it to catch what a diff selection skips.
+      # A `release` group (a cut, a backport, or a release-plz PR) runs every
+      # module: what lands there publishes, and a backport or release-plz PR
+      # has no Nightly behind it to catch what a diff selection skips.
       - name: Gate
         if: github.event.merge_group.base_ref == 'refs/heads/release'
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just gate
 
-      # A backport ships as a patch, so it must keep every published API.
+      # A backport or release-plz PR ships as a patch, so it must keep every
+      # published API. `release`'s queue lands each PR as a merge commit, so the
+      # PR's head is the group's second parent: a cut's is on `main`, and its
+      # breaks ship in the shared minor bump, so its diff only reports unless
+      # the cycle is still additive (RELEASE.md).
       - name: API diff
         if: github.event.merge_group.base_ref == 'refs/heads/release'
         env:
           API_DIFF_BASE: ${{ github.event.merge_group.base_sha }}
           # Lists and downloads the libmoq and moq-ffi release assets.
           GH_TOKEN: ${{ github.token }}
-        run: exec nix develop --command just api-diff --deny
+        run: |
+          args=(--deny)
+          if git rev-parse --quiet --verify 'HEAD^2' >/dev/null && git merge-base --is-ancestor 'HEAD^2' refs/remotes/origin/main; then
+            phase=$(nix develop --command jq -r .phase version.json)
+            [[ "$phase" == additive ]] || args=()
+          fi
+          exec nix develop --command just api-diff "${args[@]}"
 
       - name: Upload build timings
         if: ${{ !cancelled() }}

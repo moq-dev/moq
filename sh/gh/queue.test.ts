@@ -142,8 +142,8 @@ const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
 for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
-// A main group checks its diff; a release group, a backport, runs every module
-// and refuses any break of the published API.
+// A main group checks its diff; a release group runs every module and refuses
+// any break of the published API, unless it is a cut outside the additive phase.
 const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
 const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
 assert.equal(step("Check").if, release.replace("==", "!="));
@@ -151,9 +151,74 @@ assert.match(step("Check").run, /just ci "\$BASE"$/m);
 assert.equal(step("Gate").if, release);
 assert.match(step("Gate").run, /just gate$/m);
 assert.equal(step("API diff").if, release);
-assert.equal(step("API diff").run, "exec nix develop --command just api-diff --deny");
+assert.match(step("API diff").run, /^args=\(--deny\)$/m);
+assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(step("API diff").env.API_DIFF_BASE, "${{ github.event.merge_group.base_sha }}");
+// Run the step in a scratch repository: only a merge whose second parent is on
+// main, outside the additive phase, drops --deny.
+const apiRepo = mkdtempSync(join(tmpdir(), "moq-queue-api-diff-"));
+try {
+	const git = (...args: string[]) => {
+		const run = Bun.spawnSync(
+			["git", "-C", apiRepo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
+			{
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "t",
+					GIT_AUTHOR_EMAIL: "t@t",
+					GIT_COMMITTER_NAME: "t",
+					GIT_COMMITTER_EMAIL: "t@t",
+				},
+			},
+		);
+		assert.equal(run.exitCode, 0, `git ${args.join(" ")}: ${run.stderr}`);
+		return run.stdout.toString().trim();
+	};
+	const commit = (message: string, phase: string) => {
+		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase, message }));
+		git("add", "version.json");
+		git("commit", "-q", "-m", message);
+		return git("rev-parse", "HEAD");
+	};
+	git("init", "-q", "-b", "release");
+	const base = commit("release", "api");
+	git("checkout", "-q", "-b", "main");
+	const mainApi = commit("main api", "api");
+	git("checkout", "-q", "-b", "additive", base);
+	const mainAdditive = commit("main additive", "additive");
+	git("checkout", "-q", "-b", "backport", base);
+	const backport = commit("backport", "api");
+	git("update-ref", "refs/remotes/origin/main", mainApi);
+	git("branch", "-f", "main", mainAdditive);
+	const bin = join(apiRepo, ".bin");
+	Bun.spawnSync(["mkdir", bin]);
+	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
+	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
+	writeFileSync(join(bin, "just"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
+	const diff = (merge: () => void) => {
+		git("checkout", "-q", "--detach", base);
+		merge();
+		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("API diff").run], {
+			cwd: apiRepo,
+			env: { PATH: `${bin}:${process.env.PATH}` },
+		});
+		assert.equal(run.exitCode, 0, run.stderr.toString());
+		return run.stdout.toString().trim();
+	};
+	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
+	assert.equal(diff(merge(mainApi)), "api-diff", "a cut in the API phase only reports");
+	git("update-ref", "refs/remotes/origin/main", mainAdditive);
+	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
+	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
+	assert.equal(
+		diff(() => git("cherry-pick", mainApi)),
+		"api-diff --deny",
+		"a single-parent group, even of main's change, denies",
+	);
+} finally {
+	rmSync(apiRepo, { recursive: true, force: true });
+}
 
 // Every other workflow stays out of pull requests and main's merge groups:
 // agents run checks locally, and optional checks run nightly on main.
