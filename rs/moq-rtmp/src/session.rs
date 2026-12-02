@@ -1,8 +1,8 @@
-//! kodecs-rtmp's sessions, stamped with kio's clock.
+//! kodecs-rtmp's sessions, timed by kio's clock.
 //!
-//! kodecs-rtmp reads no clock: each session method that may originate a message takes the
-//! caller's time. These wrappers pass milliseconds since the session began on kio's
-//! monotonic clock, so a simulated clock drives every stamp and a wall-clock step leaves them
+//! kodecs-rtmp reads no clock: each session method that may originate a message takes the time
+//! elapsed since the session began. These wrappers measure it on kio's monotonic clock from
+//! their own creation, so a simulated clock drives every stamp and a wall-clock step leaves them
 //! alone. Methods that take no time reach the inner session through `Deref`.
 
 use std::ops::{Deref, DerefMut};
@@ -12,41 +12,28 @@ use kodecs_rtmp::sessions::{
 	ClientSessionConfig, ClientSessionError, ClientSessionResult, PublishRequestType, ServerSessionConfig,
 	ServerSessionError, ServerSessionResult,
 };
+#[cfg(test)]
 use kodecs_rtmp::time::RtmpTimestamp;
 
-/// When a session began, on kio's clock.
-struct Epoch(kio::clock::Instant);
-
-impl Epoch {
-	fn new() -> Self {
-		Self(kio::clock::Instant::now())
-	}
-
-	/// Milliseconds since the session began; RTMP timestamps wrap every 2^32 ms.
-	fn now(&self) -> RtmpTimestamp {
-		RtmpTimestamp::new(self.0.elapsed().as_millis() as u32)
-	}
-}
-
-/// A [`kodecs_rtmp::sessions::ServerSession`] stamped with kio's clock.
+/// A [`kodecs_rtmp::sessions::ServerSession`] timed by kio's clock.
 pub(crate) struct ServerSession {
 	inner: kodecs_rtmp::sessions::ServerSession,
-	epoch: Epoch,
+	start: kio::clock::Instant,
 }
 
 impl ServerSession {
 	pub fn new(config: ServerSessionConfig) -> Result<(Self, Vec<ServerSessionResult>), ServerSessionError> {
-		let epoch = Epoch::new();
-		let (inner, results) = kodecs_rtmp::sessions::ServerSession::new(epoch.now(), config)?;
-		Ok((Self { inner, epoch }, results))
+		let start = kio::clock::Instant::now();
+		let (inner, results) = kodecs_rtmp::sessions::ServerSession::new(config)?;
+		Ok((Self { inner, start }, results))
 	}
 
 	pub fn handle_input(&mut self, bytes: &[u8]) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		self.inner.handle_input(self.epoch.now(), bytes)
+		self.inner.handle_input(bytes, self.start.elapsed())
 	}
 
 	pub fn accept_request(&mut self, request_id: u32) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		self.inner.accept_request(self.epoch.now(), request_id)
+		self.inner.accept_request(request_id, self.start.elapsed())
 	}
 
 	pub fn reject_request(
@@ -56,16 +43,16 @@ impl ServerSession {
 		description: &str,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
 		self.inner
-			.reject_request(self.epoch.now(), request_id, code, description)
+			.reject_request(request_id, code, description, self.start.elapsed())
 	}
 
 	pub fn finish_playing(&mut self, stream_id: u32) -> Result<Packet, ServerSessionError> {
-		self.inner.finish_playing(self.epoch.now(), stream_id)
+		self.inner.finish_playing(stream_id, self.start.elapsed())
 	}
 
 	#[cfg(test)]
 	pub fn send_ping_request(&mut self) -> Result<(Packet, RtmpTimestamp), ServerSessionError> {
-		self.inner.send_ping_request(self.epoch.now())
+		self.inner.send_ping_request(self.start.elapsed())
 	}
 }
 
@@ -83,29 +70,29 @@ impl DerefMut for ServerSession {
 	}
 }
 
-/// A [`kodecs_rtmp::sessions::ClientSession`] stamped with kio's clock.
+/// A [`kodecs_rtmp::sessions::ClientSession`] timed by kio's clock.
 pub(crate) struct ClientSession {
 	inner: kodecs_rtmp::sessions::ClientSession,
-	epoch: Epoch,
+	start: kio::clock::Instant,
 }
 
 impl ClientSession {
 	pub fn new(config: ClientSessionConfig) -> Result<(Self, Vec<ClientSessionResult>), ClientSessionError> {
-		let epoch = Epoch::new();
+		let start = kio::clock::Instant::now();
 		let (inner, results) = kodecs_rtmp::sessions::ClientSession::new(config)?;
-		Ok((Self { inner, epoch }, results))
+		Ok((Self { inner, start }, results))
 	}
 
 	pub fn handle_input(&mut self, bytes: &[u8]) -> Result<Vec<ClientSessionResult>, ClientSessionError> {
-		self.inner.handle_input(self.epoch.now(), bytes)
+		self.inner.handle_input(bytes, self.start.elapsed())
 	}
 
 	pub fn request_connection(&mut self, app_name: String) -> Result<ClientSessionResult, ClientSessionError> {
-		self.inner.request_connection(self.epoch.now(), app_name)
+		self.inner.request_connection(app_name, self.start.elapsed())
 	}
 
 	pub fn request_playback(&mut self, stream_key: String) -> Result<ClientSessionResult, ClientSessionError> {
-		self.inner.request_playback(self.epoch.now(), stream_key)
+		self.inner.request_playback(stream_key, self.start.elapsed())
 	}
 
 	pub fn request_publishing(
@@ -114,16 +101,16 @@ impl ClientSession {
 		publish_type: PublishRequestType,
 	) -> Result<ClientSessionResult, ClientSessionError> {
 		self.inner
-			.request_publishing(self.epoch.now(), stream_key, publish_type)
+			.request_publishing(stream_key, publish_type, self.start.elapsed())
 	}
 
 	pub fn stop_publishing(&mut self) -> Result<Vec<ClientSessionResult>, ClientSessionError> {
-		self.inner.stop_publishing(self.epoch.now())
+		self.inner.stop_publishing(self.start.elapsed())
 	}
 
 	#[cfg(test)]
 	pub fn send_ping_request(&mut self) -> Result<(Packet, RtmpTimestamp), ClientSessionError> {
-		self.inner.send_ping_request(self.epoch.now())
+		self.inner.send_ping_request(self.start.elapsed())
 	}
 }
 
@@ -145,8 +132,8 @@ impl DerefMut for ClientSession {
 mod tests {
 	use super::*;
 
-	/// Stamps follow kio's monotonic clock from the session's start, wrap every 2^32 ms, and
-	/// ignore a wall-clock step (an NTP correction).
+	/// Sessions are timed on kio's monotonic clock from their own creation, so a wall-clock step
+	/// (an NTP correction) leaves stamps alone; they wrap every 2^32 ms.
 	#[kio::test]
 	async fn sessions_stamp_kio_time() {
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
