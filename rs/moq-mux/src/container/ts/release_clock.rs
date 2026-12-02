@@ -179,10 +179,11 @@ impl Clock {
 		if self.pending.is_empty() && self.input.is_empty() {
 			return Ok(());
 		}
-		if self.pid().is_none() {
-			return Err(unknown_pcr_pid("the track ended"));
-		}
+		// A PAT that moves the PMT forgets the PID, but a sampled clock still times the tail.
 		if self.last.is_none() {
+			if self.pid().is_none() {
+				return Err(unknown_pcr_pid("the track ended"));
+			}
 			return Err(unsupported!("no PCR found in the MPEG-TS track").into());
 		}
 		self.drain(false, false)

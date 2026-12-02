@@ -696,6 +696,38 @@ async fn a_capture_without_a_pmt_or_declared_pcr_pid_fails_naming_the_override()
 	assert!(!super::follower::left(&err), "{err:?}");
 }
 
+/// A PAT that moves the PMT just before the track ends forgets the PMT's clock PID, but the clock
+/// already sampled keeps pacing the tail rather than failing for want of a `pcrPid`.
+#[tokio::test(start_paused = true)]
+async fn a_pmt_move_just_before_the_end_releases_the_tail_on_the_sampled_clock() {
+	let mut mux = fixture::Mux::default();
+	fixture::program(&mut mux, 0x100);
+	mux.packet(0x100, fixture::Flags::pcr(100 * fixture::MS))
+		.packet(0x100, fixture::Flags::pcr(140 * fixture::MS))
+		.fill(0x101, 1)
+		.pat(&[(1, 0x30)])
+		.fill(0x101, 1);
+	let objects: Vec<Object> = mux
+		.out
+		.chunks(188)
+		.map(|payload| Object {
+			group: 0,
+			micros: 0,
+			transport: moq_net::Timestamp::ZERO,
+			pcr_pid: None,
+			payload: Bytes::copy_from_slice(payload),
+		})
+		.collect();
+	let republished = republish(objects, |_, _| Duration::ZERO);
+	let source = crate::source::announced(&republished.consumer).await;
+	// A delay keeps the run after the last PCR pending until the track ends.
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(500))
+		.await
+		.unwrap();
+	let (released, _) = drain(release).await;
+	assert_eq!(bytes(released.iter().map(|(_, frame)| &frame.payload)), mux.bytes());
+}
+
 /// Each object goes out across its PCR interval, a UDP datagram's worth at a time, not in one
 /// burst: only one whose successor is more than 100 ms on, or the last, is written whole.
 #[tokio::test(start_paused = true)]
