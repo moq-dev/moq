@@ -1680,6 +1680,65 @@ describe("group", () => {
 		for (const s of [a.sync, b.sync, group]) s.close();
 	});
 
+	it("brings a slow member back only with the margin to spare on every side, so the wall doesn't jump", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		// B trails A by 505ms: past the 500ms cap, so B plays alone and A at its own 20ms.
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5505));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		// B creeps back to 480ms behind, inside the cap but not by a tenth of A's slack (48ms): A would
+		// hold 500ms, its whole cap, and lose it again at B's next small step. Nothing moves.
+		b.video.received(Duration.millis(1025), at(5505));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		// 430ms behind leaves the margin on both sides: B comes back, and A holds 450ms.
+		b.video.received(Duration.millis(1075), at(5505));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(450));
+
+		for (const s of [a.sync, b.sync, group]) s.close();
+	});
+
+	it("settles in one pass: running it again on the same inputs changes no verdict", async () => {
+		const cap = new Signal(Duration.millis(500));
+		const group = new Sync({ cap });
+		// C and D, linked first, trail A and B by 2s, so A and B play alone and owe the margin.
+		const c = member(group, 1000);
+		const d = member(group, 1000);
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		c.video.received(Duration.millis(1000), at(7000));
+		d.video.received(Duration.millis(1000), at(7000));
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5470));
+		await flush();
+		expect([c, d, a, b].map(({ sync }) => sync.out.outOfSync.peek())).toEqual([false, false, true, true]);
+
+		// C and D stop showing video, so A and B place the playhead.
+		c.sync.video.set(false);
+		d.sync.video.set(false);
+		c.video.reset();
+		d.video.reset();
+		await flush();
+		const state = () => [a, b].map(({ sync }) => [sync.out.outOfSync.peek(), sync.out.delay.peek().asMillis()]);
+		const settled = state();
+		cap.set(cap.peek(), true);
+		await flush();
+		expect(state()).toEqual(settled);
+
+		for (const { sync } of [a, b, c, d, { sync: group }]) sync.close();
+	});
+
 	it("keeps a member's rank when it unlinks and links back in one turn, as a keyed DOM move does", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first; B's clock reads 2s ahead of A's, so only one of them fits the playhead.

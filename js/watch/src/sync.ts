@@ -587,25 +587,42 @@ type Member = {
  * told, but the page can put the one it trusts first. Between the same holders, the earlier offset
  * wins, which costs the least delay.
  */
-function playhead(spans: { lo: number; hi: number; joined: boolean }[]): number | undefined {
-	let best: { at: number; rank: number[] } | undefined;
+function playhead(spans: Reach[]): { at: number; holds: Set<number> } | undefined {
+	let best: { at: number; holds: Set<number>; rank: number[] } | undefined;
 	for (const { lo: at } of spans) {
-		let count = 0;
+		const holds = holders(spans, at);
 		let joined = 0;
 		let first = spans.length;
-		for (const [index, span] of spans.entries()) {
-			if (!(span.lo <= at && at <= span.hi)) continue;
-			count++;
-			if (span.joined) joined++;
+		for (const index of holds) {
+			if (spans[index].joined) joined++;
 			first = Math.min(first, index);
 		}
 		// Higher ranks first, entry by entry: most holders, most in step, first linked, earliest.
-		const rank = [count, joined, -first, -at];
+		const rank = [holds.size, joined, -first, -at];
 		const previous = best?.rank;
 		const i = previous ? rank.findIndex((value, j) => value !== previous[j]) : -1;
-		if (!previous || (i >= 0 && rank[i] > previous[i])) best = { at, rank };
+		if (!previous || (i >= 0 && rank[i] > previous[i])) best = { at, holds, rank };
 	}
-	return best?.at;
+	return best && { at: best.at, holds: best.holds };
+}
+
+/**
+ * One placing member's span on the group's timeline: the earliest playhead it can hold, `lo`, the
+ * latest within the cap, `hi`, and the latest with a tenth of its slack to spare, `tight`.
+ * `returning` when it was out of step at the last call.
+ */
+type Reach = { lo: number; hi: number; tight: number; joined: boolean; returning: boolean };
+
+// The spans that hold a playhead at `at`. One coming back counts only where every holder keeps a
+// tenth of its slack under the cap, its own and the others' alike: otherwise a slow member hovering
+// at the cap would drag the others' delay to the cap and let go of it with every small change.
+// Reads no verdict but the last, so a pass that places the playhead from it settles at once.
+function holders(spans: Reach[], at: number): Set<number> {
+	const holds = new Set<number>();
+	for (const [index, span] of spans.entries()) if (span.lo <= at && at <= span.hi) holds.add(index);
+	const tight = [...holds].every((index) => at <= spans[index].tight);
+	if (!tight) for (const index of holds) if (spans[index].returning) holds.delete(index);
+	return holds;
 }
 
 // The steps a group member's `budget` moves in: 100 ms, then each half again, so a swing of seconds
@@ -941,7 +958,8 @@ export class Sync {
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
 			// the verdict is this pass's output.
 			const last = member.verdict.peek().kind;
-			const reach = last === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
+			const tight = Math.min(cap, cap - (cap - target) / 10);
+			const reach = last === "alone" ? tight : cap;
 			return {
 				member,
 				apart,
@@ -950,7 +968,9 @@ export class Sync {
 				video,
 				target,
 				reach,
+				tight,
 				joined: last === "joined",
+				returning: last === "alone",
 			};
 		});
 
@@ -961,12 +981,19 @@ export class Sync {
 			m.apart || m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
 		);
 		const video = placed.filter((m) => m.video);
-		const spans = (video.length ? video : placed).map((m) => ({
+		const placing = video.length ? video : placed;
+		const spans = placing.map((m) => ({
 			lo: m.place + m.target,
 			hi: m.place + m.reach,
+			tight: m.place + m.tight,
 			joined: m.joined,
+			returning: m.returning,
 		}));
-		const at = playhead(spans);
+		const chosen = playhead(spans);
+		const at = chosen?.at;
+		// The members placing the playhead are in step exactly when they hold it.
+		const held = new Set(placing.flatMap((m, index) => (chosen?.holds.has(index) ? [m.member] : [])));
+		const placers = new Set(placing.map((m) => m.member));
 
 		for (const { member, apart, zero, place, target, reach } of members) {
 			let verdict: Verdict;
@@ -979,7 +1006,11 @@ export class Sync {
 			else if (at === undefined) verdict = { kind: "waiting" };
 			// Nothing received, as captions alone: it follows the playhead without placing it.
 			// The playhead in its own reference domain, from the very zero its place was read with.
-			else if (place === undefined || (place + target <= at && at <= place + reach))
+			else if (
+				placers.has(member)
+					? held.has(member)
+					: place === undefined || (place + target <= at && at <= place + reach)
+			)
 				verdict = { kind: "joined", lock: at + zero };
 			else verdict = { kind: "alone" };
 			member.verdict.set(verdict);
