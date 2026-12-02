@@ -3,7 +3,9 @@ use moq_net::Timescale;
 use serde::{Deserialize, Serialize};
 
 use crate::path::check_id;
-use crate::{Error, Result, VERSION};
+use crate::{Error, Result};
+
+const INFO_VERSION: u64 = 2;
 
 /// Immutable track properties stored at `<encoded-track>/.info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,14 +42,14 @@ impl Info {
 	pub fn encode(&self) -> Result<Bytes> {
 		self.validate()?;
 		let stored = Stored {
-			version: VERSION,
+			version: INFO_VERSION,
 			priority: self.priority,
 			timescale: self.timescale.map(Timescale::as_u64),
 		};
 		Ok(Bytes::from(serde_json::to_vec(&stored)?))
 	}
 
-	/// Decode JSON, refusing any version but [`VERSION`] or an invalid timescale.
+	/// Decode version 2 JSON, refusing an unsupported version or an invalid timescale.
 	pub fn decode(bytes: &[u8]) -> Result<Self> {
 		// Read the version alone first, so another version's members are never misread as ours.
 		#[derive(Deserialize)]
@@ -55,7 +57,7 @@ impl Info {
 			version: u64,
 		}
 		let Version { version } = serde_json::from_slice(bytes)?;
-		if version != VERSION {
+		if version != INFO_VERSION {
 			return Err(Error::Version(version));
 		}
 		let stored: Stored = serde_json::from_slice(bytes)?;
@@ -139,12 +141,9 @@ mod tests {
 			let Err(Error::Version(version)) = Info::decode(json.as_bytes()) else {
 				panic!("{json} decoded");
 			};
-			assert_ne!(version, VERSION);
+			assert_ne!(version, INFO_VERSION);
 		}
-		assert_eq!(
-			Error::Version(4).to_string(),
-			"archive format version 4 is not supported, only version 2"
-		);
+		assert_eq!(Error::Version(4).to_string(), "unsupported archive version 4");
 	}
 
 	#[test]
