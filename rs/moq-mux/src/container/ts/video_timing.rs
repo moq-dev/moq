@@ -203,7 +203,13 @@ impl Clock {
 						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
 					}
 					kodecs_h265::NaluType::Pps => {
-						Arc::make_mut(&mut ctx).parse_pps(&nal).map_err(|err| err.to_string())?;
+						// A refused PPS whose id reads drops that id from the parser, so only slices
+						// naming it lose their clock; one without a readable id could leave any set stale.
+						if let Err(err) = Arc::make_mut(&mut ctx).parse_pps(&nal) {
+							kodecs_h264::BitReader::ebsp(nal.payload())
+								.read_ue_max::<u32>(63)
+								.map_err(|_| err.to_string())?;
+						}
 					}
 					kind if kind.is_vcl() => {
 						if header.nuh_layer_id > 0 {
@@ -565,10 +571,10 @@ mod tests {
 		assert!(ctx.parse_slice_header(kodecs_h265::Nalu::new(&second).unwrap()).is_ok());
 		assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second).unwrap()).is_err());
 
-		// An SEI with an invalid header (nuh_temporal_id_plus1 0) beside the picture does not
-		// cost it its POC.
+		// Neither an SEI with an invalid header (nuh_temporal_id_plus1 0) nor a truncated PPS of
+		// an id the picture does not use costs it its POC.
 		let mut data = Vec::new();
-		for nal in [hex(VPS), hex(SPS), hex(PPS), vec![0x4e, 0x00, 0x05], first] {
+		for nal in [hex(VPS), hex(SPS), hex(PPS), vec![0x4e, 0x00, 0x05], vec![0x44, 0x01, 0x50], first] {
 			data.extend_from_slice(&[0, 0, 0, 1]);
 			data.extend_from_slice(&nal);
 		}
