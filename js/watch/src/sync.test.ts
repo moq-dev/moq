@@ -714,10 +714,12 @@ describe("group", () => {
 	// or under `wall` itself when it is a signal.
 	const member = (group: Sync | undefined, wall: number | Signal<Catalog.Clock | undefined> | undefined, ms = 20) => {
 		const clock = typeof wall === "number" ? zero(wall) : wall;
-		const sync = new Sync({ sync: group, clock });
+		// Whether it shows video, as `Player` passes it.
+		const shows = new Signal(true);
+		const sync = new Sync({ sync: group, clock, video: shows });
 		const target = new Signal<Duration | undefined>(Duration.millis(ms));
 		const video = sync.track({ target });
-		return { sync, video, target };
+		return { sync, video, target, shows };
 	};
 
 	it("presents the same capture instant together, whatever each member's latency", async () => {
@@ -1038,7 +1040,7 @@ describe("group", () => {
 		// V shows video but measures a 600ms target, which no delay within the cap can hold.
 		const v = member(group, 1000, 600);
 		const audio = member(group, 1000);
-		audio.sync.video.set(false);
+		audio.shows.set(false);
 		await flush();
 
 		v.video.received(Duration.millis(1000), at(5000));
@@ -1057,8 +1059,8 @@ describe("group", () => {
 		const a = member(group, 1000);
 		const early = member(group, 1000);
 		const late = member(group, 1000);
-		early.sync.video.set(false);
-		late.sync.video.set(false);
+		early.shows.set(false);
+		late.shows.set(false);
 		await flush();
 
 		a.video.received(Duration.millis(1000), at(5000));
@@ -1086,8 +1088,8 @@ describe("group", () => {
 		const group = new Sync();
 		const a = member(group, 1000);
 		const b = member(group, 1000);
-		a.sync.video.set(false);
-		b.sync.video.set(false);
+		a.shows.set(false);
+		b.shows.set(false);
 		await flush();
 
 		a.video.received(Duration.millis(1000), at(5000));
@@ -1634,7 +1636,7 @@ describe("group", () => {
 		const a = member(group, 1000);
 		// B shows no video, so it follows A's playhead; alone, it holds its own 109ms target.
 		const b = member(group, 1000, 109);
-		b.sync.video.set(false);
+		b.shows.set(false);
 		await flush();
 		a.video.received(Duration.millis(1000), at(5100));
 		b.video.received(Duration.millis(1000), at(5000));
@@ -1672,14 +1674,14 @@ describe("group", () => {
 
 		// B is hidden: it stops showing video and its timeline ends. It still follows the playhead, so
 		// the delay it subscribes with on return must still reach it, not its own 20ms target.
-		b.sync.video.set(false);
+		b.shows.set(false);
 		b.video.reset();
 		await flush();
 		expect(b.sync.out.outOfSync.peek()).toBe(false);
 		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(1520));
 
 		// Back on screen, its first frame places it again.
-		b.sync.video.set(true);
+		b.shows.set(true);
 		b.video.received(Duration.millis(2000), at(6010));
 		await flush();
 		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(1510));
@@ -1732,8 +1734,8 @@ describe("group", () => {
 		expect([c, d, a, b].map(({ sync }) => sync.out.outOfSync.peek())).toEqual([false, false, true, true]);
 
 		// C and D stop showing video, so A and B place the playhead.
-		c.sync.video.set(false);
-		d.sync.video.set(false);
+		c.shows.set(false);
+		d.shows.set(false);
 		c.video.reset();
 		d.video.reset();
 		await flush();
@@ -1822,12 +1824,12 @@ describe("group", () => {
 		steady(b.video, 4100, 5000, 2100);
 		await flush();
 		// Hidden, B lets go of the playhead at once.
-		b.sync.video.set(false);
+		b.shows.set(false);
 		b.video.reset();
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
 		// Shown again: its first frames are the head of a backlog 1s old, draining toward the live edge.
-		b.sync.video.set(true);
+		b.shows.set(true);
 		for (let i = 0; i < 25; i++) b.video.received(Duration.millis(3000 + 40 * i), at(8100 + 4 * i));
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
@@ -1883,7 +1885,7 @@ describe("group", () => {
 		// A background tab: no tile shows video, and a hidden tile holds no one back. A's audio places
 		// the playhead from its own arrivals.
 		for (const m of [a, b]) {
-			m.sync.video.set(false);
+			m.shows.set(false);
 			m.video.reset();
 		}
 		steady(audio, 4000, 7140, 200);
@@ -1921,7 +1923,7 @@ describe("group", () => {
 		const wall = new Signal<Catalog.Clock | undefined>(zero(1000));
 		const b = member(group, wall);
 		// B plays audio only: it follows the playhead A places, never placing it.
-		b.sync.video.set(false);
+		b.shows.set(false);
 		await flush();
 		steady(a.video, 4000, 5000, 2100);
 		steady(b.video, 3950, 5000, 2100);
@@ -1992,8 +1994,8 @@ describe("group", () => {
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(320));
 		// The tab goes to the background: no member shows video, but A's audio keeps arriving.
-		a.sync.video.set(false);
-		b.sync.video.set(false);
+		a.shows.set(false);
+		b.shows.set(false);
 		const audio = a.sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
 		steady(audio, 4000, 7140, 400);
 		await flush();
@@ -2015,7 +2017,7 @@ describe("group", () => {
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(100));
 		// A is hidden: it follows the playhead with nothing received.
-		a.sync.video.set(false);
+		a.shows.set(false);
 		a.video.reset();
 		await flush();
 		// A slower camera joins and settles 400ms later than B: the playhead moves 400ms later.
@@ -2326,9 +2328,8 @@ describe("group", () => {
 			// A places the playhead at 3020 on the group's timeline, which is 5020 in B's own.
 			const group = new Sync();
 			const a = member(group, 1000);
-			const b = new Sync({ sync: group, clock: zero(2000) });
 			// B shows no video, so it follows the playhead without moving it.
-			b.video.set(false);
+			const b = new Sync({ sync: group, clock: zero(2000), video: false });
 			const tracks = [0, 1].map(() => b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) }));
 			await flush();
 			a.video.received(Duration.millis(1000), at(5000));
@@ -2460,11 +2461,12 @@ describe("group properties", () => {
 			const n = 2 + pick(4);
 			const members = Array.from({ length: n }, () => {
 				const wall = new Signal<Catalog.Clock | undefined>(zero(1000 + pick(3) * 50));
-				const sync = new Sync({ sync: group, clock: wall });
+				const shows = new Signal(true);
+				const sync = new Sync({ sync: group, clock: wall, video: shows });
 				const target = new Signal<Duration | undefined>(Duration.millis(20 * (1 + pick(4))));
 				const video = sync.track({ target });
 				const audio = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
-				return { sync, video, audio, target, wall, path: 4000 + pick(8) * (capMs / 6) };
+				return { sync, video, audio, target, wall, shows, path: 4000 + pick(8) * (capMs / 6) };
 			});
 			await flush();
 			let now = START;
@@ -2508,7 +2510,7 @@ describe("group properties", () => {
 					await clock.advance(Duration.millis(frames * 40));
 					now += frames * 40;
 				} else if (op === 6) m.video.reset();
-				else if (op === 7) m.sync.video.set(!m.sync.video.peek());
+				else if (op === 7) m.shows.set(!m.shows.peek());
 				else if (op === 8) m.path = Math.max(1000, m.path + (pick(3) - 1) * (capMs / 4));
 				else if (op === 9) m.target.set(Duration.millis(20 * (1 + pick(6))));
 				else if (op === 10) m.wall.set(pick(10) < 3 ? undefined : zero(1000 + pick(3) * 50));

@@ -95,6 +95,14 @@ export type SyncInput = {
 	 * which follows its group's.
 	 */
 	cap: Getter<Duration>;
+
+	/**
+	 * As a member: whether it shows video (default: true). Members showing video place the group's
+	 * playhead; one playing only audio follows it, or plays alone when it can't, and places it only
+	 * where no member shows video; one receiving nothing, as captions alone, always follows it.
+	 * `Player` passes what its tile shows; a member built without one passes it too.
+	 */
+	video: Getter<boolean>;
 };
 
 /** Constructor options for {@link Sync}. */
@@ -270,6 +278,7 @@ export class Clock {
 			sync: getter(props?.sync),
 			clock: getter(props?.clock),
 			cap: getter(props?.cap ?? DELAY_MAX),
+			video: getter(props?.video ?? true),
 		};
 	}
 
@@ -721,15 +730,6 @@ export class Sync {
 	#members = new Signal<Member[]>([]);
 
 	/**
-	 * Whether this member's video is playing. Such members place the group's playhead; one with only
-	 * audio follows it, or plays alone when it can't, and places it only where no member shows video;
-	 * one receiving nothing, as captions alone, always follows it. `Player` sets it from what its tile
-	 * shows; a member built without one must set it too, since it starts true.
-	 * @internal
-	 */
-	readonly video = new Signal<boolean>(true);
-
-	/**
 	 * Whether a group's delay applies: linked to an open shared sync that takes it, and not out of
 	 * step, which includes before its first frame. The latency controls show the delay then but don't
 	 * set it; refused, out of step, or once the group closes, the member plays alone at its own, which
@@ -1009,7 +1009,7 @@ export class Sync {
 		const reference = effect.get(sync.#clock.out.reference);
 		const settled = effect.get(sync.#clock.settled);
 		const epoch = effect.get(sync.#clock.epoch);
-		const video = effect.get(sync.video);
+		const video = effect.get(sync.in.video);
 		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
 
 		let standing = member.standing;

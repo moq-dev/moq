@@ -127,6 +127,8 @@ export class Player {
 	#audioEnabled = new Signal(false);
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
+	// Whether this tile shows video, which the group's playhead is placed from. Written once the decoder exists.
+	#shows = new Signal(true);
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
@@ -200,6 +202,7 @@ export class Player {
 				const catalog = effect.get(this.broadcast.out.catalog);
 				return catalog === undefined ? undefined : (catalog.sync?.clock ?? null);
 			}),
+			video: this.#shows,
 		});
 		this.#signals.cleanup(() => this.sync.close());
 
@@ -296,7 +299,7 @@ export class Player {
 				(!known || effect.get(videoSource.out.config) !== undefined) &&
 				!effect.get(this.video.out.ended) &&
 				!effect.get(this.video.failed);
-			this.sync.video.set(video);
+			this.#shows.set(video);
 		});
 
 		this.#signals.run((effect) => {

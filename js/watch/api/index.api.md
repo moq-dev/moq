@@ -203,6 +203,7 @@ export type SyncInput = {
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;
 	sync: Signals.Getter<Sync | undefined>;
+	video: Signals.Getter<boolean>;
 };
 
 export type SyncOutput = {

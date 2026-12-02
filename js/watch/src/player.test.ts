@@ -270,12 +270,12 @@ test("Player keeps placing its group's playhead through an outgoing rendition's 
 		while (config.peek() === undefined) await config.changed();
 		expect(player.video.source.out.config.peek()).toBeDefined();
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 
 		// An outgoing rendition's error, which the selected one playing clears: video still shows.
 		(player.video.out.error as Signal<Error | undefined>).set(new DOMException("invalid", "EncodingError"));
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 	} finally {
 		player.close();
 	}
@@ -300,18 +300,18 @@ test("Player keeps placing its group's playhead while its catalog is gone, and l
 		const config = player.video.source.out.config;
 		while (config.peek() === undefined) await config.changed();
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 
 		// A publisher restart withdraws the catalog until the new one arrives: the tile still shows
 		// video, so the member keeps its place on the group's timeline.
 		catalog.set(undefined);
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 
 		// A catalog without video: nothing to show, so it only follows the playhead.
 		catalog.set({} as Catalog.Root);
 		await flush();
-		expect(player.sync.video.peek()).toBe(false);
+		expect(player.sync.in.video.peek()).toBe(false);
 	} finally {
 		player.close();
 	}
@@ -339,7 +339,7 @@ test("Player keeps placing its group's playhead while a returning catalog's vide
 		const config = player.video.source.out.config;
 		while (config.peek() === undefined) await config.changed();
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 
 		// The publisher restarts: its catalog goes, then returns with a rendition still to be probed.
 		held = true;
@@ -348,12 +348,12 @@ test("Player keeps placing its group's playhead while a returning catalog's vide
 		catalog.set({ video: { renditions: { b: rendition("avc1.64002a") } } } as Catalog.Root);
 		await flush();
 		expect(player.video.source.pending.peek()).toBe(true);
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 
 		release(true);
 		while (config.peek() === undefined) await config.changed();
 		await flush();
-		expect(player.sync.video.peek()).toBe(true);
+		expect(player.sync.in.video.peek()).toBe(true);
 	} finally {
 		player.close();
 	}
