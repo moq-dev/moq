@@ -1085,11 +1085,18 @@ mod tests {
 			}
 		};
 		let controls = encoder.applied().controls;
+		// Only a read-back value or a missing control counts; a refused or
+		// unconfirmed bound did not reach the driver.
 		for name in ["floor", "ceiling"] {
-			assert!(
-				controls.contains(&format!("QP {name} ")) || controls.contains(&format!("no QP {name}")),
-				"{name}: {controls}"
-			);
+			let prefix = format!("QP {name} ");
+			let absent = format!("no QP {name}");
+			let reached = controls.split(", ").any(|part| {
+				part == absent
+					|| part
+						.strip_prefix(&prefix)
+						.is_some_and(|took| took.parse::<i32>().is_ok())
+			});
+			assert!(reached, "{name}: {controls}");
 		}
 	}
 
