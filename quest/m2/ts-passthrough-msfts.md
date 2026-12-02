@@ -28,7 +28,7 @@ Public API: breaking (`!`) addition of `moq_msf::Packaging::Mpeg2ts` (since `Pac
 
 - Maintainer: `moq import ts --passthrough --pcr-pid` paces on a PID the PMT may not name (`rs/moq-cli/src/args.rs`, `ts::Passthrough`), but the passthrough catalog entry carries only `track` and `random_access`, so `Release` deriving times from in-packet PCRs has no way to know which PID the publisher paced on and following the PMT's `PCR_PID` would pace on a different clock. Found re-reviewing [moq-dev/moq#10124](https://github.com/moq-dev/moq/pull/10124). How should `Release` learn the pacing PID?
   - Declare it in the catalog (Recommended) - add a `pcrPid` field to `mpegts.passthrough` (and the MSFTS field if the draft defines one); `Release` paces and detects breaks on it, falling back to the PMT's `PCR_PID` when none is declared, as for external MSFTS sources. Lands inside the catalog break this quest already makes.
-  - Refuse `--pcr-pid` with `--passthrough` - no catalog change, but a source whose PMT names the wrong PCR PID can no longer be carried in passthrough.
+  - Refuse the override on passthrough - `--pcr-pid` with `--passthrough` errors, and `ts::Passthrough::with_pcr_pid` is removed (or the passthrough importer rejects a PID other than the PMT's), so library publishers can't pace on a clock `Release` won't follow. No catalog change, but a source whose PMT names the wrong PCR PID can no longer be carried in passthrough.
 
 ## Closes
 

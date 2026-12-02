@@ -20,6 +20,9 @@ that initial value after each read. It guards the maintainer's decision on
 receive buffer sizing to TCP (rejected: a fixed `SO_RCVBUF` sized near the
 burst, which an earlier head of that PR did). macOS's TCP receive autotuning
 changes the reported size as data arrives, so equality fails there.
+Reproduced 2026-12-02 on Darwin 27.2 (aarch64) at main `1e00755fcc`: the
+size read after the handshake is 294080 against 32768 set
+(`receive.rs:253`), failing every run.
 
 - Reproduce on a macOS host first and record what the size does across the
   reads.

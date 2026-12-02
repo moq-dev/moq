@@ -55,5 +55,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Binding defaults leave the idle timeout unset](/quest/m3/ffi-idle-timeout-defaults.md) - the same review's API-facing liveness finding
+- [What the binding defaults report as the idle timeout](/quest/m2/ffi-idle-timeout-defaults.md) - the same review's API-facing liveness finding
 - [Consolidate QMux](/quest/m4/qmux-consolidation/core.md) - merges the timers item 2 touches

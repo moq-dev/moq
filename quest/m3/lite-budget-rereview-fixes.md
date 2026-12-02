@@ -25,9 +25,11 @@ usage limit (2026-12-01T18:30Z to 2026-12-02), each verified against main at
    already told (`publisher.rs:6943-6949`), so they never reach the wire, which
    contradicts `name_skipped`'s doc ("a wider budget may still serve a stale
    one"). JS matches (`js/net/src/lite/publisher.ts:2462-2488`). lite-06 is the
-   default clients negotiate. Fix: name as final only what no later widening
-   can re-offer (a group the cache no longer holds, or below the track's Max
-   Age), and leave held history below the start untold, keeping #10037's
+   default clients negotiate. Fix: name as final only what the publisher's own
+   upstream verdict or the track's Max Age bound proves no later widening can
+   offer (a group this relay merely evicted can still be refetched upstream,
+   so its absence from the cache is no proof), and leave the rest below the
+   start untold, keeping #10037's
    coalescing for what does get named. Test: narrow, then widen twice, and
    every cached group in the widened span arrives.
    Caused by [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037) (found by reviewer)

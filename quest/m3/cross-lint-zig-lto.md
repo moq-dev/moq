@@ -12,7 +12,8 @@ Found 2026-11-28 reviewing [moq-dev/moq#9715](https://github.com/moq-dev/moq/pul
 reproduced unchanged on `main`: `alloca` 0.4.0's build script adds `-flto`,
 and `sh/rs/zig-cc.sh` hands it to zig, which refuses it for the
 `aarch64-macos` target (`zig cc -target aarch64-macos -flto -c a.c` prints
-"LTO requires using LLD").
+"LTO requires using LLD"). Still reproduced 2026-12-02 at main `1e00755fcc`
+on Darwin 27.2, for a change whose only Rust file was a `Cargo.lock`.
 
 Drop `-flto` in `sh/rs/zig-cc.sh` beside the flags it already strips: a lint
 links nothing, so LTO changes no result. Check why the Linux gate passes the
