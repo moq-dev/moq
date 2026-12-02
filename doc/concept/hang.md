@@ -102,10 +102,13 @@ only the language it picked. Renditions work like audio: usually one per
 language, with `lang` and `label` driving the picker.
 
 There is no WebCodecs decoder for text, so a consumer parses each cue itself.
-`format` says how (`vtt`, `ttml`, `utf8`, or `transcript`) and `role` is
-`subtitle` (dialogue) or `caption` (all audio). A `transcript` rendition carries
+`format` says how (`vtt`, `ttml`, `utf8`, `transcript`, or `cea608`) and `role`
+is `subtitle` (dialogue) or `caption` (all audio). A `transcript` rendition carries
 one utterance per group, each frame a JSON revision of one of its segments with
-optional word timings and speaker labels. Each frame's timestamp is the cue's start time on the
+optional word timings and speaker labels. A `cea608` rendition carries the raw
+CEA-608 byte pairs of one caption channel, named by `channel` (`CC1` to `CC4`;
+`label` is only for display), which an importer extracts from the video's caption
+SEI while leaving that SEI in the video for passthrough packagers. Each frame's timestamp is the cue's start time on the
 same media clock, so cues schedule against the same playhead.
 
 ## Data tracks

@@ -180,6 +180,10 @@ pub enum Error {
 	#[error("{0}")]
 	TimestampRewind(#[from] crate::container::TimestampRewind),
 
+	/// A video SEI carried malformed CEA-608 caption data.
+	#[error("{0}")]
+	InvalidCaptions(#[from] crate::container::InvalidCaptions),
+
 	/// A rendition was modified before its initial config was published.
 	#[error("rendition is not published")]
 	NotPublished,

@@ -61,6 +61,10 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	tracks: HashMap<u32, Fmp4Track<E>>,
 	text: HashMap<u32, super::text::Track>,
 
+	/// The CEA-608 captions of the first H.264 or H.265 video track, published as `cea608` text
+	/// tracks while its SEI stays in the video.
+	captions: Option<Box<Captioned>>,
+
 	// Track ids skipped by `select`, so their moof fragments are ignored rather
 	// than treated as referencing an unknown track.
 	skipped: HashSet<u32>,
@@ -97,6 +101,25 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	// A rejoin or discontinuity waiting for the fragment still publishing.
 	deferred: Deferred,
+}
+
+/// The video track whose SEI captions are extracted.
+struct Captioned {
+	track: u32,
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+}
+
+/// The NAL length size and shape of a track whose SEI can carry CEA-608 captions.
+fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec)> {
+	use crate::codec::cea608::Codec;
+	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
+		[mp4_atom::Codec::Avc1(avc1)] => Some((avc1.avcc.length_size as usize, Codec::H264)),
+		[mp4_atom::Codec::Avc3(avc3)] => Some((avc3.avcc.length_size as usize, Codec::H264)),
+		[mp4_atom::Codec::Hev1(hev1)] => Some((hev1.hvcc.length_size_minus_one as usize + 1, Codec::H265)),
+		[mp4_atom::Codec::Hvc1(hvc1)] => Some((hvc1.hvcc.length_size_minus_one as usize + 1, Codec::H265)),
+		_ => None,
+	}
 }
 
 /// The catalog entry for one passthrough track, whichever section it lives in.
@@ -329,6 +352,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
+			captions: None,
 			skipped: HashSet::default(),
 			moov: None,
 			moof: None,
@@ -625,6 +649,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				)),
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
+
+			if kind == Kind::Video
+				&& self.captions.is_none()
+				&& let Some((length_size, codec)) = captioned(trak)
+			{
+				self.captions = Some(Box::new(Captioned {
+					track: track_id,
+					scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+					captions: crate::container::captions::Captions::new(self.catalog.clone(), codec),
+				}));
+			}
 
 			self.tracks.insert(
 				track_id,
@@ -1351,6 +1386,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						}
 					}
 					pending.writer.as_mut().expect("opened writer").write(&data[..count])?;
+					if let Some(captioned) = self.captions.as_deref_mut().filter(|c| c.track == pending.id) {
+						captioned.scanner.push(&data[..count])?;
+						if complete {
+							let sample = &pending.run.samples[*sample_index];
+							let offset = pending.placement.offset;
+							// A decode time before the clock's zero leaves only the presentation time to wait on.
+							let decode = sample.decode().and_then(|decode| offset.apply(decode).ok());
+							captioned.captions.push(
+								offset.apply(sample.timestamp)?,
+								decode,
+								sample.sync,
+								captioned.scanner.finish(),
+							)?;
+						}
+					}
 					if complete {
 						let last = *sample_index + 1 == pending.run.samples.len();
 						match &mut track.output {
@@ -1982,6 +2032,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.text.values_mut() {
 			result = result.and(track.producer.end());
 		}
+		if let Some(captioned) = &mut self.captions {
+			result = result.and(captioned.captions.end());
+		}
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
@@ -2008,6 +2061,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let body = self.body.take();
 		for track in std::mem::take(&mut self.text).into_values() {
 			track.producer.abort(err.clone());
+		}
+		if let Some(mut captioned) = self.captions.take() {
+			captioned.captions.abort(err.clone());
 		}
 		// Dropping each track's rendition retires its catalog entry.
 		for track in std::mem::take(&mut self.tracks).into_values() {
@@ -2042,6 +2098,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.text.values_mut() {
 			track.producer.cut(None)?;
 		}
+		if let Some(captioned) = &mut self.captions {
+			captioned.captions.rejoin()?;
+		}
 		for track in self.tracks.values_mut() {
 			// The next group opens on a sync sample, so video drops the samples before one.
 			if track.kind == Kind::Video {
@@ -2064,8 +2123,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.deferred.discontinuity = true;
 			return Ok(());
 		}
-		self.apply_discontinuity();
-		Ok(())
+		self.apply_discontinuity()
 	}
 
 	/// Forget the open audio-only segment, whose groups close some other way.
@@ -2075,7 +2133,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
-	fn apply_discontinuity(&mut self) {
+	fn apply_discontinuity(&mut self) -> Result<()> {
 		// An audio-only segment never continues across a new timeline, so a group never spans one.
 		if !self.tracks.values().any(|track| track.kind == Kind::Video) {
 			self.reset_audio();
@@ -2088,6 +2146,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.tracks.values_mut() {
 			track.last_decode_time = None;
 		}
+		if let Some(captioned) = &mut self.captions {
+			captioned.captions.discontinuity()?;
+		}
+		Ok(())
 	}
 
 	/// Whether a fragment has samples still to arrive, whose open frames hold their groups.
@@ -2115,7 +2177,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		let Deferred { rejoin, discontinuity } = std::mem::take(&mut self.deferred);
 		if discontinuity {
-			self.apply_discontinuity();
+			self.apply_discontinuity()?;
 		}
 		if rejoin {
 			self.apply_rejoin()?;
@@ -2165,6 +2227,11 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 			if let Err(err) = track.producer.end() {
 				tracing::warn!(%err, "failed to end a dropped fMP4 text track");
 			}
+		}
+		if let Some(captioned) = &mut self.captions
+			&& let Err(err) = captioned.captions.end()
+		{
+			tracing::warn!(%err, "failed to end a dropped fMP4 caption track");
 		}
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
 			let ended = media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end());

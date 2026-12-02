@@ -8,8 +8,9 @@ import { renditions } from "./section.ts";
  * The cue serialization format of a text track, mirroring the Rust `TextFormat`.
  *
  * Known values are `"vtt"` (WebVTT), `"ttml"` (one complete TTML/IMSC1 document per frame, clipped
- * to the frame, whose `body` begins at the frame timestamp), `"utf8"` (raw text), and `"transcript"` (a JSON segment revision). Any other
- * string is an unrecognized format the consumer should ignore. The frame timestamp always carries
+ * to the frame, whose `body` begins at the frame timestamp), `"utf8"` (raw text), `"transcript"` (a JSON segment
+ * revision), and `"cea608"` (raw CEA-608 byte pairs for the one caption channel the rendition's `channel` names).
+ * Any other string is an unrecognized format the consumer should ignore. The frame timestamp always carries
  * the cue's start time, so a relay never parses the payload.
  */
 export const TextFormatSchema = z.string();
@@ -40,7 +41,7 @@ export const TextConfigSchema = z.object({
 	// catalog). Absent means the ID is the track name. Resolve it with `track`.
 	track: z.optional(z.string()),
 
-	// The cue serialization format: "vtt" | "ttml" | "utf8" | "transcript" | (unknown).
+	// The cue serialization format: "vtt" | "ttml" | "utf8" | "transcript" | "cea608" | (unknown).
 	format: TextFormatSchema,
 
 	// The accessibility role, defaulting to "subtitle".
@@ -51,6 +52,10 @@ export const TextConfigSchema = z.object({
 
 	// A human-readable label for a track picker, when `lang` alone is ambiguous.
 	label: z.optional(z.string()),
+
+	// The in-band caption channel this rendition carries: "CC1" to "CC4" for "cea608" (later
+	// "SERVICE1" to "SERVICE63" for "cea708"). `label` is for display only. Unknown values are kept.
+	channel: z.optional(z.string()),
 
 	// The container format, used to decode the timestamp and frame the payload.
 	container: ContainerSchema,

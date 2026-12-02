@@ -2451,3 +2451,83 @@ async fn laced_audio_with_a_block_duration() {
 		);
 	}
 }
+
+/// An H.264 MKV track's SEI captions publish as a `cea608` track per channel, the block's bytes
+/// streaming in pieces.
+#[tokio::test(start_paused = true)]
+async fn avc_sei_captions_become_cea608_tracks() {
+	use crate::codec::h264;
+	use bytes::Bytes;
+	let avcc = h264::build_avcc(
+		&[Bytes::from_static(h264::fixtures::SPS_IPB)],
+		&[Bytes::from_static(h264::fixtures::PPS)],
+	)
+	.unwrap();
+	let sample = |keyframe: bool, pairs: &[(u8, [u8; 2])]| {
+		let sei = crate::codec::cea608::sei(pairs);
+		let slice: &[u8] = match keyframe {
+			true => &[0x65, 0x88, 0x84, 0x21],
+			false => &[0x41, 0x9a, 0x02, 0x03],
+		};
+		let mut out = Vec::new();
+		for nal in [&sei[..], slice] {
+			out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+			out.extend_from_slice(nal);
+		}
+		out
+	};
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![MatroskaSpec::TrackEntry(Master::Full(vec![
+			MatroskaSpec::TrackNumber(1),
+			MatroskaSpec::TrackUID(1),
+			MatroskaSpec::TrackType(1),
+			MatroskaSpec::CodecID("V_MPEG4/ISO/AVC".into()),
+			MatroskaSpec::CodecPrivate(avcc.to_vec()),
+			MatroskaSpec::Video(Master::Full(vec![
+				MatroskaSpec::PixelWidth(320),
+				MatroskaSpec::PixelHeight(240),
+			])),
+		]))])
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, &sample(true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])])),
+				simple_block(1, 33, false, &sample(false, &[(0, [0xc8, 0x49])])),
+				simple_block(1, 66, false, &sample(false, &[(0, [0x94, 0x2f])])),
+			]
+		})
+		.segment_end()
+		.build();
+
+	for chunk in [data.len(), 1] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+		for piece in data.chunks(chunk) {
+			mkv.decode(piece).unwrap();
+		}
+		let _finished = mkv.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"], "chunk {chunk}");
+		let start = tracks["CC1"][0].0;
+		let cc1: Vec<_> = tracks["CC1"]
+			.iter()
+			.map(|(at, payload)| (at - start, payload.clone()))
+			.collect();
+		assert_eq!(
+			cc1,
+			[
+				(0, vec![0x94, 0x20]),
+				(33_000, vec![0xc8, 0x49]),
+				(66_000, vec![0x94, 0x2f])
+			],
+			"chunk {chunk}"
+		);
+		assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])], "chunk {chunk}");
+	}
+}
