@@ -23,15 +23,11 @@ Implementation and verification (update Rust and JS together):
 - **Local arrival-order hold (`rs/moq-net/src/model/track.rs`, `js/net/src/track.ts`):**
   - Hold a live-join arrival-order reader's staleness verdict on recovered groups until intervening keys just above them are accounted for.
 - **Tests:**
-  - Once [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) lands, ensure `js/net/src/lite/widened_max_age.test.ts` (`a widened reader gets what was skipped on moq-lite-07-wip`) asserts that the lite-07 widened reader receives exactly groups 2 to 5.
+  - Ensure `js/net/src/lite/widened_max_age.test.ts` (`a widened reader gets what was skipped on moq-lite-07-wip`) asserts that the lite-07 widened reader receives exactly groups 2 to 5.
   - Ensure `rs/moq-net/tests/integration/widened_max_age.rs` drives recovery groups landing one at a time (plus out-of-order arrival, a wider reader joining an in-flight narrower recovery, and a history fill overlapping a live recovery) and asserts exact expected groups (2 to 5 for the 6.5 s reader).
   - Run `/verify-subscribe` if drop/expiry accounting invariants change.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - exposes lite-07 widened-max recovery
 
 ## Closes
 

@@ -1923,6 +1923,8 @@ pub(crate) mod tests {
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_HOP"]).isolate() {
 			return;
 		}
+		let has_pcr = |pkt: &[u8; 188]| pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x10 != 0;
+		let pcr_base = |pkt: &[u8; 188]| pkt[6..11].iter().fold(0u64, |base, byte| base << 8 | u64::from(*byte)) >> 7;
 		// The capture with its clock `seconds` ahead, its first PCR flagged as a discontinuity
 		// when `flagged`.
 		let shifted = |seconds: u64, flagged: bool| {
@@ -1931,13 +1933,13 @@ pub(crate) mod tests {
 				.as_chunks_mut::<188>()
 				.0
 				.iter_mut()
-				.filter(|pkt| pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x10 != 0)
+				.filter(|pkt| has_pcr(pkt))
 				.peekable();
 			if flagged {
 				pcrs.peek_mut().expect("a PCR")[5] |= 0x80;
 			}
 			for pkt in pcrs {
-				let base = pkt[6..11].iter().fold(0u64, |base, byte| base << 8 | u64::from(*byte)) >> 7;
+				let base = pcr_base(pkt);
 				let base = ((base + seconds * 90_000) & ((1 << 33) - 1)) << 7 | u64::from(pkt[10] & 0x7f);
 				pkt[6..11].copy_from_slice(&base.to_be_bytes()[3..]);
 			}
@@ -2075,31 +2077,41 @@ pub(crate) mod tests {
 				)
 				.await,
 			);
-			// Both exporters join the same live group. Its objects must stay spaced even when
-			// the IETF hop gives every one of them the group's timestamp.
-			let paced = |format| {
+			// Check the recovered media clock on both catalog paths, including hops that
+			// give every object its group's timestamp. A late poll can return several
+			// already-due runs together. The release tests measure pacing on paused time.
+			let released = |format| {
 				let source = moq_mux::Source::new(remote.consume(), consumer.clone());
 				async move {
 					let mut release = ts::Release::new(source, format, Duration::from_millis(250))
 						.await
 						.unwrap();
-					let first = release.next().await.unwrap().expect("first passthrough run");
-					let start = kio::clock::now();
-					loop {
-						let run = release.next().await.unwrap().expect("another passthrough run");
-						let step = run.timestamp.checked_sub(first.timestamp).unwrap().as_micros().unwrap();
-						if step >= 80_000 {
+					let mut previous = None;
+					for _ in 0..3 {
+						let (pcr, stamp) = loop {
+							let run = release.next().await.unwrap().expect("a passthrough run");
+							let (packets, remainder) = run.payload.as_chunks::<188>();
+							assert!(remainder.is_empty());
+							let packet = packets.first().expect("a whole TS packet");
+							if !has_pcr(packet) {
+								continue;
+							}
+							break (pcr_base(packet), run.timestamp.as_micros().unwrap() * 90 / 1000);
+						};
+						if let Some(before) = previous {
+							// The run starts before the PCR field in its first packet and
+							// after the previous PCR packet. Compare in 90 kHz base ticks.
 							assert!(
-								start.elapsed() >= Duration::from_millis(60),
-								"{version} {format:?}: runs burst"
+								u128::from(before) < stamp && stamp <= u128::from(pcr),
+								"{version} {format:?}: run timestamp {stamp} outside PCRs {before}..={pcr}"
 							);
-							break;
 						}
+						previous = Some(pcr);
 					}
 				}
 			};
 			kio::clock::timeout(WAIT, async {
-				tokio::join!(paced(CatalogFormat::Hang), paced(CatalogFormat::Msf));
+				tokio::join!(released(CatalogFormat::Hang), released(CatalogFormat::Msf));
 			})
 			.await
 			.unwrap_or_else(|err| panic!("{version}: waiting for paced release: {err}"));
