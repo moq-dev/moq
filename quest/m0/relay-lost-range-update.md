@@ -90,7 +90,3 @@ in the same PR if it shares the pattern. Name the culprit under the PR's `## Cau
 Public API: none expected. Wire: none expected. If the fix needs a wire change, it goes in
 `moq-lite-07-wip` only, with its draft updated in the same PR, and the PR runs
 `just test interop --all`.
-
-## Related
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - #9961, which this hang survives

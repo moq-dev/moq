@@ -14,7 +14,3 @@ Found by the lite-07 wire bounds audit ([moq-dev/moq#10074](https://github.com/m
 - Start with a measurement: one subscription of about 16K open ranges with a few dozen groups in flight, then a stream of one-retune updates; report the cost per update. Fix only if it scales with the live ranges, by indexing in-flight groups by the ranges covering them or updating only the ranges the edit names. A bench sweep over the range count (beside `benches/ranges.rs`) is the breakage signal.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - rewrites `TrackRun` and the track accounting this would change

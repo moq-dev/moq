@@ -34,4 +34,3 @@ Public API: none (stored `moq-archive` v2 format, unpublished until `0.22.0`). W
 ## Related
 
 - [Index and serve archived broadcasts as HLS VOD over metadata-only subscriptions](/quest/m3/hls-archive-vod.md) - reads `GROUP_END` and adds `SUBSCRIBE_SKIP` via a per-object version bump post-cut
-- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - archive hole verdicts follow via the same per-object version bump
