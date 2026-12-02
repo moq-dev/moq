@@ -33,7 +33,8 @@ https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ rename
 every kodecs crate to `kodecs-<codec>` before it is published, then lift the
 publish hold (rejected: keeping `kopus`'s published name; other naming
 schemes). The new crates start at 0.1.0 under their new names. Each move still
-lands by admin merge with a merge commit. The hold lifted on 2026-12-01 (below). The decisions below predate the
+lands by admin merge with a merge commit. The hold lasts until the renamed
+crates are ready; publish nothing before then. The decisions below predate the
 rename and keep the old names; each child quest keeps its file and branch name.
 
 Decided 2026-12-01 (maintainer, /quest-run,
@@ -98,26 +99,14 @@ Agent decisions:
   configuration: `release-rs.yml`'s crate list,
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md), and
   `version.json`.
-- A new kodecs crate's first version (kodecs-h265 and kodecs-vaapi are next)
-  is the maintainer's manual publish, never the `Release` workflow: trusted
-  publishing can't create a crate, and kodecs's `release.yml` publishes only
-  through OIDC once kodecs's `quest/m1/release-oidc.md`
-  ([moq-dev/kodecs#22](https://github.com/moq-dev/kodecs/pull/22)) removes
-  `CARGO_REGISTRY_TOKEN`. The move's kodecs PR adds the crate with a
-  `[[package]]` entry setting `release = false` in kodecs's
-  `.release-plz.toml`, so `Release` skips it (Cargo.toml's `publish = false`
-  would block the manual publish too). After it lands, the maintainer
-  publishes the first version by hand from the landed kodecs tree with a
-  short-lived token, adds its crates.io trusted publisher (moq-dev/kodecs,
-  workflow `release.yml`, environment `publish`), and removes the
-  `release = false` entry so later versions go through `Release`. No agent
-  publishes. kodecs's quest tree tracks those steps (maintainer, 2026-12-01,
-  https://github.com/moq-dev/kodecs/pull/22#issuecomment-7318375578: a first
-  publish's trusted-publisher quest lives in kodecs, not here). This
-  repository's dependency bump waits for the publish, as a `moq-dev/kodecs:`
-  wait on the move's moq PR checked with `cargo info <crate>`; until then
-  that PR builds against the kodecs branch through a local
-  `[patch.crates-io]` that never lands.
+- Once the maintainer lifts the publish hold below, kodecs's `Release`
+  first-publishes each new crate name with kodecs's `CARGO_REGISTRY_TOKEN`
+  (trusted publishing can only be configured once the crate exists); the
+  move's quest then adds that crate's crates.io trusted publisher for kodecs's
+  release workflow. No agent publishes by hand. `Release` runs only on a push
+  to kodecs's `main` (no manual trigger), and re-enabling it does not replay
+  earlier pushes, so lifting the hold means re-enabling `Release` before the
+  next kodecs landing, which then publishes every crate crates.io lacks.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The
@@ -130,11 +119,17 @@ Agent decisions:
   `main` ruleset (id 28369443) was switched through the API; dotfiles'
   `repo-settings` does not manage a queue's merge method, so nothing flags
   it until the restore below.
-- Decided 2026-11-30 (maintainer, /quest-run): ✅ hold every kodecs publish
-  by disabling kodecs's `Release` workflow while moves land (rejected:
-  pausing the moves). Lifted 2026-12-01: kodecs-h264, kodecs-nvenc,
-  kodecs-opus, kodecs-rtmp, and kodecs-v4l 0.1.0 are on crates.io, each
-  with its trusted publisher for kodecs's `release.yml`.
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ publish no kodecs crate
+  yet: kodecs's `Release` workflow is disabled (`gh workflow disable Release
+  -R moq-dev/kodecs`), so a landing there publishes nothing. ✅ Each move
+  still lands its kodecs PR; its moq-dev/moq PR, which switches this
+  repository to the crates.io version and deletes the in-tree crate, stays a
+  draft with a `Maintainer:` wait to re-enable `Release` (rejected: pausing
+  the moves). Never publish by hand or re-enable `Release` without the
+  maintainer. Once the maintainer re-enables it, this epic's agent lands the
+  next ready kodecs PR (a pending move, or else release-plz's or the quest
+  bump's), whose push to `main` runs the first publish. Since this epic is in m2, the hold also holds the `0.22.0` cut
+  until it lifts or the moq-side halves move out of m2.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
   tree (or that tree's next run), and this repository's vendor sync drops it.
