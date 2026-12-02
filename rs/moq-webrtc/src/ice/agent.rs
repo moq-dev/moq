@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -55,12 +54,19 @@ enum Phase {
 	/// ICE has yet to connect; the [`ESTABLISH_TIMEOUT`] runs from `started`.
 	Establishing {
 		started: Instant,
+		/// The pair str0m already sends DTLS on, which it may do a drain before it reports
+		/// the connection.
+		selected: Option<Selected>,
 		/// Where each recent binding request went, newest last, at most [`CHECKS`].
 		checks: VecDeque<(TransId, SocketAddr)>,
 		/// The addresses that answered one of `checks` themselves, at most [`CHECKS`].
 		answered: Vec<SocketAddr>,
 	},
-	Connected,
+	Connected {
+		/// The remote of the pair ICE selected, pinned to WebRTC on a shared port while it
+		/// stays selected.
+		selected: Option<Selected>,
+	},
 	/// The connection ended, for this reason: every later [`Agent::next`] reports it.
 	Failed(Error),
 }
@@ -89,9 +95,6 @@ pub struct Agent {
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
 	outbox: VecDeque<(Vec<u8>, SocketAddr)>,
 	phase: Phase,
-	/// The remote of the pair ICE selected, pinned to WebRTC on a shared port while it
-	/// stays selected and the connection lives.
-	selected: Option<Selected>,
 	/// Close once connected with nothing due, which [`Agent::close`] asked for.
 	closing: bool,
 }
@@ -115,10 +118,10 @@ impl Agent {
 			outbox: VecDeque::new(),
 			phase: Phase::Establishing {
 				started: now,
+				selected: None,
 				checks: VecDeque::new(),
 				answered: Vec::new(),
 			},
-			selected: None,
 			closing: false,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
@@ -170,8 +173,7 @@ impl Agent {
 			}
 			// Sent before reporting an end too, which may have queued a close_notify.
 			while let Some((data, dst)) = self.outbox.front() {
-				let transmit = &self.transmit;
-				if let Err(err) = kio::wait(|waiter| transmit.poll_send(waiter, data, *dst)).await {
+				if let Err(err) = self.transmit.send(data, *dst).await {
 					tracing::warn!(%err, dst = %dst, "send failed");
 				}
 				self.outbox.pop_front();
@@ -242,7 +244,7 @@ impl Agent {
 				// is its handshake giving up on retransmitting into the void. Its flights
 				// (~31s, randomly jittered) race the establishment deadline, so report
 				// either as ICE never connecting.
-				Err(str0m::RtcError::Dtls(_)) if !matches!(self.phase, Phase::Connected) => {
+				Err(str0m::RtcError::Dtls(_)) if !matches!(self.phase, Phase::Connected { .. }) => {
 					return self.fail(Error::Timeout);
 				}
 				Err(err) => return self.fail(Error::rtc(err)),
@@ -278,12 +280,13 @@ impl Agent {
 						}
 						if state.is_connected() {
 							// Take each claimed address the peer proved it is at.
-							if let Phase::Establishing { answered, .. } = &self.phase
-								&& let Some(route) = &self.inbound.route
-							{
-								answered.iter().for_each(|addr| route.confirm(*addr));
+							if let Phase::Establishing { answered, selected, .. } = &mut self.phase {
+								if let Some(route) = &self.inbound.route {
+									answered.iter().for_each(|addr| route.confirm(*addr));
+								}
+								let selected = selected.take();
+								self.phase = Phase::Connected { selected };
 							}
-							self.phase = Phase::Connected;
 						}
 					}
 					self.events.push_back(event);
@@ -292,33 +295,39 @@ impl Agent {
 		}
 	}
 
-	/// Keep the first reason the connection ended, releasing its pair.
+	/// Keep the first reason the connection ended, which releases its pair.
 	fn fail(&mut self, err: Error) {
 		if !matches!(self.phase, Phase::Failed(_)) {
 			self.phase = Phase::Failed(err);
-			self.selected = None;
 		}
 	}
 
 	/// Pin `remote`, the pair ICE now sends on, releasing the pair it replaced.
 	fn select(&mut self, remote: SocketAddr) {
-		if self.selected.as_ref().is_some_and(|selected| selected.remote == remote) {
+		let (Phase::Establishing { selected, .. } | Phase::Connected { selected }) = &mut self.phase else {
+			return;
+		};
+		if selected.as_ref().is_some_and(|selected| selected.remote == remote) {
 			return;
 		}
 		tracing::debug!(%remote, "ice selected a pair");
 		let pin = self.transmit.pin(remote);
-		self.selected = Some(Selected { remote, _pin: pin });
+		*selected = Some(Selected { remote, _pin: pin });
 	}
 
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr) {
-		match self.transmit.poll_send(&kio::Waiter::noop(), data, dst) {
-			Poll::Ready(Ok(())) => {}
+		match self.transmit.try_send(data, dst) {
+			Ok(()) => {}
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
-			Poll::Pending if self.outbox.len() < crate::ice::INBOX => self.outbox.push_back((data.to_vec(), dst)),
-			Poll::Pending => tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full"),
-			Poll::Ready(Err(err)) => tracing::warn!(%err, %dst, "send failed"),
+			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
+				self.outbox.push_back((data.to_vec(), dst))
+			}
+			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
+			}
+			Err(err) => tracing::warn!(%err, %dst, "send failed"),
 		}
 	}
 
@@ -479,6 +488,7 @@ mod tests {
 		let held = Instant::now().saturating_add(Duration::from_secs(3600));
 		agent.phase = Phase::Establishing {
 			started: held,
+			selected: None,
 			checks: VecDeque::new(),
 			answered: Vec::new(),
 		};

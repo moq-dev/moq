@@ -21,4 +21,4 @@ mod agent;
 mod wire;
 
 pub(crate) use agent::{Agent, Error, canonical};
-pub(crate) use wire::{INBOX, Inbound, Packet, Pin, Socket, Transmit, udp};
+pub(crate) use wire::{INBOX, Inbound, Packet, Pin, Sending, Socket, Transmit, udp};

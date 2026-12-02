@@ -1,7 +1,7 @@
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::task::Poll;
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -19,12 +19,18 @@ pub const INBOX: usize = 256;
 /// Keeps a remote address routed to WebRTC on a port shared with other stacks, until dropped.
 pub type Pin = Box<dyn Send + Sync>;
 
+/// A send waiting for room in the socket.
+pub type Sending<'a> = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
 /// Where an [`super::Agent`] sends from: a UDP socket of its own, or a port it shares
-/// with other stacks.
+/// with other stacks. Every destination is in [`canonical`] form: the implementation maps
+/// it to what the real socket accepts.
 pub trait Transmit: Send + Sync + 'static {
-	/// Send `data` to `dst`, which is in [`canonical`] form: the implementation maps it to
-	/// what the real socket accepts.
-	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>>;
+	/// Send `data` to `dst` now, or fail with [`io::ErrorKind::WouldBlock`] while the socket is full.
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()>;
+
+	/// Send `data` to `dst`, waiting for room. Every session sharing the socket may wait at once.
+	fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> Sending<'a>;
 
 	/// Route every datagram from `remote` to WebRTC, whatever it looks like, until the
 	/// returned guard drops. `None` where nothing else shares the port.
@@ -38,12 +44,16 @@ struct Udp {
 	v6: bool,
 }
 
+// Tokio's `poll_send_to` keeps one waker per socket, which sessions sharing it would
+// overwrite, so these use `try_send_to` and `send_to`, whose waits each keep their own.
 impl Transmit for Udp {
-	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>> {
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
+		self.socket.try_send_to(data, to_family(dst, self.v6)).map(drop)
+	}
+
+	fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> Sending<'a> {
 		let dst = to_family(dst, self.v6);
-		self.socket
-			.poll_send_to(&mut waiter.context(), data, dst)
-			.map_ok(|_| ())
+		Box::pin(async move { self.socket.send_to(data, dst).await.map(drop) })
 	}
 
 	fn pin(&self, _remote: SocketAddr) -> Option<Pin> {
@@ -53,6 +63,9 @@ impl Transmit for Udp {
 
 /// Send from a UDP socket WebRTC alone uses.
 pub fn udp(socket: Arc<UdpSocket>) -> io::Result<Arc<dyn Transmit>> {
+	// ICE on a real socket races the network on the host clock: pacing, checks, and
+	// retransmits fire whenever the scheduler lets them.
+	kio::clock::host_time();
 	let v6 = socket.local_addr()?.is_ipv6();
 	Ok(Arc::new(Udp { socket, v6 }))
 }
@@ -87,9 +100,6 @@ impl Socket {
 				"no host candidate to receive on",
 			));
 		}
-		// ICE on a real socket races the network on the host clock: pacing, checks, and
-		// retransmits fire whenever the scheduler lets them.
-		kio::clock::host_time();
 		Ok(Self {
 			transmit,
 			locals,

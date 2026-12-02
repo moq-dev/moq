@@ -320,6 +320,8 @@ impl Mux {
 		let local = webrtc
 			.local_addr()
 			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the webrtc feed has no listening socket"))?;
+		// ICE on a real socket races the network on the host clock.
+		kio::clock::host_time();
 		Self::fed(Arc::new(webrtc), local, ice_candidates)
 	}
 
@@ -409,18 +411,31 @@ impl Feed for WebRtc {
 	}
 }
 
+/// A datagram for the feed to send. The feed maps an IPv4 destination for an AF_INET6
+/// socket itself, and the kernel picks the source address, as it does for a bound mux.
+fn transmit(data: &[u8], dst: SocketAddr) -> moq_tokio::quic::demux::Transmit<'_> {
+	moq_tokio::quic::demux::Transmit {
+		destination: dst,
+		ecn: None,
+		contents: data,
+		segment_size: None,
+		src_ip: None,
+	}
+}
+
+// The listener's socket wakes every sender blocked on it, so any number may wait.
 impl Transmit for WebRtc {
-	fn poll_send(&self, waiter: &kio::Waiter, data: &[u8], dst: SocketAddr) -> Poll<io::Result<()>> {
-		// The feed maps an IPv4 destination for an AF_INET6 socket itself. The kernel picks
-		// the source address, as it does for a bound mux.
-		let transmit = moq_tokio::quic::demux::Transmit {
-			destination: dst,
-			ecn: None,
-			contents: data,
-			segment_size: None,
-			src_ip: None,
-		};
-		WebRtc::poll_send(self, waiter, &transmit)
+	fn try_send(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
+		match WebRtc::poll_send(self, &kio::Waiter::noop(), &transmit(data, dst)) {
+			Poll::Ready(result) => result,
+			Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+		}
+	}
+
+	fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> crate::ice::Sending<'a> {
+		Box::pin(kio::wait(move |waiter| {
+			WebRtc::poll_send(self, waiter, &transmit(data, dst))
+		}))
 	}
 
 	fn pin(&self, remote: SocketAddr) -> Option<Pin> {
@@ -450,7 +465,17 @@ async fn read(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
 
 /// Route everything `feed` delivers until it ends, then close every session.
 async fn follow<F: Feed>(feed: Arc<F>, registry: Arc<Mutex<Registry>>) {
-	while let Some((data, src)) = kio::wait(|waiter| feed.poll_recv(waiter)).await {
+	// Listeners on other threads can keep the feed ready forever, and tokio's budget cannot
+	// see a kio poll, so this yields on its own to let the sessions it feeds run.
+	let mut budget = kio::coop::Budget::new(64);
+	loop {
+		let next = kio::wait(|waiter| {
+			std::task::ready!(budget.poll_yield(waiter));
+			feed.poll_recv(waiter)
+		});
+		let Some((data, src)) = next.await else {
+			break;
+		};
 		registry.lock().unwrap().dispatch(src, &data);
 	}
 	tracing::error!("the webrtc feed ended: its shared port's listener is gone, so every session closes");
@@ -907,9 +932,13 @@ mod tests {
 	}
 
 	impl Transmit for Shared {
-		fn poll_send(&self, _waiter: &kio::Waiter, data: &[u8], _dst: SocketAddr) -> Poll<io::Result<()>> {
+		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<()> {
 			let _ = self.peer.try_send((data.to_vec(), self.local));
-			Poll::Ready(Ok(()))
+			Ok(())
+		}
+
+		fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> crate::ice::Sending<'a> {
+			Box::pin(std::future::ready(self.try_send(data, dst)))
 		}
 
 		fn pin(&self, remote: SocketAddr) -> Option<Pin> {
@@ -931,9 +960,13 @@ mod tests {
 	}
 
 	impl Transmit for Peer {
-		fn poll_send(&self, _waiter: &kio::Waiter, data: &[u8], _dst: SocketAddr) -> Poll<io::Result<()>> {
+		fn try_send(&self, data: &[u8], _dst: SocketAddr) -> io::Result<()> {
 			let _ = self.server.send((Bytes::copy_from_slice(data), self.local));
-			Poll::Ready(Ok(()))
+			Ok(())
+		}
+
+		fn send<'a>(&'a self, data: &'a [u8], dst: SocketAddr) -> crate::ice::Sending<'a> {
+			Box::pin(std::future::ready(self.try_send(data, dst)))
 		}
 
 		fn pin(&self, _remote: SocketAddr) -> Option<Pin> {
@@ -1030,9 +1063,8 @@ mod tests {
 
 	/// A session on a fed mux connects through the shared port, pins the remote its ICE
 	/// selected while it lives, and releases it when it ends.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_fed_session_pins_its_selected_pair_while_it_lives() {
-		kio::clock::host_time();
 		let Fed {
 			mux: _mux,
 			mut session,
@@ -1049,9 +1081,8 @@ mod tests {
 	}
 
 	/// A feed that ends closes its live sessions, releasing their pins, and refuses new ones.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_ended_feed_closes_every_session() {
-		kio::clock::host_time();
 		let Fed {
 			mux,
 			mut session,
