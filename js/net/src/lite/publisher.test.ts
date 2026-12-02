@@ -34,6 +34,7 @@ import {
 	decodeSubscribeResponseMaybe,
 	Subscribe,
 	type SubscribeEnd,
+	type SubscribeResponse,
 	SubscribeUpdate,
 	type WireRange,
 } from "./subscribe.ts";
@@ -44,6 +45,7 @@ import {
 	ALPN_07_WIP,
 	hasLengthFirst,
 	hasRanges,
+	hasSkip,
 	keepsSubscribeOpen,
 	Version,
 	versionName,
@@ -1161,8 +1163,6 @@ test.each([
 		const resp = await decodeSubscribeResponse(sub.client.reader, version);
 		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 		expect([resp.drop.start, resp.drop.end]).toEqual([0n, 1n]);
-		// Before lite-07 a drop's code is the application's.
-		if (version === Version.DRAFT_07) expect(resp.drop.error).toBe(Number(StreamCode.TooFarBehind));
 		// Responses arrive in order, and nothing serves the group again.
 		sub.track.finish();
 		const after = await decodeSubscribeResponse(sub.client.reader, version);
@@ -1280,14 +1280,22 @@ test("lite draft-05: a late-arriving older group is still served", async () => {
 	}
 });
 
-// The SUBSCRIBE_DROP ranges a subscribe stream carried up to its FIN (excluding lite-07 SKIP).
+// What a response gives up, as `[kind, start, end]`, or undefined for any other response.
+function given(resp: SubscribeResponse): ["drop" | "skip" | "old", bigint, bigint] | undefined {
+	if ("drop" in resp) return ["drop", resp.drop.start, resp.drop.end];
+	if ("skip" in resp) return ["skip", resp.skip.start, resp.skip.end];
+	if ("old" in resp) return ["old", resp.old.start, resp.old.end];
+	return undefined;
+}
+
+// The SUBSCRIBE_DROP and SUBSCRIBE_OLD ranges a subscribe stream carried up to its FIN.
 async function drops(reader: Reader, version: Version): Promise<[bigint, bigint][]> {
 	const ranges: [bigint, bigint][] = [];
 	for (;;) {
 		const resp = await decodeSubscribeResponseMaybe(reader, version);
 		if (!resp) return ranges;
-		if ("drop" in resp && !(version === Version.DRAFT_07 && resp.drop.error === StreamCode.Skip))
-			ranges.push([resp.drop.start, resp.drop.end]);
+		const hole = given(resp);
+		if (hole && hole[0] !== "skip") ranges.push([hole[1], hole[2]]);
 	}
 }
 
@@ -1316,10 +1324,8 @@ test("lite draft-06: a cut group is dropped early, once", async () => {
 	}
 });
 
-// Lite-07 names why with a stream error code: an aborted group holds no code of its own, so it is
-// NOT_FOUND. Earlier versions carry an application code there, so 0.
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
-	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group ${version === Version.DRAFT_07 ? "not found" : "with no code"}`, async () => {
+	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
 		try {
 			sub.serve(0n);
@@ -1329,19 +1335,15 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			hooks.createEmpty(sub.track, 1n).abort();
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-				1n,
-				2n,
-				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
-			]);
+			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
 		} finally {
 			await sub.close();
 		}
 	});
 
 	// A subscriber may stop a group stream before reading which group it carried, so the drop
-	// is its only account of it. Mirrors the Rust `a_stopped_group_stream_is_dropped_with_its_stop_code`.
-	test(`lite ${version}: a stopped group stream is dropped with ${version === Version.DRAFT_07 ? "its stop code" : "no code"}`, async () => {
+	// is its only account of it. Mirrors the Rust `a_stopped_group_stream_is_dropped`.
+	test(`lite ${version}: a stopped group stream is dropped`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
 		try {
 			// Left open, so only the stop ends its stream.
@@ -1351,11 +1353,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			for (;;) {
 				const resp = await decodeSubscribeResponse(sub.client.reader, version);
 				if (!("drop" in resp)) continue;
-				expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-					0n,
-					1n,
-					version === Version.DRAFT_07 ? StreamCode.Evicted : 0,
-				]);
+				expect([resp.drop.start, resp.drop.end]).toEqual([0n, 1n]);
 				break;
 			}
 		} finally {
@@ -1373,11 +1371,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			hooks.dropTrackGroups(sub.track, 1n, 3n, { reason: "drop" });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-				1n,
-				3n,
-				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
-			]);
+			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 3n]);
 		} finally {
 			await sub.close();
 		}
@@ -1404,10 +1398,8 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			for (;;) {
 				const next = await decodeSubscribeResponseMaybe(sub.client.reader, version);
 				if (!next) break;
-				if ("drop" in next) {
-					const kind = version === Version.DRAFT_07 && next.drop.error === StreamCode.Skip ? "skip" : "drop";
-					holes.push([kind, next.drop.start, next.drop.end]);
-				}
+				const hole = given(next);
+				if (hole) holes.push(hole);
 				if ("end" in next && keepsSubscribeOpen(version)) break;
 			}
 			expect(holes).toEqual([]);
@@ -1431,8 +1423,8 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			// Judged under a budget at least as wide as the join's max, so the verdict covers it.
 			hooks.dropTrackGroups(sub.track, 1n, 2n, staleHole(60_000));
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
-			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
+			// Lite-07 names it stale under that budget; earlier versions drop it.
+			expect(given(resp)).toEqual([hasSkip(version) ? "old" : "drop", 1n, 2n]);
 
 			sub.serve(1n);
 			sub.serve(2n);
@@ -1459,29 +1451,25 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 				if (declared) hooks.skipTrackGroups(sub.track, 2n, 6n);
 				sub.track.finish();
 				sub.track.close();
-				const codes: number[] = [];
+				const codes: string[] = [];
 				const skips: bigint[][] = [];
 				for (;;) {
 					const resp = await decodeSubscribeResponseMaybe(sub.client.reader, version);
 					if (!resp) break;
-					if ("drop" in resp) {
-						if (version === Version.DRAFT_07 && resp.drop.error === StreamCode.Skip) {
-							skips.push([resp.drop.start, resp.drop.end]);
-						} else {
-							codes.push(resp.drop.error);
-						}
-					}
+					const hole = given(resp);
+					if (hole?.[0] === "skip") skips.push([hole[1], hole[2]]);
+					else if (hole) codes.push(hole[0]);
 					// Lite-07 keeps the stream open past SUBSCRIBE_END, after the sweep's drops.
 					if ("end" in resp && keepsSubscribeOpen(version)) break;
 				}
 				if (version !== Version.DRAFT_07) {
-					expect([codes, skips]).toEqual([[0], []]);
+					expect([codes, skips]).toEqual([["drop"], []]);
 				} else if (declared) {
 					// Lite-07's time 2 lies before every held group, so the range reaches back to
 					// group 0: groups 0 and 1, never declared, go out as a drop.
-					expect([codes, skips]).toEqual([[StreamCode.NotFound], [[2n, 5n]]]);
+					expect([codes, skips]).toEqual([["drop"], [[2n, 5n]]]);
 				} else {
-					expect([codes, skips]).toEqual([[StreamCode.NotFound], []]);
+					expect([codes, skips]).toEqual([["drop"], []]);
 				}
 			} finally {
 				await sub.close();
@@ -1490,17 +1478,16 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 	}
 }
 
-// The SUBSCRIBE_DROP ranges a lite-07 subscribe stream carried, split into skips (SKIP) and drops,
-// in order, up to SUBSCRIBE_END, or the first `count` of them.
+// The skips, drops, and stale verdicts a lite-07 subscribe stream carried, in order, up to
+// SUBSCRIBE_END, or the first `count` of them.
 async function holesToFinish(reader: Reader, count = Number.POSITIVE_INFINITY): Promise<[string, bigint, bigint][]> {
 	const holes: [string, bigint, bigint][] = [];
 	for (;;) {
 		if (holes.length >= count) return holes;
 		const resp = await decodeSubscribeResponseMaybe(reader, Version.DRAFT_07);
 		if (!resp || "end" in resp) return holes;
-		if ("drop" in resp) {
-			holes.push([resp.drop.error === StreamCode.Skip ? "skip" : "drop", resp.drop.start, resp.drop.end]);
-		}
+		const hole = given(resp);
+		if (hole) holes.push(hole);
 	}
 }
 
@@ -1891,15 +1878,14 @@ test("lite-07 skips a huge run at once", async () => {
 		hooks.skipTrackGroups(sub.track, 1n, FAR);
 		sub.track.finish();
 		sub.track.close();
-		const codes: number[] = [];
+		const codes: string[] = [];
 		const skips: bigint[][] = [];
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(sub.client.reader, Version.DRAFT_07);
 			if (!resp) break;
-			if ("drop" in resp) {
-				if (resp.drop.error === StreamCode.Skip) skips.push([resp.drop.start, resp.drop.end]);
-				else codes.push(resp.drop.error);
-			}
+			const hole = given(resp);
+			if (hole?.[0] === "skip") skips.push([hole[1], hole[2]]);
+			else if (hole) codes.push(hole[0]);
 			if ("end" in resp) break;
 		}
 		expect([codes, skips]).toEqual([[], [[1n, FAR]]]);
@@ -1975,23 +1961,21 @@ test.each([
 		await reset;
 		expect(toStreamCode(fromTransport(reason))).toBe(StreamCode.Old);
 		const resp = await decodeSubscribeResponse(sub.client.reader, version);
-		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
+		expect(given(resp)).toEqual([hasSkip(version) ? "old" : "drop", 1n, 2n]);
 	} finally {
 		await sub.close();
 		installed.close();
 	}
 });
 
-// The drops and skips on a lite-07 subscribe stream up to its SUBSCRIBE_END.
+// The drops, skips, and stale verdicts on a lite-07 subscribe stream up to its SUBSCRIBE_END.
 async function holesToEnd(reader: Reader): Promise<unknown[]> {
 	const holes: unknown[] = [];
 	for (;;) {
 		const next = await decodeSubscribeResponseMaybe(reader, Version.DRAFT_07);
 		if (!next) return holes;
-		if ("drop" in next) {
-			holes.push([next.drop.error === StreamCode.Skip ? "skip" : "drop", next.drop.start, next.drop.end]);
-		}
+		const hole = given(next);
+		if (hole) holes.push(hole);
 		if ("end" in next) return holes;
 	}
 }
@@ -2045,7 +2029,7 @@ test.each([
 		expect(await sub.servedSequence()).toBe(3n);
 		sub.track.finish();
 		sub.track.close();
-		expect(await holesToEnd(sub.client.reader)).toEqual([["drop", 1n, 2n]]);
+		expect(await holesToEnd(sub.client.reader)).toEqual([["old", 1n, 2n]]);
 	} finally {
 		await sub.close();
 		installed.close();
@@ -2124,7 +2108,7 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		await flush();
 		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
-			drop: { start: 2n, end: 3n, error: StreamCode.Skip },
+			skip: { start: 2n, end: 3n },
 		});
 	} finally {
 		await sub.close();
@@ -2397,8 +2381,8 @@ test("lite draft-07: drops wait for the first SUBSCRIBE_START", async () => {
 		if (!("start" in first)) throw new Error(`expected SUBSCRIBE_START, got ${Object.keys(first)}`);
 		expect(first.start.id).toBe(0n);
 		const second = await decodeSubscribeResponse(sub.client.reader, version);
-		if (!("drop" in second)) throw new Error(`expected SUBSCRIBE_DROP, got ${Object.keys(second)}`);
-		expect([second.drop.start, second.drop.end, second.drop.error]).toEqual([0n, 2n, StreamCode.Skip]);
+		if (!("skip" in second)) throw new Error(`expected SUBSCRIBE_SKIP, got ${Object.keys(second)}`);
+		expect([second.skip.start, second.skip.end]).toEqual([0n, 2n]);
 	} finally {
 		await sub.close();
 	}
@@ -2771,8 +2755,8 @@ for (const resolved of [true, false]) {
 			const start = await next.done;
 			if (!("start" in start)) throw new Error(`expected SUBSCRIBE_START, got ${Object.keys(start)}`);
 			const drop = await decodeSubscribeResponse(sub.client.reader, version);
-			if (!("drop" in drop)) throw new Error(`expected SUBSCRIBE_DROP, got ${Object.keys(drop)}`);
-			expect([drop.drop.start, drop.drop.end, drop.drop.maxAge]).toEqual([1n, 2n, 100]);
+			if (!("old" in drop)) throw new Error(`expected SUBSCRIBE_OLD, got ${Object.keys(drop)}`);
+			expect([drop.old.start, drop.old.end, drop.old.maxAge]).toEqual([1n, 2n, 100]);
 		} finally {
 			await sub.close();
 		}
@@ -2903,8 +2887,7 @@ test("lite draft-07: a group stale under the max age is named below the start", 
 		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
 		expect(response.start.start).toBe(6n);
 		const dropped = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_07);
-		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end]).toEqual([5n, 6n]);
+		expect(given(dropped)).toEqual(["old", 5n, 6n]);
 	} finally {
 		await sub.close();
 	}
@@ -3705,7 +3688,7 @@ test("lite draft-07: subscribe end precedes a failed stream open", async () => {
 		expect(resp.end.group).toBe(1n);
 		const dropped = await held.next();
 		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end, dropped.drop.error]).toEqual([0n, 1n, 0]);
+		expect([dropped.drop.start, dropped.drop.end]).toEqual([0n, 1n]);
 	} finally {
 		held.close();
 	}
@@ -3750,7 +3733,7 @@ test("lite draft-07: a group whose close fails is dropped", async () => {
 		if (!("end" in end)) throw new Error("expected SUBSCRIBE_END");
 		const dropped = await decodeSubscribeResponse(client.reader, Version.DRAFT_07);
 		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end, dropped.drop.error]).toEqual([0n, 1n, 0]);
+		expect([dropped.drop.start, dropped.drop.end]).toEqual([0n, 1n]);
 	} finally {
 		publisher.close();
 		client.close();
@@ -6486,11 +6469,12 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(whole.frames).toEqual(["f0", "f1", "f2", "f3"]);
 		expect(whole.sawGroupEnd).toBe(true);
 		expect(wholeResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(wholeResponses.some((r) => "drop" in r)).toBe(false);
+		expect(wholeResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 2) Exact Position(500, 0) inside group 0's span [0, 1000) must NOT fall back to group 0.
 		const missResponses = await oneShot(1n, { absolute: 500n, frame: 0 }, { absolute: 501n, frame: 0 });
-		expect(missResponses.some((r) => "drop" in r)).toBe(true);
+		// No group starts there: a key inside a whole group's span is skipped.
+		expect(missResponses.some((r) => "skip" in r)).toBe(true);
 
 		// 3) Frame slice [Position(0, 1), Position(0, 3)) delivers f1, f2 and closes with bare FIN (NO GROUP_END).
 		const sliceGroup = readGroup();
@@ -6501,7 +6485,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(slice.frames).toEqual(["f1", "f2"]);
 		expect(slice.sawGroupEnd).toBe(false);
 		expect(sliceResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(sliceResponses.some((r) => "drop" in r)).toBe(false);
+		expect(sliceResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 3b) Group finished at exact Position End [Position(0, 0), Position(0, 4)) STILL emits GROUP_END + FIN.
 		const exactEndGroup = readGroup();
@@ -6511,7 +6495,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(exactEnd.frames).toEqual(["f0", "f1", "f2", "f3"]);
 		expect(exactEnd.sawGroupEnd).toBe(true);
 		expect(exactEndResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(exactEndResponses.some((r) => "drop" in r)).toBe(false);
+		expect(exactEndResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 4) A FIN arriving after the SUBSCRIBE, as when the write and close land in separate STREAM
 		// frames, gets the same responses as one in the SUBSCRIBE's packet.
@@ -6535,7 +6519,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(live.sawGroupEnd).toBe(true);
 		const pastResponses = await past;
 		expect(pastResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
-		expect(pastResponses.some((r) => "drop" in r)).toBe(false);
+		expect(pastResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 6) With a fill handler open, the track's own publisher asks it for a Position past the
 		// live edge at once rather than wait. Mirrors the Rust `TrackState::fills_fetches`.
@@ -6737,11 +6721,7 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		for (let i = 0; i < 5; i++) await yieldNow();
 		write(4n);
 		const drop = (await skipped.responses).find((resp) => "drop" in resp);
-		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end, drop.drop.error] : undefined).toEqual([
-			3n,
-			4n,
-			StreamCode.NotFound,
-		]);
+		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end] : undefined).toEqual([3n, 4n]);
 
 		// 2) A fill asked and still unanswered when the last handler closes brings its group to a later
 		// fetch too.

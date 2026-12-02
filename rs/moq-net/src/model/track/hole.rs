@@ -5,8 +5,8 @@ use crate::StreamError;
 /// Why a group key will not be delivered: never an arbitrary error code, so a track holds
 /// at most these three kinds per run, whatever its publisher or a peer says.
 ///
-/// lite-07 names a skip with `SUBSCRIBE_DROP` `Error Code = SKIP` (`0x3a`), staleness with
-/// `OLD` and its `Max Age`, and a drop with any other code.
+/// lite-07 names a skip with `SUBSCRIBE_SKIP`, staleness under a finite `Max Age` with
+/// `SUBSCRIBE_OLD`, and anything else with `SUBSCRIBE_DROP`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hole {
 	/// Never produced, as the publisher declared (see `group::Producer::skip`): final, and it

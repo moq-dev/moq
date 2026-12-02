@@ -2113,7 +2113,7 @@ impl GroupFill {
 		self.inner.refuse(&slice, error);
 	}
 
-	/// Declare the group never produced (SUBSCRIBE_DROP with SKIP), so waiting readers pass
+	/// Declare the group never produced (SUBSCRIBE_SKIP), so waiting readers pass
 	/// over it without recording a loss.
 	pub(crate) fn skip(self) {
 		let owed = self.inner.owed(self.key..self.key + 1);

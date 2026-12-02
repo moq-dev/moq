@@ -2676,13 +2676,7 @@ impl Request for SubscribeServe {
 							// subscriber settles without its tail grace.
 							let (end, span) = DatagramEnd(send.end).settle(0);
 							if let Some(span) = span {
-								let hole = crate::track::Hole::Drop;
-								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop::given_up(
-									span,
-									&hole,
-									None,
-									shared.version,
-								)))?;
+								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: span }))?;
 							}
 							writer.buffer(&lite::SubscribeResponse::End(lite::SubscribeEnd {
 								group: end,
@@ -5616,38 +5610,6 @@ impl GroupContext {
 	}
 }
 
-/// Why groups this subscription gave up are named on the control stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Failed {
-	/// A verdict on the group itself, as the track would give it.
-	Hole(Hole),
-	/// Delivery of a group stream on this subscription failed with the reset's code, which
-	/// says nothing of the group: the subscriber holds it against this subscription alone, and
-	/// a fill asking through it may ask again.
-	Reset(StreamError),
-}
-
-impl From<Hole> for Failed {
-	fn from(hole: Hole) -> Self {
-		Self::Hole(hole)
-	}
-}
-
-impl Failed {
-	/// The budget a staleness verdict was judged under, if this is one.
-	fn stale_budget(&self) -> Option<Duration> {
-		match self {
-			Self::Hole(hole) => hole.stale_budget(),
-			Self::Reset(_) => None,
-		}
-	}
-
-	/// Whether it names only the keys given up, not the rest of their spans.
-	fn is_skip(&self) -> bool {
-		matches!(self, Self::Hole(Hole::Skip))
-	}
-}
-
 /// Group outcomes the subscription must report even if no header reached the peer.
 #[derive(Default)]
 struct GroupOutcomes {
@@ -5656,7 +5618,7 @@ struct GroupOutcomes {
 	unencodable: Mutex<Option<Error>>,
 	/// Groups whose stream failed, with why, for the control stream to name: each one's span
 	/// (see [`span`]).
-	dropped: Mutex<Vec<(Range<u64>, Failed)>>,
+	dropped: Mutex<Vec<(Range<u64>, Hole)>>,
 	/// The spans of the groups whose GROUP_END went out, which their stream accounts for.
 	whole: Mutex<Vec<Range<u64>>>,
 	/// Lite-07: the starts strictly inside a whole group's span whose GROUP_END a reset may
@@ -5762,7 +5724,7 @@ enum Single {
 		/// START is the first message, and names where delivery starts for good.
 		first: Option<group::Consumer>,
 		/// Groups given up meanwhile, with why, named once the start is.
-		skipped: RangeMap<u64, Failed>,
+		skipped: RangeMap<u64, Hole>,
 		/// The track's end, declared meanwhile. A SUBSCRIBE_END ahead of the START says no group
 		/// was served, so it waits for the start, or goes out alone once none can arrive.
 		held_end: Option<lite::SubscribeEnd>,
@@ -5803,11 +5765,11 @@ enum Delivery {
 		/// The lowest group served so far, which delivery starts at or below.
 		served: Option<u64>,
 		/// Groups given up meanwhile, with why, named once delivery resolves.
-		skipped: RangeMap<u64, Failed>,
+		skipped: RangeMap<u64, Hole>,
 	},
 	/// Delivery starts at `from`, but no range is answered yet, as one following an edge this
 	/// hop does not know leaves it: the drops given up since, sent after the first START.
-	Withheld { from: u64, held: RangeMap<u64, Failed> },
+	Withheld { from: u64, held: RangeMap<u64, Hole> },
 	/// A range is answered, so drops go out as they are given up.
 	Answered { from: u64 },
 }
@@ -5881,7 +5843,7 @@ impl Answer {
 
 	/// The groups held back for the start.
 	#[cfg(any(test, feature = "fuzz"))]
-	fn skipped(&self) -> Option<&RangeMap<u64, Failed>> {
+	fn skipped(&self) -> Option<&RangeMap<u64, Hole>> {
 		match self {
 			Self::Single(Single::Waiting { skipped, .. })
 			| Self::Ranges(Ranges {
@@ -7195,7 +7157,6 @@ impl TrackRun {
 
 	/// Hold `groups` given up as `hole` until delivery resolves, which names them then.
 	fn hold_hole(&mut self, groups: Range<u64>, hole: Hole) {
-		let hole = Failed::Hole(hole);
 		let asked = self.track.subscription().narrowest();
 		match &mut self.answer {
 			Answer::Single(Single::Waiting { skipped, .. }) => skipped.insert(groups, hole),
@@ -7267,14 +7228,13 @@ impl TrackRun {
 	fn forward_range(
 		&mut self,
 		range: Range<u64>,
-		hole: impl Into<Failed>,
+		hole: Hole,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<bool, Error> {
 		if !self.answer.emits_range() || range.is_empty() {
 			return Ok(false);
 		}
-		let hole = hole.into();
-		let range = match hole.is_skip() {
+		let range = match hole == Hole::Skip {
 			true => range,
 			false => range.start..self.track.span_end(range.end),
 		};
@@ -7302,24 +7262,17 @@ impl TrackRun {
 		Ok(!gaps.is_empty())
 	}
 
-	/// The message naming `groups` given up as `hole`: lite-07 skips what was never
-	/// produced with `SKIP`, and earlier versions drop it as not found. A stale verdict names
-	/// the `Max Age` it was judged under, no limit being the publisher's own, and an `OLD` drop
-	/// with no verdict of its own the narrowest its live ranges ask, and ask while it was held
-	/// (see [`Ranges::held_narrowest`]), so only a reader no wider settles on it.
-	fn hole(&self, groups: std::ops::Range<u64>, hole: &Failed) -> lite::SubscribeResponse {
-		let hole = match hole {
-			Failed::Hole(hole) => hole,
-			Failed::Reset(code) => {
-				return lite::SubscribeResponse::Drop(lite::SubscribeDrop::new(groups, code, self.ctx.version));
-			}
-		};
+	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
+	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
+	/// ask, and asked while it was held (see [`Ranges::held_narrowest`]), so only a reader no
+	/// wider settles on it.
+	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let held = match &self.answer {
 			Answer::Ranges(ranges) => ranges.held_narrowest,
 			_ => Duration::MAX,
 		};
 		let unjudged = crate::track::max_of(self.track.subscription().narrowest().min(held));
-		lite::SubscribeResponse::Drop(lite::SubscribeDrop::given_up(groups, hole, unjudged, self.ctx.version))
+		lite::SubscribeResponse::given_up(groups, hole, unjudged, self.ctx.version)
 	}
 
 	/// Send `groups` given up as `hole`, or hold it until a lite-07 subscription's first
@@ -7327,10 +7280,9 @@ impl TrackRun {
 	fn buffer_hole(
 		&mut self,
 		groups: Range<u64>,
-		hole: impl Into<Failed>,
+		hole: Hole,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
-		let hole = hole.into();
 		let asked = self.track.subscription().narrowest();
 		match &mut self.answer {
 			// A group served before delivery resolved, whose stream failed: the start names it.
@@ -7753,7 +7705,7 @@ impl TrackRun {
 	fn name_skipped(
 		&mut self,
 		start: u64,
-		skipped: &RangeMap<u64, Failed>,
+		skipped: &RangeMap<u64, Hole>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
 		let bound = self
@@ -8937,26 +8889,23 @@ impl GroupServe {
 
 	/// Account for a group that failed with `err`: one that never got a stream, or whose
 	/// header a reset may lose, is named on the control stream, superseded when it went stale,
-	/// skipped when its producer skipped it, and otherwise with the reset's own code.
+	/// skipped when its producer skipped it, and otherwise dropped for this subscription alone.
 	fn settle_failed(&mut self, err: &Error) {
 		self.settle(match StreamError::from(err) {
-			StreamError::Old => Failed::Hole(Hole::superseded()),
-			StreamError::Skip => Failed::Hole(Hole::Skip),
-			code => Failed::Reset(code),
+			StreamError::Old => Hole::superseded(),
+			StreamError::Skip => Hole::Skip,
+			_ => Hole::Drop,
 		});
 	}
 
 	/// Name the group in a drop as `failed` says, unless it went stale, which names the budget
 	/// it was judged under.
-	fn settle(&mut self, failed: Failed) {
+	fn settle(&mut self, failed: Hole) {
 		if !self.ctx.version.has_track_stream() || matches!(self.state, GroupState::Accounted) {
 			return;
 		}
 		let span = span(self.key, self.group.end());
-		let failed = self
-			.group
-			.expired_under()
-			.map_or(failed, |budget| Failed::Hole(Hole::stale(budget)));
+		let failed = self.group.expired_under().map_or(failed, Hole::stale);
 		self.ctx.outcomes.dropped.lock().unwrap().push((span, failed));
 	}
 }
@@ -12143,8 +12092,8 @@ mod serve_group_test {
 						start: Some(_),
 						largest: lite::Edge::Largest(_),
 					}),
-					lite::SubscribeResponse::Drop(drop),
-				] if drop.groups == (0..2) && drop.error(Version::Lite07) == StreamError::Skip
+					lite::SubscribeResponse::Skip(skip),
+				] if skip.groups == (0..2)
 			),
 			"{answered:?}"
 		);
@@ -12295,12 +12244,12 @@ mod serve_group_test {
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let answered = responses(&mut writer, &log).await;
 			let drop = answered.iter().find_map(|msg| match msg {
-				lite::SubscribeResponse::Drop(drop) if drop.groups == (1..2) => Some(drop.max_age),
+				lite::SubscribeResponse::Old(old) if old.groups == (1..2) => Some(old.max_age),
 				_ => None,
 			});
 			assert_eq!(
 				drop,
-				Some(Some(Duration::from_millis(100))),
+				Some(Duration::from_millis(100)),
 				"resolved {resolved}: {answered:?}"
 			);
 		}
@@ -13591,12 +13540,11 @@ mod serve_group_test {
 		assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
 
 		// SUBSCRIBE_START for range 0 starting at group 0 (encoded 1), with a Largest (2) of
-		// group 0 frame 0 ended, a DROP for groups [1, 2) with OLD (0x34) judged under the
-		// reader's max age of zero (encoded 1), which the end gives up on at once, and
-		// SUBSCRIBE_END at 3.
+		// group 0 frame 0 ended, an OLD (5) for groups [1, 2) judged under the reader's max age
+		// of zero, which the end gives up on at once, and SUBSCRIBE_END at 3.
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 2, 4, 1, 2, 0x34, 1, 1, 2, 3, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 1, 2, 0, 1, 2, 3, 0]
 		);
 	}
 
@@ -13711,11 +13659,14 @@ mod serve_group_test {
 		while !buf.is_empty() {
 			let (msg, size) = lite::SubscribeResponse::decode_slice(buf, Version::Lite07).unwrap();
 			buf = &buf[size..];
-			if let lite::SubscribeResponse::Drop(drop) = msg {
-				holes.push(drop.groups);
+			match msg {
+				lite::SubscribeResponse::Drop(drop) => holes.push(("drop", drop.groups)),
+				lite::SubscribeResponse::Old(old) => holes.push(("old", old.groups)),
+				_ => {}
 			}
 		}
-		assert_eq!(holes, vec![4..6]);
+		// Superseded, judged under the subscription's live-join max age.
+		assert_eq!(holes, vec![("old", 4..6)]);
 	}
 
 	/// A reset that may have cut a GROUP_END after the header arrived names the starts it told
@@ -13759,23 +13710,12 @@ mod serve_group_test {
 		write_group(&mut track, 0, 0);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		// Group 0's stream failed while its span reached 4.
-		run.ctx
-			.outcomes
-			.dropped
-			.lock()
-			.unwrap()
-			.push((0..4, Failed::Hole(Hole::Drop)));
+		run.ctx.outcomes.dropped.lock().unwrap().push((0..4, Hole::Drop));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		write_group(&mut track, 6, 6);
 		let _track = track.finish().unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		let drops: Vec<_> = holes(&mut writer, &log)
-			.await
-			.into_iter()
-			.filter(|(kind, _)| *kind == "drop")
-			.map(|(_, groups)| groups)
-			.collect();
-		assert_eq!(drops, [0..4, 4..6]);
+		assert_eq!(holes(&mut writer, &log).await, [("drop", 0..4), ("old", 4..6)]);
 	}
 
 	/// A relay forwards no SKIP over a DROP it already forwarded for the same groups: every
@@ -13807,12 +13747,11 @@ mod serve_group_test {
 			while !buf.is_empty() {
 				let (msg, size) = lite::SubscribeResponse::decode_slice(buf, version).unwrap();
 				buf = &buf[size..];
-				if let lite::SubscribeResponse::Drop(drop) = msg {
-					let kind = match version.has_skip() && drop.error(version) == StreamError::Skip {
-						true => "skip",
-						false => "drop",
-					};
-					holes.push((kind, drop.groups));
+				match msg {
+					lite::SubscribeResponse::Skip(skip) => holes.push(("skip", skip.groups)),
+					lite::SubscribeResponse::Drop(drop) => holes.push(("drop", drop.groups)),
+					lite::SubscribeResponse::Old(old) => holes.push(("old", old.groups)),
+					_ => {}
 				}
 			}
 			assert_eq!(holes, [("drop", 1..3)], "{version}");
@@ -13847,12 +13786,10 @@ mod serve_group_test {
 		while !buf.is_empty() {
 			let (msg, size) = lite::SubscribeResponse::decode_slice(buf, Version::Lite07).unwrap();
 			buf = &buf[size..];
-			if let lite::SubscribeResponse::Drop(drop) = msg {
-				if drop.error(Version::Lite07) == StreamError::Skip {
-					skips.push((drop.groups.start, drop.groups.end));
-				} else {
-					drops += 1;
-				}
+			match msg {
+				lite::SubscribeResponse::Skip(skip) => skips.push((skip.groups.start, skip.groups.end)),
+				lite::SubscribeResponse::Drop(_) | lite::SubscribeResponse::Old(_) => drops += 1,
+				_ => {}
 			}
 		}
 		assert_eq!((skips, drops), (vec![(1, FAR), (FAR + 1, FAR + 5)], 0));
@@ -13935,8 +13872,8 @@ mod serve_group_test {
 		}
 	}
 
-	/// The SUBSCRIBE_DROP ranges a run loop's subscribe stream carried, once flushed, each as
-	/// its first and last group.
+	/// The SUBSCRIBE_DROP and SUBSCRIBE_OLD ranges a run loop's subscribe stream carried, once
+	/// flushed, each as its first and last group.
 	async fn drops(
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		log: &Log,
@@ -13950,17 +13887,17 @@ mod serve_group_test {
 		while !buf.is_empty() {
 			let (msg, size) = lite::SubscribeResponse::decode_slice(buf, version).unwrap();
 			buf = &buf[size..];
-			if let lite::SubscribeResponse::Drop(drop) = msg
-				&& !(version.has_skip() && drop.error(version) == StreamError::Skip)
+			if let lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups })
+			| lite::SubscribeResponse::Old(lite::SubscribeOld { groups, .. }) = msg
 			{
-				drops.push((drop.groups.start, drop.groups.end - 1));
+				drops.push((groups.start, groups.end - 1));
 			}
 		}
 		drops
 	}
 
-	/// The lite-07 SUBSCRIBE_DROP messages a run loop's subscribe stream carried, split into
-	/// skips (`SKIP`) and drops, in order, once flushed.
+	/// The lite-07 SUBSCRIBE_SKIP, SUBSCRIBE_DROP, and SUBSCRIBE_OLD messages a run loop's
+	/// subscribe stream carried, in order, once flushed.
 	async fn holes(
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		log: &Log,
@@ -13969,13 +13906,9 @@ mod serve_group_test {
 			.await
 			.into_iter()
 			.filter_map(|msg| match msg {
-				lite::SubscribeResponse::Drop(drop) => {
-					let kind = match drop.error(Version::Lite07) == StreamError::Skip {
-						true => "skip",
-						false => "drop",
-					};
-					Some((kind, drop.groups))
-				}
+				lite::SubscribeResponse::Skip(skip) => Some(("skip", skip.groups)),
+				lite::SubscribeResponse::Drop(drop) => Some(("drop", drop.groups)),
+				lite::SubscribeResponse::Old(old) => Some(("old", old.groups)),
 				_ => None,
 			})
 			.collect()
@@ -14031,12 +13964,7 @@ mod serve_group_test {
 				}
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				// Group 3's stream expired, as a blocked transport would leave it.
-				run.ctx
-					.outcomes
-					.dropped
-					.lock()
-					.unwrap()
-					.push((3..4, Failed::Hole(Hole::Drop)));
+				run.ctx.outcomes.dropped.lock().unwrap().push((3..4, Hole::Drop));
 				while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 				let case = format!("{version:?}, widen={widen}");
 				assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");
@@ -14212,11 +14140,10 @@ mod serve_group_test {
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 	}
 
-	/// A group stream the subscriber stopped is named in SUBSCRIBE_DROP, with the stop's code
-	/// where the wire carries one: a stream stopped before its header was read leaves the
-	/// subscriber no other way to learn which group it carried.
+	/// A group stream the subscriber stopped is named in SUBSCRIBE_DROP: a stream stopped before
+	/// its header was read leaves the subscriber no other way to learn which group it carried.
 	#[kio::test]
-	async fn a_stopped_group_stream_is_dropped_with_its_stop_code() {
+	async fn a_stopped_group_stream_is_dropped() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let mut track = track::Producer::new(
 				Arc::new(broadcast::Info::default()),
@@ -14238,15 +14165,10 @@ mod serve_group_test {
 				let (msg, size) = lite::SubscribeResponse::decode_slice(buf, version).unwrap();
 				buf = &buf[size..];
 				if let lite::SubscribeResponse::Drop(drop) = msg {
-					dropped.push((drop.groups.clone(), drop.error(version)));
+					dropped.push((drop.groups.start, drop.groups.end));
 				}
 			}
-			let error = match version.has_drop_code() {
-				true => crate::StreamError::Evicted,
-				// An application code, which this side reads as stale.
-				false => crate::StreamError::Old,
-			};
-			assert_eq!(dropped, [(0..1, error)], "{version:?}");
+			assert_eq!(dropped, [(0, 1)], "{version:?}");
 		}
 	}
 
@@ -16497,9 +16419,8 @@ mod serve_group_test {
 		assert!(futures::poll!(run.as_mut()).is_pending(), "group 1 is still opening");
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			// The DROP names groups [0, 1) with OLD (0x34), judged under the reader's max age of
-			// zero (encoded 1).
-			[4, 6, 0, 1, 2, 0, 0, 1, 2, 4, 0, 1, 0x34, 1, 1, 2, 2, 0],
+			// The OLD (5) names groups [0, 1), judged under the reader's max age of zero.
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0],
 			"the expired group is dropped and the end precedes stream credit"
 		);
 
@@ -16511,7 +16432,7 @@ mod serve_group_test {
 		assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
 		assert_eq!(
 			*log.writes.lock().unwrap(),
-			[4, 6, 0, 1, 2, 0, 0, 1, 2, 4, 0, 1, 0x34, 1, 1, 2, 2, 0]
+			[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 2, 2, 0]
 		);
 	}
 }
