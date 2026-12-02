@@ -8,7 +8,7 @@ name: Nightly
 # different reason: it compiles the workspace at feature sets that share almost
 # no artifacts with the default one, which is several minutes of duplicate work
 # that a PR gate can't justify for how rarely it catches something. `obs` is
-# diff-independent because its PR-time counterpart can't be: obs.yml has to
+# diff-independent because its push-to-release counterpart can't be: obs.yml has to
 # name the paths that can break an external link to a Rust staticlib, and no
 # list of paths covers every one of them (see the comment there).
 #

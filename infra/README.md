@@ -168,7 +168,8 @@ other workflow, a fork's included, reaches them. The `main` and `release`
 rulesets require the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
 (or the administrator bypass) lands on either branch. A `release` group runs
-`just gate` and `just api-diff` (with `--deny` except on a cut) instead of
+`just gate` and `just api-diff` (with `--deny`, except on a cut outside the
+`additive` phase) instead of
 `just ci "$BASE"`.
 kixel-ai/quest's queue watcher, `quest land watch`, runs on the maintainer's
 NixOS host (kixel-ai/dotfiles, `nixos/modules/quest-land.nix`) with moq-bot's
@@ -182,8 +183,7 @@ See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landin
 in Backblaze B2 (`us-east-005`), namespaced per runner OS and architecture.
 Hosted jobs on `main` write what they compile. The merge queue's self-hosted
 build uses its persistent local store and has no B2 credentials.
-Pull request jobs only read (main PRs run Check only while ready), and
-fork pull requests, which get no secrets, build cold.
+Other hosted jobs, such as Nightly's Gate, only read.
 
 The write key is what enforces that: it lives in a GitHub Environment that
 only those refs can deploy to, and each writer job names that Environment only
