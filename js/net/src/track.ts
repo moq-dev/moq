@@ -1055,7 +1055,7 @@ let owedGroup: (producer: Producer, start: bigint, end: bigint) => { key: bigint
 // local producer too, whose ledger waits for its gaps the same way: a key that arrived, was
 // evicted, or was given up and since forgotten is accounted. Mirrors the Rust `TrackState::unfed`.
 let awaitedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
-let fillEdge: (producer: Producer) => bigint | undefined;
+let fillEdge: (producer: Producer, bounded: boolean) => bigint | undefined;
 let sourceStart: (producer: Producer) => bigint | "pending" | undefined;
 // The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
 let vouchedFeed: (producer: Producer) => bigint | "pending" | undefined;
@@ -1798,12 +1798,12 @@ export class Producer {
 				closeTrackState(sink, error);
 			}
 		};
-		fillEdge = (producer) =>
-			producer.#wire
-				? producer.#droppedThrough
-				: producer.#state.info.peek()?.ietf !== undefined
-					? producer.#state.largest.peek()?.group
-					: undefined;
+		fillEdge = (producer, bounded) => {
+			// An open-ended tail can settle on the feed's drops alone. A bounded reader
+			// still owes the history inside its requested window.
+			if (producer.#wire) return bounded ? producer.#droppedThrough : undefined;
+			return producer.#state.info.peek()?.ietf !== undefined ? producer.#state.largest.peek()?.group : undefined;
+		};
 		hooks.receiveTrack = (producer, starts = {}) => {
 			// A new feed's answer says afresh where the live feed is.
 			producer.#wire = { starts, served: producer.#wire?.served };
@@ -5213,7 +5213,11 @@ export class Subscriber {
 			}
 			const budget = drift.budget;
 			const coverage = this.#coverage();
-			this.#reopen(producer, fills, budget, coverage);
+			const received = max(
+				this.#state.received.peek(),
+				(fillEdge(producer, this.#window.end() !== undefined) ?? -1n) + 1n,
+			);
+			this.#reopen(producer, fills, budget, coverage, received);
 			const timeline = this.#state.timeline;
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
 			const floor = fillFloor(producer, this.#window.start());
@@ -5222,7 +5226,7 @@ export class Subscriber {
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
 			const fetches = own && fills.serving;
-			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
+			const edge = fetches ? end : min(end, received);
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -5454,10 +5458,9 @@ export class Subscriber {
 	// was judged under change, else the drop runs changed or forgotten, the groups the timeline
 	// lost or gained with the gaps they bound, and what the received edge rose over, which
 	// arrives live no more.
-	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage): void {
+	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage, edge: bigint): void {
 		const state = this.#state;
 		const at = this.#judgedAt;
-		const edge = max(state.received.peek(), (fillEdge(producer) ?? -1n) + 1n);
 		const opened = fills.opened.peek();
 		const removed = at && state.drops.removedSince(at.drops);
 		if (
@@ -5756,7 +5759,7 @@ export class Subscriber {
 		const held = this.#state.groups.peek();
 		const cursor = this.#cursor.peek();
 		const producer = this.#state.producer;
-		const received = max(this.#state.received.peek(), ((producer && fillEdge(producer)) ?? -1n) + 1n);
+		const received = max(this.#state.received.peek(), ((producer && fillEdge(producer, true)) ?? -1n) + 1n);
 		const local = producer !== undefined && !wireFed(producer);
 		// A received stale run that does not settle this reader is unknown to it (see `settles`):
 		// the reader still wants those groups, however the feed accounted for them.
