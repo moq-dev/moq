@@ -374,8 +374,8 @@ impl<E: CatalogExt> Import<E> {
 	/// Read the `moov`, header included: declare its tracks and publish the media already held.
 	fn init(&mut self, data: &[u8]) -> Result<()> {
 		let moov = index::decode_moov(data)?;
-		if moov.trak.len() > fmp4::MAX_TRACKS {
-			return Err(Error::TooManyTracks(moov.trak.len()).into());
+		if moov.atom.trak.len() > fmp4::MAX_TRACKS {
+			return Err(Error::TooManyTracks(moov.atom.trak.len()).into());
 		}
 		let reserved = self.initial_reservation.clone().ok_or(crate::Error::Finished)?;
 
@@ -421,7 +421,7 @@ impl<E: CatalogExt> Import<E> {
 
 		// Without a sample to publish, nothing anchors the clock, so publish the track set now.
 		// A fragmented file's first sample still anchors it.
-		if moov.mvex.is_none() && tracks.iter().all(|track| track.samples.is_empty()) {
+		if moov.atom.mvex.is_none() && tracks.iter().all(|track| track.samples.is_empty()) {
 			self.initial_reservation = None;
 		}
 		let file = &mut self.file;
@@ -429,7 +429,7 @@ impl<E: CatalogExt> Import<E> {
 		file.allowance = allowance;
 		file.lookahead = usize::try_from(data.len() as u64 / 4 + fmp4::FRAGMENT_SAMPLE_BASE).unwrap_or(usize::MAX);
 		file.trex = mp4_atom::Moov {
-			mvex: moov.mvex,
+			mvex: moov.atom.mvex,
 			..Default::default()
 		};
 		file.tracks = Some(tracks);

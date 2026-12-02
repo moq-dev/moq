@@ -141,7 +141,7 @@ impl<R: Read + Seek> Reader<R> {
 		let mut allowance = Allowance(len);
 		let (mut declared, skipped) = declare(&moov, &mut allowance, Some(&layout))?;
 		let trex = mp4_atom::Moov {
-			mvex: moov.mvex.clone(),
+			mvex: moov.atom.mvex.clone(),
 			..Default::default()
 		};
 		for range in fragments {
@@ -308,12 +308,91 @@ impl Layout {
 	}
 }
 
+/// A decoded `moov`, with the data reference flags mp4-atom doesn't keep.
+pub(super) struct Moov {
+	pub atom: mp4_atom::Moov,
+	/// Whether each data reference of each `trak`, in order, marks the track's media as in this
+	/// file.
+	self_contained: Vec<Vec<bool>>,
+}
+
 /// Decode a `moov` box, header included, whose sample tables may be larger than the metadata a
 /// stream sends.
-pub(super) fn decode_moov(data: &[u8]) -> Result<mp4_atom::Moov> {
-	let data = without_metadata(data)?;
-	metadata::check_unbounded(&data)?;
-	mp4_atom::Moov::decode(&mut data.as_slice()).map_err(|err| Error::mp4(err).into())
+pub(super) fn decode_moov(data: &[u8]) -> Result<Moov> {
+	let filtered = without_metadata(data)?;
+	metadata::check_unbounded(&filtered)?;
+	let atom = mp4_atom::Moov::decode(&mut filtered.as_slice()).map_err(Error::mp4)?;
+	let self_contained = self_contained(&filtered)?;
+	Ok(Moov { atom, self_contained })
+}
+
+/// Whether each data reference of each `trak` in `moov`, a `moov` box with its header, marks the
+/// track's media as in this file, by its self-contained flag (bit 0 of its flags) whatever its
+/// type.
+///
+/// mp4-atom 0.17.1 keeps no entry's flags and reads the `alis` entry QuickTime writes as an
+/// unknown one, so the flags are read from the boxes, which already decoded.
+fn self_contained(moov: &[u8]) -> Result<Vec<Vec<bool>>> {
+	let mut input = moov;
+	mp4_atom::Header::decode(&mut input).map_err(Error::mp4)?;
+	let mut traks = Vec::new();
+	each_child(input, |kind, trak| {
+		if kind != mp4_atom::Trak::KIND {
+			return Ok(());
+		}
+		let mut dref = Some(trak);
+		for kind in [
+			mp4_atom::Mdia::KIND,
+			mp4_atom::Minf::KIND,
+			mp4_atom::Dinf::KIND,
+			mp4_atom::Dref::KIND,
+		] {
+			dref = match dref {
+				Some(body) => first_child(body, kind)?,
+				None => None,
+			};
+		}
+		let mut flags = Vec::new();
+		// The `dref`'s version and flags, then its entry count, precede the entries, each a full
+		// box whose flags end four bytes into its body.
+		if let Some((count, entries)) = dref.and_then(|dref| Some((dref.get(4..8)?, dref.get(8..)?))) {
+			let count = u32::from_be_bytes(count.try_into().expect("four bytes")) as usize;
+			each_child(entries, |_, entry| {
+				if flags.len() < count {
+					flags.push(entry.get(3).is_some_and(|flags| flags & 1 != 0));
+				}
+				Ok(())
+			})?;
+		}
+		traks.push(flags);
+		Ok(())
+	})?;
+	Ok(traks)
+}
+
+/// Call `each` with the kind and body of every child box in `body`.
+fn each_child<'a>(mut body: &'a [u8], mut each: impl FnMut(mp4_atom::FourCC, &'a [u8]) -> Result<()>) -> Result<()> {
+	while let Some(header) = mp4_atom::Header::decode_maybe(&mut body).map_err(Error::mp4)? {
+		let size = header.size.unwrap_or(body.len());
+		let (child, rest) = body
+			.split_at_checked(size)
+			.ok_or(Error::mp4(mp4_atom::Error::OutOfBounds))?;
+		body = rest;
+		each(header.kind, child)?;
+	}
+	Ok(())
+}
+
+/// The body of the first child box of `kind` in `body`.
+fn first_child(body: &[u8], kind: mp4_atom::FourCC) -> Result<Option<&[u8]>> {
+	let mut found = None;
+	each_child(body, |child, data| {
+		if child == kind && found.is_none() {
+			found = Some(data);
+		}
+		Ok(())
+	})?;
+	Ok(found)
 }
 
 /// Decode a `moof` box, header included.
@@ -454,19 +533,20 @@ fn entry_kind(codec: &mp4_atom::Codec) -> Option<[u8; 4]> {
 	buf.get(4..8)?.try_into().ok()
 }
 
-/// The catalog entry of `trak`, a video or an audio track whose media lies in this file.
-fn describe(trak: &mp4_atom::Trak, video: bool) -> Result<Config> {
+/// The catalog entry of `trak`, a video or an audio track whose media lies in this file, by the
+/// `self_contained` flag of each of its data references.
+fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Result<Config> {
 	let entry = config::sample_entry(trak)?;
-	// A data reference other than an empty `url ` points into another file, whose offsets would
-	// read this one's bytes. A reference past the list is taken as this file.
+	// A data reference without its self-contained flag points into another file, whose offsets
+	// would read this one's bytes. A reference past the list is taken as this file.
 	let reference = match video {
 		true => entry.visual().map(|visual| visual.data_reference_index),
 		false => entry.audio().map(|audio| audio.data_reference_index),
 	};
 	let external = reference
 		.and_then(|index| usize::from(index).checked_sub(1))
-		.and_then(|index| trak.mdia.minf.dinf.dref.entries.get(index))
-		.is_some_and(|entry| !matches!(entry, mp4_atom::DrefEntry::Url(url) if url.location.is_empty()));
+		.and_then(|index| self_contained.get(index))
+		.is_some_and(|this_file| !this_file);
 	if external {
 		return Err(Error::ExternalData.into());
 	}
@@ -492,13 +572,17 @@ fn describe(trak: &mp4_atom::Trak, video: bool) -> Result<Config> {
 /// skipped, so one track can't refuse the file. A sample table that doesn't fit the file still
 /// fails it.
 pub(super) fn declare(
-	moov: &mp4_atom::Moov,
+	moov: &Moov,
 	allowance: &mut Allowance,
 	layout: Option<&Layout>,
 ) -> Result<(Vec<Declared>, Vec<Skipped>)> {
+	let Moov {
+		atom: moov,
+		self_contained,
+	} = moov;
 	let mut tracks = Vec::new();
 	let mut skipped = Vec::new();
-	for trak in &moov.trak {
+	for (index, trak) in moov.trak.iter().enumerate() {
 		let id = trak.tkhd.track_id;
 		let handler = trak.mdia.hdlr.handler;
 		let video = match handler.as_ref() {
@@ -510,7 +594,8 @@ pub(super) fn declare(
 		let described = video.and_then(|video| {
 			let timescale = moq_net::Timescale::new(u64::from(trak.mdia.mdhd.timescale))?;
 			let edit = Edit::lenient(trak, moov.mvhd.timescale)?;
-			Ok((describe(trak, video)?, timescale, edit))
+			let references = self_contained.get(index).map_or(&[][..], Vec::as_slice);
+			Ok((describe(trak, video, references)?, timescale, edit))
 		});
 		let (config, timescale, edit) = match described {
 			Ok(described) => described,
@@ -1798,5 +1883,37 @@ pub(super) mod tests {
 				..
 			}]
 		));
+	}
+
+	/// A data reference is in this file when its self-contained flag is set, whatever its type:
+	/// QuickTime's `alis` entry with the flag, as an iPhone writes it, and a `url ` entry with the
+	/// flag and a location. Without the flag, an `alis` entry points elsewhere.
+	#[test]
+	fn self_contained_references_are_this_file() {
+		let alis = |flags: u8| mp4_atom::DrefEntry::Unknown(mp4_atom::FourCC::new(b"alis"), vec![0, 0, 0, flags]);
+		for (entry, this_file) in [(alis(1), true), (alis(0), false)] {
+			let mut file = moov(stbl(1), Vec::new());
+			file.trak[0].mdia.minf.dinf.dref.entries = vec![entry];
+			let mut data = mdat(1);
+			file.encode(&mut data).unwrap();
+			let reader = Reader::new(Cursor::new(data)).unwrap();
+			assert_eq!(reader.tracks().len(), usize::from(this_file));
+		}
+
+		let mut file = moov(stbl(1), Vec::new());
+		file.trak[0].mdia.minf.dinf.dref.entries = vec![
+			mp4_atom::Url {
+				location: "here.mov".into(),
+			}
+			.into(),
+		];
+		let mut data = mdat(1);
+		file.encode(&mut data).unwrap();
+		// mp4-atom writes a `url ` with a location without the flag, so set it: the flags end four
+		// bytes past the kind.
+		let flags = find(&data, 0, b"url ") + 7;
+		assert_eq!(data[flags], 0);
+		data[flags] = 1;
+		assert_eq!(index(data).unwrap().len(), 1);
 	}
 }
