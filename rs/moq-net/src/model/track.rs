@@ -1844,35 +1844,33 @@ impl TrackState {
 				first: Some(floor),
 			};
 		}
-		// The first group held from the floor, though past the end: the keys below it in range are
-		// the ones a reader is told of.
-		let next = (self.lookup.range(floor..))
+		let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+		let first = (self.lookup.range(keys))
 			.find(|(_, slot)| slot.is_walked())
 			.map(|(key, _)| *key);
-		let first = next.filter(|next| end.is_none_or(|end| *next < end));
-		let until = match (next, end) {
-			(Some(next), end) => end.map_or(next, |end| end.min(next)),
+		// The keys in range below the first group held, or below its end when a group was appended
+		// past it: the ones a reader is told of.
+		let until = match (first, end) {
+			(Some(first), _) => first,
+			(None, Some(end)) if self.max_key.is_some_and(|max| max >= end) => end,
 			(None, _) => return SourceStart::At { floor, first },
 		};
 		// What a reader from `reach` is told below that group. A time start reaching back past
 		// every group is told of every key from its time, whatever the source recorded there:
 		// answered below its time, it would name a group as containing the time that a reader
-		// then waits on, though none does. Otherwise, the drops recorded there and the keys
-		// nothing accounts for.
+		// then waits on, though none does. Otherwise, the first key that is not skipped: a drop,
+		// or a key nothing accounts for. Skips coalesce, so the run holding the floor ends there.
 		let from = reach.max(floor);
 		if from >= until || self.start != FeedStart::Unknown {
 			return SourceStart::At { floor, first };
 		}
-		if from > floor {
-			return SourceStart::Named(from);
-		}
-		let dropped = (self.drops.overlapping(&(from..until)))
-			.find(|(_, hole)| **hole != Hole::Skip)
-			.map(|(run, _)| run.start.max(from));
-		let missed = self.dropped.gaps(&(from..until)).next().map(|gap| gap.start);
-		match dropped.into_iter().chain(missed).min() {
-			Some(named) => SourceStart::Named(named),
-			None => SourceStart::At { floor, first },
+		let named = match from > floor {
+			true => from,
+			false => self.skip_end(from).unwrap_or(from),
+		};
+		match named < until {
+			true => SourceStart::Named(named),
+			false => SourceStart::At { floor, first },
 		}
 	}
 
