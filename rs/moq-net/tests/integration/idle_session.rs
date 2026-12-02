@@ -217,10 +217,18 @@ async fn probe_samples_leave_the_idle_send_estimate_cleared() {
 		// Server work for this session samples for PROBE.
 		let broadcast = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 		broadcast.announce().unwrap();
-		assert_eq!(probe.changed().await.unwrap(), Some(Rate::from_bps(2_000_000)), "{version}");
+		assert_eq!(
+			probe.changed().await.unwrap(),
+			Some(Rate::from_bps(2_000_000)),
+			"{version}"
+		);
 
 		let resumed = pair.server.send_bandwidth().unwrap();
-		assert_eq!(resumed.peek(), None, "{version}: a PROBE sample refilled the idle estimate");
+		assert_eq!(
+			resumed.peek(),
+			None,
+			"{version}: a PROBE sample refilled the idle estimate"
+		);
 	}
 }
 
