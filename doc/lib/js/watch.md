@@ -140,13 +140,20 @@ media without a `sync.clock`, and one whose clock is far off. A member that
 receives nothing yet, as before its catalog arrives, or is hidden by `visible`,
 neither holds the group back nor leaves it, unless its own target is already
 past the cap. Once frames arrive, it joins at the shared playhead if it has a
-`sync.clock` and fits within the cap, and plays alone otherwise. Members
+`sync.clock` and fits within the cap, and plays alone otherwise. The first
+frames of a tile that joins, is shown again, or whose publisher restarts are
+often the backlog of the group it joined, older than the live edge: until its
+arrivals settle (about 2 s), such a tile follows the playhead without moving it,
+showing its catch-up frames as they land, so one tile's backlog never stalls the
+wall. While a restarting tile receives nothing, the others play at their own
+pace. Members
 showing video, with a decoder that hasn't failed, place the playhead; one
 playing only audio follows it when it can and plays alone otherwise, and members
 playing audio place it only when none shows video. One with a `sync.clock`
 showing only captions follows it once another member has placed it. A member that dropped out comes back only once it fits with a tenth
-of its slack under the cap to spare, so one hovering at the cap doesn't flicker
-in and out. The group compares the members' `sync.clock`s with each other only,
+of its slack under the cap to spare, and, where coming back would move the
+others' delay, only once they keep that much too, so one hovering at the cap
+doesn't flicker in and out or drag the wall with it. The group compares the members' `sync.clock`s with each other only,
 never with the viewer's clock, so a viewer whose clock is off or steps changes
 nothing.
 
