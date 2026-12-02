@@ -7416,11 +7416,6 @@ impl TrackRun {
 				Some(resolved) => match asked.joins {
 					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
 					None if reaches && !resolved.floored => continue,
-					None if resolved.end.is_some_and(|end| end <= start)
-						&& self.track.reads_source(&kio::Waiter::noop()) =>
-					{
-						(resolved.start, resolved.end)
-					}
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
 					None if own
@@ -7432,6 +7427,12 @@ impl TrackRun {
 						) =>
 					{
 						(at, resolved.end)
+					}
+					// Never below a time start's time, which would name a group as containing it.
+					None if resolved.end.is_some_and(|end| end <= start)
+						&& self.track.reads_source(&kio::Waiter::noop()) =>
+					{
+						(asked.reach(&resolved), resolved.end)
 					}
 					None => (resolved.start.max(start), resolved.end),
 				},
@@ -11151,6 +11152,45 @@ mod serve_group_test {
 			sent.push(msg);
 		}
 		assert_eq!(starts(&sent), [(0, Some(3000)), (1, Some(1000)), (2, None), (3, None)]);
+	}
+
+	/// A time range ending before the first group held, or a relay's probe of one time, starts
+	/// at its time, never below it: a start at or before the time names the group containing it.
+	#[kio::test]
+	async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
+		use crate::track::Range;
+
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		write_group(&mut track, 10, 10);
+		write_group(&mut track, 11, 11);
+		let ranges = track::Subscription::default()
+			.with_ranges([
+				Range {
+					start: crate::track::Start::Time(5),
+					end: Some(8),
+					..Default::default()
+				},
+				Range {
+					start: crate::track::Start::Time(5),
+					end: Some(5),
+					..Default::default()
+				},
+			])
+			.with_max(Duration::from_secs(3600))
+			.ranges;
+		let subscriber = track.subscribe(track::Subscription::default().with_ranges(ranges.clone()));
+		let _finished = track.finish().unwrap();
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+		asked(&mut run, &ranges);
+		let _ = futures::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
+		assert_eq!(
+			starts(&responses(&mut writer, &log).await),
+			[(0, Some(5)), (1, Some(5))]
+		);
 	}
 
 	/// Every response a run loop's subscribe stream carried, once flushed.

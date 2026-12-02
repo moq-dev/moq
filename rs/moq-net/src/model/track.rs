@@ -1838,28 +1838,34 @@ impl TrackState {
 			return SourceStart::Empty;
 		}
 		let floor = spanned.map_or(start, |whole| whole.max(start));
-		let first = match self.fills_fetches() {
-			true => Some(floor),
-			false => {
-				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
-				self.lookup
-					.range(keys)
-					.find(|(_, slot)| slot.is_walked())
-					.map(|(key, _)| *key)
-			}
-		};
-		let Some(held) = first.filter(|first| *first > floor && self.start == FeedStart::Unknown) else {
-			return SourceStart::At { floor, first };
+		if self.fills_fetches() {
+			return SourceStart::At {
+				floor,
+				first: Some(floor),
+			};
+		}
+		// The first group held from the floor, though past the end: the keys below it in range are
+		// the ones a reader is told of.
+		let next = (self.lookup.range(floor..))
+			.find(|(_, slot)| slot.is_walked())
+			.map(|(key, _)| *key);
+		let first = next.filter(|next| end.is_none_or(|end| *next < end));
+		let until = match (next, end) {
+			(Some(next), end) => end.map_or(next, |end| end.min(next)),
+			(None, _) => return SourceStart::At { floor, first },
 		};
 		// What a reader from `reach` is told below that group: the drops recorded there, and the
 		// keys nothing accounts for. Never below `reach`: a time start reaching back past every
 		// group answered below its time would name a group as containing it that a reader then
 		// waits on, though none does.
 		let from = reach.max(floor);
-		let dropped = (self.drops.overlapping(&(from..held)))
+		if from >= until || self.start != FeedStart::Unknown {
+			return SourceStart::At { floor, first };
+		}
+		let dropped = (self.drops.overlapping(&(from..until)))
 			.find(|(_, hole)| **hole != Hole::Skip)
 			.map(|(run, _)| run.start.max(from));
-		let missed = self.dropped.gaps(&(from..held)).next().map(|gap| gap.start);
+		let missed = self.dropped.gaps(&(from..until)).next().map(|gap| gap.start);
 		match dropped.into_iter().chain(missed).min() {
 			Some(named) => SourceStart::Named(named),
 			None => SourceStart::At { floor, first },
