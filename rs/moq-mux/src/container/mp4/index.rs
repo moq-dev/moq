@@ -126,7 +126,7 @@ impl<R: Read + Seek> Reader<R> {
 					if size > fmp4::MAX_MOOV_BYTES {
 						return Err(Error::MoovTooLarge(size).into());
 					}
-					moov = Some(decode_moov(&read_range(&mut reader, atom.start..atom.end)?)?);
+					moov = Some(decode_moov(read_range(&mut reader, atom.start..atom.end)?)?);
 				}
 				// Decoded once the moov says which tracks they belong to, so only one is held.
 				mp4_atom::Moof::KIND => fragments.push(atom.start..atom.end),
@@ -136,10 +136,10 @@ impl<R: Read + Seek> Reader<R> {
 			}
 			position = atom.end;
 		}
-		let moov = moov.ok_or(Error::NoMoov)?;
+		let mut moov = moov.ok_or(Error::NoMoov)?;
 
 		let mut allowance = Allowance(len);
-		let (mut declared, skipped) = declare(&moov, &mut allowance, Some(&layout))?;
+		let (mut declared, skipped) = declare(&mut moov, &mut allowance, Some(&layout))?;
 		let trex = mp4_atom::Moov {
 			mvex: moov.atom.mvex.clone(),
 			..Default::default()
@@ -288,6 +288,11 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+	/// How many bytes the `mdat` payloads hold.
+	fn media_bytes(&self) -> u64 {
+		self.mdat.iter().map(|mdat| mdat.end - mdat.start).sum()
+	}
+
 	/// Where a sample of `size` bytes at `offset` ends, checked to lie within one `mdat` payload.
 	/// An empty sample may lie anywhere in the file.
 	fn check(&self, offset: u64, size: u32) -> Result<u64> {
@@ -317,9 +322,10 @@ pub(super) struct Moov {
 }
 
 /// Decode a `moov` box, header included, whose sample tables may be larger than the metadata a
-/// stream sends.
-pub(super) fn decode_moov(data: &[u8]) -> Result<Moov> {
-	let filtered = without_metadata(data)?;
+/// stream sends. The box is dropped once filtered, so no more than two copies are held at once.
+pub(super) fn decode_moov(data: Vec<u8>) -> Result<Moov> {
+	let filtered = without_metadata(&data)?;
+	drop(data);
 	metadata::check_unbounded(&filtered)?;
 	let atom = mp4_atom::Moov::decode(&mut filtered.as_slice()).map_err(Error::mp4)?;
 	let self_contained = self_contained(&filtered)?;
@@ -566,8 +572,8 @@ fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Resu
 	})
 }
 
-/// The audio and video tracks `moov` declares, with their sample tables checked against the
-/// file's `layout` when it is known, and the tracks it skips. Without a layout, as an import
+/// The audio and video tracks `moov` declares, with their sample tables, taken out of it, checked
+/// against the file's `layout` when it is known, and the tracks it skips. Without a layout, as an import
 /// streams the file, the tables are charged to `allowance` as [`Allowance`] describes.
 ///
 /// A track that is neither audio nor video, in a codec moq-mux doesn't carry, whose sample entry
@@ -575,7 +581,7 @@ fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Resu
 /// skipped, so one track can't refuse the file. A sample table that doesn't fit the file still
 /// fails it.
 pub(super) fn declare(
-	moov: &Moov,
+	moov: &mut Moov,
 	allowance: &mut Allowance,
 	layout: Option<&Layout>,
 ) -> Result<(Vec<Declared>, Vec<Skipped>)> {
@@ -585,7 +591,8 @@ pub(super) fn declare(
 	} = moov;
 	let mut tracks = Vec::new();
 	let mut skipped = Vec::new();
-	for (index, trak) in moov.trak.iter().enumerate() {
+	for index in 0..moov.trak.len() {
+		let trak = &moov.trak[index];
 		let id = trak.tkhd.track_id;
 		let handler = trak.mdia.hdlr.handler;
 		let video = match handler.as_ref() {
@@ -614,13 +621,14 @@ pub(super) fn declare(
 			}
 		};
 		let audio = matches!(config, Config::Audio(_));
-		let table = Table::new(&trak.mdia.minf.stbl, allowance, layout.is_none(), audio)?;
+		let defaults = sample::Defaults::from_moov(moov, id);
+		let table = Table::new(&mut moov.trak[index].mdia.minf.stbl, allowance, layout.is_none(), audio)?;
 		tracks.push(Declared {
 			id,
 			config,
 			timescale,
 			edit,
-			defaults: sample::Defaults::from_moov(moov, id),
+			defaults,
 			description: moov
 				.mvex
 				.iter()
@@ -774,26 +782,28 @@ pub(super) struct Table {
 }
 
 impl Table {
-	/// The tables of `stbl`, charged to `allowance`, every sample a keyframe for an `audio` track.
-	/// When `streamed`, only the samples a size table lists, or that are empty, are charged.
-	fn new(stbl: &mp4_atom::Stbl, allowance: &mut Allowance, streamed: bool, audio: bool) -> Result<Self> {
-		let count = match &stbl.stsz.samples {
+	/// The tables of `stbl`, taken out of it rather than copied, charged to `allowance`, every
+	/// sample a keyframe for an `audio` track. When `streamed`, only the samples a size table
+	/// lists, or that are empty, are charged.
+	fn new(stbl: &mut mp4_atom::Stbl, allowance: &mut Allowance, streamed: bool, audio: bool) -> Result<Self> {
+		let sizes = std::mem::take(&mut stbl.stsz).samples;
+		let count = match &sizes {
 			mp4_atom::StszSamples::Identical { count, .. } => *count,
 			mp4_atom::StszSamples::Different { sizes } => {
 				u32::try_from(sizes.len()).map_err(|_| Error::TooManyFileSamples(sizes.len() as u64))?
 			}
 		};
-		let charged = !matches!(&stbl.stsz.samples, mp4_atom::StszSamples::Identical { size, .. } if streamed && *size > 0);
+		let charged = !matches!(&sizes, mp4_atom::StszSamples::Identical { size, .. } if streamed && *size > 0);
 		if charged {
 			allowance.take(u64::from(count))?;
 		}
-		let chunks: Vec<u64> = match (&stbl.stco, &stbl.co64) {
+		let chunks: Vec<u64> = match (&stbl.stco, &mut stbl.co64) {
 			_ if count == 0 => Vec::new(),
 			(Some(stco), _) => stco.entries.iter().copied().map(u64::from).collect(),
-			(None, Some(co64)) => co64.entries.clone(),
+			(None, Some(co64)) => std::mem::take(&mut co64.entries),
 			(None, None) => return Err(Error::InvalidSampleTable("samples without chunk offsets").into()),
 		};
-		let stsc = &stbl.stsc.entries;
+		let stsc = std::mem::take(&mut stbl.stsc.entries);
 		if count > 0 {
 			if stsc
 				.iter()
@@ -805,7 +815,7 @@ impl Table {
 			}
 			let mut entry = 0;
 			let mapped: u64 = (0..chunks.len())
-				.map(|chunk| u64::from(samples_in_chunk(stsc, &mut entry, chunk)))
+				.map(|chunk| u64::from(samples_in_chunk(&stsc, &mut entry, chunk)))
 				.sum();
 			if mapped != u64::from(count) {
 				return Err(Error::InvalidSampleTable(match mapped < u64::from(count) {
@@ -819,7 +829,8 @@ impl Table {
 		// The decode time past the last sample, from the durations of the samples listed.
 		let mut left = u64::from(count);
 		let mut end = 0i128;
-		for entry in &stbl.stts.entries {
+		let stts = std::mem::take(&mut stbl.stts.entries);
+		for entry in &stts {
 			let samples = left.min(u64::from(entry.sample_count));
 			end += i128::from(samples) * i128::from(entry.sample_delta);
 			left -= samples;
@@ -830,12 +841,12 @@ impl Table {
 		let end = i64::try_from(end).map_err(|_| Error::PtsOverflow)?;
 
 		Ok(Self {
-			sizes: stbl.stsz.samples.clone(),
+			sizes,
 			chunks,
-			stsc: stsc.clone(),
-			stts: stbl.stts.entries.clone(),
-			ctts: stbl.ctts.iter().flat_map(|ctts| ctts.entries.iter().cloned()).collect(),
-			sync: stbl.stss.as_ref().map(|stss| stss.entries.clone()),
+			stsc,
+			stts,
+			ctts: stbl.ctts.take().map(|ctts| ctts.entries).unwrap_or_default(),
+			sync: stbl.stss.take().map(|stss| stss.entries),
 			audio,
 			charged,
 			count,
@@ -972,7 +983,11 @@ impl Declared {
 	fn present(mut self, layout: &Layout) -> Result<Track> {
 		let mut presenter = Presenter::new(self.edit);
 		let mut samples = Vec::new();
-		let listed = self.table.len() + self.samples.len();
+		// Reserved for no more samples than the media has bytes, so a table declaring more than the
+		// file holds reserves nothing for them before its walk fails. Empty samples, which hold no
+		// bytes, grow it past that.
+		let media = usize::try_from(layout.media_bytes()).unwrap_or(usize::MAX);
+		let listed = (self.table.len() + self.samples.len()).min(media);
 		samples
 			.try_reserve_exact(listed)
 			.map_err(|_| Error::TooManyFileSamples(listed as u64))?;
@@ -1893,7 +1908,7 @@ pub(super) mod tests {
 			data.extend_from_slice(&(8 * level).to_be_bytes());
 			data.extend_from_slice(b"trak");
 		}
-		assert!(decode_moov(&data).is_err());
+		assert!(decode_moov(data).is_err());
 	}
 
 	/// A track whose data reference points into another file is skipped.

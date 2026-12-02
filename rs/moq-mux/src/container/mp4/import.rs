@@ -350,7 +350,7 @@ impl<E: CatalogExt> Import<E> {
 						let (kind, start, held) = (*kind, *start, std::mem::take(held));
 						file.body = Body::default();
 						match kind {
-							mp4_atom::Moov::KIND => self.init(&held)?,
+							mp4_atom::Moov::KIND => self.init(held)?,
 							_ => self.fragment(start, &held)?,
 						}
 					}
@@ -385,8 +385,9 @@ impl<E: CatalogExt> Import<E> {
 	}
 
 	/// Read the `moov`, header included: declare its tracks and publish the media already held.
-	fn init(&mut self, data: &[u8]) -> Result<()> {
-		let moov = index::decode_moov(data)?;
+	fn init(&mut self, data: Vec<u8>) -> Result<()> {
+		let len = data.len() as u64;
+		let mut moov = index::decode_moov(data)?;
 		if moov.atom.trak.len() > fmp4::MAX_TRACKS {
 			return Err(Error::TooManyTracks(moov.atom.trak.len()).into());
 		}
@@ -395,8 +396,8 @@ impl<E: CatalogExt> Import<E> {
 		// The tables may list one sample no media byte bounds per byte of the moov past a small
 		// base: a sample costs its size table at least four bytes, unless every sample has the
 		// same size, and then only an empty one is charged.
-		let mut allowance = Allowance(data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
-		let (declared, skipped) = index::declare(&moov, &mut allowance, None)?;
+		let mut allowance = Allowance(len + fmp4::FRAGMENT_SAMPLE_BASE);
+		let (declared, skipped) = index::declare(&mut moov, &mut allowance, None)?;
 		// A file with nothing to publish says why its tracks were skipped.
 		if declared.is_empty()
 			&& let Some(skipped) = skipped.into_iter().next()
@@ -440,7 +441,7 @@ impl<E: CatalogExt> Import<E> {
 		let file = &mut self.file;
 		file.video = video;
 		file.allowance = allowance;
-		file.lookahead = usize::try_from(data.len() as u64 / 4 + fmp4::FRAGMENT_SAMPLE_BASE).unwrap_or(usize::MAX);
+		file.lookahead = usize::try_from(len / 4 + fmp4::FRAGMENT_SAMPLE_BASE).unwrap_or(usize::MAX);
 		file.trex = mp4_atom::Moov {
 			mvex: moov.atom.mvex,
 			..Default::default()
