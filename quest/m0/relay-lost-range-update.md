@@ -67,7 +67,7 @@ one poll, and the mock never drops bytes. The one setup that has shown it is the
 app's load test (`chains::chains`), 16 copies at once beside 40 busy loops, with each relay its own
 process.
 
-Next step: reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
+Next step, no longer cut-blocking (see the 2026-12-02 decision; the open claim decides whether to pursue it before the quest moves to m3): reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
 `1518f576f7` with the app's workaround reverted (it now starts a timed output's whole read
 30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
 beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
