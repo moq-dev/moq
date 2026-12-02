@@ -19,17 +19,13 @@ use crate::terminal::Terminal;
 /// encryption.
 pub struct Producer {
 	inner: moq_net::track::Producer,
-	keys: Arc<Keys>,
+	keys: Keys,
 	claim: Claim,
 }
 
 impl Producer {
 	pub(crate) fn new(inner: moq_net::track::Producer, keys: Keys, claim: Claim) -> Self {
-		Self {
-			inner,
-			keys: Arc::new(keys),
-			claim,
-		}
+		Self { inner, keys, claim }
 	}
 
 	/// The semantic track name.
@@ -103,9 +99,9 @@ impl fmt::Debug for Producer {
 /// A requested or reserved track its subscribers wait on until it is accepted.
 ///
 /// Yielded by [`broadcast::Requests::poll_requested_track`](crate::broadcast::Requests::poll_requested_track)
-/// or made by [`broadcast::Producer::reserve_track`](crate::broadcast::Producer::reserve_track),
-/// which claims its name up front. A requested name is claimed only once accepted, so a
-/// subscriber cannot make the publisher hold names it never serves. Accept it once its
+/// or made by [`broadcast::Producer::reserve_track`](crate::broadcast::Producer::reserve_track).
+/// Its name is claimed only once accepted, so a subscriber cannot make the publisher hold names
+/// it never serves. Accept it once its
 /// [`demand`](Self::demand) shows a subscriber, or up front. Dropping it without
 /// [`accept`](Self::accept) rejects the waiting subscribers.
 pub struct Request {

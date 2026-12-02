@@ -1,7 +1,8 @@
 //! The out-of-band broadcast credential and the derivations scoped to it alone.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -49,6 +50,10 @@ struct Inner {
 	// Retained only so it is zeroized with the credential; every derivation uses the PRK.
 	_secret: Secret,
 	prk: hkdf::Prk,
+	// The claims of every live producing generation, by broadcast and instance, so two
+	// generations of one scope never allocate the same ids. Weak: once the last one drops, the
+	// next rests on the instance's promise, as after a restart.
+	claims: Mutex<HashMap<(String, moq_net::Identity), Weak<generation::Claims>>>,
 }
 
 /// An immutable broadcast credential: cheap to clone, never serialized, redacted from `Debug`.
@@ -85,6 +90,7 @@ impl Credential {
 			kid: config.kid,
 			_secret: secret,
 			prk,
+			claims: Mutex::default(),
 		})))
 	}
 
@@ -114,16 +120,18 @@ impl Credential {
 		Ok(moq_net::Path::new(&URL_SAFE_NO_PAD.encode(material)).expect("a fixed-length path fits"))
 	}
 
-	/// A producing generation for the semantic broadcast name `broadcast`, whose clones share
-	/// track claims, under `instance`, or a fresh random one when `None`.
+	/// A producing generation for the semantic broadcast name `broadcast` under `instance`, or a
+	/// fresh random one when `None`. Every generation this credential produces for the same
+	/// broadcast and instance shares track claims while any of them is held.
 	///
 	/// Announce the route at [`Self::path`] with the generation's
-	/// [`instance`](generation::Producer::instance) as its identity. A stable instance must keep
-	/// the promise [`RouteOptions::with_identity`](moq_net::origin::RouteOptions::with_identity)
-	/// documents, group starts and datagram timestamps that never go back across restarts, since
-	/// a restart that goes back repeats nonces. A cloned process image (a `fork` without `exec`,
-	/// a restored snapshot or checkpoint) copies the generation's claims, and its copies would
-	/// allocate the same ids, so each must produce under a fresh instance before it encrypts.
+	/// [`instance`](generation::Producer::instance) as its identity
+	/// ([`RouteOptions::with_identity`](moq_net::origin::RouteOptions::with_identity)). A stable
+	/// instance promises that its group starts and its datagram timestamps never go back, across
+	/// restarts too, since each names a key and nonce: a restart that goes back repeats nonces.
+	/// A cloned process image (a `fork` without `exec`, a restored snapshot or checkpoint) copies
+	/// the generation's claims, and its copies would allocate the same ids, so each must produce
+	/// under a fresh instance before it encrypts.
 	///
 	/// # Errors
 	///
@@ -148,6 +156,19 @@ impl Credential {
 	/// session minted `instance`, which names no publisher.
 	pub fn consume(&self, broadcast: &str, instance: moq_net::Identity) -> Result<generation::Consumer> {
 		generation::Consumer::new(self.clone(), broadcast, instance)
+	}
+
+	/// The claims every live producing generation of `broadcast` under `instance` shares.
+	pub(crate) fn claims(&self, broadcast: &str, instance: &moq_net::Identity) -> Arc<generation::Claims> {
+		let mut live = self.0.claims.lock().expect("credential claims");
+		live.retain(|_, claims| claims.strong_count() > 0);
+		let scope = (broadcast.to_string(), instance.clone());
+		if let Some(claims) = live.get(&scope).and_then(Weak::upgrade) {
+			return claims;
+		}
+		let claims = Arc::new(generation::Claims::default());
+		live.insert(scope, Arc::downgrade(&claims));
+		claims
 	}
 
 	pub(crate) fn path_info(&self, broadcast: &str) -> Result<Vec<u8>> {

@@ -193,10 +193,12 @@ export class Consumer {
 			this.#check();
 			return { timestamp: frame.timestamp, payload };
 		} catch (err) {
-			// Every refusal means the frame did not come from the publisher as addressed.
+			// Every refusal means the frame did not come from the publisher as addressed. Every
+			// reader reports the first failure, which a sibling may have recorded mid-open.
 			if (err instanceof Failure) {
-				this.#reader.terminal.fail(err);
+				const first = this.#reader.terminal.fail(err);
 				this.#inner.close();
+				throw first;
 			}
 			throw err;
 		}

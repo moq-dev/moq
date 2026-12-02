@@ -113,7 +113,8 @@ Each publisher announces its instance as the route's {{moql}} Identity, which re
 The path carries no protection marker; a plaintext consumer simply fails to find a plaintext catalog.
 
 Instance and path are neither secret nor authenticated.
-A relay presenting another instance, including another broadcast's under the same credential, causes authentication failure, because the subscriber binds the semantic broadcast name it asked for.
+Content opens only under the generation that sealed it: a relay presenting content under another instance, including another broadcast's under the same credential, causes authentication failure, because the subscriber binds the semantic broadcast name it asked for and the instance it resolved.
+A relay can still present an older instance of the same broadcast together with that instance's authentic content, which opens: this profile authenticates origin, not freshness, so an application that needs freshness delivers the current instance over its own authenticated channel.
 Withholding a newer instance denies service, but cannot cause nonce reuse, because only the publisher chooses its encrypting instance.
 
 
@@ -255,6 +256,7 @@ Nonce uniqueness rests on the instance's promise that its group starts and datag
 Each key protects one group or at most `2^16` datagrams; a publisher that holds one group open indefinitely shares that group's key across all of its frames, so it SHOULD start new groups well within the AES-GCM limits of {{aeadlimits}}.
 Because timestamps are excluded from AAD, relays can shift or reorder authentic objects within receiver tolerance.
 Because group termination is not authenticated, a relay can truncate a group after any frame; applications MUST NOT rely on group completeness.
+Because the instance is not authenticated, a relay can replay an older instance of a broadcast with its authentic content ({{instance}}); applications MUST NOT treat a resolved instance as the publisher's current one unless they deliver it themselves.
 
 
 # IANA Considerations

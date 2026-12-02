@@ -147,7 +147,7 @@ fn scope(credential: &Credential, broadcast: &str, instance: &moq_net::Identity)
 
 /// Each semantic name's next unallocated id per domain, never released.
 #[derive(Default)]
-struct Claims {
+pub(crate) struct Claims {
 	groups: Mutex<HashMap<String, Claim>>,
 	datagrams: Mutex<HashMap<String, Claim>>,
 }
@@ -165,9 +165,10 @@ impl Claims {
 ///
 /// A claim holds a semantic name's high-water mark in one domain (a group start or a datagram
 /// timestamp), so a track created, reserved, served again, or wrapped again under the name
-/// resumes above every id its kind allocated before, on any broadcast of the generation. Claims
-/// grow with the semantic names the application produces, for as long as it holds the
-/// generation.
+/// resumes above every id its kind allocated before, on any broadcast of the generation. Every
+/// generation the credential produces for the same broadcast and instance shares them while any
+/// is held. Claims grow with the semantic names the application produces, for as long as it
+/// holds the generation.
 #[derive(Clone)]
 pub struct Producer {
 	consumer: Consumer,
@@ -182,10 +183,9 @@ impl fmt::Debug for Producer {
 
 impl Producer {
 	pub(crate) fn new(credential: Credential, broadcast: &str, instance: moq_net::Identity) -> Result<Self> {
-		Ok(Self {
-			consumer: Consumer::new(credential, broadcast, instance)?,
-			claims: Arc::default(),
-		})
+		let consumer = Consumer::new(credential, broadcast, instance)?;
+		let claims = consumer.credential().claims(broadcast, consumer.instance());
+		Ok(Self { consumer, claims })
 	}
 
 	/// The credential this generation derives from.

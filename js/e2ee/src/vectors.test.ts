@@ -16,6 +16,7 @@ import {
 	pathInfo,
 } from "./derive.ts";
 import { Failure } from "./failure.ts";
+import { keysOf } from "./generation-internal.ts";
 import { openNonce, sealNonce } from "./key.ts";
 import * as Limits from "./limits.ts";
 import { parse as parseProfile } from "./profile.ts";
@@ -163,7 +164,7 @@ test("derivation vectors", async () => {
 		const index = keyIndex(domain, group(row.group));
 		expect(index).toBe(group(row.index));
 		expect(hex(keyInfo(keyPrefix(generation.scope, semantic, domain), index))).toBe(String(row.key_info));
-		expect(hex(await generation.keys(semantic, domain).bytes(index))).toBe(String(row.key));
+		expect(hex(await keysOf(generation, semantic, domain).bytes(index))).toBe(String(row.key));
 	}
 });
 
@@ -188,7 +189,7 @@ async function payloadRow(row: Row) {
 	expect(name).toBe(String(row.physical_name) as typeof name);
 	const domain = row.domain as Domain;
 	const id = group(row.group);
-	const keys = generation.keys(semantic, domain);
+	const keys = keysOf(generation, semantic, domain);
 	expect(keyIndex(domain, id)).toBe(group(row.index));
 	expect(hex(await keys.bytes(keyIndex(domain, id)))).toBe(String(row.key));
 	const frame = row.frame as number;
@@ -226,7 +227,7 @@ test("negative vectors", async () => {
 				const semantic = String(row.semantic_name);
 				const domain = row.domain as Domain;
 				const id = group(row.group);
-				const keys = source.keys(semantic, domain);
+				const keys = keysOf(source, semantic, domain);
 				expect(hex(await keys.bytes(keyIndex(domain, id)))).toBe(String(row.key));
 				const payload = unhex(row.payload);
 				const frame = row.frame as number;

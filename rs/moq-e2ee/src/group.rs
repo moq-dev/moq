@@ -195,7 +195,7 @@ impl Consumer {
 				payload,
 			}))),
 			Err(err) => {
-				self.terminal.fail(err.clone());
+				let err = self.terminal.fail(err);
 				self.release();
 				Poll::Ready(Err(err))
 			}

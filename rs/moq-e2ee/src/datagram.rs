@@ -223,7 +223,10 @@ impl Consumer {
 	/// A net error.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
+		// A peer keeping rejects ready must not hold the task: yield every few passes.
+		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let Some(datagram) = ready!(self.inner.poll_recv(waiter)?) else {
 				return Poll::Ready(Ok(None));
 			};

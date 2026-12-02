@@ -19,6 +19,12 @@ import * as Track from "./track.ts";
 /** Bind a publisher's instance to a consuming generation. */
 export let makeConsumer: (credential: Credential, broadcast: string, instance: Identity.Valid) => Consumer;
 
+/**
+ * The payload keys of `semantic` in `domain` under `generation`. Package-private: a key seals
+ * under any nonce, so only the claims of a producing generation may reach one.
+ */
+export let keysOf: (generation: Consumer, semantic: string, domain: Domain) => Keys;
+
 /** A producing generation under `instance`. */
 export let makeProducer: (credential: Credential, broadcast: string, instance: Identity.Named) => Producer;
 
@@ -55,6 +61,7 @@ export class Consumer {
 
 	static {
 		makeConsumer = (credential, broadcast, instance) => new Consumer(credential, broadcast, instance);
+		keysOf = (generation, semantic, domain) => generation.#keys(semantic, domain);
 	}
 
 	/** The opaque physical track name for a semantic track name; rejects with {@link Failure} `identity` past 65535 bytes. */
@@ -64,22 +71,31 @@ export class Consumer {
 
 	/**
 	 * Decrypt a net subscription under the keys of `semantic`, whatever the track's wire name.
-	 * Throws {@link Failure} `identity` past 65535 bytes.
+	 * Throws {@link Failure} `identity` past 65535 bytes, closing `track`.
 	 */
 	consume(track: NetTrack.Subscriber, semantic: string): Track.Subscriber {
-		return Track.Subscriber.make(track, this.keys(semantic, GROUP));
+		return Track.Subscriber.make(track, this.#owned(track, semantic, GROUP));
 	}
 
 	/**
 	 * Decrypt a net datagram track under the datagram keys of `semantic`, whatever the track's
-	 * wire name. Throws {@link Failure} `identity` past 65535 bytes.
+	 * wire name. Throws {@link Failure} `identity` past 65535 bytes, closing `track`.
 	 */
 	consumeDatagrams(track: NetDatagram.Consumer, semantic: string): Datagram.Consumer {
-		return Datagram.Consumer.make(track, this.keys(semantic, DATAGRAM));
+		return Datagram.Consumer.make(track, this.#owned(track, semantic, DATAGRAM));
 	}
 
-	/** The payload keys of `semantic` in `domain`. @internal */
-	keys(semantic: string, domain: Domain): Keys {
+	// The keys for a track this generation took ownership of, closing it if they cannot exist.
+	#owned(track: { close(): void }, semantic: string, domain: Domain): Keys {
+		try {
+			return this.#keys(semantic, domain);
+		} catch (err) {
+			track.close();
+			throw err;
+		}
+	}
+
+	#keys(semantic: string, domain: Domain): Keys {
 		return new Keys(this.credential, this.#scope, semantic, domain);
 	}
 
@@ -97,7 +113,8 @@ export class Consumer {
 /**
  * A producing generation. Every producer of a semantic name under it shares that name's
  * group starts, and separately its datagram timestamps, so a re-created track resumes above
- * every identity written before and none repeats a nonce.
+ * every identity written before and none repeats a nonce. Every generation a credential
+ * produces for the same broadcast and instance shares them while any of them is held.
  */
 export class Producer {
 	/** The credential this generation derives from. */
@@ -108,15 +125,14 @@ export class Producer {
 	readonly instance: Identity.Named;
 
 	#consumer: Consumer;
-	// Keyed by semantic name. Never released: a released claim could restart a nonce.
-	#groups = new Map<string, Claim>();
-	#datagrams = new Map<string, Claim>();
+	#claims: Claims;
 
 	private constructor(credential: Credential, broadcast: string, instance: Identity.Named) {
 		this.#consumer = makeConsumer(credential, broadcast, instance);
 		this.credential = credential;
 		this.broadcast = broadcast;
 		this.instance = this.#consumer.instance;
+		this.#claims = shared(credential, broadcast, this.instance);
 	}
 
 	static {
@@ -151,30 +167,64 @@ export class Producer {
 	async produce(track: NetTrack.Producer, semantic: string): Promise<Track.Producer> {
 		const keys = this.#keys(track, semantic, GROUP);
 		const info = await track.info();
-		return Track.Producer.make(track, info, keys, claim(this.#groups, semantic));
+		return Track.Producer.make(track, info, keys, claim(this.#claims.groups, semantic));
 	}
 
 	/** Protect a net datagram track under the datagram keys of `semantic`, as {@link produce} does. */
 	async produceDatagrams(track: NetDatagram.Producer, semantic: string): Promise<Datagram.Producer> {
 		const keys = this.#keys(track, semantic, DATAGRAM);
 		const info = await track.info();
-		return Datagram.Producer.make(track, info, keys, claim(this.#datagrams, semantic));
+		return Datagram.Producer.make(track, info, keys, claim(this.#claims.datagrams, semantic));
 	}
 
 	/** How many names this generation claimed, across both domains. @internal */
 	get claims(): number {
-		return this.#groups.size + this.#datagrams.size;
+		return this.#claims.groups.size + this.#claims.datagrams.size;
 	}
 
 	#keys(track: { abort(error: Error): void }, semantic: string, domain: Domain): Keys {
 		try {
-			return this.#consumer.keys(semantic, domain);
+			return keysOf(this.#consumer, semantic, domain);
 		} catch (err) {
 			// Only a Failure is thrown.
 			track.abort(err as Failure);
 			throw err;
 		}
 	}
+}
+
+/** Each semantic name's next unallocated id per domain. Never released: a released claim could restart a nonce. */
+class Claims {
+	readonly groups = new Map<string, Claim>();
+	readonly datagrams = new Map<string, Claim>();
+}
+
+// The claims of every live producing generation, by credential, broadcast, and instance, so two
+// generations of one scope never allocate the same ids. Weak: once the last one is collected,
+// the next rests on the instance's promise, as after a restart.
+const LIVE = new WeakMap<Credential, Map<string, Map<string, WeakRef<Claims>>>>();
+
+function shared(credential: Credential, broadcast: string, instance: Identity.Named): Claims {
+	let broadcasts = LIVE.get(credential);
+	if (!broadcasts) {
+		broadcasts = new Map();
+		LIVE.set(credential, broadcasts);
+	}
+	for (const [name, instances] of broadcasts) {
+		for (const [key, ref] of instances) if (!ref.deref()) instances.delete(key);
+		if (instances.size === 0) broadcasts.delete(name);
+	}
+	let instances = broadcasts.get(broadcast);
+	if (!instances) {
+		instances = new Map();
+		broadcasts.set(broadcast, instances);
+	}
+	let claims = instances.get(instance)?.deref();
+	if (!claims) {
+		claims = new Claims();
+		instances.set(instance, new WeakRef(claims));
+	}
+	return claims;
 }
 
 function claim(claims: Map<string, Claim>, semantic: string): Claim {

@@ -55,18 +55,24 @@ impl Terminal {
 	}
 
 	/// End the subscriber with `err`, keeping the first failure: wake every parked read and
-	/// release publisher demand.
-	pub(crate) fn fail(&self, err: Error) {
+	/// release publisher demand. Returns the failure kept, so every reader reports the same one.
+	pub(crate) fn fail(&self, err: Error) -> Error {
 		// Write the failure before taking the subscription. A reader woken inline must
 		// observe it without waiting on this lock.
-		if let Ok(mut failure) = self.failure.write()
-			&& failure.is_none()
-		{
-			*failure = Some(err);
-		}
+		let kept = match self.failure.write() {
+			Ok(mut failure) => match &*failure {
+				Some(first) => first.clone(),
+				None => {
+					*failure = Some(err.clone());
+					err
+				}
+			},
+			Err(_) => self.failure().unwrap_or(err),
+		};
 		let mut slot = self.subscription.lock().expect("terminal");
 		slot.released = true;
 		slot.inner.take();
+		kept
 	}
 
 	/// Drop the subscription without failing, so held groups keep reading.

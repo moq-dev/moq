@@ -18,6 +18,7 @@ import { defined } from "./defined.test-util.ts";
 import { DATAGRAM, type Domain, GROUP } from "./derive.ts";
 import { Failure } from "./failure.ts";
 import type * as Generation from "./generation.ts";
+import { keysOf } from "./generation-internal.ts";
 import * as Group from "./group.ts";
 import * as E2EE from "./index.ts";
 import { Key, openNonce, sealNonce } from "./key.ts";
@@ -101,8 +102,7 @@ async function seal(
 ) {
 	const limit = domain === GROUP ? MAX_GROUPED_PAYLOAD : MAX_DATAGRAM_PAYLOAD;
 	const bytes = text(plaintext);
-	return generation
-		.keys(semantic, domain)
+	return keysOf(generation, semantic, domain)
 		.key(id)
 		.encrypt(sealNonce(id, frame, bytes.byteLength, limit), bytes);
 }
@@ -234,7 +234,7 @@ test("datagram roundtrip", async () => {
 // Each group seals under a key of its own, so a group's ciphertext does not open as another's.
 test("each group has its own key", async () => {
 	const generation = consume(credential().produce("meeting.hang"));
-	const keys = generation.keys("video", GROUP);
+	const keys = keysOf(generation, "video", GROUP);
 	expect(await keys.bytes(1n)).not.toEqual(await keys.bytes(2n));
 	const bytes = await seal(generation, "video", GROUP, 1n, 0, "same");
 	const iv = openNonce(1n, 0, bytes.byteLength, MAX_GROUPED_PAYLOAD);
@@ -243,7 +243,7 @@ test("each group has its own key", async () => {
 
 // One run of 2^16 datagram timestamps shares a key, and the next run takes another.
 test("datagram runs share a key", async () => {
-	const keys = consume(credential().produce("meeting.hang")).keys("audio", DATAGRAM);
+	const keys = keysOf(consume(credential().produce("meeting.hang")), "audio", DATAGRAM);
 	const run = 1n << BigInt(DATAGRAM_KEY_SHIFT);
 	expect(keys.key(0n).index).toBe(keys.key(run - 1n).index);
 	expect(keys.key(run).index).toBe(1n);
@@ -504,13 +504,9 @@ test("refusals before AEAD derive nothing", async () => {
 	expect(thrown(() => openNonce(0n, 2 ** 32, 32, MAX_GROUPED_PAYLOAD))).toBe("identity");
 	// Identity is checked before size, as in every core.
 	expect(thrown(() => sealNonce(2n ** 53n, 0, MAX_GROUPED_PAYLOAD, MAX_GROUPED_PAYLOAD))).toBe("identity");
-	expect(
-		thrown(() =>
-			consume(credential().produce("meeting.hang"))
-				.keys("video", GROUP)
-				.key(2n ** 53n),
-		),
-	).toBe("identity");
+	expect(thrown(() => keysOf(consume(credential().produce("meeting.hang")), "video", GROUP).key(2n ** 53n))).toBe(
+		"identity",
+	);
 });
 
 test("a grouped failure ends the track with its code", async () => {
@@ -1034,7 +1030,7 @@ test("a group read past the first frame opens at its transport index", async () 
 	const net = await subscribe(p.net).recvGroup();
 	if (!net) throw new Error("expected a net group");
 	expect(net.tryReadFrame()).toBeDefined();
-	const keys = p.consuming.keys(p.semantic, GROUP);
+	const keys = keysOf(p.consuming, p.semantic, GROUP);
 	const wrapped = Group.Consumer.make(net, { pump: new Pump(), keys, terminal: new Terminal(subscribe(p.net)) });
 	expect(await readText(wrapped)).toBe("one");
 });
@@ -1056,9 +1052,19 @@ test("credentials take fresh or stable instances and consumers bind them", async
 	const again = [cred.produce("meeting.hang", stable), cred.produce("meeting.hang", stable)];
 	expect(again[0].instance).toBe(stable);
 	expect(await again[0].name("video")).toBe(await again[1].name("video"));
-	expect(await consume(again[0]).keys("video", GROUP).bytes(9n)).toEqual(
-		await consume(again[1]).keys("video", GROUP).bytes(9n),
+	expect(await keysOf(consume(again[0]), "video", GROUP).bytes(9n)).toEqual(
+		await keysOf(consume(again[1]), "video", GROUP).bytes(9n),
 	);
+	// The two share claims, so neither can reuse a start the other wrote.
+	const video = await again[0].produce(netTrack(await again[0].name("video")), "video");
+	(await video.appendGroup({ timestamp: ms(5), payload: text("first") })).finish();
+	const reopened = await again[1].produce(netTrack(await again[1].name("video")), "video");
+	expect(await failure(reopened.appendGroup({ timestamp: ms(5), payload: text("second") }))).toBe("reuse");
+	(await reopened.appendGroup({ timestamp: ms(6), payload: text("second") })).finish();
+	// Another broadcast under the same instance has claims of its own.
+	const lobby = cred.produce("lobby.hang", stable);
+	const lobbyVideo = await lobby.produce(netTrack(await lobby.name("video")), "video");
+	(await lobbyVideo.appendGroup({ timestamp: ms(5), payload: text("lobby") })).finish();
 
 	// A session-minted identity names the announcement, not the publisher.
 	expect(thrown(() => cred.consume("meeting.hang", mint("4f1c9a2e")))).toBe("identity");

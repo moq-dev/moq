@@ -976,6 +976,30 @@ fn a_stable_instance_derives_the_same_names_and_keys() {
 		key_bytes(&consume(&first), "video", Domain::Group, 9),
 		key_bytes(&consume(&second), "video", Domain::Group, 9)
 	);
+	// The two share claims, so neither can reuse a start the other wrote.
+	let video = first
+		.produce(net_track(first.name("video").unwrap().as_str()), "video")
+		.unwrap();
+	video.append_group(frame(5, b"first")).unwrap();
+	let again = second
+		.produce(net_track(second.name("video").unwrap().as_str()), "video")
+		.unwrap();
+	assert_eq!(
+		again
+			.append_group(frame(5, b"second"))
+			.map(|_| ())
+			.unwrap_err()
+			.to_string(),
+		"reuse"
+	);
+	again.append_group(frame(6, b"second")).unwrap();
+	// Another broadcast under the same instance has keys and claims of its own.
+	let lobby = credential.produce("lobby.hang", instance.clone()).unwrap();
+	let lobby_video = lobby
+		.produce(net_track(lobby.name("video").unwrap().as_str()), "video")
+		.unwrap();
+	lobby_video.append_group(frame(5, b"lobby")).unwrap();
+
 	// A fresh instance per producer when none is named.
 	let a = credential.produce("meeting.hang", None).unwrap();
 	let b = credential.produce("meeting.hang", None).unwrap();
@@ -1540,6 +1564,35 @@ fn bad_datagrams_are_dropped_and_counted() {
 	assert_eq!(&recv_datagram(&mut pair.consumer).payload[..], b"one");
 	assert_eq!(&recv_datagram(&mut pair.consumer).payload[..], b"five");
 	assert_eq!(pair.consumer.rejected(), 5);
+}
+
+/// A queue of rejects yields the task between passes rather than holding it.
+#[test]
+fn rejected_datagrams_yield_the_task() {
+	let mut pair = datagram_pair("audio");
+	// Within moq-net's buffer, so every one reaches the reader.
+	for timestamp in 1..=60 {
+		pair.inject(ms(timestamp), vec![0u8; 32]);
+	}
+	pair.write(61, b"real").unwrap();
+
+	let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+	let waiter = kio::Waiter::new(Waker::from(flag.clone()));
+	let mut yields = 0;
+	let datagram = loop {
+		match pair.consumer.poll_recv(&waiter) {
+			Poll::Ready(Ok(Some(datagram))) => break datagram,
+			Poll::Pending => {
+				// A yield wakes the task itself, so it is polled again.
+				assert!(flag.0.swap(false, Ordering::SeqCst));
+				yields += 1;
+			}
+			other => panic!("expected a datagram, got {other:?}"),
+		}
+	};
+	assert_eq!(&datagram.payload[..], b"real");
+	assert!(yields > 0);
+	assert_eq!(pair.consumer.rejected(), 60);
 }
 
 #[test]

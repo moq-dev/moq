@@ -252,8 +252,11 @@ which derive the track names and keys; every group, and every run of datagrams,
 has a key of its own. A publisher takes a fresh random identity per run, or its
 own stable one only if its group starts and datagram timestamps never go back
 under it: a replica or a restored snapshot sharing an identity repeats AES-GCM
-nonces. The broadcast path is an opaque name derived from the credential and a
-semantic name such as `foo.hang`; it carries no format marker. `moq-e2ee` is
+nonces. A subscriber binds the identity of the route it resolves; a session
+older than moq-lite-07, or on MoQ Transport, carries none, so the application
+delivers the publisher's identity alongside the credential. The broadcast path
+is an opaque name derived from the credential and a semantic name such as
+`foo.hang`; it carries no format marker. `moq-e2ee` is
 the Rust implementation and `@moq/e2ee` the JavaScript one. Relays need no
 configuration to carry it.
 

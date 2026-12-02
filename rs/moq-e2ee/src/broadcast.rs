@@ -71,8 +71,8 @@ impl Producer {
 		let Some(request) = self.inner.reserve_track(name.as_str()) else {
 			return Ok(None);
 		};
-		match self.generation.claim(semantic, Domain::Group) {
-			Ok((keys, _)) => Ok(Some(track::Request::new(request, self.generation.clone(), keys))),
+		match self.generation.keys(semantic, Domain::Group) {
+			Ok(keys) => Ok(Some(track::Request::new(request, self.generation.clone(), keys))),
 			Err(err) => {
 				request.reject(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				Err(err)
