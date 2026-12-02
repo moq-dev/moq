@@ -161,7 +161,7 @@ fn webtransport_echo_end_to_end() {
 			);
 			assert_eq!(request.protocols, [PROTO.to_string()]);
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			assert_eq!(session.protocol(), Some(PROTO), "negotiated subprotocol");
@@ -228,7 +228,7 @@ fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			kio::wait(|waiter| session.poll_closed(waiter)).await;
@@ -264,7 +264,7 @@ fn a_clean_finish_closes_a_stream() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut recv = kio::wait(|waiter| session.poll_accept_uni(waiter))
@@ -314,7 +314,7 @@ fn an_offset_stays_acknowledged_through_a_reset() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut send = kio::wait(|waiter| session.poll_open_uni(waiter, Default::default()))
@@ -389,7 +389,7 @@ fn an_open_waits_only_for_stream_credit() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut first = kio::wait(|waiter| session.poll_open_uni(waiter, Default::default()))
@@ -458,7 +458,7 @@ fn a_stray_datagram_is_dropped() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let datagram = within(
@@ -505,7 +505,7 @@ fn an_unread_lease_holds_the_close_watch_off() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 			let mut recv = kio::wait(|waiter| session.poll_accept_uni(waiter))
@@ -631,7 +631,7 @@ fn lite_session_over_webtransport() {
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			// The WebTransport equivalent of ALPN: pick the moq version.
 			let protocol = request.protocols.iter().find(|p| *p == PROTO).cloned();
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web_transport_proto::ConnectResponse::new(http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}
@@ -727,7 +727,7 @@ fn an_abandoned_handshake_closes_the_connection() {
 			let watch = conn.clone();
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let err = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol("never-offered"))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol("never-offered"))
 				.await
 				.expect_err("a subprotocol the peer did not offer");
 			assert!(
@@ -797,9 +797,7 @@ fn a_rejection_reaches_the_peer() {
 	assert!(
 		matches!(
 			&err,
-			moq_tokio::quic::web::Error::Handshake(moq_tokio::quic::web::HandshakeError::Connect(
-				web_transport_proto::ConnectError::WrongStatus(Some(status))
-			)) if *status == http::StatusCode::NOT_FOUND
+			moq_tokio::quic::web::Error::Handshake(moq_tokio::quic::web::HandshakeError::Status(404))
 		),
 		"got {err:?}"
 	);
@@ -889,7 +887,7 @@ fn a_dropped_stream_carries_a_webtransport_code() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 
@@ -973,7 +971,7 @@ fn a_reset_stream_keeps_its_header() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 
@@ -1049,7 +1047,7 @@ fn a_stream_reset_before_its_header_fits_never_reaches_the_session() {
 			let conn = endpoint.accept().await.expect("accept");
 			let request = quic::web::Request::accept(conn).await.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(PROTO))
+				.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
 				.await
 				.expect("respond");
 

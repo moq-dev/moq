@@ -20,4 +20,4 @@ Public API: additive (`MoqMetaGroup::index`, `meta::Group::end`). Wire: none.
 
 ## Related
 
-- [Upgrade moq_hls::Server with metadata indexing, idle eviction, scoping hooks, cold-edge lookup, and transmux coalescing](/quest/m3/hls-server-lifecycle.md) - primary consumer of `meta::Group::end()`
+- [HLS metadata indexing](/quest/m3/hls-metadata-indexing.md) - primary consumer of `meta::Group::end()`

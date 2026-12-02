@@ -20,6 +20,8 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ m0, blocks the 0.22.0 cut (reje
 
 Decided 2026-11-30 (maintainer, /quest-run): ✅ land moq-dev/moq#10051's regression tests now, keep this quest in m0 blocking 0.22.0, and reproduce the hang next in the downstream app's load test, where it was seen, with trace (rejected: m3 to unblock 0.22.0; continuing the search inside moq)
 
+Decided 2026-12-02 (maintainer, /quest-run, [moq-dev/moq#10180](https://github.com/moq-dev/moq/pull/10180)): ✅ no longer blocks the 0.22.0 cut, superseding the two decisions above; move this quest to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that claim fixes it (`quest mv` refuses a claimed quest). The regression tests stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
+
 Evidence:
 [moq-dev/moq#9961 (comment)](https://github.com/moq-dev/moq/pull/9961#issuecomment-7291663550).
 A downstream load test hung 24 of 192 runs at `1518f576f7`, and still 30 of 192 with #9961
@@ -105,7 +107,7 @@ middle relay's route switch (moq-dev/moq#10176):
   around the holder's subscribe, over 20 ms links. Some condition of the real run is still
   missing.
 
-Next step: rerun the recipe with tracing at each early return of `Reader::backfill` and
+Next step, no longer cut-blocking (see the 2026-12-02 decision; the open claim decides whether to pursue it before the quest moves to m3): rerun the recipe with tracing at each early return of `Reader::backfill` and
 `Reader::backfill_gaps` (the reader's resume point, its delivered runs, and `lowered`) until a
 failure says which return drops the backfill. That build ran 131 runs without a failure: the
 switch has to land while the holder's copy opens, so look for ways to widen that window, such

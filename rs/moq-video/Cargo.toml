@@ -134,6 +134,9 @@ openh264 = { version = "0.9.8", optional = true }
 # features it needs; cargo unifies this on the same version it depends on, so the
 # raw API types stay identical.
 openh264-sys2 = { version = "0.9.8", default-features = false, optional = true }
+# Keeps `decode::Consumer` `Sync` around a `!Sync` reader it reaches only through `&mut self`.
+# Already in the workspace graph via axum, reqwest, and tower.
+sync_wrapper = "1.0.2"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing = { workspace = true }

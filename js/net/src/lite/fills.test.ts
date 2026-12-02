@@ -5,7 +5,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { StreamCode, StreamError } from "../error.ts";
+import { NotFound, StreamCode, StreamError } from "../error.ts";
 import { hooks, type Run } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import { manual } from "../mock.ts";
@@ -13,7 +13,7 @@ import { withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timestamp } from "../time.ts";
 import type { FillGroups, Producer } from "../track.ts";
-import { dropped, passing, RangeFills, type RecoveryHandle, type Refused, Stall } from "./fills.ts";
+import { dropped, passing, RangeFills, type RecoveryHandle, type Refused, Stall, scoped, stale } from "./fills.ts";
 import { Version } from "./version.ts";
 
 const enc = new TextEncoder();
@@ -167,7 +167,7 @@ test("range fills: a stale drop of asked groups is recovered once, on a subscrip
 	fills.push(peer.fill);
 	fills.poll(tail, true);
 
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	expect(opened.map((entry) => entry.groups)).toEqual([{ start: 1n, end: 3n }]);
 	// With the fill's priority. The recovered run leaves the subscription, though the rest of the
@@ -182,7 +182,7 @@ test("range fills: a stale drop of asked groups is recovered once, on a subscrip
 	opened[0]?.finish([]);
 	await yieldNow();
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	expect(opened.length).toBe(1);
 	expect(peer.fill.wanted()).toBe(0n);
@@ -190,6 +190,25 @@ test("range fills: a stale drop of asked groups is recovered once, on a subscrip
 	fills.poll(tail, true);
 	// Refused for this fill, which moves on past them.
 	expect(peer.fill.wanted()).toBe(3n);
+
+	fills.close();
+	peer.close();
+});
+
+// A lite-07 drop is the subscription's alone, so an asked group is recovered as a stale one is;
+// a passing refusal, such as a skip's, is answered at once.
+test("range fills: a lite-07 drop of asked groups is recovered, and a passing refusal is not", async () => {
+	const peer = await missing();
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail();
+	fills.push(peer.fill);
+	fills.poll(tail, true);
+
+	fills.refuse(1n, 2n, scoped(new NotFound("group 1")));
+	fills.refuse(2n, 3n, passing(new NotFound("group 2")));
+	fills.poll(tail, true);
+	expect(opened.map((entry) => entry.groups)).toEqual([{ start: 1n, end: 2n }]);
 
 	fills.close();
 	peer.close();
@@ -204,7 +223,7 @@ test("range fills: the last recovery finishing reports the fills empty", async (
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	const recovery = opened[0];
 	if (!recovery) throw new Error("no recovery");
@@ -239,7 +258,7 @@ test("range fills: a recovery's refusals stand until the fill reaches them", asy
 	fills.push(peer.fill);
 	fills.poll(tail, true);
 	tail.account(1n, 3n);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	opened[0]?.finish([{ start: 1n, end: 3n, refusal: dropped(new StreamError(StreamCode.NotFound)) }]);
 	await yieldNow();
@@ -280,7 +299,7 @@ test("range fills: a lost wait releases what it listened to", async () => {
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 
 	// Count the change listeners every signal still holds.
@@ -433,7 +452,7 @@ test("range fills: a passing refusal ends with the fills it answered", async () 
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	opened[0]?.finish([{ start: 1n, end: 3n, refusal: passing(new StreamError(StreamCode.Cancel)) }]);
 	await yieldNow();
@@ -481,7 +500,7 @@ test("range fills: a recovery's refusal answers before it is over", async () => 
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	defined(peer.fill.accept(0n)).finish();
 	fills.poll(tail, true);
@@ -507,7 +526,7 @@ test("range fills: a recovery's refusal is taken once", async () => {
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	const recovery = opened[0];
 	if (!recovery) throw new Error("no recovery");
@@ -561,7 +580,7 @@ test("range fills: an older recovery ending keeps a newer one's coverage", async
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	const older = opened[0];
 	if (!older) throw new Error("no recovery");
@@ -623,9 +642,9 @@ test("range fills: a stale drop repeated during its recovery waits on it", async
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	defined(peer.fill.accept(0n)).finish();
 	fills.poll(tail, true);
@@ -644,7 +663,7 @@ test("range fills: a recovery's stream ending wakes the fills", async () => {
 	const tail = new Tail();
 	fills.push(peer.fill);
 	fills.poll(tail, true);
-	fills.refuse(1n, 3n, new StreamError(StreamCode.Old));
+	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
 	const recovery = opened[0];
 	if (!recovery) throw new Error("no recovery");

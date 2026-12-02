@@ -208,7 +208,8 @@ pub enum StreamError {
 
 	/// The publisher declared that no group will ever exist at these starts.
 	///
-	/// Sent in `SUBSCRIBE_DROP` on lite-07: final, cacheable emptiness that ends no reader.
+	/// A Group Stream reset code. On lite-07 `SUBSCRIBE_SKIP`, which carries no code, declares the
+	/// same verdict: final, cacheable emptiness that ends no reader.
 	#[error("skipped")]
 	Skip,
 

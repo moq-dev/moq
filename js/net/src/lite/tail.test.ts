@@ -20,6 +20,7 @@ import {
 	SubscribeDrop,
 	SubscribeEnd,
 	type SubscribeResponse,
+	SubscribeSkip,
 	SubscribeStart,
 	SubscribeUpdate,
 } from "./subscribe.ts";
@@ -296,8 +297,13 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await respond({ start: answer(version, 0n) });
 		// Lite-07 settles the group for readers only with a skip: any other drop is the
 		// subscription's alone, so a reader would ask a fill for it.
-		const code = version === Version.DRAFT_07 ? StreamCode.Skip : 0;
-		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n, error: code }) });
+		const start = 0n;
+		const end = 1n;
+		await respond(
+			version === Version.DRAFT_07
+				? { skip: new SubscribeSkip({ start, end }) }
+				: { drop: new SubscribeDrop({ start, end }) },
+		);
 		const group = groupStream(subscriber, 1n);
 		group.write("1.0");
 		group.finish();
@@ -319,7 +325,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		const group = await reader.recvGroup();
 		expect(await group?.readString()).toBe("0.0");
 
-		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n, error: 70 }) });
+		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n }) });
 		const err = await group?.readString().then(
 			() => undefined,
 			(err: unknown) => err,
@@ -471,7 +477,7 @@ test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {
 		await group.handled;
 	}
 	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n, error: StreamCode.Skip }) });
+	await respond({ skip: new SubscribeSkip({ start: 1n, end: 2n }) });
 	await fin();
 
 	expect((await reader.recvGroup())?.start).toBe(2n);
@@ -485,7 +491,7 @@ test("lite-07 settles a dropped range without grace", async () => {
 	const { reader, respond, fin } = await subscribed(Version.DRAFT_07, Duration.millis(60_000));
 	await respond({ start: answer(Version.DRAFT_07, 0n) });
 	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 0n, end: 3n, error: 0 }) });
+	await respond({ drop: new SubscribeDrop({ start: 0n, end: 3n }) });
 	await fin();
 
 	expect(await settlesWithin(reader.recvGroup(), clock, Duration.millis(1000))).toBe(true);
@@ -524,7 +530,7 @@ test("lite-07 FIN waits for the skipped and reset final range to settle", async 
 	const last = groupStream(subscriber, 2n);
 	last.write("tail");
 	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n, error: 0 }) });
+	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
 	await fin();
 	let finished = false;
 	const ack = subscriberFin().then(() => {
