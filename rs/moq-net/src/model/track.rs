@@ -4386,28 +4386,31 @@ impl TrackState {
 	/// why it's reachable from the account, so a track that only appends frames to
 	/// open groups still pays.
 	pub(super) fn charge_debt(&mut self) {
-		self.charge(false);
+		let written = self.cache.take_written();
+		let pool = self.cache.pool().clone();
+		// Held heads go first: they are a failed copy's frames that no track can evict.
+		pool.reclaim_held();
+		self.pay_written(&pool, written);
 	}
 
 	/// [`Self::charge_debt`] for the records a peer's drops left in this track's arrivals and
-	/// lost groups: those are shed before the pool-wide reclaim, so a flood of drops pays with
-	/// its own records and not with another broadcast's held heads.
+	/// lost groups: the track pays with its own content and records first, and the pool-wide
+	/// held-head reclaim only runs for what that leaves, so a flood of drops never costs
+	/// another broadcast a held head the track could have paid for itself.
 	fn charge_dropped(&mut self) {
-		self.charge(true);
-	}
-
-	/// Accrue and pay the debt, shedding this track's own arrivals and lost groups ahead of the
-	/// pool-wide held-head reclaim when `own_records_first`.
-	fn charge(&mut self, own_records_first: bool) {
 		let written = self.cache.take_written();
 		let pool = self.cache.pool().clone();
-		if !own_records_first {
-			// Held heads go first: they are a failed copy's frames that no track can evict.
+		self.pay_written(&pool, written);
+		if self.debt > 0 {
 			pool.reclaim_held();
 		}
+	}
+
+	/// Accrue the debt `written` bytes owe and pay what one write may.
+	fn pay_written(&mut self, pool: &cache::Pool, written: u64) {
 		match pool.accrue(written) {
 			Some(mut accrued) => {
-				if self.oldest_is_stale(&pool) {
+				if self.oldest_is_stale(pool) {
 					accrued = accrued.saturating_mul(2);
 				}
 				// What the pool doesn't spare bounds what eviction could ever free, keeping a
@@ -4415,16 +4418,8 @@ impl TrackState {
 				self.debt = self.debt.saturating_add(accrued).min(pool.reclaimable());
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
-				let mut cap = written.saturating_mul(2);
-				if own_records_first {
-					let mut paid = self.shed_arrivals(cap);
-					paid = paid.saturating_add(self.shed_lost(cap - paid.min(cap)));
-					cap -= paid.min(cap);
-					if self.debt > 0 {
-						pool.reclaim_held();
-					}
-				}
-				self.pay_debt(&pool, cap);
+				let cap = written.saturating_mul(2);
+				self.pay_debt(pool, cap);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
@@ -33323,6 +33318,8 @@ mod test {
 
 			// Another broadcast's cached group and a failed copy's held head, both under capacity.
 			let mut other = Producer::new(broadcast.clone(), "other", Info::timed());
+			// Two groups, so the first is an evictable one and not the live edge.
+			finished_group(&mut other, 1_000);
 			finished_group(&mut other, 1_000);
 			let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
 			let mut group = failed.append_next().unwrap();
