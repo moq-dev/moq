@@ -51,8 +51,8 @@ Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backf
 | `rs/moq-net/src/model/front.rs` failover and its unroutable end, `Action::Reroute` | `Switch`, `FrontFail` |
 | `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
-| `rs/moq-net/src/model/front.rs` `Action::Forget`; `rs/moq-net/src/model/track.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads` |
-| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Standby::report`, `Standby::settle`; `rs/moq-net/src/model/track.rs` `Consumer::owed_from`, `TrackState::owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
+| `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
+| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track.rs` `Consumer::owed_from`, `TrackState::owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
 | `rs/moq-net/tests/integration/route_health.rs` `Stall` | `Stall`, `Flows`, `Stuck` |
 
 ## Not covered
