@@ -36,8 +36,9 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 
 Instructions counts its range from its newest tested run, usually a few landings ([the release count](/quest/m3/landing-counts/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
 
-Caching:
+Caching and dependency decoupling:
 
+- FFI consumer decoupling (folded 2026-12-02 from [moq-dev/moq#10257](https://github.com/moq-dev/moq/issues/10257), maintainer `/quest-import`): trace which artifacts each downstream FFI consumer actually downloads and remove whole-matrix waits. Specifically, let `.github/workflows/release-ffi.yml`'s `bindings` job start as soon as `x86_64-unknown-linux-gnu` finishes (~14 min instead of waiting ~87 min for the full Apple matrix), and let `.github/workflows/nightly.yml` / `release-checks.yml`'s `release-c` and `release-cpp` jobs start as soon as their target's native input passes the installed-consumer check in `.github/workflows/release-shared-ffi.yml` instead of waiting for every unrelated language leg, keeping validation evidence attached to the artifacts.
 - `mbx`: the self-hosted shards and every dry-run build read and write it. The publish wrappers keep compiling shipped binaries from source without `mbx`, as `release-ffi.yml`'s comment requires; only the release checks' dry-run builds read it, through an input of the shared build workflow that the publish wrapper leaves off.
 - Quest's task-result cache: a shard whose inputs match a cached passing result reports it without rerunning, so a candidate whose tree matches one already checked (a promotion right after a batch, or a rerun) costs little. A tag on a commit the `release` queue already checked does not rerun the checks at all: its publish wrapper reads the queue's evidence ([release checks](/quest/m0/release-checks.md)).
 - Nix: the dev shell comes from `nix.moq.dev` ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)). A release check that misses it builds the shell once per runner and keeps it in the host's store.
@@ -56,6 +57,7 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10164](https://github.com/moq-dev/moq/issues/10164)
+- [#10257](https://github.com/moq-dev/moq/issues/10257)
 
 ## Related
 
