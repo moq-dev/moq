@@ -143,7 +143,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -167,7 +166,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -200,10 +198,6 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
-	export interface KeepAlive {
-		hard: Clock.Duration;
-		soft: Clock.Duration;
-	}
 	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
@@ -215,7 +209,6 @@ export namespace Connection {
 		cost?: Origin.Cost;
 		enabled?: boolean | Signals.Signal<boolean>;
 		goaway?: Connection.Handover;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
@@ -591,6 +584,7 @@ export namespace Origin {
 	export interface RouteInfo {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
+		readonly draining: boolean;
 		readonly identity?: Identity.Valid;
 	}
 	export interface RouteOptions {

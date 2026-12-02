@@ -498,6 +498,7 @@ meter::-webkit-meter-optimum-value {
 	font-size: 10px;
 	color: var(--muted);
 }
+/* biome-ignore lint/style/noDescendingSpecificity: Existing rule order is intentional; newly flagged by Biome 2.6.9. */
 summary {
 	cursor: pointer;
 }
@@ -683,6 +684,7 @@ kbd {
 	font-variant-numeric: tabular-nums;
 	letter-spacing: -2px;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: Existing rule order is intentional; newly flagged by Biome 2.6.9. */
 .speed > span {
 	font-size: 11px;
 	color: #ddd;
@@ -762,6 +764,7 @@ kbd {
 	.speed-value {
 		font-size: 38px;
 	}
+	/* biome-ignore lint/style/noDescendingSpecificity: Existing rule order is intentional; newly flagged by Biome 2.6.9. */
 	.speed > span {
 		font-size: 8px;
 	}

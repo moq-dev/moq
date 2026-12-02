@@ -1685,16 +1685,18 @@ pub struct moq_client_config {
 	/// Whether `backoff_timeout_us` is present.
 	pub has_backoff_timeout: bool,
 
-	/// QUIC transport tuning, all ignored by the WebSocket fallback.
+	/// QUIC transport tuning. The WebSocket fallback takes only the stream cap, idle
+	/// timeout, and PING interval.
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is present.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds.
+	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
+	/// WebSocket fallback.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
 	/// The QUIC PING interval in microseconds; zero or absent derives it from
-	/// the idle timeout both ends negotiate, so the defaults leave it absent.
+	/// the effective idle timeout, so the defaults leave it absent.
 	pub quic_ping_interval_us: u64,
 	/// Whether `quic_ping_interval_us` is present.
 	pub has_quic_ping_interval: bool,
@@ -1753,7 +1755,9 @@ pub struct moq_client_config {
 /// ones that go stale when a default is retuned. The knobs whose default depends
 /// on the backend (GSO, path MTU discovery, congestion control, the TLS root
 /// store) come back with their `has_*` flag false, since there is no single value
-/// to report.
+/// to report. `quic_idle_timeout_us` reports QUIC's 10 s; set, it also governs the
+/// WebSocket fallback, whose own default is 30 s, so pass back only what the user
+/// changed.
 ///
 /// Returned by value because there is nothing to fail: no handle to look up and
 /// no pointer to reject. Prefer a zeroed struct when you only mean to set a knob
@@ -2040,7 +2044,8 @@ pub struct moq_server_config {
 	pub quic_max_streams: u64,
 	/// Whether `quic_max_streams` is set.
 	pub has_quic_max_streams: bool,
-	/// The QUIC idle timeout in microseconds.
+	/// The QUIC idle timeout in microseconds; absent uses 10s, or 30s on the
+	/// WebSocket fallback.
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,

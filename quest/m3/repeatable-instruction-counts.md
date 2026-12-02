@@ -2,7 +2,7 @@
 
 ## Goal
 
-Each benchmark `just rs instructions` counts gives the same count for the same code, run after run, at any host load, and in any checkout, so a Kixel Quest bisect step or a local `compare` reports only real changes.
+Each benchmark `just rs instructions` counts gives the same count for the same code, run after run, at any host load, and in any checkout, so a Nightly batch's or release check's count ([landing-counts](/quest/m3/landing-counts/README.md)) or a local `compare` reports only real changes.
 A bench whose count cannot be made repeatable leaves `sh/rs/instructions.sh`'s selection, with the reason in its comment; Nightly keeps timing it.
 
 ## Plan

@@ -279,17 +279,6 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_DROP's Error Code is a stream error code, ending a dropped group's
-	/// reader as a reset keeping its header would. Added in lite-07; earlier versions carry
-	/// an application-specific code there.
-	#[cfg(feature = "async")]
-	pub(crate) fn has_drop_code(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
 	/// Whether a publisher over a transport with RESET_STREAM_AT resets an opened Group Stream
 	/// reliably, still delivering its GROUP header, which then accounts for the group, so no
 	/// SUBSCRIBE_DROP names it. Added in lite-07; earlier versions, and any transport without
@@ -311,18 +300,9 @@ impl Version {
 		)
 	}
 
-	/// Whether an `OLD` SUBSCRIBE_DROP carries the `Max Age` its groups were judged stale
-	/// under. Added in lite-07; before it a subscriber can't tell which reader a stale drop
-	/// settles.
-	pub(crate) fn has_judged_drop(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
-	/// Whether SUBSCRIBE_DROP distinguishes keys declared never produced (`SKIP`) from
-	/// groups that existed. Added in lite-07; earlier versions carry no skip code.
+	/// Whether a subscription gives groups up as SUBSCRIBE_DROP, SUBSCRIBE_SKIP (keys declared
+	/// never produced), or SUBSCRIBE_OLD (stale under a `Max Age`), each scoped as its own. Added
+	/// in lite-07; earlier versions carry only a drop, which reads as stale.
 	pub(crate) fn has_skip(self) -> bool {
 		!matches!(
 			self,

@@ -97,7 +97,11 @@ In Rust, `cluster::Config::{connect_api, connect_api_tls_root}` are `cluster::Co
 
 #### Timeouts say `none` instead of zero ([#9931](https://github.com/moq-dev/moq/pull/9931), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the negotiated idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the effective idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+
+#### WebSocket and TCP sessions take `quic.idle_timeout` ([#10130](https://github.com/moq-dev/moq/pull/10130))
+
+A set `quic.idle_timeout` and `quic.ping_interval` now also govern WebSocket, `tcp://`, `tls://`, and `unix://` sessions. Unset, those keep a 30 s idle timeout, since their probes wait behind TCP's retransmit backoff, and probe a quiet peer every 9 s instead of WebSocket's former 5 s ping. A relay with `quic.idle_timeout` set below 30 s now closes a silent WebSocket peer sooner; raise it, or leave it unset, if WebSocket clients ride through longer outages. With `quic.idle_timeout = "none"` on both ends and `quic.ping_interval` unset, a quiet QMux session sends nothing, not even its RTT probe; behind a proxy with its own idle limit (Cloudflare's is about 100 s), expect the proxy to close it.
 
 #### Reconnect bounds of zero ([#8954](https://github.com/moq-dev/moq/pull/8954))
 
@@ -168,7 +172,7 @@ Add to the Rust API note (decided 2026-12-01: document these, don't restore them
 ### Disposition
 
 - Covered by `## Unreleased` (as corrected above): #9329, #9251, #9055, #8933, #8853, #8852, #8221, #7858, #7873, #7776, #7673, #7345, #7624, #7626, #7535, #6648, #6843, #6778, #6633, #6655, #6448, #5878, #5910, #6060, #5996, #5907, #5872, #5871, #5688, #5223, #5114, #5006, #4912, #4818
-- Covered by the Missing notes above: #9930, #9931, #9876, #9800, #9387, #8944, #8919, #8924, #8954, #8927, #8638, #8265, #8268, #8224, #8088, #8023, #7752, #7347, #6753, #6754, #6774, #6529, #6522, #6535, #6245, #5312
+- Covered by the Missing notes above: #9930, #9931, #9876, #9800, #9387, #8944, #8919, #8924, #8954, #8927, #8638, #8265, #8268, #8224, #8088, #8023, #7752, #7347, #6753, #6754, #6774, #6529, #6522, #6535, #6245, #5312, #10130
 - No note needed:
   - tests or benches only: #9954, #9130, #8910, #8962, #8618, #8276, #8167, #7597, #6996, #7472, #6464, #6171, #6168, #6020, #4917, #4942, #4152
   - internal, or the relay followed a moq-net, moq-tokio, kuic, qmux, or moq-auth API change those guides cover: #9967, #9979, #9996, #9848, #8432, #9770, #9720, #9490, #9467, #9409, #9362, #9386, #9398, #9328, #9150, #9053, #9038, #8987, #8959, #8928, #8912, #8957, #8961, #8731, #8747, #8614, #8375, #8220, #8369, #8371, #8370, #8293, #8300, #8292, #8266, #8247, #8271, #8063, #8229, #8082, #8054, #8007, #8003, #7806, #7678, #7906, #7855, #7729, #7771, #7028, #7489, #7539, #7494, #7360, #7027, #6994, #6950, #7037, #7172, #7046, #7045, #7042, #6956, #6751, #6855, #6744, #6749, #6454, #6498, #6470, #6298, #6482, #6467, #6528, #5926, #5725, #5681, #5664, #5562, #5350, #5083, #5087, #4904, #4982, #4709, #4916, #4180, #4384
@@ -425,8 +429,7 @@ Depend on `axum` directly, at the version moq-hls uses, to name the `Router` tha
 
 ### Auto-trait changes
 
-- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself (dispositioned with moq-mux). Follows that decision; if moq-mux keeps it, add:
-  > `import::Import` is `Send` but no longer `Sync`. It is driven through `&mut self`, so share it behind a `Mutex` if needed.
+- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself. [#10183](https://github.com/moq-dev/moq/pull/10183) restored both; no note ships.
 
 ### Disposition
 
@@ -594,7 +597,7 @@ None.
 Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
 - The moq-relay `Sync` losses (`Cache`, `cluster::Options`, `auth::Lease`) and `Auth`'s unwind-safety loss are documented, not restored, with the note above. Rejected: folding them into restore-sync.
-- moq-hls `import::Import` follows moq-mux: [restore-sync](/quest/m3/release/restore-sync.md) restores its `Sync`.
+- moq-hls `import::Import` follows moq-mux: [#10183](https://github.com/moq-dev/moq/pull/10183) restored its `Sync`.
 
 ## Notes for the cut
 

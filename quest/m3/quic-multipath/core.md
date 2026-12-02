@@ -54,84 +54,49 @@ it rejected. The ones this quest builds:
   the route taken at authenticated handshake completion on both sides.
 - ✅ No cargo feature.
 
-[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (head
-`b2de74da6`) is this quest's PR and stays it. Its protocol work is reviewed
-and carries over; what changes is where it lives. Its branch predates
-[moq-dev/moq#9996](https://github.com/moq-dev/moq/pull/9996), which renamed
-`rs/moq-quic` to `rs/kuic`, so the merge below also carries that rename.
-Once [the route seam](https://github.com/moq-dev/moq/pull/10049) is on `main`,
-merge `main` into the PR's branch (no rebase) and:
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005)): ✅ seven
+prerequisite quests take everything that can land alone out of this PR
+(rejected: splitting out only the crypto, frame, and endpoint pieces;
+keeping one PR), and the hot-path splits land first, so this PR's 1% check
+measures the many-path route's real cost (rejected: keeping them here). See
+[the epic](/quest/m3/quic-multipath/README.md). Once they land, this PR
+merges `main` and keeps the many-path route (`Conn<Many>`, `PathMap`,
+`Spaces`, `PathFrames`, promotion), the path state machine in
+`multipath.rs` and its hooks in `connection/mod.rs`, the public `path` API
+and config, and the end-to-end, fuzz, and negotiated bench coverage. If the
+1% check then fails, optimize here before landing. An independent outside
+review runs on the result before it is marked ready.
 
-- **Reused as written**: `connection/multipath.rs`, `path.rs`, the frames
-  and transport parameter, the per-path nonce in moq-crypto, the multipath,
-  simulator, and property tests, the fuzz targets, the noq-proto check, and
-  the benches.
-- **Reused on the new base**: the per-path changes to `connection/mod.rs`,
-  `spaces.rs`, `paths.rs`, `timer.rs`, and `packet_builder.rs` become the
-  shared source both routes compile from. A prototype of this port was
-  +82/-23 lines in `connection/mod.rs`, touched none of its roughly 200
-  path lookups, and passed all 901 tests.
-- **Moved behind the route type**: everything only several paths need, so
-  the one-path route has the layout `main` has when this lands and the
-  seam's size test still passes. That is the per-path number spaces with
-  their boxed handshake pair, a path's lifecycle, status, timers, and
-  stats, the path carrying data, the multipath control frames in a sent
-  packet's record, and whatever a route change keeps. The prototype left
-  all of it on both routes and paid for it: about 650,000 instructions on
-  its large receive row sat in `spaces.rs` and `paths.rs`.
-- **Rewritten**: when the route is taken, the endpoint's records, and how a
-  path is named, each below.
-- **Dropped**: the one-path shortcuts for timeouts and waits wherever the
-  one-path route no longer needs them.
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) is this
+quest's PR and stays it; its head `540565525` is the reference every piece
+is lifted from. Once the pieces are on `main`, merge `main` into its branch
+(no rebase) and resolve every file a piece rebuilt to `main`'s version, then
+re-apply only the many-path hooks on top. Don't keep the PR's own copy of
+code a piece owns: the frames and transport parameter and the crate-private
+`path::Id` ([frames](/quest/m3/quic-multipath/frames.md)), the per-path
+nonce ([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), packet
+protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
+the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
+([endpoint-paths](/quest/m3/quic-multipath/endpoint-paths.md)), the stack
+`ResetToken` and hot-path splits ([hot-path](/quest/m3/quic-multipath/hot-path.md)),
+the real-TLS rows ([tls-bench](/quest/m3/quic-multipath/tls-bench.md)), and
+the per-path state on the one-path route
+([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
 
-**The route is taken at authenticated handshake completion, on both
-sides.** That is the one place a connection becomes established: the client
-on the server's Finished, the server on the client's. It is inside a
-long-header packet, so the 1-RTT loop tests nothing. The packet step that
-completes the handshake returns the change to `Connection`, which moves the
-connection into the many-path route before it wakes anyone, reads the rest
-of the datagram, or replays the 1-RTT packets buffered until then, so the
-one-path route never sees a multipath frame. The prototype instead took the
-route when the peer's transport parameters arrived, which on a server is
-the client's first Initial: an unauthenticated packet made it allocate the
-many-path connection and issue connection IDs for every path. Nothing is
-lost by waiting, since a client cannot open a path before the handshake is
-confirmed. Test the change with Finished reordered behind 1-RTT packets,
-with a close queued while Finished is outstanding, and after a Retry.
+What stays here, already built on the PR and reviewed there:
 
-**One connection ID per unopened path.** `issue_path_cids` asks the
-endpoint for the peer's whole `active_connection_id_limit` for every path
-ID either end may open, at each end. With a path limit of 4 that is 30
-extra connection IDs a handshake, each with an HMAC for its reset token,
-and it is where the negotiated handshake's 76% went: the outside review
-attributed 74% of the extra instructions to `Endpoint::send_new_identifiers`.
-RFC 10069 section 3.2.1 asks for at least one per unused path ID. Issue
-one, and top the path up to the usual count when it opens.
-
-**No heap allocation per reset token.** `ResetToken::new` (`token.rs`)
-allocates a `Vec` for each signature; sign into a buffer on the stack. This
-is on `main` today and pays on every connection ID any connection issues.
-
-**A path ID cannot alias path 0.** The seam names the one-path route's path
-with a one-value type. Keep it that way through this port: `path::Id`
-values from `open_path`, `abandon_path`, `path_state`, `path_stats`, and
-`set_path_status`, from the endpoint, and from frames convert at the
-boundary, and on the one-path route anything but path 0 is the error that
-call already has for an unknown path.
-
-**Other paths' datagrams leave the event every datagram travels in.**
-This PR's third `ConnectionEventInner` variant, a boxed datagram for
-another path, made the event's drop glue an out-of-line call: 13 of the 17
-instructions per datagram the 16-connection `endpoint_route` rows are over
-by, on either route. Return them from the endpoint some other way, so the
-event is the two-variant enum `main` has. `DatagramEvent` is public and not
-`non_exhaustive`, so a new variant there is an API break to report. The
-prototype's second connection ID index, read only on a miss, brought
-`endpoint_route` at 16 connections from 3.5% over to 2.5%, and left the
-256-connection rows 12% over: count all six rows before keeping it. The
-seam's PR found where most of that 12% likely came from: boxing each
-connection alone moved those two rows 9.6%, all of it in glibc's heap
-trimming (`systrim`, `sbrk`), with no connection code involved.
+- **The route is taken at authenticated handshake completion, on both
+  sides**, never on the server's first packet, and the one-path route
+  never sees a multipath frame. Tested with Finished reordered behind 1-RTT
+  packets, a close queued while Finished is outstanding, and a Retry.
+- **One connection ID per unopened path**, topped up to the usual count
+  when the path opens (RFC 10069 section 3.2.1). Issuing the whole
+  `active_connection_id_limit` per path was where the prototype's negotiated
+  handshake cost went.
+- **A path ID cannot alias path 0**: `path::Id` values from the public API,
+  the endpoint, and frames convert at the boundary, and on the one-path
+  route anything but path 0 is the unknown-path error.
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one gates it, with
@@ -185,12 +150,8 @@ the budget from that measurement as a `Maintainer:` decision on this PR,
 write the accepted figure into `rs/kuic/README.md`, and add the rows to the
 counted suites so the series holds it.
 
-**Real crypto.** This PR wraps all three TLS 1.3 suites in moq-crypto's
-provider and branches on path 0 in `crypto/rustls.rs`, and every kuic bench
-runs on `fuzz::Plaintext`. Add a handshake and a 1-RTT seal and open with
-the real provider, in a bench-only commit that also applies to the
-merge-base, so both sides have the rows, and hold a connection that did not
-negotiate to the baseline on them too.
+**Real crypto.** [tls-bench](/quest/m3/quic-multipath/tls-bench.md) adds
+the rows; hold a connection that did not negotiate to the baseline on them.
 
 Recommended:
 
@@ -221,16 +182,10 @@ Recommended:
 - Connection IDs for every path come from the endpoint's one generator, so
   each carries the worker steering byte or QUIC-LB server ID that routes a
   packet from a new address to the connection's owner.
-- Path-aware packet protection comes first: packet numbers repeat across
-  paths under one key, so the nonce must include the path ID. The default
-  `rind` rustls provider implements only the single-path methods, whose
-  `*_for_path` defaults return errors (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
-  PR 9897 implements the per-path nonce once, in moq-crypto's provider,
-  which wraps rind-rustls's suites and is tested against RFC 10069 section
-  2.4's example; `kuic`'s `PacketKey` (`crypto/rustls.rs`) passes it the
-  path ID. Keep that wrapper and its vectors as the one implementation.
-  Moving it into `rind`, after which moq-crypto drops its `multipath`
-  module, is the follow-up for moq-dev/rind that PR already lists.
+- Path-aware packet protection: packet numbers repeat across paths under
+  one key, so the nonce includes the path ID.
+  [path-nonce](/quest/m3/quic-multipath/path-nonce.md) lands it in
+  moq-crypto as the one implementation, until moq-dev/rind takes it.
 
 Verify it two ways:
 
@@ -272,6 +227,11 @@ moq-lite change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+
+## Required
+
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others
+- [Per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
 
 ## Related
 

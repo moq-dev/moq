@@ -225,8 +225,9 @@ carla_bridge_scope() {
 }
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
-# flake.nix).
-module swift '^(\.cargo/config\.toml$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
+# flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
+# queue then checks a formatter bump.
+module swift '^(\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
 module go '^(\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
     tools='cargo go uniffi-bindgen-go' compiles=check fix
@@ -261,10 +262,6 @@ module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
 # and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
 module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
     tools='clang-format cmake gersemi jq' fix
-# ts.yml's crate filters against the closure test/ts/run.sh builds, which
-# moves only with a manifest, the lockfile, or the harness's packages.
-module ts_paths '^(rs/.*Cargo\.toml$|Cargo\.(toml|lock)$|test/ts/run\.sh$|\.github/workflows/release-gate\.yml$|sh/gh/ts-paths\.py$)' \
-    tools='cargo python3'
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
@@ -497,7 +494,6 @@ step() {
                 return "$status"
             }
             ;;
-        check:ts_paths) run python3 sh/gh/ts-paths.py ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome) run just biome ;;
         check:markdown)

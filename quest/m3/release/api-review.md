@@ -20,7 +20,7 @@ Starts once m2 lands, so the APIs it reviews are the ones that ship; the cut
 waits for it. API shape is the maintainer's call (decided 2026-10-19), so this
 run changes no code. Inventory the diff against the last published version
 by running `just api-diff`
-locally against `main`, since its CI report only appears on the cut PR, and
+locally against `main`, and
 hand diff the surfaces it cannot see. For each export that is awkward, judge it
 against AGENTS.md's Public API rules: names mirrored across languages, no
 callbacks or 4+ args, misuse unrepresentable, private until a consumer needs
@@ -99,4 +99,3 @@ What that audit learned, for the run after m2 and the next cut's:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - the release's code is final before it is reviewed
-- [Liveness from two knobs](/quest/m1/liveness-knobs.md) - the soft/hard keep-alive surface is gone and `kuic::Limits.ping_interval` is in place before the review

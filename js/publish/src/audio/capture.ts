@@ -1,14 +1,14 @@
 import { Duration, now, wall } from "@moq/clock";
 import * as Util from "@moq/hang/util";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { hosted } from "../assets";
-import { Fanout } from "../fanout";
-import * as MediaClock from "../media-clock";
-import { follow } from "../media-timeline";
+import { hosted } from "../assets.ts";
+import { Fanout } from "../fanout.ts";
+import * as MediaClock from "../media-clock.ts";
+import { follow } from "../media-timeline.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorklet from "./capture-worklet.ts?worklet";
-import { Stamper } from "./drift";
-import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types";
+import { Stamper } from "./drift.ts";
+import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types.ts";
 
 /** A chunk of planar PCM, timestamped against the shared wall clock. */
 export interface AudioFrame {

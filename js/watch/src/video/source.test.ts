@@ -3,9 +3,9 @@ import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Path } from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast";
-import { stubSupport } from "../webcodecs.test-util";
-import { Source, type Target } from "./source";
+import { Broadcast } from "../broadcast.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import { Source, type Target } from "./source.ts";
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.

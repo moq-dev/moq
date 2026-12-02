@@ -168,7 +168,7 @@ if producer.close().is_err() { inspect(&producer.read()); }
   >
   > Wrap durations in `Some(...)` for connect `race` and `resolution_delay`; QUIC
   > `ping_interval`; backoff `initial`; GOAWAY `handover`; and WebSocket `delay`, as a
-  > `cli::Duration` (`Some(d.into())`). Connect `timeout`, listen `timeout`, QUIC and WebSocket
+  > `cli::Duration` (`Some(d.into())`). Connect `timeout`, listen `timeout`, QUIC
   > `idle_timeout`, and backoff `max` and `timeout` are `Option<cli::Bound>`: write `none`
   > (flags, env, TOML) or `Some(cli::Bound::NONE)` (code) where you used `0s` to turn one off.
   > `None` uses the default. A zero fails with `Error::ZeroBound`, `Error::IdleTimeoutRange`, or
@@ -260,6 +260,18 @@ the driver.
   or `server::Config::quic`. `connect::Config::once` is removed: call
   `Client::with_reconnect(false)`.
 
+#### QMux sessions take `quic.idle_timeout` and `quic.ping_interval` ([#10130](https://github.com/moq-dev/moq/pull/10130))
+
+A set `quic.idle_timeout` (`--quic-idle-timeout`) now also closes a quiet WebSocket, `tcp://`,
+`tls://`, or `unix://` session, and `quic.ping_interval` sets how long its peer may go unheard
+before a probe; unset, QMux keeps a 30 s idle timeout rather than QUIC's 10 s, since its probes
+wait behind TCP's retransmit backoff. A WebSocket session no longer pings every 5 s: it probes
+at 3/10 of the idle timeout (9 s at the default), with WebSocket Pings on `qmux-00` and QMux
+`QX_PING` on drafts 01 and later. Set `quic.ping_interval` to probe more often. With
+`quic.idle_timeout = none` on both ends and `quic.ping_interval` unset, a quiet QMux session sends nothing, its 1 s RTT probe
+included, so it reports no RTT; behind a proxy with its own idle limit (Cloudflare's is about
+100 s), expect the proxy to close it.
+
 #### `settings` and the whole-crate re-exports are removed ([#8747](https://github.com/moq-dev/moq/pull/8747), [#8247](https://github.com/moq-dev/moq/pull/8247))
 
 - `moq_tokio::settings` (`Listen`, `Connect`, `Quic`, `Log`, `Iroh`) is removed. A binary that
@@ -283,7 +295,7 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
 ### Disposition
 
 - Covered by `## Unreleased`: #7906, #7953 (`tls::Serve::peer`), #10027, #8432, #7873, #7984, #7771, #7345, #7624, #5878, #9329, #7539, #8924, #5910, #6060, #5871, #5664, #5688, #6529, #8265, #8371, #5350, #5312, #5146, #5114, #5006, #4854, #4608, #8928, #5907 (all with the corrections above)
-- Covered by the Missing notes above: #8852, #8853, #9979, #9150, #8370, #8954, #8959, #8266, #8461, #7360, #6612, #9931, #6960, #8912, #9876, #8944, #8747, #8247, #8957
+- Covered by the Missing notes above: #8852, #8853, #9979, #9150, #8370, #8954, #8959, #8266, #8461, #7360, #6612, #9931, #6960, #8912, #9876, #8944, #8747, #8247, #8957, #10130
 - No note needed, `quic::driver` and `quic::web` (never published; test support only): #7894, #7855, #7707, #7028, #6837, #6809, #6950, #5909, #5872, #5770, #5711, #5690, #5817, #7490, #7334, #7925, #7258, #6719, #6602, #8167, #8527, #9152, #8302, #8392, #7449, #7347, #7045, #5926, #6528, #6132, #4709, #4614
 - No note needed, moq-tokio only follows moq-net, kio, kuic, or moq-crypto, whose guides cover the types it passes through: #9965, #9954, #9967, #9996, #9848, #9900, #9800, #9874, #9719, #9794, #9777, #9770, #9720, #9687, #9686, #9565, #9490, #9467, #9409, #9362, #9386, #9316, #9265, #9251, #9155, #9151, #9054, #9053, #9041, #8965, #8908, #8910, #8961, #8850, #8845, #8838, #8638, #8739, #8772, #8771, #8741, #8660, #8618, #8545, #8443, #8516, #8458, #8444, #8375, #8220, #8369, #8276, #8300, #8267, #8063, #8088, #8023, #8122, #8229, #8082, #8054, #8007, #8003, #7959, #7806, #7607, #7678, #7729, #7090, #7803, #7752, #7597, #7489, #7535, #7494, #6996, #7027, #7036, #6994, #7172, #7042, #6753, #6843, #6751, #6834, #6177, #6744, #6749, #6754, #6464, #6633, #6109, #6138, #6454, #6498, #6470, #6298, #6522, #6409, #6487, #6467, #6176, #6111, #5930, #5987, #5732, #5681, #5083, #5087, #4904, #4822, #4916, #4917, #4262, #4942, #4741, 8c62e88b27, #4384, #4032, #4242, #3939, #4912, #4816 (the `tls://` listener is new)
 - No note needed, behavior only: #9515, #9398, #9328, #9055 (relay config), #9038, #8595, #8614 (`Request::within` never shipped), #8478, #8330, #8224, #7462, #7123, #6956 (`Incoming` never shipped), #6661, #6162, #5484, #5284, #4180, #7776 (`Observation` is new), #7358 (`tls://` is new), #5562 (`Request::ok()` returns `Session`, as in 0.19.38), #5695 (0.19.38 had no root `Auth` or `Connection::auth`)
@@ -372,8 +384,8 @@ certificates with a CA in `listen.tls.root` and let the auth server grant them.
 
 - `quic::Transport` is `quic::transport::Config`.
 - `idle_timeout` is an `Option<Duration>`; use `None` for no idle timeout, where zero was.
-- `keep_alive` is `ping_interval`. `None` (the default) now derives it from the negotiated
-  idle timeout instead of sending none; zero is refused.
+- `keep_alive` is `limits.ping_interval`. `None` (the default) now derives it from the
+  effective idle timeout instead of sending none; zero is refused.
 - `max_streams` is `limits.max_streams` (see "QUIC limits are `kuic::Limits`").
 - `quic::Congestion` is removed: `congestion` is an `Arc<dyn kongest::Factory + Send + Sync>`.
   `Congestion::Delay` is `Arc::new(kongest::bbr3::Config::default())`, now the default, and
@@ -526,15 +538,14 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
   > is refused with `Error::InvalidConfig`. Set `Config::handshake_timeout` before passing it
   > to the TCP or Unix entry point. (The stream windows are under "Framing belongs to session
   > establishment, and flow control is one `Limits`".)
-- "`Error` carries plain codes (#6231)": names `ConnectionClosed`, renamed `ApplicationClosed` ([#9931](https://github.com/moq-dev/moq/pull/9931)), and `ws::KeepAlive`, renamed `ws::Ping` ([#9876](https://github.com/moq-dev/moq/pull/9876)). Replace with:
+- "`Error` carries plain codes (#6231)": names `ConnectionClosed`, renamed `ApplicationClosed` ([#9931](https://github.com/moq-dev/moq/pull/9931)), and `ws::KeepAlive`, removed ([#10130](https://github.com/moq-dev/moq/pull/10130)). Replace with:
   > `Error::ConnectionClosed { code, reason }` is `Error::ApplicationClosed { code, reason }`.
   > It, `ConnectionReset`, `StreamReset`, and `StreamStop` carry `u64` codes in place of
   > `VarInt`. `InvalidFrameType`, `InvalidStreamId`, `DuplicateParam`, `Short`, and
   > `UnexpectedProtocols` are removed: malformed input surfaces as `FrameEncoding`,
   > `ProtocolViolation`, or `TransportParameter`. `DatagramTooLarge`, `Evicted`,
   > `ReceiveWindowTooSmall`, `LeaseTooLarge`, and `Limits` are new, and `InvalidConfig`
-  > reports a configuration the session cannot run with, such as a zero timer or a `ws::Ping`
-  > whose `timeout` is not above its `interval` (0.7 clamped it). `Error::WebSocket` wraps an
+  > reports a configuration the session cannot run with, such as a zero timer. `Error::WebSocket` wraps an
   > opaque `qmux::WebSocketError` instead of a tungstenite error.
 - "`StreamId` and `StreamDir` are no longer exported (#6231)": "moq-quic's state machine" is now kuic's ([#9996](https://github.com/moq-dev/moq/pull/9996)). Replace "Stream identity is internal to moq-quic's state machine" with "Stream identity is internal to kuic's state machine".
 
@@ -561,7 +572,7 @@ tokio::spawn(driver);
 
 `transport::Stream` now requires `T: Unpin`; box a `!Unpin` stream.
 
-#### WebSocket builders name no tungstenite type, and keep-alive is `Ping` ([#8247](https://github.com/moq-dev/moq/pull/8247), [#8300](https://github.com/moq-dev/moq/pull/8300), [#9876](https://github.com/moq-dev/moq/pull/9876))
+#### WebSocket builders name no tungstenite type, and keep-alive follows the session ([#8247](https://github.com/moq-dev/moq/pull/8247), [#8300](https://github.com/moq-dev/moq/pull/8300), [#9876](https://github.com/moq-dev/moq/pull/9876), [#10130](https://github.com/moq-dev/moq/pull/10130))
 
 - `ws::tokio_tungstenite` and `ws::tungstenite` re-exports are removed. Depend on
   `tokio-tungstenite` directly if you still need it.
@@ -569,8 +580,11 @@ tokio::spawn(driver);
   `WebSocketConfig`) are removed.
 - `ws::Client::with_connector(tokio_tungstenite::Connector)` is
   `ws::Client::with_tls(Arc<rustls::ClientConfig>)`.
-- `ws::KeepAlive` is `ws::Ping`, and `with_keep_alive` is `with_ping` on `ws::Client`,
-  `ws::Server`, and `ws::Upgraded`.
+- `ws::KeepAlive` and `with_keep_alive` on `ws::Client`, `ws::Server`, and `ws::Upgraded`
+  are removed. Drop the call. A `qmux-00` session pings at the WebSocket layer on its own,
+  probing at 3/10 of `Config::idle_timeout` (or at `limits.ping_interval`) and closing after
+  `idle_timeout` without a frame; drafts 01 and later carry their own probe and idle timeout
+  and send no WebSocket Ping.
 
 #### `tls::Server` builds its ALPN list itself ([#9931](https://github.com/moq-dev/moq/pull/9931))
 
@@ -587,7 +601,7 @@ socket statistics or supply your own `SocketStats`.
 ### Disposition
 
 - Covered by `## Unreleased`: #7624, #6528, #5878, #7873, #7984 (all corrected above), #7045, #8054, #9996, #9777, #10027, #8432 (via the corrections above)
-- Covered by the Missing notes above: #8852, #7494, #8247, #8300, #9876, #9931, #6855
+- Covered by the Missing notes above: #8852, #7494, #8247, #8300, #9876, #9931, #6855, #10130
 - No note needed: #9770, #9720, #9686, #9565, #9398, #9328, #9150, #9152, #9041, #8851, #8739, #8660, #8392, #8220, #8265, #8267, #8003, #7894, #7707, #7490, #7027, #6950, #7042, #6753, #6751, #6809, #6749, #6454, #6409 (internal, or surface added and changed on `main` after 0.7.0, which exposed web-transport-trait only), #8912 (additive `transport::WsTransport`), #8957 (removed `Config::fixed_receive_window`, never in 0.7.0), #8930, #8845 (`SendStream`'s moq-net trait shape; generic callers unaffected), #8707 (additive `fuzz` feature), #7358 (additive `tls::Session` accessors)
 
 ## js/qmux (@moq/qmux 0.3.5 -> 0.4)

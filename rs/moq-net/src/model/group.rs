@@ -2117,11 +2117,10 @@ impl Producer {
 		self
 	}
 
-	/// Attach an ingress payload meter, counting this as one delivered group.
-	/// Called by a tagged [`track::Producer`] when it creates the group.
+	/// Attach an ingress payload meter, counting this as one group once its first frame is
+	/// written. Called by a tagged [`track::Producer`] when it creates the group.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
-		meter.group();
-		self.stats = meter;
+		self.stats = meter.with_group();
 		self
 	}
 
@@ -4606,8 +4605,8 @@ impl Clone for Consumer {
 			cursor: self.cursor.clone(),
 			info: self.info,
 			delivery: self.delivery.clone(),
-			// Inherit the meter without re-counting the group: the original already
-			// counted it when the track handed it out.
+			// Inherit the meter without its group: the handle the track handed out counts
+			// it, so a clone never counts it again.
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
@@ -4793,11 +4792,11 @@ impl Consumer {
 		self.cursor.state.read().content()
 	}
 
-	/// Attach an egress payload meter, counting this as one delivered group.
-	/// Called by a tagged track when it hands the consumer to a subscriber or fetch.
+	/// Attach an egress payload meter, counting this as one group once its first frame is
+	/// read or, [delegated](Self::delegate), delivered. Called by a tagged track when it hands
+	/// the consumer to a subscriber or fetch.
 	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
-		meter.group();
-		self.stats = meter;
+		self.stats = meter.with_group();
 		self
 	}
 
@@ -5320,12 +5319,11 @@ impl Consumer {
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 		}
-		let stats = self.stats.clone();
 		let expiry = self
 			.expiry
 			.as_ref()
-			.map(|policy| frame::Expiry::new(policy.clone(), stats.clone(), self.delivery.clone()));
-		let res = self.cursor.poll_next_frame(waiter, &stats, expiry);
+			.map(|policy| frame::Expiry::new(policy.clone(), self.stats.clone(), self.delivery.clone()));
+		let res = self.cursor.poll_next_frame(waiter, &mut self.stats, expiry);
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
@@ -5733,7 +5731,7 @@ impl Consumer {
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 		}
-		let res = self.cursor.poll_read_frame(waiter, &self.stats, take);
+		let res = self.cursor.poll_read_frame(waiter, &mut self.stats, take);
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
@@ -6030,7 +6028,7 @@ impl Cursor {
 	fn poll_next_frame(
 		&mut self,
 		waiter: &kio::Waiter,
-		stats: &stats::Meter,
+		stats: &mut stats::Meter,
 		expiry: Option<frame::Expiry>,
 	) -> Poll<Result<Option<frame::Consumer>>> {
 		if self.capped() {
@@ -6121,7 +6119,7 @@ impl Cursor {
 	fn poll_read_frame<T>(
 		&mut self,
 		waiter: &kio::Waiter,
-		stats: &stats::Meter,
+		stats: &mut stats::Meter,
 		take: impl Fn(&mut Prefetch) -> Option<T> + Copy,
 	) -> Poll<Result<Option<T>>> {
 		if self.capped() {
@@ -9091,6 +9089,51 @@ mod test {
 			matches!(late.get(0), Err(Error::Stream(StreamError::Evicted))),
 			"the other copy's completion cannot revive this read"
 		);
+	}
+
+	/// A handed-out group counts once, with the first frame its handle counts, whether it reads
+	/// whole frames or streams them; one handed out and never read counts nothing, and a clone
+	/// of a handed-out consumer never counts it again.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_group_counts_with_its_first_counted_frame() {
+		let registry = stats::Registry::new(stats::Config::new());
+		let metered = || {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.filter(|(_, role, _)| *role == stats::Role::Publisher)
+				.fold((0, 0), |(groups, frames), (_, _, traffic)| {
+					(groups + traffic.groups, frames + traffic.frames)
+				})
+		};
+		let meter = || registry.publisher_meter(crate::Path::from_static("demo"), &stats::Tier::default());
+		let pool = cache::Pool::unbounded();
+		let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
+		let mut group = Producer::new(Info::from(0u64), track::Info::default(), cache);
+		let mut whole = group.consume().with_meter(meter());
+		let mut streamed = group.consume().with_meter(meter());
+		let mut clone = streamed.clone();
+		let _unread = group.consume().with_meter(meter());
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(group.start), &b"x"[..]))
+			.unwrap();
+		for _ in 1..3 {
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(0), &b"x"[..]))
+				.unwrap();
+		}
+		let _group = group.finish().unwrap();
+
+		for _ in 0..3 {
+			assert!(read_plain(&mut whole).unwrap().is_some());
+			let Poll::Ready(Ok(Some(_))) = streamed.poll_next_frame(&kio::Waiter::noop()) else {
+				panic!("the frame is ready");
+			};
+			assert!(read_plain(&mut clone).unwrap().is_some());
+		}
+		assert_eq!(metered(), (2, 9));
 	}
 
 	/// A compressed group meters `bytes` as stored, whether a frame is written whole, in a

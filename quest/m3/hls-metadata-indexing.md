@@ -1,12 +1,14 @@
-# [M] Index unwatched HLS renditions over metadata-only subscriptions
+# [L] Index unwatched HLS renditions over metadata-only subscriptions
 
 ## Goal
 
 `moq-hls` indexes unwatched timed, catalog-described live renditions over
-metadata-only subscriptions so zero media payload bytes cross the relay mesh
-for them until an HTTP client requests a segment (retaining payload probing
-only for scale-less/legacy tracks, containers whose wire time is not one
-sample's presentation time, and video renditions that can resize in band).
+metadata-only subscriptions, so zero media payload bytes cross the relay mesh
+for them until an HTTP client requests a segment. Payload probing stays only
+for scale-less or legacy tracks, containers whose wire time is not one
+sample's presentation time, video renditions that can resize in band, and an
+ambiguous stop-marker candidate, whose probe fetches its whole group and so
+may pull media; probe reads are counted apart from segment reads.
 
 ## Plan
 
@@ -14,11 +16,15 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit): ✅ switch
 `WatchMedia` to metadata-only subscriptions now that
 `broadcast::Consumer::meta` ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) lands in `m2`.
 
-Split from the HLS server lifecycle quest, whose server eviction, embedder
-hooks, cold-edge lookup, and segment coalescing landed apart, since this part
-waits on `meta::Group::end()`.
+Decided 2026-12-01 (maintainer, /quest-import of
+[#10151](https://github.com/moq-dev/moq/issues/10151)): ✅ split out of the
+[HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) quest so its server
+work lands without this part (rejected: one PR held until the meta
+prerequisites land), since this part waits on `meta::Group::end()` and a new
+ordered metadata reader.
 
 **Metadata-only live indexing (`rs/moq-hls/src/export/rendition.rs`):**
+
 - Switch `WatchMedia` to a metadata-only subscription on timed lite-07
   tracks whose catalog describes codec configuration, so opening
   `master.m3u8` or watching one rung pulls zero media payload bytes for
@@ -33,7 +39,13 @@ waits on `meta::Group::end()`.
   reset the playlist window, and the watcher could not tell a declared skip
   from missing media (found re-reviewing
   [moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690) and
-  [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)).
+  [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)). The
+  ordered reader reports a declared skip as its own item, distinct from a
+  dropped group or other gap: today `track::Ordered`'s `Item::Gap` ends both
+  with `StreamError::NotFound`, so it does not qualify. That is the
+  declared-skip item [HLS archive VOD](/quest/m3/hls-archive-vod.md) also
+  plans for `track::Ordered`; whichever quest lands first adds it, and the
+  other uses it.
 - Account explicitly for every payload-derived fact `WatchMedia` currently
   decodes so nothing regresses:
   - **Sample PTS & `Reach` (`rendition.rs`, `Reach::add`/`finish`):** use
@@ -49,7 +61,7 @@ waits on `meta::Group::end()`.
     leave `moq-mux`'s publisher discontinuity contract untouched so legacy
     (`lite-06` / `moq-transport`) and JS subscribers keep receiving
     hang-04 pause markers on the shared track. In `WatchMedia`'s metadata
-    watcher, combine wire `GROUP_END` / `SUBSCRIBE_DROP(SKIP)` with marker
+    watcher, combine wire `GROUP_END` / `SUBSCRIBE_SKIP` with marker
     detection from what metadata already reports: recognize candidate
     discontinuity or trailing stop markers by their tiny declared wire size
     (accounting for LOC variable-length headers, not only fixed empty-frame
@@ -67,9 +79,13 @@ waits on `meta::Group::end()`.
     parameter sets, VP8, VP9, and AV1, and skip only avc1/hvc1 renditions
     whose size the description fixes.
 
-Public API: an additive ordered metadata reader in `moq-net` and `js/net`.
+Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless HLS archive VOD added it first.
 Wire: none beyond metadata subscriptions.
 
 ## Required
 
 - [Meta API ergonomics](/quest/m3/meta-api-ergonomics-and-deflate.md) - `meta::Group::end()`
+
+## Related
+
+- [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - the server half, split from this quest

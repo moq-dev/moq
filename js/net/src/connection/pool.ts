@@ -30,7 +30,7 @@ import {
 import { Dials as DialsClass, type Dial as DialType } from "./dials.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
-import type { KeepAlive as KeepAliveType, Liveness as LivenessType } from "./keep_alive.ts";
+import type { Liveness as LivenessType } from "./liveness.ts";
 import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
 import type { Session as SessionType } from "./session.ts";
 import type { Probe as ProbeType, Stats as StatsType } from "./stats.ts";
@@ -65,13 +65,6 @@ export interface ConnectionProps {
 
 	/** WebSocket fallback options applied to each connection attempt (not reactive). */
 	websocket?: WebSocketPropsType;
-
-	/**
-	 * The keep-alive each connection runs (not reactive), reported through the established
-	 * session's `liveness`. Implies a private loop, and throws wherever the loop would dial
-	 * WebTransport; see {@link Connection.KeepAlive}.
-	 */
-	keepAlive?: KeepAliveType;
 
 	/** The origin whose broadcasts are served, spanning reconnects. Implies a private loop. */
 	publish?: Origin.Consumer;
@@ -205,7 +198,7 @@ export class Connection {
 	/** Receive estimates while observed, or undefined while disconnected; peek does not request them. */
 	readonly probe: Getter<ProbeType | undefined>;
 
-	/** The current session's liveness under {@link ConnectionProps.keepAlive}, or undefined without one or while disconnected. */
+	/** The current session's liveness, or undefined on a transport that can't probe its peer (WebTransport, qmux-00) or while disconnected. */
 	readonly liveness: Getter<LivenessType | undefined>;
 
 	/**
@@ -379,7 +372,6 @@ export class Connection {
 				versions,
 				webtransport: props.webtransport,
 				websocket: props.websocket,
-				keepAlive: props.keepAlive,
 				backoff: props.backoff,
 				timeout: props.timeout,
 				cost: props.cost,
@@ -540,9 +532,7 @@ export namespace Connection {
 	export type Transport = TransportType;
 	/** Tuning for the WebSocket fallback. @reexport */
 	export type WebSocketProps = WebSocketPropsType;
-	/** How long a session may go without hearing from its peer: `stale` after `soft`, closed after `hard`. @reexport */
-	export type KeepAlive = KeepAliveType;
-	/** Whether a session heard from its peer within its keep-alive's `soft` limit. @reexport */
+	/** Whether a session heard from its peer within twice its probe interval. @reexport */
 	export type Liveness = LivenessType;
 	/** WebTransport options, including friendlier certificate pinning. @reexport */
 	export type WebTransportProps = WebTransportPropsType;
@@ -611,9 +601,6 @@ function refuse(props?: ConnectionProps): void {
 	if (props.cost !== undefined) {
 		throw new Error("cost cannot be shared; pass share: false");
 	}
-	if (props.keepAlive !== undefined) {
-		throw new Error("keepAlive cannot be shared; pass share: false");
-	}
 }
 
 /** Options tied to one handle cannot be represented by a URL-keyed shared entry. */
@@ -621,7 +608,6 @@ function requiresPrivate(props: ConnectionProps): boolean {
 	return (
 		props.webtransport !== undefined ||
 		props.websocket !== undefined ||
-		props.keepAlive !== undefined ||
 		props.backoff !== undefined ||
 		props.tokens !== undefined ||
 		props.urlAuth === true ||

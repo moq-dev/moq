@@ -36,7 +36,7 @@ test("room restores the announce prefix and reconciles local identity changes", 
 				let update: Net.Announce.Event | undefined = {
 					prefix: Net.Path.from("room-a/bob/camera.hang"),
 					kind: "present",
-					route: { cost: 0n, available: true },
+					route: { cost: 0n, available: true, draining: false },
 				};
 				const stream = {
 					next: async () => {
