@@ -711,10 +711,9 @@ test("a backfill through an inner front that ended cleanly lets the read close",
 		// The route drops the history and ends.
 		hooks.dropTrackGroups(tb.producer, 0n, K, { reason: "drop" });
 		tb.producer.finish();
-		for (let i = 0; i < 4; i++) {
-			await clock.advance(Duration.ZERO);
-			drain(sub);
-		}
+		tb.producer.close();
+		// Nobody reads: the read closes from the copies alone.
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
 		expect(sub.closed.peek()).toBeNull();
 	} finally {
 		sub.close();

@@ -2360,6 +2360,9 @@ class Reader implements ResumeSource {
 			}
 		}
 		if (lacking.length === 0 || hooks.accountsFor(copy.sub, delivered, lacking, false)) return undefined;
+		// A closed fill gets nothing more, so it owes nothing; the caller still keeps it while it holds
+		// an unread group.
+		if (copy.sub.closed.peek() !== undefined) return undefined;
 		const cursor = this.#shell.cursor.peek();
 		let unfed = lacking;
 		for (const other of this.#copies) {
