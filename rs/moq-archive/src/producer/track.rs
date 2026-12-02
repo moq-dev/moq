@@ -45,8 +45,8 @@ struct Track<S> {
 	next: Option<Position>,
 	/// The object being filled.
 	object: Option<Building>,
-	/// The newest stored object, which DVR pruning always keeps.
-	newest: Option<Path>,
+	/// The newest media object and its end-only continuation, kept together by DVR.
+	newest: Vec<Path>,
 	/// Objects a newer one superseded, oldest first, with when.
 	superseded: VecDeque<(Instant, Path)>,
 	/// Writes owed to the store, in order.
@@ -83,7 +83,7 @@ impl<S: ObjectStore> Track<S> {
 			timescale: None,
 			next: None,
 			object: None,
-			newest: None,
+			newest: Vec::new(),
 			superseded: VecDeque::new(),
 			puts: Vec::new(),
 			end: None,
@@ -96,12 +96,11 @@ impl<S: ObjectStore> Track<S> {
 		track.info = Some(stored.info);
 		track.end = stored.end;
 		track.next = stored.next;
-		let mut objects = stored.objects;
-		track.newest = objects.pop();
+		track.newest = stored.newest;
 		if track.shared.config.dvr.is_some() {
 			// Their age is unknown, so their window starts now.
 			let now = kio::clock::now();
-			track.superseded = objects.into_iter().map(|path| (now, path)).collect();
+			track.superseded = stored.superseded.into_iter().map(|path| (now, path)).collect();
 		}
 		Ok(track)
 	}
@@ -231,7 +230,6 @@ impl<S: ObjectStore> Track<S> {
 						.filter(|next| next.group == start)
 						.map_or(0, |next| next.frame);
 					let group = Box::new(group.with_range(stored..));
-					self.next = Some(Position::new(start, group.index()));
 					current = Some(group);
 				}
 				Event::Next(Ok(None)) => break,
@@ -265,7 +263,8 @@ impl<S: ObjectStore> Track<S> {
 		read: moq_net::Result<Option<moq_net::frame::Frame>>,
 		now: Instant,
 	) -> Result<()> {
-		let sequence = current.as_ref().expect("reading a group").start;
+		let group = current.as_ref().expect("reading a group");
+		let sequence = group.start;
 		match read {
 			Ok(Some(frame)) => {
 				let frame = Frame {
@@ -276,12 +275,40 @@ impl<S: ObjectStore> Track<S> {
 				self.next = Some(Position::new(sequence, index + 1));
 			}
 			ended => {
+				if ended.is_ok()
+					&& let Some(end) = group.end()
+					&& index > 0 && self.next == Some(Position::new(sequence, index))
+				{
+					self.group_end(sequence, index, end)?;
+				}
 				if let Err(err) = ended {
 					tracing::debug!(track = %self.name, sequence, %err, "group ended early");
 				}
 				*current = None;
 				self.next = Some(Position::group(sequence + 1));
 			}
+		}
+		Ok(())
+	}
+
+	/// Add the end to the last run in memory, or write it at the next index if that run flushed.
+	fn group_end(&mut self, sequence: u64, index: u64, end: u64) -> Result<()> {
+		if let Some(building) = &mut self.object
+			&& let Some(entry) = building.object.entries.last_mut()
+			&& entry.sequence == sequence
+		{
+			entry.end = Some(end);
+		} else {
+			let object = Object {
+				frame_start: index,
+				entries: vec![Entry {
+					sequence,
+					frames: Vec::new(),
+					end: Some(end),
+				}],
+			};
+			let path = self.queue(&object)?;
+			self.newest.push(path);
 		}
 		Ok(())
 	}
@@ -347,6 +374,7 @@ impl<S: ObjectStore> Track<S> {
 				building.object.entries.push(Entry {
 					sequence,
 					frames: vec![frame],
+					end: None,
 				});
 			}
 		}
@@ -371,15 +399,22 @@ impl<S: ObjectStore> Track<S> {
 		let Some(building) = self.object.take() else {
 			return Ok(());
 		};
-		let bytes = building.object.encode(self.timescale.is_some())?;
-		let path = push(&self.dir, &building.object.start()?.name()?)?;
-		if let Some(superseded) = self.newest.replace(path.clone())
-			&& self.shared.config.dvr.is_some()
-		{
-			self.superseded.push_back((kio::clock::now(), superseded));
+		let path = self.queue(&building.object)?;
+		if self.shared.config.dvr.is_some() {
+			let now = kio::clock::now();
+			self.superseded.extend(self.newest.drain(..).map(|path| (now, path)));
+		} else {
+			self.newest.clear();
 		}
-		self.puts.push((path, bytes));
+		self.newest.push(path);
 		Ok(())
+	}
+
+	fn queue(&mut self, object: &Object) -> Result<Path> {
+		let bytes = object.encode(self.timescale.is_some())?;
+		let path = crate::path::push(&self.dir, &object.start()?.name()?)?;
+		self.puts.push((path.clone(), bytes));
+		Ok(path)
 	}
 
 	/// Perform the owed writes in order.
@@ -424,10 +459,6 @@ impl<S: ObjectStore> Track<S> {
 		}
 		Ok(())
 	}
-}
-
-fn push(dir: &Path, name: &str) -> Result<Path> {
-	crate::path::push(dir, name)
 }
 
 /// `duration` in `timescale` units, saturating.

@@ -406,5 +406,4 @@ Decided 2026-12-02 (maintainer, /quest-run): ✅ [relay-lost-range-update](/ques
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
 - [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - the cut is a `main -> release` PR, which lands only after `release-checks.yml` passes on its own candidate (decided 2026-12-01; Interop is never a release gate, so interop green no longer blocks the cut)
-- [HLS server lifecycle](/quest/m3/hls-server-lifecycle.md) - a breaking `moq_hls::Server` API change, m2 work held at its claimed m3 path (decided 2026-12-01)
 - [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

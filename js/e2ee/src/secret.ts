@@ -1,21 +1,22 @@
 import { Failure } from "./failure.ts";
-import { KEY_LEN, PROFILE, SECRET_LEN } from "./limits.ts";
+import { KEY_LEN, SECRET_LEN } from "./limits.ts";
+import type { Profile } from "./profile.ts";
 
-const SALT = new TextEncoder().encode(PROFILE);
-
-// Each credential's secret as a nonextractable HKDF key, kept off the public object.
-const secrets = new WeakMap<object, Promise<CryptoKey>>();
+// Each credential's secret as a nonextractable HKDF key, kept off the public object, with its
+// profile as the salt.
+const secrets = new WeakMap<object, { key: Promise<CryptoKey>; salt: Uint8Array<ArrayBuffer> }>();
 
 /**
- * Take `secret` for `owner`: 32 bytes, imported into a nonextractable key, or such a key.
+ * Take `secret` for `owner` under `profile`: 32 bytes, imported into a nonextractable key, or
+ * such a key.
  *
  * Throws {@link Failure} `invalid_secret` for anything else.
  */
-export function bind(owner: object, secret: Uint8Array | CryptoKey): void {
+export function bind(owner: object, profile: Profile, secret: Uint8Array | CryptoKey): void {
 	const key = importSecret(secret);
 	// Every derivation awaits this and reports the failure itself.
 	key.catch(() => {});
-	secrets.set(owner, key);
+	secrets.set(owner, { key, salt: new TextEncoder().encode(profile) });
 }
 
 function importSecret(secret: Uint8Array | CryptoKey): Promise<CryptoKey> {
@@ -36,7 +37,7 @@ function importSecret(secret: Uint8Array | CryptoKey): Promise<CryptoKey> {
 	return Promise.resolve(secret);
 }
 
-/** HKDF-SHA-256 under `owner`'s secret with the profile salt: `length` bytes of output for `info`. */
+/** HKDF-SHA-256 under `owner`'s secret with its profile as the salt: `length` bytes of output for `info`. */
 export async function expand(
 	owner: object,
 	info: Uint8Array<ArrayBuffer>,
@@ -45,8 +46,8 @@ export async function expand(
 	const secret = secrets.get(owner);
 	if (!secret) throw new Failure("invalid_secret");
 	const bits = await crypto.subtle.deriveBits(
-		{ name: "HKDF", hash: "SHA-256", salt: SALT, info },
-		await secret,
+		{ name: "HKDF", hash: "SHA-256", salt: secret.salt, info },
+		await secret.key,
 		length * 8,
 	);
 	return new Uint8Array(bits);

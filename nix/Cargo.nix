@@ -19379,11 +19379,6 @@ rec {
             packageId = "thiserror 2.0.21";
           }
           {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v7" ];
-          }
-          {
             name = "zeroize";
             packageId = "zeroize";
             features = [ "derive" ];
@@ -19749,6 +19744,10 @@ rec {
             packageId = "bytes";
           }
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
             name = "hang";
             packageId = "hang";
           }
@@ -19842,10 +19841,6 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
           }
           {
             name = "moq-archive";

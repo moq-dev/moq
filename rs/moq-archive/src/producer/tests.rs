@@ -609,6 +609,57 @@ async fn a_dvr_prunes_superseded_objects_after_its_window_and_grace() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dvr_keeps_the_last_media_and_its_late_end_across_restart() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let dvr = Dvr::new(2 * SECOND, SECOND);
+	let config = config().with_flush(SECOND).with_dvr(dvr);
+	let task = spawn(&store, &broadcast, config.clone());
+	subscribed(&video).await;
+
+	group(&video, &[(0, "old")]);
+	sleep(2 * SECOND).await;
+	let open = video.append_group(Frame::new(ms(1000), "a")).unwrap();
+	sleep(2 * SECOND).await;
+	let media = format!("video/{}", key(1000, 0));
+	let bytes = get(&store, &media).await.unwrap();
+	open.finish_at(1250).unwrap();
+
+	let retained = [key(1000, 0), key(1000, 1)];
+	sleep(4 * SECOND).await;
+	let stored = objects(&store, "video", true).await;
+	assert!(stored.keys().eq(&retained));
+	assert_eq!(get(&store, &media).await.unwrap(), bytes);
+	assert!(stored[&retained[1]].is_end_only());
+	assert_eq!(stored[&retained[1]].entries[0].end, Some(1250));
+
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	store.inner().take();
+	let task = spawn(&store, &broadcast, config);
+	sleep(4 * SECOND).await;
+	assert!(objects(&store, "video", true).await.keys().eq(&retained));
+	assert!(
+		!store
+			.inner()
+			.take()
+			.iter()
+			.any(|op| matches!(op, crate::mock::Op::Put(_)))
+	);
+
+	group(&video, &[(2000, "b")]);
+	sleep(5 * SECOND).await;
+	let stored = objects(&store, "video", true).await;
+	assert!(stored.keys().eq(&[key(2000, 0)]));
+	assert_eq!(contents(&stored), [[(2000, vec!["2000/b".to_string()])]]);
+
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_track_added_mid_recording_is_recorded() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();

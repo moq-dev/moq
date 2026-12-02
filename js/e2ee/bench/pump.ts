@@ -7,6 +7,7 @@ import { Credential } from "../src/index.ts";
 const GROUP_FRAMES = 64;
 const BUDGET = 32 * 1024 * 1024;
 const credential = new Credential({
+	profile: "moq-e2ee-01",
 	context: new TextEncoder().encode("bench"),
 	kid: 1,
 	secret: crypto.getRandomValues(new Uint8Array(32)),
@@ -23,7 +24,7 @@ for (const bytes of [160, 1_160, 16_384, 262_144]) {
 		const open: number[] = [];
 		// The first round warms the JIT and key imports and is discarded.
 		for (let round = 0; round < 6; round++) {
-			const generation = credential.produce();
+			const generation = credential.produce("bench.hang");
 			// No publisher limit: every group is sealed before the first is read.
 			const net = defined(
 				new Broadcast.Producer().createTrack(await generation.name("video"), {
@@ -31,22 +32,24 @@ for (const bytes of [160, 1_160, 16_384, 262_144]) {
 					maxAge: null,
 				}),
 			);
-			const consumer = credential.consume(generation.epoch).consume(net.subscribe({ ranges: [{}] }), "video");
+			const consumer = credential
+				.consume(generation.broadcast, generation.instance)
+				.consume(net.subscribe({ ranges: [{}] }), "video");
 			const producer = await generation.produce(net, "video");
 
 			const sealStart = performance.now();
 			const pending: Promise<void>[] = [];
-			let group = producer.appendGroup({ timestamp: Time.Timestamp.fromMillis(0), plaintext: payload });
+			let group = producer.appendGroup({ timestamp: Time.Timestamp.fromMillis(0), payload });
 			for (let frame = 1; frame < frames; frame++) {
 				const timestamp = Time.Timestamp.fromMillis(frame);
 				if (frame % GROUP_FRAMES === 0) {
 					const done = group;
 					void done.then((open) => open.finish());
-					group = producer.appendGroup({ timestamp, plaintext: payload });
+					group = producer.appendGroup({ timestamp, payload });
 					pending.push(group.then(() => undefined));
 				} else {
 					const open = group;
-					pending.push(open.then((g) => g.writeFrame(timestamp, payload)));
+					pending.push(open.then((g) => g.writeFrame({ timestamp, payload })));
 				}
 				if (pending.length >= depth) await pending.shift();
 			}
