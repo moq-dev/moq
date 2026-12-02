@@ -15,6 +15,7 @@ use std::{
 	ops,
 	sync::Arc,
 	task::Poll,
+	time::Duration,
 };
 
 use rangemap::{RangeMap, RangeSet};
@@ -1503,7 +1504,7 @@ impl FillGroups {
 	/// stale verdict under that age.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_groups(&self, groups: ops::Range<u64>, err: Error) {
-		self.inner.reject(groups, err);
+		self.inner.reject(groups, err, None);
 	}
 
 	/// Refuse a request for `run` with the source's answer, as [`Self::reject_groups`] does,
@@ -1512,7 +1513,7 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_run(&self, run: ops::Range<u64>, err: Error) -> bool {
 		if run.end - run.start <= 1 {
-			self.inner.reject(run, err);
+			self.inner.reject(run, err, None);
 			return false;
 		}
 		self.inner.reject_except_alone(run, err)
@@ -1811,30 +1812,25 @@ impl Inner {
 
 	/// Refuse `groups` with `err`, as their source answered a request for them.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn reject(&self, groups: ops::Range<u64>, err: Error) {
-		// Hoisted: a guard in the scrutinee would live through the arms, deadlocking against
-		// the drop's write.
+	fn reject(&self, groups: ops::Range<u64>, err: Error, max_age: Option<Duration>) {
+		// Drop the read guard before recording the verdict.
 		let bound = self.state.read().max_age_bound();
-		match (err, bound) {
-			// Past the publisher's max age, and so is every group older than it: a timed track's
-			// starts never rewind. The bound binds every reader, so the track holds it as a stale
-			// verdict under that age: retryable, it lasts only until new terms or the drop set's
-			// expiry window forget it.
-			(Error::Stream(StreamError::Old), Some(bound)) => {
-				let older = self.start.group..groups.end;
-				self.drop_groups(
-					&self.owed(older),
-					Error::Stream(StreamError::Old),
-					super::Hole::stale(bound),
-				);
-			}
+		let age = match (bound, max_age) {
+			(Some(bound), Some(age)) => Some(bound.min(age)),
+			(bound, age) => bound.or(age),
+		};
+		if super::is_stale(&err)
+			&& let Some(age) = age
+		{
+			// Older groups of this fill are stale too: a timed track's starts never rewind.
+			// The verdict cannot settle readers wider than the age the source judged under.
+			let older = self.start.group..groups.end;
+			self.drop_groups(&self.owed(older), err, super::Hole::stale(age));
+		} else {
 			// Anything else, a miss or an age not known here included, answers only this request:
 			// one starting at another frame may still be served, such as the tail of a group whose
 			// head expired. Refused for now, recorded nowhere.
-			(err, _) => {
-				let unresolved = self.unresolved(groups);
-				self.refuse(&unresolved, err);
-			}
+			self.refuse(&self.unresolved(groups), err);
 		}
 	}
 
@@ -1844,8 +1840,8 @@ impl Inner {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
 		// A stale verdict under the publisher's max age binds a group asked alone too.
-		if matches!(err, Error::Stream(StreamError::Old)) && self.state.read().max_age_bound().is_some() {
-			self.reject(run, err);
+		if super::is_stale(&err) && self.state.read().max_age_bound().is_some() {
+			self.reject(run, err, None);
 			return false;
 		}
 		let mut fills = self.fills.lock();
@@ -2088,7 +2084,14 @@ impl GroupFill {
 	/// `Error::Stream(StreamError::Old)` under the publisher's max age (with every older group of the fill)
 	/// is recorded, as a stale verdict under that age.
 	pub(crate) fn reject(self, err: Error) {
-		self.inner.reject(self.key..self.key + 1, err);
+		self.inner.reject(self.key..self.key + 1, err, None);
+	}
+
+	/// Keep the Max Age the source named in SUBSCRIBE_OLD when recording its stale verdict.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reject_old(self, max_age: Duration) {
+		self.inner
+			.reject(self.key..self.key + 1, Error::Stream(StreamError::Old), Some(max_age));
 	}
 
 	/// Answer the source's drop of `groups`, which this group's one-shot request named: its

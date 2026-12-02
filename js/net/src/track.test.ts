@@ -3634,6 +3634,25 @@ test("largest ends at the declared end while the producer stays open", async () 
 	producer.close();
 });
 
+test("skipping the largest settles the reader at the declared end", async () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const subscriber = producer.subscribe();
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	producer.finishAt({ group: 1n, frame: 0 });
+	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
+	const ended = subscriber.largest();
+	expect(await isPending(ended)).toBe(true);
+
+	try {
+		group.skip();
+		expect(await isPending(ended)).toBe(false);
+		expect(await ended).toBeUndefined();
+	} finally {
+		producer.close();
+	}
+});
+
 // Every sequence below a reached end already raised the largest, so a late group below it
 // changes nothing, and the ended stream stays ended.
 test("a late group below the largest changes nothing", async () => {

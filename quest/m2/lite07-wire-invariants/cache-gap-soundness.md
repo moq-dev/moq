@@ -22,4 +22,3 @@ Public API: none expected. Wire: none unless a counterexample requires a `lite-0
 ## Required
 
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - rewrites the track accounting and cache parity this family proves
-- [Fix largest() after skip, JS refusal errors, and one-shot OLD Max Age](/quest/m2/skip-largest-and-old-max-age.md) - fixes one-shot fill `SUBSCRIBE_OLD` `Max Age` preservation before proving cache soundness

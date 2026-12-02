@@ -376,7 +376,7 @@ async function fetchGroup(
 						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
 					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
 					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
-					throw holeError(recv);
+					throw recv.refusal ?? holeError(recv);
 				case "error":
 					throw recv.error;
 				case "done":
