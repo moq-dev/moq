@@ -2637,40 +2637,54 @@ impl TrackState {
 	/// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
 	/// the lowest arrival stands in for that floor, which a lower one still moves down, so a run
 	/// reaching it extends it down instead: that opens no gap. A proven copy never folds a gap,
-	/// so a run it left unaccounted under the floor would hold a reader reaching there, such as
-	/// an oldest read, forever: it accounts that run's keys alone instead, leaving the lowest
+	/// so a skip it left unaccounted under the floor would hold a reader reaching there, such
+	/// as an oldest read, forever: it accounts that skip's keys alone instead, leaving the lowest
 	/// arrival where the feed began, so the floor stays put and the reader's fill settles them.
+	/// Only a skip, which is final: a newer upstream subscription judges a drop there afresh.
 	fn forget_drops(&mut self, run: ops::Range<u64>) {
+		// Read before the drop set forgets which keys were skipped.
+		let skipped = match self.proven {
+			true => self.skipped_in(run.start..run.end.min(self.tail_floor())),
+			false => RangeSet::new(),
+		};
 		self.change_drops(run.clone(), None);
 		self.forgotten.record(run.clone());
-		self.account_given(run);
+		self.account_given(run, &skipped);
 	}
 
 	/// Account `run`, which the publisher accounted for without a group, in the arrivals as
-	/// [`Self::forget_drops`] says.
-	fn account_given(&mut self, run: ops::Range<u64>) {
+	/// [`Self::forget_drops`] says, with `skipped`, the skips under the tail's floor it holds.
+	fn account_given(&mut self, run: ops::Range<u64>, skipped: &RangeSet<u64>) {
 		let floor = self.tail_floor();
 		let reaches = self.start == FeedStart::Unknown
 			&& self
 				.arrivals
 				.lowest()
 				.is_some_and(|lowest| run.start < lowest && lowest <= run.end);
-		let under = self.proven && !reaches && run.start < floor;
-		let start = if reaches || under {
-			run.start
-		} else {
-			run.start.max(floor)
-		};
-		if start >= run.end {
-			return;
-		}
+		let start = if reaches { run.start } else { run.start.max(floor) };
 		// The highest accounted run starting at or below the run's end touches it when it ends
 		// at or past its start; otherwise it is the run below.
 		let start = match self.arrivals.end_below(run.end) {
+			_ if start >= run.end => run.end,
 			Some(end) if end >= start => start,
 			_ if self.proven => start,
 			below => below.map_or(floor, |end| end.max(floor)),
 		};
+		// A skip reaching the run joins it in one insertion: inserted alone at the arrivals'
+		// bound, it would be the lowest run, forgotten at once with every key under it.
+		let mut under: Vec<_> = skipped.iter().cloned().collect();
+		let mut joined = start;
+		while start < run.end
+			&& let Some(skip) = under.pop_if(|skip| skip.end >= joined)
+		{
+			joined = joined.min(skip.start);
+		}
+		if start < run.end {
+			under.push(joined..run.end);
+		}
+		if under.is_empty() {
+			return;
+		}
 		let now = self.cache.pool().now_wall();
 		// Only a first run takes this as the age of the gap below it, which nothing opened yet:
 		// the tail's, so an end already reached stays reached.
@@ -2679,20 +2693,20 @@ impl TrackState {
 			.end()
 			.and_then(|end| end.tail.pending())
 			.map_or(now, |tail| tail.min(now));
-		// Only the keys under the floor leave the lowest arrival where it was.
-		let split = if under { floor.min(run.end) } else { start };
-		self.arrivals.account_below(start..split, since);
-		self.arrivals.account(split..run.end, since);
+		for keys in under {
+			// Only the keys from the start of the run itself move the lowest arrival.
+			self.arrivals.account_under(keys.clone(), start, since);
+			self.cache.wakes().arrived(keys);
+		}
 		self.bill_arrivals();
-		self.cache.wakes().arrived(start..run.end);
 	}
 
 	/// Account `run`, which the upstream subscription feeding this copy dropped for itself
 	/// alone, as evicted groups are: arrived, so nothing waits on it as live again, and lost,
 	/// so a reader still owed one of its groups asks a fill, which the upstream answers afresh.
-	/// Below the tail's floor it is accounted only as [`Self::forget_drops`] says.
+	/// Nothing below the tail's floor is accounted, since nothing waits on it.
 	fn account_dropped(&mut self, run: ops::Range<u64>) {
-		self.account_given(run.clone());
+		self.account_given(run.clone(), &RangeSet::new());
 		let now = self.cache.pool().now_wall();
 		self.lost.expire(now, self.arrival_grace());
 		self.lost.dropped(run.clone(), now);
@@ -41073,6 +41087,55 @@ mod test {
 		assert!(state.arrivals.covers(8..11), "the skip's keys are accounted");
 		assert!(!state.arrivals.covers(5..6), "group 5 stays owed");
 		assert_eq!(state.arrivals.lowest(), Some(10), "the feed still began at 10");
+	}
+
+	/// At the arrivals' bound, a forgotten skip straddling the start joins the run above it in
+	/// one insertion: its piece under the start, inserted alone as the lowest run, would be
+	/// forgotten at once, giving up the keys under it that are still owed.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_skip_straddling_the_start_at_the_bound_gives_up_nothing_under_it() {
+		let mut producer = track_producer_pooled("test", cache::Pool::new(cache::Config::default()));
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		producer.skip_received(8..12);
+		write_group(&producer, 12);
+		{
+			let mut state = producer.modify().unwrap();
+			let now = state.cache.pool().now_wall();
+			for i in 0..crate::ledger::MAX_RUNS as u64 - 1 {
+				state.arrivals.account(14 + 2 * i..15 + 2 * i, now);
+			}
+			assert_eq!(state.arrivals.len(), crate::ledger::MAX_RUNS);
+		}
+		producer.forget_drops(8..12);
+		let state = producer.state.read();
+		assert_eq!(state.arrivals.forgotten(), None, "nothing under the skip was given up");
+		assert!(state.arrivals.covers(8..13), "the skip joined group 12's run");
+		assert_eq!(state.arrivals.lowest(), Some(10), "the feed began at its start");
+	}
+
+	/// A forgotten stale drop under the start stays unknown, since a newer upstream subscription
+	/// judges it afresh: only a skip there, which is final, is accounted.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_forgotten_stale_drop_under_the_start_stays_unknown() {
+		let mut producer = track_producer_pooled("test", cache::Pool::new(cache::Config::default()));
+		producer.received();
+		producer.proven();
+		producer.start_resolved(10).unwrap();
+		producer.give_up(0..4, Hole::stale(Duration::from_secs(1)));
+		producer.skip_received(4..8);
+		producer.forget_drops(0..8);
+		let state = producer.state.read();
+		assert_eq!(
+			state.arrivals.accounted(0..4).count(),
+			0,
+			"the stale drop stays unknown"
+		);
+		assert!(state.arrivals.covers(4..8), "the skip is accounted");
+		assert_eq!(state.arrivals.lowest(), None, "nothing arrived");
 	}
 
 	/// A copy whose wire names every start forgets the skip below where its feed starts once
