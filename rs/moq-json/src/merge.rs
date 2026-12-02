@@ -1,14 +1,12 @@
 //! Apply a JSON merge patch directly into the retained value.
 
-use std::cell::RefCell;
-
 use serde_json::{Map, Value};
 
 use crate::strict::{Key, Scratch};
 
 /// Validate the complete frame before changing the retained value, then apply its patch in place.
 /// Existing object keys and numeric values are reused instead of building a patch tree.
-pub(crate) fn apply_bytes(target: &mut Value, bytes: &[u8], scratch: &RefCell<Scratch>) -> crate::Result<()> {
+pub(crate) fn apply_bytes(target: &mut Value, bytes: &[u8], scratch: &mut Scratch) -> crate::Result<()> {
 	crate::strict::check(bytes, scratch)?;
 	Ok(apply_generated_bytes(target, bytes)?)
 }
@@ -146,7 +144,7 @@ mod test {
 			apply_bytes(
 				&mut target,
 				serde_json::to_string(&patch).unwrap().as_bytes(),
-				&RefCell::new(Scratch::default()),
+				&mut Scratch::default(),
 			)
 			.unwrap();
 			assert_eq!(target, expected);
@@ -156,14 +154,14 @@ mod test {
 	#[test]
 	fn malformed_patch_does_not_change_the_baseline() {
 		let mut target = json!({"a": 1, "b": 2});
-		assert!(apply_bytes(&mut target, br#"{"a":3,"b":[]"#, &RefCell::new(Scratch::default())).is_err());
+		assert!(apply_bytes(&mut target, br#"{"a":3,"b":[]"#, &mut Scratch::default()).is_err());
 		assert_eq!(target, json!({"a": 1, "b": 2}));
 	}
 
 	#[test]
 	fn empty_object_patch_does_not_panic() {
 		let mut target = json!({ "value": 1 });
-		apply_bytes(&mut target, br#"{"value":{}}"#, &RefCell::new(Scratch::default())).unwrap();
+		apply_bytes(&mut target, br#"{"value":{}}"#, &mut Scratch::default()).unwrap();
 		assert_eq!(target, json!({ "value": {} }));
 	}
 
@@ -171,7 +169,7 @@ mod test {
 	fn duplicate_keys_are_rejected_before_mutating_the_baseline() {
 		let mut target = json!({ "outer": { "x": 1 }, "tail": 2 });
 		let patch = br#"{"tail":3,"outer":{"x":2,"x":4}}"#;
-		let err = apply_bytes(&mut target, patch, &RefCell::new(Scratch::default())).unwrap_err();
+		let err = apply_bytes(&mut target, patch, &mut Scratch::default()).unwrap_err();
 		assert!(matches!(err, crate::Error::DuplicateKey), "{err}");
 		assert_eq!(target, json!({ "outer": { "x": 1 }, "tail": 2 }));
 	}
@@ -182,7 +180,7 @@ mod test {
 		let patch = br#"{"escaped\"key":2,"array":[null,3]}"#;
 		let mut expected = target.clone();
 		json_patch::merge(&mut expected, &serde_json::from_slice(patch).unwrap());
-		apply_bytes(&mut target, patch, &RefCell::new(Scratch::default())).unwrap();
+		apply_bytes(&mut target, patch, &mut Scratch::default()).unwrap();
 		assert_eq!(target, expected);
 	}
 }

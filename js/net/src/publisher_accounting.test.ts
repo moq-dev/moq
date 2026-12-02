@@ -38,8 +38,6 @@ type Step =
 	// Create a group through the publisher's held `Requests` handle, below the head or not.
 	| { create: number }
 	| { append: number }
-	// Drop at the head every key below this one the publisher never produced, as not found.
-	| { dropTo: number }
 	// Drop `[start, end)` as not found through the publisher's held `Requests` handle.
 	| { dropGroups: [number, number] }
 	// Close the `Requests` handle `create` holds, the last one in cases with no handler.
@@ -56,6 +54,8 @@ type Case = {
 	name: string;
 	// The publisher's pool idle window, so a short one evicts once the clock passes it.
 	expiry?: Duration;
+	// The time both readers start from, or the oldest key.
+	time?: number;
 	before: Step[];
 	after: Step[];
 	// Everything the ordered reader reads before `after` runs.
@@ -92,12 +92,10 @@ class Publisher {
 			if (typeof step === "object" && "create" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				this.writer.createGroup(frame(step.create)).finish();
-			} else if (typeof step === "object" && "dropTo" in step) {
-				defined(this.producer).dropTo(BigInt(step.dropTo), new NotFound("group"));
 			} else if (typeof step === "object" && "dropGroups" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				const [start, end] = step.dropGroups;
-				this.writer.dropGroups(BigInt(start), BigInt(end), new NotFound("group"));
+				this.writer.dropGroups(BigInt(start), BigInt(end));
 			} else if (typeof step === "object") {
 				defined(this.producer).appendGroup(frame(step.append)).finish();
 			} else if (step === "release") {
@@ -161,8 +159,9 @@ function parseGap(item: string | undefined) {
 	return match ? { start: match[1], end: match[2], kind: match[3] } : undefined;
 }
 
-function oldest(): Subscription {
-	return everyRange(withMax({ ranges: [{ start: 0n }], delay: { max: HOUR } }), { order: "ascending" });
+function oldest(time?: number): Subscription {
+	const range = { start: BigInt(time ?? 0) };
+	return everyRange(withMax({ ranges: [range], delay: { max: HOUR } }), { order: "ascending" });
 }
 
 // A lite-07 session pulling from `origin`, and the broadcast it receives.
@@ -234,7 +233,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		}
 
 		const items: string[] = [];
-		const ordered = broadcast.track("text").subscribe(oldest()).ordered();
+		const ordered = broadcast.track("text").subscribe(oldest(c.time)).ordered();
 		cleanup.push(() => ordered.close());
 		const orderedTask = (async () => {
 			for (;;) {
@@ -250,7 +249,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 			}
 		})();
 		const arrivals: string[] = [];
-		const arrival = broadcast.track("text").subscribe(oldest());
+		const arrival = broadcast.track("text").subscribe(oldest(c.time));
 		cleanup.push(() => arrival.close());
 		const arrivalTask = (async () => {
 			for (;;) {
@@ -348,15 +347,15 @@ const cases: Case[] = [
 	// append skips only from its end.
 	{
 		name: "drop before first append",
-		before: [{ dropTo: 10 }, { append: 12 }, { append: 13 }],
+		before: [{ dropGroups: [0, 10] }, { append: 12 }, { append: 13 }],
 		after: ["finish"],
 		early: ["gap 0..10 not found", "group 12", "group 13"],
 		ordered: ["gap 0..10 not found", "group 12", "group 13", "end"],
 	},
-	// A drop at the head between appends: the next append skips only past it.
+	// A drop between appends: the next append skips only past it.
 	{
 		name: "drop between appends",
-		before: [{ append: 1 }, { dropTo: 5 }, { append: 7 }],
+		before: [{ append: 1 }, { dropGroups: [2, 5] }, { append: 7 }],
 		after: ["finish"],
 		early: ["group 1", "gap 2..5 not found", "group 7"],
 		ordered: ["group 1", "gap 2..5 not found", "group 7", "end"],
@@ -441,6 +440,39 @@ const cases: Case[] = [
 		after: ["finish"],
 		early: ["group 0", "group 1000", "group 2000"],
 		ordered: ["group 0", "group 1000", "group 2000", "end"],
+	},
+	// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
+	// back: every path names the keys from the time to the next group held not found, and a relay
+	// starts the range there rather than at that group, which would pass over them. The idle window
+	// leaves only the newest group, where the Rust case keeps two.
+	{
+		name: "time in evicted",
+		expiry: Duration.millis(1_000),
+		time: 2500,
+		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }, { append: 3000 }, { append: 4000 }],
+		after: ["finish"],
+		early: ["gap 2500..3001 not found", "group 4000"],
+		ordered: ["gap 2500..3001 not found", "group 4000", "end"],
+		known: [
+			// As for "evicted": the publisher keeps no record of the groups its cache let go of, so
+			// neither a direct read nor a cold relay copy names them.
+			{ links: 0, early: ["group 4000"], ordered: ["group 4000", "end"] },
+			{ links: 1, warm: false, early: ["group 4000"], ordered: ["group 4000", "end"] },
+			{ links: 2, warm: false, early: ["group 4000"], ordered: ["group 4000", "end"] },
+			// A warmed copy asks a fill below its live group from 0, which the publisher drops whole,
+			// and names it only after the finish.
+			{ links: 1, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
+			{ links: 2, warm: true, early: [], ordered: ["gap 0..4000 not found", "group 4000", "end"] },
+		],
+	},
+	// A time start before every group starts at the first group.
+	{
+		name: "time before every group",
+		time: 5,
+		before: [{ append: 10 }, { append: 11 }],
+		after: ["finish"],
+		early: ["group 10", "group 11"],
+		ordered: ["group 10", "group 11", "end"],
 	},
 ];
 

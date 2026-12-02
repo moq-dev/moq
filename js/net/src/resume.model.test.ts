@@ -484,10 +484,10 @@ class Model {
 				copy.givenUp.add(op.group);
 				const entry = copy.groups.get(op.group);
 				if (entry?.writer) {
-					entry.writer.abort(giveUp());
+					hooks.abortGroup(entry.writer, giveUp());
 					entry.writer = undefined;
 				} else if (!entry) {
-					hooks.dropTrackGroups(copy.track, BigInt(op.group), BigInt(op.group + 1), { error: giveUp() });
+					hooks.dropTrackGroups(copy.track, BigInt(op.group), BigInt(op.group + 1), { reason: "drop" });
 				}
 				identity.givenUp.add(op.group);
 				break;
@@ -607,7 +607,7 @@ class Model {
 		if (!copy) return;
 		publisher.routes[slot] = undefined;
 		copy.serving.close();
-		for (const { writer } of copy.groups.values()) writer?.abort(routeFailure());
+		for (const { writer } of copy.groups.values()) if (writer) hooks.abortGroup(writer, routeFailure());
 		copy.track.abort(routeFailure());
 		copy.broadcast.close();
 		if (publisher.live().length === 0) {
@@ -847,7 +847,7 @@ class Model {
 					if (reader.reading.has(Number(group))) {
 						throw fail(
 							index,
-							`dropped ${drop.start}..${drop.end} (${drop.error}) after handing out ${group}`,
+							`dropped ${drop.start}..${drop.end} (${drop.reason}) after handing out ${group}`,
 						);
 					}
 				}

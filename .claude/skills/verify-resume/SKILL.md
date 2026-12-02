@@ -48,7 +48,7 @@ Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and St
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |
 | `rs/moq-net/src/model/track.rs` `TrackState::is_complete`, `may_land`, `max_key`, `Consumer::latest_key`, `Consumer::poll_arrived`, `track::Subscriber::has_unread_group`, `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
 | `rs/moq-net/src/model/track.rs` `TrackState::evict_group` | `Evict`, `Arrived` |
-| `rs/moq-net/src/model/resume.rs` `Reader::skipped_in`, `Copy::skipped_in`, `rs/moq-net/src/model/skips.rs` `Skips::learn` (from `Reader::sync` and `let_go`) | `Known`, `kept` in `Sync` and `LetGo` |
+| `rs/moq-net/src/model/resume.rs` `Reader::skipped_in`, `Copy::skipped_in`, `rs/moq-net/src/model/skips.rs` `Skips::learn` (from `Reader::sync` and `let_go`; `Reader::keep_floor_skips` is left out) | `Known`, `kept` in `Sync` and `LetGo` |
 | `rs/moq-net/src/model/track.rs` `TrackState::skip_groups` | `Skip` |
 | `rs/moq-net/src/model/resume.rs` `Recover::undelivered`, `outgrows_judging`, `poll_serving` (StaleRecover) | `Recover` |
 | `rs/moq-net/src/model/track.rs` `Producer::judge_under`, `Consumer::judged_under`, `settles` (StaleRecover) | `Retune`, `Reset`, `Recover` |
@@ -56,4 +56,4 @@ Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and St
 
 ## Not covered
 
-ResumeReader has one reader, so the shared logical-track `Skips`, its pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `unpark`, `release`, a dropped reader) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `resume.rs` own the rest.
+ResumeReader has one reader, so the shared logical-track `Skips`, its pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `park`, `unpark`, `release`, a dropped reader of a copy the front no longer serves) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `resume.rs` own the rest.

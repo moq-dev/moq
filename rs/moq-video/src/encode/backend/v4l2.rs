@@ -6,7 +6,7 @@
 //! spends its CPU on openh264.
 //!
 //! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
-//! interface is ioctls on a device node and `moq_v4l` checks its bindings in),
+//! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.
 //!
@@ -39,8 +39,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use moq_net::Timestamp;
-use moq_v4l::sys::{
+use kodecs_v4l::sys::{
 	V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
 	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
 	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
@@ -64,6 +63,7 @@ use moq_v4l::sys::{
 	v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
 	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
 };
+use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, Qp};
 use super::{Backend, Encoded, keyframe_annexb};

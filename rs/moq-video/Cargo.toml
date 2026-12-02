@@ -17,7 +17,7 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # default: every feature that needs libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
-# it turns it on. `capture` no longer costs anything on Linux (moq-v4l checks its
+# it turns it on. `capture` no longer costs anything on Linux (kodecs-v4l checks its
 # bindings in) and stays opt-in only until every distribution ships it. The
 # features exist so a consumer can pick what it wants, not to hide code
 # from the default compile (`just check` lints default features only, so the
@@ -30,23 +30,23 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # bindings never build device or rendering stacks.
 default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
 # Native camera and screen capture. Costs the build nothing on any platform:
-# Linux goes through moq-v4l (bindings checked in), macOS and Windows use OS
+# Linux goes through kodecs-v4l (bindings checked in), macOS and Windows use OS
 # frameworks (Windows display/window capture requires Windows 10 2004+ WGC).
 # Still off by default until every distribution ships it, which is
 # a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
-capture = ["dep:moq-v4l", "dep:x11rb", "dep:zune-jpeg"]
+capture = ["dep:kodecs-v4l", "dep:x11rb", "dep:zune-jpeg"]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
 # behind a feature because these NDK entry points require API 26, so a consumer
 # building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
-# feature because they are one dependency stack (cudarc + moq-nvenc, plus a
+# feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
 # libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
 # CUDA frame to encode in place, so splitting them saves no build and costs the
 # zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:moq-nvenc", "dep:libloading"]
+nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
@@ -73,13 +73,13 @@ vaapi = ["dep:moq-vaapi"]
 # on `/dev/video11` produced Constrained Baseline 640x360 that plays back
 # correctly, and the decoder played a 640x360 stream for a minute without a
 # failure and is what automatic selection picks on that board. Costs the build
-# nothing (moq-v4l checks its bindings in), so it is on by default beside
+# nothing (kodecs-v4l checks its bindings in), so it is on by default beside
 # `vaapi` and `nvidia`, and stays a feature as one vendor's hardware path that a
 # consumer can build alone. A host with no M2M codec node fails at open, so
 # automatic backend selection falls through to the next
 # encoder or decoder; `Kind::Named("openh264")` sidesteps it on a board whose
 # driver misbehaves.
-v4l2 = ["dep:moq-v4l"]
+v4l2 = ["dep:kodecs-v4l"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
 # converts a frame to RGBA and hands back a texture the caller presents, and the
 # export that hands a drawn texture to an encoder. wgpu loads Vulkan / Metal / D3D
@@ -134,6 +134,9 @@ openh264 = { version = "0.9.8", optional = true }
 # features it needs; cargo unifies this on the same version it depends on, so the
 # raw API types stay identical.
 openh264-sys2 = { version = "0.9.8", default-features = false, optional = true }
+# Keeps `decode::Consumer` `Sync` around a `!Sync` reader it reaches only through `&mut self`.
+# Already in the workspace graph via axum, reqwest, and tower.
+sync_wrapper = "1.0.2"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing = { workspace = true }
@@ -187,8 +190,8 @@ ash = { workspace = true, optional = true }
 # portal futures resolve under any runtime, tokio included.
 ashpd = { version = "0.13", optional = true, default-features = false, features = ["async-io", "screencast", "camera"] }
 # The NVIDIA codecs, behind the default-on `nvidia` feature. Everything is
-# dlopen'd at runtime: cudarc loads CUDA, and moq-nvenc (an in-tree fork of
-# nvidia-video-codec-sdk, see rs/moq-nvenc) loads libnvidia-encode. So the binary
+# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs's fork of
+# nvidia-video-codec-sdk) loads libnvidia-encode. So the binary
 # links on a GPU-less builder and still starts on machines without the NVIDIA
 # driver, falling back to the next encoder (see backend::open). `cuda-12020` pins
 # the CUDA API version so the build needs no CUDA toolkit.
@@ -196,6 +199,15 @@ ashpd = { version = "0.13", optional = true, default-features = false, features 
 # extra dependencies); libnvrtc itself is never loaded since we ship pre-built PTX
 # (see frame/nv12_resize.ptx) that the driver JIT-compiles.
 cudarc = { workspace = true, features = ["nvrtc"], optional = true }
+kodecs-nvenc = { workspace = true, optional = true }
+# Native V4L2 webcam capture and, behind the `v4l2` feature, the M2M hardware
+# codecs. A fork of `v4l` (moq-dev/kodecs) with the videodev2.h
+# bindings checked in, so the build needs no libclang or kernel headers. It
+# streams MMAP buffers; MJPEG cameras are decoded with the pure-Rust `zune-jpeg`
+# (no libjpeg/IJG). The codec backends use its raw layer (`kodecs_v4l::sys` for the
+# videodev2.h structs, `kodecs_v4l::v4l2::vidioc` for the request codes) rather
+# than a second V4L2 crate, so no ioctl struct is hand-rolled.
+kodecs-v4l = { workspace = true, optional = true }
 # Mapping a linear DMA-BUF for the universal CPU I420 fallback, and the V4L2 M2M
 # codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
 # an honest error instead of treating tiled memory as rows.
@@ -206,15 +218,6 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
-moq-nvenc = { workspace = true, optional = true }
-# Native V4L2 webcam capture and, behind the `v4l2` feature, the M2M hardware
-# codecs. An in-tree fork of `v4l` (see rs/moq-v4l) with the videodev2.h
-# bindings checked in, so the build needs no libclang or kernel headers. It
-# streams MMAP buffers; MJPEG cameras are decoded with the pure-Rust `zune-jpeg`
-# (no libjpeg/IJG). The codec backends use its raw layer (`moq_v4l::sys` for the
-# videodev2.h structs, `moq_v4l::v4l2::vidioc` for the request codes) rather
-# than a second V4L2 crate, so no ioctl struct is hand-rolled.
-moq-v4l = { workspace = true, optional = true }
 # Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
 # default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
 # NEEDED libva, and the bindings are checked in, so the build needs neither

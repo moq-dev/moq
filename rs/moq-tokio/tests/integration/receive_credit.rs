@@ -937,7 +937,7 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	.expect("connect timeout")
 	.expect("request");
 	let session = request
-		.respond(web_transport_proto::ConnectResponse::OK.with_protocol(version.alpn()))
+		.respond(web_transport_proto::ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn()))
 		.await
 		.expect("respond");
 	let origin = moq_tokio::origin::spawn();

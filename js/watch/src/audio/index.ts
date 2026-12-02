@@ -1,3 +1,3 @@
-export * from "./decoder";
-export * from "./emitter";
-export * from "./source";
+export * from "./decoder.ts";
+export * from "./emitter.ts";
+export * from "./source.ts";

@@ -103,7 +103,7 @@ test("Consumer waits on a non-sequential hang group because it has no per-frame 
 	consumer.close();
 });
 
-// A skip past a group already begun records where it ended, as Rust's `skip_to` does, so a later group
+// A skip past a group already begun records where it ended, as Rust's `TrackState::skip_to` does, so a later group
 // continuing its timeline reads on without a gap. Sparse sequence numbers leave only the timeline to
 // prove nothing is missing, and the empty group in between says nothing of it.
 test("Consumer reads on without a gap past a group it skipped", async () => {

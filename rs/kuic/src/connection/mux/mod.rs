@@ -18,7 +18,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use super::{
-	Error as ConnectionError, KeepAlive, KeepAliveError, ThinRetransmits,
+	Error as ConnectionError, ThinRetransmits,
 	datagrams::DatagramState,
 	spaces::Retransmits,
 	stats::FrameStats,
@@ -200,7 +200,7 @@ impl Connection {
 			config.stream_receive_window(),
 		);
 		streams.set_ordered();
-		let timer = Timer::new(config.handshake_timeout, now);
+		let timer = Timer::new(config.handshake_timeout, config.limits.ping_interval, now);
 		Self {
 			side,
 			config,
@@ -445,28 +445,14 @@ impl Connection {
 		self.observe_credit(now);
 	}
 
-	/// Start `keep_alive` at `now`, replacing any running, measured from the last record received
-	///
-	/// A QX_PING goes out every half of `soft` while the peer stays unheard, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`ConnectionError::TimedOut`] once `hard` does. Errors, changing
-	/// nothing, on draft-00, which has no QX_PING, or a `hard` longer than the negotiated idle
-	/// timeout.
-	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		if !self.config.version.uses_records() {
-			return Err(KeepAliveError::Unsupported);
-		}
-		let old = self.timer.set_keep_alive(keep_alive, now)?;
-		let stale = self.timer.is_stale();
-		if old.map_or(stale, |old| old.is_stale() != stale) {
-			self.streams.waits.wake_stale();
-		}
-		// The driver reads the new deadline when it next polls.
-		self.streams.waits.wake_transmit();
-		Ok(())
+	/// Whether the connection can probe a quiet peer: on the drafts that carry QX_PING (01 and
+	/// later). With neither side's idle timeout nor a configured PING interval it never does, and
+	/// the peer stays live; the session is silent only with [`Config::rtt_interval`] off too.
+	pub fn probes(&self) -> bool {
+		self.config.version.uses_records()
 	}
 
-	/// Whether a [`KeepAlive`] found the peer unheard for its `soft` limit
+	/// Whether the peer went unheard for twice the probe interval
 	pub fn is_stale(&self) -> bool {
 		self.timer.is_stale()
 	}
@@ -568,7 +554,10 @@ impl Connection {
 			// A lower limit can make a credit update once deemed insignificant significant.
 			self.streams.queue_max_stream_id(&mut self.pending);
 		}
-		// MAX_DATA or MAX_STREAMS may be due.
+		if let Some(interval) = limits.ping_interval {
+			self.timer.set_ping_interval(interval);
+		}
+		// MAX_DATA or MAX_STREAMS may be due, and a new PING interval moves the timer's deadline.
 		self.streams.waits.wake_transmit();
 		Ok(())
 	}
@@ -1002,7 +991,8 @@ impl Connection {
 			),
 			false => None,
 		};
-		self.timer.established(idle, self.config.rtt_interval, now);
+		let probing = self.config.version.uses_records();
+		self.timer.established(idle, self.config.rtt_interval, probing, now);
 		self.peer = Some(peer);
 		self.streams.waits.connected();
 		Ok(())

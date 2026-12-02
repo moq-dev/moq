@@ -13,7 +13,6 @@ members = [
     "rs/moq-auth/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
-    "rs/moq-rtmp/fuzz",
     "rs/moq-uring/fuzz",
     "rs/qmux/fuzz",
 ]
@@ -22,7 +21,6 @@ default-members = [
     "rs/kio",
     "rs/kio/macros",
     "rs/kongest",
-    "rs/kopus",
     "rs/kuic",
     "rs/kuic-sock",
     "rs/hang",
@@ -44,7 +42,6 @@ default-members = [
     "rs/moq-net",
     "rs/moq-net-tests",
     "rs/moq-mux",
-    "rs/moq-nvenc",
     "rs/moq-relay",
     "rs/moq-rtmp",
     "rs/moq-rtsp",
@@ -54,7 +51,6 @@ default-members = [
     "rs/moq-tokio",
     "rs/moq-transcode",
     "rs/moq-uring",
-    "rs/moq-v4l",
     "rs/moq-vaapi",
     "rs/moq-video",
     "rs/moq-webrtc",
@@ -128,12 +124,22 @@ indexmap = "2.14.2"
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
-kio = { version = "0.6.2", path = "rs/kio" }
+kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.1.0"
+# NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
+# the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
+kodecs-nvenc = "0.1.0"
+# Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
+kodecs-opus = "0.1.0"
+# RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
+kodecs-rtmp = "0.1.0"
+# Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
+# moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
+# only; an empty stub elsewhere.
+kodecs-v4l = "0.1.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
-kopus = { version = "0.1.0", path = "rs/kopus" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }
 kuic-sock = { version = "0.1.0", path = "rs/kuic-sock" }
@@ -154,10 +160,6 @@ moq-loc = { version = "0.2.19", path = "rs/moq-loc" }
 moq-msf = { version = "0.5.1", path = "rs/moq-msf" }
 moq-mux = { version = "0.10.11", path = "rs/moq-mux" }
 moq-net = { version = "0.3.10", path = "rs/moq-net" }
-# NVENC bindings, forked from ViliamVadocz/nvidia-video-codec-sdk to dlopen the
-# driver at runtime. Compiles on any platform (macOS included) but only actually
-# used by moq-video on Linux.
-moq-nvenc = { version = "0.1.2", path = "rs/moq-nvenc" }
 moq-relay = { version = "0.17.2", path = "rs/moq-relay", default-features = false }
 moq-rtmp = { version = "0.3.11", path = "rs/moq-rtmp" }
 moq-rtsp = { version = "0.0.1", path = "rs/moq-rtsp" }
@@ -174,10 +176,6 @@ moq-transcode = { version = "0.1.10", path = "rs/moq-transcode", default-feature
 # stack the io_uring path compiles; cargo features are additive, so a default-on
 # backend could not be opted out of.
 moq-uring = { version = "0.0.12", path = "rs/moq-uring", default-features = false }
-# In-tree fork of `v4l` with the videodev2.h bindings checked in, so moq-video's
-# `capture` and `v4l2` need no libclang or kernel headers. Linux only; an empty
-# stub elsewhere.
-moq-v4l = { version = "0.1.0", path = "rs/moq-v4l" }
 # In-tree fork of cros-libva + cros-codecs with the libva bindings checked in.
 # dlopen's libva at runtime (no libva-dev at build, no NEEDED libva in the binary).
 moq-vaapi = { version = "0.2.1", path = "rs/moq-vaapi" }
@@ -251,12 +249,17 @@ uniffi = "0.32"
 url = "2"
 usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
-web-transport-proto = "0.6.4"
+web-transport-proto = "0.7.0"
 web-transport-trait = "0.5"
 wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
+
+# One kio, so the ambient clock kodecs-rtmp's sessions read (from crates.io's kio) is the one
+# the gateway and its simulated tests drive.
+[patch.crates-io]
+kio = { path = "rs/kio" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`

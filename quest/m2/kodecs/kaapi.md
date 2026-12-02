@@ -37,6 +37,10 @@ Agent decisions (2026-11-29, /quest-plan):
 - [h265-min-width](/quest/m3/h265-min-width.md), if still open, stays here
   when the fix is in moq-video, or moves when it is in kodecs-vaapi.
 - moq-dev/vaapi still receives automated quest bumps; archive it so they stop.
+- kodecs-vaapi is a new crate name, so its first version is the
+  maintainer's manual publish ([the epic](/quest/m2/kodecs/README.md) has the
+  steps), and moq-video's and moq-transcode's switch to it waits for that
+  publish (2026-12-01, [#10163](https://github.com/moq-dev/moq/issues/10163)).
 
 Public API: `moq-vaapi` is replaced by `kodecs-vaapi`, with the same API under the
 new crate name. Wire: none.

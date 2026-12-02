@@ -150,16 +150,16 @@ class SmokeTest {
     }
 
     @Test
-    fun `stream abort preserves protocol details`() = runTest {
+    fun `group abort reaches a reader as a stream cancel`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("errors", null)
             val producer = track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL)))
             val group = broadcast.consume().fetchGroup("errors", 0uL, FetchGroupOptions())
-            producer.abort(404u)
+            producer.abort()
             val error = assertFailsWith<MoqException.Protocol> { group.readFrame() }
             assertEquals(ErrorScope.STREAM, error.details.scope)
-            assertEquals(468u, error.details.code)
-            assertEquals(ProtocolKind.APP, error.details.kind)
+            assertEquals(1u, error.details.code)
+            assertEquals(ProtocolKind.CANCEL, error.details.kind)
         }
     }
 

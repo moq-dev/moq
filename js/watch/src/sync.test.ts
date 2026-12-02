@@ -9,8 +9,8 @@ import { Manual } from "@moq/clock/test";
 const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 
 import { Signal } from "@moq/signals";
-import { target } from "./audio/latency";
-import { type Delay, type Span, Sync } from "./sync";
+import { target } from "./audio/latency.ts";
+import { type Delay, type Span, Sync } from "./sync.ts";
 
 // Effects in @moq/signals flush on a microtask, so let pending updates drain before asserting.
 const flush = () => yieldNow();

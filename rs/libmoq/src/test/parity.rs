@@ -147,8 +147,9 @@ fn group_ready_across_a_broadcast_close() {
 	assert_eq!(moq_publish_group_finish(declared_group), 0);
 	assert!(declared_wait.woken() && declared_wait.poll());
 
-	assert!(
-		moq_publish_group_abort(open_group, 0) < 0,
+	assert_eq!(
+		moq_publish_group_abort(open_group),
+		0,
 		"the close already ended the group; this only releases its handle"
 	);
 	assert_eq!(moq_origin_close(origin), 0);

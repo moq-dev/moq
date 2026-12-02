@@ -2184,14 +2184,22 @@ impl TrackState {
 	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::clock::Instant, fetch: bool) -> Unfed {
 		let mut out = Unfed::default();
 		let grace = self.arrival_grace();
-		// Delivered, so no verdict on the feed: a reader that never took one asks for it again.
+		// Accounted for by the feed, and not lost since: never coming.
 		let fed = |arrived: ops::Range<u64>, out: &mut Unfed| {
-			out.never.insert(arrived.clone());
-			for key in self.lost.within(arrived, now, grace) {
-				out.never.remove(key..key + 1);
-				out.lost.insert(key..key + 1);
-			}
+			out.never.insert(arrived);
 		};
+		let mut rest = RangeSet::new();
+		rest.insert(hole.clone());
+		// What the feed's own subscription dropped is asked again, wherever the feed starts, as
+		// is a group it delivered whose copies were given up for now, before the cache reclaims it.
+		for run in self.lost.within(hole.clone(), now, grace).iter() {
+			rest.remove(run.clone());
+			out.lost.insert(run.clone());
+		}
+		for (&key, _) in self.lookup.range(hole.clone()).filter(|(_, slot)| slot.is_abandoned()) {
+			rest.remove(key..key + 1);
+			out.lost.insert(key..key + 1);
+		}
 		// Nothing more arrives after an abort, a seal, once the live edge reached a declared
 		// end with no tail owed, while no subscription feeds the copy, or on a local track with
 		// a fill handler attached: ask fills and settle refusals immediately. A track's own
@@ -2199,7 +2207,9 @@ impl TrackState {
 		// waits on it as a subscription does, until an append or skip passes it or the
 		// producer finishes.
 		if self.immediate_misses() {
-			fed(hole, &mut out);
+			for run in rest.iter() {
+				fed(run.clone(), &mut out);
+			}
 			return out;
 		}
 		let judge = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
@@ -2214,8 +2224,6 @@ impl TrackState {
 			}
 			_ => judge(groups, out),
 		};
-		let mut rest = RangeSet::new();
-		rest.insert(hole.clone());
 		// The groups no subscription's ranges cover never arrive but by a fill. Only a fetch
 		// judges by them: a subscriber's own ranges feed it once the upstream catches up.
 		if let super::Fed::Groups(groups) = &self.fed
@@ -2267,23 +2275,27 @@ pub(super) struct Unfed {
 	pub awaited: Vec<(ops::Range<u64>, Option<crate::clock::Instant>)>,
 }
 
-/// The live groups the pool evicted after they arrived, by when it did and at what size. The
-/// feed delivered them, so a reader that had not taken one yet asks for it again, whatever a
-/// fill told it before it arrived, instead of giving it up as never sent. Its size says whether
-/// a fill could hold it again (see [`TrackState::unholdable`]): one bigger than the room beside
-/// the pins and the holds would be evicted again as it lands, and asked again, forever.
+/// The live groups the pool evicted after they arrived, by when it did and at what size, and
+/// the runs the subscription feeding the copy dropped for itself alone, by when. The feed
+/// accounted for them, so a reader that had not taken one yet asks for it again, whatever a
+/// fill told it before, instead of giving it up as never sent. An evicted group's size says
+/// whether a fill could hold it again (see [`TrackState::unholdable`]): one bigger than the
+/// room beside the pins and the holds would be evicted again as it lands, and asked again,
+/// forever.
 ///
 /// Kept a miss grace, the window the arrivals hold a gap for: a group's successor arrived
-/// before it, so by then every reader's budget has given up on the group anyway. Evictions
+/// before it, so by then every reader's budget has given up on the group anyway. Entries
 /// come in time order, so expiring is a pop from the front. Each entry bills the pool
 /// [`LOST_OVERHEAD`], and paying eviction debt forgets the oldest first: a group forgotten
 /// early is given up as never sent, as one past the grace is.
 #[derive(Default)]
 pub(super) struct Lost {
 	keys: BTreeMap<u64, Eviction>,
-	// Every eviction still within the grace, one re-arrived since included until it expires,
-	// which bounds this by the evictions in a grace.
-	order: VecDeque<(crate::clock::Instant, u64)>,
+	// Dropped runs, by when: a run is as cheap as a key, however wide a peer made it.
+	dropped: RangeMap<u64, crate::clock::Instant>,
+	// Every entry still within the grace, one re-arrived since included until it expires,
+	// which bounds this by the entries in a grace.
+	order: VecDeque<(crate::clock::Instant, ops::Range<u64>)>,
 }
 
 /// One group [`Lost`] holds.
@@ -2294,79 +2306,109 @@ struct Eviction {
 	size: u64,
 }
 
-/// What one [`Lost`] entry bills: its slot in the eviction order, and its key's entry, at
+/// What one [`Lost`] entry bills: its slot in the order, and its key's or run's entry, at
 /// the half-packed node a `BTreeMap` averages.
-pub(super) const LOST_OVERHEAD: u64 =
-	(size_of::<(crate::clock::Instant, u64)>() + 2 * size_of::<(u64, Eviction)>()) as u64;
+pub(super) const LOST_OVERHEAD: u64 = {
+	let (key, run) = (
+		size_of::<(u64, Eviction)>(),
+		size_of::<(ops::Range<u64>, crate::clock::Instant)>(),
+	);
+	(size_of::<(crate::clock::Instant, ops::Range<u64>)>() + 2 * if key > run { key } else { run }) as u64
+};
 
 impl Lost {
 	/// Record `key`, evicted at `now` at `size`.
 	pub fn evicted(&mut self, key: u64, now: crate::clock::Instant, size: u64) {
 		self.keys.insert(key, Eviction { at: now, size });
-		self.order.push_back((now, key));
+		self.order.push_back((now, key..key + 1));
+	}
+
+	/// Record `run`, which the subscription feeding the copy dropped for itself alone at `now`.
+	/// A run already recorded whole keeps its first record, so a peer repeating a drop costs
+	/// no entry per message.
+	pub fn dropped(&mut self, run: ops::Range<u64>, now: crate::clock::Instant) {
+		if run.is_empty() || self.dropped.gaps(&run).next().is_none() {
+			return;
+		}
+		self.dropped.insert(run.clone(), now);
+		self.order.push_back((now, run));
 	}
 
 	/// The cache holds `key` again.
 	pub fn cached(&mut self, key: u64) {
 		self.keys.remove(&key);
+		self.dropped.remove(key..key + 1);
 	}
 
-	/// Forget what was evicted a full `grace` ago.
+	/// Forget what was lost a full `grace` ago.
 	pub fn expire(&mut self, now: crate::clock::Instant, grace: Duration) {
-		while let Some(&(at, key)) = self.order.front() {
-			if now.duration_since(at) < grace {
+		while let Some((at, _)) = self.order.front() {
+			if now.duration_since(*at) < grace {
 				break;
 			}
-			self.order.pop_front();
-			self.forget(key, at);
+			let (at, run) = self.order.pop_front().expect("checked");
+			self.forget(run, at);
 		}
 	}
 
-	/// Forget the oldest eviction, returning whether there was one.
+	/// Forget the oldest entry, returning whether there was one.
 	pub fn forget_oldest(&mut self) -> bool {
-		let Some((at, key)) = self.order.pop_front() else {
+		let Some((at, run)) = self.order.pop_front() else {
 			return false;
 		};
-		self.forget(key, at);
+		self.forget(run, at);
 		true
 	}
 
-	/// Forget `key`'s eviction at `at`, unless it was evicted again since.
-	fn forget(&mut self, key: u64, at: crate::clock::Instant) {
-		if self.keys.get(&key).is_some_and(|eviction| eviction.at == at) {
-			self.keys.remove(&key);
+	/// Forget what of `run` was lost at `at`, unless it was lost again since.
+	fn forget(&mut self, run: ops::Range<u64>, at: crate::clock::Instant) {
+		if run.end == run.start + 1 && self.keys.get(&run.start).is_some_and(|eviction| eviction.at == at) {
+			self.keys.remove(&run.start);
+		}
+		let stale: Vec<ops::Range<u64>> = self
+			.dropped
+			.overlapping(&run)
+			.filter(|(_, when)| **when == at)
+			.map(|(dropped, _)| dropped.start.max(run.start)..dropped.end.min(run.end))
+			.collect();
+		for stale in stale {
+			self.dropped.remove(stale);
 		}
 	}
 
-	/// Whether it holds an eviction of any key in `groups`, expired or not.
+	/// Whether it holds an entry for any key in `groups`, expired or not.
 	pub fn holds(&self, groups: ops::RangeInclusive<u64>) -> bool {
-		self.keys.range(groups).next().is_some()
+		let run = *groups.start()..groups.end().saturating_add(1);
+		self.keys.range(groups).next().is_some() || self.dropped.overlaps(&run)
 	}
 
-	/// Whether it holds no eviction, expired or not.
+	/// Whether it holds no entry, expired or not.
 	pub fn is_empty(&self) -> bool {
 		self.order.is_empty()
 	}
 
-	/// How many evictions it holds, each billed [`LOST_OVERHEAD`].
+	/// How many entries it holds, each billed [`LOST_OVERHEAD`].
 	pub fn len(&self) -> usize {
 		self.order.len()
 	}
 
-	/// The keys in `hole` evicted less than `grace` before `now`.
-	fn within(
-		&self,
-		hole: ops::Range<u64>,
-		now: crate::clock::Instant,
-		grace: Duration,
-	) -> impl Iterator<Item = u64> + '_ {
-		self.keys
-			.range(hole)
-			.filter(move |(_, eviction)| now.duration_since(eviction.at) < grace)
-			.map(|(key, _)| *key)
+	/// The keys in `hole` lost less than `grace` before `now`.
+	fn within(&self, hole: ops::Range<u64>, now: crate::clock::Instant, grace: Duration) -> RangeSet<u64> {
+		let mut within: RangeSet<u64> = self
+			.keys
+			.range(hole.clone())
+			.filter(|(_, eviction)| now.duration_since(eviction.at) < grace)
+			.map(|(key, _)| *key..key + 1)
+			.collect();
+		for (run, at) in self.dropped.overlapping(&hole) {
+			if now.duration_since(*at) < grace {
+				within.insert(run.start.max(hole.start)..run.end.min(hole.end));
+			}
+		}
+		within
 	}
 
-	/// The keys in `groups` it holds, with the size each was evicted at.
+	/// The evicted keys in `groups` it holds, with the size each was evicted at.
 	pub(super) fn sizes(&self, groups: ops::Range<u64>) -> impl Iterator<Item = (u64, u64)> + '_ {
 		self.keys.range(groups).map(|(key, eviction)| (*key, eviction.size))
 	}
@@ -2787,9 +2829,10 @@ mod tests {
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
+			.handle()
 			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
-		track.drop_groups(2..3, crate::StreamError::Old);
+		track.drop_groups(2..3);
 		track.modify().unwrap().uncache(2);
 		let state = track.state.read();
 		assert!(state.drops.contains_key(&2));
@@ -2869,7 +2912,7 @@ mod tests {
 	}
 
 	#[kio::test]
-	async fn an_aborted_live_group_keeps_its_earlier_fill_refusal() {
+	async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		let broadcast = crate::broadcast::Info::default().produce();
 		let mut track = broadcast
 			.create_track("aborted", crate::track::Info::default())
@@ -2922,11 +2965,12 @@ mod tests {
 		);
 		assert!(misses.refused.contains(&2));
 
-		// The live feed accounts for group 2 but aborts it without a cut, so its slot is
-		// still a hole: the refusal stands and the hole is given up, not asked again.
+		// The live feed delivers group 2 but aborts it: an abort is retryable, so like an
+		// evicted group it is lost rather than refused, and the reader asks for it again.
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
+			.handle()
 			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
@@ -2943,12 +2987,8 @@ mod tests {
 			&mut given_up,
 			&waiter,
 		);
-		assert!(!asks.contains(&2), "a refused hole is not asked again");
-		assert_eq!(
-			given_up,
-			vec![(2..3, Hole::missed(None))],
-			"a refusal is no stale verdict"
-		);
+		assert!(asks.contains(&2), "an aborted group is asked again");
+		assert!(given_up.is_empty(), "an abort is no verdict");
 	}
 
 	/// A group a fill refused that then arrives live and is evicted before the reader takes
@@ -3029,8 +3069,24 @@ mod tests {
 		assert!(!misses.refused.contains(&2), "its arrival lifted the refusal");
 	}
 
-	/// What the pool evicted is kept a grace, so a flood of evicted groups holds only those
-	/// of the last grace, and a key cached again is no longer lost.
+	/// A peer repeating a drop of the same run costs one entry, not one per message, and a
+	/// wider repeat records what it adds.
+	#[test]
+	fn a_repeated_drop_costs_one_entry() {
+		let start = crate::clock::Instant::ZERO;
+		let mut lost = Lost::default();
+		for _ in 0..100 {
+			lost.dropped(0..1, start);
+		}
+		assert_eq!(lost.len(), 1);
+		lost.dropped(0..2, start.saturating_add(Duration::from_millis(1)));
+		assert_eq!(lost.len(), 2);
+		assert!(lost.holds(0..=1));
+	}
+
+	/// What the pool evicted, and what the feed's subscription dropped, is kept a grace, so a
+	/// flood of them holds only those of the last grace, and a key cached again is no longer
+	/// lost.
 	#[test]
 	fn lost_groups_are_kept_a_grace() {
 		let grace = Duration::from_millis(500);
@@ -3038,23 +3094,26 @@ mod tests {
 		let mut lost = Lost::default();
 		lost.evicted(1, start, 1);
 		lost.evicted(2, start.saturating_add(Duration::from_millis(100)), 1);
+		lost.dropped(5..8, start.saturating_add(Duration::from_millis(150)));
 		lost.evicted(3, start.saturating_add(Duration::from_millis(200)), 1);
 		lost.cached(3);
+		lost.cached(6);
 		let at = start.saturating_add(Duration::from_millis(550));
 		assert_eq!(
-			lost.within(0..10, at, grace).collect::<Vec<_>>(),
-			vec![2],
-			"1 aged out, 3 cached again"
+			lost.within(0..10, at, grace).iter().cloned().collect::<Vec<_>>(),
+			vec![2..3, 5..6, 7..8],
+			"1 aged out, 3 and 6 cached again"
 		);
+		assert!(lost.holds(7..=9) && !lost.holds(8..=9));
 		lost.expire(at, grace);
 		assert_eq!(
 			lost.len(),
-			2,
-			"the eviction still within the grace and the re-cached one wait"
+			3,
+			"the entries still within the grace and the re-cached one wait"
 		);
 		lost.expire(start.saturating_add(Duration::from_millis(700)), grace);
 		assert_eq!(lost.len(), 0);
-		assert!(lost.keys.is_empty());
+		assert!(lost.keys.is_empty() && lost.dropped.is_empty());
 	}
 	#[kio::test]
 	async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
@@ -3391,6 +3450,7 @@ mod tests {
 						if let Some(index) = groups.iter().position(|group| group.start == key) {
 							let _ = groups
 								.swap_remove(index)
+								.handle()
 								.abort(Error::Stream(crate::StreamError::Cancel));
 						}
 					}

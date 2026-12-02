@@ -2773,7 +2773,10 @@ fn keep_alive() {
 	const IDLE_TIMEOUT: u64 = 10;
 	let server = server::Config {
 		transport: transport::Config {
-			ping_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
+			limits: crate::Limits {
+				ping_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
+				..crate::Limits::default()
+			},
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
 			..transport::Config::default()
 		},
@@ -2794,8 +2797,9 @@ fn keep_alive() {
 	}
 }
 
-/// Runs `pair` idle well past `idle_timeout`, asserting neither side closes, and returns the
-/// gaps between the client's keep-alive packets.
+/// Runs `pair` idle well past `idle_timeout`, asserting neither side closes or turns stale, and
+/// returns the gaps between the instants either side sends: each probes once the other has been
+/// unheard for its interval, so whichever side probes first sets the cadence.
 fn idle_keep_alive_gaps(
 	pair: &mut Pair,
 	client_ch: ConnectionHandle,
@@ -2803,7 +2807,11 @@ fn idle_keep_alive_gaps(
 	idle_timeout: Duration,
 ) -> Vec<Duration> {
 	let end = pair.time.saturating_add(20 * idle_timeout);
-	let mut sent = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+	let sent = |pair: &mut Pair| {
+		pair.client_conn_mut(client_ch).stats().path.sent_packets
+			+ pair.server_conn_mut(server_ch).stats().path.sent_packets
+	};
+	let mut last_sent = sent(pair);
 	let mut last = pair.time;
 	let mut gaps = Vec::new();
 	while pair.time < end {
@@ -2814,18 +2822,29 @@ fn idle_keep_alive_gaps(
 		}
 		assert!(!pair.client_conn_mut(client_ch).is_closed());
 		assert!(!pair.server_conn_mut(server_ch).is_closed());
-		let now = pair.client_conn_mut(client_ch).stats().path.sent_packets;
-		if now != sent {
-			sent = now;
+		assert!(
+			!pair.client_conn_mut(client_ch).is_stale(),
+			"client stale at {:?}",
+			pair.time
+		);
+		assert!(
+			!pair.server_conn_mut(server_ch).is_stale(),
+			"server stale at {:?}",
+			pair.time
+		);
+		// Packets both sides send at one instant, a probe and its answer, are one exchange.
+		let now = sent(pair);
+		if now != last_sent && pair.time > last {
 			gaps.push(pair.time - last);
 			last = pair.time;
 		}
+		last_sent = now;
 	}
 	gaps
 }
 
-/// A client that sets no keep-alive and no per-connection config still pings a server that
-/// advertises a shorter idle timeout, below the negotiated timeout rather than its own.
+/// A client that sets no PING interval still probes a server that advertises a shorter idle
+/// timeout, below the negotiated timeout rather than its own.
 #[test]
 fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
 	let _guard = subscribe();
@@ -2839,6 +2858,28 @@ fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, PEER);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < PEER), "{gaps:?}");
+}
+
+/// A peer advertising the smallest idle timeout the wire carries still idles on three probe
+/// timeouts, so it draws PINGs no faster than those allow, and the connection stays up.
+#[test]
+fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
+	let _guard = subscribe();
+	let mut server = server_config();
+	server.transport.idle_timeout = Some(Duration::from_millis(1));
+	let mut pair = Pair::new(Default::default(), server);
+	let (client_ch, server_ch) = pair.connect_with(client_config());
+	const IDLE: Duration = Duration::from_millis(50);
+	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
+	assert!(gaps.len() >= 10, "{gaps:?}");
+	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay.
+	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
+	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10;
+	assert!(
+		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
+		"{floor:?}: {gaps:?}"
+	);
 }
 
 /// The derived interval follows the local idle timeout whenever it is the smaller one.
@@ -2861,7 +2902,7 @@ fn keep_alive_follows_the_local_idle_timeout() {
 	}
 }
 
-/// An explicit keep-alive no shorter than the negotiated idle timeout is capped at the derived
+/// An explicit PING interval no shorter than the negotiated idle timeout falls back to the derived
 /// interval, and an unset one uses that same default.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
@@ -2871,7 +2912,7 @@ fn keep_alive_explicit_cap_and_default() {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
-		client.transport.ping_interval = keep_alive;
+		client.transport.limits.ping_interval = keep_alive;
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
@@ -8717,12 +8758,12 @@ fn bbr_burst_after_long_idle_keeps_learned_bandwidth() {
 	// reset the sender's keep-alive timer and leave its controller nothing to sample.
 	let mut server = server_config();
 	server.transport.idle_timeout = None;
-	server.transport.ping_interval = Some(Duration::from_secs(3600));
+	server.transport.limits.ping_interval = Some(Duration::from_secs(3600));
 	let mut pair = Pair::new(Default::default(), server);
 	pair.latency = Duration::from_millis(25);
 	let mut client_cfg = client_config();
 	client_cfg.transport.idle_timeout = None;
-	client_cfg.transport.ping_interval = Some(Duration::from_secs(10));
+	client_cfg.transport.limits.ping_interval = Some(Duration::from_secs(10));
 	let (client_ch, server_ch) = pair.connect_with(client_cfg);
 	pair.to_server.bottleneck = Some(Bottleneck::new(BPS_LIMIT, 100_000, false));
 

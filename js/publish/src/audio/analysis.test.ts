@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Analysis } from "./analysis";
-import type { AudioFrame } from "./capture";
-import { Gate } from "./gate";
+import { Analysis } from "./analysis.ts";
+import type { AudioFrame } from "./capture.ts";
+import { Gate } from "./gate.ts";
 
 // Five seconds: a voiced talker, room tone, a fan switched on at 2 s (about -50 dBFS, 20 dB over
 // the room), and the talker back over the fan at 4 s. Quantized to 16 bits, as libopus took it.

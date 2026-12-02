@@ -3,9 +3,9 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import * as Announce from "./announce";
-import { Broadcast } from "./broadcast";
-import type { AnnounceMode, SourceType } from "./element";
+import * as Announce from "./announce.ts";
+import { Broadcast } from "./broadcast.ts";
+import type { AnnounceMode, SourceType } from "./element.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 5): Promise<void> {

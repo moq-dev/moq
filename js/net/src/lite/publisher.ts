@@ -28,6 +28,7 @@ import type * as Identity from "../identity.ts";
 import {
 	type DropRun,
 	datagramTrackInfo,
+	dropHole,
 	finalKey,
 	type Hole,
 	hiddenBelow,
@@ -38,6 +39,7 @@ import {
 	type Run,
 	runGaps,
 	sameHole,
+	skipHole,
 	staleHole,
 } from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
@@ -68,6 +70,7 @@ import {
 	type Edge,
 	ExactRanges,
 	encodeSubscribeResponse,
+	givenUp,
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
@@ -120,6 +123,8 @@ const PROBE_MAX_AGE = 10_000; // ms
 const PROBE_MAX_DELTA = 0.25;
 const PROBE_RTT_DELTA = 0.25;
 const datagramBudget = new Budget();
+// Shared by every subscription's walk of what a lowered start owes before lite-07.
+const replayBudget = new Budget();
 
 /** Map a signed delta to an unsigned zigzag varint value (mirrors Rust `varint::zigzag`). */
 function zigzag(delta: bigint): bigint {
@@ -1088,10 +1093,12 @@ export class Publisher {
 		// What the peer decodes for a route: pre-lite-06 wires carry no cost, so a re-price
 		// there must not restart.
 		// moq-lite carries no per-request auth, so a swap alone sends nothing.
+		// A drain is this node's ranking, never an announcement: the peer hears the route as it is.
 		const onWire = (route: WireRoute): WireRoute => ({
 			...route,
 			cost: hasRouteCost(this.version) ? route.cost : Cost.zero,
 			auth: undefined,
+			draining: undefined,
 		});
 
 		// Another identity is another stream, which these versions announce as an end and a start.
@@ -1606,6 +1613,7 @@ export class Publisher {
 				meta: msg.meta,
 				named,
 				floor,
+				maxDelay: msg.maxDelay,
 				bounds,
 				initial: BigInt(asked.length),
 				requested,
@@ -1797,6 +1805,8 @@ export class Publisher {
 			named: boolean;
 			// The read cursor's floor; see {@link cursorFloor}.
 			floor: bigint;
+			// Before lite-07: the SUBSCRIBE's one max age in milliseconds, null for none.
+			maxDelay: number | null;
 			bounds: FrameBounds;
 			// How many ranges the SUBSCRIBE carried, which take Range IDs from 0.
 			initial: bigint;
@@ -1815,6 +1825,8 @@ export class Publisher {
 		const record = named ? hooks.wire(track) : undefined;
 		// The read cursor's floor; the subscription's ranges cap it.
 		let floor = serving.floor;
+		// Before lite-07: the one max age the subscription last asked, null for none.
+		let maxDelay = serving.maxDelay;
 		const moveCursor = () => track.withRange({ start: { included: floor } });
 		// Raise the floor to `start`, keeping any higher floor already set.
 		const raiseFloor = (start: bigint) => {
@@ -1829,10 +1841,70 @@ export class Publisher {
 		// replaces the runs it covers, as a skip may go out over a drop, so they stay sorted and
 		// disjoint. Where delivery resolved is lowered by an update that asks for groups below it.
 		let answer = startAnswer(this.version);
-		// Lower where delivery starts to `start`, once resolved.
+		// Before lite-07: where delivery first started, once a lowered start owes the drops below it.
+		// Mirrors the Rust `TrackRun::first_start`.
+		let firstStart: bigint | undefined;
+		// Before lite-07: the keys `nameOwed` has walked, untold or not, contiguous. Mirrors the Rust
+		// `TrackRun::scanned`.
+		let scanned: Run = { start: 0n, end: 0n };
+		// Before lite-07, for a subscription naming no start: where delivery starts, below which no drop
+		// is owed. A budget change places its live join afresh, reaching back to the oldest group held,
+		// so the scan judges the whole history again, or after a change that landed before the
+		// SUBSCRIBE_START, everything the start left untold below it; a relay's front also learns of
+		// history below its copy's feed start from upstream. Those drops stay untold until a start
+		// lowered to them owes them, one per gap and stale group otherwise. Mirrors the Rust
+		// `TrackRun::drop_floor`.
+		const dropFloor = (): bigint | undefined =>
+			answer.kind === "started" && resolvesStart(this.version) && bounds.startGroup === undefined
+				? answer.from
+				: undefined;
+		// Lower where delivery starts to `start`, once resolved, owing the drops the track holds below
+		// the old start from there up that settle the reader, within the ranges, which the scan left
+		// untold (see `owed`). Mirrors the Rust `TrackRun::lower_from`.
 		const lowerFrom = (start: bigint) => {
+			if (answer.kind === "started" && start < answer.from) firstStart ??= answer.from;
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
+		};
+		// Before lite-07: the keys a lowered start owes the drops of now, which nothing stores: below
+		// where delivery first started, from where it starts now, within the ranges' start and end.
+		// Mirrors the Rust `TrackRun::owed`.
+		const owed = (): Run => {
+			if (!record || firstStart === undefined || answer.kind !== "started") return { start: 0n, end: 0n };
+			const end = bounds.endGroup === undefined ? firstStart : min(firstStart, bounds.endGroup + 1n);
+			return { start: max(answer.from, floor), end };
+		};
+		// The next drop a lowered start owes, told already: its untold runs, or none when the step found
+		// nothing to name; undefined once nothing is owed. Walks `owed` from where it left off, seeking
+		// past what the wire was told through the record, so history told already costs nothing. A walk
+		// below where the last one began starts over there, rejoining it once it reaches it. Mirrors the
+		// Rust `TrackRun::name_owed`.
+		const nameOwed = (): DropRun[] | undefined => {
+			const window = owed();
+			if (!record || window.start >= window.end) return undefined;
+			const resumed = scanned.start <= window.start && window.start <= scanned.end;
+			const from = resumed ? scanned.end : window.start;
+			const gap = from < window.end ? record.firstUntold(from, window.end) : undefined;
+			const run = gap && hooks.nextSettledDrop(track, gap.start, gap.end);
+			// A front whose serving route has yet to answer knows no verdict there yet: the walk waits
+			// on it rather than passing the gap by.
+			if (run === "pending") return undefined;
+			// Nothing untold is left, so no step goes here until the window moves.
+			const walked = !gap
+				? max(window.end, from)
+				: !run
+					? gap.end
+					: run.reason === "skip"
+						? run.end
+						: reach(run.end);
+			const start = resumed ? scanned.start : window.start;
+			const rejoined = start <= scanned.start && scanned.start <= walked;
+			scanned = { start, end: rejoined ? max(walked, scanned.end) : walked };
+			if (!gap) return undefined;
+			if (!run) return [];
+			const gaps = record.untold(run.start, walked);
+			for (const told of gaps) record.tell(told.start, told.end);
+			return gaps.map((told) => ({ ...run, ...told }));
 		};
 		// What this hop knows of the largest position, `position` the newest it saw: nothing on a
 		// relay's copy its upstream has yet to answer, whatever its cache holds. Mirrors the Rust
@@ -1851,7 +1923,7 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
-		// Lite-07: the narrowest max age asked while drops given up were held, for delivery to resolve
+		// Lite-07: the narrowest max age asked as each held drop was given up, for delivery to resolve
 		// or for the first SUBSCRIBE_START, undefined with none held. An unjudged OLD among them names
 		// no wider, since a widening since never judged it. Mirrors the Rust `Ranges::held_narrowest`.
 		let heldNarrowest: number | undefined;
@@ -1964,7 +2036,7 @@ export class Publisher {
 			for (let i = skipped.size - 1; i >= 0; i--) {
 				const range = skipped.all[i];
 				if (range.start >= reach) continue;
-				if (range.end < reach || (range.stale !== undefined && !finalStale(range.stale))) break;
+				if (range.end < reach || (range.maxAge !== undefined && !finalStale(range.maxAge))) break;
 				reach = range.start;
 			}
 			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
@@ -1980,8 +2052,10 @@ export class Publisher {
 					if (model.start < to) insertRun(send, model.start, to);
 				}
 			}
+			// Below reach they stay untold: a start lowered to them owes them (see `lowerFrom`), and
+			// otherwise only a rescan names them again.
 			for (const range of skipped.all) {
-				for (const below of runGaps(send, range.start, range.end)) record?.untell(below.start, below.end);
+				for (const gap of runGaps(send, range.start, range.end)) record?.untell(gap.start, gap.end);
 				for (const part of send) {
 					const from = max(part.start, range.start);
 					const to = min(part.end, range.end);
@@ -2116,13 +2190,12 @@ export class Publisher {
 			answer = { kind: "answered", from: 0n };
 		};
 
-		// The message naming `[start, end)` given up as `hole`: lite-07 skips what was never produced
-		// with `SKIP`, and earlier versions drop it as not found. An OLD drop with no verdict of its own
-		// names the narrowest max age the live ranges ask, and asked while it was held
-		// (`heldNarrowest`), so only a reader no wider settles on it. Mirrors the Rust `TrackRun::hole`.
-		const holeMessage = (start: bigint, end: bigint, hole: Hole): SubscribeResponse => ({
-			drop: SubscribeDrop.hole(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version),
-		});
+		// The message naming `[start, end)` given up as `hole`. An `old` with no verdict of its own
+		// names the narrowest max age the live ranges ask, and asked as each held drop was given up
+		// (`heldNarrowest`), so only a reader no wider settles on it; with none it is a drop. Mirrors
+		// the Rust `TrackRun::hole`.
+		const holeMessage = (start: bigint, end: bigint, hole: Hole): SubscribeResponse =>
+			givenUp(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version);
 
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
 		// subscriber accounts for the starts inside it too: no other group starts there. The
@@ -2155,7 +2228,7 @@ export class Publisher {
 		// nothing went out over it. A drop of a group held whole names its span.
 		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record || start >= end) return true;
-			if (!hole.skip) end = reach(end);
+			if (hole.reason !== "skip") end = reach(end);
 			record.tell(start, end);
 			return sendHole(start, end, hole);
 		};
@@ -2189,7 +2262,7 @@ export class Publisher {
 				end = settled.end;
 				if (settled.span) {
 					const [from, to] = settled.span;
-					if (!(await drop(from, to, { error: new StreamError(StreamCode.NotFound) }))) return false;
+					if (!(await drop(from, to, dropHole()))) return false;
 				}
 			}
 			const endError = hooks.subscriberEndError(track);
@@ -2301,8 +2374,7 @@ export class Publisher {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
 					record?.tell(start, end);
-					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
-						return false;
+					if (!(await sendHole(start, end, skipHole()))) return false;
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole } of pendingDrops.splice(0)) {
@@ -2349,9 +2421,10 @@ export class Publisher {
 							// `cursorFloor` pins an unfloored pre-06 SUBSCRIBE to the latest
 							// group, so an update that drops a named floor re-pins there too. On
 							// an empty track the next group is the latest, whatever its key.
-							// Lite-06 encodes an absent start as no floor, so it drops back to 0:
-							// the cursor only rises on its own, and a finished group below the old
-							// floor (a quiet catalog) is never served otherwise.
+							// Lite-06 encodes an absent start as no floor, so one that had a floor above
+							// 0 drops back to 0: the cursor only rises on its own, and a finished group
+							// below the old floor (a quiet catalog) is never served otherwise. One at 0
+							// already keeps where delivery started, as the Rust `lower_floor` does.
 							const requested = bounds.startGroup;
 							const start = hasRanges(this.version)
 								? 0n
@@ -2359,7 +2432,10 @@ export class Publisher {
 										requested !== undefined &&
 										!resolvesStart(this.version)
 									? (hooks.latestKey(track) ?? 0n)
-									: (update.startGroup ?? (resolvesStart(this.version) ? 0n : undefined));
+									: (update.startGroup ??
+										(resolvesStart(this.version) && requested !== undefined && requested > 0n
+											? 0n
+											: undefined));
 							if (start !== undefined) {
 								floor = start;
 								// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it.
@@ -2369,6 +2445,50 @@ export class Publisher {
 								// ask for the groups the wire was told nothing of.
 								lowerFrom(start);
 							}
+							// An update starts the walk of what is owed over: moving the cursor may leave keys
+							// the walk passed untold again. The walk seeks past what is told, so going over it
+							// again costs nothing there.
+							scanned = { start: 0n, end: 0n };
+							// Before lite-07, an update that names no start and changes the budget places delivery
+							// afresh, which judges the history again. A rescan would name it gap by gap and group by
+							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp
+							// holds a gap per group, thousands a minute. So the history below the first group the
+							// budget reaches, and below where delivery started, goes out as one stale drop: only
+							// what this copy vouches for, from where a join with no budget would start, since a
+							// relay's copy below where its own feed starts may still receive the groups a wider
+							// budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
+							// lowers the start as it is served, owing the gaps between them. Mirrors the Rust
+							// `TrackRun::name_history`.
+							if (
+								answer.kind === "started" &&
+								resolvesStart(this.version) &&
+								update.startGroup === undefined &&
+								update.maxDelay !== maxDelay
+							) {
+								const budget = update.maxDelay ?? NO_MAX_DELAY;
+								const cap = update.endGroup === undefined ? undefined : update.endGroup + 1n;
+								// Nor at or past the first key a relay's copy has yet to account for, which its
+								// upstream may still deliver (`joinStart` stops there).
+								const placed = min(
+									min(
+										hooks.freshStart(track, floor, budget, cap),
+										hooks.joinStart(track, floor, budget, true),
+									),
+									answer.from,
+								);
+								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY, true);
+								if (vouched < placed) {
+									// The scan leaves what it reached below the start untold, so it is named with
+									// the rest and the drop is one run per stretch untold. The wire is told, so these
+									// keys stay settled, as every drop leaves them.
+									const hole = staleHole(budget);
+									for (const gap of record?.untold(vouched, placed) ?? []) {
+										record?.tell(gap.start, gap.end);
+										if (!(await sendHole(gap.start, gap.end, hole))) return false;
+									}
+								}
+							}
+							maxDelay = update.maxDelay;
 							bounds.startGroup = update.startGroup;
 							bounds.startFrame = update.startFrame;
 							bounds.endGroup = update.endGroup;
@@ -2387,6 +2507,18 @@ export class Publisher {
 							continue;
 						}
 					}
+				}
+
+				// One step of what a lowered start owes per pass, after the controls, as the Rust
+				// `poll_step` takes it: an update raising the start or moving the end applies before the
+				// next step.
+				const owedRuns = nameOwed();
+				if (owedRuns) {
+					for (const run of owedRuns) if (!(await sendHole(run.start, run.end, run))) return false;
+					// A long walk over history with nothing to name lets the host's other work run.
+					const yielded = replayBudget.poll();
+					if (yielded !== undefined) await yielded;
+					continue;
 				}
 
 				// Exactly-once arrival-order serving. This synchronous package-internal pop
@@ -2414,11 +2546,24 @@ export class Publisher {
 				switch (recv.kind) {
 					case "error":
 						throw recv.error;
-					case "drop":
+					case "drop": {
+						// Below where delivery starts, only a final run reaching up to it is named, as at the
+						// join: one learned after the start resolved still tells the subscriber the start's
+						// group has nothing before it. The rest stays untold until a start lowered to it owes
+						// it, a stale one too, which a wider budget may still serve. Mirrors the Rust
+						// `TrackRun::poll_forward_drop`.
+						const floor = dropFloor();
+						let start = recv.start;
+						if (floor !== undefined && start < floor && (recv.end < floor || recv.maxAge !== undefined)) {
+							record?.untell(start, min(recv.end, floor));
+							start = min(floor, recv.end);
+						}
+						if (start >= recv.end) continue;
 						if (answer.kind === "waiting" || answer.kind === "unresolved")
-							holdSkipped(answer.skipped, recv.start, recv.end, recv);
-						else if (answer.kind !== "legacy" && !(await forward(recv.start, recv.end, recv))) return false;
+							holdSkipped(answer.skipped, start, recv.end, recv);
+						else if (answer.kind !== "legacy" && !(await forward(start, recv.end, recv))) return false;
 						continue;
+					}
 					case "idle":
 						// A lite-07 window whose bounded ranges all resolved empty owes nothing: say so at
 						// once, and the subscription ends as covered below. No group would ever answer it.
@@ -2548,9 +2693,7 @@ export class Publisher {
 						if (from !== undefined) {
 							// A key the publisher declared skipped went out as a skip already; one
 							// it never declared might have existed, so it is not found.
-							const unserved: Hole = {
-								error: new StreamError(StreamCode.NotFound, { message: "group not served" }),
-							};
+							const unserved = dropHole();
 							// Only the groups inside the ranges are owed.
 							for (const run of hooks.servingRuns(track, from, boundary())) {
 								if (!(await drop(run.start, run.end, unserved))) return false;
@@ -2609,6 +2752,8 @@ export class Publisher {
 					// leads the group's stream.
 					if ((await resolveServed(largest)) === false) return false;
 				}
+				// A group a wider budget re-offers below the start starts delivery there.
+				if (dropFloor() !== undefined) lowerFrom(group.start);
 				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 
@@ -2649,10 +2794,17 @@ export class Publisher {
 					}
 					if (failed && emitRange) {
 						const end = max(group.end ?? group.start, group.start + 1n);
-						// A group that went stale names the budget it was judged under.
+						// A group that went stale names the budget it was judged under, a superseded or skipped
+						// one says so, and any other failure is dropped for this subscription alone.
 						const budget = group.staleUnder;
-						const hole = budget === undefined ? { error: failed } : staleHole(budget);
-						pendingDrops.push({ start: group.start, end, hole });
+						const code = toStreamCode(failed);
+						if (budget !== undefined)
+							pendingDrops.push({ start: group.start, end, hole: staleHole(budget) });
+						else if (code === StreamCode.Old)
+							pendingDrops.push({ start: group.start, end, hole: { reason: "old" } });
+						else if (code === StreamCode.Skip)
+							pendingDrops.push({ start: group.start, end, hole: skipHole() });
+						else pendingDrops.push({ start: group.start, end, hole: dropHole() });
 						drops.update((revision) => revision + 1);
 					}
 				})();
@@ -2998,13 +3150,7 @@ export class Publisher {
 			const settled = sent.settle(0n);
 			if (settled.span) {
 				const [from, to] = settled.span;
-				const drop = SubscribeDrop.hole(
-					from,
-					to,
-					{ error: new StreamError(StreamCode.NotFound) },
-					undefined,
-					this.version,
-				);
+				const drop = new SubscribeDrop({ start: from, end: to });
 				await encodeSubscribeResponse(stream.writer, { drop }, this.version);
 			}
 			await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(settled.end) }, this.version);

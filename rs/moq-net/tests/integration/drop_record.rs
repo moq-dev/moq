@@ -269,7 +269,7 @@ async fn a_huge_run_settles_in_one_step() {
 			let mut wide = chain.subscribe(everything()).await;
 			write(&chain.source, 0);
 			if let Huge::Skipped = huge {
-				chain.source.skip_to(FAR);
+				chain.source.requests().skip_groups(1..FAR);
 			}
 			// Presented at its key, as a lite-07 group starts at its first frame.
 			write(&chain.source, FAR);
@@ -560,7 +560,7 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 	let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 	for key in 0..2 {
 		let group = chain.source.append_group(Frame::new(at(key), &b"x"[..])).unwrap();
-		group.abort(moq_net::Error::App(1)).unwrap();
+		group.abort();
 	}
 	write(&chain.source, 2);
 	assert_eq!(received(&mut reader).await, [2].into());
@@ -664,7 +664,7 @@ async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration
 		None => {
 			for run in 0..runs {
 				let group = writer.create_group(Frame::new(at(2 * run), &b"x"[..])).unwrap();
-				group.abort(moq_net::Error::App(1)).unwrap();
+				group.abort();
 			}
 		}
 	}
