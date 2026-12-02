@@ -153,7 +153,8 @@ in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
 of a fresh one carrying the last epic's rules from git history when none is
-open. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
+open, except that an Interop flake goes to
+[interop green](/quest/m3/interop-green/README.md), as above. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
 test-flakes-5 moved there. Skills that plan follow-ups plan a reported flake
 without asking whether or where; the planning PR's review is the check.
